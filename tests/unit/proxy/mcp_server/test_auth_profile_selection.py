@@ -460,14 +460,14 @@ async def test_resolving_a_server_reports_why_the_granted_profile_is_unusable(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize("supplied_id", ["link", "other", None])
 async def test_db_free_custom_auth_omitting_assignments_keeps_only_the_plain_server(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, supplied_id: str | None, fresh: bool
 ) -> None:
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     monkeypatch.setattr(proxy_server, "database_url_configured", False)
-    permission: Final = LiteLLM_ObjectPermissionTable(object_permission_id="link", mcp_servers=["plain", "tickets"])
-    caller: Final = UserAPIKeyAuth(object_permission_id="link", object_permission=permission)
-    caller.authenticated_by_custom_auth = True
+    caller: Final = _custom_auth_caller(supplied_id=supplied_id, fresh=fresh)
     plain: Final = _server("plain", profiles=())
     with shared_grant_memo():
         assert await resolve_effective_server(plain, caller) is plain
@@ -479,6 +479,8 @@ async def test_db_free_custom_auth_omitting_assignments_keeps_only_the_plain_ser
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize("supplied_id", ["link", "other"])
 @pytest.mark.parametrize(
     "fields, expected",
     [
@@ -489,13 +491,15 @@ async def test_db_free_custom_auth_omitting_assignments_keeps_only_the_plain_ser
     ],
 )
 async def test_db_free_custom_auth_honors_explicit_assignments_on_a_plain_server(
-    monkeypatch: pytest.MonkeyPatch, fields: Mapping[str, object], expected: MissingProfile | UnreadableGrants | None
+    monkeypatch: pytest.MonkeyPatch,
+    fields: Mapping[str, object],
+    expected: MissingProfile | UnreadableGrants | None,
+    supplied_id: str,
+    fresh: bool,
 ) -> None:
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     monkeypatch.setattr(proxy_server, "database_url_configured", False)
-    permission: Final = LiteLLM_ObjectPermissionTable.model_validate({"object_permission_id": "link", **fields})
-    caller: Final = UserAPIKeyAuth(object_permission_id="link", object_permission=permission)
-    caller.authenticated_by_custom_auth = True
+    caller: Final = _custom_auth_caller(supplied_id=supplied_id, fresh=fresh, **fields)
     plain: Final = _server(profiles=())
     assert await resolve_effective_server(plain, caller) == (plain if expected is None else expected)
 
@@ -520,10 +524,11 @@ def _permission(link: str, **fields: object) -> LiteLLM_ObjectPermissionTable:
     return LiteLLM_ObjectPermissionTable.model_validate({"object_permission_id": link, **fields})
 
 
-def _custom_auth_caller(*, fresh: bool = False, team_id: str | None = None, **fields: object) -> UserAPIKeyAuth:
-    caller: Final = UserAPIKeyAuth(
-        object_permission_id="link", object_permission=_permission("link", **fields), team_id=team_id
-    )
+def _custom_auth_caller(
+    *, supplied_id: str | None = "link", fresh: bool = False, team_id: str | None = None, **fields: object
+) -> UserAPIKeyAuth:
+    supplied: Final = None if supplied_id is None else _permission(supplied_id, **fields)
+    caller: Final = UserAPIKeyAuth(object_permission_id="link", object_permission=supplied, team_id=team_id)
     caller.authenticated_by_custom_auth = True
     caller.requires_fresh_policy = fresh
     return caller
@@ -531,6 +536,7 @@ def _custom_auth_caller(*, fresh: bool = False, team_id: str | None = None, **fi
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize("supplied_id", ["link", "other", None])
 @pytest.mark.parametrize(
     ("row", "expected"),
     [
@@ -549,26 +555,35 @@ async def test_custom_auth_with_a_database_is_refused_on_a_plain_server_only_for
     stored_permissions: RustStoreRows,
     row: LiteLLM_ObjectPermissionTable | Exception | None,
     expected: MissingProfile | UnreadableGrants | None,
+    supplied_id: str | None,
     fresh: bool,
 ) -> None:
     if row is not None:
         stored_permissions.seed("link", row)
     plain: Final = _server(profiles=())
-    outcome: Final = await resolve_effective_server(plain, _custom_auth_caller(fresh=fresh))
+    outcome: Final = await resolve_effective_server(plain, _custom_auth_caller(supplied_id=supplied_id, fresh=fresh))
     assert outcome == (plain if expected is None else expected)
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("stored_permissions")
-async def test_custom_auth_with_an_absent_row_stays_refused_on_a_server_with_profiles() -> None:
-    assert isinstance(await resolve_effective_server(_server(), _custom_auth_caller()), UnreadableGrants)
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize("supplied_id", ["link", "other", None])
+async def test_custom_auth_with_an_absent_row_stays_refused_on_a_server_with_profiles(
+    supplied_id: str | None, fresh: bool
+) -> None:
+    caller: Final = _custom_auth_caller(supplied_id=supplied_id, fresh=fresh)
+    assert isinstance(await resolve_effective_server(_server(), caller), UnreadableGrants)
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("stored_permissions")
 @pytest.mark.parametrize("fresh", [False, True])
-async def test_custom_auth_with_an_absent_row_keeps_the_profile_its_handler_names(fresh: bool) -> None:
-    caller: Final = _custom_auth_caller(fresh=fresh, mcp_auth_profiles={"tickets": "Reader"})
+@pytest.mark.parametrize("supplied_id", ["link", "other"])
+async def test_custom_auth_with_an_absent_row_keeps_the_profile_its_handler_names(
+    supplied_id: str, fresh: bool
+) -> None:
+    caller: Final = _custom_auth_caller(supplied_id=supplied_id, fresh=fresh, mcp_auth_profiles={"tickets": "Reader"})
     assert await resolve_effective_server(_server(profiles=()), caller) == MissingProfile("tickets", "Reader")
 
 
@@ -582,15 +597,17 @@ async def test_custom_auth_that_states_its_grants_is_served_while_the_database_i
 
 
 @pytest.mark.asyncio
-async def test_a_fresh_read_prefers_the_stored_grant_over_the_one_custom_auth_supplied(
-    stored_permissions: RustStoreRows,
+@pytest.mark.parametrize(("supplied_id", "fresh"), [("link", True), ("other", True), ("other", False)])
+async def test_the_stored_grant_beats_a_supplied_one_on_a_fresh_read_or_under_another_id(
+    stored_permissions: RustStoreRows, supplied_id: str, fresh: bool
 ) -> None:
     stored_permissions.seed("link", _permission("link", mcp_auth_profiles={"tickets": "Writer"}))
-    caller: Final = _custom_auth_caller(fresh=True, mcp_auth_profiles={"tickets": "Reader"})
+    caller: Final = _custom_auth_caller(supplied_id=supplied_id, fresh=fresh, mcp_auth_profiles={"tickets": "Reader"})
     assert await resolve_effective_server(_server(profiles=()), caller) == MissingProfile("tickets", "Writer")
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("supplied_id", ["link", "other", None])
 @pytest.mark.parametrize(
     ("team_row", "expected"),
     [
@@ -607,12 +624,12 @@ async def test_custom_auth_with_an_absent_row_still_answers_to_its_teams_grant(
     stored_permissions: RustStoreRows,
     team_row: LiteLLM_ObjectPermissionTable | Exception,
     expected: MissingProfile | UnreadableGrants | None,
+    supplied_id: str | None,
 ) -> None:
     stored_permissions.seed("team-link", team_row)
     plain: Final = _server(profiles=())
-    assert await resolve_effective_server(plain, _custom_auth_caller(team_id="ops")) == (
-        plain if expected is None else expected
-    )
+    caller: Final = _custom_auth_caller(supplied_id=supplied_id, team_id="ops")
+    assert await resolve_effective_server(plain, caller) == (plain if expected is None else expected)
 
 
 @pytest.mark.asyncio
