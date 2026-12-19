@@ -576,16 +576,25 @@ def _lookup_values(
     return MappingProxyType({entry.dn: _every_value(entry) for entry in alone})
 
 
+def _uid_entries(
+    client: LDAPConnection, settings: LDAPSyncSettings, names: Sequence[str], stop: Event
+) -> tuple[_Entry, ...] | DirectoryError:
+    return _uid_search(client, settings, names, (*_user_attributes(settings), settings.member_lookup_attribute), stop)
+
+
+def _uid_alone(client: LDAPConnection, settings: LDAPSyncSettings, name: str, stop: Event) -> _Member:
+    entries: Final = _uid_entries(client, settings, (name,), stop)
+    return entries if isinstance(entries, DirectoryError) else _uid_member(settings, entries)
+
+
 def _uid_batch(
     client: LDAPConnection, settings: LDAPSyncSettings, names: Sequence[str], stop: Event
 ) -> Mapping[str, _Member]:
-    entries: Final = _uid_search(
-        client, settings, names, (*_user_attributes(settings), settings.member_lookup_attribute), stop
-    )
+    if len(names) == 1:
+        return MappingProxyType({names[0]: _uid_alone(client, settings, names[0], stop)})
+    entries: Final = _uid_entries(client, settings, names, stop)
     if isinstance(entries, DirectoryError):
         return MappingProxyType(dict.fromkeys(names, entries))
-    if len(names) == 1:
-        return MappingProxyType({names[0]: _uid_member(settings, entries)})
     values: Final = _lookup_values(client, settings, names, entries, stop)
     if isinstance(values, DirectoryError):
         return MappingProxyType(dict.fromkeys(names, values))
@@ -594,7 +603,7 @@ def _uid_batch(
     unattributed: Final = any(not values.get(entry.dn) for entry in entries)
     return MappingProxyType(
         {
-            name: _uid_batch(client, settings, (name,), stop)[name]
+            name: _uid_alone(client, settings, name, stop)
             if unattributed or spellings.count(_fold(name.strip())) > 1
             else _uid_member(settings, tuple(entry for keys, entry in keyed if _fold(name.strip()) in keys))
             for name in names
