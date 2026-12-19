@@ -26,6 +26,7 @@ import {
   initials,
   MAX_COMMENT_CHARACTERS,
   MAX_QUOTE_CHARACTERS,
+  unicodeLength,
   type CommentThread,
 } from "./commentThreads";
 
@@ -67,7 +68,7 @@ function Composer({
 }) {
   const { t } = useTranslation();
   const [body, setBody] = useState("");
-  const trimmedLength = body.trim().length;
+  const trimmedLength = unicodeLength(body.trim());
   const bodyTooLong = trimmedLength > MAX_COMMENT_CHARACTERS;
   const invalid = bodyTooLong || quoteTooLong;
   const blocked = pending || !trimmedLength || invalid;
@@ -259,7 +260,7 @@ export function ArtifactComments({
   const queryClient = useQueryClient();
   const [showResolved, setShowResolved] = useState(false);
   const refresh = () => queryClient.invalidateQueries({ queryKey: commentsQueryKey(scope, artifactId) });
-  const quoteTooLong = (draftAnchor?.quote.length ?? 0) > MAX_QUOTE_CHARACTERS;
+  const quoteTooLong = unicodeLength(draftAnchor?.quote ?? "") > MAX_QUOTE_CHARACTERS;
   const onError = (error: Error) => toast.error(t("artifacts.comments.failed", { error: error.message }));
   const add = useMutation({
     mutationFn: (comment: NewComment) => addArtifactComment(artifactId, comment),

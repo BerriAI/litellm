@@ -8,6 +8,7 @@ import {
   commentThreads,
   initials,
   openThreadCount,
+  unicodeLength,
 } from "./commentThreads";
 
 const HASH = "a".repeat(64);
@@ -61,6 +62,14 @@ describe("authors", () => {
     expect(new Set(["a", "b", "c", "d", "e"].map(authorColor)).size).toBeGreaterThan(1);
     expect(initials("jane.doe@example.com")).toBe("JD");
     expect(initials("krrish@example.com")).toBe("KR");
+  });
+});
+
+describe("unicodeLength", () => {
+  it("counts Unicode code points rather than UTF-16 code units", () => {
+    const text = "a".repeat(3000) + "\u{1F600}".repeat(600);
+    expect(text.length).toBe(4200);
+    expect(unicodeLength(text)).toBe(3600);
   });
 });
 
