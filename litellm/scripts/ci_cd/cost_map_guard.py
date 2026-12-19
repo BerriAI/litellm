@@ -147,13 +147,27 @@ def _pins(parsed: CostMap) -> Iterator[Pin | str]:
             yield _pin(key, field, spec)
 
 
+def _json_values_match(actual: object, expected: object) -> bool:
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return actual is expected
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            _json_values_match(actual[key], value) for key, value in expected.items()
+        )
+    if isinstance(actual, list) and isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _json_values_match(item, expected_item) for item, expected_item in zip(actual, expected, strict=True)
+        )
+    return actual == expected
+
+
 def _pin_violations(parsed: CostMap, entries: Mapping[str, Mapping[str, object]]) -> Iterator[str]:
     for pin in _pins(parsed):
         if isinstance(pin, str):
             yield pin
         elif pin.key not in entries:
             yield f"{PINS_PATH} pins {pin.key}.{pin.field} but {COST_MAP_PATH} has no {pin.key} entry"
-        elif entries[pin.key].get(pin.field, _MISSING) != pin.value:
+        elif not _json_values_match(entries[pin.key].get(pin.field, _MISSING), pin.value):
             yield (
                 f"{COST_MAP_PATH}: {pin.key}.{pin.field} must stay {json.dumps(pin.value)} "
                 f"(verified {pin.checked}: {pin.source}); change {PINS_PATH} with new evidence first"
