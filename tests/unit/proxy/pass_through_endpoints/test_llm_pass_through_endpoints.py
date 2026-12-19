@@ -3037,7 +3037,7 @@ def _serve_proxy_with_a_vllm_router_model(monkeypatch: pytest.MonkeyPatch) -> Te
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("status_code", [429, 503])
 def test_vllm_router_model_route_relays_the_error_status_the_deployment_answered_with(
-    monkeypatch: pytest.MonkeyPatch, status_code: int, stream: bool
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, status_code: int, stream: bool
 ) -> None:
     upstream_body: Final = b'{"error":{"message":"unavailable","type":"service_unavailable"}}'
     client: Final = _serve_proxy_with_a_vllm_router_model(monkeypatch)
@@ -3056,6 +3056,11 @@ def test_vllm_router_model_route_relays_the_error_status_the_deployment_answered
     assert (response.status_code, response.content) == (status_code, upstream_body)
     assert response.headers["retry-after"] == "7"
     assert response.headers["content-type"] == "application/json"
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "LiteLLM Proxy" and record.levelname == "WARNING"
+    ] == [f"vLLM pass-through relayed status {status_code} from the deployment for chat/completions"]
 
 
 class _DeploymentHookThatRaises(CustomLogger):

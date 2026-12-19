@@ -977,6 +977,11 @@ async def vllm_proxy_route(
         except httpx.HTTPStatusError as upstream_error:
             if not is_provider_error(upstream_error):
                 raise
+            verbose_proxy_logger.warning(
+                "vLLM pass-through relayed status %s from the deployment for %s",
+                upstream_error.response.status_code,
+                endpoint,
+            )
             return await _relay_upstream_response(upstream_error.response)
 
         if is_streaming_request:
