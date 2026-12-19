@@ -388,6 +388,28 @@ async def test_caller_constraints_respect_claude_code_prompt_policy(user_agent: 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,user_agent,forwards_system",
+    (
+        ("omit", "curl/8.7.1", False),
+        ("omit", "claude-cli/2.1.233", False),
+        ("include", "claude-cli/2.1.233", True),
+        ("include", "curl/8.7.1", True),
+    ),
+)
+async def test_caller_constraints_follow_classifier_caller_system_prompt(
+    mode: str, user_agent: str, forwards_system: bool
+) -> None:
+    router, client = _router(_verdict().model_dump_json(), _config(classifier_caller_system_prompt=mode))
+    outcome: Final = await router.aclassify(
+        "Fix nested behavior", "Caller system context", request_kwargs={"metadata": {"user_agent": user_agent}}
+    )
+    assert outcome.cause == "llm_v2_classifier"
+    payload: Final = json.loads(client.acompletion.call_args.kwargs["messages"][1]["content"])
+    assert payload["caller_constraints"] == ("Caller system context" if forwards_system else None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("calibrated", (False, True))
 async def test_routing_metadata_preserves_exact_forecasts(calibrated: bool) -> None:
     base: Final = _config().llm_v2_config

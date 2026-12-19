@@ -37,6 +37,7 @@ import {
   AdaptiveEligible,
   AdaptiveRouterWeights,
   ClassificationMode,
+  ClassifierCallerSystemPrompt,
   ClassifierFallback,
   ClassifierLLMConfig,
   ClassifierType,
@@ -53,6 +54,7 @@ import {
   effectiveTierLabel,
   usesLlmClassifier,
   usesClassifierContext,
+  usesCallerSystemPrompt,
 } from "./ComplexityRouterConfig";
 
 export type ClassifierVisionConfig = { enabled?: boolean; max_images?: number };
@@ -133,6 +135,7 @@ export interface StoredComplexityRouterConfig {
   classifier_context_budget_chars?: unknown;
   classifier_context_per_turn_chars?: unknown;
   classifier_context_include_assistant_turns?: unknown;
+  classifier_caller_system_prompt?: unknown;
   classifier_fallback?: unknown;
   classification_mode?: unknown;
   tier_boundaries?: unknown;
@@ -188,6 +191,7 @@ export interface BuildComplexityRouterConfigParams {
   classifierContextBudgetChars: number | undefined;
   classifierContextPerTurnChars?: number;
   classifierContextIncludeAssistantTurns: boolean | undefined;
+  classifierCallerSystemPrompt?: ClassifierCallerSystemPrompt;
   classifierFallback: ClassifierFallback | undefined;
   classificationPrompt: string | undefined;
   classificationExamples: string | undefined;
@@ -276,6 +280,7 @@ export interface ComplexityRouterConfigPayload {
   classifier_context_budget_chars?: number;
   classifier_context_per_turn_chars?: number;
   classifier_context_include_assistant_turns?: boolean;
+  classifier_caller_system_prompt?: ClassifierCallerSystemPrompt;
   classifier_fallback?: ClassifierFallback;
   classification_prompt?: string;
   classification_examples?: string;
@@ -651,6 +656,7 @@ const classifierWireFields = (
     classifierContextBudgetChars,
     classifierContextPerTurnChars,
     classifierContextIncludeAssistantTurns,
+    classifierCallerSystemPrompt,
   }: Pick<
     BuildComplexityRouterConfigParams,
     | "classifierLlmConfig"
@@ -662,6 +668,7 @@ const classifierWireFields = (
     | "classifierContextBudgetChars"
     | "classifierContextPerTurnChars"
     | "classifierContextIncludeAssistantTurns"
+    | "classifierCallerSystemPrompt"
   >,
 ): Partial<ComplexityRouterConfigPayload> => {
   const supportsFallback = usesClassifierContext(effectiveType) && !isForecastClassifier(effectiveType);
@@ -694,6 +701,10 @@ const classifierWireFields = (
       classifierContextIncludeAssistantTurns !== undefined && {
         classifier_context_include_assistant_turns: classifierContextIncludeAssistantTurns,
       }),
+    ...(usesCallerSystemPrompt(effectiveType) &&
+      classifierCallerSystemPrompt !== undefined && {
+        classifier_caller_system_prompt: classifierCallerSystemPrompt,
+      }),
   };
 };
 
@@ -715,6 +726,7 @@ export const buildComplexityRouterConfig = ({
   classifierContextBudgetChars,
   classifierContextPerTurnChars,
   classifierContextIncludeAssistantTurns,
+  classifierCallerSystemPrompt,
   classifierFallback,
   classificationPrompt,
   classificationExamples,
@@ -793,6 +805,7 @@ export const buildComplexityRouterConfig = ({
     classifierContextBudgetChars,
     classifierContextPerTurnChars,
     classifierContextIncludeAssistantTurns,
+    classifierCallerSystemPrompt,
   };
   const effectiveType = effectiveClassifierType({ custom_tier_set: customTierSet, classifier_type: classifierType });
   const forecast = isForecastClassifier(effectiveType);
