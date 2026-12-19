@@ -11,6 +11,7 @@ from litellm.proxy.guardrails.role_rules import (
     guardrail_for_role,
     info_for_role,
     params_for_role,
+    patch_needs,
     shown_params,
 )
 from litellm.proxy.management.roles.authorize import Needs, NeedsPermissions, NeedsProxyAdmin
@@ -19,6 +20,7 @@ from litellm.types.guardrails import LitellmParams, SupportedGuardrailIntegratio
 
 ADMIN: Final = NeedsProxyAdmin()
 CREATE: Final = NeedsPermissions(frozenset({Permission.GUARDRAIL_CREATE}))
+UPDATE: Final = NeedsPermissions(frozenset({Permission.GUARDRAIL_UPDATE}))
 APPROVE: Final = NeedsPermissions(frozenset({Permission.GUARDRAIL_APPROVE}))
 FILTER: Final = {"guardrail": "litellm_content_filter", "mode": "pre_call"}
 RUNS_INSIDE: Final = {"hide-secrets", "litellm_content_filter", "tool_permission", "block_code_execution"}
@@ -62,6 +64,17 @@ def _create(params: object, **fields: object) -> Needs:
     return create_needs({"guardrail_name": "g", "litellm_params": params, **fields})
 
 
+def _patch(
+    sent: dict[str, object],
+    *,
+    stored: str = "bedrock",
+    status: object = "active",
+    info: object = None,
+    renames: bool = False,
+) -> Needs:
+    return patch_needs(sent, info, {"guardrail": stored}, status, renames=renames)
+
+
 def test_only_guardrails_that_run_inside_the_gateway_can_be_created() -> None:
     allowed: Final = {
         each.value
@@ -74,9 +87,16 @@ def test_only_guardrails_that_run_inside_the_gateway_can_be_created() -> None:
     assert _create(None) == ADMIN
 
 
+def test_a_role_sets_exactly_these_settings() -> None:
+    names: Final = LitellmParams.model_fields.keys() | ROLE_MAY_SET
+    assert {name for name in names if _patch({name: None}) == UPDATE} == ROLE_MAY_SET
+    assert {name for name in names - {"guardrail"} if _create({**FILTER, name: []}) == CREATE} == ROLE_MAY_SET
+
+
 def test_settings_left_empty_by_the_form_do_not_count_on_create() -> None:
     assert _create(LitellmParams(**FILTER, api_base=None)) == CREATE
     assert _create({**FILTER, "api_base": None}) == CREATE
+    assert _patch({"api_base": None}) == ADMIN
 
 
 @given(
@@ -85,12 +105,14 @@ def test_settings_left_empty_by_the_form_do_not_count_on_create() -> None:
 )
 def test_a_setting_never_reads_the_gateways_environment(name: str, wrap: object) -> None:
     value: Final = wrap("os.environ/DATABASE_URL")
+    assert _patch({name: value}) == ADMIN
     assert _create({**FILTER, name: value}) == ADMIN
 
 
 def test_the_environment_is_not_read_through_the_info_either() -> None:
     info: Final = {"description": "os.environ/DATABASE_URL"}
     assert _create(FILTER, guardrail_info=info) == ADMIN
+    assert _patch({"default_on": True}, info=info) == ADMIN
 
 
 @pytest.mark.parametrize("extra", ["category_file", "a_key_from_a_newer_release"])
@@ -98,11 +120,27 @@ def test_a_category_names_no_file(extra: str) -> None:
     plain: Final = {"category": "bias", "enabled": True, "action": "BLOCK", "severity_threshold": "high"}
     assert _create({**FILTER, "categories": [plain]}) == CREATE
     assert _create({**FILTER, "categories": [{**plain, extra: "/etc/passwd"}]}) == ADMIN
+    assert _patch({"categories": ["/etc/passwd"]}) == ADMIN
 
 
 def test_a_field_outside_the_settings_needs_an_admin() -> None:
     assert _create(FILTER, guardrail_info={"description": "d"}) == CREATE
     assert _create(FILTER, guardrail_id="chosen") == ADMIN
+
+
+@pytest.mark.parametrize(
+    "status, needs", [("active", UPDATE), (None, UPDATE), ("pending_review", ADMIN), ("rejected", ADMIN)]
+)
+def test_only_a_guardrail_in_use_can_be_patched(status: object, needs: Needs) -> None:
+    assert _patch({"default_on": False}, status=status) == needs
+
+
+def test_a_role_never_renames_a_guardrail() -> None:
+    assert (_patch({"default_on": True}), _patch({"default_on": True}, renames=True)) == (UPDATE, ADMIN)
+
+
+def test_an_operators_own_class_is_patched_only_by_an_admin() -> None:
+    assert _patch({"default_on": False}, stored="my_module.Guardrail") == ADMIN
 
 
 REMOTE: Final = {"guardrail": "generic_guardrail_api", "api_base": "https://guard.example.com"}

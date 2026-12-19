@@ -63,6 +63,7 @@ OPENED: Final = {
     "POST /guardrails/apply_guardrail": {"guardrail.test"},
     "POST /apply_guardrail": {"guardrail.test"},
     "POST /guardrails": {"guardrail.create"},
+    "PATCH /guardrails/{guardrail_id}": {"guardrail.update"},
     "DELETE /guardrails/{guardrail_id}": {"guardrail.delete"},
     "POST /guardrails/submissions/{guardrail_id}/approve": {"guardrail.approve"},
     "POST /guardrails/submissions/{guardrail_id}/reject": {"guardrail.approve"},
@@ -85,6 +86,7 @@ def test_permissions_that_can_reach_beyond_their_name_are_marked_trusted() -> No
         "mcp.toolset.write",
         "guardrail.test",
         "guardrail.create",
+        "guardrail.update",
     }
 
 

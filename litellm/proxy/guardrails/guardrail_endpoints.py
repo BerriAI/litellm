@@ -47,6 +47,7 @@ from litellm.proxy.guardrails.guardrail_hooks.custom_code.sandbox import (
     compile_sandboxed,
 )
 from litellm.proxy.guardrails.guardrail_registry import (
+    GuardrailChangedMeanwhileError,
     GuardrailRegistry,
     MountedGuardrailError,
     configured_event_hooks,
@@ -69,6 +70,7 @@ from litellm.proxy.guardrails.role_rules import (
     guardrail_for_role,
     info_for_role,
     params_for_role,
+    patch_needs,
     shown_params,
 )
 from litellm.proxy.guardrails.usage_endpoints import router as guardrails_usage_router
@@ -561,6 +563,7 @@ async def _save_admin_guardrail(
     *,
     guardrail_id: str | None = None,
     preserve_activation: bool = False,
+    expected_updated_at: object = None,
 ) -> Guardrail:
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
 
@@ -582,6 +585,7 @@ async def _save_admin_guardrail(
             prisma_client=prisma_client,
             activated_mounted_class=activation,
             preserve_activation=mounted is not None and preserve_activation,
+            expected_updated_at=expected_updated_at,
         )
     )
     saved_id: Final = _as_str_object_mapping(saved).get("guardrail_id")
@@ -1490,6 +1494,7 @@ async def patch_guardrail(
     guardrail_id: str,
     request: PatchGuardrailRequest,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    roles: RolesOfCaller = NO_ROLES,
 ):
     """
     Partially update an existing guardrail
@@ -1539,25 +1544,36 @@ async def patch_guardrail(
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
     from litellm.proxy.proxy_server import prisma_client
 
-    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
-        raise HTTPException(
-            status_code=403,
-            detail="Admin access required to manage guardrails",
-        )
+    await _require_for_guardrails(user_api_key_dict, roles, _needs(Permission.GUARDRAIL_UPDATE))
 
     if prisma_client is None:
         raise HTTPException(status_code=500, detail="Prisma client not initialized")
 
     _reject_encrypted_litellm_params(request.litellm_params)
+    # A role may not touch the address or credentials, so its save must not put back older ones.
+    by_role: Final = user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
 
     try:
         # Check if guardrail exists and get current data
         existing_guardrail: Final = await GUARDRAIL_REGISTRY.get_guardrail_by_id_from_db(
-            guardrail_id=guardrail_id, prisma_client=prisma_client
+            guardrail_id=guardrail_id, prisma_client=prisma_client, use_writer=by_role
         )
 
         if existing_guardrail is None:
             raise HTTPException(status_code=404, detail=f"Guardrail with ID {guardrail_id} not found")
+
+        stored_fields: Final = _as_str_object_mapping(existing_guardrail)
+        await _require_for_guardrails(
+            user_api_key_dict,
+            roles,
+            patch_needs(
+                as_fields(request.litellm_params),
+                request.guardrail_info,
+                as_fields(stored_fields.get("litellm_params")),
+                stored_fields.get("status"),
+                renames=request.guardrail_name not in (None, stored_fields.get("guardrail_name")),
+            ),
+        )
 
         # Create updated guardrail object
         guardrail_name = (
@@ -1583,7 +1599,8 @@ async def patch_guardrail(
         except ValidationError as validation_error:
             raise HTTPException(
                 status_code=422,
-                detail=f"Invalid guardrail configuration, update rejected: {validation_error}",
+                detail="Invalid guardrail configuration, update rejected: "
+                f"{_rejection(validation_error, user_api_key_dict)}",
             ) from validation_error
         mode_lacks_logging_only: Final = GuardrailEventHooks.logging_only.value not in configured_event_hooks(
             parsed_litellm_params.mode
@@ -1613,8 +1630,10 @@ async def patch_guardrail(
         )
 
         # Update guardrail_info if provided
+        # A role is not shown every key, so its save keeps the ones it does not name.
+        kept_info: Final = as_fields(stored_fields.get("guardrail_info") if by_role else None)
         guardrail_info: Final = (
-            request.guardrail_info
+            {**kept_info, **request.guardrail_info}
             if request.guardrail_info is not None
             else existing_guardrail.get("guardrail_info", {})
         )
@@ -1633,6 +1652,7 @@ async def patch_guardrail(
                 guardrail=guardrail,
                 prisma_client=prisma_client,
                 preserve_activation=not requested_litellm_params,
+                expected_updated_at=stored_fields.get("updated_at") if by_role else None,
             )
         )
 
@@ -1664,10 +1684,12 @@ async def patch_guardrail(
                 guardrail_id=guardrail_id,
                 guardrail=existing_guardrail,
                 prisma_client=prisma_client,
+                expected_updated_at=result.get("updated_at") if by_role else None,
             )
             raise HTTPException(
                 status_code=422,
-                detail=f"Invalid guardrail configuration, update rejected: {update_error}",
+                detail="Invalid guardrail configuration, update rejected: "
+                f"{_rejection(update_error, user_api_key_dict)}",
             ) from update_error
         except Exception as update_error:
             verbose_proxy_logger.warning(
@@ -1684,14 +1706,18 @@ async def patch_guardrail(
             before=existing_guardrail,
             after=result,
         )
-        return result
+        return _written_guardrail(result, user_api_key_dict)
+    except GuardrailChangedMeanwhileError as exc:
+        raise HTTPException(
+            status_code=409, detail="This guardrail changed while you were editing it. Reload it and try again."
+        ) from exc
     except MountedGuardrailError as exc:
         raise HTTPException(status_code=422, detail=f"Invalid guardrail configuration, update rejected: {exc}") from exc
     except HTTPException as e:
         raise e
     except Exception as e:
         verbose_proxy_logger.exception("Error updating guardrail: %s", e)
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=_rejection(e, user_api_key_dict))
 
 
 @router.get(

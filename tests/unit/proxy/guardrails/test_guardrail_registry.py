@@ -1,5 +1,6 @@
 import json
 from collections.abc import Iterable, Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import ClassVar, Final
 from unittest.mock import AsyncMock, MagicMock
@@ -1955,6 +1956,29 @@ async def test_update_guardrail_in_db_encrypts_and_returns_decrypted_row(monkeyp
 
     assert _stored_params(prisma_client.db.litellm_guardrailstable.update)["api_key"].startswith(_ENCRYPTED_PREFIX)
     assert result["litellm_params"]["api_key"] == "rotated-key"
+
+
+@pytest.mark.asyncio
+async def test_a_conditional_update_answers_with_the_version_it_saved_not_a_later_one() -> None:
+    params: Final = {"guardrail": "litellm_content_filter", "mode": "pre_call"}
+    read_at, saved_later = (datetime(year, 1, 1, tzinfo=timezone.utc) for year in (2020, 2100))
+    prisma_client: Final = MagicMock()
+    table: Final = prisma_client.writer_db.litellm_guardrailstable
+    table.update_many = AsyncMock(return_value=1)
+    table.find_unique = AsyncMock(
+        return_value=_Row(guardrail_id="g-1", guardrail_name="g", litellm_params=params, updated_at=saved_later)
+    )
+
+    result: Final = await GuardrailRegistry().update_guardrail_in_db(
+        guardrail_id="g-1",
+        guardrail=Guardrail(guardrail_name="g", litellm_params=params),
+        prisma_client=prisma_client,
+        expected_updated_at=read_at,
+    )
+
+    written: Final = table.update_many.call_args.kwargs
+    assert written["where"] == {"guardrail_id": "g-1", "updated_at": read_at}
+    assert result["updated_at"] == written["data"]["updated_at"]
 
 
 def test_encrypt_guardrail_litellm_params_does_not_double_encrypt(monkeypatch):

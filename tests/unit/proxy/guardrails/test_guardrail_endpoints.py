@@ -1497,6 +1497,7 @@ async def test_update_guardrail_endpoint(
             prisma_client=mocker.ANY,
             activated_mounted_class=None,
             preserve_activation=False,
+            expected_updated_at=None,
         )
 
         mock_in_memory_handler.sync_guardrail_from_db.assert_called_once_with(

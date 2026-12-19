@@ -103,6 +103,23 @@ def create_needs(guardrail: Mapping[str, object]) -> Needs:
     return NeedsPermissions(frozenset({Permission.GUARDRAIL_CREATE})) if allowed else NeedsProxyAdmin()
 
 
+def patch_needs(
+    sent_params: Mapping[str, object], sent_info: object, stored: Mapping[str, object], status: object, *, renames: bool
+) -> Needs:
+    """``stored`` is the guardrail's saved settings. A custom class is the operator's code, so it stays theirs.
+
+    Keys and teams select a guardrail by name, so a new name would switch it off for them without an error.
+    """
+    allowed: Final = (
+        not renames
+        and status in (None, "active")
+        and stored.get("guardrail") in _BUILT_IN
+        and _only_behavior(sent_params, _BEHAVIOR)
+        and not _names_a_gateway_variable(sent_info)
+    )
+    return NeedsPermissions(frozenset({Permission.GUARDRAIL_UPDATE})) if allowed else NeedsProxyAdmin()
+
+
 def decide_needs(
     params: Mapping[str, object], submitted_by: object, caller_id: str | None, *, approving: bool
 ) -> Needs:

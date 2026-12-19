@@ -63,6 +63,25 @@ def test_creating_anything_that_leaves_the_gateway_needs_a_proxy_admin(
     assert status == 403, body
 
 
+def test_a_patch_changes_behavior_but_never_an_address(scenario: Scenario) -> None:
+    guardrail_id: Final = _existing(scenario)
+    editor: Final = holder(scenario, "guardrail.update")
+    path: Final = f"/guardrails/{guardrail_id}"
+
+    changed: Final = scenario.gateway.request("PATCH", path, {"litellm_params": {"default_on": True}}, key=editor.key)
+    assert changed.status_code == 200, changed.text
+    before: Final = read_rows(STORED, (guardrail_id,))
+    assert before[0]["litellm_params"]["default_on"] is True
+    refusals: Final = [
+        scenario.gateway.request("PATCH", path, {"litellm_params": params}, key=editor.key).status_code
+        for params in ({"api_base": OUTSIDE}, {"default_on": False, "blocked_words_file": "/etc/passwd"})
+    ]
+    assert refusals == [403, 403]
+    assert read_rows(STORED, (guardrail_id,)) == before
+    replaced: Final = {"guardrail": {"guardrail_name": unique("guard"), "litellm_params": _local()}}
+    assert scenario.gateway.request("PUT", path, replaced, key=editor.key).status_code in (401, 403)
+
+
 def test_a_reader_sees_every_guardrail_without_its_settings(scenario: Scenario) -> None:
     secret: Final = uuid.uuid4().hex
     guardrail_id: Final = _existing(scenario, violation_message_template=secret)
@@ -192,6 +211,13 @@ def test_a_reviewer_sees_the_address_and_decides_only_others_submissions(scenari
         scenario.gateway.request("POST", f"/guardrails/submissions/{own}/approve", key=in_person(insider)).status_code
         == 403
     )
+    patched: Final = scenario.gateway.request(
+        "PATCH",
+        f"/guardrails/{own}",
+        {"litellm_params": {"default_on": True}},
+        key=holder(scenario, "guardrail.update").key,
+    )
+    assert patched.status_code == 403, patched.text
 
     assert scenario.gateway.request("POST", f"{path}/reject", key=reviewer.key).status_code == 200
     assert read_rows(STORED, (submitted,))[0]["status"] == "rejected"
@@ -219,3 +245,60 @@ def test_one_reviewer_puts_a_submission_in_use_and_the_other_is_told(scenario: S
     assert read_rows(STORED, (submitted,))[0]["status"] == "active"
     decided: Final = scenario.gateway.request("GET", path, key=reviewers[0].key)
     assert decided.json()["litellm_params"]["api_base"] == "[hidden]", decided.text
+
+
+def test_a_role_edit_keeps_the_name_and_the_details_it_is_not_shown(scenario: Scenario) -> None:
+    guardrail_id: Final = _existing(scenario)
+    path: Final = f"/guardrails/{guardrail_id}"
+    details: Final = {"description": "old words", "owner": "payments", "ticket": "T-1"}
+    assert scenario.gateway.request("PATCH", path, {"guardrail_info": details}).status_code == 200
+    editor: Final = holder(scenario, "guardrail.update")
+
+    assert scenario.gateway.request("PATCH", path, {"guardrail_name": unique()}, key=editor.key).status_code == 403
+    edited: Final = scenario.gateway.request(
+        "PATCH", path, {"guardrail_info": {"description": "new words"}}, key=editor.key
+    )
+    assert edited.status_code == 200, edited.text
+    stored: Final = read_rows(
+        'SELECT guardrail_info FROM "LiteLLM_GuardrailsTable" WHERE guardrail_id = %s', (guardrail_id,)
+    )
+    assert stored[0]["guardrail_info"] == {**details, "description": "new words"}
+
+
+def test_a_role_edit_that_cannot_run_leaves_the_stored_settings_as_they_were(scenario: Scenario) -> None:
+    guardrail_id: Final = _existing(scenario)
+    before: Final = read_rows(STORED, (guardrail_id,))
+    editor: Final = holder(scenario, "guardrail.update")
+    refused: Final = scenario.gateway.request(
+        "PATCH",
+        f"/guardrails/{guardrail_id}",
+        {"litellm_params": {"patterns": [{"pattern_type": "prebuilt", "pattern_name": "nope", "action": "BLOCK"}]}},
+        key=editor.key,
+    )
+    assert refused.status_code == 422, refused.text
+    assert read_rows(STORED, (guardrail_id,)) == before
+
+
+def test_a_role_edit_never_restores_settings_an_admin_just_replaced(scenario: Scenario) -> None:
+    guardrail_id: Final = _existing(scenario, violation_message_template="old")
+    editor: Final = holder(scenario, "guardrail.update")
+    path: Final = f"/guardrails/{guardrail_id}"
+
+    def blocked() -> int:
+        return waiting_on("LiteLLM_GuardrailsTable")
+
+    def patch(params: dict[str, object], key: str | None = None) -> int:
+        return scenario.gateway.request("PATCH", path, {"litellm_params": params}, key=key).status_code
+
+    with ThreadPoolExecutor(2) as together, psycopg.connect(os.environ["DATABASE_URL"]) as holds_the_row:
+        holds_the_row.execute(
+            'SELECT 1 FROM "LiteLLM_GuardrailsTable" WHERE guardrail_id = %s FOR UPDATE', (guardrail_id,)
+        )
+        admin: Final = together.submit(patch, {"violation_message_template": "new"})
+        eventually(blocked, lambda count: count == 1)
+        role: Final = together.submit(patch, {"default_on": True}, editor.key)
+        eventually(blocked, lambda count: count == 2)
+        holds_the_row.rollback()
+        assert (admin.result(), role.result()) == (200, 409)
+    stored: Final = read_rows(STORED, (guardrail_id,))[0]["litellm_params"]
+    assert stored["violation_message_template"] == "new"

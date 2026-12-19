@@ -27,6 +27,7 @@ class Permission(str, Enum):
     GUARDRAIL_READ = "guardrail.read"
     GUARDRAIL_TEST = "guardrail.test"
     GUARDRAIL_CREATE = "guardrail.create"
+    GUARDRAIL_UPDATE = "guardrail.update"
     GUARDRAIL_DELETE = "guardrail.delete"
     GUARDRAIL_APPROVE = "guardrail.approve"
 
@@ -68,6 +69,7 @@ PERMISSIONS: Final[Mapping[Permission, PermissionInfo]] = MappingProxyType(
         Permission.GUARDRAIL_READ: PermissionInfo("See every guardrail and submission, without settings"),
         Permission.GUARDRAIL_TEST: PermissionInfo("Run any guardrail, or sandboxed guardrail code", trusted=True),
         Permission.GUARDRAIL_CREATE: PermissionInfo("Add guardrails that run inside the gateway", trusted=True),
+        Permission.GUARDRAIL_UPDATE: PermissionInfo("Change when a guardrail runs and what it blocks", trusted=True),
         Permission.GUARDRAIL_DELETE: PermissionInfo("Delete a guardrail"),
         Permission.GUARDRAIL_APPROVE: PermissionInfo("Approve or reject a guardrail someone else submitted"),
     }
@@ -154,6 +156,7 @@ _ROUTES: Final[Mapping[tuple[str, str], frozenset[Permission]]] = MappingProxyTy
         ("POST", "/guardrails/apply_guardrail"): frozenset({Permission.GUARDRAIL_TEST}),
         ("POST", "/apply_guardrail"): frozenset({Permission.GUARDRAIL_TEST}),
         ("POST", "/guardrails"): frozenset({Permission.GUARDRAIL_CREATE}),
+        ("PATCH", "/guardrails/{guardrail_id}"): frozenset({Permission.GUARDRAIL_UPDATE}),
         ("DELETE", "/guardrails/{guardrail_id}"): frozenset({Permission.GUARDRAIL_DELETE}),
         ("POST", "/guardrails/submissions/{guardrail_id}/approve"): frozenset({Permission.GUARDRAIL_APPROVE}),
         ("POST", "/guardrails/submissions/{guardrail_id}/reject"): frozenset({Permission.GUARDRAIL_APPROVE}),

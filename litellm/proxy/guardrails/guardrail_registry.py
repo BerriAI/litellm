@@ -135,9 +135,15 @@ class _GuardrailRowLike(Protocol):
     def __iter__(self) -> Iterator[tuple[str, object]]: ...
 
 
-def _guardrail_table(prisma_client: PrismaClient) -> "TableActions[prisma_models.LiteLLM_GuardrailsTable]":
+def _guardrail_table(
+    prisma_client: PrismaClient, *, use_writer: bool = False
+) -> "TableActions[prisma_models.LiteLLM_GuardrailsTable]":
     """Typed view of the guardrails table actions exposed by the Prisma repository."""
-    return GuardrailsRepository(prisma_client).table
+    return GuardrailsRepository(prisma_client, use_writer=use_writer).table
+
+
+class GuardrailChangedMeanwhileError(Exception):
+    """Someone else saved this guardrail after it was read, so writing the whole row would undo their change."""
 
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
@@ -602,9 +608,13 @@ class GuardrailRegistry:
         *,
         activated_mounted_class: str | None = None,
         preserve_activation: bool = False,
+        expected_updated_at: object = None,
     ):
         """
         Update a guardrail in the database
+
+        With ``expected_updated_at``, only while the stored row is still the one that was read then. The answer
+        carries the ``updated_at`` saved here, so undoing this save never matches a later one.
         """
         activation: Final = activated_mounted_class or _activation(guardrail)
         try:
@@ -619,20 +629,32 @@ class GuardrailRegistry:
             guardrail_info: Final[str] = safe_dumps(guardrail.get("guardrail_info", {}))
 
             # Update in DB
-            updated_guardrail: Final[_GuardrailRowLike | None] = await _guardrail_table(prisma_client).update(
-                where={"guardrail_id": guardrail_id},
-                data={
-                    "guardrail_name": guardrail_name,
-                    **({} if preserve_activation else {"activated_mounted_class": activation}),
-                    "litellm_params": litellm_params,
-                    "guardrail_info": guardrail_info,
-                    "updated_at": datetime.now(timezone.utc),
-                },
+            data: Final[Mapping[str, object]] = {
+                "guardrail_name": guardrail_name,
+                **({} if preserve_activation else {"activated_mounted_class": activation}),
+                "litellm_params": litellm_params,
+                "guardrail_info": guardrail_info,
+                "updated_at": datetime.now(timezone.utc),
+            }
+            where: Final = {"guardrail_id": guardrail_id}
+            table: Final = _guardrail_table(prisma_client, use_writer=expected_updated_at is not None)
+            if expected_updated_at is not None and not await table.update_many(
+                where={**where, "updated_at": expected_updated_at}, data=data
+            ):
+                raise GuardrailChangedMeanwhileError
+            updated_guardrail: Final[_GuardrailRowLike | None] = (
+                await table.update(where=where, data=data)
+                if expected_updated_at is None
+                else await table.find_unique(where=where)
             )
             if updated_guardrail is None:
                 raise ValueError(f"Guardrail not found, passed guardrail_id={guardrail_id}")
 
-            return guardrail_from_db_row(updated_guardrail)
+            if expected_updated_at is None:
+                return guardrail_from_db_row(updated_guardrail)
+            return guardrail_from_db_row({**dict(updated_guardrail), "updated_at": data["updated_at"]}.items())
+        except GuardrailChangedMeanwhileError:
+            raise
         except Exception as e:
             raise Exception(f"Error updating guardrail in DB: {e}")
 
@@ -658,12 +680,16 @@ class GuardrailRegistry:
         except Exception as e:
             raise Exception(f"Error getting guardrails from DB: {e}")
 
-    async def get_guardrail_by_id_from_db(self, guardrail_id: str, prisma_client: PrismaClient) -> Guardrail | None:
+    async def get_guardrail_by_id_from_db(
+        self, guardrail_id: str, prisma_client: PrismaClient, *, use_writer: bool = False
+    ) -> Guardrail | None:
         """
         Get a guardrail by its ID from the database
         """
         try:
-            guardrail: Final = await _guardrail_table(prisma_client).find_unique(where={"guardrail_id": guardrail_id})
+            guardrail: Final = await _guardrail_table(prisma_client, use_writer=use_writer).find_unique(
+                where={"guardrail_id": guardrail_id}
+            )
 
             if not guardrail:
                 return None
