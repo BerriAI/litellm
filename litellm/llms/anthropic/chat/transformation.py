@@ -169,6 +169,7 @@ from ..common_utils import (
     requires_native_compaction_beta,
     stop_reason_provider_specific_fields,
     strip_advisor_blocks_from_messages,
+    tool_requests_strict,
     tool_search_result_renamed,
     tools_marked_for_a_tool_config_point,
     validated_object_mapping,
@@ -899,6 +900,31 @@ def tools_without_unsupported_tool_search(
     return [_without_deferral(tool) for tool in tools if not _is_openai_tool_search_tool(tool)]
 
 
+def _anthropic_custom_tool(
+    *, name: str, input_schema: AnthropicInputSchema, eager_input_streaming: bool | None, strict: bool
+) -> AnthropicMessagesTool:
+    # `strict` and `eager_input_streaming` are ReadOnly, so each one is set when the tool is built and only when used.
+    if eager_input_streaming is None:
+        return (
+            AnthropicMessagesTool(name=name, input_schema=input_schema, type="custom", strict=True)
+            if strict
+            else AnthropicMessagesTool(name=name, input_schema=input_schema, type="custom")
+        )
+    return (
+        AnthropicMessagesTool(
+            name=name,
+            input_schema=input_schema,
+            type="custom",
+            eager_input_streaming=eager_input_streaming,
+            strict=True,
+        )
+        if strict
+        else AnthropicMessagesTool(
+            name=name, input_schema=input_schema, type="custom", eager_input_streaming=eager_input_streaming
+        )
+    )
+
+
 def mapped_max_output_tokens(cost_map_key: str) -> int | None:
     row: Final = object_mapping(litellm.model_cost.get(cost_map_key)) or {}  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # cost map rows are untyped JSON
     match row.get("max_output_tokens"):
@@ -913,6 +939,78 @@ def _own_max_output_tokens(model: str) -> int | None:
         return get_max_tokens(model)
     except Exception:
         return None
+
+
+# Anthropic's request-wide limits for strict tool use. They are counted across every
+# strict tool plus the native structured-output schema (measured against the API in #51230).
+_MAX_STRICT_TOOLS: Final = 20
+_MAX_STRICT_OPTIONAL_PARAMETERS: Final = 24
+_MAX_STRICT_UNION_PARAMETERS: Final = 16
+
+
+def _strict_schema_parameter_counts(schema: object) -> tuple[int, int]:
+    """Count (optional, union-typed) parameters in a JSON schema, including nested objects."""
+    if not isinstance(schema, Mapping):
+        return 0, 0
+    optional = 0
+    union = 0
+    properties = schema.get("properties")
+    if isinstance(properties, Mapping):
+        required = schema.get("required")
+        required_names: Final = set(required) if isinstance(required, list) else set()
+        for name, prop in properties.items():
+            if name not in required_names:
+                optional += 1
+            if isinstance(prop, Mapping) and ("anyOf" in prop or isinstance(prop.get("type"), list)):
+                union += 1
+            nested_optional, nested_union = _strict_schema_parameter_counts(prop)
+            optional += nested_optional
+            union += nested_union
+    any_of = schema.get("anyOf")
+    nested_schemas: Final = [schema.get("items"), *(any_of if isinstance(any_of, list) else [])]
+    for nested in nested_schemas:
+        nested_optional, nested_union = _strict_schema_parameter_counts(nested)
+        optional += nested_optional
+        union += nested_union
+    return optional, union
+
+
+def _tools_within_strict_request_limits(
+    tools: list[AllAnthropicToolsValues], output_format: object
+) -> list[AllAnthropicToolsValues]:
+    """Drop ``strict`` from every tool when the request as a whole is over Anthropic's strict limits."""
+    strict_schemas: Final = [
+        tool.get("input_schema") for tool in tools if isinstance(tool, Mapping) and tool.get("strict") is True
+    ]
+    if not strict_schemas:
+        return tools
+    output_schema: Final = output_format.get("schema") if isinstance(output_format, Mapping) else None
+    counts: Final = [_strict_schema_parameter_counts(schema) for schema in (*strict_schemas, output_schema)]
+    optional_total: Final = sum(optional for optional, _ in counts)
+    union_total: Final = sum(union for _, union in counts)
+    if (
+        len(strict_schemas) <= _MAX_STRICT_TOOLS
+        and optional_total <= _MAX_STRICT_OPTIONAL_PARAMETERS
+        and union_total <= _MAX_STRICT_UNION_PARAMETERS
+    ):
+        return tools
+    litellm.verbose_logger.warning(
+        "litellm dropped `strict` from all %d strict tools because the request is over Anthropic's strict limits "
+        "(%d/%d strict tools, %d/%d optional parameters, %d/%d union-typed parameters, structured output included)",
+        len(strict_schemas),
+        len(strict_schemas),
+        _MAX_STRICT_TOOLS,
+        optional_total,
+        _MAX_STRICT_OPTIONAL_PARAMETERS,
+        union_total,
+        _MAX_STRICT_UNION_PARAMETERS,
+    )
+    return [
+        cast(AllAnthropicToolsValues, {key: value for key, value in tool.items() if key != "strict"})
+        if isinstance(tool, Mapping) and tool.get("strict") is True
+        else tool
+        for tool in tools
+    ]
 
 
 class AnthropicConfig(AnthropicModelInfo, BaseConfig):
@@ -1445,6 +1543,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
     def _map_tool_helper(
         self,
         tool: ChatCompletionToolParam,
+        supports_strict_tools: bool = False,
     ) -> tuple[AllAnthropicToolsValues | None, AnthropicMcpServerTool | None]:
         returned_tool: AllAnthropicToolsValues | None = None
         mcp_server: AnthropicMcpServerTool | None = None
@@ -1461,19 +1560,26 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             input_anthropic_schema: Final = sanitize_input_schema_for_anthropic(_input_schema)
 
             _eager_input_streaming: Final = eager_input_streaming_flag(tool)
-            _tool: Final = (
-                AnthropicMessagesTool(
-                    name=tool["function"]["name"],
-                    input_schema=input_anthropic_schema,
-                    type="custom",
+            _strict_requested: Final = tool_requests_strict(tool)
+            _strict_input_schema: Final = (
+                self.strict_tool_input_schema(input_anthropic_schema)
+                if _strict_requested and supports_strict_tools
+                else None
+            )
+            if _strict_requested and _strict_input_schema is None:
+                litellm.verbose_logger.warning(
+                    "litellm dropped `strict` from tool %s because %s, so its input schema is not enforced by the "
+                    "provider.",
+                    tool["function"]["name"],
+                    "Anthropic cannot enforce this input schema in strict mode"
+                    if supports_strict_tools
+                    else "the model does not support Anthropic strict tool use",
                 )
-                if _eager_input_streaming is None
-                else AnthropicMessagesTool(
-                    name=tool["function"]["name"],
-                    input_schema=input_anthropic_schema,
-                    type="custom",
-                    eager_input_streaming=_eager_input_streaming,
-                )
+            _tool: Final = _anthropic_custom_tool(
+                name=tool["function"]["name"],
+                input_schema=input_anthropic_schema if _strict_input_schema is None else _strict_input_schema,
+                eager_input_streaming=_eager_input_streaming,
+                strict=_strict_input_schema is not None,
             )
 
             _description: Final = tool["function"].get("description")
@@ -1734,6 +1840,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
     def _map_tools(
         self,
         tools: list,
+        supports_strict_tools: bool = False,
     ) -> tuple[list[AllAnthropicToolsValues], list[AnthropicMcpServerTool]]:
         anthropic_tools: Final[list[AllAnthropicToolsValues]] = []
         mcp_servers: Final[list[AnthropicMcpServerTool]] = []
@@ -1755,13 +1862,15 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                                 "function": {k: v for k, v in nested.items() if k != "type"},
                             },
                         )
-                        nested_tool, nested_mcp = self._map_tool_helper(wrapped)
+                        nested_tool, nested_mcp = self._map_tool_helper(wrapped, supports_strict_tools)
                         if nested_tool is not None:
                             anthropic_tools.append(nested_tool)
                         if nested_mcp is not None:
                             mcp_servers.append(nested_mcp)
                     elif "function" in nested:
-                        nested_tool, nested_mcp = self._map_tool_helper(cast(ChatCompletionToolParam, nested))
+                        nested_tool, nested_mcp = self._map_tool_helper(
+                            cast(ChatCompletionToolParam, nested), supports_strict_tools
+                        )
                         if nested_tool is not None:
                             anthropic_tools.append(nested_tool)
                         if nested_mcp is not None:
@@ -1769,7 +1878,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             elif "input_schema" in tool:  # assume in anthropic format
                 anthropic_tools.append(tool)
             else:  # assume openai tool call
-                new_tool, mcp_server_tool = self._map_tool_helper(tool)
+                new_tool, mcp_server_tool = self._map_tool_helper(tool, supports_strict_tools)
 
                 if new_tool is not None:
                     anthropic_tools.append(new_tool)
@@ -2192,6 +2301,15 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
     def native_output_format_schema(self, json_schema: Mapping[str, object]) -> Mapping[str, object] | None:
         return self.filter_anthropic_output_schema(dict(defs_unpacked(json_schema)))
 
+    def strict_tool_input_schema(self, input_schema: AnthropicInputSchema) -> AnthropicInputSchema | None:
+        """The input schema to send with ``strict: true``, or None when Anthropic cannot enforce it.
+
+        Strict tool use compiles the schema into the same grammar as native structured output, so it gets the same
+        ``$defs`` inlining, keyword filtering and ``additionalProperties: false`` normalization, and the same limits.
+        """
+        native_schema: Final = self.native_output_schema(defs_unpacked(input_schema))
+        return sanitize_input_schema_for_anthropic(dict(native_schema)) if native_schema is not None else None
+
     def map_response_format_to_anthropic_output_format(self, value: dict | None) -> AnthropicOutputSchema | None:
         json_schema: Final = self._extract_json_schema_from_response_format(value)
         if json_schema is None:
@@ -2215,7 +2333,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         When using tools in this way: - https://docs.anthropic.com/en/docs/build-with-claude/tool-use#json-mode
         - You usually want to provide a single tool
         - You should set tool_choice (see Forcing tool use) to instruct the model to explicitly use that tool
-        - Remember that the model will pass the input to the tool, so the name of the tool and description should be from the model’s perspective.
+        - Remember that the model will pass the input to the tool, so the name of the tool and description should be from the modelâ€™s perspective.
         """
 
         _tool: Final = self._create_json_tool_call_for_response_format(
@@ -2350,7 +2468,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 optional_params["max_tokens"] = value if isinstance(value, int) else max(1, int(round(value)))
             elif param == "tools":
                 anthropic_tools, mcp_servers = self._map_tools(
-                    list(self._tools_with_openai_tool_search_mapped(tools=value, model=model, drop_params=drop_params))
+                    list(self._tools_with_openai_tool_search_mapped(tools=value, model=model, drop_params=drop_params)),
+                    supports_strict_tools=self.uses_native_structured_output(model),
                 )
                 optional_params = self._add_tools_to_optional_params(
                     optional_params=optional_params, tools=anthropic_tools
@@ -2457,7 +2576,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 # "summary": "concise"}). The Responses->Chat parser keeps the
                 # full dict when `summary` is set (see #25359), so a dict here
                 # is the standard shape Otto/OpenAI-Responses-Bridge callers
-                # send. Coerce to the effort string before mapping — same
+                # send. Coerce to the effort string before mapping â€” same
                 # shape-tolerance the GPT-5 path already implements in
                 # `_normalize_reasoning_effort_for_chat_completion`.
                 effort_value = _requested_effort(requested_params[param])
@@ -2538,6 +2657,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             non_default_params=request_params, optional_params=optional_params
         )
 
+        if "tools" in optional_params:
+            optional_params["tools"] = _tools_within_strict_request_limits(
+                optional_params["tools"], optional_params.get("output_format")
+            )
         return optional_params
 
     def _create_json_tool_call_for_response_format(

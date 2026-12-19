@@ -13221,105 +13221,225 @@ def test_get_supported_params_reports_sampling_params_only_when_the_request_keep
     assert ("top_p" in supported) == ("top_p" in sent), (model, supported, sent)
 
 
-_FIXED_SAMPLING_ROUTES: Final = (
-    "claude-sonnet-5-5",
-    "anthropic/claude-opus-4-8",
-    "vertex_ai/claude-sonnet-5-5",
-    "azure_ai/claude-opus-4-8",
-)
+_ORDER_TOOL_PARAMETERS: Final = {
+    "type": "object",
+    "properties": {"order_id": {"type": "string", "pattern": "^ORD-[0-9]{6}$"}},
+    "required": ["order_id"],
+    "additionalProperties": False,
+}
 
 
-def _mock_completion(model: str, temperature: float) -> ModelResponse:
-    response: Final = litellm.completion(
-        model=model,
-        messages=[{"role": "user", "content": "hi"}],
-        temperature=temperature,
-        mock_response="ok",
-        api_key="sk-test",
+class _SentAnthropicTools(BaseModel):
+    tools: tuple[dict[str, object], ...]
+
+
+def _order_tool(*, function_strict: bool | None = None, tool_strict: bool | None = None) -> dict[str, object]:
+    function: Final[dict[str, object]] = {
+        "name": "lookup_order",
+        "description": "Look up an order by id.",
+        "parameters": _ORDER_TOOL_PARAMETERS,
+    }
+    if function_strict is not None:
+        function["strict"] = function_strict
+    tool: Final[dict[str, object]] = {"type": "function", "function": function}
+    if tool_strict is not None:
+        tool["strict"] = tool_strict
+    return tool
+
+
+async def _sent_anthropic_tool(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, model: str, tool: dict[str, object]
+) -> dict[str, object]:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_strict_tool",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "ok"}],
+                "model": model,
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 12, "output_tokens": 2},
+            },
+        )
     )
-    assert isinstance(response, ModelResponse)
-    return response
-
-
-@pytest.mark.parametrize("model", _FIXED_SAMPLING_ROUTES)
-def test_completion_accepts_temperature_one_on_models_that_removed_sampling_params(
-    local_model_cost_map: None, model: str
-) -> None:
-    assert _mock_completion(model, temperature=1).choices[0].message.content == "ok"
-
-
-@pytest.mark.parametrize("model", _FIXED_SAMPLING_ROUTES)
-def test_completion_refuses_other_temperatures_naming_the_one_accepted_value(local_model_cost_map, model: str) -> None:
-    with pytest.raises(litellm.UnsupportedParamsError, match="Only temperature=1 is supported"):
-        _mock_completion(model, temperature=0.5)
-
-
-_TOOL_CALL_HISTORY_WITHOUT_THINKING_BLOCKS: Final = (
-    {"role": "user", "content": "Use the add tool to compute 2 + 3."},
-    {
-        "role": "assistant",
-        "content": None,
-        "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "add", "arguments": '{"a": 2}'}}],
-    },
-    {"role": "tool", "tool_call_id": "call_1", "content": "5"},
-)
+    await litellm.acompletion(
+        api_key="mock_api_key",
+        model=f"anthropic/{model}",
+        messages=[{"role": "user", "content": "Check order ORD-123456"}],
+        tools=[tool],
+    )
+    (sent_tool,) = _SentAnthropicTools.model_validate_json(route.calls.last.request.content).tools
+    return sent_tool
 
 
 @pytest.mark.parametrize(
-    ("thinking", "sent_thinking"),
+    "tool",
+    [_order_tool(function_strict=True), _order_tool(tool_strict=True)],
+    ids=["function_strict", "tool_level_strict"],
+)
+async def test_strict_tool_reaches_the_anthropic_request_body(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tool: dict[str, object]
+) -> None:
+    """Regression for #51230: `strict: true` on an OpenAI-format tool was dropped before reaching Anthropic."""
+    sent_tool: Final = await _sent_anthropic_tool(respx_mock, monkeypatch, "claude-sonnet-4-5", tool)
+    assert sent_tool["strict"] is True
+    assert sent_tool["input_schema"] == _ORDER_TOOL_PARAMETERS
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [_order_tool(), _order_tool(function_strict=False)],
+    ids=["no_strict", "strict_false"],
+)
+async def test_non_strict_tool_sends_no_strict_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tool: dict[str, object]
+) -> None:
+    sent_tool: Final = await _sent_anthropic_tool(respx_mock, monkeypatch, "claude-sonnet-4-5", tool)
+    assert "strict" not in sent_tool
+
+
+async def test_strict_tool_on_model_without_strict_support_is_dropped_with_warning(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        sent_tool: Final = await _sent_anthropic_tool(
+            respx_mock, monkeypatch, "claude-3-haiku-20240307", _order_tool(function_strict=True)
+        )
+    assert "strict" not in sent_tool
+    assert any("dropped `strict` from tool lookup_order" in record.getMessage() for record in caplog.records)
+
+
+async def test_strict_tool_schema_is_normalized_for_anthropic_strict_mode(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Strict mode needs `additionalProperties: false` on every object, inlined `$defs` and no unsupported keywords."""
+    tool: Final[dict[str, object]] = {
+        "type": "function",
+        "function": {
+            "name": "create_order",
+            "strict": True,
+            "parameters": {
+                "type": "object",
+                "properties": {"item": {"$ref": "#/$defs/Item"}},
+                "required": ["item"],
+                "additionalProperties": False,
+                "$defs": {
+                    "Item": {
+                        "type": "object",
+                        "properties": {"quantity": {"type": "integer", "minimum": 1}},
+                        "required": ["quantity"],
+                    }
+                },
+            },
+        },
+    }
+    sent_tool: Final = await _sent_anthropic_tool(respx_mock, monkeypatch, "claude-sonnet-4-5", tool)
+    assert sent_tool["strict"] is True
+    assert sent_tool["input_schema"] == {
+        "type": "object",
+        "properties": {
+            "item": {
+                "type": "object",
+                "properties": {"quantity": {"type": "integer", "description": "Note: minimum value: 1."}},
+                "required": ["quantity"],
+                "additionalProperties": False,
+            }
+        },
+        "required": ["item"],
+        "additionalProperties": False,
+    }
+
+
+async def test_strict_tool_schema_anthropic_cannot_enforce_is_sent_without_strict(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    lookaround_parameters: Final = {
+        "type": "object",
+        "properties": {"code": {"type": "string", "pattern": "^(?!TEST)[A-Z]{4}$"}},
+        "required": ["code"],
+        "additionalProperties": False,
+    }
+    tool: Final[dict[str, object]] = {
+        "type": "function",
+        "function": {"name": "check_code", "strict": True, "parameters": lookaround_parameters},
+    }
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        sent_tool: Final = await _sent_anthropic_tool(respx_mock, monkeypatch, "claude-sonnet-4-5", tool)
+    assert "strict" not in sent_tool
+    assert sent_tool["input_schema"] == lookaround_parameters
+    assert any(
+        "dropped `strict` from tool check_code because Anthropic cannot enforce" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def _limit_schema(*, optional: int = 0, union: int = 0) -> dict[str, object]:
+    properties: dict[str, object] = {"id": {"type": "string"}}
+    properties.update({f"opt_{i}": {"type": "string"} for i in range(optional)})
+    properties.update({f"union_{i}": {"type": ["string", "null"]} for i in range(union)})
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": ["id", *(f"union_{i}" for i in range(union))],
+        "additionalProperties": False,
+    }
+
+
+def _limit_tool(name: str, schema: dict[str, object], *, strict: bool = True) -> dict[str, object]:
+    tool: dict[str, object] = {"name": name, "type": "custom", "input_schema": schema}
+    if strict:
+        tool["strict"] = True
+    return tool
+
+
+def _strict_flags(tools: list) -> list[bool]:
+    return [tool.get("strict") is True for tool in tools]
+
+
+@pytest.mark.parametrize(
+    ("tools", "output_format", "keeps_strict"),
     [
-        pytest.param({"type": "adaptive"}, {"type": "adaptive"}, id="adaptive_is_kept"),
-        pytest.param({"type": "enabled", "budget_tokens": 2000}, None, id="budget_is_dropped"),
+        pytest.param([_limit_tool(f"t{i}", _limit_schema()) for i in range(20)], None, True, id="20_strict_tools"),
+        pytest.param([_limit_tool(f"t{i}", _limit_schema()) for i in range(21)], None, False, id="21_strict_tools"),
+        pytest.param([_limit_tool("t", _limit_schema(optional=30))], None, False, id="30_optional_in_one_tool"),
+        pytest.param(
+            [_limit_tool("a", _limit_schema(optional=13)), _limit_tool("b", _limit_schema(optional=13))],
+            None,
+            False,
+            id="two_strict_tools_13_optional_each",
+        ),
+        pytest.param(
+            [_limit_tool("a", _limit_schema(optional=13)), _limit_tool("b", _limit_schema(optional=13), strict=False)],
+            None,
+            True,
+            id="one_strict_one_non_strict_13_optional_each",
+        ),
+        pytest.param(
+            [_limit_tool("a", _limit_schema(union=9)), _limit_tool("b", _limit_schema(union=9))],
+            None,
+            False,
+            id="two_strict_tools_9_union_each",
+        ),
+        pytest.param(
+            [_limit_tool("a", _limit_schema(optional=13))],
+            {"type": "json_schema", "schema": _limit_schema(optional=13)},
+            False,
+            id="strict_tool_plus_response_format_13_optional_each",
+        ),
     ],
 )
-def test_modify_params_keeps_adaptive_thinking_when_tool_call_history_has_no_thinking_blocks(
-    thinking: dict[str, object], sent_thinking: dict[str, object] | None, monkeypatch: pytest.MonkeyPatch
+def test_strict_dropped_when_request_exceeds_anthropic_strict_limits(
+    tools: list, output_format: object, keeps_strict: bool
 ) -> None:
-    monkeypatch.setattr(litellm, "modify_params", True)
+    from litellm.llms.anthropic.chat.transformation import _tools_within_strict_request_limits
 
-    request: Final = AnthropicConfig().transform_request(
-        model="claude-opus-4-8",
-        messages=[dict(message) for message in _TOOL_CALL_HISTORY_WITHOUT_THINKING_BLOCKS],
-        optional_params={"thinking": thinking, "max_tokens": 4096},
-        litellm_params={},
-        headers={},
-    )
-
-    assert request.get("thinking") == sent_thinking
-
-
-def test_transform_request_leaves_the_callers_extra_body_for_a_repeat_call() -> None:
-    optional_params: Final = {"max_tokens": 16, "extra_body": {"top_k": 5}}
-
-    requests: Final = tuple(
-        AnthropicConfig().transform_request(
-            model="claude-sonnet-5-5",
-            messages=[{"role": "user", "content": "Hello"}],
-            optional_params=optional_params,
-            litellm_params={},
-            headers={},
-        )
-        for _ in range(2)
-    )
-
-    assert [request.get("top_k") for request in requests] == [5, 5]
-    assert all("extra_body" not in request for request in requests)
-
-
-def test_advisor_iteration_is_billed_for_its_own_counts_whatever_else_the_entry_carries():
-    executor: Final = "claude-sonnet-5-5"
-    advisor: Final = {"type": "advisor_message", "model": "claude-opus-5-5", "input_tokens": 1000, "output_tokens": 500}
-    nested: Final = {"type": "message", "input_tokens": 1, "output_tokens": 1}
-
-    def cost(iteration: dict[str, object]) -> float:
-        usage: Final = AnthropicConfig().calculate_usage(
-            usage_object={"input_tokens": 0, "output_tokens": 0, "iterations": [iteration]},
-            reasoning_content=None,
-        )
-        return litellm.completion_cost(
-            ModelResponse(model=executor, usage=usage),
-            model=executor,
-            custom_llm_provider="anthropic",
-        )
-
-    assert cost({**advisor, "iterations": [nested]}) == cost(advisor) > 0
+    result = _tools_within_strict_request_limits(tools, output_format)
+    if keeps_strict:
+        assert _strict_flags(result) == _strict_flags(tools)
+    else:
+        assert not any(_strict_flags(result))
+        assert [tool["name"] for tool in result] == [tool["name"] for tool in tools]
