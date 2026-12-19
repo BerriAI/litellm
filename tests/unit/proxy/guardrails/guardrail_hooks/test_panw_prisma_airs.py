@@ -5079,7 +5079,7 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
             ),
         ],
     )
-    async def test_flag_true_responses_scans_latest_user_only(
+    async def test_flag_true_responses_scans_latest_user_and_earlier_tool_calls(
         self, history_tail: Sequence[Mapping[str, object]], instructions: str | None
     ):
         from litellm.llms.openai.responses.guardrail_translation.handler import (
@@ -5100,7 +5100,8 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
                 data=request_data, guardrail_to_apply=handler
             )
 
-        assert [call.kwargs["content"] for call in mock_api.call_args_list] == [self.LATEST]
+        earlier_tool_calls: Final = ["lookup\n{}" for item in history_tail if item.get("type") == "function_call"]
+        assert [call.kwargs["content"] for call in mock_api.call_args_list] == [self.LATEST, *earlier_tool_calls]
         assert result["input"][-1]["content"] == "[MASKED]"
         assert result["input"][0]["content"] == "First user turn"
 
@@ -5137,7 +5138,7 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
         assert [call.kwargs["content"] for call in mock_api.call_args_list] == [self.LATEST]
 
     @pytest.mark.asyncio
-    async def test_flag_true_with_skip_tool_still_scans_only_the_latest_turn_on_responses(self) -> None:
+    async def test_flag_true_with_skip_tool_scans_latest_turn_and_earlier_tool_calls_on_responses(self) -> None:
         from litellm.llms.openai.responses.guardrail_translation.handler import (
             OpenAIResponsesHandler,
         )
@@ -5153,7 +5154,7 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
         with patcher:
             await OpenAIResponsesHandler().process_input_messages(data=request_data, guardrail_to_apply=handler)
 
-        assert [call.kwargs["content"] for call in mock_api.call_args_list] == [self.LATEST]
+        assert [call.kwargs["content"] for call in mock_api.call_args_list] == [self.LATEST, "lookup\n{}"]
 
     @pytest.mark.asyncio
     async def test_flag_false_responses_scans_instructions_and_full_history(self) -> None:
@@ -5286,7 +5287,8 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
         with patcher:
             await OpenAIResponsesHandler().process_input_messages(data=request_data, guardrail_to_apply=handler)
 
-        assert [call.kwargs["content"] for call in mock_api.call_args_list] == [self.LATEST]
+        earlier_tool_calls: Final = ["lookup\n{}" for item in tail if item.get("type") == "function_call"]
+        assert [call.kwargs["content"] for call in mock_api.call_args_list] == [self.LATEST, *earlier_tool_calls]
 
     @pytest.mark.asyncio
     async def test_flag_true_reasoning_content_not_accounted_for_in_texts_falls_back_to_scanning_history(self):
