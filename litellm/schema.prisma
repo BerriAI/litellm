@@ -2090,9 +2090,6 @@ model LiteLLM_ArtifactShareTable {
   @@index([user_id])
 }
 
-// A comment someone who can open an artifact left on it. A reply names its thread's first comment in `parent_id`.
-// Only a first comment carries the passage it is about and whether the thread is resolved. Deleting the artifact,
-// the author, or the thread's first comment deletes it.
 model LiteLLM_ArtifactCommentTable {
   comment_id   String    @id @default(uuid())
   artifact_id  String
