@@ -3,6 +3,7 @@ from typing import Final, Literal
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
 _REALTIME_ENDPOINT: Final = "/v1/realtime"
+_DIALOGUE_MODELS: Final = frozenset({"eleven_v4_turbo"})
 
 
 class ElevenLabsException(BaseLLMException):
@@ -16,13 +17,13 @@ def normalize_model(model: str) -> str:
 def realtime_kind(model: str) -> Literal["transcription", "dialogue"] | None:
     from litellm.utils import ModelInfoLookupMiss, lookup_model_info_for_registration
 
-    model_info: Final = lookup_model_info_for_registration(normalize_model(model), "elevenlabs")
+    normalized: Final = normalize_model(model)
+    if normalized in _DIALOGUE_MODELS:
+        return "dialogue"
+    model_info: Final = lookup_model_info_for_registration(normalized, "elevenlabs")
     if isinstance(model_info, ModelInfoLookupMiss):
         return None
-    endpoints: Final = model_info.get("supported_endpoints") or ()
-    if _REALTIME_ENDPOINT not in endpoints:
-        return None
-    return "dialogue" if "audio" in (model_info.get("supported_output_modalities") or ()) else "transcription"
+    return "transcription" if _REALTIME_ENDPOINT in (model_info.get("supported_endpoints") or ()) else None
 
 
 def supports_realtime(model: str) -> bool:
