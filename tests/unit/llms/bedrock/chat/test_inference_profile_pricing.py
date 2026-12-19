@@ -75,18 +75,25 @@ async def test_concurrent_calls_for_one_profile_share_one_lookup() -> None:
     assert calls == [_ARN]
 
 
+class _ThreadLimit:
+    def __init__(self, refusals: int) -> None:
+        self.refusals: int = refusals
 
-def _refuse_to_start(_run: Callable[[], None]) -> None:
-    raise RuntimeError("can't start new thread")
+    def __call__(self, run: Callable[[], None]) -> None:
+        if self.refusals > 0:
+            self.refusals -= 1
+            raise RuntimeError("can't start new thread")
+        run()
 
 
-def test_a_lookup_that_cannot_start_its_thread_leaves_the_call_unpriced_instead_of_failing_it() -> None:
-    lookup: Final = _ScriptedLookup(iter(()))
-    models: Final = InferenceProfileModels(8, _RETRY_SECONDS, 10.0, 1.0, time.monotonic, _refuse_to_start)
+def test_a_lookup_that_cannot_start_its_thread_leaves_the_call_unpriced_and_runs_on_the_next_call() -> None:
+    lookup: Final = _ScriptedLookup(iter((PricedModel(_MODEL),)))
+    models: Final = InferenceProfileModels(8, _RETRY_SECONDS, 10.0, 1.0, time.monotonic, _ThreadLimit(2))
 
     assert models.model_id(_ARN, lookup) is None
     assert asyncio.run(models.amodel_id(_ARN, lookup)) is None
-    assert lookup.calls == 0
+    assert models.model_id(_ARN, lookup) == _MODEL
+    assert lookup.calls == 1
 
 
 def test_the_lookup_runs_in_the_context_of_the_call_that_started_it() -> None:
@@ -100,6 +107,7 @@ def test_the_lookup_runs_in_the_context_of_the_call_that_started_it() -> None:
         return models.model_id(_ARN, priced_by_trace)
 
     assert contextvars.copy_context().run(call) == "trace of the call"
+
 
 @pytest.mark.parametrize(
     ("model", "provider", "priced"),

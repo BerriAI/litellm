@@ -174,11 +174,13 @@ class InferenceProfileModels:
         if isinstance(outcome, ProfileLookupFailure) and first_failure:
             verbose_logger.warning(_LOOKUP_FAILED_WARNING, arn, outcome.reason)
 
-    def _abandon(self, arn: str, pending: concurrent.futures.Future[ProfileLookup]) -> None:
+    def _abandon(
+        self, arn: str, pending: concurrent.futures.Future[ProfileLookup], outcome: ProfileLookupFailure
+    ) -> None:
         with self._lock:
             if self._lookups.get(arn) is pending:
                 self._lookups.pop(arn, None)
-        pending.set_result(ProfileLookupFailure("the lookup was interrupted"))
+        pending.set_result(outcome)
 
     def _run(
         self, arn: str, pending: concurrent.futures.Future[ProfileLookup], lookup: Callable[[], ProfileLookup]
@@ -186,7 +188,7 @@ class InferenceProfileModels:
         try:
             outcome: Final = lookup()
         except BaseException:
-            self._abandon(arn, pending)
+            self._abandon(arn, pending, ProfileLookupFailure("the lookup was interrupted"))
             raise
         self._settle(arn, pending, outcome)
 
@@ -197,7 +199,7 @@ class InferenceProfileModels:
         try:
             self._spawn(partial(self._run, arn, pending, lookup))
         except RuntimeError as error:
-            self._settle(arn, pending, ProfileLookupFailure(repr(error)))
+            self._abandon(arn, pending, ProfileLookupFailure(repr(error)))
         return pending
 
     def model_id(self, arn: str, lookup: Callable[[], ProfileLookup]) -> str | None:
