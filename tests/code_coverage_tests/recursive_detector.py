@@ -136,6 +136,12 @@ IGNORE_FUNCTIONS = [
     "_holds_schema_lists",  # vertex batch json_schema union check: max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns True at the cap.
     "_filler_skeleton",  # vertex batch json_schema filler: copies part of a schema _nests_deeper_than already capped at DEFAULT_MAX_RECURSE_DEPTH.
     "_fits_schema",  # bedrock json_schema answer check: max depth set (DEFAULT_MAX_RECURSE_DEPTH calls), plus levels, a step budget and a seen-$ref cycle guard; fits at each cap.
+    "_frozen",  # agent_snapshot: max depth set (MAX_NESTING_DEPTH=128); fails closed by raising ValueError at the cap.
+    "shown",  # agent_fields: walks only a value _frozen built, so it never goes deeper than MAX_NESTING_DEPTH.
+    "_walk",  # agent_fields: walks only a value _frozen built, so it never goes deeper than MAX_NESTING_DEPTH.
+    "_check_params",  # proposal_config: recurses once, into the OAuth section, whose own fields hold no further section.
+    "_merged",  # proposal_config: max depth set (_MAX_DEPTH=64); fails closed by refusing the change at the cap.
+    "_nested",  # agent_review: depth is len(path) of a setting in a value _frozen built, at most MAX_NESTING_DEPTH.
 ]
 
 

@@ -249,6 +249,14 @@ def test_text_keeps_everything_but_the_parts_of_a_url_that_carry_credentials(tex
     assert shown(text) == expected
 
 
+@pytest.mark.parametrize("separator", [" ", ",", ""])
+def test_text_with_thousands_of_urls_is_cleaned_to_its_end(separator: str) -> None:
+    text: Final = separator.join(["https://user:pw@a.example.com/"] * 5000)
+    cleaned: Final = shown(text)
+    assert isinstance(cleaned, str)
+    assert (cleaned.count("a.example.com"), "user:pw" in cleaned) == (5000, False)
+
+
 def test_an_author_sees_their_own_changes_but_not_what_the_agents_api_keeps_from_members() -> None:
     live: Final = agent(
         agent_card_params=card(

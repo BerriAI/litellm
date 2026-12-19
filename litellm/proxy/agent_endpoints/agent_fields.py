@@ -48,7 +48,8 @@ PROXY_CARD_FIELDS: Final = frozenset(("supportedInterfaces", "securitySchemes", 
 _HIDDEN_KINDS: Final = frozenset(("secret", "headers", "values"))
 ADMIN_PARAMS: Final = frozenset(("is_public", "make_public"))
 _HIDDEN_COLUMNS: Final = frozenset(("static_headers", "kill_switch"))
-_URL_END: Final = frozenset(' \t\r\n"<>')
+_URL_CLOSING: Final = re.compile(r'[ \t\r\n"<>]')
+_URL_STOP: Final = re.compile(rf"://|{_URL_CLOSING.pattern}")
 _PARAMETERS: Final = re.compile("[;?#]")
 Path: TypeAlias = tuple[str, ...]
 
@@ -83,24 +84,40 @@ def public_url(url: str) -> str:
     return f"{_PARAMETERS.split(shown)[0]}?{REDACTED_BY_LITELM_STRING}" if hides else shown
 
 
-def _scheme_start(text: str) -> int:
-    return next((i + 1 for i in range(len(text) - 1, -1, -1) if not text[i].isalnum() and text[i] not in "+-."), 0)
+def _scheme_start(text: str, begin: int, end: int) -> int:
+    return next(
+        (i + 1 for i in range(end - 1, begin - 1, -1) if not text[i].isalnum() and text[i] not in "+-."), begin
+    )
 
 
-def _url_length(tail: str) -> int:
+def _url_end(text: str, begin: int) -> int:
     """Where a URL ends. Another may follow it directly, but one inside its parameters is part of it."""
-    whole: Final = tail[: next((i for i, char in enumerate(tail) if char in _URL_END), len(tail))]
-    before, another, _ = whole.partition("://")
-    return _scheme_start(before) if another and not _PARAMETERS.search(before) else len(whole)
+    stop: Final = _URL_STOP.search(text, begin)
+    if stop is None or stop[0] != "://":
+        return len(text) if stop is None else stop.start()
+    if not _PARAMETERS.search(text, begin, stop.start()):
+        return _scheme_start(text, begin, stop.start())
+    closing: Final = _URL_CLOSING.search(text, stop.end())
+    return len(text) if closing is None else closing.start()
+
+
+def _public_pieces(text: str) -> Iterator[str]:
+    done = 0  # rebind-ok: how far one pass over the text has come
+    for separator in re.finditer("://", text):
+        if separator.start() < done:
+            continue
+        start, end = _scheme_start(text, done, separator.start()), _url_end(text, separator.end())
+        yield text[done:start]
+        yield public_url(text[start:end])
+        done = end  # rebind-ok: see above
+    yield text[done:]
 
 
 def _public_text(text: str) -> str:
-    head, separator, tail = text.partition("://")
-    if not separator:
-        relative: Final = text.startswith("/") and _PARAMETERS.search(text)
-        return f"{_PARAMETERS.split(text)[0]}?{REDACTED_BY_LITELM_STRING}" if relative else text
-    start, end = _scheme_start(head), _url_length(tail)
-    return f"{head[:start]}{public_url(f'{head[start:]}://{tail[:end]}')}{_public_text(tail[end:])}"
+    if "://" in text:
+        return "".join(_public_pieces(text))
+    relative: Final = text.startswith("/") and _PARAMETERS.search(text)
+    return f"{_PARAMETERS.split(text)[0]}?{REDACTED_BY_LITELM_STRING}" if relative else text
 
 
 def shown(value: FrozenJsonValue) -> FrozenJsonValue:
