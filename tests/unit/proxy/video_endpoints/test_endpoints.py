@@ -406,6 +406,74 @@ async def test_status__header_provider_beats_decoded_id(harness):
 
 
 # =========================================================================== #
+#   DELETE /v1/videos/{video_id}  -  video_delete                             #
+# =========================================================================== #
+
+
+async def call_delete(harness: Harness, video_id: str, *, headers=None, query=None):
+    return await endpoints.video_delete(
+        video_id=video_id,
+        request=FakeRequest(headers=headers, query=query),
+        fastapi_response=Response(),
+        user_api_key_dict=_user(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_delete__model_encoded_id_full_contract(harness: Harness) -> None:
+    resp: Final = await call_delete(harness, AZURE_VIDEO_ID)
+
+    assert resp is SENTINEL
+    assert harness.route_type() == "avideo_delete"
+    harness.resolve_model.assert_called_once_with(VIDEO_MODEL_ID, "azure")
+    assert harness.processor_data() == {
+        "video_id": AZURE_VIDEO_ID,
+        "custom_llm_provider": "azure",
+        "model": "azure-sora",
+    }
+
+
+@pytest.mark.asyncio
+async def test_delete__restamps_response_id_with_decoded_model_id(harness: Harness) -> None:
+    harness.respond_with(_video_with_empty_model_id())
+
+    resp: Final = await call_delete(harness, AZURE_VIDEO_ID)
+
+    _assert_id_resolves_to_deployment(resp)
+
+
+@pytest.mark.asyncio
+async def test_delete__plain_id_defaults_to_openai(harness: Harness) -> None:
+    await call_delete(harness, "video_plain")
+
+    harness.resolve_model.assert_not_called()
+    assert harness.processor_data() == {
+        "video_id": "video_plain",
+        "custom_llm_provider": "openai",
+    }
+
+
+@pytest.mark.asyncio
+async def test_delete__header_provider_beats_decoded_id(harness: Harness) -> None:
+    harness.provider_from_headers.return_value = "volcengine"
+
+    await call_delete(harness, AZURE_VIDEO_ID)
+
+    data: Final = harness.processor_data()
+    assert data["custom_llm_provider"] == "volcengine"
+    assert data["model"] == "azure-sora"
+
+
+def test_delete_routes_are_registered_on_video_router() -> None:
+    delete_paths: Final = {
+        route.path
+        for route in endpoints.router.routes
+        if "DELETE" in (getattr(route, "methods", None) or set())
+    }
+    assert {"/v1/videos/{video_id}", "/videos/{video_id}"} <= delete_paths
+
+
+# =========================================================================== #
 #   GET /v1/videos/{video_id}/content  -  video_content                        #
 # =========================================================================== #
 

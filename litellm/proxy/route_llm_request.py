@@ -208,6 +208,7 @@ ROUTE_ENDPOINT_MAPPING: Final = {
     "avideo_generation": "/videos",
     "avideo_list": "/videos",
     "avideo_status": "/videos/{video_id}",
+    "avideo_delete": "/videos/{video_id}",
     "avideo_content": "/videos/{video_id}/content",
     "avideo_remix": "/videos/{video_id}/remix",
     "avideo_create_character": "/videos/characters",
@@ -893,6 +894,7 @@ RouteType = Literal[
     "avideo_generation",
     "avideo_list",
     "avideo_status",
+    "avideo_delete",
     "avideo_content",
     "avideo_remix",
     "avideo_create_character",
@@ -1259,6 +1261,7 @@ async def _route_request_single_attempt(
         if route_type in [
             "avideo_list",
             "avideo_status",
+            "avideo_delete",
             "avideo_content",
             "avideo_remix",
             "avideo_create_character",
@@ -1359,6 +1362,7 @@ async def _route_request_single_attempt(
                 return _named_endpoint(llm_router, route_type)(**data)
             elif route_type in [
                 "avideo_status",
+                "avideo_delete",
                 "avideo_content",
                 "avideo_remix",
                 "avideo_create_character",

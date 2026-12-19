@@ -222,6 +222,85 @@ async def video_list(
         return listed
 
 
+async def _process_video_id_request(
+    *,
+    video_id: str,
+    request: Request,
+    fastapi_response: Response,
+    user_api_key_dict: UserAPIKeyAuth,
+    route_type: str,
+) -> object:
+    """Shared proxy routing and response-ID encoding for single-video status and delete requests."""
+    from litellm.proxy.proxy_server import (
+        general_settings,
+        llm_router,
+        proxy_config,
+        proxy_logging_obj,
+        select_data_generator,
+        user_api_base,
+        user_max_tokens,
+        user_model,
+        user_request_timeout,
+        user_temperature,
+        version,
+    )
+
+    data: Final[dict[str, object]] = {"video_id": video_id}
+
+    decoded: Final = decode_video_id_with_provider(video_id)
+    provider_from_id: Final = decoded.get("custom_llm_provider")
+    model_id_from_decoded: Final = decoded.get("model_id")
+
+    custom_llm_provider: Final = (
+        get_custom_llm_provider_from_request_headers(request=request)
+        or get_custom_llm_provider_from_request_query(request=request)
+        or await get_custom_llm_provider_from_request_body(request=request)
+        or provider_from_id
+        or "openai"
+    )
+    if custom_llm_provider:
+        data["custom_llm_provider"] = custom_llm_provider
+
+    resolved_model: Final = await authorized_video_model(decoded, llm_router, user_api_key_dict)
+    if resolved_model:
+        data["model"] = resolved_model
+
+    processor: Final = ProxyBaseLLMRequestProcessing(data=data, served_model=decoded.get("served_model"))
+    try:
+        result: Final[object] = await processor.base_process_llm_request(
+            request=request,
+            fastapi_response=fastapi_response,
+            user_api_key_dict=user_api_key_dict,
+            route_type=route_type,
+            proxy_logging_obj=proxy_logging_obj,
+            llm_router=llm_router,
+            general_settings=general_settings,
+            proxy_config=proxy_config,
+            select_data_generator=select_data_generator,
+            model=None,
+            user_model=user_model,
+            user_temperature=user_temperature,
+            user_request_timeout=user_request_timeout,
+            user_max_tokens=user_max_tokens,
+            user_api_base=user_api_base,
+            version=version,
+        )
+    except Exception as e:
+        raise await processor.handle_llm_api_exception(
+            e=e,
+            user_api_key_dict=user_api_key_dict,
+            proxy_logging_obj=proxy_logging_obj,
+            version=version,
+        )
+    else:
+        return encode_video_id_in_response(
+            response=result,
+            fallback_provider=custom_llm_provider,
+            fallback_model_id=model_id_from_decoded,
+            polled_video=decoded,
+        )
+
+
 @router.get(
     "/v1/videos/{video_id}",
     dependencies=[Depends(user_api_key_auth)],
@@ -252,76 +331,52 @@ async def video_status(
         -H "Authorization: Bearer $LITELLM_MASTER_KEY"
     ```
     """
-    from litellm.proxy.proxy_server import (
-        general_settings,
-        llm_router,
-        proxy_config,
-        proxy_logging_obj,
-        select_data_generator,
-        user_api_base,
-        user_max_tokens,
-        user_model,
-        user_request_timeout,
-        user_temperature,
-        version,
+    return await _process_video_id_request(
+        video_id=video_id,
+        request=request,
+        fastapi_response=fastapi_response,
+        user_api_key_dict=user_api_key_dict,
+        route_type="avideo_status",
     )
 
-    # Create data with video_id
-    data: Final[dict[str, object]] = {"video_id": video_id}
 
-    decoded: Final = decode_video_id_with_provider(video_id)
-    provider_from_id: Final = decoded.get("custom_llm_provider")
-    model_id_from_decoded: Final = decoded.get("model_id")
+@router.delete(
+    "/v1/videos/{video_id}",
+    dependencies=[Depends(user_api_key_auth)],
+    response_class=MeteorJSONResponse,
+    tags=["videos"],
+)
+@router.delete(
+    "/videos/{video_id}",
+    dependencies=[Depends(user_api_key_auth)],
+    response_class=MeteorJSONResponse,
+    tags=["videos"],
+)
+async def video_delete(
+    video_id: str,
+    request: Request,
+    fastapi_response: Response,
+    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+):
+    """
+    Video delete endpoint for cancelling or deleting a video task.
 
-    custom_llm_provider: Final = (
-        get_custom_llm_provider_from_request_headers(request=request)
-        or get_custom_llm_provider_from_request_query(request=request)
-        or await get_custom_llm_provider_from_request_body(request=request)
-        or provider_from_id
-        or "openai"
+    Follows the OpenAI Videos API spec:
+    https://platform.openai.com/docs/api-reference/videos
+
+    Example:
+    ```bash
+    curl -X DELETE "http://localhost:4000/v1/videos/video_123" \
+        -H "Authorization: Bearer $LITELLM_MASTER_KEY"
+    ```
+    """
+    return await _process_video_id_request(
+        video_id=video_id,
+        request=request,
+        fastapi_response=fastapi_response,
+        user_api_key_dict=user_api_key_dict,
+        route_type="avideo_delete",
     )
-    if custom_llm_provider:
-        data["custom_llm_provider"] = custom_llm_provider
-
-    resolved_model: Final = await authorized_video_model(decoded, llm_router, user_api_key_dict)
-    if resolved_model:
-        data["model"] = resolved_model
-
-    # Process request using ProxyBaseLLMRequestProcessing
-    processor: Final = ProxyBaseLLMRequestProcessing(data=data, served_model=decoded.get("served_model"))
-    try:
-        status: Final[object] = await processor.base_process_llm_request(
-            request=request,
-            fastapi_response=fastapi_response,
-            user_api_key_dict=user_api_key_dict,
-            route_type="avideo_status",
-            proxy_logging_obj=proxy_logging_obj,
-            llm_router=llm_router,
-            general_settings=general_settings,
-            proxy_config=proxy_config,
-            select_data_generator=select_data_generator,
-            model=None,
-            user_model=user_model,
-            user_temperature=user_temperature,
-            user_request_timeout=user_request_timeout,
-            user_max_tokens=user_max_tokens,
-            user_api_base=user_api_base,
-            version=version,
-        )
-    except Exception as e:
-        raise await processor.handle_llm_api_exception(
-            e=e,
-            user_api_key_dict=user_api_key_dict,
-            proxy_logging_obj=proxy_logging_obj,
-            version=version,
-        )
-    else:
-        return encode_video_id_in_response(
-            response=status,
-            fallback_provider=custom_llm_provider,
-            fallback_model_id=model_id_from_decoded,
-            polled_video=decoded,
-        )
 
 
 @router.get(

@@ -67,6 +67,7 @@ SYNC_HANDLERS = (
     "video_extension_handler",
     "video_list_handler",
     "video_status_handler",
+    "video_delete_handler",
 )
 
 GEN_OPTIONAL_PARAMS = {"seconds": "8", "size": "720x1280"}
@@ -163,6 +164,19 @@ def test_video_status__dispatch_and_provider_from_id(seams):
     assert kw["video_status_provider_config"] is seams.config
     assert kw["_is_async"] is False
     # provider config requested for the decoded provider, not a hardcode.
+    assert seams.get_config.call_args.kwargs["provider"] == litellm.LlmProviders.AZURE
+
+
+def test_video_delete__dispatch_and_provider_from_id(seams):
+    result = videos_main.video_delete(video_id=AZURE_VIDEO_ID)
+
+    seams.assert_only("video_delete_handler")
+    assert result is seams.handler.video_delete_handler.return_value
+    kw = seams.kwargs_of("video_delete_handler")
+    assert kw["video_id"] == AZURE_VIDEO_ID
+    assert kw["custom_llm_provider"] == "azure"
+    assert kw["video_delete_provider_config"] is seams.config
+    assert kw["_is_async"] is False
     assert seams.get_config.call_args.kwargs["provider"] == litellm.LlmProviders.AZURE
 
 
@@ -297,6 +311,18 @@ def test_list__mock_response_short_circuits(seams):
     seams.handler.video_list_handler.assert_not_called()
 
 
+def test_delete__mock_response_short_circuits(seams):
+    resp = videos_main.video_delete(
+        video_id="v1",
+        mock_response={"id": "v1", "object": "video", "status": "deleted"},
+    )
+
+    assert isinstance(resp, VideoObject)
+    assert resp.id == "v1"
+    assert resp.status == "deleted"
+    seams.handler.video_delete_handler.assert_not_called()
+
+
 def test_get_character__mock_response_short_circuits(seams):
     resp = videos_main.video_get_character(
         character_id="char_1",
@@ -362,6 +388,17 @@ async def test_avideo_status__delegates_untouched():
 
 
 @pytest.mark.asyncio
+async def test_avideo_delete__delegates_untouched():
+    sentinel = VideoObject(id="v-async", object="video", status="deleted")
+    with patch.object(videos_main, "video_delete", MagicMock(return_value=sentinel)) as sync:
+        result = await videos_main.avideo_delete(video_id="video_plain")
+
+    assert result is sentinel
+    assert sync.call_args.kwargs["async_call"] is True
+    assert sync.call_args.kwargs["video_id"] == "video_plain"
+
+
+@pytest.mark.asyncio
 async def test_avideo_content__pre_decodes_provider_before_delegating():
     """avideo_content resolves the provider from the encoded id itself before
     handing off, so the sync worker receives the decoded provider, not None."""
@@ -395,6 +432,10 @@ CREDENTIAL_OPERATIONS = [
     (
         "video_status_handler",
         lambda: videos_main.video_status(video_id=AZURE_VIDEO_ID, **DB_YAML_CREDS),
+    ),
+    (
+        "video_delete_handler",
+        lambda: videos_main.video_delete(video_id=AZURE_VIDEO_ID, **DB_YAML_CREDS),
     ),
     (
         "video_content_handler",

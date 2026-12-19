@@ -25,6 +25,8 @@ VIDEO_ID_CALL_TYPES: Final = VIDEO_STATUS_CALL_TYPES | frozenset(
     {
         "avideo_content",
         "video_content",
+        "avideo_delete",
+        "video_delete",
         "avideo_remix",
         "video_remix",
         "avideo_edit",
