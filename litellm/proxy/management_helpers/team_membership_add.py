@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.models.team import LiteLLM_TeamTable
-from litellm.proxy.auth.auth_checks import delete_cache_team_object, get_team_object
+from litellm.proxy.auth.auth_checks import cache_team_object, delete_cache_team_object, get_team_object
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.team_membership_repository import MemberAdded, NewMemberBudget, TeamMembershipRepository
@@ -125,9 +125,24 @@ async def add_team_member(
         gone: Final = f"Team={team_id}" if added == "team_missing" else f"User={user_id}"
         raise HTTPException(status_code=404, detail={"error": f"{gone} was deleted while this member add was running"})
 
+    team_with_member: Final = await get_team_object(
+        team_id=team_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        parent_otel_span=None,
+        proxy_logging_obj=proxy_logging_obj,
+        check_cache_only=False,
+        check_db_only=True,
+    )
     await delete_cache_team_object(
         team_id=team_id,
         team_alias=team.team_alias,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    await cache_team_object(
+        team_id=team_id,
+        team_table=team_with_member,
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
     )

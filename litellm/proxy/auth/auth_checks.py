@@ -3796,25 +3796,33 @@ async def _find_team_retrying_a_lost_connection(
 async def _get_team_db_check(
     team_id: str, prisma_client: PrismaClient, team_id_upsert: bool | None = None, *, use_writer: bool = False
 ) -> LiteLLM_TeamTableCachedObj | None:
-    response: LiteLLM_TeamTableCachedObj | None = await bounded_db_lookup(
+    stored: Final = await bounded_db_lookup(
         _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=use_writer), name="team"
     )
+    if stored is not None or not team_id_upsert:
+        return stored
+    return await _create_team_or_read_it_from_the_writer(team_id, prisma_client)
 
-    if response is None and team_id_upsert:
-        from litellm.proxy.management_endpoints.team_endpoints import new_team
 
-        new_team_data: Final = NewTeamRequest(team_id=team_id)
+async def _create_team_or_read_it_from_the_writer(
+    team_id: str, prisma_client: PrismaClient
+) -> LiteLLM_TeamTableCachedObj:
+    from litellm.proxy.management_endpoints.team_endpoints import new_team
 
-        mock_request: Final = Request(scope={"type": "http"})
-        system_admin_user: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
-
+    try:
         created_team_dict: Final = await new_team(
-            data=new_team_data,
-            http_request=mock_request,
-            user_api_key_dict=system_admin_user,
+            data=NewTeamRequest(team_id=team_id),
+            http_request=Request(scope={"type": "http"}),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
         )
-        response = LiteLLM_TeamTableCachedObj.model_validate(created_team_dict)
-    return response
+    except Exception:
+        on_writer: Final = await bounded_db_lookup(
+            _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=True), name="team"
+        )
+        if on_writer is None:
+            raise
+        return on_writer
+    return LiteLLM_TeamTableCachedObj.model_validate(created_team_dict)
 
 
 async def _get_team_object_from_user_api_key_cache(

@@ -8,6 +8,8 @@ from typing import Final
 import pytest
 from fastapi import HTTPException
 
+from litellm.proxy._types import LiteLLM_TeamTableCachedObj
+from litellm.proxy.auth.auth_checks import cache_team_object, get_team_object
 from litellm.proxy.auth.host.steps.team_member_add import add_team_member
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import ProxyLogging
@@ -40,15 +42,15 @@ async def test_a_user_is_added_through_the_repository_and_the_rows_the_add_chang
 ) -> None:
     rust_auth_stores.team.rows["team-a"] = TEAM
     cache: Final = UserApiKeyCache()
+    team: Final = AuthObject.team("team-a")
     changed: Final = (
-        AuthObject.team("team-a"),
         AuthObject.team_alias("Team A"),
         AuthObject.user("new"),
         AuthObject.team_membership_reservation(user_id="new", team_id="team-a"),
         AuthObject.team_membership(team_id="team-a", user_id="new"),
     )
     bystander: Final = AuthObject.user("bystander")
-    for key in (*changed, bystander):
+    for key in (team, *changed, bystander):
         await cache.async_set_cache(key=key, value={"cached": key.key})
 
     await _add(cache)
@@ -58,6 +60,69 @@ async def test_a_user_is_added_through_the_repository_and_the_rows_the_add_chang
         *(None for _ in changed),
         {"cached": "bystander"},
     ]
+    refilled: Final = await get_team_object(
+        team_id="team-a",
+        prisma_client=SimpleNamespace(),  # pyright: ignore[reportArgumentType]  # the cache must answer alone
+        user_api_key_cache=cache,
+        check_cache_only=True,
+    )
+    assert refilled.model_dump(include={"team_id", "team_alias"}) == {"team_id": "team-a", "team_alias": "Team A"}
+
+
+@pytest.mark.asyncio
+async def test_the_team_a_member_was_just_added_to_stays_readable_for_auth_while_the_replica_lags(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    rust_auth_stores.team.writer = {"team-a": TEAM}
+
+    async def commit_the_roster_once_added() -> None:
+        if rust_auth_stores.team_membership.adds:
+            rust_auth_stores.team.writer = {
+                "team-a": {
+                    **TEAM,
+                    "members_with_roles": [*TEAM["members_with_roles"], {"user_id": "new", "role": "user"}],
+                }
+            }
+
+    rust_auth_stores.team.during_writer_read = commit_the_roster_once_added
+    cache: Final = UserApiKeyCache()
+
+    await _add(cache)
+
+    team: Final = await get_team_object(
+        team_id="team-a",
+        prisma_client=SimpleNamespace(),  # pyright: ignore[reportArgumentType]  # the replica has no row to give
+        user_api_key_cache=cache,
+        for_auth=True,
+        auth_user_id="new",
+    )
+    assert (team.team_id, [member.user_id for member in team.members_with_roles]) == ("team-a", ["new"])
+
+
+@pytest.mark.asyncio
+async def test_a_request_reading_the_team_while_a_member_is_added_finds_it_though_the_replica_lags(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    rust_auth_stores.team.writer = {"team-a": TEAM}
+    cache: Final = UserApiKeyCache()
+    await cache_team_object("team-a", LiteLLM_TeamTableCachedObj(**TEAM), cache, None)
+    found: Final[list[str]] = []  # mutable-ok: collects what each concurrent read saw
+
+    async def concurrent_auth_read() -> None:
+        team: Final = await get_team_object(
+            team_id="team-a",
+            prisma_client=SimpleNamespace(),  # pyright: ignore[reportArgumentType]  # the replica has no row to give
+            user_api_key_cache=cache,
+            for_auth=True,
+            auth_user_id="other",
+        )
+        found.append(team.team_id)
+
+    rust_auth_stores.team.during_writer_read = concurrent_auth_read
+
+    await _add(cache)
+
+    assert found and set(found) == {"team-a"}
 
 
 @pytest.mark.asyncio

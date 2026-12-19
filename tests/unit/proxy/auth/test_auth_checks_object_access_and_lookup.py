@@ -2253,6 +2253,59 @@ async def test_get_team_db_check_does_not_call_new_team_if_exists(mock_new_team,
     mock_new_team.assert_not_called()
 
 
+def _lost_create_race() -> Exception:
+    from prisma.errors import UniqueViolationError
+
+    return UniqueViolationError(
+        data={"user_facing_error": {"message": "Unique constraint failed on the fields: (`team_id`)"}}
+    )
+
+
+def _create_refused(detail: str) -> Exception:
+    from fastapi import HTTPException
+
+    return HTTPException(status_code=400, detail={"error": detail})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "create_error",
+    [_lost_create_race(), _create_refused("Team id = race-team already exists. Please use a different team id.")],
+    ids=["unique-violation", "already-exists"],
+)
+async def test_an_upserted_team_the_replica_has_not_received_yet_is_read_from_the_writer_when_its_create_fails(
+    monkeypatch: pytest.MonkeyPatch, create_error: Exception
+):
+    _install_store(
+        monkeypatch,
+        RustTeamRepository,
+        AsyncMock(return_value=None),
+        AsyncMock(return_value=_team_json(team_id="race-team")),
+    )
+
+    with patch(
+        "litellm.proxy.management_endpoints.team_endpoints.new_team", AsyncMock(side_effect=create_error)
+    ) as create:
+        team: Final = await _get_team_db_check(team_id="race-team", prisma_client=MagicMock(), team_id_upsert=True)
+
+    create.assert_awaited_once()
+    assert team is not None and team.team_id == "race-team"
+
+
+@pytest.mark.asyncio
+async def test_an_upserted_team_that_cannot_be_created_and_is_not_on_the_writer_keeps_its_create_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _install_store(monkeypatch, RustTeamRepository, AsyncMock(return_value=None), AsyncMock(return_value=None))
+    refused: Final = _create_refused("Default organization org-default-missing not found")
+
+    with patch("litellm.proxy.management_endpoints.team_endpoints.new_team", AsyncMock(side_effect=refused)):
+        with pytest.raises(type(refused)) as raised:
+            await _get_team_db_check(team_id="new-team", prisma_client=MagicMock(), team_id_upsert=True)
+
+    assert raised.value is refused
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_writer", [False, True], ids=["reader", "writer"])
 async def test_a_team_read_that_loses_its_connection_is_retried_once_on_the_same_database(
