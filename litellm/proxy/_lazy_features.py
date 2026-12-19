@@ -319,6 +319,7 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
             "/fal_ai/",
             "/gemini/",
             "/gigachat/",
+            "/gnani/",
             "/milvus/",
             "/mistral/",
             "/nvidia_nim/",
