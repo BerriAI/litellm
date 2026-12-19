@@ -48,6 +48,7 @@ const EXPECTED_PARTNER_LOGO_FILES: Record<string, string> = {
   wingback: "wingback.png",
   airia: "airia.svg",
   collieai: "collieai.svg",
+  raivana: "raivana.svg",
   reco: "reco.png",
   crowdstrike_aidr: "crowdstrike.png",
 };
@@ -151,5 +152,28 @@ describe("collieai preset", () => {
     expect(getGuardrailLogoAndName("collieai")).toEqual({ logo: guardrailLogoMap.CollieAi, displayName: "CollieAi" });
     expect(Object.keys(getGuardrailProviders())).toContain(provider);
     expect(PARTNER_GUARDRAIL_CARDS.find((card) => card.id === "collieai")?.providerKey).toBe(provider);
+  });
+});
+
+describe("raivana preset", () => {
+  it("opens the Raivana card on the response half of the call, off until a request or Always On asks for it", () => {
+    const expectedPreset = {
+      provider: "Raivana",
+      guardrailNameSuggestion: "Raivana",
+      mode: ["post_call"],
+      defaultOn: false,
+    };
+    expect(GUARDRAIL_PRESETS["raivana"]).toEqual(expectedPreset);
+  });
+
+  it("uses the provider key the proxy's provider list generates, so saved guardrails keep their name and logo", () => {
+    const providerParams = { raivana: { ui_friendly_name: "Raivana" } };
+    populateGuardrailProviders(providerParams);
+    populateGuardrailProviderMap(providerParams);
+    const provider = GUARDRAIL_PRESETS["raivana"].provider;
+
+    expect(getGuardrailLogoAndName("raivana")).toEqual({ logo: guardrailLogoMap.Raivana, displayName: "Raivana" });
+    expect(Object.keys(getGuardrailProviders())).toContain(provider);
+    expect(PARTNER_GUARDRAIL_CARDS.find((card) => card.id === "raivana")?.providerKey).toBe(provider);
   });
 });
