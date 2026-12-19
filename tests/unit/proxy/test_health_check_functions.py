@@ -1459,3 +1459,25 @@ def test_split_by_model_ids_passes_anything_without_a_listed_model_id_to_the_rou
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+def test_health_check_messages_replace_the_random_probe_message() -> None:
+    custom_messages: Final = [{"role": "user", "content": '{"text": "ping"}'}]
+
+    probe_params: Final = update_litellm_params_for_health_check(
+        model_info={"mode": "chat", "health_check_messages": custom_messages},
+        litellm_params={"model": "openai/classifier"},
+    )
+
+    assert probe_params["messages"] == custom_messages
+
+
+def test_health_check_without_messages_override_still_sends_a_probe_message() -> None:
+    probe_params: Final = update_litellm_params_for_health_check(
+        model_info={"mode": "chat"},
+        litellm_params={"model": "openai/classifier"},
+    )
+
+    messages: Final = probe_params["messages"]
+    assert isinstance(messages, list)
+    assert messages
