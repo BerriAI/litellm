@@ -37,7 +37,8 @@ def test_shortening_budget_duration_moves_reset_at_onto_the_new_schedule(gateway
 BUDGET_COLUMNS: Final = (
     "budget_id, name, max_budget, soft_budget, max_parallel_requests, tpm_limit, rpm_limit, tpd_limit, "
     "model_max_budget, model_tpm_limit, model_rpm_limit, budget_duration, budget_limits, cap_policy, "
-    "budget_reset_count, allowed_models, temp_budget_increase, temp_budget_expiry, created_by, updated_by"
+    "budget_reset_count, allowed_models, temp_budget_increase, temp_budget_expiry, created_by, updated_by, "
+    "budget_period_start"
 )
 VOLATILE_INFO_FIELDS: Final = frozenset({"created_at", "updated_at", "budget_reset_at"})
 UNLOADED_RELATIONS: Final[dict[str, JsonValue]] = dict.fromkeys(
@@ -158,6 +159,7 @@ def test_partial_update_keeps_sibling_budget_fields(gateway: Gateway) -> None:
             "temp_budget_expiry": None,
             "created_by": creator,
             "updated_by": creator,
+            "budget_period_start": None,
         }
         _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=31, minutes=5))
 
