@@ -146,7 +146,7 @@ impl CustomImpersonation {
 
 impl CompatLogin for CustomImpersonation {
     async fn fetch_token(&self) -> Result<SecretValue, GoogleLoginFailure> {
-        self.held.get_or_fetch(self.generate()).await
+        self.held.get_or_fetch(|| self.generate()).await
     }
 }
 

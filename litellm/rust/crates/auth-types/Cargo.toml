@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+litellm-credential-refresh.workspace = true
 litellm-error.workspace = true
 litellm-secret-value.workspace = true
 serde.workspace = true

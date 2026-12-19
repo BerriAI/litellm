@@ -44,6 +44,15 @@ pub enum Error {
     },
 }
 
+impl From<litellm_credential_refresh::Error<Error>> for Error {
+    fn from(error: litellm_credential_refresh::Error<Error>) -> Self {
+        match error {
+            litellm_credential_refresh::Error::Expired => Self::ExpiredCredentials,
+            litellm_credential_refresh::Error::Source(error) => error,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CredentialFlow {
     #[error("profile")]
