@@ -639,6 +639,7 @@ class LiteLLMRoutes(enum.Enum):
         "/user/info",
         "/v2/user/info",
         "/management/v1/users/me",
+        "/management/v1/users/me/permissions",
         "/model/info",
         "/v1/model/info",
         "/v2/model/info",
