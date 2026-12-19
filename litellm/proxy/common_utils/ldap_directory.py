@@ -458,6 +458,16 @@ def _read_member(
     return entries[0] if entries else None
 
 
+def _settled_reads(reads: Sequence[_Entry | DirectoryError | None]) -> _Entry | DirectoryError | None:
+    failure: Final = next((read for read in reads if isinstance(read, DirectoryError)), None)
+    if failure is not None:
+        return failure
+    entries: Final = tuple(read for read in reads if isinstance(read, _Entry))
+    if len(frozenset(entry.dn for entry in entries)) > 1:
+        return _AMBIGUOUS
+    return entries[0] if entries else None
+
+
 def _read_members(
     client: LDAPConnection, settings: LDAPSyncSettings, missed: Sequence[tuple[DnKey, str]], stop: Event
 ) -> Mapping[DnKey, _Entry | DirectoryError | None]:
@@ -467,7 +477,12 @@ def _read_members(
             if isinstance(read, DirectoryError):
                 return
 
-    return MappingProxyType(dict(reads()))
+    return MappingProxyType(
+        {
+            key: _settled_reads(tuple(read for _, read in group))
+            for key, group in groupby(reads(), key=lambda read: read[0])
+        }
+    )
 
 
 def _member_options(settings: LDAPSyncSettings, entry: _Entry) -> tuple[tuple[str, object], ...]:
@@ -710,13 +725,13 @@ def _next_level(
         (settings.member_attribute, "objectClass"),
         stop,
     )
-    spellings: Final = MappingProxyType(
-        {dn.key: value for value, dn in reversed(tuple(parsed.items())) if dn is not None}
+    unresolved: Final = frozenset(
+        dn.key
+        for dn in candidates
+        if searched.get(dn.key, _FAILED_SEARCH) == _FAILED_SEARCH and not isinstance(found_groups.get(dn.key), _Entry)
     )
     missed: Final = tuple(
-        (key, spellings[key])
-        for key in dict.fromkeys(dn.key for dn in candidates)
-        if searched.get(key, _FAILED_SEARCH) == _FAILED_SEARCH and not isinstance(found_groups.get(key), _Entry)
+        sorted((dn.key, value) for value, dn in parsed.items() if dn is not None and dn.key in unresolved)
     )
     users: Final = MappingProxyType({**searched, **_read_members(client, settings, missed, stop)})
     known: Final = MappingProxyType(
