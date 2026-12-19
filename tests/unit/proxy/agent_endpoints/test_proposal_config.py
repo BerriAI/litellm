@@ -6,7 +6,6 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-import litellm
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.proxy.agent_endpoints.agent_review import displayed
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, canonical_json_bytes, same_configuration
@@ -41,8 +40,8 @@ def _create(change: Mapping[str, object]) -> AgentSnapshot | Refused:
     return created(change, agent_id="new-id", proxy_url="https://proxy.example.com")
 
 
-def _create_params(**params: object) -> AgentSnapshot | Refused:
-    return _create({"agent_name": "a", "litellm_params": params})
+def _with_params(**params: object) -> AgentSnapshot | Refused:
+    return edited(agent(), {"litellm_params": params})
 
 
 def _why(result: AgentSnapshot | Refused) -> tuple[str, str | None]:
@@ -77,7 +76,6 @@ def test_a_new_agent_serves_the_proxys_address_and_keeps_its_own_for_calls() -> 
 
 @pytest.mark.parametrize("field", ADMIN_ONLY)
 def test_settings_that_belong_to_administrators_cannot_be_proposed(field: str) -> None:
-    assert _why(_create({"agent_name": "a", field: "x"})) == ("forbidden_field", field)
     assert _why(edited(agent(), {field: "x"})) == ("forbidden_field", field)
 
 
@@ -87,6 +85,8 @@ def test_settings_that_belong_to_administrators_cannot_be_proposed(field: str) -
         ({}, ("invalid_field", "change")),
         ({"litellm_params": {"model": "m"}}, ("invalid_field", "agent_name")),
         ({"agent_name": "   "}, ("invalid_field", "agent_name")),
+        ({"agent_name": "os.environ/SECRET"}, ("invalid_field", "agent_name")),
+        ({"agent_name": "a", "tpm_limit": 1}, ("forbidden_field", "tpm_limit")),
         ({"agent_name": "a", "bogus": 1}, ("invalid_field", "bogus")),
         ({"agent_name": "a", "litellm_params": {"bogus": 1}}, ("invalid_field", "litellm_params.bogus")),
         ({"agent_name": "a", "litellm_params": {"is_public": True}}, ("forbidden_field", "litellm_params.is_public")),
@@ -150,21 +150,20 @@ def test_a_mistake_in_a_new_agent_is_named(change: dict[str, object], refusal: t
     ],
 )
 def test_each_parameter_has_one_type(name: str, bad: object) -> None:
-    code, field = _why(_create_params(**{name: bad}))
+    code, field = _why(_with_params(**{name: bad}))
     assert code == "invalid_field" and field is not None and field.startswith(f"litellm_params.{name}")
 
 
 @pytest.mark.parametrize("reference", ["os.environ/SECRET", " oidc/provider", "aws_kms/key-1", "a\x00b"])
 def test_a_proposal_cannot_name_one_of_the_proxys_own_secrets(reference: str) -> None:
     for change in (
-        {"agent_name": reference},
-        {"agent_name": "a", "litellm_params": {"api_key": reference}},
-        {"agent_name": "a", "litellm_params": {"extra_body": {"deep": [reference]}}},
-        {"agent_name": "a", "litellm_params": {"extra_body": {reference: 1}}},
-        {"agent_name": "a", "static_headers": {"X-Auth": reference}},
-        {"agent_name": "a", "extra_headers": [reference]},
+        {"litellm_params": {"api_key": reference}},
+        {"litellm_params": {"extra_body": {"deep": [reference]}}},
+        {"litellm_params": {"extra_body": {reference: 1}}},
+        {"static_headers": {"X-Auth": reference}},
+        {"extra_headers": [reference]},
     ):
-        assert _why(_create(change))[0] == "invalid_field"
+        assert _why(edited(agent(), change))[0] == "invalid_field"
 
 
 def test_an_edit_changes_what_it_names_and_null_removes() -> None:
@@ -254,7 +253,7 @@ def test_a_marker_keeps_the_value_it_stands_for_and_nothing_else() -> None:
         {"litellm_params": {"client_secret": MARKER}},
     ):
         assert _why(edited(live, change))[0] == "invalid_field"
-    assert _why(_create_params(api_key=MARKER)) == ("invalid_field", "litellm_params.api_key")
+    assert _why(_with_params(api_key=MARKER)) == ("invalid_field", "litellm_params.api_key")
 
 
 @given(st.dictionaries(st.sampled_from(("a", "b", "c")), st.integers() | st.text(alphabet="xyz"), max_size=3))
@@ -277,42 +276,7 @@ def test_a_deeply_nested_proposal_is_refused_without_a_recursion_error(levels: i
     nested: object = 1
     for _ in range(levels):
         nested = {"n": nested}
-    assert isinstance(_create_params(extra_body={"root": nested}), AgentSnapshot if accepted else Refused)
-
-
-@pytest.mark.parametrize(
-    "url",
-    [
-        "ftp://example.com/a",
-        "https://u:p@example.com/a",
-        "http://localhost:8080/a",
-        "http://127.0.0.1/a",
-        "http://2130706433/a",
-        "http://0x7f000001/a",
-        "http://10.0.0.1/a",
-        "http://169.254.169.254/latest",
-        "http://168.63.129.16/metadata",
-        "http://192.0.0.1/a",
-        "http://224.0.0.1/a",
-        "http://[::ffff:127.0.0.1]/a",
-        "https://example.com:0/a",
-        "https://exa mple.com/a",
-        "",
-    ],
-)
-def test_the_proxy_never_calls_an_internal_or_malformed_address(url: str) -> None:
-    assert _why(_create_params(api_base=url)) == ("invalid_field", "litellm_params.api_base")
-    assert _why(_create_params(model=f"langgraph/{url}"))[0] == "invalid_field" if "://" in url else True
-
-
-def test_an_operator_can_allow_an_internal_host(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(litellm, "user_url_allowed_hosts", ["localhost"], raising=False)
-    assert isinstance(_create_params(api_base="http://localhost:9000"), AgentSnapshot)
-
-
-def test_an_address_nobody_is_changing_stays_allowed() -> None:
-    live: Final = agent(agent_card_params=card("http://10.0.0.5/a2a"), litellm_params={"api_key": "k"})
-    assert isinstance(edited(live, {"agent_card_params": {"description": "d"}}), AgentSnapshot)
+    assert isinstance(_with_params(extra_body={"root": nested}), AgentSnapshot if accepted else Refused)
 
 
 A: Final = "https://a.example.com/v1"

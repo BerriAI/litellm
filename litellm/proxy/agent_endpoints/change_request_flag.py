@@ -52,8 +52,7 @@ class ChangeRequestGatedRoute(APIRoute):
         handler: Final = super().get_route_handler()
 
         async def handle(request: Request) -> Response:
-            # Auth parses forms with request.form(), consuming the stream. Withdrawal
-            # needs the original byte count, not the number of parsed form fields.
+            # Auth parses a form straight from the stream, and the handler still needs the bytes that were sent.
             if request.method == "POST" and is_form_content_type(request.headers.get("content-type", "")):
                 await request.body()
             try:

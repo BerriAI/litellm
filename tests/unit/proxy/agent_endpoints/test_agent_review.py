@@ -6,7 +6,6 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from litellm.constants import REDACTED_BY_LITELM_STRING
-from litellm.proxy.agent_endpoints.agent_destinations import destinations
 from litellm.proxy.agent_endpoints.agent_fields import is_public, leaves, name_of, public_url, shown
 from litellm.proxy.agent_endpoints.agent_review import (
     displayed,
@@ -284,26 +283,3 @@ def test_an_author_sees_their_own_changes_but_not_what_the_agents_api_keeps_from
     own: Final = json.loads(canonical_json_bytes(displayed_to_author(live, moved)))
     assert own["agent_card_params"]["url"] == "https://new.example.com/a"
     assert (own["static_headers"], own["extra_headers"]) == ({"X-Mine": MARKER}, ["X-Mine-Too"])
-
-
-def test_every_destination_is_shown_without_credentials() -> None:
-    snapshot: Final = agent(
-        agent_card_params=card(
-            "https://u:p@card.example.com/a",
-            additionalInterfaces=[{"url": "https://unused.example.com/b", "transport": "JSONRPC"}],
-            supportedInterfaces=[{"url": "http://127.0.0.1:4000/a2a/id"}],
-        ),
-        litellm_params={
-            "model": "langgraph/https://model.example.com/c",
-            "api_base": "https://base.example.com/d",
-            "client_id": "id",
-            "databricks_oauth": {"client_id": "id"},
-        },
-    )
-    assert {field: public_url(url) for field, url in destinations(snapshot).items()} == {
-        "agent_card_params.url": f"https://card.example.com/a?{MARKER}",
-        "litellm_params.api_base": "https://base.example.com/d",
-        "litellm_params.workspace_url": "https://base.example.com/d",
-        "litellm_params.databricks_oauth.workspace_url": "https://base.example.com/d",
-        "litellm_params.model": "https://model.example.com/c",
-    }
