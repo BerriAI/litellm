@@ -5,7 +5,11 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import is_anthropic_tool_search_use
-from litellm.types.llms.anthropic import ANTHROPIC_TOOL_SEARCH_TOOL_TYPES, AnthropicToolSearchToolRegex
+from litellm.types.llms.anthropic import (
+    ANTHROPIC_TOOL_SEARCH_TOOL_NAMES,
+    ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
+    AnthropicToolSearchToolRegex,
+)
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     ALL_RESPONSES_API_TOOL_PARAMS,
@@ -60,6 +64,7 @@ __all__ = [
 
 ANTHROPIC_TOOL_SEARCH_TOOL_TYPE: Final = "tool_search_tool_regex_20251119"
 ANTHROPIC_TOOL_SEARCH_TOOL_NAME: Final = "tool_search_tool_regex"
+_SEARCH_TOOL_NAMES: Final = ANTHROPIC_TOOL_SEARCH_TOOL_NAMES | {CLIENT_TOOL_SEARCH_FUNCTION_NAME}
 ToolSearchCallStatus: TypeAlias = Literal["in_progress", "completed", "incomplete"]
 ToolSearchExecution: TypeAlias = Literal["server", "client"]
 
@@ -119,7 +124,7 @@ def has_client_tool_search(tools: Sequence[object] | None) -> bool:
     return any(is_client_tool_search_tool(tool) for tool in tools or ())
 
 
-def _calls_a_tool_named_tool_search(chat_tool: object) -> bool:
+def _is_named_like_a_search_tool(chat_tool: object) -> bool:
     from litellm.llms.anthropic.chat.transformation import basic_sanitize_anthropic_tool_name
 
     try:
@@ -127,7 +132,7 @@ def _calls_a_tool_named_tool_search(chat_tool: object) -> bool:
     except ValidationError:
         return False
     name: Final = parsed.function.name if parsed.function is not None else parsed.name
-    return isinstance(name, str) and basic_sanitize_anthropic_tool_name(name) == CLIENT_TOOL_SEARCH_FUNCTION_NAME
+    return isinstance(name, str) and basic_sanitize_anthropic_tool_name(name) in _SEARCH_TOOL_NAMES
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,7 +265,7 @@ def request_replays_tool_search(
     if any(is_anthropic_tool_search_chat_tool(tool) for tool in tools):
         return provider_builds_anthropic_request(model, custom_llm_provider)
     return (
-        has_server_tool_search(tools) or not any(map(_calls_a_tool_named_tool_search, chat_tools))
+        has_server_tool_search(tools) or not any(map(_is_named_like_a_search_tool, chat_tools))
     ) and route_runs_tool_search(model, custom_llm_provider)
 
 

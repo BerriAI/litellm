@@ -1865,17 +1865,40 @@ _QUERY_PARAMETERS: Final = {"type": "object", "properties": {"query": {"type": "
 
 
 @pytest.mark.parametrize(
-    "app_tool_search",
+    ("app_tool_search", "sent_name"),
     [
-        {"type": "function", "name": "tool_search", "parameters": _QUERY_PARAMETERS},
-        {"type": "function", "name": "tool search", "parameters": _QUERY_PARAMETERS},
-        {"type": "function", "name": "tool.search", "parameters": _QUERY_PARAMETERS},
-        {"type": "namespace", "name": "tool.search", "description": "Search", "parameters": _QUERY_PARAMETERS},
+        ({"type": "function", "name": "tool_search", "parameters": _QUERY_PARAMETERS}, "tool_search"),
+        ({"type": "function", "name": "tool search", "parameters": _QUERY_PARAMETERS}, "tool_search"),
+        ({"type": "function", "name": "tool.search", "parameters": _QUERY_PARAMETERS}, "tool_search"),
+        (
+            {"type": "namespace", "name": "tool.search", "description": "Search", "parameters": _QUERY_PARAMETERS},
+            "tool_search",
+        ),
+        (
+            {"type": "function", "name": "tool_search_tool_regex", "parameters": _QUERY_PARAMETERS},
+            "tool_search_tool_regex",
+        ),
+        (
+            {"type": "function", "name": "tool search tool regex", "parameters": _QUERY_PARAMETERS},
+            "tool_search_tool_regex",
+        ),
+        (
+            {"type": "function", "name": "tool_search_tool_bm25", "parameters": _QUERY_PARAMETERS},
+            "tool_search_tool_bm25",
+        ),
     ],
-    ids=["function", "function with a space", "function with a dot", "namespace without members"],
+    ids=[
+        "function",
+        "function with a space",
+        "function with a dot",
+        "namespace without members",
+        "function named like the regex search tool",
+        "function named like the regex search tool with spaces",
+        "function named like the bm25 search tool",
+    ],
 )
 def test_stateless_follow_up_leaves_out_a_replayed_search_when_the_app_offers_its_own_tool_search_function(
-    respx_mock: respx.MockRouter, app_tool_search: Mapping[str, object]
+    respx_mock: respx.MockRouter, app_tool_search: Mapping[str, object], sent_name: str
 ) -> None:
     loaded_weather_tool: Final = {key: value for key, value in _WEATHER_TOOL.items() if key != "defer_loading"}
     route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
@@ -1903,7 +1926,7 @@ def test_stateless_follow_up_leaves_out_a_replayed_search_when_the_app_offers_it
 
     assert _sent_search_blocks(route) == []
     assert [tool["name"] for tool in json.loads(route.calls.last.request.content)["tools"]] == [
-        "tool_search",
+        sent_name,
         "get_weather",
     ]
 
