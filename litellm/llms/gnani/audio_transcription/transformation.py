@@ -199,6 +199,10 @@ def _caller_fields(payload: _PrismaTranscript) -> _CallerFields:
 
 
 class GnaniAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
+    @property
+    def has_native_transcription_endpoint(self) -> bool:
+        return True
+
     def get_supported_openai_params(
         self, model: str
     ) -> list[OpenAIAudioTranscriptionOptionalParams]:  # mutable-ok: the public capability API returns a list
