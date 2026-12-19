@@ -103,12 +103,6 @@ export function Comments({
   const [resolved, setResolved] = useState(false);
   const [previous, setPrevious] = useState(discussion);
   const [draft, setDraft] = useState<Draft>({ body: "", passage: discussion.selection || null });
-  // Selecting the same passage again starts a new comment, even from the Resolved tab.
-  if (previous !== discussion) {
-    setPrevious(discussion);
-    setResolved(false);
-    setDraft({ body: draft.body, passage: discussion.selection });
-  }
   const queryOptions = {
     queryKey: ["artifact-comments", scope, id],
     queryFn: ({ signal }: { signal: AbortSignal }) => loadComments(id, signal),
@@ -130,11 +124,16 @@ export function Comments({
     onSuccess: async (_, change) => {
       await query.refetch();
       if ("comment_id" in change) setResolved(change.resolved);
-      else setDraft({ body: "" });
+      else setDraft((current) => (current === change ? { body: "" } : current));
     },
     onError: () => void query.refetch(),
   });
 
+  if (previous !== discussion) {
+    setPrevious(discussion);
+    setResolved(false);
+    setDraft({ body: isPending ? "" : draft.body, passage: discussion.selection });
+  }
   const rows = query.data ?? [];
   const replies = groupReplies(rows);
   const threads = rows.filter((row) => !row.parent_id && row.resolved === resolved).reverse();
@@ -286,7 +285,7 @@ function Composer({
       className="space-y-3"
       onSubmit={(event) => {
         event.preventDefault();
-        if (!isPending && !lostThread && draft.body.trim()) mutate({ ...draft, body: draft.body.trim() });
+        if (!isPending && !lostThread && draft.body.trim()) mutate(draft);
       }}
     >
       {draft.passage && quote(draft.passage)}

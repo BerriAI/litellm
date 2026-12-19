@@ -581,22 +581,24 @@ async def test_artifact_discussion_follows_access_and_only_thread_authors_or_edi
     from tests.unit.proxy.artifacts.fakes import UPDATED_AT, matches
 
     class Comments:
-        def __init__(self):
-            self.rows = []
+        def __init__(self) -> None:
+            self.rows: list[SimpleNamespace] = []
 
-        async def create(self, data):
-            row = SimpleNamespace(**data, comment_id=str(uuid4()), created_at=UPDATED_AT, resolved=False, author=None)
+        async def create(self, data: dict[str, object]) -> SimpleNamespace:
+            row: Final = SimpleNamespace(
+                **data, comment_id=str(uuid4()), created_at=UPDATED_AT, resolved=False, author=None
+            )
             self.rows.append(row)
             return row
 
-        async def find_many(self, where, **kwargs):
+        async def find_many(self, where: dict[str, object], **kwargs: object) -> list[SimpleNamespace]:
             return [row for row in self.rows if matches(row, where)]
 
-        async def find_first(self, where):
+        async def find_first(self, where: dict[str, object]) -> SimpleNamespace | None:
             return next(iter(await self.find_many(where)), None)
 
-        async def update_many(self, where, data):
-            found = await self.find_many(where)
+        async def update_many(self, where: dict[str, object], data: dict[str, bool]) -> int:
+            found: Final = await self.find_many(where)
             for row in found:
                 row.resolved = data["resolved"]
             return len(found)

@@ -2,6 +2,7 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { Comments } from "./Comments";
 import ArtifactPage from "./page";
 import { artifactFrameDocument } from "@/app/(dashboard)/artifacts/utils";
 import { renderWithProviders, testQueryClient } from "../../../tests/test-utils";
@@ -330,6 +331,33 @@ describe("Artifact viewer page", () => {
     expect(await screen.findByTitle("Artifact: Q4 report")).toBeInTheDocument();
     expect(askedWhileLoading).toEqual([]);
     expect(asked).toEqual(["/artifact/art-1"]);
+  });
+
+  it("keeps a new passage selected while the previous comment finishes saving", async () => {
+    const user = userEvent.setup();
+    const article = document.createElement("article");
+    article.textContent = "First Second";
+    const panel = (offsets: string) => (
+      <Comments
+        id="art-1"
+        scope="reader"
+        fingerprint={ARTIFACT.content_hash}
+        discussion={{ article, selection: `#passage-${ARTIFACT.content_hash}-${offsets}` }}
+        close={vi.fn()}
+      />
+    );
+    answers["/artifact/art-1/comments"] = { status: 200, body: [] };
+    const { rerender } = renderWithProviders(panel("0-5"));
+    await user.type(await screen.findByRole("textbox"), "First question");
+    const pending = Promise.withResolvers<Response>();
+    vi.mocked(fetch).mockReturnValueOnce(pending.promise);
+    await user.click(screen.getByRole("button", { name: "Comment" }));
+    expect(screen.getByRole("textbox")).toBeDisabled();
+    rerender(panel("6-12"));
+    pending.resolve(new Response(JSON.stringify({ comment_id: "first" }), { status: 201 }));
+    await waitFor(() => expect(screen.getByRole("textbox")).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Second" })).toBeVisible();
+    expect(screen.getByRole("textbox")).toHaveValue("");
   });
 
   it("shows the selected passage and its replies, then moves the discussion to Resolved", async () => {
