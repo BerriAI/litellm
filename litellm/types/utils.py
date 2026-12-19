@@ -243,6 +243,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_bedrock_native_structured_output_by_default: ReadOnly[bool | None]
     supports_parallel_function_calling: bool | None
     supports_web_search: bool | None
+    supports_service_tier: ReadOnly[bool | None]
     supports_reasoning: bool | None
     supports_sampling_params: ReadOnly[bool | None]
     supports_adaptive_thinking: bool | None

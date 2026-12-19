@@ -23,7 +23,7 @@ import DeleteResourceModal from "../common_components/DeleteResourceModal";
 import { toast } from "@/lib/toast";
 import CredentialModal from "./CredentialModal";
 import CredentialsTable from "./CredentialsTable";
-import { buildCredential, type CredentialSubmission } from "./credential_form_helpers";
+import { buildCredential, buildNewCredential, type CredentialSubmission } from "./credential_form_helpers";
 
 export default function CredentialsPanel() {
   const { t } = useTranslation();
@@ -64,7 +64,7 @@ export default function CredentialsPanel() {
       return;
     }
     try {
-      const newCredential = buildCredential(submission, submission.credential_values);
+      const newCredential = buildNewCredential(submission);
       await credentialCreateCall(accessToken, newCredential);
       toast.success(t("modelAdd.credentialsPanel.added"));
       setIsAddModalOpen(false);

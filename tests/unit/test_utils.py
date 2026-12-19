@@ -1270,6 +1270,13 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_pdf_input": {"type": "boolean"},
             "supports_part_media_resolution": {"type": "boolean"},
             "supports_media_in_tool_response": {"type": "boolean"},
+            "gemini_supports_function_call_id": {"type": "boolean"},
+            "gemini_supports_penalty_parameters": {"type": "boolean"},
+            "gemini_uses_thinking_level": {"type": "boolean"},
+            "gemini_supports_integer_enums": {"type": "boolean"},
+            "gemini_requires_thought_signature": {"type": "boolean"},
+            "gemini_uses_v1alpha_api": {"type": "boolean"},
+            "gemini_supports_response_json_schema": {"type": "boolean"},
             "supports_speech_metadata": {"type": "boolean"},
             "prompt_cache_max_breakpoints": {"type": "integer", "minimum": 1},
             "prompt_cache_min_tokens": {"type": "number"},
@@ -1287,6 +1294,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_box_questions": {"type": "boolean"},
             "supports_continuous_language_detection": {"type": "boolean"},
             "supports_vision": {"type": "boolean"},
+            "supports_service_tier": {"type": "boolean"},
             "supports_web_search": {"type": "boolean"},
             "token_count_framing": {"type": "integer"},
             "token_count_tool_framing": {"type": "integer"},
@@ -10898,6 +10906,66 @@ def test_trimming_should_not_change_original_messages():
     messages_copy = copy.deepcopy(messages)
     trimmed_messages = trim_messages(messages, max_tokens=12, model="gpt-4-0613")
     assert messages == messages_copy
+
+
+def test_trimming_shortens_a_long_refusal_part_like_the_same_words_in_a_text_part() -> None:
+    def trimmed(kind: str) -> list[dict[str, object]]:
+        history: Final = [
+            {"role": "user", "content": "A request"},
+            {"role": "assistant", "content": [{"type": kind, kind: "I cannot help with that request. " * 40}]},
+            {"role": "user", "content": "Please suggest a safe alternative."},
+        ]
+        return trim_messages(history, model="gpt-4o", max_tokens=60)
+
+    as_text: Final = trimmed("text")
+    shortened: Final = as_text[0]["content"][0]["text"]
+
+    assert 0 < len(shortened) < len("I cannot help with that request. " * 40)
+    assert trimmed("refusal") == [
+        {"role": "assistant", "content": [{"type": "refusal", "refusal": shortened}]},
+        *as_text[1:],
+    ]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "openai/gpt-4o",
+        "anthropic/claude-haiku-4-5",
+        "vertex_ai/gemini-2.5-pro",
+        "bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0",
+    ],
+)
+def test_trimming_with_provider_prefixed_model_uses_the_catalog_context_window(model: str) -> None:
+    assert model not in litellm.model_cost
+    max_input_tokens: Final = litellm.get_model_info(model)["max_input_tokens"]
+    assert max_input_tokens is not None
+    budget: Final = 20
+    messages: Final = [{"role": "user", "content": "lorem ipsum " * 300}]
+
+    trimmed_messages: Final = trim_messages(messages, model=model, trim_ratio=budget / max_input_tokens)
+
+    assert get_token_count(trimmed_messages, model=model) <= budget
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["openai/model-litellm-does-not-map", "unknown-provider/gpt-4o", "model-litellm-does-not-map", "GPT-4o"],
+)
+def test_trimming_with_unmapped_model_returns_messages_unchanged_and_prints_nothing(
+    model: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(litellm, "suppress_debug_info", False)
+    messages: Final = [{"role": "user", "content": "lorem ipsum " * 300}]
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM"):
+        assert trim_messages(messages, model=model) == messages
+
+    assert capsys.readouterr().out == ""
+    assert caplog.records == []
 
 
 @pytest.mark.parametrize("model", ["gpt-5.4-mini", "claude-sonnet-4-6"])
