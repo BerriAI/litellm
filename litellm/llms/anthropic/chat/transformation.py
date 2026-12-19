@@ -936,7 +936,7 @@ def _with_strict_input_schema(tool: Mapping[str, object]) -> Mapping[str, object
     input_schema: Final = object_mapping(tool.get("input_schema"))
     if input_schema is None:
         return None
-    strict_schema: Final = AnthropicConfig.native_output_schema(defs_unpacked(input_schema))
+    strict_schema: Final = AnthropicConfig.native_output_schema(defs_unpacked(input_schema, keep_ref_siblings=True))
     if strict_schema is None:
         return None
     return {**tool, "input_schema": sanitize_input_schema_for_anthropic(strict_schema), "strict": True}

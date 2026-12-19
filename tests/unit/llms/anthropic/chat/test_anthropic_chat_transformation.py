@@ -13401,6 +13401,39 @@ def test_strict_tool_keywords_claude_cannot_compile_move_into_the_description():
     assert "0" in score["description"] and "10" in score["description"]
 
 
+def test_a_strict_tool_keeps_the_required_fields_written_beside_a_ref():
+    parameters: Final = {
+        "type": "object",
+        "properties": {"address": {"$ref": "#/$defs/Address", "required": ["country"]}},
+        "required": ["address"],
+        "additionalProperties": False,
+        "$defs": {
+            "Address": {
+                "type": "object",
+                "properties": {"country": {"type": "string"}, "zip": {"type": "string"}},
+                "additionalProperties": False,
+            }
+        },
+    }
+
+    (tool,) = _mapped_tools(AnthropicConfig(), "claude-opus-5", {"tools": [_strict_openai_tool(parameters=parameters)]})
+
+    assert tool["strict"] is True
+    assert tool["input_schema"] == {
+        "type": "object",
+        "properties": {
+            "address": {
+                "type": "object",
+                "properties": {"country": {"type": "string"}, "zip": {"type": "string"}},
+                "required": ["country"],
+                "additionalProperties": False,
+            }
+        },
+        "required": ["address"],
+        "additionalProperties": False,
+    }
+
+
 @pytest.mark.parametrize("strict", [False, None])
 def test_a_tool_that_does_not_ask_for_strict_is_sent_without_it(strict: bool | None, caplog: pytest.LogCaptureFixture):
     tool: Final = _strict_openai_tool()
