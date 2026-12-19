@@ -409,9 +409,26 @@ class _Redrive:
         return f"headroom-gateway-turn:{self.turn.turn_id}:{self.turn.round}"
 
 
-def _gateway_turn_of(params: Mapping[str, object]) -> HeadroomRequestContext | None:
+def _gateway_turn_of(params: Mapping[str, object], guardrail_name: str | None) -> HeadroomRequestContext | None:
     context: Final = params.get(HEADROOM_REQUEST_CONTEXT_KEY)
-    return context if isinstance(context, HeadroomRequestContext) and context.gateway_turn is not None else None
+    if not isinstance(context, HeadroomRequestContext) or context.gateway_turn is None:
+        return None
+    return context if context.gateway_turn.guardrail_name == guardrail_name else None
+
+
+def _inspects_input_after(callback: object, headroom: CustomGuardrail, request_data: Mapping[str, object]) -> bool:
+    """Whether ``callback`` is another guardrail that still inspects this request's input after Headroom. A re-drive
+    round skips the input guardrails the request already ran, so what Headroom sends in it would go unchecked."""
+    if callback is headroom or not isinstance(callback, CustomGuardrail):
+        return False
+    return callback.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
+        request_data, GuardrailEventHooks.during_call
+    ) or (
+        callback.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
+            request_data, GuardrailEventHooks.pre_call
+        )
+        and not callback.pre_call_hook_ran_or_raised(request_data)
+    )
 
 
 def _plain_response(response: object) -> Mapping[str, object] | None:
@@ -886,6 +903,7 @@ class HeadroomGuardrail(CustomGuardrail):
             and row_key == "messages"
             and affinity is not None
             and (not request_data.get("stream") or self.compression_mode == "ccr")
+            and not any(_inspects_input_after(callback, self, request_data) for callback in litellm.callbacks)
         )
         mode: Final[HeadroomCompressionMode] = (
             "lossless" if self.compression_mode == "ccr" and not can_redrive else self.compression_mode
@@ -947,7 +965,11 @@ class HeadroomGuardrail(CustomGuardrail):
                 self._gateway_turn_retry_at = 0.0
                 rewrites, dropped = request_rewrites(payload, body)
                 if can_redrive and turn_id is not None:
-                    turn = HeadroomGatewayTurn(turn_id, tools=turn_tools(payload.get("tools"), rewrites.get("tools")))
+                    turn = HeadroomGatewayTurn(
+                        turn_id,
+                        tools=turn_tools(payload.get("tools"), rewrites.get("tools")),
+                        guardrail_name=self.guardrail_name,
+                    )
                     context = HeadroomRequestContext(
                         frozenset(), affinity, time.monotonic() + _HASH_CACHE_TTL_SECONDS, turn
                     )
@@ -1163,7 +1185,10 @@ class HeadroomGuardrail(CustomGuardrail):
         effective: Final = kwargs if base_result is None else _REQUEST_DATA_ADAPTER.validate_python(base_result)
         if not effective.get("stream") or effective.get("background"):
             return base_result
-        if not has_headroom_retrieve_tool(effective.get("tools")) and _gateway_turn_of(effective) is None:
+        if (
+            not has_headroom_retrieve_tool(effective.get("tools"))
+            and _gateway_turn_of(effective, self.guardrail_name) is None
+        ):
             return base_result
         return as_converted_stream(effective, HEADROOM_INTERCEPTION_PREFIX)
 
@@ -1177,7 +1202,7 @@ class HeadroomGuardrail(CustomGuardrail):
         custom_llm_provider: str,
         kwargs: object,
     ) -> tuple[bool, dict[str, object]]:
-        context: Final = _gateway_turn_of(_REQUEST_DATA_ADAPTER.validate_python(kwargs))
+        context: Final = _gateway_turn_of(_REQUEST_DATA_ADAPTER.validate_python(kwargs), self.guardrail_name)
         if context is not None:
             redrive: Final = await self._answer_gateway_turn(response, tools, stream, context)
             if redrive is None:

@@ -16,12 +16,14 @@ class HeadroomGatewayTurn:
     """A gateway turn Headroom may ask LiteLLM to call the model again for, and the round the next answer is.
 
     ``tools`` are the tools the turn was sent with, as the caller sent them and as Headroom rewrote them; a
-    re-drive may offer the model only these.
+    re-drive may offer the model only these. ``guardrail_name`` names the guardrail that opened the turn, the only
+    one that answers it.
     """
 
     turn_id: str
     round: int = 0
     tools: tuple[Mapping[str, object], ...] = ()
+    guardrail_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

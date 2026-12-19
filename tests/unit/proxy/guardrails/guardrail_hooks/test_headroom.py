@@ -36,6 +36,7 @@ import respx
 from fastapi import HTTPException
 
 import litellm
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.chat_completion_agentic_loop import billed_responses_follow_up
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -49,6 +50,7 @@ from litellm.proxy.spend_tracking.compression_savings import (
     extract_compression_saved_tokens,
 )
 from litellm.types.integrations.custom_logger import HEADROOM_CONVERTED_STREAM_KEY, HEADROOM_STREAM_OPTIONS_KEY
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.guardrails.guardrail_hooks.headroom import (
@@ -4083,7 +4085,9 @@ def _gateway_turn_context(round_no: int = 0, tools: tuple[dict[str, object], ...
             frozenset(),
             "turn-affinity",
             time.monotonic() + 600,
-            HeadroomGatewayTurn("turn-1", round_no, tools or (_retrieve_tool_definition(),)),
+            HeadroomGatewayTurn(
+                "turn-1", round_no, tools or (_retrieve_tool_definition(),), guardrail_name="headroom"
+            ),
         )
     }
 
@@ -4098,7 +4102,7 @@ def _done() -> httpx.Response:
 
 
 def _redriving_headroom(
-    *answers: httpx.Response | Exception | dict[str, object],
+    *answers: httpx.Response | Exception | dict[str, object], guardrail_name: str = "headroom"
 ) -> tuple[HeadroomGuardrail, list[dict[str, object]]]:
     """A Headroom whose /v1/compress/response gives ``answers`` in order, answering ``done`` once they run out."""
     pending: Final = list(answers)
@@ -4123,6 +4127,7 @@ def _redriving_headroom(
             gateway_turn=True,
             gateway_turn_redrive=True,
             compression_mode="ccr",
+            guardrail_name=guardrail_name,
         ),
         received,
     )
@@ -4191,7 +4196,9 @@ async def test_gateway_turn_offers_a_redrive_only_when_turned_on_for_a_routable_
     assert received[0]["gateway"]["can_redrive"] is can_redrive
     assert received[0]["config"]["mode"] == mode
     context: Final = request_data.get(HEADROOM_REQUEST_CONTEXT_KEY)
-    assert (context.gateway_turn if context else None) == (HeadroomGatewayTurn("turn-1") if can_redrive else None)
+    assert (context.gateway_turn if context else None) == (
+        HeadroomGatewayTurn("turn-1", guardrail_name="headroom") if can_redrive else None
+    )
 
 
 @pytest.mark.parametrize(
@@ -4313,6 +4320,58 @@ async def test_redrive_cannot_add_a_tool_the_turn_was_not_sent_with(
 
     assert response.choices[0].message.tool_calls[0].function.name == HEADROOM_RETRIEVE_TOOL_NAME
     assert len(openai_upstream.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_turn_is_answered_only_by_the_guardrail_that_opened_it(
+    openai_upstream: respx.Route, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    openai_upstream.mock(
+        side_effect=[
+            httpx.Response(200, json=_openai_tool_call_payload()),
+            httpx.Response(200, json=_openai_text_payload("row 37: NEEDLE-4417")),
+        ]
+    )
+    other_headroom, received = _redriving_headroom(
+        _redrive(_chat_redrive_rows(), [_retrieve_tool_definition()]), guardrail_name="other-headroom"
+    )
+
+    await _ask_chat(other_headroom, monkeypatch)
+
+    assert received == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_hook", "ran_before_headroom", "can_redrive"),
+    [
+        (GuardrailEventHooks.pre_call, False, False),
+        (GuardrailEventHooks.pre_call, True, True),
+        (GuardrailEventHooks.during_call, False, False),
+        (GuardrailEventHooks.post_call, False, True),
+    ],
+    ids=["input_guardrail_runs_after", "input_guardrail_ran_before", "during_call_guardrail", "output_guardrail"],
+)
+async def test_gateway_turn_offers_a_redrive_only_when_no_input_guardrail_runs_after_headroom(
+    monkeypatch: pytest.MonkeyPatch, event_hook: GuardrailEventHooks, ran_before_headroom: bool, can_redrive: bool
+) -> None:
+    rows: Final = [{"role": "user", "content": "A" * 5000}, {"role": "user", "content": "B?"}]
+    answer: Final = httpx.Response(
+        200, json={"body": {"messages": rows}, "turn_id": "turn-1", "obligations": ["redrive"], "headers": {}}
+    )
+    guardrail, received = _headroom(answer, gateway_turn_redrive=True)
+    tool_policy: Final = CustomGuardrail(guardrail_name="tool-policy", event_hook=event_hook, default_on=True)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail, tool_policy])
+    request_data: Final[dict[str, object]] = {"messages": rows, **_caller()}
+    if ran_before_headroom:
+        tool_policy.mark_pre_call_hook_ran(request_data)
+
+    await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(structured_messages=rows), request_data=request_data, input_type="request"
+    )
+
+    assert received[0]["gateway"]["can_redrive"] is can_redrive
+    assert (HEADROOM_REQUEST_CONTEXT_KEY in request_data) is can_redrive
 
 
 @pytest.mark.asyncio
