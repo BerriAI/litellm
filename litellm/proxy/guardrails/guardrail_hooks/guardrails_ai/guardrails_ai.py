@@ -7,7 +7,8 @@
 
 import json
 import os
-from typing import TYPE_CHECKING, Final, Literal, TypedDict
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Final, Literal, TypedDict, cast  # noqa: TID251  # messages isinstance-checked first
 
 from fastapi import HTTPException
 
@@ -24,6 +25,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks
 
 if TYPE_CHECKING:
+    from litellm.types.llms.openai import AllMessageValues
     from litellm.types.proxy.guardrails.guardrail_hooks.guardrails_ai import GuardrailsAIGuardrailConfigModel
     from litellm.types.utils import LLMResponseTypes
 
@@ -37,7 +39,7 @@ class GuardrailsAIResponse(TypedDict):
 
 class InferenceData(TypedDict):
     name: str
-    shape: list[int]
+    shape: Sequence[int]
     data: list
     datatype: str
 
@@ -157,16 +159,17 @@ class GuardrailsAI(CustomGuardrail):
         text: Final = get_last_user_message(data["messages"])
         if text is None:
             return data
-        if self.guardrails_ai_api_input_format == "inputs":
-            updated_text = await self.make_guardrails_ai_api_request_pre_call_request(
-                text_input=text, request_data=data
-            )
-        else:
-            _result: Final = await self.make_guardrails_ai_api_request(llm_output=text, request_data=data)
-            updated_text = _result.get("validatedOutput") or _result.get("rawLlmOutput") or text
-        data["messages"] = set_last_user_message(data["messages"], updated_text)
+        data["messages"] = set_last_user_message(data["messages"], await self._validated_text(text, data))
 
         return data
+
+    async def _validated_text(self, text: str, request_data: dict[str, object]) -> str:
+        if self.guardrails_ai_api_input_format == "inputs":
+            return await self.make_guardrails_ai_api_request_pre_call_request(
+                text_input=text, request_data=request_data
+            )
+        result: Final = await self.make_guardrails_ai_api_request(llm_output=text, request_data=request_data)
+        return result.get("validatedOutput") or result.get("rawLlmOutput") or text
 
     @log_guardrail_information
     async def async_pre_call_hook(
@@ -193,10 +196,22 @@ class GuardrailsAI(CustomGuardrail):
     async def async_logging_hook(
         self, kwargs: dict[str, object], result: object, call_type: str
     ) -> tuple[dict[str, object], object]:
-        if call_type == "acompletion" or call_type == "completion":
-            kwargs = await self.process_input(data=kwargs, call_type=call_type)
+        from litellm.litellm_core_utils.prompt_templates.common_utils import (
+            get_last_user_message,
+            set_last_user_message,
+        )
 
-        return kwargs, result
+        messages: Final = kwargs.get("messages")
+        if call_type not in ("acompletion", "completion") or not isinstance(messages, list):
+            return kwargs, result
+        chat_messages: Final = cast("list[AllMessageValues]", messages)  # cast-ok: isinstance(list) checked above
+        text: Final = get_last_user_message(chat_messages)
+        if text is None:
+            return kwargs, result
+        validated: Final = await self._validated_text(text, kwargs)
+        if validated == text:
+            return kwargs, result
+        return {**kwargs, "messages": set_last_user_message(chat_messages, validated)}, result
 
     @log_guardrail_information
     async def async_post_call_success_hook(
