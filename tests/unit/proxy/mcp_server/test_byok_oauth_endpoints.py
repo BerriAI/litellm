@@ -2001,7 +2001,7 @@ async def test_authenticated_browser_identity_checks_embedded_session(
 
     from litellm.proxy import proxy_server
     from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX
-    from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_bearer_token
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_session_token
     from litellm.proxy.mcp_server.byok_oauth_endpoints import get_authenticated_browser_user_id
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "local-test-encryption-key")
@@ -2015,7 +2015,7 @@ async def test_authenticated_browser_identity_checks_embedded_session(
         else datetime(2000 if case == "expired" else 2099, 1, 1, tzinfo=timezone.utc),
         is_session_token=True,
     )
-    key: Final = encrypt_bearer_token(session.model_dump_json(exclude_none=True), LITELLM_SESSION_TOKEN_PREFIX)
+    key: Final = encrypt_session_token(session.model_dump_json(exclude_none=True), LITELLM_SESSION_TOKEN_PREFIX)
     cookie: Final = jwt.encode(
         {"user_id": "alice", "key": None if case == "missing_key" else key, "login_method": "sso", "exp": 9999999999},
         "different-key-at-least-32-bytes-long" if case == "tampered" else "local-test-cookie-signing-key-32-bytes",

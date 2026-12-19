@@ -12653,6 +12653,7 @@ async def test_token_minted_credential_lists_tools_for_every_scope_shape(
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-session-credential-tools-list")
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "master-session-credential-tools-list")
     granted = granted_scope(scope, mcp_resource=False)
     assert not isinstance(granted, SubjectTokenRefusal)
     user = LiteLLM_UserTable(user_id="okta-user-1", user_email="okta@example.com", user_role="internal_user")

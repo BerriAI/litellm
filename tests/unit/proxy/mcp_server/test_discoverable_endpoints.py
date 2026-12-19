@@ -12335,7 +12335,7 @@ def _browser_session_cookie(
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX
-    from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_bearer_token
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_session_token
 
     monkeypatch.setattr(proxy_server, "master_key", signing_key)
     if proxy_server.prisma_client is None:
@@ -12346,7 +12346,7 @@ def _browser_session_cookie(
         expires=datetime(2000 if expired_session else 2099, 1, 1, tzinfo=timezone.utc),
     )
     key: Final = (
-        encrypt_bearer_token(session.model_dump_json(exclude_none=True), LITELLM_SESSION_TOKEN_PREFIX)
+        encrypt_session_token(session.model_dump_json(exclude_none=True), LITELLM_SESSION_TOKEN_PREFIX)
         if session_key is None
         else session_key
     )

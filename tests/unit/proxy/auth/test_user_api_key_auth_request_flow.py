@@ -7136,6 +7136,7 @@ async def test_cli_session_token_org_backfilled_from_team(monkeypatch):
     from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt-lit4688")
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "test-master-lit4688")
 
     cli_user = LiteLLM_UserTable(user_id="cli-user", user_role="internal_user", teams=["t-cli"], models=[])
     blob = ExperimentalUIJWTToken.get_cli_jwt_auth_token(user_info=cli_user, team_id="t-cli", team_alias="cli-team")
@@ -7858,10 +7859,14 @@ async def test_builder_succeeds_when_db_lookup_returns_valid_token():
     assert result.token == proxy_utils.hash_token("sk-db-lookup-test")
 
 
+_CLI_SESSION_MASTER_KEY = "test-cli-session-master-key"
+
+
 def _mint_cli_session_token(monkeypatch, *, user_id="cli-admin"):
     """Mint a CLI session token for a PROXY_ADMIN user so auth resolves on the
     admin early-return path (no prisma/common_checks needed)."""
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-cli-test")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", _CLI_SESSION_MASTER_KEY)
     from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
     user_info = LiteLLM_UserTable(
@@ -7889,7 +7894,7 @@ async def test_cli_session_token_authenticates_without_experimental_flag(monkeyp
     mock_request.query_params = {}
 
     with (
-        patch("litellm.proxy.proxy_server.master_key", "sk-master"),
+        patch("litellm.proxy.proxy_server.master_key", _CLI_SESSION_MASTER_KEY),
         patch("litellm.proxy.proxy_server.prisma_client", None),
     ):
         result = await user_api_key_auth(
@@ -7910,6 +7915,7 @@ async def test_random_non_sk_token_is_rejected(monkeypatch):
     the real rejection path (before any DB lookup) is exercised."""
     monkeypatch.delenv("EXPERIMENTAL_UI_LOGIN", raising=False)
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-cli-test")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", _CLI_SESSION_MASTER_KEY)
 
     mock_request = MagicMock()
     mock_request.url.path = "/v1/messages"
@@ -7918,7 +7924,7 @@ async def test_random_non_sk_token_is_rejected(monkeypatch):
     mock_request.query_params = {}
 
     with (
-        patch("litellm.proxy.proxy_server.master_key", "sk-master"),
+        patch("litellm.proxy.proxy_server.master_key", _CLI_SESSION_MASTER_KEY),
         patch("litellm.proxy.proxy_server.prisma_client", prisma_with_empty_config()),
     ):
         with pytest.raises(Exception, match="LiteLLM Virtual Key expected\\.") as exc_info:
@@ -7938,6 +7944,7 @@ async def test_expired_cli_session_token_is_rejected(monkeypatch):
     on the shared validation path, not only for DB-backed keys."""
     monkeypatch.delenv("EXPERIMENTAL_UI_LOGIN", raising=False)
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-cli-test")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", _CLI_SESSION_MASTER_KEY)
 
     from litellm.proxy.auth import auth_checks
 
@@ -7959,7 +7966,7 @@ async def test_expired_cli_session_token_is_rejected(monkeypatch):
     mock_request.query_params = {}
 
     with (
-        patch("litellm.proxy.proxy_server.master_key", "sk-master"),
+        patch("litellm.proxy.proxy_server.master_key", _CLI_SESSION_MASTER_KEY),
         patch("litellm.proxy.proxy_server.prisma_client", None),
     ):
         with pytest.raises(ProxyException) as exc_info:
@@ -7981,6 +7988,8 @@ async def test_non_admin_cli_session_token_reaches_production_auth_path(monkeypa
     return_user_api_key_auth_obj is called with the correct identity."""
     monkeypatch.delenv("EXPERIMENTAL_UI_LOGIN", raising=False)
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-cli-test")
+    attrs = _proxy_attrs_for_db_lookup()
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", attrs["master_key"])
 
     from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
@@ -7996,7 +8005,6 @@ async def test_non_admin_cli_session_token_reaches_production_auth_path(monkeypa
     from fastapi import Request
     from starlette.datastructures import URL
 
-    attrs = _proxy_attrs_for_db_lookup()
     originals = {a: getattr(_proxy_server_mod, a, None) for a in attrs}
     try:
         for k, v in attrs.items():
@@ -8049,6 +8057,7 @@ def _mint_session_token(
     """Mint a ``lite login`` token carrying the grants as they were at login time."""
     monkeypatch.delenv("EXPERIMENTAL_UI_LOGIN", raising=False)
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-cli-test")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", _proxy_attrs_for_db_lookup()["master_key"])
     from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
     user_info = LiteLLM_UserTable(
@@ -8237,7 +8246,7 @@ async def test_cli_session_token_authenticates_when_jwt_auth_enabled_without_lic
     with (
         patch("litellm.proxy.proxy_server.general_settings", {"enable_jwt_auth": True}),
         patch("litellm.proxy.proxy_server.premium_user", False),
-        patch("litellm.proxy.proxy_server.master_key", "sk-master"),
+        patch("litellm.proxy.proxy_server.master_key", _CLI_SESSION_MASTER_KEY),
         patch("litellm.proxy.proxy_server.prisma_client", None),
     ):
         jwt_proxy(LiteLLM_JWTAuth())
@@ -8258,6 +8267,7 @@ async def test_real_jwt_still_requires_license_when_jwt_auth_enabled(monkeypatch
     is_jwt branch must not open JWT auth to non-premium deployments."""
     monkeypatch.delenv("EXPERIMENTAL_UI_LOGIN", raising=False)
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-cli-test")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", _CLI_SESSION_MASTER_KEY)
 
     jwt_token = _signed_jwt({"sub": "user1"})
     mock_request = MagicMock()
@@ -8269,7 +8279,7 @@ async def test_real_jwt_still_requires_license_when_jwt_auth_enabled(monkeypatch
     with (
         patch("litellm.proxy.proxy_server.general_settings", {"enable_jwt_auth": True}),
         patch("litellm.proxy.proxy_server.premium_user", False),
-        patch("litellm.proxy.proxy_server.master_key", "sk-master"),
+        patch("litellm.proxy.proxy_server.master_key", _CLI_SESSION_MASTER_KEY),
         patch("litellm.proxy.proxy_server.prisma_client", None),
     ):
         jwt_proxy(LiteLLM_JWTAuth())

@@ -226,7 +226,7 @@ def test_key_purged_from_the_key_tables_is_reported_with_the_alias_its_spend_log
 def test_cli_session_spend_is_reported_with_the_user_and_team_of_the_session(
     gateway: Gateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+    monkeypatch.setenv("LITELLM_MASTER_KEY", gateway.key)
     prompt: Final = _prompt()
     with wire_server(_provider) as wire, gateway.scenario() as scenario:
         model: Final = _priced_model(scenario, wire.url)

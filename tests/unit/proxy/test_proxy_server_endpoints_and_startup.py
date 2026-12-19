@@ -743,9 +743,9 @@ def _stored_session_key(monkeypatch, session_key_expires: datetime | None, key_u
 def _experimental_ui_session_key(session_key_expires: datetime) -> str:
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX
-    from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_bearer_token
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_session_token
 
-    return encrypt_bearer_token(
+    return encrypt_session_token(
         UserAPIKeyAuth(user_id="u-1", expires=session_key_expires).model_dump_json(exclude_none=True),
         LITELLM_SESSION_TOKEN_PREFIX,
     )

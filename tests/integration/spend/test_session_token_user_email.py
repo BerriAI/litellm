@@ -14,7 +14,7 @@ from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 def test_a_session_token_logs_the_email_on_its_user_row(
     gateway: Gateway, monkeypatch: pytest.MonkeyPatch, user_role: str
 ) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+    monkeypatch.setenv("LITELLM_MASTER_KEY", gateway.key)
     with gateway.scenario() as scenario:
         model: Final = scenario.model()
         email: Final = f"integration-{uuid.uuid4().hex}@example.com"

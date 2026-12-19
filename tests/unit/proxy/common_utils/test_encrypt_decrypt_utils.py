@@ -24,9 +24,11 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     V2_GCM_PREFIX,
     decrypt_bearer_token,
     decrypt_if_encrypted_with,
+    decrypt_session_token,
     decrypt_value_helper,
     derive_key_from_salt_key,
     encrypt_bearer_token,
+    encrypt_session_token,
     encrypt_value,
     encrypt_value_helper,
 )
@@ -487,3 +489,73 @@ def test_bearer_tokens_open_only_in_the_fips_mode_that_minted_them(
     start_as_fips_build(monkeypatch, False)
     assert decrypt_bearer_token(fips, prefix="kind_a_") is None
     assert decrypt_bearer_token(standard, prefix="kind_a_") == "session"
+
+
+@pytest.mark.parametrize(
+    "master_key_value",
+    ["separate-master-key-for-sessions", "master-" + "a" * 64],
+    ids=["short-master-key", "over-64-byte-master-key"],
+)
+def test_session_token_uses_master_key_and_rejects_salt_key_forgeries(
+    monkeypatch: pytest.MonkeyPatch, master_key_value: str
+) -> None:
+    import hashlib
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "separate-salt-key-for-at-rest-db")
+    monkeypatch.setattr(proxy_server, "master_key", master_key_value)
+
+    minted: Final = encrypt_session_token("admin-session", prefix="litellm_login_")
+    salt_forged: Final = encrypt_bearer_token("admin-session", prefix="litellm_login_")
+    raw_master_hash: Final = hashlib.sha256(master_key_value.encode("utf-8")).digest()
+    hmac_from_hash: Final = hmac.new(raw_master_hash, b"litellm-session-token:v1", hashlib.sha256).digest()
+    nonce: Final = os.urandom(12)
+    hash_forged: Final = "litellm_login_" + base64.urlsafe_b64encode(
+        nonce + AESGCM(raw_master_hash).encrypt(nonce, b"admin-session", b"litellm_login_")
+    ).decode("ascii").rstrip("=")
+    hmac_hash_forged: Final = "litellm_login_" + base64.urlsafe_b64encode(
+        nonce + AESGCM(hmac_from_hash).encrypt(nonce, b"admin-session", b"litellm_login_")
+    ).decode("ascii").rstrip("=")
+
+    assert decrypt_session_token(minted, prefix="litellm_login_") == "admin-session"
+    assert decrypt_session_token(salt_forged, prefix="litellm_login_") is None
+    assert decrypt_session_token(hash_forged, prefix="litellm_login_") is None
+    assert decrypt_session_token(hmac_hash_forged, prefix="litellm_login_") is None
+    assert decrypt_bearer_token(minted, prefix="litellm_login_") is None
+
+
+def test_session_token_refuses_to_fall_back_to_salt_key_when_master_key_is_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "separate-salt-key-for-at-rest-db")
+    monkeypatch.delenv("LITELLM_MASTER_KEY", raising=False)
+    monkeypatch.setattr(proxy_server, "master_key", None)
+
+    salt_forged: Final = encrypt_bearer_token("admin-session", prefix="litellm_login_")
+
+    with pytest.raises(ValueError, match="LITELLM_MASTER_KEY"):
+        encrypt_session_token("admin-session", prefix="litellm_login_")
+    assert decrypt_session_token(salt_forged, prefix="litellm_login_") is None
+
+
+@_needs_shared_openssl
+@pytest.mark.usefixtures("fips_mode")
+def test_fips_mode_session_token_uses_master_key_not_salt_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
+    monkeypatch.setattr(proxy_server, "master_key", "fips-separate-master-key-at-least-14-bytes")
+
+    minted: Final = encrypt_session_token("admin-session", prefix="litellm_login_")
+    salt_forged: Final = encrypt_bearer_token("admin-session", prefix="litellm_login_")
+
+    assert decrypt_session_token(minted, prefix="litellm_login_") == "admin-session"
+    assert decrypt_session_token(salt_forged, prefix="litellm_login_") is None
+    assert decrypt_bearer_token(minted, prefix="litellm_login_") is None
+
+
+@_needs_shared_openssl
+@pytest.mark.usefixtures("fips_mode")
+def test_fips_mode_short_master_key_names_master_key_in_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
+    monkeypatch.setattr(proxy_server, "master_key", "short")
+
+    with pytest.raises(ValueError, match="master key"):
+        encrypt_session_token("admin-session", prefix="litellm_login_")

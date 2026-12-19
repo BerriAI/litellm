@@ -20,7 +20,7 @@ def _cli_session_token(user_id: str, team_id: str) -> str:
 def test_cli_session_token_without_org_id_charges_and_caps_the_team_organization(
     gateway: Gateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+    monkeypatch.setenv("LITELLM_MASTER_KEY", gateway.key)
     with (
         gateway.scenario() as scenario,
         httpx.Client(base_url=gateway.upstream_url, timeout=5, trust_env=False) as upstream,

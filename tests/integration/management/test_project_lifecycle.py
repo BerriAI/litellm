@@ -165,7 +165,7 @@ def _cli_session_token(
     monkeypatch: pytest.MonkeyPatch,
     max_budget: float | None = None,
 ) -> str:
-    monkeypatch.setenv("LITELLM_SALT_KEY", _OWNED_PROXY_SALT_KEY)
+    monkeypatch.setenv("LITELLM_MASTER_KEY", os.environ["INTEGRATION_MASTER_KEY"])
     user: Final = LiteLLM_UserTable(
         user_id=user_id,
         user_role="internal_user",
