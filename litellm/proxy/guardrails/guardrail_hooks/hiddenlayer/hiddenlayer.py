@@ -157,28 +157,29 @@ def _header_value(headers: Mapping[str, str], key: str, default: str) -> str:
     return headers.get(key, default)
 
 
-def _is_image_part(item: object) -> bool:
-    """Whether a structured-message content part carries an image rather than text."""
+def _is_media_part(item: object) -> bool:
+    """Whether a structured-message content part carries an image or a file rather than text."""
 
     if not isinstance(item, Mapping):
         return False
 
     part: Final[Mapping[object, object]] = item
-    return part.get("type") == "image_url"
+    return part.get("type") in ("image_url", "file")
 
 
 def _scannable_text(content: object) -> str:
     """Flatten a structured message's content into the single string the v1 detection endpoint takes.
 
-    Image parts are dropped: the endpoint accepts one string, so an image would only reach it as
-    its stringified source (a base64 blob or a URL), which is not text the scanner can evaluate.
+    Image and file parts are dropped: the endpoint accepts one string, so an image or a file would only
+    reach it as its stringified source (a base64 blob, a URL or a file id), which is not text the scanner
+    can evaluate.
     """
 
     if not isinstance(content, list):
         return str(content or "")
 
     parts: Final[Sequence[object]] = content
-    text_parts: Final = [item for item in parts if not _is_image_part(item)]
+    text_parts: Final = [item for item in parts if not _is_media_part(item)]
     return str(text_parts or "")
 
 
