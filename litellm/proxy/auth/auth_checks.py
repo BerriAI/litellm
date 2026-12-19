@@ -5192,6 +5192,16 @@ def _owning_team_names_for_team_deployment(
     return (*((public_name,) if public_name else ()), *legacy_aliases)
 
 
+def _global_or_router_alias_target(
+    model: str, llm_router: RegistryReader | None, *, include_global_aliases: bool = True
+) -> str | None:
+    if include_global_aliases and model in litellm.model_alias_map:
+        return litellm.model_alias_map[model]
+    if llm_router is not None and model in llm_router.registry().aliases():
+        return llm_router.registry().resolve(model, kind="alias")
+    return None
+
+
 def _can_object_call_model(
     model: str | list[str],
     llm_router: RegistryReader | None,
@@ -5201,6 +5211,7 @@ def _can_object_call_model(
     key_model_aliases: Mapping[str, str] | None = None,
     object_type: Literal["user", "customer", "team", "key", "org", "project", "agent"] = "user",
     fallback_depth: int = 0,
+    team_aliases_grant_access: bool = True,
 ) -> Literal[True]:
     """
     Checks if token can call a given model
@@ -5231,6 +5242,7 @@ def _can_object_call_model(
                 key_model_aliases=key_model_aliases,
                 object_type=object_type,
                 fallback_depth=fallback_depth + 1,
+                team_aliases_grant_access=team_aliases_grant_access,
             )
         return True
 
@@ -5239,13 +5251,20 @@ def _can_object_call_model(
 
     resolved_target: Final = isinstance(model, ResolvedModelTarget)
     compaction_parent: Final = None if resolved_target else native_compaction_parent(model)
-    global_or_router_alias_target: Final = (
-        litellm.model_alias_map[model]
-        if not resolved_target and model in litellm.model_alias_map
-        else (
-            llm_router.registry().resolve(model, kind="alias")
-            if llm_router is not None and model in llm_router.registry().aliases()
-            else None
+    global_or_router_alias_target: Final = _global_or_router_alias_target(
+        model, llm_router, include_global_aliases=not resolved_target
+    )
+    team_aliases_in_scope: Final = None if resolved_target else team_model_aliases
+    team_alias_target: Final = (
+        _live_team_alias_target(model, team_aliases_in_scope, team_id, llm_router)
+        if team_aliases_in_scope and not team_aliases_grant_access
+        else model
+    )
+    team_alias_target_names: Final = (
+        ()
+        if team_alias_target == model
+        else tuple(
+            name for name in (team_alias_target, _global_or_router_alias_target(team_alias_target, llm_router)) if name
         )
     )
     after_team_alias: Final = (
@@ -5271,14 +5290,14 @@ def _can_object_call_model(
         else (
             *((model, compaction_parent) if compaction_parent is not None else (model,)),
             *((global_or_router_alias_target,) if global_or_router_alias_target else ()),
+            *team_alias_target_names,
         )
     )
-    effective_team_aliases: Final = None if resolved_target else team_model_aliases
     owning_team_names: Final = (
         ()
         if key_alias_applied
         else _owning_team_names_for_team_deployment(
-            model=model, llm_router=llm_router, team_id=team_id, team_model_aliases=effective_team_aliases
+            model=team_alias_target, llm_router=llm_router, team_id=team_id, team_model_aliases=team_aliases_in_scope
         )
     )
 
@@ -5288,7 +5307,7 @@ def _can_object_call_model(
             model=m,
             llm_router=llm_router,
             models=models,
-            team_model_aliases=effective_team_aliases,
+            team_model_aliases=team_aliases_in_scope if team_aliases_grant_access else None,
             team_id=team_id,
         ):
             return True
@@ -5521,6 +5540,10 @@ def key_model_aliases_for_auth_check(valid_token: UserAPIKeyAuth | None) -> Mapp
 
 def team_model_aliases_for_auth_check(valid_token: UserAPIKeyAuth) -> Mapping[str, str] | None:
     return alias_map(valid_token.team_model_aliases) if valid_token.team_model_aliases else None
+
+
+def _key_inherits_team_models(valid_token: UserAPIKeyAuth) -> bool:
+    return SpecialModelNames.all_team_models.value in (valid_token.models or [])
 
 
 def _resolve_key_models_for_auth_check(valid_token: UserAPIKeyAuth) -> list[str]:
@@ -5783,6 +5806,7 @@ async def can_key_call_model(
             proxy_logging_obj=proxy_logging_obj,
         )
     key_models: Final = _resolve_key_models_for_auth_check(valid_token=valid_token)
+    inherits_team_models: Final = _key_inherits_team_models(valid_token)
     try:
         return can_object_call_model(
             model=model,
@@ -5792,6 +5816,7 @@ async def can_key_call_model(
             team_id=valid_token.team_id,
             key_model_aliases=key_model_aliases_for_auth_check(valid_token),
             object_type="key",
+            team_aliases_grant_access=inherits_team_models,
         )
     except ProxyException:
         # Fallback: check key's access_group_ids
@@ -5810,6 +5835,7 @@ async def can_key_call_model(
                     team_id=valid_token.team_id,
                     key_model_aliases=key_model_aliases_for_auth_check(valid_token),
                     object_type="key",
+                    team_aliases_grant_access=inherits_team_models,
                 )
         raise
 
@@ -5867,10 +5893,7 @@ async def _can_key_call_resolved_model(
     check_customer_model_access(model=model, valid_token=valid_token, llm_router=llm_router)
     if valid_token.customer_hierarchy is not None:
         check_customer_hierarchy_model_access(valid_token.customer_hierarchy, model, llm_router)
-    skip_key_model_check: Final = (
-        isinstance(valid_token.models, list) and SpecialModelNames.all_team_models.value in valid_token.models
-    )
-    if not skip_key_model_check:
+    if not _key_inherits_team_models(valid_token):
         await can_key_call_model(
             model=model,
             llm_model_list=llm_model_list,
