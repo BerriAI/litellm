@@ -31,6 +31,7 @@ from starlette.types import Message, Receive, Scope, Send
 from litellm._logging import verbose_logger
 from litellm.constants import (
     MCP_ADMISSION_BODY_PEEK_TIMEOUT_SECONDS,
+    MCP_CLIENT_TIMEOUT,
     MCP_GATEWAY_SESSION_ID_PREFIX_LENGTH,
     MCP_PEEKED_BODY_SCOPE_KEY,
 )
@@ -89,8 +90,10 @@ from litellm.proxy.mcp_server.oauth_utils import (
 from litellm.proxy.mcp_server.scope_challenge import (
     LISTING_METHODS,
     SCOPE_RESPONSE_KEY,
+    MCPHeaderDeadline,
     OAuthScopeResponse,
     finish_scope_response,
+    header_deadline_from_scope,
     is_listing_request,
     is_tool_call_request,
 )
@@ -2660,6 +2663,22 @@ if MCP_AVAILABLE:
         )
         return mcp_servers[0] if reauthorizes else None
 
+    def _resolve_header_deadline(
+        scope: Scope,
+        mcp_servers: Sequence[str] | None,
+        scoped_server_endpoint: bool,
+        client_ip: str | None,
+    ) -> MCPHeaderDeadline | None:
+        header_deadline: Final = header_deadline_from_scope(scope)
+        if header_deadline is None or not scoped_server_endpoint or not mcp_servers:
+            return header_deadline
+        scoped_server: Final = operations.global_mcp_server_manager.get_mcp_server_by_identifier(
+            mcp_servers[0], client_ip=client_ip
+        )
+        if scoped_server is not None:
+            header_deadline.extend(scoped_server.timeout if scoped_server.timeout is not None else MCP_CLIENT_TIMEOUT)
+        return header_deadline
+
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""
         try:
@@ -2722,6 +2741,7 @@ if MCP_AVAILABLE:
 
             # Extract client IP for MCP access control
             _client_ip: Final = IPAddressUtils.get_mcp_client_ip(StarletteRequest(scope))
+            header_deadline: Final = _resolve_header_deadline(scope, mcp_servers, scoped_server_endpoint, _client_ip)
 
             verbose_logger.debug("MCP request mcp_servers (header/path): %s", mcp_servers)
             verbose_logger.debug(
@@ -2846,6 +2866,7 @@ if MCP_AVAILABLE:
                     get_request_base_url(StarletteRequest(scope)),
                     get_route_relative_request_path(scope),
                     reauthorize_as=reauthorize_as,
+                    header_deadline=header_deadline,
                 )
                 if is_tool_call_request(body) or len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES or reauthorize_as is not None
                 else None
