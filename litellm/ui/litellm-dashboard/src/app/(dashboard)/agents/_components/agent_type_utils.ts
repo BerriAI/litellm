@@ -1,5 +1,6 @@
 import { Agent } from "@/components/agents/types";
 import { AgentCreateInfo } from "@/components/networking";
+import { parseIdentityForForm } from "./agent_identity";
 import { parseKillSwitchForForm } from "./kill_switch_config";
 
 /**
@@ -81,5 +82,8 @@ export const parseDynamicAgentForForm = (agent: Agent, agentTypeInfo: AgentCreat
   values.output_cost_per_token = agent.litellm_params?.output_cost_per_token;
   values.kill_switch = parseKillSwitchForForm(agent.kill_switch);
 
-  return values;
+  return {
+    ...values,
+    ...parseIdentityForForm(agent),
+  };
 };

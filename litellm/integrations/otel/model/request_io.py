@@ -33,7 +33,7 @@ def request_input(data: Mapping[str, object]) -> str | None:
     turns: Final = data.get("messages", data.get("input"))
     if turns is None:
         return None
-    return json_or_none((*_system_turns(data), *_user_turns(turns)))
+    return json_or_none((*_system_turns(data), *_user_turns(turns)), ensure_ascii=False)
 
 
 def _system_turns(data: Mapping[str, object]) -> tuple[_Turn, ...]:
@@ -52,9 +52,11 @@ def _user_turns(turns: object) -> tuple[object, ...]:
 def response_output(response: object) -> str | None:
     match response:
         case ModelResponse():
-            return json_or_none(tuple(choice.message.model_dump(exclude_none=True) for choice in response.choices))
+            return json_or_none(
+                tuple(choice.message.model_dump(exclude_none=True) for choice in response.choices), ensure_ascii=False
+            )
         case ResponsesAPIResponse():
-            return json_or_none(response.model_dump(exclude_none=True).get("output"))
+            return json_or_none(response.model_dump(exclude_none=True).get("output"), ensure_ascii=False)
         case _:
             return _anthropic_message_output(response)
 
@@ -64,7 +66,7 @@ def _anthropic_message_output(message: object) -> str | None:
         parsed: Final = _AnthropicMessage.model_validate(message)
     except ValidationError:
         return None
-    return json_or_none((parsed.model_dump(),))
+    return json_or_none((parsed.model_dump(),), ensure_ascii=False)
 
 
 def stream_output(chunks: Sequence[object], data: Mapping[str, object]) -> str | None:

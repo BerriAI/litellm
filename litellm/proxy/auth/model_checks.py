@@ -19,6 +19,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import configured_api_base
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.fireworks_ai.common_utils import FIREROUTER
@@ -108,7 +109,7 @@ _PROVIDERS_LISTED_ONLY_THROUGH_A_DEPLOYMENT: Final = frozenset(
     {LlmProviders.OPENROUTER.value, LlmProviders.HOSTED_VLLM.value, LlmProviders.LITELLM_PROXY.value}
 )
 
-_Listed: Final = TypeVar("_Listed")
+_Listed = TypeVar("_Listed")
 
 
 async def run_model_listing(listing: Callable[[], _Listed]) -> _Listed:
@@ -148,7 +149,7 @@ def get_provider_models(provider: str, litellm_params: LiteLLM_Params | None = N
     if ProviderConfigManager.get_provider_model_info(model=None, provider=llm_provider) is None:
         return None
     return get_valid_models(
-        check_provider_endpoint=llm_provider == LlmProviders.LITELLM_PROXY,
+        check_provider_endpoint=True if llm_provider == LlmProviders.LITELLM_PROXY else None,
         custom_llm_provider=provider,
         litellm_params=litellm_params,
     )
@@ -171,7 +172,9 @@ def _get_models_from_access_groups(
     member_models: Final = [
         member for model in all_models if model in model_access_groups for member in model_access_groups[model]
     ]
-    return kept_models + member_models
+    # a grant whose access groups have no visible member stays a restriction: an empty list would
+    # read as no restriction in get_complete_model_list
+    return kept_models + member_models or ([SpecialModelNames.no_default_models.value] if all_models else [])
 
 
 async def get_mcp_server_ids(
@@ -244,6 +247,46 @@ def get_key_models(
     return all_models
 
 
+def _team_uses_configured_name(registry: RouterRegistry, team_id: str | None, name: str, group: str) -> bool:
+    if team_id is None:
+        return False
+    return any(
+        _deployment_team_id(deployment) == team_id
+        and not _model_info_field(deployment, "team_public_model_name")
+        and isinstance(groups := _model_info_field(deployment, "access_groups"), list)
+        and group in groups
+        for deployment in registry.deployments(name, source="named") or ()
+    )
+
+
+def team_visible_model_access_groups(
+    llm_router: Router, team_id: str | None
+) -> dict[str, list[str]]:  # mutable-ok: get_team_models and get_complete_model_list take dict[str, list[str]]
+    """
+    Each model access group with the member names `team_id` may see: the models that belong to
+    no team and that team's own models under their public names or, if absent, their configured names
+    """
+    registry: Final = llm_router.registry()
+    shared_names: Final = frozenset(registry.names())
+    own_team_names: Final = sorted(registry.names(kind="team_public", team_id=team_id)) if team_id is not None else []
+    own_team_groups: Final = {name: registry.access_groups(model_name=name, team_id=team_id) for name in own_team_names}
+    return {
+        group: list(
+            dict.fromkeys(
+                (
+                    *(
+                        member
+                        for member in members
+                        if member in shared_names or _team_uses_configured_name(registry, team_id, member, group)
+                    ),
+                    *(name for name in own_team_names if group in own_team_groups[name]),
+                )
+            )
+        )
+        for group, members in registry.access_groups().items()
+    }
+
+
 def get_team_models(
     team_models: list[str],
     proxy_model_list: list[str],
@@ -300,9 +343,9 @@ def get_complete_model_list(
     If list contains wildcard -> return known provider models
     """
 
-    unique_models: Final = []
+    unique_models: Final[list[str]] = []
 
-    def append_unique(models):
+    def append_unique(models: Iterable[str]) -> None:
         for model in models:
             if model not in unique_models and model != SpecialModelNames.no_default_models.value:
                 unique_models.append(model)
@@ -441,7 +484,7 @@ def _provider_base_url_is_set_in_env(provider: str) -> bool:
 def _endpoint_serves_the_provider_catalog(provider: str, litellm_params: LiteLLM_Params | None) -> bool:
     if provider in _PROVIDERS_CHECKED_AGAINST_THE_CATALOG_BEHIND_AN_API_BASE:
         return True
-    deployment_api_base: Final = litellm_params.api_base if litellm_params is not None else None
+    deployment_api_base: Final = configured_api_base(litellm_params) if litellm_params is not None else None
     return not (deployment_api_base or litellm.api_base or _provider_base_url_is_set_in_env(provider))
 
 
@@ -1074,10 +1117,10 @@ def _get_wildcard_models(
     team_id: str | None = None,
     expand_wildcard_routes: bool = True,
 ) -> list[str]:
-    models_to_remove: Final = set()
+    models_to_remove: Final[set[str]] = set()
     routes_to_model: Final = _routes_to_model(_cached_wildcard_routing(llm_router), team_id)
     rival_patterns: Final = _rival_patterns(llm_router, team_id)
-    all_wildcard_models: Final = []
+    all_wildcard_models: Final[list[str]] = []
     for model in unique_models:
         if _check_wildcard_routing(model=model):
             if return_wildcard_routes:

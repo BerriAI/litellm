@@ -17,6 +17,7 @@ from litellm.redis.stores.router_session_pins import (
 )
 from litellm.constants import (
     SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY,
+    SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
 )
@@ -76,11 +77,17 @@ def _cool_down_original(router: litellm.Router) -> None:
 
 
 async def _record_replacement_success(
-    router: litellm.Router, deployment_id: str = "replacement", response: object = None
+    router: litellm.Router,
+    deployment_id: str = "replacement",
+    response: object = None,
+    declined: str | None = None,
 ) -> None:
     timestamp: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    params: Final = _repin_params(deployment_id)
+    if declined is not None:
+        params["metadata"][SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY] = declined
     await router.deployment_callback_on_success(
-        {"litellm_params": _repin_params(deployment_id), "standard_logging_object": {"total_tokens": 0}},
+        {"litellm_params": params, "standard_logging_object": {"total_tokens": 0}},
         {"choices": [{"message": {"content": "ok"}}]} if response is None else response,
         timestamp,
         timestamp,
@@ -113,6 +120,30 @@ async def test_session_repin_requires_opt_in_unavailable_original_and_success(
         router.cooldown_cache.cooldown_store.evict_local("original")
         await _record_replacement_success(router, "other")
         assert await _pins(router).get(_repin_key()) == {"model_id": expected}
+    finally:
+        router.discard()
+
+
+@pytest.mark.parametrize("enabled", [None, False, True], ids=["default", "disabled", "enabled"])
+@pytest.mark.parametrize(
+    ("stored", "declined", "response", "repinned"),
+    [
+        ("original", "original", None, "replacement"),
+        ("original", "other", None, "original"),
+        ("other", "original", None, "other"),
+        ("original", "original", {"status": "failed"}, "original"),
+        ("original", "original", {"status": "cancelled"}, "original"),
+    ],
+    ids=["declined-pin", "unrelated-id", "concurrent-winner", "failed-replacement", "cancelled-replacement"],
+)
+async def test_a_pin_declined_for_capacity_moves_only_on_an_enabled_successful_replacement(
+    enabled: bool | None, stored: str, declined: str, response: Mapping[str, object] | None, repinned: str
+) -> None:
+    router: Final = _repinning_router(enabled)
+    try:
+        await _pins(router).set(_repin_key(), {"model_id": stored}, 3600)
+        await _record_replacement_success(router, response=response, declined=declined)
+        assert await _pins(router).get(_repin_key()) == {"model_id": repinned if enabled else stored}
     finally:
         router.discard()
 

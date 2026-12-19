@@ -31,20 +31,20 @@ use crate::{
 
 const SECRET_MANAGER_MODULE: &str = "litellm.rust_bridge.host.secret_manager";
 const READABLE: FieldSpec<bool> = FieldSpec::new("readable", |field| field.schema_bool());
-const NATIVE: FieldSpec<bool> = FieldSpec::new("native", |field| field.schema_bool());
+const RUST: FieldSpec<bool> = FieldSpec::new("native", |field| field.schema_bool());
 
 #[derive(Debug, PartialEq, Eq)]
 enum Selection {
     Local,
-    Native,
+    Rust,
     Python,
 }
 
 fn select(snapshot: &Snapshot<'_>) -> PyResult<Selection> {
     Ok(if !snapshot.read(&READABLE)? {
         Selection::Local
-    } else if snapshot.read(&NATIVE)? {
-        Selection::Native
+    } else if snapshot.read(&RUST)? {
+        Selection::Rust
     } else {
         Selection::Python
     })
@@ -52,7 +52,7 @@ fn select(snapshot: &Snapshot<'_>) -> PyResult<Selection> {
 
 /// Where a Rust route reads provider secrets from, decided per call from the settings projection.
 /// With no readable secret manager Python's `get_secret_str` only reads the environment, so the
-/// route reads it in Rust. A readable manager is the native backend when the configured client
+/// route reads it in Rust. A readable manager is the Rust backend when the configured client
 /// captures one, otherwise every read goes through Python's `get_secret_str`. A bare extension
 /// module without the litellm package reads the process environment.
 pub(crate) fn source(py: Python<'_>) -> PyResult<Arc<dyn SecretSource>> {
@@ -65,7 +65,7 @@ pub(crate) fn source(py: Python<'_>) -> PyResult<Arc<dyn SecretSource>> {
         Selection::Local => Ok(Arc::new(LocalSecrets::new(Arc::new(PythonSecrets::new(
             py,
         )?)))),
-        Selection::Native => {
+        Selection::Rust => {
             let context = litellm_host_python::PythonContext::capture(py)?;
             let client = crate::http::host_client(py, litellm_http::ClientVariant::Provider)?;
             Ok(Arc::new(ResolvedSecrets::new(
@@ -88,19 +88,19 @@ mod tests {
 
     #[rstest]
     #[case::no_manager(false, false, Selection::Local)]
-    #[case::unreadable_native(false, true, Selection::Local)]
+    #[case::unreadable_rust(false, true, Selection::Local)]
     #[case::python_manager(true, false, Selection::Python)]
-    #[case::native_manager(true, true, Selection::Native)]
+    #[case::rust_manager(true, true, Selection::Rust)]
     fn the_projection_selects_where_secrets_are_read(
         #[case] readable: bool,
-        #[case] native: bool,
+        #[case] rust: bool,
         #[case] expected: Selection,
     ) {
         Python::initialize();
         Python::attach(|py| {
             let locals = PyDict::new(py);
             locals.set_item("readable", readable).unwrap();
-            locals.set_item("native", native).unwrap();
+            locals.set_item("native", rust).unwrap();
             let value = py
                 .eval(
                     c"__import__('types').SimpleNamespace(readable=readable, native=native)",

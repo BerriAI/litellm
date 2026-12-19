@@ -4,6 +4,7 @@ Translates from OpenAI's `/v1/chat/completions` to Databricks' `/chat/completion
 
 import os
 from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping, Sequence
+from dataclasses import replace
 from itertools import chain, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
@@ -11,9 +12,12 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
+import litellm
 from litellm.anthropic_beta_gated_fields import log_beta_gated_strips, strip_beta_gated_thinking
-from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RESPONSE_FORMAT_TOOL_NAME
+from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     handle_invalid_parallel_tool_calls,
     should_convert_tool_call_to_json_mode,
@@ -33,7 +37,7 @@ from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.base_utils import (
     type_to_response_format_param,  # pyright: ignore[reportUnknownVariableType]  # base_utils helper returns an untyped dict
 )
-from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS
+from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, ChatCallTarget
 from litellm.types.llms.anthropic import AllAnthropicToolsValues
 from litellm.types.llms.databricks import (
     AllDatabricksContentValues,
@@ -54,6 +58,7 @@ from litellm.types.llms.openai import (
     ChatCompletionToolChoiceObjectParam,
     ChatCompletionToolMessage,
     ChatCompletionToolParam,
+    ImageURLListItem,
 )
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
@@ -70,6 +75,7 @@ from ...anthropic.chat.transformation import (
     AnthropicConfig,
     tools_without_unsupported_tool_search,
 )
+from ...openai.chat.gpt_transformation import names_claude
 from ...openai_like.chat.transformation import OpenAILikeChatConfig
 from ..common_utils import DATABRICKS_HOSTED_MODEL_PREFIXES, DatabricksBase, DatabricksException
 
@@ -434,14 +440,14 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, str],
         model: str,
         messages: list[AllMessageValues],
         optional_params: dict,
         litellm_params: dict,
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, str]:
         # Check for custom user agent in optional_params or environment
         # This allows partners building on LiteLLM to set their own telemetry
         # Use pop() to remove these keys so they don't get sent to the API
@@ -470,8 +476,8 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
         use_ai_gateway: Final = self.uses_ai_gateway(model)
@@ -557,7 +563,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
     def map_response_format_to_databricks_tool(
         self,
         model: str,
-        value: dict | None,
+        value: dict[str, object] | None,
         optional_params: dict,
         tool_is_forced: bool,
     ) -> DatabricksTool | None:
@@ -584,6 +590,14 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         # every request doesn't have to be transformed for to OpenAI and Anthropic request formats.
         return messages, tools
 
+    def translates_prompt_cache_breakpoint_to_cache_control(
+        self, model: str, litellm_params: Mapping[str, object]
+    ) -> bool:
+        return names_claude(model, litellm_params)
+
+    def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
+        return "drops" if "claude" in model else "forwards"
+
     def map_openai_params(
         self,
         non_default_params: dict,
@@ -591,14 +605,19 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         model: str,
         drop_params: bool,
         replace_max_completion_tokens_with_max_tokens: bool = True,
-    ) -> dict:
-        request_params: Final = (
-            tool_params_without_hosted_mcp(non_default_params, model=model, route="databricks", drop_params=drop_params)
-            if "claude" in model
-            else non_default_params
+    ) -> dict[str, object]:
+        request_params: Final = tool_params_without_hosted_mcp(
+            non_default_params,
+            model=model,
+            route="databricks",
+            drop_params=drop_params,
+            handling=self.hosted_mcp_tool_handling(model),
         )
         mapped_params: Final = super().map_openai_params(request_params, optional_params, model, drop_params)
         if "claude" in model:
+            AnthropicConfig.map_disabled_thinking(
+                model=model, optional_params=mapped_params, custom_llm_provider="databricks"
+            )
             AnthropicConfig.translate_legacy_thinking_for_adaptive_model(
                 model=model, optional_params=mapped_params, custom_llm_provider="databricks", drop_params=drop_params
             )
@@ -643,15 +662,17 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
                 model=model,
                 custom_llm_provider="databricks",
                 llm_provider="databricks",
+                drop_params=drop_params,
             )
-            if mapped_thinking is None or mapped_thinking.get("type") == "disabled":
+            if mapped_thinking is None or mapped_thinking.get("type") in ("disabled", "between_tools"):
                 optional_params.pop("thinking", None)
                 optional_params.pop("output_config", None)
             if mapped_thinking is not None:
                 optional_params["thinking"] = mapped_thinking
-                if mapped_thinking.get("type") != "disabled" and AnthropicConfig._is_adaptive_thinking_model(
-                    model, "databricks"
-                ):
+                if mapped_thinking.get("type") not in (
+                    "disabled",
+                    "between_tools",
+                ) and AnthropicConfig._is_adaptive_thinking_model(model, "databricks"):
                     mapped_effort: str | None = None
                     if isinstance(reasoning_effort_value, str):
                         mapped_effort = REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT.get(reasoning_effort_value)
@@ -678,7 +699,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
 
         return mapped_params
 
-    def _should_fake_stream(self, optional_params: dict) -> bool:
+    def _should_fake_stream(self, optional_params: Mapping[str, object]) -> bool:
         """
         Databricks doesn't support 'response_format' while streaming
         """
@@ -849,7 +870,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
     def resolve_reasoning_and_content(
         message: DatabricksMessage, block_reasoning_content: str | None
     ) -> tuple[str | None, str | None]:
-        content_str: Final = DatabricksConfig.extract_content_str(message["content"])
+        content_str: Final = DatabricksConfig.extract_content_str(message.get("content"))
         if block_reasoning_content is not None:
             return block_reasoning_content, content_str
         return extract_reasoning_content({**message, "content": content_str})
@@ -860,7 +881,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
     ) -> Sequence[Sequence[Mapping[str, object]]] | None:
         if content is None:
             return None
-        citations: Final = []
+        citations: Final[list[Sequence[Mapping[str, object]]]] = []
         if isinstance(content, list):
             for item in content:
                 text = item.get("text", None)
@@ -868,8 +889,28 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
                     citations.append([{**citation, "supported_text": text} for citation in citations_item])
         return citations or None
 
+    @staticmethod
+    def extract_images(
+        content: AllDatabricksContentValues | None, first_index: int = 0
+    ) -> tuple[ImageURLListItem, ...]:
+        if not isinstance(content, list):
+            return ()
+        urls: Final = tuple(
+            url
+            for item in content
+            if "image_url" in item
+            and item["type"] == "image_url"
+            and item["image_url"]
+            and (url := item["image_url"].get("url"))
+            and url.startswith("data:image/")
+        )
+        return tuple(
+            ImageURLListItem(image_url={"url": url}, index=first_index + offset, type="image_url")
+            for offset, url in enumerate(urls)
+        )
+
     def _transform_dbrx_choices(self, choices: list[DatabricksChoice], json_mode: bool | None = None) -> list[Choices]:
-        transformed_choices: Final = []
+        transformed_choices: Final[list[Choices]] = []
 
         for choice in choices:
             ## HANDLE JSON MODE - anthropic returns single function call]
@@ -912,6 +953,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
                 translated_message = Message(
                     role="assistant",
                     content=content_str if json_answer is None else json_answer[0],
+                    images=list(DatabricksConfig.extract_images(choice["message"].get("content"))) or None,
                     reasoning_content=reasoning_content,
                     thinking_blocks=thinking_blocks,
                     tool_calls=(
@@ -943,7 +985,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         raw_response: httpx.Response,
         model_response: ModelResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: dict[str, object],
         messages: list[AllMessageValues],
         optional_params: dict,
         litellm_params: dict,
@@ -964,7 +1006,8 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
 
         ## RESPONSE OBJECT
         try:
-            completion_response: Final = DatabricksResponse(**raw_response.json())
+            decoded_response: Final[DatabricksResponse] = raw_response.json()
+            completion_response: Final = DatabricksResponse(**decoded_response)
         except Exception as e:
             response_headers: Final = getattr(raw_response, "headers", None)
             raise DatabricksException(
@@ -976,7 +1019,8 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         _custom_llm_provider: Final = litellm_params.get("custom_llm_provider") or "databricks"
         _response_model: Final = completion_response.get("model") or ""
         model_response.model = f"{_custom_llm_provider}/{_response_model}"
-        model_response.id = completion_response["id"]
+        set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, f"{_custom_llm_provider}/")
+        model_response.id = completion_response.get("id") or model_response.id
         model_response.created = completion_response["created"]
         if "system_fingerprint" in completion_response:
             model_response.system_fingerprint = (  # rebind-ok: fills the caller's model_response like id above
@@ -1013,9 +1057,18 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         json_mode: bool | None,
         optional_params: Mapping[str, object],
         logging_obj: LiteLLMLoggingObj | None = None,
+        litellm_params: Mapping[str, object] | None = None,
     ) -> "DatabricksChatResponseIterator":
         return self.get_model_response_iterator(
             streaming_response=streaming_response, sync_stream=sync_stream, json_mode=json_mode
+        )
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_base=self.resolve_api_base(target.api_base),
+            api_key=self.resolve_api_key(target.api_key),
+            headers=target.headers or litellm.headers,
         )
 
 
@@ -1034,6 +1087,7 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
         self._held_text = ""
         self._held_tool_calls: tuple[Mapping[str, object], ...] = ()
         self._streams_text = False
+        self._streamed_image_counts: Mapping[int, int] = MappingProxyType({})
 
     def _record_tool_call_names(self, tool_calls: Sequence[_StreamedToolCall]) -> None:
         named: Final = tuple((tool_call.index, tool_call.function_name) for tool_call in tool_calls)
@@ -1086,6 +1140,26 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
             return None, None
         return None, user_tool_calls
 
+    def _split_delta_content(
+        self, content: AllDatabricksContentValues | None, choice_index: object
+    ) -> tuple[
+        str | None,
+        str | None,
+        Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None,
+        tuple[ImageURLListItem, ...],
+    ]:
+        index: Final = choice_index if isinstance(choice_index, int) else 0
+        images_so_far: Final = self._streamed_image_counts.get(index, 0)
+        images: Final = DatabricksConfig.extract_images(content, first_index=images_so_far)
+        self._streamed_image_counts = MappingProxyType(
+            {**self._streamed_image_counts, index: images_so_far + len(images)}
+        )
+        return (
+            DatabricksConfig.extract_content_str(content),
+            *DatabricksConfig.extract_reasoning_content(content),
+            images,
+        )
+
     def chunk_parser(self, chunk: dict) -> ModelResponseStream:
         try:
             translated_choices: Final = []
@@ -1107,21 +1181,17 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
                         choice["delta"].setdefault("provider_specific_fields", {})["citation"] = citations[
                             0
                         ]  # Databricks Content item always has citation as a list of list
-                # extract the content str
-                content_str = DatabricksConfig.extract_content_str(choice["delta"].get("content"))
-
-                # extract the reasoning content
-                (
-                    block_reasoning_content,
-                    thinking_blocks,
-                ) = DatabricksConfig.extract_reasoning_content(choice["delta"].get("content"))
-
+                content_str, block_reasoning_content, thinking_blocks, images = self._split_delta_content(
+                    choice["delta"].get("content"), choice.get("index")
+                )
                 if self.json_mode:
                     choice["delta"]["content"], choice["delta"]["tool_calls"] = self._json_mode_delta(
                         content_str, json_arguments, json_mode_tool_calls, choice.get("finish_reason") is not None
                     )
                 else:
                     choice["delta"]["content"] = content_str
+                if images:
+                    choice["delta"]["images"] = list(images)
                 choice["delta"]["reasoning_content"] = (
                     block_reasoning_content
                     if block_reasoning_content is not None
