@@ -2,8 +2,18 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { Button } from "@/components/ui/button";
-import { useManagedAgents } from "./changeRequests";
+import { type ChangeDetail, type ManagedAgent, useManagedAgents } from "./changeRequests";
 import { ProposalEditor, type ProposalProps } from "./ProposalEditor";
+
+function useTarget(agents: ManagedAgent[], earlier?: ChangeDetail) {
+  const [target, setTarget] = useState(earlier?.made_from != null ? earlier.resource_id : "");
+  const found = agents.find((agent) => agent.agent_id === target);
+  // A worker that has not loaded the agent yet leaves it out of the list, which must not cost the member their draft.
+  const [known, setKnown] = useState(found);
+  if (found && found !== known) setKnown(found);
+  const selected = found ?? (known?.agent_id === target ? known : undefined);
+  return { target, setTarget, selected, unlisted: Boolean(target && !found) };
+}
 
 export function ChangeProposal(props: ProposalProps & { userId: string }) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
@@ -11,17 +21,12 @@ export function ChangeProposal(props: ProposalProps & { userId: string }) {
   const teams = useTeams();
   const list = useManagedAgents();
   const reload = () => void list.refetch();
-  const [target, setTarget] = useState(earlier?.made_from != null ? earlier.resource_id : "");
-  const [team, setTeam] = useState(earlier?.team_id ?? "");
   const agents = list.data ?? [];
+  const { target, setTarget, selected, unlisted } = useTarget(agents, earlier);
+  const [team, setTeam] = useState(earlier?.team_id ?? "");
   const available = teams.data?.filter(
     (row) => !row.blocked && row.members_with_roles?.some((m) => m.user_id === userId),
   );
-  const found = agents.find((agent) => agent.agent_id === target);
-  // A worker that has not loaded the agent yet leaves it out of the list, which must not cost the member their draft.
-  const [known, setKnown] = useState(found);
-  if (found && found !== known) setKnown(found);
-  const selected = found ?? (known?.agent_id === target ? known : undefined);
   const missing = Boolean(target && !selected);
   const showRetry = !selected && (target || list.isError);
   if (teams.isError && !teams.data) {
@@ -62,7 +67,7 @@ export function ChangeProposal(props: ProposalProps & { userId: string }) {
           onChange={(e) => setTarget(e.target.value)}
         >
           <option value="">{t("create")}</option>
-          {target && !found && <option value={target}>{target}</option>}
+          {unlisted && <option value={target}>{target}</option>}
           {agents.map((agent) => (
             <option key={agent.agent_id} value={agent.agent_id}>
               {agent.agent_name} · {t("version", { version: agent.version })}
@@ -83,7 +88,7 @@ export function ChangeProposal(props: ProposalProps & { userId: string }) {
           key={target}
           {...props}
           agent={selected}
-          listFailed={list.isError || Boolean(target && !found)}
+          listFailed={list.isError || unlisted}
           onReload={reload}
           team={available.some((row) => row.team_id === team) ? team : ""}
         />

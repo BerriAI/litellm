@@ -186,10 +186,14 @@ def restored(live: AgentSnapshot, source: AgentSnapshot) -> AgentSnapshot | Refu
         }
 
     current, earlier = restorable(live), restorable(source)
+    # A credential is no use without the rest of its section, so one the earlier version lacks stays whole.
+    whole: Final = {path[:2] for path in current if len(path) > 2 and _survives_restore(path)} - {
+        path[:2] for path in earlier if len(path) > 2
+    }
     chosen: Final = _nested(
         {
             **{path: leaf.value for path, leaf in earlier.items() if not _survives_restore(path)},
-            **{path: leaf.value for path, leaf in current.items() if _survives_restore(path)},
+            **{path: leaf.value for path, leaf in current.items() if _survives_restore(path) or path[:2] in whole},
         }
     )
     card, params = chosen.get("agent_card_params", {}), chosen.get("litellm_params", {})

@@ -53,11 +53,8 @@ _CLAIM: Final = (
     f"UPDATE {_AGENT} SET version = version + 1 "
     "WHERE agent_id = $1 AND version = COALESCE($2::int, version) RETURNING version"
 )
-_DELETE_KEYS: Final = (
-    'WITH locked AS (SELECT "token" FROM "LiteLLM_VerificationToken" WHERE "agent_id" = $1 '
-    'ORDER BY "token" COLLATE "C" FOR UPDATE) '
-    'DELETE FROM "LiteLLM_VerificationToken" USING locked '
-    'WHERE "LiteLLM_VerificationToken"."token" = locked."token"'
+_LOCK_KEYS: Final = (
+    'SELECT 1 FROM "LiteLLM_VerificationToken" WHERE agent_id = $1 ORDER BY token COLLATE "C" FOR UPDATE'
 )
 _LOCK_PERMISSION: Final = 'SELECT 1 FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id = $1 FOR UPDATE'
 _VERSION: Final[TypeAdapter[int]] = TypeAdapter(Version)
@@ -275,9 +272,9 @@ async def _advance(tx: PrismaTransaction, change: Replace | Patch | Delete | Rev
     version: Final = _VERSION.validate_python(state["version"])
     if isinstance(change, Reviewed) and version != change.made_from:
         return stale(version)
-    # Other writers lock keys and permissions before the agent row, so this takes them first as well.
+    # Other writers lock keys and permissions before the agent row, so this has to as well.
     if isinstance(change, Delete) and state["identity_managed"]:
-        await tx.execute_raw(_DELETE_KEYS, change.agent_id)
+        await tx.query_raw(_LOCK_KEYS, change.agent_id)
     if isinstance(change, (Replace, Patch)) and change.agent.get("object_permission") is not None:
         await tx.query_raw(_LOCK_PERMISSION, state["object_permission_id"])
     # A deletion builds on nothing it read, so a save that lands first does not stand in its way.

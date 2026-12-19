@@ -238,6 +238,14 @@ def test_a_restore_keeps_the_account_a_live_credential_belongs_to() -> None:
     }
 
 
+def test_a_restore_keeps_the_whole_section_of_a_credential_the_earlier_version_lacks() -> None:
+    oauth: Final = {"client_id": "id", "client_secret": "s", "workspace_url": "https://dbc.example.com"}
+    live: Final = agent(litellm_params={"model": "new", "databricks_oauth": oauth})
+    result: Final = restored(live, agent(litellm_params={"model": "old"}))
+    assert isinstance(result, AgentSnapshot)
+    assert json.loads(canonical_json_bytes(result))["litellm_params"] == {"model": "old", "databricks_oauth": oauth}
+
+
 @pytest.mark.parametrize(
     ("live", "source"),
     [
