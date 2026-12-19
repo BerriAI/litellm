@@ -984,6 +984,7 @@ def shipped_routing_rules() -> Iterator[None]:
     [
         (["typesafe/*"], "jev-latest", True),
         (["typesafe/*"], "jev-1.14.0", True),
+        (["typesafe/*"], "jev-1.16.0", True),
         (["jev-latest"], "jev-latest", True),
         (["openai/*"], "jev-latest", False),
         (["typesafe/*"], "foo/jev-latest", False),
@@ -1621,6 +1622,30 @@ async def test_delete_cache_access_object():
     await delete_cache_access_object(access_group_id=ag_id, user_api_key_cache=cache)
     cached = await cache.async_get_cache(key=AuthObject.access_group(ag_id))
     assert cached is None
+
+
+@pytest.mark.asyncio
+async def test_delete_cache_access_object_drops_the_group_on_a_peer_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_AccessGroupTable
+    from litellm.proxy.auth.auth_checks import delete_cache_access_object
+    from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
+
+    handling: Final = UserApiKeyCache()
+    peer: Final = UserApiKeyCache()
+    key: Final = AuthObject.access_group("ag-peer")
+    for cache in (handling, peer):
+        await cache.async_set_cache(
+            key=key, value=LiteLLM_AccessGroupTable(access_group_id="ag-peer", access_group_name="peer"), ttl=60
+        )
+    invalidation, fake = channel(Worker(peer))
+    monkeypatch.setattr(proxy_server.proxy_config, "cache_invalidation", invalidation)
+
+    await delete_cache_access_object(access_group_id="ag-peer", user_api_key_cache=handling)
+
+    assert fake.published == [(key.key, None, None)]
+    assert await handling.async_get_cache(key=key) is None
+    assert await peer.async_get_cache(key=key) is None
 
 
 # ---------------------------------------------------------------------------

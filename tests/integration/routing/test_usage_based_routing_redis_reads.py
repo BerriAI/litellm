@@ -108,7 +108,6 @@ def _expected_wire_body(endpoint: str, marker: str) -> dict[str, JsonValue]:
         return {
             "model": OPENAI_MODEL,
             "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": marker}]}],
-            "include": ["reasoning.encrypted_content"],
             "max_output_tokens": 16,
         }
     if endpoint == "/v1/responses":

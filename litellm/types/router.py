@@ -47,7 +47,7 @@ from typing_extensions import Protocol, ReadOnly, Required, TypedDict, runtime_c
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
-from litellm.litellm_core_utils.core_helpers import normalize_drop_params
+from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias, normalize_drop_params
 from litellm.litellm_core_utils.provider_affinity import validate_provider_affinity_header_name
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router_weights import RouterWeights
@@ -448,6 +448,7 @@ class CredentialLiteLLMParams(LiteLLMBaseModel):
     vertex_credentials: str | dict | None = None
     ## UNIFIED PROJECT/REGION ##
     region_name: str | None = None
+    workspace_id: str | None = Field(default=None, coerce_numbers_to_str=True)
 
     ## OBJECT STORAGE (files / batches) ##
     gcs_bucket_name: str | None = None
@@ -770,7 +771,8 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
         2. Convert max_retries from string to int if needed.
         """
         if isinstance(data, dict):
-            filtered: Final = {k: v for k, v in data.items() if k not in _RESERVED_INIT_KEYS}
+            filtered: Final[dict[str, object]] = {k: v for k, v in data.items() if k not in _RESERVED_INIT_KEYS}
+            apply_best_effort_alias(filtered)
             if "max_retries" in filtered and isinstance(filtered["max_retries"], str):
                 filtered["max_retries"] = int(filtered["max_retries"]) if filtered["max_retries"].strip() else None
             return filtered
@@ -865,7 +867,7 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     daily_reset_time: ReadOnly[str | None]
     tpm_counts_cached_tokens: ReadOnly[bool | None]
     order: int | None
-    weight: int | None
+    weight: ReadOnly[int | float | None]
     max_parallel_requests: int | None
     api_key: str | None
     api_base: str | None
@@ -1145,11 +1147,6 @@ class ModelGroupInfo(LiteLLMBaseModel):
             if field_type is bool and data.get(field_name) is None:
                 data[field_name] = False
         super().__init__(**data)
-
-
-class AssistantsTypedDict(TypedDict):
-    custom_llm_provider: Literal["azure", "openai"]
-    litellm_params: LiteLLMParamsTypedDict
 
 
 class SearchToolLiteLLMParams(TypedDict, total=False):
