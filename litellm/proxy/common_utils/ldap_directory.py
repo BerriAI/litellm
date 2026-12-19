@@ -584,15 +584,18 @@ def _uid_batch(
     )
     if isinstance(entries, DirectoryError):
         return MappingProxyType(dict.fromkeys(names, entries))
+    if len(names) == 1:
+        return MappingProxyType({names[0]: _uid_member(settings, entries)})
     values: Final = _lookup_values(client, settings, names, entries, stop)
     if isinstance(values, DirectoryError):
         return MappingProxyType(dict.fromkeys(names, values))
     keyed: Final = tuple((frozenset(_fold(value) for value in values.get(entry.dn, ())), entry) for entry in entries)
     spellings: Final = tuple(_fold(spelling) for spelling in frozenset(name.strip() for name in names))
+    unattributed: Final = any(not values.get(entry.dn) for entry in entries)
     return MappingProxyType(
         {
             name: _uid_batch(client, settings, (name,), stop)[name]
-            if spellings.count(_fold(name.strip())) > 1
+            if unattributed or spellings.count(_fold(name.strip())) > 1
             else _uid_member(settings, tuple(entry for keys, entry in keyed if _fold(name.strip()) in keys))
             for name in names
         }
