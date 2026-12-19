@@ -117,14 +117,7 @@ export function ProposalEditor(props: EditorProps) {
           </Button>
         </div>
       ) : (
-        agent &&
-        moved && (
-          <Reconcile
-            agent={agent}
-            accepted={accepted === agent.version}
-            onAccept={accept}
-          />
-        )
+        agent && moved && <Reconcile agent={agent} accepted={accepted === agent.version} onAccept={accept} />
       )}
       {agent ? <p>{t("base", { version: agent.version })}</p> : field("name")}
       {cardAllowed && (
