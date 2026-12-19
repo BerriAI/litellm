@@ -14889,7 +14889,8 @@
       },
       "oauthClient": {
         "missing": "需要客户端 ID",
-        "configHint": "请在 config.yaml 中为此服务器设置 client_id"
+        "configHint": "请在 config.yaml 中为此服务器设置 client_id",
+        "add": "添加客户端 ID"
       }
     },
     "userEnvVarsModal": {
@@ -15247,6 +15248,17 @@
       "added_other": "已添加 {{count}} 个 MCP 服务器",
       "requestFailed": "请求失败，部分服务器可能未添加。请重试，已添加的服务器会被跳过。",
       "proxyUrlWarning": "此代理未设置 PROXY_BASE_URL，用户可能需要反复登录，部分供应商会拒绝登录。请将其设置为用户访问的 HTTPS URL。"
+    },
+    "vendorClient": {
+      "title": "添加 {{vendor}} 客户端 ID",
+      "appliesTo": "用于：{{servers}}",
+      "clientId": "客户端 ID",
+      "clientSecret": "客户端密钥",
+      "cancel": "取消",
+      "save": "保存",
+      "saving": "正在保存...",
+      "saved": "{{vendor}} 客户端 ID 已保存",
+      "saveFailed": "以下服务器未保存：{{servers}}。再次保存即可重试。"
     }
   },
   "mcpTools": {

@@ -15195,7 +15195,8 @@
       },
       "oauthClient": {
         "missing": "Client ID needed",
-        "configHint": "Set client_id for this server in config.yaml"
+        "configHint": "Set client_id for this server in config.yaml",
+        "add": "Add client ID"
       }
     },
     "userEnvVarsModal": {
@@ -15553,6 +15554,17 @@
       "added_other": "Added {{count}} MCP servers",
       "requestFailed": "The request failed, so some servers may not have been added. Try again, servers already added are skipped.",
       "proxyUrlWarning": "PROXY_BASE_URL is not set on this proxy, so users may have to sign in again and again, and some vendors refuse sign-in. Set it to the HTTPS URL your users open."
+    },
+    "vendorClient": {
+      "title": "Add a {{vendor}} client ID",
+      "appliesTo": "Used by: {{servers}}",
+      "clientId": "Client ID",
+      "clientSecret": "Client secret",
+      "cancel": "Cancel",
+      "save": "Save",
+      "saving": "Saving...",
+      "saved": "{{vendor}} client ID saved",
+      "saveFailed": "Not saved for: {{servers}}. Save again to retry."
     }
   },
   "mcpTools": {
