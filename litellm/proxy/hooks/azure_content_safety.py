@@ -22,7 +22,13 @@ class _PROXY_AzureContentSafety(
 
     enforces_request_content: bool = True
 
-    def __init__(self, endpoint: object, api_key: str, thresholds=None):
+    def __init__(
+        self,
+        endpoint: object,
+        api_key: str,
+        thresholds=None,
+        fail_closed: bool | str = False,
+    ):
         try:
             from azure.ai.contentsafety.aio import ContentSafetyClient
             from azure.ai.contentsafety.models import (
@@ -43,6 +49,11 @@ class _PROXY_AzureContentSafety(
         self.analyze_text_output_type = AnalyzeTextOutputType
         self.azure_http_error = HttpResponseError
 
+        self.fail_closed = (
+            fail_closed.strip().lower() in {"true", "1", "yes"}
+            if isinstance(fail_closed, str)
+            else bool(fail_closed)
+        )
         self.thresholds = self._configure_thresholds(thresholds)
 
         self.client = ContentSafetyClient(self.endpoint, AzureKeyCredential(self.api_key))
@@ -130,6 +141,14 @@ class _PROXY_AzureContentSafety(
                 "litellm.proxy.hooks.azure_content_safety.py::async_pre_call_hook(): Exception occured - %s", e
             )
             verbose_proxy_logger.debug(traceback.format_exc())
+            if self.fail_closed:
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "error": "Content safety check unavailable",
+                        "source": "input",
+                    },
+                ) from e
 
     async def async_post_call_success_hook(
         self,
