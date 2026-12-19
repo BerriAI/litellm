@@ -591,6 +591,22 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "discovery": {
+      "source": "Source",
+      "all": "All sources",
+      "status": "Status",
+      "listed": "Listed",
+      "missing": "No longer listed",
+      "refresh": "Refresh",
+      "agent": "Agent",
+      "registration": "LiteLLM registration",
+      "unavailable": "Discovery unavailable. Refresh to retry.",
+      "revoked": "Access unavailable",
+      "loading": "Loading inventory",
+      "empty": "No agents in this view",
+      "missingCoverage": "{{count}} no longer listed in fresh results ({{covered}} of {{total}} sources)",
+      "coverage": "{{count}} agents in fresh results ({{covered}} of {{total}} sources)"
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "None",
