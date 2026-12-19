@@ -148606,5 +148606,39 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_vision": true
+    },
+    "sparkmaas/spark-x2.6": {
+        "cache_read_input_token_cost": 1.1967e-08,
+        "input_cost_per_token": 1.34631e-07,
+        "litellm_provider": "sparkmaas",
+        "max_input_tokens": 1024000,
+        "max_output_tokens": 262144,
+        "mode": "chat",
+        "output_cost_per_token": 5.38524e-07,
+        "source": "https://maas.xfyun.cn/document/guide/2%E3%80%81%E6%A8%A1%E5%9E%8B%E4%BB%8B%E7%BB%8D/2.1.1%20Spark-X2.6.html",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_system_messages": true
+    },
+    "sparkmaas/spark-x2.6-4b": {
+        "input_cost_per_token": 0,
+        "litellm_provider": "sparkmaas",
+        "max_input_tokens": 1024000,
+        "max_output_tokens": 262144,
+        "mode": "chat",
+        "output_cost_per_token": 0,
+        "source": "https://maas.xfyun.cn/document/guide/2%E3%80%81%E6%A8%A1%E5%9E%8B%E4%BB%8B%E7%BB%8D/2.1.1%20Spark-X2.6.html",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_reasoning": true,
+        "supports_system_messages": true
     }
 }

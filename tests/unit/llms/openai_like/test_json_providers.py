@@ -2,8 +2,10 @@
 Tests for JSON-based provider configuration system.
 """
 
+import json
 import os
 import sys
+import uuid
 from collections.abc import Callable
 from typing import Final
 from unittest.mock import patch
@@ -352,7 +354,7 @@ def _create_realtime_transcription_session(model: str) -> object:
     return asyncio.run(litellm.acreate_realtime_transcription_session(model=model))
 
 
-@pytest.mark.parametrize("provider", ("resetdata", "parasail"))
+@pytest.mark.parametrize("provider", ("resetdata", "parasail", "sparkmaas"))
 @pytest.mark.parametrize(
     "call",
     (
@@ -614,3 +616,45 @@ def test_json_provider_realtime_call_without_its_key_sends_the_callers_ephemeral
 
     assert route.call_count == 1
     assert route.calls.last.request.headers["authorization"] == "Bearer ek_caller"
+
+
+@pytest.mark.parametrize("model", ("spark-x2.6", "spark-x2.6-4b"))
+@pytest.mark.parametrize("thinking", ("enabled", "disabled"))
+@pytest.mark.parametrize("via_extra_body", (True, False))
+def test_sparkmaas_chat_uses_the_maas_key_and_forwards_thinking(
+    monkeypatch: pytest.MonkeyPatch, model: str, thinking: str, via_extra_body: bool
+):
+    import respx
+
+    import litellm
+
+    key: Final = uuid.uuid4().hex
+    monkeypatch.setenv("SPARKMAAS_API_KEY", key)
+    monkeypatch.setenv("OPENAI_API_KEY", uuid.uuid4().hex)
+    tools: Final = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+    name: Final = f"sparkmaas/{model}"
+    assert name in litellm.models_by_provider["sparkmaas"]
+    assert litellm.supports_function_calling(model=name)
+    assert litellm.supports_reasoning(model=name)
+    params: Final = {"thinking": {"type": thinking}}
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions").respond(
+            200, json={**_CHAT_COMPLETION, "model": model}
+        )
+        response = litellm.completion(
+            model=name,
+            messages=[{"role": "user", "content": "Find \"Zürich\"\n"}],
+            tools=tools,
+            **({"extra_body": params} if via_extra_body else params),
+        )
+
+    assert route.call_count == 1
+    request: Final = route.calls.last.request
+    assert request.headers["authorization"] == f"Bearer {key}"
+    payload: Final = json.loads(request.content)
+    assert payload["model"] == model
+    assert payload["tools"] == tools
+    assert payload["thinking"] == {"type": thinking}
+    assert payload["messages"] == [{"role": "user", "content": "Find \"Zürich\"\n"}]
+    assert response.choices[0].message.content == "ok"
