@@ -99104,6 +99104,7 @@
         "supports_vision": true
     },
     "github_copilot/grok-4.5": {
+        "deprecation_source": "https://github.blog/changelog/2026-10-19-github-copilot-models-deprecated-on-october-19-2026",
         "cache_read_input_token_cost": 5e-07,
         "cache_read_input_token_cost_above_200k_tokens": 1e-06,
         "successor_model": "github_copilot/grok-4.7",
@@ -110570,6 +110571,9 @@
         "supports_vision": true
     },
     "fal_ai/decart/lucy-2-5/realtime": {
+        "deprecation_date": "2026-12-27",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/vast/eden-live-5b-video",
         "litellm_provider": "fal_ai",
         "mode": "video_generation",
         "output_cost_per_second": 0.02,
@@ -110586,6 +110590,9 @@
         ]
     },
     "fal_ai/decart/lucy-2-6/realtime": {
+        "deprecation_date": "2026-12-27",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/vast/eden-live-5b-video",
         "litellm_provider": "fal_ai",
         "mode": "video_generation",
         "output_cost_per_second": 0.02,
@@ -110602,6 +110609,8 @@
         ]
     },
     "fal_ai/decart/lucy-restyle": {
+        "deprecation_date": "2026-12-27",
+        "deprecation_source": "https://api.fal.ai/v1/models",
         "litellm_provider": "fal_ai",
         "mode": "video_generation",
         "output_cost_per_second": 0.01,
@@ -110618,6 +110627,9 @@
         ]
     },
     "fal_ai/decart/lucy2-vton/realtime": {
+        "deprecation_date": "2026-12-27",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/vast/eden-live-5b-video",
         "litellm_provider": "fal_ai",
         "mode": "video_generation",
         "output_cost_per_second": 0.02,
@@ -114067,6 +114079,8 @@
         ]
     },
     "fal_ai/fal-ai/krea-wan-14b/text-to-video": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
         "litellm_provider": "fal_ai",
         "mode": "video_generation",
         "output_cost_per_second": 0.025,
@@ -114082,6 +114096,8 @@
         ]
     },
     "fal_ai/fal-ai/krea-wan-14b/video-to-video": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
         "litellm_provider": "fal_ai",
         "mode": "video_generation",
         "output_cost_per_second": 0.025,
@@ -115655,6 +115671,8 @@
         "supports_vision": true
     },
     "fal_ai/fal-ai/wan-22-vace-fun-a14b/depth": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of generated video by resolution; the page's resolution default is auto or unstated, so output_cost_per_second is the highest tier (720p); tiers without a catalog field: 580p $0.075"},
         "mode": "video_generation",
@@ -115978,6 +115996,9 @@
         ]
     },
     "fal_ai/fal-ai/wan-i2v-lora": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/minimax/h3-max/image-to-video",
         "litellm_provider": "fal_ai",
         "mode": "video_generation",
         "output_cost_per_video": 0.75,
@@ -115994,6 +116015,9 @@
         ]
     },
     "fal_ai/fal-ai/wan-pro/image-to-video": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/minimax/h3-max/image-to-video",
         "litellm_provider": "fal_ai",
         "mode": "video_generation",
         "output_cost_per_video": 0.8,
@@ -116010,6 +116034,9 @@
         ]
     },
     "fal_ai/fal-ai/wan-t2v-lora": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/minimax/h3-max/text-to-video",
         "litellm_provider": "fal_ai",
         "mode": "video_generation",
         "output_cost_per_video": 0.75,
@@ -116026,6 +116053,9 @@
         ]
     },
     "fal_ai/fal-ai/wan/v2.2-5b/image-to-video": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/minimax/h3-max-turbo/image-to-video",
         "litellm_provider": "fal_ai",
         "mode": "video_generation",
         "output_cost_per_video": 0.15,
@@ -116042,6 +116072,9 @@
         ]
     },
     "fal_ai/fal-ai/wan/v2.2-5b/text-to-video": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/minimax/h3-max-turbo/text-to-video",
         "litellm_provider": "fal_ai",
         "mode": "video_generation",
         "output_cost_per_video": 0.15,
@@ -116106,6 +116139,9 @@
         ]
     },
     "fal_ai/fal-ai/wan-22-vace-fun-a14b/inpainting": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/minimax/h3-max/insert-video",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of generated video by resolution; the page's resolution default is auto or unstated, so output_cost_per_second is the highest tier (720p); tiers without a catalog field: 580p $0.075"},
         "mode": "video_generation",
@@ -116125,6 +116161,9 @@
         ]
     },
     "fal_ai/fal-ai/wan-22-vace-fun-a14b/outpainting": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/minimax/h3-max/reframe-video",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of generated video by resolution; the page's resolution default is auto or unstated, so output_cost_per_second is the highest tier (720p); tiers without a catalog field: 580p $0.075"},
         "mode": "video_generation",
@@ -116144,6 +116183,9 @@
         ]
     },
     "fal_ai/fal-ai/wan-22-vace-fun-a14b/reframe": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/minimax/h3-max/reframe-video",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of generated video by resolution; the page's resolution default is auto or unstated, so output_cost_per_second is the highest tier (720p); tiers without a catalog field: 580p $0.075"},
         "mode": "video_generation",
@@ -116222,6 +116264,8 @@
         ]
     },
     "fal_ai/fal-ai/wan-vace-14b": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of generated video by resolution; the page's resolution default is auto or unstated, so output_cost_per_second is the highest tier (720p); tiers without a catalog field: 580p $0.06"},
         "mode": "video_generation",
@@ -116241,6 +116285,8 @@
         ]
     },
     "fal_ai/fal-ai/wan-vace-14b/depth": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of generated video by resolution; the page's resolution default is auto or unstated, so output_cost_per_second is the highest tier (720p); tiers without a catalog field: 580p $0.06"},
         "mode": "video_generation",
@@ -116260,6 +116306,9 @@
         ]
     },
     "fal_ai/fal-ai/wan-vace-14b/inpainting": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/minimax/h3-max/insert-video",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of generated video by resolution; the page's resolution default is auto or unstated, so output_cost_per_second is the highest tier (720p); tiers without a catalog field: 580p $0.06"},
         "mode": "video_generation",
@@ -116279,6 +116328,9 @@
         ]
     },
     "fal_ai/fal-ai/wan-vace-14b/outpainting": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/minimax/h3-max/reframe-video",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of generated video by resolution; the page's resolution default is auto or unstated, so output_cost_per_second is the highest tier (720p); tiers without a catalog field: 580p $0.06"},
         "mode": "video_generation",
@@ -116298,6 +116350,8 @@
         ]
     },
     "fal_ai/fal-ai/wan-vace-14b/pose": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of generated video by resolution; the page's resolution default is auto or unstated, so output_cost_per_second is the highest tier (720p); tiers without a catalog field: 580p $0.06"},
         "mode": "video_generation",
@@ -116317,6 +116371,9 @@
         ]
     },
     "fal_ai/fal-ai/wan-vace-14b/reframe": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/minimax/h3-max/reframe-video",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of generated video by resolution; the page's resolution default is auto or unstated, so output_cost_per_second is the highest tier (720p); tiers without a catalog field: 580p $0.06"},
         "mode": "video_generation",
@@ -116336,6 +116393,8 @@
         ]
     },
     "fal_ai/fal-ai/wan-vace-apps/video-edit": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of generated video by resolution; the page's resolution default is auto or unstated, so output_cost_per_second is the highest tier (720p); tiers without a catalog field: 580p $0.075"},
         "mode": "video_generation",
@@ -116355,6 +116414,9 @@
         ]
     },
     "fal_ai/fal-ai/wan/v2.2-14b/speech-to-video": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/minimax/h3-max/lip-sync/image-to-video",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 480p rate; tiers without a catalog field: 580p $0.15"},
         "mode": "video_generation",
@@ -116374,6 +116436,9 @@
         ]
     },
     "fal_ai/fal-ai/wan/v2.2-5b/text-to-image": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/fal-ai/wan/v2.7/text-to-image",
         "litellm_provider": "fal_ai",
         "mode": "image_generation",
         "output_cost_per_image": 0.016,
@@ -116383,6 +116448,9 @@
         ]
     },
     "fal_ai/fal-ai/wan/v2.2-a14b/image-to-image": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/fal-ai/wan/v2.7/edit",
         "litellm_provider": "fal_ai",
         "mode": "image_generation",
         "output_cost_per_image": 0.05,
@@ -116394,6 +116462,9 @@
         "supports_vision": true
     },
     "fal_ai/fal-ai/wan/v2.2-a14b/image-to-video": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/minimax/h3-max/image-to-video",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 580p $0.06"},
         "mode": "video_generation",
@@ -116413,6 +116484,9 @@
         ]
     },
     "fal_ai/fal-ai/wan/v2.2-a14b/image-to-video/lora": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/minimax/h3-max/image-to-video",
         "litellm_provider": "fal_ai",
         "mode": "video_generation",
         "output_cost_per_second": 0.1,
@@ -116429,6 +116503,9 @@
         ]
     },
     "fal_ai/fal-ai/wan/v2.2-a14b/text-to-image": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/fal-ai/wan/v2.7/text-to-image",
         "litellm_provider": "fal_ai",
         "mode": "image_generation",
         "output_cost_per_image": 0.025,
@@ -116438,6 +116515,9 @@
         ]
     },
     "fal_ai/fal-ai/wan/v2.2-a14b/text-to-image/lora": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/fal-ai/wan/v2.7/text-to-image",
         "litellm_provider": "fal_ai",
         "mode": "image_generation",
         "output_cost_per_image": 0.05,
@@ -116447,6 +116527,9 @@
         ]
     },
     "fal_ai/fal-ai/wan/v2.2-a14b/text-to-video": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/minimax/h3-max/text-to-video",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 580p $0.06"},
         "mode": "video_generation",
@@ -116465,6 +116548,9 @@
         ]
     },
     "fal_ai/fal-ai/wan/v2.2-a14b/text-to-video/lora": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/minimax/h3-max/text-to-video",
         "litellm_provider": "fal_ai",
         "mode": "video_generation",
         "output_cost_per_second": 0.1,
@@ -116480,6 +116566,8 @@
         ]
     },
     "fal_ai/fal-ai/wan/v2.2-a14b/video-to-video": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 580p $0.06"},
         "mode": "video_generation",
@@ -117702,6 +117790,8 @@
         ]
     },
     "fal_ai/fal-ai/creatify/aurora": {
+        "deprecation_date": "2027-01-03",
+        "deprecation_source": "https://api.fal.ai/v1/models",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate"},
         "mode": "video_generation",
@@ -120492,6 +120582,9 @@
         ]
     },
     "fal_ai/fal-ai/wan-vace-apps/long-reframe": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
+        "successor_model": "fal_ai/minimax/h3-max/reframe-video",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of output video by resolution, converted from the page rate per 2 seconds ($0.08 per 2s at 720p, $0.04 per 2s at 480p); output_cost_per_second is the 720p rate because the default resolution is auto; 580p ($0.06 per 2s) has no catalog field, 240p and 360p are not priced on the page; seconds are rounded up to a multiple of 2"},
         "mode": "video_generation",
@@ -120511,6 +120604,8 @@
         ]
     },
     "fal_ai/fal-ai/wan/v2.2-14b/animate/move": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per video second of output by resolution, where a video second is 16 frames; output_cost_per_second is the default resolution 480p rate; 580p is $0.06 per video second and has no catalog field"},
         "mode": "video_generation",
@@ -120530,6 +120625,8 @@
         ]
     },
     "fal_ai/fal-ai/wan/v2.2-14b/animate/replace": {
+        "deprecation_date": "2027-01-04",
+        "deprecation_source": "https://api.fal.ai/v1/models",
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per video second of output by resolution, where a video second is 16 frames; output_cost_per_second is the default resolution 480p rate; 580p is $0.06 per video second and has no catalog field"},
         "mode": "video_generation",
@@ -122539,6 +122636,8 @@
         ]
     },
     "fal_ai/fal-ai/decart/lucy-5b/image-to-video": {
+        "deprecation_date": "2026-12-27",
+        "deprecation_source": "https://api.fal.ai/v1/models",
         "alias_of": "fal_ai/decart/lucy-5b/image-to-video"
     },
     "github_copilot/gemini-4-hydrogen": {
