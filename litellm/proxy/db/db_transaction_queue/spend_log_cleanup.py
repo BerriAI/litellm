@@ -801,6 +801,8 @@ class SpendLogCleanup:
         async with db_span("cleanup_expired_rows", table_name), bounded_tx(prisma_client, timeout_ms) as tx:
             await tx.execute_raw(trusted_sql(f"SET LOCAL statement_timeout = {timeout_ms}"))
             await tx.execute_raw(trusted_sql(f"SET LOCAL lock_timeout = {timeout_ms}"))
+            # PostgreSQL interprets a timestamp column in the session zone when comparing it to $1::timestamptz.
+            await tx.execute_raw("SET LOCAL timezone = 'UTC'")
             deleted_result: Final = await tx.execute_raw(trusted_sql(delete_sql), cutoff_date, self.batch_size)
         return (
             deleted_result
@@ -824,6 +826,7 @@ class SpendLogCleanup:
         try:
             async with db_span("count_expired_rows", table_name), bounded_tx(prisma_client, timeout_ms) as tx:
                 await tx.execute_raw(trusted_sql(f"SET LOCAL statement_timeout = {timeout_ms}"))
+                await tx.execute_raw("SET LOCAL timezone = 'UTC'")
                 rows: Final = _REMAINING_ROWS.validate_python(
                     await tx.query_raw(trusted_sql(count_sql), cutoff_date, SPEND_LOG_CLEANUP_REMAINING_COUNT_CAP)
                 )

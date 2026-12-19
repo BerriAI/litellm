@@ -40,6 +40,7 @@
 -- "day" and 7). To roll back, see litellm/scripts/db/unpartition_spend_logs.sql.
 
 BEGIN;
+SET LOCAL timezone = 'UTC';
 
 LOCK TABLE "LiteLLM_SpendLogs" IN ACCESS EXCLUSIVE MODE;
 
@@ -173,8 +174,8 @@ BEGIN
         EXECUTE format(
             'CREATE TABLE IF NOT EXISTS %I PARTITION OF "LiteLLM_SpendLogs" FOR VALUES FROM (%L) TO (%L)',
             'LiteLLM_SpendLogs_p' || to_char(lower_bound, 'YYYYMMDD'),
-            lower_bound,
-            (lower_bound + step)::date
+            to_char(lower_bound, 'YYYY-MM-DD') || ' 00:00:00+00',
+            to_char(lower_bound + step, 'YYYY-MM-DD') || ' 00:00:00+00'
         );
         lower_bound := (lower_bound + step)::date;
     END LOOP;
@@ -219,8 +220,11 @@ COMMIT;
 -- cleanup job creates has to scan them first. Set oldest_day above before
 -- running the swap so every backfilled day has its own partition.
 --
+--   BEGIN;
+--   SET LOCAL timezone = 'UTC';
 --   INSERT INTO "LiteLLM_SpendLogs"
 --   SELECT * FROM "LiteLLM_SpendLogs_legacy"
 --   WHERE "startTime" >= now() - interval '30 days';
+--   COMMIT;
 --
 --   DROP TABLE "LiteLLM_SpendLogs_legacy";
