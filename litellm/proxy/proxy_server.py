@@ -421,7 +421,7 @@ from litellm.integrations.lens.proxy.adapter import router as lens_router
 from litellm.integrations.lens.proxy.collection_endpoints import router as lens_collection_router
 from litellm.integrations.lens.proxy.pages import router as lens_pages_router
 from litellm.integrations.lens.proxy.privacy_endpoints import router as lens_privacy_router
-from litellm.integrations.otel.runtime import background_job_span, traced_background_job
+from litellm.integrations.otel.runtime import background_job_span, stamp_server_span_metadata, traced_background_job
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.litellm_core_utils.agentic_loop_settings import (
     validated_max_agentic_loops,
@@ -11028,6 +11028,7 @@ async def async_data_generator(
             # The iterator-wrap path fires deferred logging itself; fire it
             # here for the no-wrap fast path so non-callback deployments
             # still flush their post-stream logging.
+            stamp_server_span_metadata(request_data)
             ProxyLogging.fire_deferred_stream_logging(request_data)
 
         if raw_sse_buffer:
@@ -13935,6 +13936,7 @@ async def moderations(
 
         ### ALERTING ###
         asyncio.create_task(proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="success"))
+        stamp_server_span_metadata(data)
 
         ### RESPONSE HEADERS ###
         hidden_params: Final = getattr(response, "_hidden_params", {}) or {}
@@ -14107,6 +14109,7 @@ async def audio_speech(
 
         ### ALERTING ###
         asyncio.create_task(proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="success"))
+        stamp_server_span_metadata(data)
 
         try:
             ### RESPONSE HEADERS ###
@@ -14328,6 +14331,7 @@ async def audio_transcriptions(
 
         ### ALERTING ###
         asyncio.create_task(proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="success"))
+        stamp_server_span_metadata(data)
 
         ### RESPONSE HEADERS ###
         hidden_params: Final = getattr(response, "_hidden_params", {}) or {}
@@ -14697,6 +14701,9 @@ async def _route_realtime_websocket_session(
             route_type="_arealtime",
         )
     except Exception as e:
+        stamp_server_span_metadata(
+            base_llm_response_processor.data  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the processor's data is the untyped request dict
+        )
         if sideband_call_id is None and live_attach is None:
             verbose_proxy_logger.exception("Realtime pre-call error")
         else:
@@ -14714,6 +14721,7 @@ async def _route_realtime_websocket_session(
         await _release_realtime_budget_reservation(user_api_key_dict)
         await _release_realtime_max_parallel_slot(user_api_key_dict)
         raise
+    stamp_server_span_metadata(data)
 
     # Phase 2: route to upstream LLM.
     try:

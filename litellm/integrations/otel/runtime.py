@@ -31,6 +31,9 @@ def _otel_runtime() -> (
         Callable[[str, PhaseEventAttributes | None], None],
         Callable[[PhaseAttributes], None],
         Callable[[str, float | None, Span | None, bool], AbstractContextManager[None]],
+        Callable[[object], None],
+        Callable[[], bool],
+        Callable[[object], AbstractContextManager[None]],
     ]
     | None
 ):
@@ -50,6 +53,9 @@ def _otel_runtime() -> (
         logger.phase_event,
         logger.phase_attributes,
         logger.background_job_span,
+        logger.stamp_server_span_metadata,
+        logger.server_span_metadata_keys_listed,
+        logger.server_span_overlay_from,
     )
 
 
@@ -113,3 +119,27 @@ def phase_attributes(attributes: PhaseAttributes) -> None:
     if runtime is None:
         return
     runtime[3](attributes)
+
+
+def stamp_server_span_metadata(request_data: object) -> None:
+    runtime: Final = _otel_runtime()
+    if runtime is None:
+        return
+    runtime[5](request_data)
+
+
+def server_span_metadata_keys_listed() -> bool:
+    """Whether the v2 logger lists any ``server_span_metadata_keys`` (False without V2)."""
+    runtime: Final = _otel_runtime()
+    return runtime is not None and runtime[6]()
+
+
+@contextmanager
+def server_span_overlay_from(logging_obj: object) -> Generator[None]:
+    """Let the stamps made inside read ``logging_obj``'s server span overlay (no-op without V2)."""
+    runtime: Final = _otel_runtime()
+    if runtime is None:
+        yield
+        return
+    with runtime[7](logging_obj):
+        yield

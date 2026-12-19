@@ -13,6 +13,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.integrations.otel.runtime import stamp_server_span_metadata
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.proxy._types import *
@@ -441,6 +442,7 @@ async def list_fine_tuning_jobs(
             proxy_config=proxy_config,
             route_type=CallTypes.alist_fine_tuning_jobs.value,
         )
+        stamp_server_span_metadata(data)  # pyright: ignore[reportUnknownArgumentType]  # the route's request dict is untyped
 
         response: object = None
         if target_model_names and isinstance(target_model_names, str):
