@@ -4748,3 +4748,37 @@ def test_responses_guardrail_messages_leave_out_a_resent_gemini_web_search() -> 
     )
 
     assert [message.get("content") for message in messages] == ["find a fruit tree", "thanks"]
+
+
+@pytest.mark.parametrize("call_type", [CallTypes.embedding, CallTypes.aembedding])
+@pytest.mark.parametrize(
+    ("embedding_input", "expected_texts"),
+    [
+        ("hello", ["hello"]),
+        (["first", "second"], ["first", "second"]),
+        ([{"type": "text", "text": "block"}, ["grouped", [1, 2]]], ["block", "grouped"]),
+    ],
+    ids=["string", "batch", "text-block-and-group"],
+)
+def test_embedding_guardrail_messages_carry_every_input_text(
+    call_type: CallTypes, embedding_input: object, expected_texts: list[str]
+) -> None:
+    messages: Final = CustomGuardrail(guardrail_name="g").get_guardrails_messages_for_call_type(
+        call_type=call_type, data={"input": embedding_input}
+    )
+
+    assert messages is not None
+    assert [message["role"] for message in messages] == ["user"]
+    assert [part["text"] for part in messages[0]["content"]] == expected_texts
+
+
+@pytest.mark.parametrize("call_type", [CallTypes.embedding, CallTypes.aembedding])
+@pytest.mark.parametrize("embedding_input", [None, [1, 2], [[1, 2], [3]]], ids=["missing", "tokens", "token-batch"])
+def test_embedding_guardrail_messages_are_absent_without_input_text(
+    call_type: CallTypes, embedding_input: object
+) -> None:
+    messages: Final = CustomGuardrail(guardrail_name="g").get_guardrails_messages_for_call_type(
+        call_type=call_type, data={"input": embedding_input}
+    )
+
+    assert messages is None

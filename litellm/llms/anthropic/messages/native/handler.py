@@ -925,8 +925,13 @@ def anthropic_messages_handler(
             **_FORWARDED_KWARGS.validate_python(kwargs),
         )
 
-    anthropic_messages_provider_config: Final = _native_messages_config(
-        model, custom_llm_provider, kwargs.get("model_info"), api_base
+    from litellm.llms.claude_subscription import ClaudeSubscriptionMessagesConfig
+
+    deployment_model_info: Final = as_str_mapping(kwargs.get("model_info"))
+    anthropic_messages_provider_config: Final = (
+        ClaudeSubscriptionMessagesConfig()
+        if custom_llm_provider == "anthropic" and litellm_params.anthropic_auth_type == "claude_subscription"
+        else _native_messages_config(model, custom_llm_provider, deployment_model_info, api_base)
     )
     thread: Final[object] = kwargs.get("thread")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # **kwargs of the handler is untyped
     if thread is not None and (
@@ -966,7 +971,6 @@ def anthropic_messages_handler(
         if refusal is not None:
             raise refusal
         kwargs.pop("diagnostics")  # pyright: ignore[reportUnknownMemberType]  # **kwargs of the handler is untyped
-    deployment_model_info: Final = as_str_mapping(kwargs.get("model_info"))
     drops_deferred_tools_setting: Final = drops_unsupported_params(litellm_params.drop_params)
     _refuse_deferred_tools(unknown_deferred_tools_refusal(deployment_model_info), drops_deferred_tools_setting)
     if anthropic_messages_provider_config is None:
