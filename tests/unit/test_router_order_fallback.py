@@ -17,8 +17,9 @@ from openai import AsyncOpenAI
 
 import litellm
 from litellm import Router
-from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger import CustomLogger, Span
 from litellm.router_utils.prompt_caching_cache import PromptCachingCache
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.router import RouterRateLimitError
 from litellm.utils import get_deployment_order, get_order_filtered_deployments
 
@@ -481,10 +482,10 @@ async def test_router_order_fallback_keeps_a_filter_refusal_when_the_next_order_
         async def async_filter_deployments(
             self,
             model: str,
-            healthy_deployments: list,
-            messages: Optional[list],
+            healthy_deployments: list[dict[str, object]],
+            messages: Optional[list[AllMessageValues]],
             request_kwargs: Optional[dict[str, object]] = None,
-            parent_otel_span: object = None,
+            parent_otel_span: Optional[Span] = None,
         ) -> list[dict[str, object]]:
             if (request_kwargs or {}).get("_target_order") != 2:
                 raise HTTPException(429, "capacity_limit", headers={"Retry-After": "7"})
