@@ -30,8 +30,10 @@ import litellm
 from litellm.caching.base_cache import BaseCache
 from litellm.caching.caching import DualCache
 from litellm.constants import EMPTY_MAPPING
+from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.hooks import PROXY_HOOKS
@@ -43,7 +45,7 @@ from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.router import RouterErrors
-from litellm.types.utils import CallTypesLiteral
+from litellm.types.utils import CallTypesLiteral, StandardLoggingGuardrailInformation
 from tests._master_key import MASTER_KEY
 from tests._support.clock_loops import AutojumpClockLoop
 
@@ -3389,7 +3391,9 @@ class TestResponsesWSFirstFrameModelAuth:
         refusal = RateLimitError(message="crossed budget", llm_provider="", model="")
 
         async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
-            data["litellm_metadata"]["standard_logging_guardrail_information"] = [{"guardrail_cost": 0.5}]
+            data["litellm_metadata"]["standard_logging_guardrail_information"] = [
+                proxy_recorded(StandardLoggingGuardrailInformation(guardrail_cost=0.5))
+            ]
             if outcome == "blocked":
                 raise blocked
             return {**data, "input": "my email is <EMAIL_ADDRESS>"}
@@ -3541,6 +3545,48 @@ class TestResponsesWSFirstFrameModelAuth:
         assert stored_request.keys().isdisjoint(
             {"standard_logging_object", "standard_callback_dynamic_params", "litellm_params"}
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("socket_metadata", "frame_metadata", "counted_session"),
+        [
+            ({"session_id": "socket-session", "litellm_session_id_generated": True}, {}, None),
+            ({"session_id": "socket-session"}, {"litellm_session_id_generated": True}, "socket-session"),
+            ({"session_id": "socket-session"}, {}, "socket-session"),
+        ],
+        ids=["minted-by-the-proxy", "marked-minted-by-the-frame", "sent-by-the-caller"],
+    )
+    async def test_frame_guard_counts_a_refused_turn_in_the_callers_session_only_when_the_caller_sent_it(
+        self, socket_metadata: dict[str, object], frame_metadata: dict[str, object], counted_session: str | None
+    ) -> None:
+        from unittest.mock import create_autospec
+
+        from litellm.exceptions import RateLimitError
+        from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+        from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+        from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting
+        from litellm.responses.streaming_iterator import drain_logging_tasks
+
+        proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+        proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+        writes: list[Mapping[str, object]] = []
+        spend_writer = create_autospec(DBSpendUpdateWriter, instance=True)
+        spend_writer.update_database.side_effect = lambda **write: writes.append(write)
+        guard = _responses_ws_frame_guard(
+            {"model": "gpt-4o-mini", "litellm_metadata": socket_metadata},
+            UserAPIKeyAuth(api_key="sk-socket", request_route="/v1/responses"),
+            proxy_logging_obj,
+            MagicMock(),
+        )
+        frame = json.dumps({"type": "response.create", "input": "hi", "metadata": frame_metadata})
+
+        with patch.object(litellm, "callbacks", [ProxyDBLogger(spend_writer=lambda: spend_writer)]):
+            await (await guard(frame)).bill_refusal(RateLimitError(message="crossed budget", llm_provider="", model=""))
+            await drain_logging_tasks(timeout=1)
+
+        (write,) = writes
+        assert caller_session_for_accounting(write["kwargs"]) == counted_session
 
     @pytest.mark.asyncio
     async def test_frame_guard_bills_a_refused_turn_under_the_socket_client_but_with_its_own_request(self):
@@ -4605,7 +4651,9 @@ class TestResponsesWSFirstFrameModelAuth:
         clock_jumps = []
 
         async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
-            recorded = [{"guardrail_cost": guardrail_costs[data["input"]]}]
+            recorded = [
+                proxy_recorded(StandardLoggingGuardrailInformation(guardrail_cost=guardrail_costs[data["input"]]))
+            ]
             return {
                 **data,
                 "litellm_metadata": {**data["litellm_metadata"], "standard_logging_guardrail_information": recorded},
@@ -5533,6 +5581,75 @@ class TestResponsesWSFirstFrameModelAuth:
             request_data={"model": "gpt-4o-mini"},
             route="/v1/responses",
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("client_host", "expect_allowed"),
+        [("192.0.2.10", True), ("198.51.100.7", False)],
+        ids=["allowed-ip", "disallowed-ip"],
+    )
+    async def test_first_frame_auth_preserves_websocket_client_for_key_ip_allowlist(
+        self, client_host: str, expect_allowed: bool
+    ):
+        from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
+
+        ws = MagicMock()
+        ws.headers = {}
+        ws.query_params = {}
+        ws.scope = {"headers": [], "client": (client_host, 54321)}
+        ws.url = "ws://testserver/v1/responses"
+        ws.accept = AsyncMock()
+        ws.receive_text = AsyncMock(
+            return_value=json.dumps({"type": "response.create", "model": "gpt-4o-mini", "input": []})
+        )
+        ws.send_text = AsyncMock()
+        ws.close = AsyncMock()
+
+        processor = MagicMock()
+        processor.common_processing_pre_call_logic = AsyncMock(return_value=({"model": "gpt-4o-mini"}, MagicMock()))
+
+        async def fake_llm_call():
+            return None
+
+        async def route_stub(**_kwargs: object):
+            return fake_llm_call()
+
+        routed: Final = AsyncMock(side_effect=route_stub)
+        user_api_key_dict: Final = UserAPIKeyAuth(
+            token="key-hash",
+            allowed_ips=["192.0.2.0/24"],
+            models=["gpt-4o-mini"],
+        )
+        empty_settings: Final[dict[str, object]] = {}
+
+        with (
+            patch("litellm.proxy.proxy_server.master_key", "master-key-for-test"),
+            patch("litellm.proxy.proxy_server.user_custom_auth", None),
+            patch("litellm.proxy.proxy_server.general_settings", empty_settings),
+            patch("litellm.proxy.proxy_server.llm_model_list", []),
+            patch("litellm.proxy.proxy_server.llm_router", None),
+            patch("litellm.proxy.proxy_server.prisma_client", None),
+            patch(
+                "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+                return_value=processor,
+            ),
+            patch("litellm.proxy.route_llm_request.route_request", routed),
+        ):
+            await responses_websocket_endpoint(
+                websocket=ws,
+                model=None,
+                user_api_key_dict=user_api_key_dict,
+            )
+
+        if expect_allowed:
+            routed.assert_awaited_once()
+            ws.close.assert_not_awaited()
+        else:
+            routed.assert_not_awaited()
+            ws.close.assert_awaited_once()
+            error_frame: Final = json.loads(ws.send_text.await_args.args[0])
+            assert error_frame["status"] == 403
+            assert "Client IP is not allowed" in error_frame["error"]["message"]
 
 
 class TestReadWSModelFromFirstFrameErrors:
@@ -7044,6 +7161,16 @@ class TestResponsesInputTokens:
             {"role": "user", "content": "What does a reviewer do first?"},
         ]
 
+    def test_resent_gemini_web_searches_are_left_out_of_the_counted_messages(self) -> None:
+        question: Final = {"role": "user", "content": "Find a fruit tree"}
+        follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
+        searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon", "fig"])]
+
+        response, counter = self._post_input_tokens({"model": "gpt-4o", "input": [question, *searches, follow_up]})
+
+        assert response.status_code == 200, response.text
+        assert counter.call_args.kwargs["request"].messages == [question, follow_up]
+
     def test_missing_model_returns_openai_400(self):
         response, counter = self._post_input_tokens({"input": "Hello"})
 
@@ -7087,6 +7214,26 @@ class TestResponsesInputTokens:
         }
         counter.assert_not_awaited()
 
+    def test_web_search_call_without_id_returns_400_naming_id(self):
+        response, counter = self._post_input_tokens(
+            {
+                "model": "gpt-4o",
+                "input": [
+                    {
+                        "type": "web_search_call",
+                        "status": "completed",
+                        "action": {"type": "open_page", "url": "https://example.com/"},
+                    }
+                ],
+            }
+        )
+
+        assert response.status_code == 400, response.text
+        error: Final = response.json()["error"]
+        assert (error["type"], error["param"]) == ("invalid_request_error", "input[0].id")
+        assert "input[0].id: Field required" in error["message"]
+        counter.assert_not_awaited()
+
     def test_invalid_tools_returns_openai_400(self):
         response, counter = self._post_input_tokens({"model": "gpt-4o", "input": "hi", "tools": "not-a-list"})
 
@@ -7097,9 +7244,10 @@ class TestResponsesInputTokens:
         assert error["message"].startswith("tools: ")
         counter.assert_not_awaited()
 
-    def test_invalid_tools_are_dropped_under_drop_params(self) -> None:
+    @pytest.mark.parametrize("flag", ("drop_params", "best_effort"))
+    def test_invalid_tools_are_dropped_under_drop_params(self, flag: str) -> None:
         response, counter = self._post_input_tokens(
-            {"model": "gpt-4o", "input": "hi", "tools": [5, {"type": "web_search"}], "drop_params": True}
+            {"model": "gpt-4o", "input": "hi", "tools": [5, {"type": "web_search"}], flag: True}
         )
 
         assert response.status_code == 200, response.text

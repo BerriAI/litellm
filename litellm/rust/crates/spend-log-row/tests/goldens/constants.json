@@ -247,7 +247,6 @@
  ],
  "accounting._ACCOUNTING_FIELDS": [
   "agent_id",
-  "ai_tool",
   "api_key",
   "app_group_id",
   "app_id",

@@ -24,7 +24,7 @@ const TEAM_ENTRY: &str = concat!(
     r#" "team_id": "kv-team", "agent_id": null, "project_id": null, "max_parallel_requests": 3,"#,
     r#" "metadata": {"a": [1, 2.5], "note": "\u00e9"}, "tpm_limit": 77, "rpm_limit": 5,"#,
     r#" "tpd_limit": null, "budget_duration": null, "budget_reset_at": "2030-01-02T00:00:00Z","#,
-    r#" "allowed_cache_controls": [], "allowed_routes": [], "key_type": null, "permissions": {},"#,
+    r#" "allowed_cache_controls": [], "allowed_routes": [], "allowed_ips": [], "key_type": null, "permissions": {},"#,
     r#" "model_spend": {}, "model_max_budget": {"gpt-4o": 1}, "budget_fallbacks": {},"#,
     r#" "soft_budget_cooldown": false, "blocked": null, "litellm_budget_table": null,"#,
     r#" "budget_id": "kv-budget", "org_id": null, "created_at": "2026-11-19T10:00:00.123000Z","#,

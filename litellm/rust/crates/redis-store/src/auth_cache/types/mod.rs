@@ -1,7 +1,7 @@
+mod app;
 mod bag;
 mod budget;
 mod budget_limit;
-mod budget_scope;
 mod end_user;
 mod key;
 mod member;
@@ -17,10 +17,10 @@ mod user;
 
 pub(super) use self::record::decode;
 pub use self::{
+    app::AppDefinitionEntry,
     bag::{Bag, Dict, Ints, Lists},
     budget::{BudgetEntry, BudgetFullEntry},
     budget_limit::BudgetLimitEntry,
-    budget_scope::{BudgetScopeEntry, ScopeMatchEntry},
     end_user::{EndUserEntry, ModelRegion, RestrictedEndUsers},
     key::KeyEntry,
     member::{MemberEntry, MemberRole},

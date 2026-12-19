@@ -24,11 +24,12 @@ The (feature, provider) for this cell is inferred from the file path by
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import pytest
-
 from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta
+
 from claude_code._env import require_proxy
 from claude_code._gpt_cells import skip_unless_openai_gpt_cells_enabled
 from claude_code.cli_driver import (
@@ -41,12 +42,10 @@ OPENAI_MODELS = [
     "gpt-6-2-sol-openai",
     "gpt-6-1-terra-openai",
     "gpt-6-luna-openai",
-    "gpt-6-2-astra-openai",
+    "gpt-6-3-astra-openai",
 ]
 
-TOOL_USE_PROMPT = (
-    "Use the Bash tool to run the command `echo pong` and report what it printed."
-)
+TOOL_USE_PROMPT = "Use the Bash tool to run the command `echo pong` and report what it printed."
 TOOL_USE_ARGS = [
     "--allowed-tools",
     "Bash(echo pong)",
@@ -109,9 +108,7 @@ def test_tool_use_openai(compat_result):
             continue
 
         if not _has_tool_use_event(outcome.events):
-            error = (
-                f"[{model}] no tool_use content block observed in stream-json events"
-            )
+            error = f"[{model}] no tool_use content block observed in stream-json events"
             compat_result.add({"status": "fail", "error": error})
             failures.append(error)
             continue
