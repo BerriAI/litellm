@@ -11330,9 +11330,7 @@ def test_json_mode_preamble_preserves_refusal_provider_fields():
 
 def test_json_mode_text_without_tool_call_is_unchanged():
     body: Final = _json_mode_message_body("tool_use", None)
-    result: Final = _transform_json_mode_body(
-        {**body, "content": [{"type": "text", "text": "A plain response."}]}
-    )
+    result: Final = _transform_json_mode_body({**body, "content": [{"type": "text", "text": "A plain response."}]})
 
     message: Final = result.choices[0].message
     assert message.content == "A plain response."
@@ -11912,6 +11910,91 @@ def test_routes_with_the_mcp_connector_send_a_hosted_mcp_tool_as_an_mcp_server(m
     )
     assert [server["url"] for server in mapped["mcp_servers"]] == [_HOSTED_MCP_TOOL["server_url"]]
     assert [tool["name"] for tool in mapped["tools"]] == ["get_weather"]
+
+
+_MCP_CONNECTOR_CHAT_ROUTES: Final = (
+    pytest.param(
+        "anthropic/claude-haiku-4-5",
+        "https://api.anthropic.com",
+        "https://api.anthropic.com/v1/messages",
+        id="anthropic",
+    ),
+    pytest.param(
+        "azure_ai/claude-haiku-4-5",
+        "https://example.services.ai.azure.com/anthropic",
+        "https://example.services.ai.azure.com/anthropic/v1/messages",
+        id="azure_ai",
+    ),
+)
+
+
+def _sent_mcp_request(
+    respx_mock: respx.MockRouter, model: str, api_base: str, url: str, headers: dict[str, str]
+) -> tuple[list[str], dict[str, object]]:
+    route: Final = respx_mock.post(url).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_mcp",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Overview"}],
+                "model": "claude-haiku-4-5",
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 12, "output_tokens": 2},
+            },
+        )
+    )
+    litellm.completion(
+        model=model,
+        api_base=api_base,
+        api_key="mock_api_key",
+        headers=headers,
+        messages=[{"role": "user", "content": "List the wiki topics"}],
+        tools=[_WEATHER_FUNCTION_TOOL, {**_HOSTED_MCP_TOOL, "allowed_tools": ["read_wiki_structure"]}],
+    )
+    request: Final = route.calls.last.request
+    return request.headers["anthropic-beta"].split(","), json.loads(request.content)
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize("mcp_beta", ["mcp-client-2026-11-21", "mcp-client-2026-09-15"])
+@pytest.mark.parametrize(("model", "api_base", "url"), _MCP_CONNECTOR_CHAT_ROUTES)
+def test_completion_sends_the_caller_mcp_client_beta_alone_with_a_toolset_per_server(
+    respx_mock: respx.MockRouter, model: str, api_base: str, url: str, mcp_beta: str
+):
+    betas, body = _sent_mcp_request(respx_mock, model, api_base, url, {"anthropic-beta": mcp_beta})
+
+    assert betas == [mcp_beta]
+    assert body["mcp_servers"] == [{"type": "url", "url": _HOSTED_MCP_TOOL["server_url"], "name": "deepwiki"}]
+    assert body["tools"][1:] == [
+        {
+            "type": "mcp_toolset",
+            "mcp_server_name": "deepwiki",
+            "default_config": {"enabled": False},
+            "configs": {"read_wiki_structure": {"enabled": True}},
+        }
+    ]
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize(("model", "api_base", "url"), _MCP_CONNECTOR_CHAT_ROUTES)
+def test_completion_without_a_caller_mcp_client_beta_keeps_the_tool_configuration_shape(
+    respx_mock: respx.MockRouter, model: str, api_base: str, url: str
+):
+    betas, body = _sent_mcp_request(respx_mock, model, api_base, url, {})
+
+    assert betas == ["mcp-client-2025-04-04"]
+    assert body["mcp_servers"] == [
+        {
+            "type": "url",
+            "url": _HOSTED_MCP_TOOL["server_url"],
+            "name": "deepwiki",
+            "tool_configuration": {"allowed_tools": ["read_wiki_structure"]},
+        }
+    ]
+    assert [tool["name"] for tool in body["tools"]] == ["get_weather"]
 
 
 @pytest.mark.parametrize(("config_class", "route"), _ROUTES_WITHOUT_THE_MCP_CONNECTOR)

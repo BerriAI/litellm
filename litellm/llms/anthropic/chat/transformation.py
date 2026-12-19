@@ -173,6 +173,7 @@ from ..common_utils import (
     tool_search_result_renamed,
     tools_marked_for_a_tool_config_point,
     validated_object_mapping,
+    with_mcp_toolsets,
     without_stale_tool_search_results,
 )
 
@@ -2983,7 +2984,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         extra_body: Final = request_extra_body(request_params.get("extra_body"))
         if isinstance(extra_body, AnthropicError):
             raise extra_body
-        self.update_headers_with_optional_anthropic_beta(
+        sent_headers: Final = self.update_headers_with_optional_anthropic_beta(
             headers=headers,
             optional_params=dict(with_extra_body_fields(request_params)),
             messages=anthropic_messages,
@@ -3088,12 +3089,13 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if output_format is not None and not isinstance(output_format, Mapping) and drop_params:
             request_params.pop("output_format")
 
-        request_body: Final = {
+        translated_body: Final[Mapping[str, object]] = {
             "model": model,
             "messages": anthropic_messages,
             **{key: value for key, value in request_params.items() if key != "extra_body"},
             **({} if marked_tools is None else {"tools": list(marked_tools)}),
         }
+        request_body: Final = dict(with_mcp_toolsets(translated_body, sent_headers))
         self._apply_output_config(data=request_body, model=model, optional_params=optional_params)
         admitted: Final = admitted_extra_body(extra_body, request_body, drop_params)
         if isinstance(admitted, AnthropicError):

@@ -6,7 +6,7 @@ import copy
 import json
 import os
 import re
-from collections.abc import Callable, Container, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain, filterfalse, takewhile
@@ -172,6 +172,7 @@ _SERVER_TOOL_CALL_ADAPTER: Final = TypeAdapter(ChatCompletionAssistantToolCall)
 _SERVER_CALL_FIELD_KEYS: Final = ("server_tool_calls", "web_search_calls")
 _WEB_SEARCH_CALL_ADAPTER: Final = TypeAdapter(ResponseFunctionWebSearch)
 _TOOL_CALL_FIELDS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+_MCP_SERVERS_ADAPTER: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _DECODED_JSON: Final = TypeAdapter(object)
 _JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 
@@ -253,6 +254,43 @@ def _tool_without_custom_field(tool: object, hoist_defer_loading: bool, drop_cus
 
 def tools_without_custom_field(tools: Sequence[object], hoist_defer_loading: bool, drop_custom: bool) -> list[object]:
     return [_tool_without_custom_field(tool, hoist_defer_loading, drop_custom) for tool in tools]
+
+
+def selects_mcp_toolsets(betas: Iterable[str]) -> bool:
+    return any(
+        beta.strip().startswith("mcp-client-")
+        and beta.strip() != ANTHROPIC_BETA_HEADER_VALUES.MCP_CLIENT_2025_04_04.value
+        for beta in betas
+    )
+
+
+def _mcp_toolset(server: Mapping[str, object]) -> Mapping[str, object]:
+    settings: Final = _TOOL_CALL_FIELDS_ADAPTER.validate_python(server.get("tool_configuration") or {})
+    allowed_tools: Final = validated_object_list(settings.get("allowed_tools"))
+    enabled: Final = settings.get("enabled")
+    toolset: Final[Mapping[str, object]] = {"type": "mcp_toolset", "mcp_server_name": server.get("name")}
+    if allowed_tools is not None:
+        return {
+            **toolset,
+            "default_config": {"enabled": False},
+            "configs": {str(name): {"enabled": enabled is not False} for name in allowed_tools},
+        }
+    if isinstance(enabled, bool):
+        return {**toolset, "default_config": {"enabled": enabled}}
+    return toolset
+
+
+def with_mcp_toolsets(request: Mapping[str, object], headers: Mapping[str, str]) -> Mapping[str, object]:
+    servers: Final = _MCP_SERVERS_ADAPTER.validate_python(request.get("mcp_servers") or ())
+    if not servers or not selects_mcp_toolsets(headers.get("anthropic-beta", "").split(",")):
+        return request
+    return {
+        **request,
+        "mcp_servers": [
+            {field: value for field, value in server.items() if field != "tool_configuration"} for server in servers
+        ],
+        "tools": [*(validated_object_list(request.get("tools")) or ()), *map(_mcp_toolset, servers)],
+    }
 
 
 def anthropic_pass_through_api_base() -> str:
@@ -1692,8 +1730,8 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         if file_id_used:
             betas.add("files-api-2025-04-14")
             betas.add("code-execution-2025-05-22")
-        if mcp_server_used:
-            betas.add("mcp-client-2025-04-04")
+        if mcp_server_used and not selects_mcp_toolsets(user_anthropic_beta_headers or ()):
+            betas.add(ANTHROPIC_BETA_HEADER_VALUES.MCP_CLIENT_2025_04_04.value)
         # Tool search, programmatic tool calling, and input_examples all use the same beta header
         if tool_search_used or programmatic_tool_calling_used or input_examples_used:
             from litellm.types.llms.anthropic import ANTHROPIC_TOOL_SEARCH_BETA_HEADER
