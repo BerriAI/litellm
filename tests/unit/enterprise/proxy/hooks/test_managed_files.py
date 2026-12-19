@@ -7677,4 +7677,5 @@ async def test_chat_completion_sends_a_target_storage_file_inline_whatever_the_m
 
     sent_file: Final = json.loads(chat_route.calls[0].request.content)["messages"][0]["content"][1]["file"]
     assert sent_file["file_data"] == _STORED_PDF_DATA_URI
+    assert sent_file["filename"] == "report.pdf"
     assert "file_id" not in sent_file

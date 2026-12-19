@@ -3365,7 +3365,13 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 base64_data_uri = f"data:{content_type};base64,{base64_data}"
 
                 # Update messages to use base64 instead of file_id
-                self._update_messages_with_base64_data(messages, file_id, base64_data_uri, content_type)
+                self._update_messages_with_base64_data(
+                    messages,
+                    file_id,
+                    base64_data_uri,
+                    content_type,
+                    filename=db_file.file_object.filename if db_file.file_object else None,
+                )
             except Exception as e:
                 verbose_logger.exception(f"Error converting file {file_id} from storage backend to base64: {str(e)}")
                 # Continue with other files even if one fails
@@ -3397,6 +3403,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         file_id: str,
         base64_data_uri: str,
         content_type: str,
+        filename: str | None = None,
     ) -> None:
         """
         Update messages to replace file_id with base64 data URI.
@@ -3406,6 +3413,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             file_id: The file ID to replace
             base64_data_uri: The base64 data URI to use as replacement
             content_type: The MIME type of the file (e.g., "image/jpeg", "application/pdf")
+            filename: The uploaded file's name, which Azure OpenAI requires next to inline file data
         """
         for message in messages:
             if message.get("role") == "user":
@@ -3421,6 +3429,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                                 file_element_file["file_data"] = base64_data_uri
                                 # Set format to help Gemini determine mime type
                                 file_element_file["format"] = content_type
+                                if filename and not file_element_file.get("filename"):
+                                    file_element_file["filename"] = filename
                                 # Remove file_id to ensure only file_data is used
                                 file_element_file.pop("file_id", None)
 
