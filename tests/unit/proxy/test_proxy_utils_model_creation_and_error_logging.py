@@ -2732,6 +2732,56 @@ def test_create_model_info_response_omits_non_string_mode():
     assert "mode" not in response
 
 
+def test_create_model_info_response_includes_supported_endpoints_from_lookup():
+    response = create_model_info_response(
+        model_id="some-image-model",
+        provider="openai",
+        llm_router=None,
+        get_model_info=lambda _model: _fake_model_info(
+            mode="image_generation", supported_endpoints=["/v1/images/generations", "/v1/images/edits"]
+        ),
+    )
+
+    assert response["supported_endpoints"] == ("/v1/images/generations", "/v1/images/edits")
+
+
+def test_create_model_info_response_omits_supported_endpoints_when_undeclared():
+    response = create_model_info_response(
+        model_id="some-model",
+        provider="openai",
+        llm_router=None,
+        get_model_info=lambda _model: _fake_model_info(mode="chat"),
+    )
+
+    assert "supported_endpoints" not in response
+
+
+def test_create_model_info_response_reads_supported_endpoints_from_deployment_model_info():
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "team-image",
+                "litellm_params": {"model": "openai/custom-image-a", "api_key": "test-key"},
+                "model_info": {
+                    "mode": "image_generation",
+                    "supported_endpoints": ["/v1/images/generations", "/v1/images/edits"],
+                },
+            },
+            {
+                "model_name": "team-image",
+                "litellm_params": {"model": "openai/custom-image-b", "api_key": "test-key"},
+                "model_info": {"mode": "image_generation", "supported_endpoints": ["/v1/images/generations"]},
+            },
+        ]
+    )
+
+    response = create_model_info_response(
+        model_id="team-image", provider="openai", llm_router=router, get_model_info=_raise_unmapped
+    )
+
+    assert response["supported_endpoints"] == ("/v1/images/generations",)
+
+
 class TestPostCallFailureHookLLMExceptionAlerting:
     """The llm_exceptions alert is for infra / LLM-API failures, not user
     errors (https://github.com/BerriAI/litellm/issues/3395). Already-normalized
