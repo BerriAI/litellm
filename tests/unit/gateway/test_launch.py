@@ -5,6 +5,7 @@ import shlex
 import socket
 import subprocess
 import sys
+import tempfile
 import textwrap
 import urllib.parse
 from collections.abc import Iterator
@@ -17,6 +18,12 @@ from uvicorn.importer import import_from_string
 from uvicorn.main import main as uvicorn_main
 
 from gateway.launch import GATEWAY_APP, main, pool_database_url, python_server, uvicorn_argv
+from litellm.proxy.common_utils.load_config_utils import (
+    LAST_GOOD_CONFIG_DIR_ENV,
+    LAST_GOOD_CONFIG_KEY_ENV,
+    LastGoodBucketConfigStore,
+    last_good_bucket_config_store,
+)
 from litellm.proxy.db.db_url_settings import DatabaseURLSettings
 from litellm.proxy.db.pgbouncer import PGBOUNCER_POOLED_ENV_VAR, PgBouncerError, PgBouncerSettings
 from litellm.proxy.proxy_server import app as proxy_app
@@ -376,6 +383,40 @@ class TestMain:
         main(("--uds", "/tmp/gateway.sock"), serve=lambda argv: served.append(tuple(argv)))
         assert _uvicorn_params(served[0])["uds"] == "/tmp/gateway.sock"
         assert capsys.readouterr().err == warning
+
+    @pytest.mark.parametrize(
+        ("argv", "web_concurrency", "gets_a_store"),
+        [
+            (("--workers", "4"), None, True),
+            ((), "3", True),
+            (("--workers", "1", "--reload"), None, True),
+            (("--workers", "1"), None, False),
+            ((), None, False),
+        ],
+    )
+    def test_only_workers_a_supervisor_can_restart_inherit_a_last_good_store(
+        self,
+        password_env: dict[str, str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        argv: tuple[str, ...],
+        web_concurrency: str | None,
+        gets_a_store: bool,
+    ) -> None:
+        monkeypatch.setenv("LITELLM_RUST_FIRST", "false")
+        monkeypatch.delenv("_LITELLM_GATEWAY_SUPERVISED", raising=False)
+        monkeypatch.delenv("LITELLM_PGBOUNCER_ENABLED", raising=False)
+        monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "litellm-configs")
+        for var in (LAST_GOOD_CONFIG_DIR_ENV, LAST_GOOD_CONFIG_KEY_ENV, "WEB_CONCURRENCY", "UVICORN_WORKERS"):
+            monkeypatch.setenv(var, "")
+            monkeypatch.delenv(var)
+        if web_concurrency is not None:
+            monkeypatch.setenv("WEB_CONCURRENCY", web_concurrency)
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        stores: Final[list[LastGoodBucketConfigStore | None]] = []
+        main(argv, serve=lambda served: stores.append(last_good_bucket_config_store(os.environ)))
+        assert [store is not None and os.path.isdir(store.directory) for store in stores] == [gets_a_store]
+        assert len(list(tmp_path.iterdir())) == int(gets_a_store)
 
     def test_an_invalid_rust_switch_stops_the_gateway_naming_the_variable(
         self, password_env: dict[str, str], monkeypatch: pytest.MonkeyPatch

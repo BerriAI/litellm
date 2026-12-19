@@ -120,9 +120,23 @@ def configure_database() -> None:
         export_pooled_database_url(pooled_url)
 
 
+def _export_last_good_bucket_config_store(uvicorn_args: Sequence[str]) -> None:
+    if os.environ.get("LITELLM_CONFIG_BUCKET_NAME") is None:
+        return
+    from backend.launch import serves_in_one_process
+
+    if serves_in_one_process(uvicorn_args):
+        return
+    from litellm.proxy.common_utils.load_config_utils import export_last_good_bucket_config_store
+
+    export_last_good_bucket_config_store(os.environ)
+
+
 def _serve_python_alone(argv: Sequence[str], serve: Callable[[Sequence[str]], None]) -> None:
     configure_database()
-    serve(uvicorn_argv(argv, os.environ))
+    uvicorn_args: Final = uvicorn_argv(argv, os.environ)
+    _export_last_good_bucket_config_store(uvicorn_args)
+    serve(uvicorn_args)
 
 
 def _python_server_or_exit(argv: Sequence[str]) -> "PythonServer":
@@ -167,7 +181,9 @@ def main(argv: Sequence[str], serve: Callable[[Sequence[str]], None] = _serve) -
                 sys.exit(supervised)
         case Supervised():
             stop_with_supervisor(mode)
-            serve((*uvicorn_argv(argv, os.environ), *uvicorn_flags(mode)))
+            supervised_args: Final = (*uvicorn_argv(argv, os.environ), *uvicorn_flags(mode))
+            _export_last_good_bucket_config_store(supervised_args)
+            serve(supervised_args)
         case _:
             assert_never(mode)
 

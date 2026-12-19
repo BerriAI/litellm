@@ -230,6 +230,15 @@ def test_litellm_component_env_selects_the_component_when_the_command_has_none(
     assert recorded[:2] == (expected_exec, expected_args)
 
 
+def test_the_backend_runs_through_its_launcher_when_the_config_comes_from_a_bucket(tmp_path: Path) -> None:
+    recorded = _run_entrypoint(("backend", "--workers", "2"), tmp_path, LITELLM_CONFIG_BUCKET_NAME="litellm-configs")
+
+    assert recorded[:2] == (
+        "exec=python",
+        "args=-m backend.launch --host 0.0.0.0 --port 4001 --workers 2",
+    )
+
+
 def test_an_explicit_component_argument_beats_the_env_var(tmp_path: Path) -> None:
     recorded = _run_entrypoint(("backend",), tmp_path, LITELLM_COMPONENT="gateway")
 

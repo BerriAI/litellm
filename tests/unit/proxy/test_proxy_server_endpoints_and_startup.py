@@ -3777,7 +3777,7 @@ async def test_delete_deployment_type_mismatch():
 
     mock_llm_router.delete_deployment = MagicMock(side_effect=mock_delete_deployment)
 
-    async def mock_get_config(config_file_path):
+    async def mock_get_config(config_file_path, last_good_bucket_config=None):
         return {
             "model_list": [
                 {

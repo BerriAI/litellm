@@ -9,6 +9,7 @@
 #   proxy       litellm ARGS                     everything in one process (default)
 #   gateway     python -m gateway.launch ARGS    inference routes, 0.0.0.0:4000
 #   backend     uvicorn litellm.runtime.backend.main:app ARGS    management routes, 0.0.0.0:4001
+#               (python -m backend.launch ARGS with a bucket config)
 #   ui          nginx serving the admin UI       port 3000
 #   migrations  python litellm/runtime/migrations/run.py         prisma migrate deploy, then exit
 #   metrics     python -m litellm.proxy.prometheus_metrics_server ARGS
@@ -97,7 +98,11 @@ os.execvp("litellm", ["litellm", *sys.argv[1:]])' "$@"
         set -- python -m gateway.launch --workers "${NUM_WORKERS:-1}" --host 0.0.0.0 --port 4000 "$@"
         ;;
     backend)
-        set -- uvicorn litellm.runtime.backend.main:app --host 0.0.0.0 --port 4001 "$@"
+        if [ -n "${LITELLM_CONFIG_BUCKET_NAME:-}" ]; then
+            set -- python -m backend.launch --host 0.0.0.0 --port 4001 "$@"
+        else
+            set -- uvicorn litellm.runtime.backend.main:app --host 0.0.0.0 --port 4001 "$@"
+        fi
         ;;
     ui)
         ui_hook="$(dirname "$0")/ui/docker-entrypoint.d/40-litellm-runtime-config.sh"

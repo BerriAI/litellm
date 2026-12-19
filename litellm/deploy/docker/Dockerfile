@@ -313,6 +313,7 @@ COPY --chown=65532:0 --from=builder /app/litellm/deploy/docker/docker-entrypoint
 COPY --chown=65532:0 --from=builder /app/litellm/schema.prisma /app/litellm/schema.prisma
 COPY --chown=65532:0 --from=builder /app/litellm/schema.prisma /app/schema.prisma
 COPY --chown=65532:0 --from=builder /app/litellm/runtime/gateway /app/gateway
+COPY --chown=65532:0 --from=builder /app/litellm/runtime/backend/launch.py /app/backend/launch.py
 COPY --chown=65532:0 --from=builder /app/litellm/proxy/prisma_migration.py /app/litellm/proxy/prisma_migration.py
 COPY --from=builder /opt/prisma /opt/prisma
 COPY --chown=65532:0 --from=builder /var/lib/litellm /var/lib/litellm
@@ -325,7 +326,7 @@ RUN test -x /opt/prisma/binaries/node_modules/.bin/prisma && \
     python -c "from prisma.client import BINARY_PATHS; paths = list(BINARY_PATHS.query_engine.values()); assert paths and all(p.startswith('/opt/prisma/') for p in paths), paths" && \
     python -c "from litellm.rust_bridge import _rust" && \
     python -c "import importlib.util, os, sysconfig; src = os.path.join(sysconfig.get_path('purelib'), 'litellm', 'proxy', 'proxy_server.py'); assert os.path.exists(importlib.util.cache_from_source(src)), src" && \
-    python -c "import gateway.launch, litellm.runtime.backend.main"
+    python -c "import gateway.launch, backend.launch, litellm.runtime.backend.main"
 
 USER 65532:65532
 
