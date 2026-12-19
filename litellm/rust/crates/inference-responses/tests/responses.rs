@@ -572,7 +572,7 @@ async fn websocket_operations_trace_outcomes_without_capturing_frames_or_credent
                 connection.recv_text().await.unwrap().as_deref(),
                 Some("private-frame-sentinel")
             );
-            connection.close().await.unwrap();
+            connection.close().await;
             let error = connection
                 .send_text("private-frame-sentinel".into())
                 .await
@@ -598,4 +598,75 @@ async fn websocket_operations_trace_outcomes_without_capturing_frames_or_credent
         "success"
     );
     assert!(!format!("{:?}", traces.records()).contains("private-"));
+}
+
+#[tokio::test]
+async fn websocket_skips_pings_and_stays_closed_after_the_provider_closes() {
+    use futures_util::{SinkExt, StreamExt};
+    use litellm_inference_responses::websocket::ResponsesWebSocketConnection;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        socket
+            .send(Message::Ping(b"keepalive".to_vec()))
+            .await
+            .unwrap();
+        socket
+            .send(Message::Text("after-ping".into()))
+            .await
+            .unwrap();
+        socket.close(None).await.unwrap();
+        while socket.next().await.is_some() {}
+    });
+    let connection = ResponsesWebSocketConnection::connect_url(
+        &litellm_http::Client::for_test(),
+        &format!("ws://{address}/responses"),
+        &std::collections::HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        connection.recv_text().await.unwrap().as_deref(),
+        Some("after-ping")
+    );
+    assert_eq!(connection.recv_text().await.unwrap(), None);
+    assert_eq!(connection.recv_text().await.unwrap(), None);
+    let error = connection
+        .send_text("too-late".into())
+        .await
+        .expect_err("a provider-closed connection sends nothing");
+    assert!(!error.may_have_reached_provider(), "{error:?}");
+    connection.close().await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_reports_a_dropped_connection_once_and_then_reads_as_closed() {
+    use litellm_inference_responses::websocket::ResponsesWebSocketConnection;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        drop(tokio_tungstenite::accept_async(socket).await.unwrap());
+    });
+    let connection = ResponsesWebSocketConnection::connect_url(
+        &litellm_http::Client::for_test(),
+        &format!("ws://{address}/responses"),
+        &std::collections::HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    server.await.unwrap();
+    connection
+        .recv_text()
+        .await
+        .expect_err("a connection dropped without a close frame is an error");
+    assert_eq!(connection.recv_text().await.unwrap(), None);
 }
