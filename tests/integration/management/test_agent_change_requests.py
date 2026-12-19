@@ -426,13 +426,16 @@ def test_nonowners_cannot_read_or_act_and_only_the_owner_can_withdraw(review: Re
 @pytest.mark.parametrize("action", ("reject", "withdraw"))
 def test_a_proposal_that_can_no_longer_be_read_can_still_be_closed(review: Review, action: str, damage: str) -> None:
     path: Final = review.propose(review.owner, "rewrite")
-    if damage == "proposal":
-        write_rows(
-            "UPDATE \"LiteLLM_AgentRevision\" SET config='v1:acr-gcm:unreadable' WHERE id=%s",
-            (path.rpartition("/")[2],),
-        )
-    else:
-        write_rows("UPDATE \"LiteLLM_AgentsTable\" SET litellm_params='[1]' WHERE agent_id=%s", (review.agent,))
+    table, column, key, damaged = (
+        ("LiteLLM_AgentRevision", "config", "id", "v1:acr-gcm:unreadable")
+        if damage == "proposal"
+        else ("LiteLLM_AgentsTable", "litellm_params", "agent_id", "[1]")
+    )
+    write_rows(
+        f'UPDATE "{table}" SET {column}=%s WHERE {key}=%s',
+        (damaged, path.rpartition("/")[2] if damage == "proposal" else review.agent),
+        database_url=review.proxy.database_url,
+    )
     shown: Final = JSON_OBJECT.validate_json(review.proxy.request("GET", path, key=review.admin).content)
     assert (shown["status"], shown["diff"], shown["actions"]) == ("proposed", None, ["reject"])
     assert review.deploy(path).json()["detail"]["code"] == "unreadable_version"
