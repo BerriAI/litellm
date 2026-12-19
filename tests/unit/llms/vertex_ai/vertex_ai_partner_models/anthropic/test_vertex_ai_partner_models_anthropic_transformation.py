@@ -70,6 +70,28 @@ def test_vertex_anthropic_labels_move_from_body_to_header(
     assert (None if sent_labels is None else json.loads(base64.b64decode(sent_labels))) == expected_header
 
 
+def test_vertex_anthropic_request_body_puts_messages_after_system_and_tools() -> None:
+    tools: Final = [{"name": "get_weather", "description": "Get the weather", "input_schema": {"type": "object"}}]
+    body: Final = VertexAIAnthropicConfig().transform_request(
+        model="claude-sonnet-5-5",
+        messages=[
+            {"role": "system", "content": "You are an AI assistant."},
+            {"role": "user", "content": "Hello"},
+        ],
+        optional_params={"max_tokens": 16, "anthropic_version": "vertex-2023-10-16", "tools": tools},
+        litellm_params={},
+        headers={},
+    )
+
+    assert tuple(body.items()) == (
+        ("max_tokens", 16),
+        ("anthropic_version", "vertex-2023-10-16"),
+        ("tools", tools),
+        ("system", [{"type": "text", "text": "You are an AI assistant."}]),
+        ("messages", [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}]),
+    )
+
+
 @pytest.mark.parametrize(
     ("stream", "operation"),
     [(False, "rawPredict"), (True, "streamRawPredict")],
