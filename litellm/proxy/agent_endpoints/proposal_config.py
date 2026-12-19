@@ -154,7 +154,10 @@ def _text(value: str, previous: FrozenJsonValue, path: str) -> FrozenJsonValue:
 def _merged(
     value: object, previous: FrozenJsonValue, path: str, *, depth: int = 0, whole: bool = False
 ) -> FrozenJsonValue:
-    """Apply a change to the value it edits: objects merge, null removes, and a marker keeps what it stands for."""
+    """Apply a change to the value it edits: objects merge, null removes, and a marker keeps what it stands for.
+
+    A list is replaced ``whole``, so a null inside one is a value like any other.
+    """
     if depth > _MAX_DEPTH:
         raise _Invalid(path)
     given: Final = as_str_mapping(value)
@@ -168,7 +171,7 @@ def _merged(
             **{
                 name: _merged(item, old.get(name), f"{path}.{name}", depth=depth + 1, whole=whole)
                 for name, item in new.items()
-                if item is not None
+                if whole or item is not None
             },
         }
     if isinstance(value, list):
@@ -210,7 +213,9 @@ def _in_stored_terms(change: Mapping[str, object], served_at: str) -> Mapping[st
     card: Final = as_str_mapping(change.get("agent_card_params"))
     if card is None or card.get("url") != served_at:
         return change
-    return {**change, "agent_card_params": {name: value for name, value in card.items() if name != "url"}}
+    others: Final = {name: value for name, value in change.items() if name != "agent_card_params"}
+    rest: Final = {name: value for name, value in card.items() if name != "url"}
+    return {**others, "agent_card_params": rest} if rest else others
 
 
 def _proposed(change: Mapping[str, object], live: AgentSnapshot | None) -> AgentSnapshot:

@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
 class ChangeAlerts:
     CAPACITY: Final = 256
+    ANSWER_SECONDS: Final = 5
 
     def __init__(self, sender: SlackAlerting) -> None:
         self._sender: Final = sender
@@ -43,12 +44,11 @@ class ChangeAlerts:
             alerting_metadata={},
             request_model=str(event.proposal_id),  # a digest merges alerts that share a model
         )
-        # The receiver answers on this task, so a slow one must not hold up later alerts.
-        webhook: Final = (
-            (asyncio.wait_for(sender.send_webhook_alert(event), timeout=5),)
-            if "webhook" in (sender.alerting or ())
-            else ()
+        webhook: Final = (sender.send_webhook_alert(event),) if "webhook" in (sender.alerting or ()) else ()
+        # A slow receiver must not hold up later alerts. Slack gets whole batches, so one that is under way may finish.
+        deliveries: Final = (
+            asyncio.wait_for(delivery, timeout=self.ANSWER_SECONDS) for delivery in (asyncio.shield(chat), *webhook)
         )
-        for result in await asyncio.gather(chat, *webhook, return_exceptions=True):
+        for result in await asyncio.gather(*deliveries, return_exceptions=True):
             if isinstance(result, BaseException):
                 verbose_proxy_logger.warning("Agent change delivery failed: %s", type(result).__name__)

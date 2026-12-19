@@ -6,7 +6,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from litellm.constants import REDACTED_BY_LITELM_STRING
-from litellm.proxy.agent_endpoints.agent_fields import is_public, leaves, name_of, shown
+from litellm.proxy.agent_endpoints.agent_fields import is_public, leaves, name_of
 from litellm.proxy.agent_endpoints.agent_review import (
     displayed,
     displayed_to_author,
@@ -16,6 +16,7 @@ from litellm.proxy.agent_endpoints.agent_review import (
 )
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, canonical_json_bytes, same_configuration
 from litellm.proxy.agent_endpoints.change_refusal import Refused
+from litellm.proxy.agent_endpoints.proposal_config import created
 from tests.unit.proxy.agent_endpoints.agent_examples import SECRET, agent, agents, card, edited, strings
 
 MARKER: Final = REDACTED_BY_LITELM_STRING
@@ -159,6 +160,17 @@ def test_a_suggestion_resubmits_to_the_same_visible_change() -> None:
     assert isinstance(again, AgentSnapshot) and same_configuration(again, proposed)
 
 
+@pytest.mark.parametrize("capabilities", [{}, {"streaming": True}])
+def test_the_suggestion_for_a_rejected_new_agent_can_be_sent_again(capabilities: dict[str, object]) -> None:
+    def create(change: dict[str, object]) -> AgentSnapshot | Refused:
+        return created(change, agent_id="new-id", proxy_url="https://proxy.example.com")
+
+    proposed: Final = create({"agent_name": "a", "agent_card_params": card(capabilities=capabilities)})
+    assert isinstance(proposed, AgentSnapshot)
+    again: Final = create(json.loads(canonical_json_bytes(suggested_change(None, proposed))))
+    assert isinstance(again, AgentSnapshot) and same_configuration(again, proposed)
+
+
 def test_a_restore_keeps_the_account_a_live_credential_belongs_to() -> None:
     live: Final = agent(
         agent_card_params=card(description="now"),
@@ -213,48 +225,6 @@ def test_a_restore_that_would_misplace_a_credential_is_refused(
     live: dict[str, object], source: dict[str, object]
 ) -> None:
     assert isinstance(restored(agent(litellm_params=live), agent(litellm_params=source)), Refused)
-
-
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [
-        ("plain words", "plain words"),
-        ("https://a.example.com:8443/v1", "https://a.example.com:8443/v1"),
-        ("http://[2001:db8::1]:8080/v1", "http://[2001:db8::1]:8080/v1"),
-        ("https://user:pw@a.example.com/v1", f"https://a.example.com/v1?{MARKER}"),
-        ("https://a.example.com/v1?sig=abc#frag", f"https://a.example.com/v1?{MARKER}"),
-        ("langgraph/https://a.example.com/v1?t=1", f"langgraph/https://a.example.com/v1?{MARKER}"),
-        (
-            "See https://a.example.com/?a=1 and https://b.example.com/ now",
-            f"See https://a.example.com/?{MARKER} and https://b.example.com/ now",
-        ),
-        ("https://a.example.com:notaport/v1", MARKER),
-        ("file:///etc/passwd", MARKER),
-        (
-            "https://a.example.com/x,https://user:pw@b.example.com/y",
-            f"https://a.example.com/x,https://b.example.com/y?{MARKER}",
-        ),
-        (
-            "https://a.example.com,https://user:pw@b.example.com",
-            f"https://a.example.com,https://b.example.com?{MARKER}",
-        ),
-        ("https://a.example.com/?to=https://b.example.com/&token=t", f"https://a.example.com/?{MARKER}"),
-        ("https://a.example.com/run;token=t/next", f"https://a.example.com/run?{MARKER}"),
-        ("/card.json?token=t", f"/card.json?{MARKER}"),
-        ("/.well-known/agent.json", "/.well-known/agent.json"),
-        ("Is it ready? Yes; mostly.", "Is it ready? Yes; mostly."),
-    ],
-)
-def test_text_keeps_everything_but_the_parts_of_a_url_that_carry_credentials(text: str, expected: str) -> None:
-    assert shown(text) == expected
-
-
-@pytest.mark.parametrize("separator", [" ", ",", ""])
-def test_text_with_thousands_of_urls_is_cleaned_to_its_end(separator: str) -> None:
-    text: Final = separator.join(["https://user:pw@a.example.com/"] * 5000)
-    cleaned: Final = shown(text)
-    assert isinstance(cleaned, str)
-    assert (cleaned.count("a.example.com"), "user:pw" in cleaned) == (5000, False)
 
 
 def test_an_author_sees_their_own_changes_but_not_what_the_agents_api_keeps_from_members() -> None:

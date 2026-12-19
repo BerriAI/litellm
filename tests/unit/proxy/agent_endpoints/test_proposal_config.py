@@ -233,6 +233,17 @@ def test_sending_back_the_proxys_address_keeps_the_one_it_stands_for() -> None:
     served: Final = "https://proxy.example.com/a2a/agent-id"
     stored: Final = _stored(edited(live, {"agent_card_params": {"url": served, "description": "New"}}))
     assert stored["agent_card_params"] == card("https://upstream.example.com/a", description="New")
+    other: Final = _stored(edited(live, {"agent_card_params": {"url": served}, "litellm_params": {"timeout": 5}}))
+    assert other["agent_card_params"] == card("https://upstream.example.com/a")
+    assert other["litellm_params"] == {"timeout": 5}
+    assert _why(edited(live, {"agent_card_params": {"url": served}})) == ("invalid_field", "change")
+
+
+def test_a_list_is_replaced_as_it_was_sent() -> None:
+    items: Final = [{"value": None, "nested": {"a": None}}, None]
+    live: Final = agent(litellm_params={"extra_body": {"items": [{"value": 1}], "kept": 1}})
+    stored: Final = _stored(edited(live, {"litellm_params": {"extra_body": {"items": items}}}))
+    assert stored["litellm_params"] == {"extra_body": {"items": items, "kept": 1}}
 
 
 def test_a_marker_keeps_the_value_it_stands_for_and_nothing_else() -> None:
@@ -360,6 +371,7 @@ def test_an_agent_can_move_when_its_credentials_do_not_follow(live: AgentSnapsho
 
 
 NEEDS_KEY: Final = ("invalid_field", "litellm_params.api_key")
+OAUTH: Final = {"client_id": "i", "client_secret": "s"}
 AGENTCORE: Final = "agentcore/arn:aws:bedrock-agentcore:us-west-2:888602223428:runtime/agent"
 
 
@@ -371,7 +383,10 @@ AGENTCORE: Final = "agentcore/arn:aws:bedrock-agentcore:us-west-2:888602223428:r
         (None, {"custom_llm_provider": "langgraph", "api_key": "own"}, A, False),
         (None, {"custom_llm_provider": "pydantic_ai_agents"}, A, False),
         (None, {"custom_llm_provider": "databricks", "client_secret": "s"}, A, True),
-        (None, {"custom_llm_provider": "databricks", "client_id": "i", "client_secret": "s"}, A, False),
+        (None, {"custom_llm_provider": "databricks", "client_id": "i", "client_secret": "s"}, A, True),
+        (None, {"custom_llm_provider": "databricks_agent", "client_secret": "s"}, A, True),
+        (None, {"custom_llm_provider": "databricks_agent", "client_id": "i", "client_secret": "s"}, A, False),
+        (None, {"custom_llm_provider": "databricks_agent", "databricks_oauth": OAUTH}, A, False),
         (None, {"custom_llm_provider": "bedrock", "model": AGENTCORE}, A, False),
         (None, {"custom_llm_provider": "bedrock", "model": AGENTCORE, "api_base": B}, A, True),
         (None, {"custom_llm_provider": "bedrock", "model": "nova"}, A, True),

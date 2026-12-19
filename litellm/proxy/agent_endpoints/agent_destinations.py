@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.url_utils import (
 from litellm.proxy.agent_endpoints.agent_fields import Leaf, Path, leaves
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, FrozenJsonValue
 from litellm.proxy.agent_endpoints.change_refusal import Refused
+from litellm.proxy.agent_endpoints.databricks_oauth import DATABRICKS_AGENT_PROVIDER
 
 _RESOLVE_SECONDS: Final = 5
 _HOSTS: Final = TypeAdapter(list[str])
@@ -151,8 +152,9 @@ def _receives_proxy_key(agent: AgentSnapshot | None) -> frozenset[tuple[FrozenJs
     if not provider or provider in _PROVIDERS_WITHOUT_KEYS or params.get("api_key"):
         return frozenset()
     nested: Final = params.get("databricks_oauth")
-    oauth: Final = nested if isinstance(nested, Mapping) and nested else params
-    if provider == "databricks" and oauth.get("client_id") and oauth.get("client_secret"):
+    oauth: Final = nested if isinstance(nested, Mapping) else params
+    # The plain databricks provider ignores an agent's own client and signs in with the proxy's.
+    if provider == DATABRICKS_AGENT_PROVIDER and oauth.get("client_id") and oauth.get("client_secret"):
         return frozenset()
     # AgentCore takes its address from the model unless the parameters name one.
     unused: Final = "agent_card_params.url" if is_bedrock_agentcore(provider, params.get("model")) else None

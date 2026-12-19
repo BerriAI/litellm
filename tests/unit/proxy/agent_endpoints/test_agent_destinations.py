@@ -1,3 +1,6 @@
+import asyncio
+import socket
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Final
 
@@ -5,17 +8,34 @@ import pytest
 
 import litellm
 from litellm.constants import REDACTED_BY_LITELM_STRING
-from litellm.proxy.agent_endpoints.agent_destinations import check_destinations, check_own_key, destinations
+from litellm.proxy.agent_endpoints import agent_destinations
+from litellm.proxy.agent_endpoints.agent_destinations import (
+    check_destinations,
+    check_own_key,
+    check_resolution,
+    destinations,
+)
 from litellm.proxy.agent_endpoints.agent_fields import public_url
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot
 from litellm.proxy.agent_endpoints.change_refusal import Refused
 from tests.unit.proxy.agent_endpoints.agent_examples import agent, card
 
+LOGIN: Final = ":".join(("u", "p")) + "@"
+
+
+def _resolving_to(address: str) -> Callable[..., list[tuple[object, ...]]]:
+    """A stand-in for the system's DNS, where every name has this one address."""
+
+    def getaddrinfo(host: str, port: int, *_: object, **__: object) -> list[tuple[object, ...]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
+
+    return getaddrinfo
+
 
 def test_every_destination_is_shown_without_credentials() -> None:
     snapshot: Final = agent(
         agent_card_params=card(
-            "https://u:p@card.example.com/a",
+            f"https://{LOGIN}card.example.com/a",
             additionalInterfaces=[{"url": "https://unused.example.com/b", "transport": "JSONRPC"}],
             supportedInterfaces=[{"url": "http://127.0.0.1:4000/a2a/id"}],
         ),
@@ -39,7 +59,7 @@ def test_every_destination_is_shown_without_credentials() -> None:
     "url",
     [
         "ftp://example.com/a",
-        "https://u:p@example.com/a",
+        f"https://{LOGIN}example.com/a",
         "http://localhost:8080/a",
         "http://127.0.0.1/a",
         "http://2130706433/a",
@@ -98,3 +118,30 @@ def test_the_proxys_own_provider_key_goes_only_where_it_already_went() -> None:
     for before in (live, None):
         refusal = check_own_key(before, served_by("https://b.example.com"))
         assert refusal == Refused("invalid_field", "Add the API key for this address.", "litellm_params.api_key")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("address", "allowed"), [("93.184.216.34", True), ("10.0.0.5", False), ("127.0.0.1", False)])
+async def test_a_public_name_for_an_internal_address_is_refused(
+    monkeypatch: pytest.MonkeyPatch, address: str, allowed: bool
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", True, raising=False)
+    monkeypatch.setattr(socket, "getaddrinfo", _resolving_to(address))
+    live: Final = agent(litellm_params={"api_base": "https://a.example.com"})
+    moved: Final = agent(litellm_params={"api_base": "https://b.example.com"})
+    refusal: Final = Refused("invalid_field", "Destination not allowed.", "litellm_params.api_base")
+    assert await check_resolution(live, moved) == (None if allowed else refusal)
+    assert await check_resolution(live, live) is None
+
+
+@pytest.mark.asyncio
+async def test_a_name_that_never_resolves_is_an_outage_and_not_the_authors_mistake(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def never(url: str) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(agent_destinations, "async_validate_outbound_url", never)
+    monkeypatch.setattr(agent_destinations, "_RESOLVE_SECONDS", 0)
+    refused: Final = await check_resolution(None, agent(litellm_params={"api_base": "https://a.example.com"}))
+    assert refused == Refused("store_unavailable", "Destination validation unavailable.")

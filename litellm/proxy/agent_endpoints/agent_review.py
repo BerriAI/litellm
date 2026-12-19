@@ -147,7 +147,9 @@ def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> Fro
             return False
         if not is_public(path) or (leaf is not None and leaf.hides_something):
             return False
-        return base is not None or (leaf is not None and leaf.value is not None and leaf.value != {})
+        # A new agent has every column, used or not. Inside a card, even an empty object may be required.
+        unused: Final = leaf is None or leaf.value is None or (len(path) == 1 and leaf.value == {})
+        return base is not None or not unused
 
     return _nested(
         {
