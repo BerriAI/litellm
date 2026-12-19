@@ -15,8 +15,24 @@ if TYPE_CHECKING:
     from mcp.types import CallToolResult, ListToolsResult, PaginatedRequestParams, RequestId, Tool
 
 
-def hosted_mcp_enabled(env: Mapping[str, str]) -> bool:
-    return env.get("E2E_MCP_HOSTED") == "1" and not any(env.get(flag) for flag in ("CI", "BUILDKITE", "GITHUB_ACTIONS"))
+def hosted_mcp_enabled(env: Mapping[str, str], *, atlassian_read: bool = False) -> bool:
+    if env.get("E2E_MCP_HOSTED") != "1" or env.get("GITHUB_ACTIONS"):
+        return False
+    if not any(env.get(flag) for flag in ("CI", "BUILDKITE", "BUILDKITE_SOURCE", "E2E_ATLASSIAN_V1")):
+        return True
+    return (
+        atlassian_read
+        and env.get("E2E_ATLASSIAN_V1") == "1"
+        and env.get("BUILDKITE") == "true"
+        and env.get("BUILDKITE_SOURCE") == "schedule"
+        and env.get("BUILDKITE_PIPELINE_SLUG") == "litellm-e2e"
+        and env.get("BUILDKITE_BRANCH") == "main"
+        and env.get("BUILDKITE_PULL_REQUEST") == "false"
+        and not env.get("BUILDKITE_TAG")
+        and not env.get("E2E_PERF_TESTS")
+        and env.get("BUILDKITE_STEP_KEY") == "e2e-atlassian"
+        and env.get("BUILDKITE_RETRY_COUNT", "0") == "0"
+    )
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -257,7 +273,11 @@ async def read_native(connection: Connection, request: ToolRequest, *, timeout: 
     if not connection.active.acquire(blocking=False):
         raise RuntimeError("read in progress")
     try:
-        headers: Final = {"Authorization": f"Bearer {connection.key}", "x-mcp-servers": connection.alias}
+        headers: Final = {
+            "Authorization": f"Bearer {connection.key}",
+            "x-mcp-servers": connection.alias,
+            "x-litellm-enable-message-redaction": "true",
+        }
         url: Final = connection.base_url.rstrip("/") + "/mcp"
         stack: Final = AsyncExitStack()
         failure: BaseException | None = None
