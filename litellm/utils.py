@@ -11617,6 +11617,12 @@ class ProviderConfigManager:
                 return litellm.OpenAIGPTAudioTranscriptionConfig()
             else:
                 return litellm.OpenAIWhisperAudioTranscriptionConfig()
+        elif litellm.LlmProviders.OPENROUTER == provider:
+            from litellm.llms.openrouter.audio_transcription.transformation import (
+                OpenRouterAudioTranscriptionConfig,
+            )
+
+            return OpenRouterAudioTranscriptionConfig()
         elif litellm.LlmProviders.HOSTED_VLLM == provider:
             from litellm.llms.hosted_vllm.transcriptions.transformation import (
                 HostedVLLMAudioTranscriptionConfig,
