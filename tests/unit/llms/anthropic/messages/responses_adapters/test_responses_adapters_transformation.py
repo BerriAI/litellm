@@ -970,6 +970,100 @@ class TestTranslateMessagesToResponsesInput:
         assert result[0]["summary"] == [{"type": "summary_text", "text": "Before the call."}]
         assert result[2]["summary"] == [{"type": "summary_text", "text": "After the call."}]
 
+    def test_assistant_text_before_and_after_tool_use_preserves_order(self):
+        """Text around tool_use stays in block order, not replayed after (#45470)."""
+        messages: Final = [
+            {"role": "user", "content": "weather in Paris?"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Let me check."},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "get_weather",
+                        "input": {"city": "Paris"},
+                    },
+                    {"type": "text", "text": "(after)"},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "sunny"}
+                ],
+            },
+        ]
+        result: Final = _translate_messages(messages)
+        assert [item["type"] for item in result] == [
+            "message",
+            "message",
+            "function_call",
+            "message",
+            "function_call_output",
+        ]
+        assert result[1] == {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Let me check."}],
+        }
+        assert result[2]["type"] == "function_call"
+        assert result[2]["call_id"] == "toolu_1"
+        assert result[3] == {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "(after)"}],
+        }
+
+    def test_adjacent_assistant_text_blocks_share_one_message(self):
+        """A run of adjacent text blocks stays one assistant message with one part per block."""
+        messages: Final = [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "First part."},
+                    {"type": "text", "text": "Second part."},
+                ],
+            }
+        ]
+        result: Final = _translate_messages(messages)
+        assert result == [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "output_text", "text": "First part."},
+                    {"type": "output_text", "text": "Second part."},
+                ],
+            }
+        ]
+
+    def test_adjacent_text_blocks_around_tool_use_keep_order(self):
+        """Adjacent text runs merge, but text on either side of a tool_use stays on its own side."""
+        messages: Final = [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Before one."},
+                    {"type": "text", "text": "Before two."},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_9",
+                        "name": "get_weather",
+                        "input": {"city": "Paris"},
+                    },
+                    {"type": "text", "text": "After."},
+                ],
+            }
+        ]
+        result: Final = _translate_messages(messages)
+        assert [item["type"] for item in result] == ["message", "function_call", "message"]
+        assert result[0]["content"] == [
+            {"type": "output_text", "text": "Before one."},
+            {"type": "output_text", "text": "Before two."},
+        ]
+        assert result[2]["content"] == [{"type": "output_text", "text": "After."}]
+
     def test_thinking_and_text_stay_separate(self):
         """The visible answer stays the only thing in the assistant message."""
         messages = [

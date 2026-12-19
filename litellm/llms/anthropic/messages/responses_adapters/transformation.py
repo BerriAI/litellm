@@ -679,11 +679,13 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
 
     @staticmethod
     def _assistant_block_group_key(indexed_block: tuple[int, Mapping[str, object]]) -> str:
-        """Group a run of thinking blocks; keep every other block alone."""
+        """Group a run of thinking blocks, and a run of text blocks; keep every other block alone."""
         index, block = indexed_block
         match block.get("type"):
             case "thinking" | "redacted_thinking":
                 return "thinking"
+            case "text":
+                return "text"
             case _:
                 return f"block:{index}"
 
@@ -722,6 +724,14 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                     "call_id": first.get("id", ""),
                     "name": first.get("name", ""),
                     "arguments": json.dumps(first.get("input", {})),
+                },
+            )
+        if btype == "text":
+            return (
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": block.get("text", "")} for block in group],
                 },
             )
         if btype == "mcp_tool_use":
@@ -917,19 +927,6 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                 elif isinstance(content, list):
                     blocks = tuple(block for block in content if isinstance(block, dict))
                     input_items.extend(self._assistant_blocks_to_input_items(blocks, tool_search))
-                    asst_parts: list[dict[str, object]] = [  # mutable-ok: API message payload
-                        {"type": "output_text", "text": block.get("text", "")}
-                        for block in blocks
-                        if block.get("type") == "text"
-                    ]
-                    if asst_parts:
-                        input_items.append(
-                            {
-                                "type": "message",
-                                "role": "assistant",
-                                "content": asst_parts,
-                            }
-                        )
 
         return input_items
 
