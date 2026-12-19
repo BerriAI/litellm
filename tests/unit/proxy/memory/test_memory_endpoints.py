@@ -65,9 +65,7 @@ class _InMemoryMemoryTable:
             if isinstance(v, dict):
                 actual = getattr(row, k, None)
                 if "startsWith" in v:
-                    if not isinstance(actual, str) or not actual.startswith(
-                        v["startsWith"]
-                    ):
+                    if not isinstance(actual, str) or not actual.startswith(v["startsWith"]):
                         return False
                     continue
                 if "equals" in v:
@@ -88,9 +86,16 @@ class _InMemoryMemoryTable:
     async def create(self, data: Dict[str, Any]) -> MagicMock:
         import json as _json
 
-        # Key is globally unique.
+        # Key is unique per owner scope (matching the partial unique indexes).
+        new_user_id = data.get("user_id")
+        new_team_id = data.get("team_id")
         for r in self.rows:
-            if r.key == data["key"]:
+            if r.key != data["key"]:
+                continue
+            same_user = new_user_id is not None and r.user_id == new_user_id
+            same_team = new_team_id is not None and r.team_id == new_team_id
+            both_global = new_user_id is None and new_team_id is None and r.user_id is None and r.team_id is None
+            if same_user or same_team or both_global:
                 raise Exception("UniqueViolation: duplicate key")
         self._counter += 1
         # Mirror real Prisma read-side behavior for `Json?` columns: writes
@@ -562,12 +567,8 @@ class TestMemoryEndpoints:
         table = self.prisma.db.litellm_memorytable
         table.rows.extend(
             [
-                _make_row(
-                    memory_id="m1", key="user:profile", user_id="user-a", team_id=None
-                ),
-                _make_row(
-                    memory_id="m2", key="user:prefs", user_id="user-a", team_id=None
-                ),
+                _make_row(memory_id="m1", key="user:profile", user_id="user-a", team_id=None),
+                _make_row(memory_id="m2", key="user:prefs", user_id="user-a", team_id=None),
                 _make_row(
                     memory_id="m3",
                     key="project:context",
@@ -594,16 +595,10 @@ class TestMemoryEndpoints:
         table.rows.extend(
             [
                 # Caller's own "user:*" rows — should be visible.
-                _make_row(
-                    memory_id="m1", key="user:profile", user_id="user-a", team_id=None
-                ),
+                _make_row(memory_id="m1", key="user:profile", user_id="user-a", team_id=None),
                 # Another user's "user:*" rows — must NOT leak.
-                _make_row(
-                    memory_id="m2", key="user:secret", user_id="user-b", team_id=None
-                ),
-                _make_row(
-                    memory_id="m3", key="user:token", user_id="user-b", team_id=None
-                ),
+                _make_row(memory_id="m2", key="user:secret", user_id="user-b", team_id=None),
+                _make_row(memory_id="m3", key="user:token", user_id="user-b", team_id=None),
             ]
         )
         client = _make_client(_user_auth("user-a", "team-a"))
@@ -721,9 +716,7 @@ class TestMemoryEndpoints:
 
     def test_get_memory_by_key(self):
         table = self.prisma.db.litellm_memorytable
-        table.rows.append(
-            _make_row(memory_id="m1", key="notes", value="hi", user_id="user-a")
-        )
+        table.rows.append(_make_row(memory_id="m1", key="notes", value="hi", user_id="user-a"))
         client = _make_client(_user_auth("user-a", "team-a"))
         with _patch_prisma(self.prisma):
             resp = client.get("/v1/memory/notes")
@@ -732,9 +725,7 @@ class TestMemoryEndpoints:
 
     def test_get_memory_not_visible_returns_404(self):
         table = self.prisma.db.litellm_memorytable
-        table.rows.append(
-            _make_row(memory_id="m1", key="notes", user_id="user-b", team_id=None)
-        )
+        table.rows.append(_make_row(memory_id="m1", key="notes", user_id="user-b", team_id=None))
         client = _make_client(_user_auth("user-a", "team-a"))
         with _patch_prisma(self.prisma):
             resp = client.get("/v1/memory/notes")
@@ -822,9 +813,7 @@ class TestMemoryEndpoints:
         )
         client = _make_client(_user_auth("user-a", "team-a"))
         with _patch_prisma(self.prisma):
-            resp = client.put(
-                "/v1/memory/notes", json={"value": "new", "metadata": None}
-            )
+            resp = client.put("/v1/memory/notes", json={"value": "new", "metadata": None})
         assert resp.status_code == 200, resp.text
         body = resp.json()
         assert body["value"] == "new"
@@ -941,9 +930,7 @@ class TestMemoryEndpoints:
             )
         )
         # user-admin is registered as a team admin of team-shared.
-        self.prisma.db.litellm_teamtable.teams.append(
-            _make_team("team-shared", admin_user_ids=["user-admin"])
-        )
+        self.prisma.db.litellm_teamtable.teams.append(_make_team("team-shared", admin_user_ids=["user-admin"]))
         client = _make_client(_user_auth("user-admin", "team-shared"))
         with _patch_prisma(self.prisma):
             resp = client.put("/v1/memory/team_playbook", json={"value": "v2"})
@@ -966,9 +953,7 @@ class TestMemoryEndpoints:
             )
         )
         # team-shared exists, but user-b is NOT in members_with_roles as admin.
-        self.prisma.db.litellm_teamtable.teams.append(
-            _make_team("team-shared", admin_user_ids=["someone-else"])
-        )
+        self.prisma.db.litellm_teamtable.teams.append(_make_team("team-shared", admin_user_ids=["someone-else"]))
         client = _make_client(_user_auth("user-b", "team-shared"))
         with _patch_prisma(self.prisma):
             resp = client.put("/v1/memory/team_playbook", json={"value": "v2"})
@@ -986,9 +971,7 @@ class TestMemoryEndpoints:
                 team_id="team-shared",
             )
         )
-        self.prisma.db.litellm_teamtable.teams.append(
-            _make_team("team-shared", admin_user_ids=["user-admin"])
-        )
+        self.prisma.db.litellm_teamtable.teams.append(_make_team("team-shared", admin_user_ids=["user-admin"]))
         client = _make_client(_user_auth("user-b", "team-shared"))
         with _patch_prisma(self.prisma):
             resp = client.delete("/v1/memory/team_playbook")
@@ -1039,15 +1022,11 @@ class TestMemoryEndpoints:
         assert resp.status_code == 500
         body_text = resp.text
         for leak in ("LiteLLM_MemoryTable", "db.internal", "PrismaClient"):
-            assert (
-                leak not in body_text
-            ), f"Leaked '{leak}' in 500 response: {body_text}"
+            assert leak not in body_text, f"Leaked '{leak}' in 500 response: {body_text}"
 
     def test_delete_memory(self):
         table = self.prisma.db.litellm_memorytable
-        table.rows.append(
-            _make_row(memory_id="m1", key="notes", user_id="user-a", team_id="team-a")
-        )
+        table.rows.append(_make_row(memory_id="m1", key="notes", user_id="user-a", team_id="team-a"))
         client = _make_client(_user_auth("user-a", "team-a"))
         with _patch_prisma(self.prisma):
             resp = client.delete("/v1/memory/notes")
@@ -1057,9 +1036,7 @@ class TestMemoryEndpoints:
 
     def test_delete_memory_not_visible_returns_404(self):
         table = self.prisma.db.litellm_memorytable
-        table.rows.append(
-            _make_row(memory_id="m1", key="notes", user_id="user-b", team_id=None)
-        )
+        table.rows.append(_make_row(memory_id="m1", key="notes", user_id="user-b", team_id=None))
         client = _make_client(_user_auth("user-a", "team-a"))
         with _patch_prisma(self.prisma):
             resp = client.delete("/v1/memory/notes")
@@ -1067,9 +1044,7 @@ class TestMemoryEndpoints:
 
     def test_delete_memory_row_deleted_mid_delete_returns_404(self):
         table = self.prisma.db.litellm_memorytable
-        table.rows.append(
-            _make_row(memory_id="m1", key="notes", user_id="user-a", team_id="team-a")
-        )
+        table.rows.append(_make_row(memory_id="m1", key="notes", user_id="user-a", team_id="team-a"))
 
         async def vanished(*_args, **_kwargs):
             return None
@@ -1150,3 +1125,44 @@ class TestMemoryEndpoints:
             resp = client.delete("/v1/memory/user_role")
         assert resp.status_code == 403, resp.text
         assert len(table.rows) == 1
+
+    def test_unrelated_owners_can_reuse_key_while_same_owner_gets_409(self):
+        client_a = _make_client(_user_auth(user_id="user-a", team_id="team-a"))
+        client_b = _make_client(_user_auth(user_id="user-b", team_id="team-b"))
+        with _patch_prisma(self.prisma):
+            first = client_a.post("/v1/memory", json={"key": "shared_key", "value": "val-a"})
+            second = client_b.post("/v1/memory", json={"key": "shared_key", "value": "val-b"})
+            dup = client_a.post("/v1/memory", json={"key": "shared_key", "value": "val-a-dup"})
+            read_a = client_a.get("/v1/memory/shared_key")
+            read_b = client_b.get("/v1/memory/shared_key")
+        assert first.status_code == 200, first.text
+        assert second.status_code == 200, second.text
+        assert dup.status_code == 409, dup.text
+        assert read_a.json()["value"] == "val-a"
+        assert read_b.json()["value"] == "val-b"
+
+    def test_admin_lookup_returns_409_when_multiple_tenants_share_key(self):
+        table = self.prisma.db.litellm_memorytable
+        table.rows.append(_make_row(memory_id="m1", key="shared_key", value="A", user_id="user-a", team_id="team-a"))
+        table.rows.append(_make_row(memory_id="m2", key="shared_key", value="B", user_id="user-b", team_id="team-b"))
+        admin_client = _make_client(_admin_auth())
+        with _patch_prisma(self.prisma):
+            get_resp = admin_client.get("/v1/memory/shared_key")
+            put_resp = admin_client.put("/v1/memory/shared_key", json={"value": "C"})
+            del_resp = admin_client.delete("/v1/memory/shared_key")
+        assert get_resp.status_code == 409, get_resp.text
+        assert put_resp.status_code == 409, put_resp.text
+        assert del_resp.status_code == 409, del_resp.text
+        assert [r.value for r in table.rows] == ["A", "B"]
+
+    def test_caller_owned_memory_wins_over_teammate_row_with_same_key(self):
+        table = self.prisma.db.litellm_memorytable
+        table.rows.append(
+            _make_row(memory_id="m1", key="pref", value="teammate", user_id="user-b", team_id="team-shared")
+        )
+        table.rows.append(_make_row(memory_id="m2", key="pref", value="mine", user_id="user-a", team_id="team-other"))
+        client_a = _make_client(_user_auth(user_id="user-a", team_id="team-shared"))
+        with _patch_prisma(self.prisma):
+            resp = client_a.get("/v1/memory/pref")
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["value"] == "mine"

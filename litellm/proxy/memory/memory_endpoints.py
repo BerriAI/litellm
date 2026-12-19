@@ -282,6 +282,14 @@ def _resolve_scope(
     return user_id, team_id
 
 
+def _scope_conflict_where(key: str, user_id: str | None, team_id: str | None) -> Mapping[str, object]:
+    """Build a Prisma filter matching any row that shares a uniqueness scope with `(key, user_id, team_id)`."""
+    clauses: Final = tuple({col: val} for col, val in (("user_id", user_id), ("team_id", team_id)) if val is not None)
+    if not clauses:
+        return {"key": key, "user_id": None, "team_id": None}
+    return {"AND": [{"key": key}, {"OR": list(clauses)}]}
+
+
 @router.post(
     "/v1/memory",
     tags=["memory management"],
@@ -311,9 +319,23 @@ async def create_memory(
         create_data["metadata"] = _serialize_metadata_for_prisma(body.metadata)
 
     try:
+        # Enforce owner-scoped uniqueness in application code as well as in the DB
+        # partial unique indexes so `--use_prisma_db_push` deployments (which skip
+        # SQL migrations) still reject same-scope duplicates.
+        existing: Final = await _memory_table(prisma_client).find_many(
+            where=_scope_conflict_where(body.key, user_id, team_id),
+            take=1,
+        )
+        if existing:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Memory with key '{body.key}' already exists.",
+            )
         row: Final = await _memory_table(prisma_client).create(data=create_data)
+    except HTTPException:
+        raise
     except Exception as e:
-        # Key is globally unique. Any duplicate → 409.
+        # A key already exists in one of the caller-visible scopes.
         if _is_unique_violation(e):
             raise HTTPException(
                 status_code=409,
@@ -389,12 +411,25 @@ async def _find_memory_for_caller(
     prisma_client: "PrismaClient", key: str, user_api_key_dict: UserAPIKeyAuth
 ) -> "prisma_models.LiteLLM_MemoryTable":
     """Look up a memory row by key, scoped to the caller's visibility."""
-    key_filter: Final[Mapping[str, object]] = {"key": key}
     vis: Final = _visibility_filter(user_api_key_dict)
+    if vis is not None and user_api_key_dict.user_id:
+        owned_rows: Final = await _memory_table(prisma_client).find_many(
+            where={"key": key, "user_id": user_api_key_dict.user_id},
+            take=1,
+            order={"updated_at": "desc"},
+        )
+        if owned_rows:
+            return owned_rows[0]
+    key_filter: Final[Mapping[str, object]] = {"key": key}
     where: Final[Mapping[str, object]] = key_filter if vis is None else {"AND": [key_filter, vis]}
-    rows = await _memory_table(prisma_client).find_many(where=where, take=1, order={"updated_at": "desc"})
+    rows: Final = await _memory_table(prisma_client).find_many(where=where, take=2, order={"updated_at": "desc"})
     if not rows:
         raise HTTPException(status_code=404, detail=f"Memory with key '{key}' not found")
+    if len(rows) > 1:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Multiple memory entries match key '{key}' across visible scopes.",
+        )
     return rows[0]
 
 
@@ -515,8 +550,8 @@ async def upsert_memory(
                     raise
                 existing_after_race: Final = await _find_visible_memory_or_none(prisma_client, key, user_api_key_dict)
                 if existing_after_race is None:
-                    # Row exists globally but isn't visible to this caller
-                    # (owned by someone else). Treat as conflict.
+                    # A conflicting scoped row disappeared or is no longer visible
+                    # before the re-read completed. Preserve conflict semantics.
                     raise HTTPException(
                         status_code=409,
                         detail=f"Memory with key '{key}' already exists.",
