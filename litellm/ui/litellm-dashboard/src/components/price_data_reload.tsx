@@ -47,6 +47,7 @@ const PROXY_REASON_TOAST_MS = 15_000;
 interface ReloadStatus {
   scheduled: boolean;
   interval_hours: number | null;
+  interval_minutes?: number | null;
   last_run: string | null;
   next_run: string | null;
 }
@@ -69,9 +70,15 @@ const shortRevision = (revision: string) => revision.slice(0, SHORT_REVISION_LEN
 const EMPTY_RELOAD_STATUS: ReloadStatus = {
   scheduled: false,
   interval_hours: null,
+  interval_minutes: null,
   last_run: null,
   next_run: null,
 };
+
+const intervalLabel = ({ interval_minutes, interval_hours }: ReloadStatus, t: TFunction) =>
+  interval_minutes != null
+    ? t("priceDataReload.schedule.scheduledEveryMinutes", { minutes: interval_minutes })
+    : t("priceDataReload.schedule.scheduledEvery", { hours: interval_hours });
 
 interface PriceDataReloadProps {
   accessToken: string;
@@ -264,6 +271,7 @@ const PriceDataReload: React.FC<PriceDataReloadProps> = ({
           ...(current ?? EMPTY_RELOAD_STATUS),
           scheduled: true,
           interval_hours: intervalHours,
+          interval_minutes: null,
           next_run: null,
         }));
         await fetchReloadStatus();
@@ -443,7 +451,7 @@ const PriceDataReload: React.FC<PriceDataReloadProps> = ({
               {reloadStatus.scheduled ? (
                 <Badge variant="secondary">
                   <Clock3 />
-                  {t("priceDataReload.schedule.scheduledEvery", { hours: reloadStatus.interval_hours })}
+                  {intervalLabel(reloadStatus, t)}
                 </Badge>
               ) : (
                 <p className="text-sm text-muted-foreground">{t("priceDataReload.schedule.noneScheduled")}</p>
