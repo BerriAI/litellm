@@ -720,10 +720,14 @@ describe("EditSSOSettingsModal", () => {
   });
 
   describe("Seeding completeness", () => {
-    it("seeds every field the provider forms can mount", () => {
+    it("seeds every persisted field the provider forms can mount", () => {
       const allFields = Object.values(ssoProviderConfigs).flatMap((config) => config.fields);
       const textFieldNames = Array.from(
-        new Set(allFields.filter((field) => field.type !== "checkbox").map((field) => field.name)),
+        new Set(
+          allFields
+            .filter((field) => field.type !== "checkbox" && field.name !== "authentik_origin")
+            .map((field) => field.name),
+        ),
       );
       const stored = Object.fromEntries(textFieldNames.map((name) => [name, `stored-${name}`]));
 
