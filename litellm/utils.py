@@ -6530,11 +6530,14 @@ def get_optional_params(
         custom_llm_provider,
         deployment_settings_read_by_chat_handler(provider_config) | (listed - DEPLOYMENT_CREDENTIALS),
     )
-    unsendable: Final = (
-        kept_out - deployment_settings_signed_with(custom_llm_provider) - frozenset(additional_drop_params or ())
-    )
+    unsendable: Final = kept_out - deployment_settings_signed_with(custom_llm_provider)
     refuse_deployment_settings_in_allowed_openai_params(
-        frozenset(name for name in listed & unsendable if kwargs.get(name) is not None),
+        frozenset(
+            name
+            for name in listed & unsendable
+            if kwargs.get(name) is not None
+            and not _should_drop_param(k=name, additional_drop_params=additional_drop_params)
+        ),
         drop_params=drop_params,
         model=model,
         custom_llm_provider=custom_llm_provider,

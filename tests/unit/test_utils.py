@@ -4181,7 +4181,9 @@ def test_allowed_openai_params_never_sends_a_deployment_secret_while_extra_body_
     assert "deployment-valkey-password" not in str(refused.value)
 
     litellm.completion(**request, drop_params=True)
-    litellm.completion(**request, additional_drop_params=["azure_ad_token", "valkey_password"])
+    litellm.completion(
+        **request, additional_drop_params=["azure_ad_token", ["tools", "function", "strict"], "valkey_password"]
+    )
 
     assert [json.loads(call.request.content) for call in upstream.calls] == [
         {
