@@ -75,7 +75,7 @@ import itertools
 import os
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Optional
 
 import httpx
@@ -948,6 +948,31 @@ def _inherited_tags(user_api_key_dict: UserAPIKeyAuth) -> tuple[str, ...]:
     return tuple(tag for tag in dict.fromkeys(tags) if not is_system_tag(tag))
 
 
+def _policy_tool_models_for_server(
+    server_tool_prefixes: Sequence[str], other_server_tool_prefixes: Sequence[str]
+) -> tuple[str, ...]:
+    """The MCP tool models policy attachments are scoped to that can name a tool of the server answering
+    to ``server_tool_prefixes``: every one except those carrying only another server's prefix. A listing
+    names no tool, so it is matched as each of these to keep a policy scoped to one tool signing the
+    listing that makes the tool callable."""
+    from litellm.proxy.mcp_server.utils import match_known_server_prefix
+    from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+
+    models: Final = itertools.chain.from_iterable(
+        attachment.models or () for attachment in get_attachment_registry().get_all_attachments()
+    )
+    return tuple(
+        model
+        for model in dict.fromkeys(models)
+        if model.startswith(MCP_SPEND_LOG_MODEL_PREFIX)
+        and (
+            match_known_server_prefix(tool := model.removeprefix(MCP_SPEND_LOG_MODEL_PREFIX), server_tool_prefixes)
+            is not None
+            or match_known_server_prefix(tool, other_server_tool_prefixes) is None
+        )
+    )
+
+
 async def inject_mcp_jwt_headers_for_upstream(
     user_api_key_dict: UserAPIKeyAuth | None,
     extra_headers: dict[str, str] | None = None,
@@ -956,11 +981,13 @@ async def inject_mcp_jwt_headers_for_upstream(
     for_list_tools: bool = False,
     mcp_tool_name: str = "",
     server_guardrails: Sequence[str] = (),
+    listed_tool_models: Sequence[str] = (),
 ) -> dict[str, str]:
     """
     Sign outbound MCP headers when MCPJWTSigner is enabled for the caller or the MCP server.
 
-    Used by tools/list paths that do not go through proxy pre_call_hook.
+    Used by tools/list paths that do not go through proxy pre_call_hook. ``listed_tool_models`` are the
+    tool models a listing is also matched as, so a policy scoped to one of the server's tools signs it.
     """
     merged: Final = dict(extra_headers or {})
     latest_signer: Final = get_mcp_jwt_signer()
@@ -974,48 +1001,56 @@ async def inject_mcp_jwt_headers_for_upstream(
     )
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 
-    selection_data: Final[dict[str, object]] = {  # mutable-ok: the resolver writes guardrails into metadata
-        MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails),
-        "model": f"{MCP_SPEND_LOG_MODEL_PREFIX}{mcp_tool_name or 'list_tools'}",
-        "metadata": {
-            "user_api_key_metadata": (
-                user_api_key_dict.metadata  # pyright: ignore[reportUnknownMemberType]  # untyped key metadata
-            ),
-            "user_api_key_team_metadata": user_api_key_dict.team_metadata,
-            "user_api_key_team_id": user_api_key_dict.team_id,
-            "tags": [
-                *_inherited_tags(user_api_key_dict),
-                *(
-                    LiteLLMProxyRequestSetup.add_request_tag_to_metadata(
-                        None, {name.lower(): value for name, value in (raw_headers or {}).items()}, {}
-                    )
-                    or ()
-                ),
-            ],
-        },
-    }
-    with contextlib.suppress(HTTPException):
-        add_guardrails_from_auth_metadata(user_api_key_dict, selection_data, "metadata")
-    await add_guardrails_from_policy_engine(selection_data, "metadata", user_api_key_dict)
-    signer: Final = next(
-        (
-            candidate
-            for candidate in (
-                latest_signer,
-                *(
-                    registered
-                    for registered in reversed(
-                        litellm.logging_callback_manager.get_custom_loggers_for_type(MCPJWTSigner)
-                    )
-                    if isinstance(registered, MCPJWTSigner)
-                ),
+    tags: Final = (
+        *_inherited_tags(user_api_key_dict),
+        *(
+            LiteLLMProxyRequestSetup.add_request_tag_to_metadata(
+                None, {name.lower(): value for name, value in (raw_headers or {}).items()}, {}
             )
-            if candidate.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base hook leaves data untyped
-                data=selection_data, event_type=GuardrailEventHooks.pre_mcp_call
-            )
+            or ()
         ),
-        None,
     )
+    signers: Final = (
+        latest_signer,
+        *(
+            registered
+            for registered in reversed(litellm.logging_callback_manager.get_custom_loggers_for_type(MCPJWTSigner))
+            if isinstance(registered, MCPJWTSigner)
+        ),
+    )
+
+    async def enabled_signer(model: str) -> MCPJWTSigner | None:
+        selection_data: Final[dict[str, object]] = {  # mutable-ok: the resolver writes guardrails into metadata
+            MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails),
+            "model": model,
+            "metadata": {
+                "user_api_key_metadata": (
+                    user_api_key_dict.metadata  # pyright: ignore[reportUnknownMemberType]  # untyped key metadata
+                ),
+                "user_api_key_team_metadata": user_api_key_dict.team_metadata,
+                "user_api_key_team_id": user_api_key_dict.team_id,
+                "tags": list(tags),
+            },
+        }
+        with contextlib.suppress(HTTPException):
+            add_guardrails_from_auth_metadata(user_api_key_dict, selection_data, "metadata")
+        await add_guardrails_from_policy_engine(selection_data, "metadata", user_api_key_dict)
+        return next(
+            (
+                candidate
+                for candidate in signers
+                if candidate.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base hook leaves data untyped
+                    data=selection_data, event_type=GuardrailEventHooks.pre_mcp_call
+                )
+            ),
+            None,
+        )
+
+    async def signers_by_model() -> AsyncIterator[MCPJWTSigner | None]:
+        for model in (f"{MCP_SPEND_LOG_MODEL_PREFIX}{mcp_tool_name or 'list_tools'}", *listed_tool_models):
+            yield await enabled_signer(model)
+
+    signer: Final = await anext((enabled async for enabled in signers_by_model() if enabled is not None), None)
     if signer is None:
         return merged
 
@@ -1053,8 +1088,11 @@ async def inject_mcp_jwt_headers_for_listing(
     raw_headers: Mapping[str, str] | None = None,
     *,
     server_guardrails: Sequence[str] = (),
+    server_tool_prefixes: Sequence[str] = (),
+    other_server_tool_prefixes: Sequence[str] = (),
 ) -> dict[str, str]:  # mutable-ok: the manager keeps adding upstream headers to the result
     """``extra_headers`` signed for the first of ``listing_auths`` the signer is enabled for, else unchanged."""
+    listed_tool_models: Final = _policy_tool_models_for_server(server_tool_prefixes, other_server_tool_prefixes)
     unsigned: Final = dict(extra_headers or {})
     for listing_auth in listing_auths:
         signed = await inject_mcp_jwt_headers_for_upstream(
@@ -1063,6 +1101,7 @@ async def inject_mcp_jwt_headers_for_listing(
             raw_headers=dict(raw_headers) if raw_headers is not None else None,
             for_list_tools=True,
             server_guardrails=server_guardrails,
+            listed_tool_models=listed_tool_models,
         )
         if signed != unsigned:
             return signed
