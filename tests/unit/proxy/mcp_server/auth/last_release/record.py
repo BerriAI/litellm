@@ -13,7 +13,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final, Generic, TypeVar
 
-from litellm.proxy.mcp_server.auth.access_rule import ServerGrants, Servers
+from litellm.proxy.mcp_server.auth.access_rule import (
+    KeyToolSources,
+    ServerGrants,
+    Servers,
+    ToolGrants,
+    Tools,
+    ToolSources,
+)
 from tests.unit.proxy.mcp_server.auth.last_release import access_rule as released
 
 VERSION: Final = "1.114.2"
@@ -45,3 +52,6 @@ class Baseline(Generic[Grants, Answer]):
 
 
 SERVERS: Final[Baseline[ServerGrants, tuple[Servers, bool]]] = Baseline(released.reachable_servers)
+TOOLS: Final[Baseline[ToolGrants, Tools]] = Baseline(released.reachable_tools)
+KEY_TOOLS: Final[Baseline[KeyToolSources, Tools]] = Baseline(released.key_tools)
+LEVEL_TOOLS: Final[Baseline[ToolSources, Tools]] = Baseline(released.level_tools)

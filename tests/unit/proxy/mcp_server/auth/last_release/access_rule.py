@@ -3,7 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final, TypeAlias
 
+from litellm.constants import MCP_ALL_TOOLS_WILDCARD
+
 Servers: TypeAlias = frozenset[str]
+Tools: TypeAlias = frozenset[str] | None
 
 NO_SERVERS: Final[Servers] = frozenset()
 
@@ -65,3 +68,64 @@ def reachable_servers(grants: ServerGrants) -> tuple[Servers, bool]:
         return within, limited
     # An org list caps a limited caller but becomes the list of an unlimited key.
     return (within & grants.org if limited or grants.keyless else grants.org), True
+
+
+@dataclass(frozen=True, slots=True)
+class ToolSources:
+    """What one level says about the tools of one server. ``None`` is silence, an empty set allows nothing."""
+
+    direct: Tools = None
+    toolsets: Tools = None
+    groups: Tools = None
+
+
+@dataclass(frozen=True, slots=True)
+class KeyToolSources:
+    direct: Tools = None
+    toolsets: Tools = None
+    owned_groups: Tools = None
+    attached_groups: Tools = None
+    holds_server: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ToolGrants:
+    """The tools each level allows on one server. ``None`` places no limit."""
+
+    key: Tools = None
+    team: Tools = None
+    end_user: Tools = None
+    user: Tools = None
+    caller_team: Tools = None
+    caller_user: Tools = None
+    agent: Tools = None
+    org: Tools = None
+
+
+def level_tools(sources: ToolSources) -> Tools:
+    if sources.direct is not None and MCP_ALL_TOOLS_WILDCARD in sources.direct:
+        return None
+    named: Final = tuple(tools for tools in (sources.direct, sources.toolsets, sources.groups) if tools is not None)
+    return named[0].union(*named[1:]) if named else None
+
+
+def key_tools(sources: KeyToolSources) -> Tools:
+    """Groups a key holds without owning them bound only a key with no grant of its own on the server."""
+    if sources.holds_server or sources.direct is not None or sources.toolsets is not None:
+        return level_tools(ToolSources(sources.direct, sources.toolsets, sources.owned_groups))
+    return sources.attached_groups
+
+
+def reachable_tools(grants: ToolGrants) -> Tools:
+    levels: Final = (
+        grants.key,
+        grants.team,
+        grants.end_user,
+        grants.user,
+        grants.caller_team,
+        grants.caller_user,
+        grants.agent,
+        grants.org,
+    )
+    limits: Final = tuple(level for level in levels if level is not None)
+    return limits[0].intersection(*limits[1:]) if limits else None

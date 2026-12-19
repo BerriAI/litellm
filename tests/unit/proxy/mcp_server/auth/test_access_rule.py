@@ -8,9 +8,25 @@ from typing import Final
 
 import pytest
 
+from litellm.constants import MCP_ALL_TOOLS_WILDCARD
 from litellm.proxy.mcp_server.auth import access_rule
-from litellm.proxy.mcp_server.auth.access_rule import ServerGrants, reachable_servers
-from tests.unit.proxy.mcp_server.auth.last_release.record import SERVERS, Baseline
+from litellm.proxy.mcp_server.auth.access_rule import (
+    KeyToolSources,
+    ServerGrants,
+    ToolGrants,
+    ToolSources,
+    key_tools,
+    level_tools,
+    reachable_servers,
+    reachable_tools,
+)
+from tests.unit.proxy.mcp_server.auth.last_release.record import (
+    KEY_TOOLS,
+    LEVEL_TOOLS,
+    SERVERS,
+    TOOLS,
+    Baseline,
+)
 from tests.unit.proxy.mcp_server.auth.rule_prover import (
     among,
     changed,
@@ -21,6 +37,7 @@ from tests.unit.proxy.mcp_server.auth.rule_prover import (
 )
 
 SOURCE: Final = inspect.getsource(access_rule)
+EVERY: Final = MCP_ALL_TOOLS_WILDCARD
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,7 +170,95 @@ SERVER_FACTS: Final = (
 )
 
 
-FACTS: Final = SERVER_FACTS
+def _tool_limit(level: str) -> Fact:
+    return Fact(
+        f"{level} limits tools",
+        ToolGrants,
+        lambda rule, g, tool: (
+            (limit := getattr(g, level)) is None
+            or ((tools := rule.reachable_tools(g)) is not None and (not among(tool, tools) or tool in limit))
+        ),
+        (f"        grants.{level},\n", ""),
+    )
+
+
+_TOOL_LEVELS: Final = ("key", "team", "end_user", "user", "caller_team", "caller_user", "agent", "org")
+
+TOOL_FACTS: Final = (
+    *(_tool_limit(level) for level in _TOOL_LEVELS),
+    Fact(
+        "tools are unlimited only when no level names any",
+        ToolGrants,
+        lambda rule, g, tool: (
+            rule.reachable_tools(g) is not None or all(getattr(g, level) is None for level in _TOOL_LEVELS)
+        ),
+        ("for level in levels if level is not None", "for level in levels if level"),
+    ),
+    Fact(
+        "a tool that every naming level allows is allowed",
+        ToolGrants,
+        lambda rule, g, tool: (
+            (tools := rule.reachable_tools(g)) is None
+            or among(tool, tools)
+            or any((named := getattr(g, level)) is not None and tool not in named for level in _TOOL_LEVELS)
+        ),
+        (
+            "    return limits[0].intersection(*limits[1:]) if limits else None",
+            "    return frozenset() if limits else None",
+        ),
+    ),
+    Fact(
+        "a level that names every tool directly places no limit",
+        ToolSources,
+        lambda rule, g, tool: g.direct is None or EVERY not in g.direct or rule.level_tools(g) is None,
+        ("MCP_ALL_TOOLS_WILDCARD in sources.direct", "False"),
+    ),
+    Fact(
+        "a level's tools are exactly those its sources name",
+        ToolSources,
+        lambda rule, g, tool: (
+            (tools := rule.level_tools(g)) is None
+            or among(tool, tools)
+            == any(source is not None and tool in source for source in (g.direct, g.toolsets, g.groups))
+        ),
+        ("named[0].union(", "named[0].intersection("),
+    ),
+    Fact(
+        "a level with a source and no wildcard is never unlimited",
+        ToolSources,
+        lambda rule, g, tool: (
+            rule.level_tools(g) is not None
+            or (g.direct is not None and EVERY in g.direct)
+            or (g.direct is None and g.toolsets is None and g.groups is None)
+        ),
+        ("(sources.direct, sources.toolsets, sources.groups) if", "(sources.direct, sources.toolsets) if"),
+    ),
+    Fact(
+        "a group the key does not own never adds a tool to a grant the key holds",
+        KeyToolSources,
+        lambda rule, g, tool: (
+            not (g.holds_server or g.direct is not None or g.toolsets is not None)
+            or (tools := rule.key_tools(g)) is None
+            or not among(tool, tools)
+            or any(source is not None and tool in source for source in (g.direct, g.toolsets, g.owned_groups))
+        ),
+        ("sources.toolsets, sources.owned_groups)", "sources.toolsets, sources.attached_groups)"),
+    ),
+    Fact(
+        "a key with no grant of its own takes the limit of its groups",
+        KeyToolSources,
+        lambda rule, g, tool: (
+            g.holds_server
+            or g.direct is not None
+            or g.toolsets is not None
+            or g.attached_groups is None
+            or ((tools := rule.key_tools(g)) is not None and among(tool, tools) == (tool in g.attached_groups))
+        ),
+        ("    return sources.attached_groups", "    return None"),
+    ),
+)
+
+FACTS: Final = (*SERVER_FACTS, *TOOL_FACTS)
 
 
 @pytest.mark.parametrize("fact", FACTS, ids=lambda fact: fact.name)
@@ -180,6 +285,9 @@ def _same(new: object, old: object, item: str) -> bool:
     ("rule", "baseline", "grants"),
     [
         pytest.param(reachable_servers, SERVERS, ServerGrants, id="servers"),
+        pytest.param(reachable_tools, TOOLS, ToolGrants, id="tools"),
+        pytest.param(key_tools, KEY_TOOLS, KeyToolSources, id="key-tools"),
+        pytest.param(level_tools, LEVEL_TOOLS, ToolSources, id="level-tools"),
     ],
 )
 def test_rule_answers_like_the_last_release_unless_declared(
