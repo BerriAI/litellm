@@ -9,13 +9,14 @@ import struct
 import threading
 import urllib.parse
 import uuid
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import httpx
 import pytest
+import respx
 from botocore.credentials import Credentials
 
 import litellm
@@ -3718,7 +3719,7 @@ def _get_inference_profile_denied(request: httpx.Request) -> httpx.Response:
 
 
 def _bedrock_with_control_plane(
-    model_id: str, control_plane: Callable[[httpx.Request], httpx.Response]
+    model_id: str, control_plane: Callable[[httpx.Request], httpx.Response], aws: respx.MockRouter
 ) -> tuple[httpx.MockTransport, Sequence[str]]:
     lookups: Final[list[str]] = []  # mutable-ok: the control plane records each lookup the test counts
     runtime: Final = _bedrock_runtime(model_id)
@@ -3731,6 +3732,7 @@ def _bedrock_with_control_plane(
         lookups.append(request.url.raw_path.decode())
         return control_plane(request)
 
+    aws.get(path__startswith="/inference-profiles/").mock(side_effect=route)
     return httpx.MockTransport(route), lookups
 
 
@@ -3787,10 +3789,10 @@ def _foundation_model_arn(region: str, model_id: str = _PROFILE_MODEL) -> str:
     ],
 )
 def test_an_application_profile_arn_without_base_model_costs_what_its_model_costs_after_one_lookup(
-    arn_route: str, model_id_route: str, stream: bool, is_async: bool
+    arn_route: str, model_id_route: str, stream: bool, is_async: bool, respx_mock: respx.MockRouter
 ) -> None:
     arn: Final = _fresh_application_profile_arn()
-    transport, lookups = _bedrock_with_control_plane(arn, _profile_runs(_foundation_model_arn("us-east-1")))
+    transport, lookups = _bedrock_with_control_plane(arn, _profile_runs(_foundation_model_arn("us-east-1")), respx_mock)
     model_id_cost: Final = _model_id_cost(model_id_route, _PROFILE_MODEL, stream, is_async)
 
     costs: Final = tuple(_cost(_chat(arn_route.format(arn), stream), transport, is_async) for _ in range(2))
@@ -3810,11 +3812,11 @@ def test_an_application_profile_arn_without_base_model_costs_what_its_model_cost
     ],
 )
 def test_a_profile_copied_from_a_cross_region_profile_costs_what_that_cross_region_model_costs(
-    profile_regions: tuple[str, ...], priced_as: str
+    profile_regions: tuple[str, ...], priced_as: str, respx_mock: respx.MockRouter
 ) -> None:
     arn: Final = _fresh_application_profile_arn(profile_regions[0] or "us-east-1")
     profile: Final = _profile_runs(*(_foundation_model_arn(region) for region in profile_regions))
-    transport, _ = _bedrock_with_control_plane(arn, profile)
+    transport, _ = _bedrock_with_control_plane(arn, profile, respx_mock)
 
     cost: Final = _cost(_chat(f"bedrock/converse/{arn}"), transport, is_async=False)
 
@@ -3824,10 +3826,10 @@ def test_a_profile_copied_from_a_cross_region_profile_costs_what_that_cross_regi
 @pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 def test_a_denied_profile_lookup_keeps_the_call_and_its_cost_and_warns_once_how_to_price_it(
-    is_async: bool, caplog: pytest.LogCaptureFixture
+    is_async: bool, caplog: pytest.LogCaptureFixture, respx_mock: respx.MockRouter
 ) -> None:
     arn: Final = _fresh_application_profile_arn()
-    transport, lookups = _bedrock_with_control_plane(arn, _get_inference_profile_denied)
+    transport, lookups = _bedrock_with_control_plane(arn, _get_inference_profile_denied, respx_mock)
 
     with caplog.at_level("WARNING", logger="LiteLLM"):
         costs: Final = tuple(_cost(_chat(f"bedrock/converse/{arn}"), transport, is_async) for _ in range(2))
@@ -3851,10 +3853,10 @@ def test_a_denied_profile_lookup_keeps_the_call_and_its_cost_and_warns_once_how_
     ],
 )
 def test_base_model_prices_an_application_profile_arn_without_a_lookup(
-    deployment: Mapping[str, object], is_async: bool
+    deployment: Mapping[str, object], is_async: bool, respx_mock: respx.MockRouter
 ) -> None:
     arn: Final = _fresh_application_profile_arn()
-    transport, lookups = _bedrock_with_control_plane(arn, _profile_runs(_foundation_model_arn("us-east-1")))
+    transport, lookups = _bedrock_with_control_plane(arn, _profile_runs(_foundation_model_arn("us-east-1")), respx_mock)
 
     cost: Final = _cost({**_chat(f"bedrock/converse/{arn}"), **deployment}, transport, is_async)
 
@@ -3864,7 +3866,9 @@ def test_base_model_prices_an_application_profile_arn_without_a_lookup(
 
 @pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-def test_a_profile_lookup_goes_to_the_configured_control_plane_endpoint(is_async: bool) -> None:
+def test_a_profile_lookup_goes_to_the_configured_control_plane_endpoint(
+    is_async: bool, respx_mock: respx.MockRouter
+) -> None:
     arn: Final = _fresh_application_profile_arn()
     runtime: Final = _bedrock_runtime(arn)
     profile: Final = _profile_runs(_foundation_model_arn("us-east-1"))
@@ -3876,6 +3880,7 @@ def test_a_profile_lookup_goes_to_the_configured_control_plane_endpoint(is_async
         lookup_hosts.append(request.url.host)
         return profile(request)
 
+    respx_mock.get(path__startswith="/inference-profiles/").mock(side_effect=route)
     deployment: Final = {
         **_chat(f"bedrock/converse/{arn}"),
         "aws_bedrock_control_plane_endpoint": "https://bedrock-vpce.example.internal",
@@ -3888,9 +3893,11 @@ def test_a_profile_lookup_goes_to_the_configured_control_plane_endpoint(is_async
 
 @pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-def test_a_responses_call_to_an_application_profile_arn_costs_what_its_model_costs(is_async: bool) -> None:
+def test_a_responses_call_to_an_application_profile_arn_costs_what_its_model_costs(
+    is_async: bool, respx_mock: respx.MockRouter
+) -> None:
     arn: Final = _fresh_application_profile_arn()
-    transport, lookups = _bedrock_with_control_plane(arn, _profile_runs(_foundation_model_arn("us-east-1")))
+    transport, lookups = _bedrock_with_control_plane(arn, _profile_runs(_foundation_model_arn("us-east-1")), respx_mock)
 
     def responses_cost(model: str, model_transport: httpx.MockTransport) -> object:
         if is_async:
@@ -3927,59 +3934,23 @@ def _hangs_until(released: threading.Event) -> Callable[[httpx.Request], httpx.R
     return control_plane
 
 
-def _ahangs_until(released: asyncio.Event) -> Callable[[httpx.Request], Coroutine[None, None, httpx.Response]]:
-    profile: Final = _profile_runs(_foundation_model_arn("us-east-1"))
-
-    async def control_plane(request: httpx.Request) -> httpx.Response:
-        try:
-            await asyncio.wait_for(released.wait(), INFERENCE_PROFILE_LOOKUP_TIMEOUT)
-        except TimeoutError as error:
-            raise _never_answered(request) from error
-        return profile(request)
-
-    return control_plane
-
-
-def _abedrock_with_control_plane(
-    model_id: str, control_plane: Callable[[httpx.Request], Coroutine[None, None, httpx.Response]]
-) -> tuple[httpx.MockTransport, Sequence[str]]:
-    lookups: Final[list[str]] = []  # mutable-ok: the control plane records each lookup the test counts
-    runtime: Final = _bedrock_runtime(model_id)
-
-    async def route(request: httpx.Request) -> httpx.Response:
-        if not request.url.host.startswith("bedrock."):
-            return runtime(request)
-        lookups.append(request.url.raw_path.decode())
-        return await control_plane(request)
-
-    return httpx.MockTransport(route), lookups
-
-
-def _hung_then_answered(arn: str) -> tuple[object, Sequence[str]]:
+def _hung_then_answered(arn: str, is_async: bool, aws: respx.MockRouter) -> tuple[object, Sequence[str]]:
     released: Final = threading.Event()
-    transport, lookups = _bedrock_with_control_plane(arn, _hangs_until(released))
-    _cost(_chat(f"bedrock/converse/{arn}"), transport, is_async=False)
+    transport, lookups = _bedrock_with_control_plane(arn, _hangs_until(released), aws)
+    _cost(_chat(f"bedrock/converse/{arn}"), transport, is_async)
     released.set()
-    return _cost(_chat(f"bedrock/converse/{arn}"), transport, is_async=False), lookups
-
-
-async def _ahung_then_answered(arn: str) -> tuple[object, Sequence[str]]:
-    released: Final = asyncio.Event()
-    transport, lookups = _abedrock_with_control_plane(arn, _ahangs_until(released))
-    await _async_cost(_chat(f"bedrock/converse/{arn}"), transport)
-    released.set()
-    return await _async_cost(_chat(f"bedrock/converse/{arn}"), transport), lookups
+    return _cost(_chat(f"bedrock/converse/{arn}"), transport, is_async), lookups
 
 
 @pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 def test_a_call_returns_while_its_profile_lookup_hangs_and_later_calls_are_priced_once_it_answers(
-    is_async: bool,
+    is_async: bool, respx_mock: respx.MockRouter
 ) -> None:
     arn: Final = _fresh_application_profile_arn()
     model_id_cost: Final = _model_id_cost("bedrock/converse/{}", _PROFILE_MODEL, is_async=is_async)
 
-    later_cost, lookups = asyncio.run(_ahung_then_answered(arn)) if is_async else _hung_then_answered(arn)
+    later_cost, lookups = _hung_then_answered(arn, is_async, respx_mock)
 
     assert isinstance(model_id_cost, float) and model_id_cost > 0
     assert later_cost == pytest.approx(model_id_cost)

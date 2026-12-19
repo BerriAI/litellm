@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import time
 from collections.abc import Iterator
 from typing import Final
@@ -55,12 +56,12 @@ def test_a_failed_lookup_is_retried_after_the_retry_window_and_a_found_model_is_
 
 @pytest.mark.asyncio
 async def test_concurrent_calls_for_one_profile_share_one_lookup() -> None:
-    answer: Final = asyncio.Event()
+    answer: Final = threading.Event()
     calls: Final[list[str]] = []  # mutable-ok: the lookup records each time it runs
 
-    async def lookup() -> ProfileLookup:
+    def lookup() -> ProfileLookup:
         calls.append(_ARN)
-        await answer.wait()
+        answer.wait(10.0)
         return PricedModel(_MODEL)
 
     models: Final = InferenceProfileModels(8, _RETRY_SECONDS, 10.0, 10.0, time.monotonic)

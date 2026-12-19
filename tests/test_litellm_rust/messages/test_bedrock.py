@@ -625,6 +625,41 @@ async def test_bedrock_invoke_profile_arn_returns_while_its_lookup_hangs_and_a_l
     assert_served_natively(server, count=3)
 
 
+async def _billed_answer(server: RecordingServer, billing: _Billing, billed: int, **kwargs: object) -> None:
+    await _answer(server, False, **kwargs)
+    await billing.wait_for(billed)
+
+
+def test_bedrock_invoke_profile_lookup_outlives_the_event_loop_of_the_call_that_started_it(
+    server: RecordingServer,
+) -> None:
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+    arn: Final = _fresh_profile_arn()
+    billing: Final = _Billing()
+    released: Final = threading.Event()
+
+    with recording_service() as control_plane, rebound(litellm, "callbacks", [billing]):
+        control_plane.expected_requests = None
+        control_plane.enqueue(
+            replace(_profile_running(_PROFILE_MODEL), hold=Hold(released, INFERENCE_PROFILE_LOOKUP_TIMEOUT))
+        )
+        by_arn: Final = {
+            "model": f"bedrock/invoke/anthropic/{arn}",
+            "aws_bedrock_control_plane_endpoint": control_plane.base_url,
+        }
+        asyncio.run(_billed_answer(server, billing, 1, model=f"bedrock/invoke/{_PROFILE_MODEL}"))
+        asyncio.run(_billed_answer(server, billing, 2, **by_arn))
+        released.set()
+        asyncio.run(_billed_answer(server, billing, 3, **by_arn))
+        lookups: Final = [sent.path for sent in control_plane.requests]
+
+    by_model_id, _, later = (billed["response_cost"] for billed in billing.billed)
+    assert isinstance(by_model_id, float) and by_model_id > 0
+    assert isinstance(later, float) and math.isclose(later, by_model_id)
+    assert lookups == [f"/inference-profiles/{quote(arn, safe='')}"]
+    assert_served_natively(server, count=3)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("stream", "raised"),

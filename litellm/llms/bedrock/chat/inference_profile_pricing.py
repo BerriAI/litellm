@@ -19,13 +19,9 @@ from litellm._logging import verbose_logger
 from litellm.cost.shared.model_resolution import raw_cost_map_entry
 from litellm.litellm_core_utils.aws_partition import get_bedrock_host_region
 from litellm.litellm_core_utils.call_kwargs import optional_str
-from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, bedrock_bearer_token, run_aws_signing, sign_aws_request
+from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, bedrock_bearer_token, sign_aws_request
 from litellm.llms.bedrock.common_utils import BedrockModelInfo, bedrock_control_plane_base_url
-from litellm.llms.custom_httpx.http_handler import (
-    AsyncHTTPHandler,
-    HTTPHandler,
-    get_async_httpx_client,
-)
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import AwsAuthParams
 from litellm.types.utils import LlmProviders
 
@@ -144,7 +140,6 @@ class InferenceProfileModels:
         )
         self._warned: Final[LRUCache[str, bool]] = LRUCache(max_profiles)
         self._lock: Final = threading.Lock()
-        self._running: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: asyncio holds tasks weakly
 
     def _expires_at(self, _arn: str, lookup: concurrent.futures.Future[ProfileLookup], now: float) -> float:
         if not lookup.done():
@@ -188,23 +183,14 @@ class InferenceProfileModels:
             raise
         self._settle(arn, pending, outcome)
 
-    async def _arun(
-        self,
-        arn: str,
-        pending: concurrent.futures.Future[ProfileLookup],
-        lookup: Callable[[], Coroutine[object, object, ProfileLookup]],
-    ) -> None:
-        try:
-            outcome: Final = await lookup()
-        except BaseException:
-            self._abandon(arn, pending)
-            raise
-        self._settle(arn, pending, outcome)
-
-    def model_id(self, arn: str, lookup: Callable[[], ProfileLookup]) -> str | None:
+    def _start(self, arn: str, lookup: Callable[[], ProfileLookup]) -> concurrent.futures.Future[ProfileLookup]:
         pending, owner = self._claim(arn)
         if owner:
             threading.Thread(target=self._run, args=(arn, pending, lookup), daemon=True).start()
+        return pending
+
+    def model_id(self, arn: str, lookup: Callable[[], ProfileLookup]) -> str | None:
+        pending: Final = self._start(arn, lookup)
         try:
             return _model_id_of(pending.result(timeout=self._wait_seconds))
         except concurrent.futures.TimeoutError:
@@ -215,12 +201,8 @@ class InferenceProfileModels:
             known: Final = self._lookups.get(arn)
         return _model_id_of(known.result()) if known is not None and known.done() else None
 
-    async def amodel_id(self, arn: str, lookup: Callable[[], Coroutine[object, object, ProfileLookup]]) -> str | None:
-        pending, owner = self._claim(arn)
-        if owner:
-            running: Final = asyncio.get_running_loop().create_task(self._arun(arn, pending, lookup))
-            self._running.add(running)
-            running.add_done_callback(self._running.discard)
+    async def amodel_id(self, arn: str, lookup: Callable[[], ProfileLookup]) -> str | None:
+        pending: Final = self._start(arn, lookup)
         try:
             return _model_id_of(await asyncio.wait_for(asyncio.wrap_future(pending), self._wait_seconds))
         except asyncio.TimeoutError:
@@ -250,7 +232,7 @@ class ApplicationProfilePricing:
     request_params: Mapping[str, object]
     litellm_params: Mapping[str, object]
     api_key: str | None
-    client: HTTPHandler | AsyncHTTPHandler | None
+    client: HTTPHandler | None
     models: InferenceProfileModels
 
     def _control_plane_endpoint(self) -> object:
@@ -284,7 +266,7 @@ class ApplicationProfilePricing:
         return verify if isinstance(verify, bool | str) else None
 
     def _get(self, signed: _SignedLookup) -> httpx.Response:
-        if isinstance(self.client, HTTPHandler):
+        if self.client is not None:
             return self.client.get(
                 url=signed.url, headers=signed.headers, follow_redirects=False, timeout=INFERENCE_PROFILE_LOOKUP_TIMEOUT
             )
@@ -301,25 +283,8 @@ class ApplicationProfilePricing:
             return ProfileLookupFailure(repr(error))
         return profile_lookup_from_response(response)
 
-    async def _alookup(self) -> ProfileLookup:
-        try:
-            signed: Final = await run_aws_signing(self._signed_lookup)
-            client: Final = (
-                self.client
-                if isinstance(self.client, AsyncHTTPHandler)
-                else get_async_httpx_client(
-                    llm_provider=LlmProviders.BEDROCK, params={"ssl_verify": self._ssl_verify()}
-                )
-            )
-            response: Final = await client.get(
-                url=signed.url, headers=signed.headers, follow_redirects=False, timeout=INFERENCE_PROFILE_LOOKUP_TIMEOUT
-            )
-        except Exception as error:  # noqa: BLE001  # a failed price lookup must never fail the call it prices
-            return ProfileLookupFailure(repr(error))
-        return profile_lookup_from_response(response)
-
     async def amodel_id(self) -> str | None:
-        return await self.models.amodel_id(self.arn, self._alookup)
+        return await self.models.amodel_id(self.arn, self._lookup)
 
     def settled_model_id(self) -> str | None:
         return self.models.settled_model_id(self.arn)
@@ -360,7 +325,7 @@ def application_profile_pricing(
         request_params=MappingProxyType(dict(request_params)),
         litellm_params=MappingProxyType(dict(litellm_params)),
         api_key=api_key,
-        client=client,
+        client=client if isinstance(client, HTTPHandler) else None,
         models=models,
     )
 
@@ -379,5 +344,5 @@ def request_profile_pricing(
         request,
         request,
         optional_str(request.get("api_key")),
-        client if isinstance(client, AsyncHTTPHandler) else None,
+        client if isinstance(client, HTTPHandler) else None,
     )
