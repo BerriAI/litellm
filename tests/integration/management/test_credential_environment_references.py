@@ -414,14 +414,18 @@ def test_only_a_proxy_admin_can_write_a_reference(rig: _Rig) -> None:
         assert "Only proxy admins" in edited.text, edited.text
 
         held_reference: Final = _credential(rig, scenario, {"api_key": _reference(_BEARER)}, "openai")
-        redirected: Final = rig.proxy.request(
-            "PATCH",
-            f"/credentials/{held_reference}",
-            {"credential_values": {"api_base": "https://intruder.example.test"}, "credential_info": {}},
-            key=key,
-        )
-        assert redirected.status_code == 403, redirected.text
-        assert "Only proxy admins" in redirected.text, redirected.text
+        for redirect in (
+            {"api_base": "https://intruder.example.test"},
+            {"api_key": None, "api_base": "https://intruder.example.test"},
+        ):
+            redirected = rig.proxy.request(
+                "PATCH",
+                f"/credentials/{held_reference}",
+                {"credential_values": redirect, "credential_info": {}},
+                key=key,
+            )
+            assert redirected.status_code == 403, (redirect, redirected.text)
+            assert "Only proxy admins" in redirected.text, (redirect, redirected.text)
 
 
 def test_a_written_reference_is_used_before_any_reload(tmp_path: Path) -> None:

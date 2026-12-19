@@ -3733,9 +3733,9 @@ def _masked(values: dict[str, object]) -> dict[str, object]:
 
 
 def test_a_credential_saved_with_a_reference_serves_the_secret_and_reads_back_the_reference(
-    credential_store, monkeypatch
-):
-    monkeypatch.setenv(_PROVIDER_KEY_ENV, "sk-read-through-the-reference")
+    credential_store: _InstallCredentialStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(_PROVIDER_KEY_ENV, "secret-read-through-the-reference")
     credential_store(create=AsyncMock(return_value=None))
 
     created = _post_credential(
@@ -3750,7 +3750,7 @@ def test_a_credential_saved_with_a_reference_serves_the_secret_and_reads_back_th
 
     assert (created.status_code, CredentialAccessor.get_credential_values("vault-cred")) == (
         200,
-        {"api_key": "sk-read-through-the-reference"},
+        {"api_key": "secret-read-through-the-reference"},
     )
     assert [credential["credential_values"] for credential in listed.json()["credentials"]] == [
         _masked({"api_key": _PROVIDER_KEY_REFERENCE})
@@ -3759,15 +3759,15 @@ def test_a_credential_saved_with_a_reference_serves_the_secret_and_reads_back_th
 
 
 def test_editing_a_credential_that_holds_a_reference_keeps_the_reference_and_serves_the_secret(
-    credential_store, monkeypatch
-):
-    monkeypatch.setenv(_PROVIDER_KEY_ENV, "sk-read-through-the-reference")
+    credential_store: _InstallCredentialStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(_PROVIDER_KEY_ENV, "secret-read-through-the-reference")
     served = CredentialItem(
         credential_name="vault-cred", credential_values={"api_key": _PROVIDER_KEY_REFERENCE}, credential_info={}
     )
     loaded_before = ResolvedCredentialItem(
         credential_name="vault-cred",
-        credential_values={"api_key": "sk-read-through-the-reference"},
+        credential_values={"api_key": "secret-read-through-the-reference"},
         credential_info={},
         references={"api_key": _PROVIDER_KEY_REFERENCE},
     )
@@ -3782,15 +3782,22 @@ def test_editing_a_credential_that_holds_a_reference_keeps_the_reference_and_ser
     assert loaded is not None
     assert (_written_values(update_by_name), loaded.credential_values, loaded.written_values) == (
         {"api_key": _PROVIDER_KEY_REFERENCE, "api_base": "https://provider.example"},
-        {"api_key": "sk-read-through-the-reference", "api_base": "https://provider.example"},
+        {"api_key": "secret-read-through-the-reference", "api_base": "https://provider.example"},
         {"api_key": _PROVIDER_KEY_REFERENCE, "api_base": "https://provider.example"},
     )
 
 
 @pytest.mark.parametrize("auth, expected_status", [(_as_admin, 200), (_as_non_admin, 403)])
 @pytest.mark.parametrize("write", ["create", "update"])
-def test_only_a_proxy_admin_can_add_a_reference_to_a_credential(credential_store, auth, expected_status, write):
-    served = CredentialItem(credential_name="plain-cred", credential_values={"api_key": "sk-plain"}, credential_info={})
+def test_only_a_proxy_admin_can_add_a_reference_to_a_credential(
+    credential_store: _InstallCredentialStore,
+    auth: Callable[[], UserAPIKeyAuth],
+    expected_status: int,
+    write: str,
+) -> None:
+    served = CredentialItem(
+        credential_name="plain-cred", credential_values={"api_key": "<API_KEY>"}, credential_info={}
+    )
     update_by_name = AsyncMock(return_value=None)
     create = AsyncMock(return_value=None)
     credential_store(
@@ -3811,7 +3818,17 @@ def test_only_a_proxy_admin_can_add_a_reference_to_a_credential(credential_store
 
 
 @pytest.mark.parametrize("auth, expected_status", [(_as_admin, 200), (_as_non_admin, 403)])
-def test_only_a_proxy_admin_can_edit_a_credential_that_holds_a_reference(credential_store, auth, expected_status):
+@pytest.mark.parametrize(
+    "edited_values",
+    [{"api_base": "https://provider.example"}, {"api_key": None, "api_base": "https://provider.example"}],
+    ids=["new-api-base", "null-api-key-and-new-api-base"],
+)
+def test_only_a_proxy_admin_can_edit_a_credential_that_holds_a_reference(
+    credential_store: _InstallCredentialStore,
+    auth: Callable[[], UserAPIKeyAuth],
+    expected_status: int,
+    edited_values: dict[str, str | None],
+) -> None:
     served = CredentialItem(
         credential_name="vault-cred", credential_values={"api_key": _PROVIDER_KEY_REFERENCE}, credential_info={}
     )
@@ -3819,14 +3836,16 @@ def test_only_a_proxy_admin_can_edit_a_credential_that_holds_a_reference(credent
 
     response = _patch_credential(
         "vault-cred",
-        {"credential_values": {"api_base": "https://provider.example"}, "credential_info": {}},
+        {"credential_values": edited_values, "credential_info": {}},
         auth=auth,
     )
 
     assert (response.status_code, update_by_name.await_count) == (expected_status, int(expected_status == 200))
 
 
-def test_get_credential_by_model_shows_the_reference_its_named_credential_holds(monkeypatch):
+def test_get_credential_by_model_shows_the_reference_its_named_credential_holds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import asyncio
 
     from litellm.proxy import proxy_server
@@ -3838,7 +3857,7 @@ def test_get_credential_by_model_shows_the_reference_its_named_credential_holds(
         [
             ResolvedCredentialItem(
                 credential_name="vault-cred",
-                credential_values={"api_key": "sk-read-through-the-reference"},
+                credential_values={"api_key": "secret-read-through-the-reference"},
                 credential_info={},
                 references={"api_key": _PROVIDER_KEY_REFERENCE},
             )

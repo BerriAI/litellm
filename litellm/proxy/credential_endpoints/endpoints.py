@@ -1091,7 +1091,8 @@ async def update_credential(
                 decrypted_stored_credential.credential_values
             )
             unmasked_values: Final = _without_masked_read_backs(requested_values, _stored_objects(decrypted_values))
-            _reject_non_admin_environment_references({**decrypted_values, **unmasked_values}, user_api_key_dict)
+            _reject_non_admin_environment_references(decrypted_values, user_api_key_dict)
+            _reject_non_admin_environment_references(unmasked_values, user_api_key_dict)
             cleared_app_fields: Final = blank_app_fields(unmasked_values)
             incoming_values: Final = _without_keys(unmasked_values, cleared_app_fields)
             patch: Final = CredentialItem(

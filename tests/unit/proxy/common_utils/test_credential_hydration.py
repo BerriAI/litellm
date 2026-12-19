@@ -88,26 +88,28 @@ def _stored(values: dict[str, object]) -> CredentialItem:
     return CredentialItem(credential_name="vault-cred", credential_values=values, credential_info={})
 
 
-def test_a_reference_is_read_while_a_secret_pointer_and_plain_values_stay_as_written(monkeypatch):
-    monkeypatch.setenv(_REFERENCE_ENV, "sk-from-the-reference")
+def test_a_reference_is_read_while_a_secret_pointer_and_plain_values_stay_as_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(_REFERENCE_ENV, "secret-from-the-reference")
     written: Final = {"api_key": _REFERENCE, "api_base": "https://provider.example", _SECRET_POINTER: "os.environ/KC"}
 
     resolved: Final = resolved_credential(_stored(dict(written)))
 
     assert (resolved.credential_values, dict(resolved.written_values)) == (
-        {**written, "api_key": "sk-from-the-reference"},
+        {**written, "api_key": "secret-from-the-reference"},
         written,
     )
 
 
 @pytest.mark.parametrize(
     "last_reference, expected",
-    [(None, _REFERENCE), (_REFERENCE, "sk-last-read"), ("os.environ/ANOTHER_KEY", _REFERENCE)],
+    [(None, _REFERENCE), (_REFERENCE, "secret-last-read"), ("os.environ/ANOTHER_KEY", _REFERENCE)],
     ids=["never-read", "read-before", "another-reference-read-before"],
 )
 def test_an_unreadable_reference_keeps_the_secret_last_read_for_it_else_the_reference(
-    monkeypatch, last_reference, expected
-):
+    monkeypatch: pytest.MonkeyPatch, last_reference: str | None, expected: str
+) -> None:
     monkeypatch.delenv(_REFERENCE_ENV, raising=False)
     loaded: Final = (
         []
@@ -115,7 +117,7 @@ def test_an_unreadable_reference_keeps_the_secret_last_read_for_it_else_the_refe
         else [
             ResolvedCredentialItem(
                 credential_name="vault-cred",
-                credential_values={"api_key": "sk-last-read"},
+                credential_values={"api_key": "secret-last-read"},
                 credential_info={},
                 references={"api_key": last_reference},
             )
@@ -127,9 +129,9 @@ def test_an_unreadable_reference_keeps_the_secret_last_read_for_it_else_the_refe
 
 
 @pytest.mark.asyncio
-async def test_a_credential_read_from_the_db_has_its_reference_read(monkeypatch):
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-hydration-test-salt")
-    monkeypatch.setenv(_REFERENCE_ENV, "sk-from-the-reference")
+async def test_a_credential_read_from_the_db_has_its_reference_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "hydration-test-salt")
+    monkeypatch.setenv(_REFERENCE_ENV, "secret-from-the-reference")
     row = {
         "credential_name": "vault-cred",
         "credential_values": {"api_key": encrypt_value_helper(_REFERENCE)},
@@ -143,6 +145,6 @@ async def test_a_credential_read_from_the_db_has_its_reference_read(monkeypatch)
 
     assert resolved is not None
     assert (resolved.credential_values, dict(resolved.written_values)) == (
-        {"api_key": "sk-from-the-reference"},
+        {"api_key": "secret-from-the-reference"},
         {"api_key": _REFERENCE},
     )
