@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
 
+from litellm._logging import verbose_logger
+
 PRIVATE_DIR_MODE: Final = 0o700
 
 
@@ -88,3 +90,44 @@ def write_private_json(path: str, data: Mapping[str, object]) -> None:
 def write_private_bytes(path: str, data: bytes) -> None:
     """Atomically write bytes to path with owner-only permissions (0600); a reader holding the old file keeps it whole"""
     commit_staged_json(stage_private_bytes(path, data), path)
+
+
+def _owner_only_token_files() -> bool:
+    return os.name == "posix" and os.getenv("LITELLM_TOKEN_FILES_KEEP_MODE", "").lower() != "true"
+
+
+def write_private_text(path: str, text: str) -> None:
+    """Atomically write UTF-8 text to path with owner-only permissions (0600) on POSIX.
+
+    Stages a 0600 temp file beside path, fsyncs it, and replaces path via atomic rename so any
+    reader holding a previously opened file descriptor never sees the new contents. If the parent
+    directory is not writable or replacement fails, raises OSError and leaves the existing file
+    untouched. With LITELLM_TOKEN_FILES_KEEP_MODE=true, or off POSIX, writes in place using the
+    process umask or existing file mode.
+    """
+    if not _owner_only_token_files():
+        with open(path, "w", encoding="utf-8") as f:
+            _ = f.write(text)
+        return
+    write_private_bytes(path, text.encode("utf-8"))
+
+
+def tighten_private_file(path: str) -> None:
+    """On POSIX, drop group and world access from the file at path, keeping the owner's bits.
+
+    A missing file is left alone. When the OS refuses the change, a warning is logged and the file stays
+    readable, since refusing to read it would not take back access it already grants. Does nothing with
+    LITELLM_TOKEN_FILES_KEEP_MODE=true.
+    """
+    if not _owner_only_token_files():
+        return
+    try:
+        mode: Final = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        return
+    if not mode & 0o077:
+        return
+    try:
+        os.chmod(path, mode & ~0o077)
+    except OSError as exc:
+        verbose_logger.warning("%s is readable by other accounts and its mode could not be changed: %s", path, exc)
