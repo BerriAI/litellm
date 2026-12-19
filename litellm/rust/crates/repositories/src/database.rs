@@ -126,6 +126,18 @@ impl<'a> Session<'a> {
         Self { checkout, named }
     }
 
+    pub(crate) async fn read_unqualified<T>(
+        &mut self,
+        step: impl for<'e> AsyncFnOnce(Statements<&'e mut PgConnection>) -> Result<T, litellm_db::Error>,
+    ) -> Result<T, litellm_db::Error> {
+        // FIXME(https://github.com/launchbadge/sqlx/issues/408): an unnamed statement needs
+        // one backend across sqlx's separate prepare and execute round trips.
+        if self.named && self.checkout.schema.is_none() {
+            return step(Statements::new(&mut *self.checkout.connection, self.named)).await;
+        }
+        self.query(DefaultSchema::SearchPath, step).await
+    }
+
     pub(crate) async fn query<T>(
         &mut self,
         default: DefaultSchema,
@@ -222,34 +234,59 @@ async fn in_transaction<T>(
 mod tests {
     use std::error::Error as StdError;
 
-    use litellm_db::Statements;
+    use litellm_db::{Checkout, Statements};
     use rstest::rstest;
     use sqlx::{PgConnection, PgPool};
 
-    use super::{Connections, Side, in_transaction};
+    use super::{Connections, Session, Side, in_transaction};
     use crate::test_support::database_pool;
 
     #[rstest]
+    #[case::inherited_path(true, None, true, "pg_catalog, public")]
+    #[case::unnamed(false, None, false, "pg_catalog, public")]
+    #[case::url_schema(true, Some("My Schema"), false, "\"My Schema\"")]
+    #[case::unnamed_url_schema(false, Some("My Schema"), false, "\"My Schema\"")]
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
-    async fn an_unqualified_query_keeps_the_search_path_its_session_set(
+    async fn an_unqualified_read_only_opens_a_transaction_for_unnamed_statements_or_a_url_schema(
         #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+        #[case] named: bool,
+        #[case] schema: Option<&str>,
+        #[case] autocommit: bool,
+        #[case] expected_path: &str,
     ) -> Result<(), Box<dyn StdError>> {
-        use sqlx::{Executor, Row};
+        use sqlx::Executor;
         let pool = database_pool?;
         let mut connection = pool.acquire().await?;
         connection
             .execute("SET search_path TO pg_catalog, public")
             .await?;
-        let path = in_transaction(&mut connection, false, None, async |transaction| {
-            Ok(transaction
-                .inner
-                .fetch_one("SHOW search_path")
-                .await?
-                .try_get::<String, _>(0)?)
-        })
-        .await?;
-        assert_eq!(path, "pg_catalog, public");
+        let mut session = Session::new(Checkout { connection, schema }, named);
+        let (idle, path) = session
+            .read_unqualified(async |db| {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "Read the effective settings on the session under test"
+                )]
+                let (pid, path): (i32, String) =
+                    sqlx::query_as("SELECT pg_backend_pid(), current_setting('search_path')")
+                        .fetch_one(db)
+                        .await?;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "Observe the session while its query is still checked out"
+                )]
+                let idle: bool = sqlx::query_scalar(
+                    "SELECT xact_start IS NULL FROM pg_stat_activity WHERE pid = $1",
+                )
+                .bind(pid)
+                .fetch_one(&pool)
+                .await?;
+                Ok((idle, path))
+            })
+            .await?;
+        assert_eq!(idle, autocommit);
+        assert_eq!(path, expected_path);
         Ok(())
     }
 
