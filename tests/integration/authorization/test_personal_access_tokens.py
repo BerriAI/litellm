@@ -328,78 +328,26 @@ def test_a_token_request_is_held_to_the_rate_limit_of_the_customer_it_names(gate
         assert _chat_for_customer(gateway, model, token.secret, None).status_code == 200
 
 
-GATEWAY_MCP: Final[dict[str, JsonValue]] = {
-    "type": "mcp",
-    "server_label": "litellm",
-    "server_url": "litellm_proxy",
-    "require_approval": "never",
-}
-FUNCTION_TOOL: Final[dict[str, JsonValue]] = {
-    "type": "function",
-    "function": {"name": "look_up", "description": "Looks a word up", "parameters": {"type": "object"}},
-}
-
-
-def _asking_the_gateway_for_mcp_tools(model: str) -> tuple[tuple[str, dict[str, JsonValue]], ...]:
-    turn: Final[list[JsonValue]] = [{"role": "user", "content": f"gateway tools {uuid.uuid4().hex}"}]
-    return (
-        ("/v1/responses", {"model": model, "input": turn, "tools": [GATEWAY_MCP]}),
-        ("/v1/chat/completions", {"model": model, "messages": turn, "tools": [GATEWAY_MCP]}),
-        (
-            "/v1/responses",
-            {"model": model, "input": [{"type": "additional_tools", "tools": [GATEWAY_MCP]}, *turn]},
-        ),
-        (
-            "/v1/messages",
-            {
-                "model": model,
-                "max_tokens": 16,
-                "messages": turn,
-                "mcp_servers": [{"type": "url", "url": "litellm_proxy", "name": "litellm"}],
-            },
-        ),
-    )
-
-
-def test_a_token_cannot_have_the_gateway_run_mcp_tools_and_keeps_the_tools_its_provider_runs(gateway: Gateway) -> None:
-    denial: Final = "Personal access tokens cannot have the gateway run MCP tools"
+def test_a_token_request_hands_the_model_the_function_tool_it_names(gateway: Gateway) -> None:
+    function_tool: Final[dict[str, JsonValue]] = {
+        "type": "function",
+        "function": {"name": "look_up", "description": "Looks a word up", "parameters": {"type": "object"}},
+    }
     with gateway.scenario() as scenario:
         model: Final = scenario.model()
-        owner: Final = scenario.user(user_role="internal_user")
-        key: Final = scenario.key(user_id=owner)
-        token: Final = _mint(gateway, scenario, key, scopes=(INFERENCE,))
+        token: Final = _mint(
+            gateway, scenario, scenario.key(user_id=scenario.user(user_role="internal_user")), scopes=(INFERENCE,)
+        )
         _forget_upstream_requests(gateway)
-        by_the_token: Final = tuple(
-            gateway.request("POST", path, body, key=token.secret)
-            for path, body in _asking_the_gateway_for_mcp_tools(model)
-        )
-        assert [(response.status_code, denial in response.text) for response in by_the_token] == [
-            (403, True),
-            (403, True),
-            (403, True),
-            (403, True),
-        ], [response.text for response in by_the_token]
-        _assert_denied(by_the_token[1], denial)
-        assert _upstream_requests(gateway) == []
-
-        by_the_key: Final = tuple(
-            gateway.request("POST", path, body, key=key) for path, body in _asking_the_gateway_for_mcp_tools(model)
-        )
-        assert [(response.status_code == 403, denial in response.text) for response in by_the_key] == [
-            (False, False),
-            (False, False),
-            (False, False),
-            (False, False),
-        ], [response.text for response in by_the_key]
-        assert _upstream_requests(gateway) != [], [response.text for response in by_the_key]
-
-        with_a_function_tool: Final = gateway.request(
+        response: Final = gateway.request(
             "POST",
             "/v1/chat/completions",
-            {"model": model, "messages": [{"role": "user", "content": "a function tool"}], "tools": [FUNCTION_TOOL]},
+            {"model": model, "messages": [{"role": "user", "content": "a function tool"}], "tools": [function_tool]},
             key=token.secret,
         )
-        assert with_a_function_tool.status_code == 200, with_a_function_tool.text
+        assert response.status_code == 200, response.text
+        (served,) = _upstream_requests(gateway)
+        assert object_value(object_value(served)["body"])["tools"] == [function_tool], served
 
 
 def test_a_token_is_refused_every_route_outside_its_three_operations(gateway: Gateway) -> None:

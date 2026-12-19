@@ -22,9 +22,7 @@ _USAGE_ROUTES: Final = frozenset(("/user/daily/activity",))
 
 @dataclass(frozen=True, slots=True)
 class Inference:
-    """`gateway_mcp_tools` is set when the request asks the gateway itself to run MCP tools as the caller."""
-
-    gateway_mcp_tools: bool
+    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,9 +54,9 @@ class Denied:
 Operation: TypeAlias = Inference | ModelsRead | UsageRead | Unsupported
 
 
-def operation_for(method: str, route: str, query: Mapping[str, str], *, gateway_mcp_tools: bool) -> Operation:
+def operation_for(method: str, route: str, query: Mapping[str, str]) -> Operation:
     if method == "POST" and RouteChecks.check_route_access(route, _INFERENCE_ROUTES):
-        return Inference(gateway_mcp_tools=gateway_mcp_tools)
+        return Inference()
     if method == "GET" and RouteChecks.check_route_access(route, _MODELS_ROUTES):
         return ModelsRead()
     if method == "GET" and RouteChecks.check_route_access(route, _USAGE_ROUTES):
@@ -75,11 +73,8 @@ def _granted(authenticated: Authenticated, action: GrantAction, user_id: str) ->
 
 def authorize(authenticated: Authenticated, operation: Operation) -> Allowed | Denied:
     match operation:
-        case Inference(gateway_mcp_tools=gateway_mcp_tools):
-            granted: Final = _granted(authenticated, GrantAction.INFERENCE_INVOKE, authenticated.user_id)
-            if isinstance(granted, Allowed) and gateway_mcp_tools:
-                return Denied(reason="Personal access tokens cannot have the gateway run MCP tools")
-            return granted
+        case Inference():
+            return _granted(authenticated, GrantAction.INFERENCE_INVOKE, authenticated.user_id)
         case ModelsRead():
             return _granted(authenticated, GrantAction.MODELS_READ, authenticated.user_id)
         case UsageRead(user_id=user_id):

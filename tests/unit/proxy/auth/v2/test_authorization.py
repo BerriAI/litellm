@@ -76,16 +76,13 @@ def _authenticated(grants: JsonValue) -> Authenticated:
         "/v1/messages/count_tokens",
     ],
 )
-@pytest.mark.parametrize("gateway_mcp_tools", [False, True])
-def test_a_post_to_an_inference_route_is_inference(route: str, gateway_mcp_tools: bool) -> None:
-    assert operation_for("POST", route, {}, gateway_mcp_tools=gateway_mcp_tools) == Inference(
-        gateway_mcp_tools=gateway_mcp_tools
-    )
+def test_a_post_to_an_inference_route_is_inference(route: str) -> None:
+    assert operation_for("POST", route, {}) == Inference()
 
 
 @pytest.mark.parametrize("route", ["/models", "/v1/models", "/models/gpt-6", "/v1/models/gpt-6"])
 def test_a_get_of_the_model_list_or_one_model_is_a_models_read(route: str) -> None:
-    assert operation_for("GET", route, {}, gateway_mcp_tools=False) == ModelsRead()
+    assert operation_for("GET", route, {}) == ModelsRead()
 
 
 @pytest.mark.parametrize(
@@ -96,7 +93,7 @@ def test_a_get_of_the_model_list_or_one_model_is_a_models_read(route: str) -> No
 def test_a_get_of_daily_activity_is_a_usage_read_of_the_user_the_query_names(
     query: Mapping[str, str], user_id: str | None
 ) -> None:
-    assert operation_for("GET", "/user/daily/activity", query, gateway_mcp_tools=False) == UsageRead(user_id=user_id)
+    assert operation_for("GET", "/user/daily/activity", query) == UsageRead(user_id=user_id)
 
 
 @pytest.mark.parametrize(
@@ -142,16 +139,12 @@ def test_a_get_of_daily_activity_is_a_usage_read_of_the_user_the_query_names(
     ],
 )
 def test_every_other_method_and_route_is_unsupported(method: str, route: str) -> None:
-    assert operation_for(method, route, {}, gateway_mcp_tools=False) == Unsupported(method=method, route=route)
+    assert operation_for(method, route, {}) == Unsupported(method=method, route=route)
 
 
 @pytest.mark.parametrize(
     ("operation", "action"),
-    [
-        (Inference(gateway_mcp_tools=False), "inference.invoke"),
-        (ModelsRead(), "models.read"),
-        (UsageRead(user_id=None), "usage.read"),
-    ],
+    [(Inference(), "inference.invoke"), (ModelsRead(), "models.read"), (UsageRead(user_id=None), "usage.read")],
     ids=["inference", "models_read", "usage_read"],
 )
 def test_an_operation_needs_exactly_its_own_grant(operation: Operation, action: str) -> None:
@@ -164,7 +157,7 @@ def test_an_operation_needs_exactly_its_own_grant(operation: Operation, action: 
 
 def test_a_grant_on_another_user_grants_the_owner_nothing() -> None:
     borrowed: Final = _authenticated(_grants("somebody", *ALL_ACTIONS))
-    assert authorize(borrowed, Inference(gateway_mcp_tools=False)) == Denied(
+    assert authorize(borrowed, Inference()) == Denied(
         reason="This personal access token is not granted inference.invoke"
     )
     assert authorize(borrowed, ModelsRead()) == Denied(reason="This personal access token is not granted models.read")
@@ -188,13 +181,3 @@ def test_an_unsupported_route_is_denied_whatever_the_token_is_granted() -> None:
     assert authorize(
         _authenticated(_grants("owner", *ALL_ACTIONS)), Unsupported(method="GET", route="/key/info")
     ) == Denied(reason="Personal access tokens cannot call GET /key/info")
-
-
-def test_inference_that_has_the_gateway_run_mcp_tools_is_denied_whatever_the_token_is_granted() -> None:
-    asks_the_gateway: Final = Inference(gateway_mcp_tools=True)
-    assert authorize(_authenticated(_grants("owner", *ALL_ACTIONS)), asks_the_gateway) == Denied(
-        reason="Personal access tokens cannot have the gateway run MCP tools"
-    )
-    assert authorize(_authenticated(_grants("owner", "models.read")), asks_the_gateway) == Denied(
-        reason="This personal access token is not granted inference.invoke"
-    )

@@ -1,4 +1,3 @@
-from collections.abc import Iterator, Mapping
 from datetime import datetime, timezone
 from functools import partial
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeAlias
@@ -11,8 +10,6 @@ from typing_extensions import assert_never
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, SpecialMCPServerNames
@@ -39,7 +36,6 @@ from litellm.repositories.personal_access_token_repository import (
     PersonalAccessTokenRepository,
     PersonalAccessTokenRow,
 )
-from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
@@ -64,7 +60,6 @@ _ABSENT: Final = "absent"
 _CACHED: Final[TypeAdapter[PersonalAccessTokenRow | Literal["absent"] | None]] = TypeAdapter(
     PersonalAccessTokenRow | Literal["absent"] | None
 )
-_ITEMS: Final = TypeAdapter(tuple[object, ...])
 
 
 def cache_key(token_hash: str) -> str:
@@ -167,39 +162,6 @@ def raise_public(refusal: Refusal) -> NoReturn:
             assert_never(refusal)
 
 
-def _items(value: object) -> tuple[object, ...]:
-    return _ITEMS.validate_python(value) if isinstance(value, list) else ()
-
-
-def _mcp_tools_in(value: object, depth: int = 0) -> Iterator[Mapping[str, object]]:
-    """Every object shaped like an MCP tool, wherever the request body holds it. The gateway takes tools from more
-    places than `tools`, such as Responses input items and tool namespaces, so no place is trusted to hold none."""
-    fields: Final = as_str_mapping(value)
-    if fields is not None and fields.get("type") == "mcp":
-        yield fields
-    if depth < DEFAULT_MAX_RECURSE_DEPTH:
-        for nested in _items(value) if fields is None else fields.values():
-            yield from _mcp_tools_in(nested, depth + 1)
-
-
-def _anthropic_mcp_servers_as_tools(body: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
-    """The MCP tool the Responses adapter of `/v1/messages` makes of each `mcp_servers` entry."""
-    for server in map(as_str_mapping, _items(body.get("mcp_servers"))):
-        if server is not None:
-            yield {"type": "mcp", "server_url": server.get("url")}
-
-
-async def _gateway_runs_mcp_tools(body: Mapping[str, object]) -> bool:
-    named: Final = (*_mcp_tools_in(body), *_anthropic_mcp_servers_as_tools(body))
-    if not may_name_litellm_mcp_gateway(named):
-        return False
-    from litellm.responses.mcp.litellm_proxy_mcp_handler import (  # noqa: PLC0415  # the MCP package imports the auth stack
-        LiteLLM_Proxy_MCP_Handler,
-    )
-
-    return any(await LiteLLM_Proxy_MCP_Handler.routes_through_gateway(named))
-
-
 async def _end_user(host: "PythonAuthHost") -> EndUserRow:
     http: Final = host.call()
     named: Final = get_end_user_id_from_request_body(http.request_data, safe_get_request_headers(http.request))
@@ -219,9 +181,9 @@ async def _admit(authenticated: Authenticated, owner: LiteLLM_UserTable, host: "
 
 
 def _no_gateway_mcp() -> LiteLLM_ObjectPermissionTable:
-    """The MCP layer's own opt-out, which it reads from the caller before every other grant. The body check only
-    sees MCP tools the request names, and the gateway also takes them from stored prompts, deployment defaults and
-    guardrails, so the caller itself holds no MCP server. Every other grant on it stays unset."""
+    """The MCP layer's own opt-out, which it reads from the caller before every other grant, so whatever names an
+    MCP tool (the request, a stored prompt, a deployment default, a guardrail) reaches no gateway MCP server and no
+    built-in artifact tool. Every other grant on it stays unset."""
     return LiteLLM_ObjectPermissionTable(
         object_permission_id="personal-access-token", mcp_servers=[SpecialMCPServerNames.no_mcp_servers.value]
     )
@@ -278,13 +240,7 @@ async def authenticate_request(secret: str, request: Request, host: "PythonAuthH
         case NotFound():
             return None
         case Authenticated():
-            operation: Final = operation_for(
-                request.method,
-                host.route,
-                request.query_params,
-                gateway_mcp_tools=await _gateway_runs_mcp_tools(host.call().request_data),
-            )
-            decision: Final = authorize(outcome, operation)
+            decision: Final = authorize(outcome, operation_for(request.method, host.route, request.query_params))
             if isinstance(decision, Denied):
                 raise_public(decision)
             owner: Final = await _owner(host, outcome.user_id)
