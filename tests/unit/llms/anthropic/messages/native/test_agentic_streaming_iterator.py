@@ -6,6 +6,7 @@ import asyncio
 import functools
 import json
 import selectors
+from collections.abc import Mapping
 from typing import Any, AsyncGenerator, Callable, Coroutine, Dict, Final, List, Optional, ParamSpec, Tuple, TypeVar
 from unittest.mock import AsyncMock, MagicMock
 
@@ -425,7 +426,7 @@ def _follow_up_stream() -> List[bytes]:
     ]
 
 
-def _thinking_delta(delta: dict) -> bytes:
+def _thinking_delta(delta: Mapping[str, str]) -> bytes:
     return _sse_event("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": delta})
 
 
@@ -1271,10 +1272,10 @@ class TestAgenticStreamingIteratorHoldBack:
         release_hooks.set()
         assert await _drain_without_pings(iterator) == chunks[LIVE_TEXT_FRAMES:]
 
-    @pytest.mark.asyncio
+    @_on_virtual_clock
     async def test_a_usage_only_message_delta_does_not_hold_back_the_deltas_that_follow_it(self):
-        upstream = GatedStream(_THINKING_WITH_A_USAGE_UPDATE, _SERVER_TOOL_USE_ENDING)
-        iterator = _build_hold_back_iterator(upstream, _hooks_returning(None))
+        upstream: Final = GatedStream(_THINKING_WITH_A_USAGE_UPDATE, _SERVER_TOOL_USE_ENDING)
+        iterator: Final = _build_hold_back_iterator(upstream, _hooks_returning(None))
 
         assert await _read_until_ping(iterator) == _THINKING_WITH_A_USAGE_UPDATE
 
@@ -1283,12 +1284,12 @@ class TestAgenticStreamingIteratorHoldBack:
 
     @pytest.mark.asyncio
     async def test_a_follow_up_after_a_usage_only_message_delta_leaves_no_live_block_open(self):
-        iterator = _build_hold_back_iterator(
+        iterator: Final = _build_hold_back_iterator(
             MockAsyncStream([*_THINKING_WITH_A_USAGE_UPDATE, *_SERVER_TOOL_USE_ENDING]),
             _hooks_returning(MockAsyncStream(_follow_up_stream())),
         )
 
-        events = _wire_events(await _drain_without_pings(iterator))
+        events: Final = _wire_events(await _drain_without_pings(iterator))
 
         assert _block_starts(events) == [(0, "thinking"), (1, "text")]
         assert [data["index"] for event, data in events if event == "content_block_stop"] == [0, 1]
@@ -1498,9 +1499,7 @@ class TestAgenticStreamingIteratorHoldBack:
         follow_up = _follow_up_stream()
         stalled = GatedStream(follow_up[:2], follow_up[2:])
         chunks = _text_then_tool_use_stream()
-        iterator = _build_hold_back_iterator(
-            MockAsyncStream(chunks), _hooks_returning(stalled)
-        )
+        iterator = _build_hold_back_iterator(MockAsyncStream(chunks), _hooks_returning(stalled))
 
         before_stall = await _read_until_ping(iterator)
         stalled.gate.set()
@@ -1549,9 +1548,7 @@ class TestAgenticStreamingIteratorHoldBack:
     async def test_closing_during_the_follow_up_closes_it(self, follow_up_frame_pending):
         follow_up_frames = _follow_up_stream()
         follow_up = GatedStream(follow_up_frames[:2], follow_up_frames[2:])
-        iterator = _build_hold_back_iterator(
-            MockAsyncStream(_text_then_tool_use_stream()), _hooks_returning(follow_up)
-        )
+        iterator = _build_hold_back_iterator(MockAsyncStream(_text_then_tool_use_stream()), _hooks_returning(follow_up))
 
         if follow_up_frame_pending:
             await _read_until_ping(iterator)
@@ -1575,9 +1572,7 @@ class TestAgenticStreamingIteratorHoldBack:
                 hooks_cancelled.set()
                 raise
 
-        iterator = _build_hold_back_iterator(
-            MockAsyncStream(_text_then_tool_use_stream()), _hooks_running(hooks)
-        )
+        iterator = _build_hold_back_iterator(MockAsyncStream(_text_then_tool_use_stream()), _hooks_running(hooks))
 
         while not hooks_started.is_set():
             await iterator.__anext__()
