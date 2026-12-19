@@ -1,3 +1,4 @@
+import asyncio
 import json
 import queue
 import threading
@@ -189,6 +190,40 @@ async def test_router_does_not_retry_a_by_id_operation_the_deployment_cannot_ser
     assert "is not supported for azure_ai" in str(exc_info.value)
     assert provider_lookup.call_count == 1, "a refusal that can never succeed must not be retried"
     assert calls == ()
+
+
+@pytest.mark.asyncio
+async def test_router_moves_compact_calls_to_the_deployment_in_the_group_that_can_serve_them() -> None:
+    compacted: Final = {"id": "resp_compacted", "object": "response.compaction", "created_at": 1, "output": []}
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "mixed",
+                "litellm_params": {
+                    "model": "azure_ai/claude-sonnet-4-6",
+                    "api_base": "https://example-resource.services.ai.azure.com",
+                    "api_key": "test-key",
+                },
+            },
+            {
+                "model_name": "mixed",
+                "litellm_params": {"model": "openai/gpt-5-mini", "api_key": "test-key"},
+            },
+        ],
+        num_retries=2,
+    )
+
+    with respx.mock() as mock_router:
+        compact_route: Final = mock_router.post("https://api.openai.com/v1/responses/compact").mock(
+            return_value=httpx.Response(200, json=compacted)
+        )
+        responses: Final = await asyncio.gather(
+            *(router.acompact_responses(input="hello", model="mixed") for _ in range(10))
+        )
+        upstream_calls: Final = compact_route.call_count
+
+    assert [response.object for response in responses] == ["response.compaction"] * 10
+    assert upstream_calls == 10, "every call must land on the deployment that serves compact, whichever is picked first"
 
 
 @pytest.mark.parametrize(

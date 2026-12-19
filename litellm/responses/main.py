@@ -978,7 +978,7 @@ _PROVIDERS_WITHOUT_STORED_INPUT_ITEMS: Final = frozenset(
 
 def _raise_unsupported_responses_operation(operation: str, custom_llm_provider: str, model: str | None) -> NoReturn:
     message: Final = f"{operation} is not supported for {custom_llm_provider}"
-    raise litellm.BadRequestError(
+    raise litellm.UnsupportedEndpointError(
         message=message,
         model=model,
         llm_provider=custom_llm_provider,
