@@ -7,7 +7,7 @@ export type OktaAgentIdentity = components["schemas"]["OktaIdentityConfig"] & {
   workload_principal_id?: string | null;
 };
 export type AgentIdentity = EntraAgentIdentity | OktaAgentIdentity;
-type AgentIdentityState = Pick<
+export type AgentIdentityState = Pick<
   components["schemas"]["AgentResponse"],
   "identity" | "enabled" | "execution_mode" | "agent_card_params"
 >;
@@ -67,8 +67,26 @@ const entraFormFields = (identity: EntraAgentIdentity | null): AgentFormValues =
 const identityFormFields = (identity: AgentIdentity | null): AgentFormValues =>
   identity?.provider === "okta" ? oktaFormFields(identity) : entraFormFields(identity);
 
+const activeAgentIdentity = (agent?: Partial<AgentIdentityState> | null): AgentIdentity | null =>
+  agent?.identity?.active === false ? null : readAgentIdentity(agent?.identity);
+
+export const isAllowedOktaIssuerForMode = (
+  issuer: unknown,
+  values: AgentFormValues,
+  existing?: Partial<AgentIdentityState> | null,
+): boolean => {
+  const mode = values.execution_mode ?? "autonomous";
+  if (mode === "delegated") return true;
+  const normalized = trimmed(issuer);
+  if (normalized.includes("/oauth2/")) return true;
+  const saved = activeAgentIdentity(existing);
+  if (saved?.provider !== "okta") return false;
+  const sameBinding = saved.issuer === normalized && saved.client_id === trimmed(values.identity_okta_client_id);
+  return sameBinding && (existing?.execution_mode ?? "autonomous") === mode;
+};
+
 export const parseIdentityForForm = (agent?: Partial<AgentIdentityState> | null): AgentFormValues => {
-  const identity = agent?.identity?.active === false ? null : readAgentIdentity(agent?.identity);
+  const identity = activeAgentIdentity(agent);
   return {
     ...identityFormFields(identity),
     execution_mode: agent?.execution_mode ?? "autonomous",
