@@ -373,6 +373,22 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "discovery": {
+      "source": "来源",
+      "all": "所有来源",
+      "status": "状态",
+      "listed": "已列出",
+      "missing": "不再列出",
+      "refresh": "刷新",
+      "agent": "智能体",
+      "registration": "LiteLLM 注册",
+      "unavailable": "发现服务不可用，请刷新重试。",
+      "revoked": "无法访问",
+      "loading": "正在加载清单",
+      "empty": "此视图中没有智能体",
+      "missingCoverage": "最新结果中有 {{count}} 个智能体不再列出（{{total}} 个来源中的 {{covered}} 个）",
+      "coverage": "最新结果中有 {{count}} 个智能体（{{total}} 个来源中的 {{covered}} 个）"
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "无",
