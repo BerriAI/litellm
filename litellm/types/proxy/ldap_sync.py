@@ -19,7 +19,7 @@ class LDAPSyncSettings(BaseModel):
     member_lookup_attribute: str = "uid"
     user_match_attribute: str = "mail"
     litellm_match_field: Literal["user_email", "user_id", "sso_user_id"] = "user_email"
-    # At least 5 minutes so the job lock (interval - 1s) outlasts the time budget plus one roster transaction.
+    # At least 5 minutes so the job lock (interval - 1s), renewed every third of it during a run, fits a team write.
     interval_minutes: float = Field(default=30, ge=5, allow_inf_nan=False)
     dry_run: bool = False
     allow_empty_groups: bool = False
@@ -28,6 +28,10 @@ class LDAPSyncSettings(BaseModel):
     ca_cert_path: str | None = None
     start_tls: bool = False
     timeout_seconds: int = Field(default=30, ge=1, le=120)
+    provision_users: bool = False
+    user_id_attribute: str | None = None
+    user_email_attribute: str | None = None
+    provision_filter: str | None = None
 
     @field_validator("server_url")
     @classmethod
@@ -55,6 +59,11 @@ class LDAPSyncSettings(BaseModel):
             raise ValueError("LDAP attributes must be plain attribute names")
         return value
 
+    @field_validator("user_id_attribute", "user_email_attribute")
+    @classmethod
+    def validate_optional_attribute(cls, value: str | None) -> str | None:
+        return None if value is None else cls.validate_attribute(value)
+
     @model_validator(mode="after")
     def validate_bind(self) -> Self:
         if self.enabled and not all(
@@ -68,4 +77,22 @@ class LDAPSyncSettings(BaseModel):
         requires_tls: Final = self.enabled or bool(self.bind_dn)
         if requires_tls and urlsplit(self.server_url).scheme == "ldap" and not self.start_tls:
             raise ValueError("LDAP sync and service-account binds require TLS: use ldaps:// or start_tls: true")
+        return self
+
+    @model_validator(mode="after")
+    def validate_provisioning(self) -> Self:
+        if not self.provision_users:
+            if (self.user_id_attribute, self.user_email_attribute, self.provision_filter) != (None, None, None):
+                raise ValueError("user_id_attribute, user_email_attribute and provision_filter require provision_users")
+            return self
+        if self.litellm_match_field != "user_id" and self.user_id_attribute is None:
+            raise ValueError("provision_users requires user_id_attribute unless litellm_match_field is user_id")
+        mapped: Final = {"user_id": self.user_id_attribute, "user_email": self.user_email_attribute}.get(
+            self.litellm_match_field
+        )
+        if mapped is not None and mapped.lower() != self.user_match_attribute.lower():
+            raise ValueError(
+                f"provision_users fills {self.litellm_match_field} from user_match_attribute, "
+                f"so {self.litellm_match_field}_attribute must be unset or equal to it"
+            )
         return self

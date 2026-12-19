@@ -11,6 +11,7 @@ from litellm.caching.redis_cache import RedisCache, log_redis_failure
 from litellm.constants import DEFAULT_CRON_JOB_LOCK_TTL_SECONDS
 from litellm.litellm_core_utils.core_helpers import has_attributes, int_of
 from litellm.proxy.db.db_transaction_queue.base_update_queue import service_logger_obj
+from litellm.redis.lock_scripts import EXTEND_IF_OWNER
 from litellm.types.services import ServiceTypes
 
 POD_LOCK_TARGET: Final = "pod_lock"
@@ -46,6 +47,7 @@ end
         self.pod_id = str(uuid.uuid4())
         self.redis_cache = redis_cache
         self._release_lock_script: Callable[..., Awaitable[object]] | None = None
+        self._extend_lock_script: Callable[..., Awaitable[object]] | None = None
 
     @staticmethod
     def get_redis_lock_key(cronjob_id: str) -> str:
@@ -165,6 +167,23 @@ end
                 )
         except Exception as e:
             log_redis_failure(verbose_proxy_logger, logging.ERROR, f"Error releasing Redis lock for {cronjob_id}", e)
+
+    @with_service_target(POD_LOCK_TARGET)
+    async def extend_lock(self, cronjob_id: str, ttl: int) -> bool:
+        redis_cache: Final = self.redis_cache
+        if redis_cache is None:
+            return False
+        try:
+            if self._extend_lock_script is None:
+                self._extend_lock_script = redis_cache.async_register_script(EXTEND_IF_OWNER)
+            extended: Final = await self._extend_lock_script(
+                keys=[PodLockManager.get_redis_lock_key(cronjob_id)], args=[json.dumps(self.pod_id), ttl * 1000]
+            )
+        except Exception as e:  # noqa: BLE001  # any Redis failure while renewing must read as a lost lock
+            self._extend_lock_script = None
+            log_redis_failure(verbose_proxy_logger, logging.ERROR, f"Error extending Redis lock for {cronjob_id}", e)
+            return False
+        return int_of(extended or 0) == 1
 
     @with_service_target(POD_LOCK_TARGET)
     async def _compare_and_delete_lock(self, lock_key: str) -> int:

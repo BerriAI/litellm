@@ -24,13 +24,11 @@ from litellm._logging import verbose_logger
 from litellm.proxy.mcp_server.outbound_credentials.redis_refresh_coordinator import (
     LockAcquisition,
 )
+from litellm.redis.lock_scripts import EXTEND_IF_OWNER
 
 # Delete the key only if it still holds this caller's token, so a holder whose lock already expired
 # (PX) and was re-acquired by another worker cannot delete the new holder's lock.
 _RELEASE_IF_OWNER = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
-_EXTEND_IF_OWNER: Final = (
-    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end"
-)
 
 
 class RedisCommands(Protocol):
@@ -64,7 +62,7 @@ class RedisDistributedLock:
     async def extend(self, key: str, token: str, ttl_seconds: float) -> bool:
         try:
             result: Final = await self.client.eval(
-                _EXTEND_IF_OWNER,
+                EXTEND_IF_OWNER,
                 1,
                 self.namespace_key(key),
                 token,
