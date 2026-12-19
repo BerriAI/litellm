@@ -894,7 +894,9 @@ async fn safeguards_forward_a_newer_dangerous_tool_use_beta_alone(
 
     assert_eq!(
         sent_betas(&only_request(&upstream).await),
-        BetaSet::from_iter([AnthropicBeta::Other("dangerous-tool-use-2099-01-01".to_string())])
+        BetaSet::from_iter([AnthropicBeta::Other(
+            "dangerous-tool-use-2099-01-01".to_string()
+        )])
     );
 }
 

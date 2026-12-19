@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Final
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -34,7 +35,7 @@ from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_trans
     AmazonAnthropicClaudeMessagesConfig,
 )
 from litellm.llms.bedrock.messages.mantle_transformation import AmazonMantleMessagesConfig
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 
 REASONING_BODY_ADAPTER: Final = TypeAdapter(dict[str, object])
 
@@ -3799,3 +3800,53 @@ async def test_bedrock_chat_fallback_to_anthropic_sends_the_tool_bedrock_cleaned
 
     (body,) = upstream.anthropic_bodies
     assert body["tools"] == [{"name": "get_weather", "input_schema": schema, **sent_extras}]
+
+
+@pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
+@pytest.mark.parametrize(
+    ("model", "header_name", "sent_header", "body_betas"),
+    [
+        pytest.param(
+            "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "anthropic-beta",
+            None,
+            ["context-1m-2025-08-07"],
+            id="invoke",
+        ),
+        pytest.param(
+            "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "Anthropic-Beta",
+            None,
+            ["context-1m-2025-08-07"],
+            id="invoke-capitalized-header",
+        ),
+        pytest.param(
+            "bedrock/mantle/anthropic.claude-scripted-9",
+            "anthropic-beta",
+            "context-1m-2025-08-07,dangerous-tool-use-2099-01-01",
+            None,
+            id="mantle",
+        ),
+    ],
+)
+async def test_bedrock_messages_sends_the_callers_betas_where_the_route_reads_them(
+    model: str,
+    header_name: str,
+    sent_header: str | None,
+    body_betas: list[str] | None,
+) -> None:
+    respond: Final = MagicMock(return_value=httpx.Response(200, json=_ANTHROPIC_MESSAGE))
+
+    await litellm.anthropic_messages(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=16,
+        extra_headers={header_name: "context-1m-2025-08-07,dangerous-tool-use-2099-01-01"},
+        api_key="test-bedrock-bearer",
+        aws_region_name="us-east-1",
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(respond)),
+    )
+
+    (sent,) = respond.call_args.args
+    assert sent.headers.get("anthropic-beta") == sent_header
+    assert json.loads(sent.content).get("anthropic_beta") == body_betas

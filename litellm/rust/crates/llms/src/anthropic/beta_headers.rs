@@ -103,7 +103,11 @@ impl BetaHeadersConfig {
         })
     }
 
-    fn listed(&self, beta: &AnthropicBeta, provider: BetaProvider) -> Option<Option<AnthropicBeta>> {
+    fn listed(
+        &self,
+        beta: &AnthropicBeta,
+        provider: BetaProvider,
+    ) -> Option<Option<AnthropicBeta>> {
         let canonical = self
             .column("provider_aliases")
             .and_then(|aliases| aliases.get(provider.as_ref()).cloned().flatten())

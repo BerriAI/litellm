@@ -753,7 +753,9 @@ mod tests {
             forwarded.then(|| "dangerous-tool-use-2099-01-01".to_string())
         );
         assert_eq!(
-            AnthropicBeta::DangerousToolUse20260903.on(provider).is_some(),
+            AnthropicBeta::DangerousToolUse20260903
+                .on(provider)
+                .is_some(),
             forwarded
         );
     }
@@ -763,7 +765,10 @@ mod tests {
     #[case::newer(AnthropicBeta::Other("dangerous-tool-use-2099-01-01".into()), true)]
     #[case::unrelated(AnthropicBeta::Context1m20250807, false)]
     #[case::prefix_without_dash(AnthropicBeta::Other("dangerous-tool-use".into()), false)]
-    fn dangerous_tool_use_family_is_the_prefix(#[case] beta: AnthropicBeta, #[case] expected: bool) {
+    fn dangerous_tool_use_family_is_the_prefix(
+        #[case] beta: AnthropicBeta,
+        #[case] expected: bool,
+    ) {
         assert_eq!(beta.is_dangerous_tool_use(), expected);
     }
 

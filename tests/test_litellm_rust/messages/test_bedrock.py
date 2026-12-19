@@ -1789,3 +1789,31 @@ async def test_bedrock_without_safeguards_treats_every_dangerous_tool_use_beta_a
 
     assert await sent_betas(server, extra_headers={"anthropic-beta": client_beta}, **safeguards) == betas
     assert_served_natively(server)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_beta_headers")
+@pytest.mark.parametrize(
+    ("safeguards", "betas"),
+    (
+        pytest.param(
+            {"safeguards": _SAFEGUARDS},
+            ["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03", _NEWER_DANGEROUS_TOOL_USE],
+            id="with-safeguards",
+        ),
+        pytest.param({}, ["context-1m-2025-08-07"], id="without-safeguards"),
+    ),
+)
+@pytest.mark.parametrize("header_name", ("anthropic-beta", "Anthropic-Beta"))
+async def test_bedrock_invoke_sends_the_callers_betas_only_in_the_body(
+    server: RecordingServer, safeguards: Mapping[str, object], betas: list[str], header_name: str
+) -> None:
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+    client_beta: Final = f"{_NEWER_DANGEROUS_TOOL_USE},dangerous-tool-use-2026-09-03,context-1m-2025-08-07"
+
+    await _rust(server, extra_headers={header_name: client_beta}, **safeguards)
+
+    [sent] = server.requests
+    assert "anthropic-beta" not in sent.headers
+    assert _OBJECT.validate_python(sent.body)["anthropic_beta"] == betas
+    assert_served_natively(server)

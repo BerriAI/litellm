@@ -197,7 +197,8 @@ impl MessagesDialect for AnthropicMessagesConfig {
     }
 
     fn request_headers(&self, headers: Headers, request: &MessagesRequest) -> Headers {
-        let betas = provider_feature_betas(request, &existing_betas(&headers), BetaProvider::Anthropic);
+        let betas =
+            provider_feature_betas(request, &existing_betas(&headers), BetaProvider::Anthropic);
         merge_beta_headers(headers, betas)
     }
 

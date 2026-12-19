@@ -474,10 +474,10 @@ mod tests {
         bedrock::messages::invoke::transformation::BedrockInvokeMessagesConfig,
     };
 
-    fn sent(
+    fn sent_with_headers(
         params: Value,
         capabilities: MessagesModelCapabilities,
-        header: Option<&str>,
+        headers: Headers,
         drop_params: bool,
     ) -> (Value, Headers) {
         let mut request = json!({
@@ -494,13 +494,26 @@ mod tests {
             drops_unsupported_params: drop_params,
             ..MessagesTransformContext::new(capabilities, drop_params)
         };
-        let headers = header
-            .map(|value| vec![("anthropic-beta".to_string(), value.to_string())])
-            .unwrap_or_default();
         let (request, headers) = BedrockInvokeMessagesConfig
             .finalize_request(request, headers, &context)
             .unwrap();
         (serde_json::to_value(request).unwrap(), headers)
+    }
+
+    fn sent(
+        params: Value,
+        capabilities: MessagesModelCapabilities,
+        header: Option<&str>,
+        drop_params: bool,
+    ) -> (Value, Headers) {
+        let headers = header
+            .map(|value| vec![("anthropic-beta".to_string(), value.to_string())])
+            .unwrap_or_default();
+        sent_with_headers(params, capabilities, headers, drop_params)
+    }
+
+    fn beta_header(headers: &Headers) -> Option<&str> {
+        header_value(headers, BETA_HEADER)
     }
 
     fn betas(
@@ -618,12 +631,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::flagged(true, json!(["per-turn-control-2026-07-01"]), Some("per-turn-control-2026-07-01"))]
-    #[case::not_flagged(false, Value::Null, None)]
+    #[case::flagged(true, json!(["per-turn-control-2026-07-01"]))]
+    #[case::not_flagged(false, Value::Null)]
     fn per_turn_control_is_kept_only_where_the_model_flags_it(
         #[case] supports_per_turn_control: bool,
         #[case] expected: Value,
-        #[case] header: Option<&str>,
     ) {
         let (body, headers) = sent(
             json!({}),
@@ -638,13 +650,34 @@ mod tests {
             body.get("anthropic_beta").cloned().unwrap_or(Value::Null),
             expected
         );
-        assert_eq!(
-            headers
-                .iter()
-                .find(|(name, _)| name == "anthropic-beta")
-                .map(|(_, value)| value.as_str()),
-            header
+        assert_eq!(beta_header(&headers), None);
+    }
+
+    #[rstest]
+    #[case::with_safeguards(
+        json!({"safeguards": {"mode": "block"}}),
+        "anthropic-beta",
+        json!(["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03", "dangerous-tool-use-2099-01-01"])
+    )]
+    #[case::without_safeguards(json!({}), "anthropic-beta", json!(["context-1m-2025-08-07"]))]
+    #[case::capitalized_header(json!({}), "Anthropic-Beta", json!(["context-1m-2025-08-07"]))]
+    fn the_callers_betas_travel_only_in_the_body(
+        #[case] params: Value,
+        #[case] name: &str,
+        #[case] expected: Value,
+    ) {
+        let (body, headers) = sent_with_headers(
+            params,
+            MessagesModelCapabilities::default(),
+            vec![(
+                name.to_string(),
+                "dangerous-tool-use-2099-01-01,dangerous-tool-use-2026-09-03,context-1m-2025-08-07"
+                    .to_string(),
+            )],
+            false,
         );
+        assert_eq!(body["anthropic_beta"], expected);
+        assert_eq!(beta_header(&headers), None);
     }
 
     #[rstest]

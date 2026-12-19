@@ -20,6 +20,7 @@ use litellm_auth_aws::{
     resolve_bedrock_region,
 };
 use litellm_llms_types::formats::messages::{MessagesOptionalParams, MessagesRequest};
+use litellm_llms_types::providers::anthropic::BETA_HEADER;
 use litellm_llms_types::providers::bedrock::split_bedrock_region_path;
 use litellm_llms_types::providers::bedrock::{INVOKE_PATH, INVOKE_STREAM_PATH};
 use litellm_router_types::LitellmParams;
@@ -222,6 +223,13 @@ pub(crate) fn invoke_headers(
     ))
 }
 
+fn without_beta_header(headers: Headers) -> Headers {
+    headers
+        .into_iter()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case(BETA_HEADER))
+        .collect()
+}
+
 fn without_native_output(context: &MessagesTransformContext) -> MessagesTransformContext {
     let mut fallback = *context;
     fallback.thinking.capabilities.bedrock.native_output = NativeOutputSupport {
@@ -376,19 +384,20 @@ impl MessagesDialect for BedrockInvokeMessagesConfig {
     }
 
     /// Python's `transform_anthropic_messages_request`, which picks the betas from the caller's
-    /// header and the request and sends them in the body.
+    /// header and the request and sends them only in the body, the one place InvokeModel reads them.
     fn finalize_request(
         &self,
         request: MessagesRequest,
         headers: Headers,
         context: &MessagesTransformContext,
     ) -> Result<(MessagesRequest, Headers), Error> {
-        request::transform_anthropic_messages_request(
+        let (request, headers) = request::transform_anthropic_messages_request(
             request,
             context,
             headers,
             &request::BEDROCK_INVOKE_REQUEST_SETTINGS,
-        )
+        )?;
+        Ok((request, without_beta_header(headers)))
     }
 
     fn wire_body(&self, body: Value) -> Value {

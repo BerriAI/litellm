@@ -2625,3 +2625,57 @@ def test_bedrock_invoke_claude_extra_body_answers_400_for_guarded_keys_without_d
 
     with pytest.raises(litellm.BadRequestError, match="extra_body can't set messages, model, system, tools"):
         _bedrock_invoke_claude_with_extra_body(_GUARDED_EXTRA_BODY, drop_params=False)
+
+
+def _text_reply(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-scripted",
+            "content": [{"type": "text", "text": "Hello"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        },
+    )
+
+
+@pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
+@pytest.mark.parametrize(
+    ("model", "sent_header", "body_betas"),
+    [
+        pytest.param(
+            "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            None,
+            ["context-1m-2025-08-07"],
+            id="invoke",
+        ),
+        pytest.param(
+            "bedrock/mantle/anthropic.claude-scripted-9",
+            "context-1m-2025-08-07,dangerous-tool-use-2099-01-01",
+            None,
+            id="mantle",
+        ),
+    ],
+)
+def test_bedrock_claude_chat_sends_the_callers_betas_where_the_route_reads_them(
+    model: str, sent_header: str | None, body_betas: list[str] | None
+) -> None:
+    respond: Final = MagicMock(wraps=_text_reply)
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        max_tokens=16,
+        extra_headers={"anthropic-beta": "context-1m-2025-08-07,dangerous-tool-use-2099-01-01"},
+        aws_access_key_id="AKIAEXAMPLE",
+        aws_secret_access_key="fake-secret",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+    )
+
+    (sent,) = respond.call_args.args
+    assert sent.headers.get("anthropic-beta") == sent_header
+    assert json.loads(sent.content).get("anthropic_beta") == body_betas

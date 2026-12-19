@@ -3,7 +3,7 @@ import json
 import time
 import urllib.parse
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
@@ -139,6 +139,8 @@ def bedrock_invoke_guardrail_headers(raw_guardrail_config: object) -> "dict[str,
 
 
 class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
+    SENDS_ANTHROPIC_BETA_HEADER: ClassVar[bool] = True
+
     def __init__(self, **kwargs):
         BaseConfig.__init__(self, **kwargs)
         BaseAWSLLM.__init__(self, **kwargs)
@@ -218,7 +220,11 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
     ) -> tuple[dict, bytes | None]:
         return self._sign_request(
             service_name="bedrock",
-            headers=headers,
+            headers=(
+                headers
+                if self.SENDS_ANTHROPIC_BETA_HEADER
+                else {name: value for name, value in headers.items() if name.lower() != "anthropic-beta"}
+            ),
             optional_params=optional_params,
             request_data=request_data,
             api_base=api_base,
