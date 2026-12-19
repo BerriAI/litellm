@@ -4983,6 +4983,8 @@ def test_fail_startup_on_invalid_guardrail_write_is_refused_when_the_yaml_leaves
         ("DELETE", "/v1/skills/skill-1"),
         ("POST", "/queue/chat/completions"),
         ("POST", "/cache/delete"),
+        ("POST", "/assemblyai/v2/transcript"),
+        ("POST", "/eu.assemblyai/v2/transcript"),
     ],
 )
 def test_a_form_labelled_json_body_auth_already_read_answers_a_415_naming_the_json_header(
@@ -5014,3 +5016,36 @@ def test_a_form_labelled_json_body_auth_already_read_answers_a_415_naming_the_js
         "param": "content-type",
         "code": "415",
     }
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/key/delete",
+        "/user/update",
+        "/customer/new",
+        "/end_user/new",
+        "/team/member_delete",
+        "/team/member_update",
+        "/project/new",
+        "/project/update",
+        "/credentials",
+    ],
+)
+def test_a_form_labelled_json_body_on_a_management_model_route_answers_the_422_naming_the_body(
+    path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    monkeypatch.setitem(litellm.proxy.proxy_server.app.dependency_overrides, user_api_key_auth, UserAPIKeyAuth)
+
+    client: Final = TestClient(litellm.proxy.proxy_server.app, raise_server_exceptions=False)
+    response: Final = client.post(
+        path, content=b'{"model": "m"}', headers={"content-type": "application/x-www-form-urlencoded"}
+    )
+
+    assert response.status_code == 422, response.text
+    assert [(error["type"], error["loc"]) for error in response.json()["detail"]] == [
+        ("model_attributes_type", ["body"])
+    ]

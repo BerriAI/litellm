@@ -1390,6 +1390,8 @@ class KeyRequest(LiteLLMPydanticObjectBase):
     @model_validator(mode="before")
     @classmethod
     def validate_at_least_one(cls, values):
+        if isinstance(values, bytes):
+            return values
         if not values.get("keys") and not values.get("key_aliases"):
             raise ValueError("At least one of 'keys' or 'key_aliases' must be provided.")
         return values
@@ -2007,6 +2009,8 @@ class NewCustomerRequest(BudgetNewRequest):
     @model_validator(mode="before")
     @classmethod
     def check_user_info(cls, values):
+        if isinstance(values, bytes):
+            return values
         if values.get("max_budget") is not None and values.get("budget_id") is not None:
             raise ValueError("Set either 'max_budget' or 'budget_id', not both.")
 
@@ -3743,6 +3747,8 @@ class NewProjectRequest(LiteLLM_BudgetTable):
     @model_validator(mode="before")
     @classmethod
     def set_model_info(cls, values):
+        if isinstance(values, bytes):
+            return values
         if "tags" in values and values["tags"] is not None:
             if not isinstance(values["tags"], list):
                 raise ValueError(f"tags must be a list of strings, got {type(values['tags']).__name__}")
@@ -3779,6 +3785,8 @@ class UpdateProjectRequest(LiteLLM_BudgetTable):
     @model_validator(mode="before")
     @classmethod
     def set_model_info(cls, values):
+        if isinstance(values, bytes):
+            return values
         if "tags" in values and values["tags"] is not None:
             if not isinstance(values["tags"], list):
                 raise ValueError(f"tags must be a list of strings, got {type(values['tags']).__name__}")
