@@ -6714,6 +6714,39 @@ async def test_interactive_bridge_authorize_seals_authenticated_user_into_state(
     assert decoded["mcp_server_id"] == server.server_id
     assert decoded.get("managed_scope") is None
 
+
+@pytest.mark.parametrize(
+    ("authorization_url", "expected_detail"),
+    [
+        ("javascript:alert(document.cookie)", "must be an http(s) URL"),
+        ("data:text/html,<script>alert(1)</script>", "must be an http(s) URL"),
+        (None, "authorization url is not configured"),
+    ],
+)
+def test_upstream_authorization_url_refuses_a_target_the_dashboard_must_not_navigate_to(
+    authorization_url, expected_detail
+):
+    """The dashboard assigns this URL to window.location, so a non-http(s) scheme configured on
+    the server (``javascript:``, ``data:``) would execute in the dashboard's origin."""
+    from litellm.proxy.mcp_server.discoverable_endpoints import _upstream_authorization_url
+
+    server = _bridge_server(authorization_url=authorization_url)
+
+    with pytest.raises(HTTPException) as exc:
+        _upstream_authorization_url(server)
+
+    assert exc.value.status_code == 400
+    assert expected_detail in str(exc.value.detail)
+
+
+def test_upstream_authorization_url_keeps_http_urls_verbatim():
+    from litellm.proxy.mcp_server.discoverable_endpoints import _upstream_authorization_url
+
+    server = _bridge_server(authorization_url="https://provider.com/oauth/authorize?audience=mcp")
+
+    assert _upstream_authorization_url(server) == "https://provider.com/oauth/authorize?audience=mcp"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("user_can_reach_server", [True, False])
 async def test_bridge_authorize_gates_on_the_egress_server_access_resolver(

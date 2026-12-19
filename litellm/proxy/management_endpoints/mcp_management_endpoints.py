@@ -210,6 +210,7 @@ if MCP_AVAILABLE:
         convert_connector_entries,
     )
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
+    from litellm.proxy.mcp_server.bridge_token_flow import can_store_oauth_credential
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
@@ -2500,6 +2501,23 @@ if MCP_AVAILABLE:
                         ),
                     },
                 )
+            # The JSON hand-back seals this key's user as the authorization subject, so it must
+            # carry the same write policy as storing that user's OAuth credential; otherwise a key
+            # denied the credential-write route could still bind the identity from the dashboard.
+            requester_user_id: Final = user_api_key_dict.user_id if return_authorization_url else None
+            if requester_user_id and not await can_store_oauth_credential(
+                request, user_api_key_dict, mcp_server.server_id, check_server_access=False
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "error": "oauth_credential_write_not_authorized",
+                        "message": (
+                            "This key may not store OAuth credentials for this MCP server, "
+                            "so it cannot start the authorization as its user."
+                        ),
+                    },
+                )
             authorization_response: Final = await authorize_with_server(
                 request=request,
                 mcp_server=mcp_server,
@@ -2511,7 +2529,7 @@ if MCP_AVAILABLE:
                 response_type=response_type,
                 scope=scope,
                 ephemeral_dcr_client=ephemeral_dcr_client,
-                authenticated_user_id=user_api_key_dict.user_id if return_authorization_url else None,
+                authenticated_user_id=requester_user_id,
             )
             if not return_authorization_url or not isinstance(authorization_response, RedirectResponse):
                 return authorization_response

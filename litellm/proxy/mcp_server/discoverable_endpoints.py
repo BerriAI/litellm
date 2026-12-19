@@ -1219,9 +1219,7 @@ def _redirect_to_upstream_authorize(
         **({"scope": scope_value} if scope_value else {}),
         **({"resource": upstream_resource} if upstream_resource else {}),
     }
-    return RedirectResponse(
-        build_upstream_authorize_url(mcp_server.effective_authorization_url or "", passthrough_params)
-    )
+    return RedirectResponse(build_upstream_authorize_url(_upstream_authorization_url(mcp_server), passthrough_params))
 
 
 def _bridge_access_denied_redirect(redirect_uri: str, state: str, mcp_server: MCPServer) -> RedirectResponse:
@@ -1372,6 +1370,31 @@ async def _hydrate_bridge_shared_client(mcp_server: MCPServer, request: Request)
     await _reuse_persisted_dcr_client_if_available(mcp_server, f"{get_request_base_url(request)}/callback")
 
 
+def _upstream_authorization_url(mcp_server: MCPServer) -> str:
+    """Resolve the upstream authorize URL, refusing schemes the browser must not be navigated to.
+
+    The same configured URL feeds the 307 redirect and the dashboard's JSON exchange, so a
+    non-http(s) scheme (``javascript:``, ``data:``) would execute in the dashboard's origin.
+    """
+    authorization_url: Final = mcp_server.effective_authorization_url
+    if authorization_url is None:
+        raise HTTPException(
+            status_code=400,
+            detail=_endpoint_not_configured_detail(
+                mcp_server,
+                "authorization url",
+                "set Authorization URL and Token URL manually",
+                "set Issuer to discover them from the identity provider (RFC 8414)",
+            ),
+        )
+    if urlparse(authorization_url).scheme.lower() not in ("http", "https"):
+        raise HTTPException(
+            status_code=400,
+            detail="MCP server authorization url must be an http(s) URL; fix the server's Authorization URL or Issuer.",
+        )
+    return authorization_url
+
+
 async def authorize_with_server(
     request: Request,
     mcp_server: MCPServer,
@@ -1391,16 +1414,7 @@ async def authorize_with_server(
         resolved_server.dcr_issuer, resolved_server.dcr_server_url, resolved_server.issuer, resolved_server.url
     ):
         raise HTTPException(status_code=400, detail="OAuth client belongs to a different issuer; register a new client")
-    if resolved_server.effective_authorization_url is None:
-        raise HTTPException(
-            status_code=400,
-            detail=_endpoint_not_configured_detail(
-                resolved_server,
-                "authorization url",
-                "set Authorization URL and Token URL manually",
-                "set Issuer to discover them from the identity provider (RFC 8414)",
-            ),
-        )
+    authorization_url: Final = _upstream_authorization_url(resolved_server)
 
     binding: Final = resolved_server.oauth_identity_binding
     enforce_binding: Final = binding is not None and binding.mode == "enforce"
@@ -1526,9 +1540,7 @@ async def authorize_with_server(
     if upstream_resource:
         params["resource"] = upstream_resource
 
-    response: Final = RedirectResponse(
-        build_upstream_authorize_url(resolved_server.effective_authorization_url, params)
-    )
+    response: Final = RedirectResponse(build_upstream_authorize_url(authorization_url, params))
     _set_oauth_state_cookie(response, request, relay_state, cookie_value)
     return response
 

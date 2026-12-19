@@ -144,6 +144,28 @@ describe("startMcpOAuthAuthorization", () => {
     expect(requestUrl).not.toContain("user-key");
   });
 
+  it.each(["javascript:alert(document.cookie)", "data:text/html,<script>alert(1)</script>"])(
+    "refuses to navigate to a non-http(s) authorization URL (%s)",
+    async (authorizationUrl) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue({
+          ok: true,
+          text: async () => JSON.stringify({ authorization_url: authorizationUrl }),
+        }),
+      );
+
+      await expect(
+        Networking.startMcpOAuthAuthorization("user-key", {
+          serverId: "server-1",
+          redirectUri: "https://proxy.example/ui/mcp/oauth/callback",
+          state: "state-1",
+          codeChallenge: "challenge-1",
+        }),
+      ).rejects.toThrow("must use http or https");
+    },
+  );
+
   it("rejects a denied authorization request", async () => {
     vi.stubGlobal(
       "fetch",

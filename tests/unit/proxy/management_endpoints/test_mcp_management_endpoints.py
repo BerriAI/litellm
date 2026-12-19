@@ -3286,6 +3286,59 @@ class TestTemporaryMCPSessionEndpoints:
         assert response.status_code == 500
         assert response.json()["detail"]["error"] == "authorization_redirect_missing_location"
 
+    def test_authorize_true_requires_credential_write_policy(self, monkeypatch):
+        from fastapi.responses import RedirectResponse
+
+        from litellm.proxy.management_endpoints.mcp_management_endpoints import _mcp_oauth_user_api_key_auth
+
+        monkeypatch.setenv("LITELLM_SALT_KEY", "test-salt-for-oauth")
+        server = generate_mock_mcp_server_config_record(server_id="server-1")
+        server.auth_type = MCPAuth.oauth2
+        server.client_id = "client-1"
+        server.authorization_url = "https://provider.example/authorize"
+        server.token_url = "https://provider.example/token"
+        client = create_mcp_router_test_client()
+        client.app.dependency_overrides[_mcp_oauth_user_api_key_auth] = generate_mock_user_api_key_auth
+        authorize_mock = AsyncMock(return_value=RedirectResponse("https://provider.example/authorize"))
+        policy_mock = AsyncMock(return_value=False)
+        params = {
+            "redirect_uri": "http://localhost/ui/mcp/oauth/callback",
+            "state": "client-state",
+            "code_challenge": "challenge",
+            "code_challenge_method": "S256",
+        }
+
+        with (
+            patch(
+                "litellm.proxy.management_endpoints.mcp_management_endpoints.get_cached_temporary_mcp_server",
+                AsyncMock(return_value=server),
+            ),
+            patch(
+                "litellm.proxy.management_endpoints.mcp_management_endpoints.authorize_with_server",
+                authorize_mock,
+            ),
+            patch(
+                "litellm.proxy.management_endpoints.mcp_management_endpoints.can_store_oauth_credential",
+                policy_mock,
+            ),
+        ):
+            denied = client.get(
+                "/v1/mcp/server/oauth/server-1/authorize",
+                params={**params, "return_authorization_url": "true"},
+                follow_redirects=False,
+            )
+            redirect = client.get(
+                "/v1/mcp/server/oauth/server-1/authorize",
+                params={**params, "return_authorization_url": "false"},
+                follow_redirects=False,
+            )
+
+        assert denied.status_code == 403
+        assert denied.json()["detail"]["error"] == "oauth_credential_write_not_authorized"
+        assert policy_mock.await_count == 1
+        authorize_mock.assert_awaited_once()
+        assert redirect.status_code == 307
+
     async def _authorize_without_client_id(
         self, server, mint_mock=None, code_challenge="chal", code_challenge_method="S256"
     ):

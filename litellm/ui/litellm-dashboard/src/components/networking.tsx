@@ -6517,6 +6517,17 @@ export const startMcpOAuthAuthorization = async (
   if (typeof data.authorization_url !== "string" || !data.authorization_url) {
     throw new Error("MCP authorization URL is missing");
   }
+  // Callers assign this straight to window.location: only navigate to a real http(s) issuer,
+  // never a javascript:/data: URL configured on a server.
+  let protocol: string;
+  try {
+    protocol = new URL(data.authorization_url).protocol;
+  } catch {
+    throw new Error("MCP authorization URL is not an absolute URL");
+  }
+  if (protocol !== "https:" && protocol !== "http:") {
+    throw new Error("MCP authorization URL must use http or https");
+  }
   return data.authorization_url;
 };
 
