@@ -3118,11 +3118,11 @@ async def test_prisma_health_check_failure_redacts_database_credentials(caplog):
     client._run_health_probe = partial(PrismaClient._run_health_probe, client)
     client._report_health_check_failure = AsyncMock()
 
-    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy.database"):
         with pytest.raises(Exception, match="could not connect to"):
             await PrismaClient.health_check(client)
 
-    emitted = [record.getMessage() for record in caplog.records if record.name == "LiteLLM Proxy"]
+    emitted = [record.getMessage() for record in caplog.records if record.name == "LiteLLM Proxy.database"]
 
     assert emitted
     assert all("hunter2" not in message for message in emitted)

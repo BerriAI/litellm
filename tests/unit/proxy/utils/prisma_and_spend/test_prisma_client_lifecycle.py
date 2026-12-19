@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.proxy.utils import _SHUTDOWN_RECONNECT_WAIT_SECONDS, PrismaClient
 
 
@@ -182,11 +182,11 @@ def _present() -> list[dict[str, bool]]:
     return [{"present": True}]
 
 
-def _proxy_error_messages(caplog: pytest.LogCaptureFixture) -> list[str]:
+def _db_error_messages(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [
         record.getMessage()
         for record in caplog.records
-        if record.name == verbose_proxy_logger.name and record.levelno == logging.ERROR
+        if record.name == verbose_db_logger.name and record.levelno == logging.ERROR
     ]
 
 
@@ -500,10 +500,10 @@ async def test_run_view_setup_logs_an_error_naming_the_table_on_timeout(
 ) -> None:
     _wire_view_setup(prisma_client, AsyncMock(return_value=_absent()))
 
-    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+    with caplog.at_level(logging.ERROR, logger=verbose_db_logger.name):
         outcome = await prisma_client._run_view_setup(poll_interval_seconds=0.001, deadline_seconds=0.01)
 
-    errors = _proxy_error_messages(caplog)
+    errors = _db_error_messages(caplog)
     actual = {
         "outcome": outcome,
         "error_count": len(errors),
@@ -525,10 +525,10 @@ async def test_run_view_setup_reports_the_last_error_when_views_keep_failing_on_
     _wire_view_setup(prisma_client, AsyncMock(return_value=_present()))
     prisma_client.check_view_exists.side_effect = RuntimeError("permission denied for schema public")
 
-    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+    with caplog.at_level(logging.ERROR, logger=verbose_db_logger.name):
         outcome = await prisma_client._run_view_setup(poll_interval_seconds=0.001, deadline_seconds=0.01)
 
-    errors = _proxy_error_messages(caplog)
+    errors = _db_error_messages(caplog)
     actual = {
         "outcome": outcome,
         "error_count": len(errors),
@@ -551,12 +551,12 @@ async def test_run_view_setup_stays_quiet_when_views_are_ready(
 ) -> None:
     _wire_view_setup(prisma_client, AsyncMock(return_value=_present()))
 
-    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+    with caplog.at_level(logging.ERROR, logger=verbose_db_logger.name):
         outcome = await prisma_client._run_view_setup(poll_interval_seconds=0.001, deadline_seconds=0.01)
 
     actual = {
         "outcome": outcome,
-        "errors": _proxy_error_messages(caplog),
+        "errors": _db_error_messages(caplog),
     }
     assert actual == {"outcome": "ready", "errors": []}
 
@@ -616,7 +616,7 @@ async def test_aclose_disconnects_and_logs_when_stopping_background_tasks_fails(
     prisma.stop_background_tasks = AsyncMock(side_effect=RuntimeError("watchdog failed"))
     prisma.disconnect = AsyncMock()
 
-    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+    with caplog.at_level(logging.ERROR, logger=verbose_db_logger.name):
         await PrismaClient.aclose(prisma)
 
     prisma.disconnect.assert_awaited_once()
@@ -629,7 +629,7 @@ async def test_aclose_returns_and_logs_when_disconnect_fails(caplog: pytest.LogC
     prisma.stop_background_tasks = AsyncMock()
     prisma.disconnect = AsyncMock(side_effect=RuntimeError("engine hung"))
 
-    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+    with caplog.at_level(logging.ERROR, logger=verbose_db_logger.name):
         await PrismaClient.aclose(prisma)
 
     prisma.stop_background_tasks.assert_awaited_once()
