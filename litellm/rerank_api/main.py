@@ -1,11 +1,13 @@
 import asyncio
 import contextvars
-from collections.abc import Awaitable, Coroutine, Mapping
+from collections.abc import Awaitable, Coroutine, Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
 from itertools import chain
+from types import MappingProxyType
 from typing import Final, Literal
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
@@ -43,9 +45,10 @@ _RERANK_INPUT: Final = frozenset(("query", "documents"))
 _REQUEST_HEADERS: Final = frozenset(("headers", "extra_headers"))
 _REQUEST_SNAPSHOT: Final = "proxy_server_request"
 _PROXY_METADATA: Final = "metadata"
-_KEY_RECORD: Final = "user_api_key_auth"
+_PROXY_PARAMS: Final = frozenset((*_RERANK_INPUT, _REQUEST_SNAPSHOT, _PROXY_METADATA))
 _PROXY_FIELD_NAME_LISTS: Final = ("caller_credential_fields", "credential_fields")
 _FIELD_NAMES: Final = TypeAdapter(tuple[CallerCredentialField, ...])
+_RECORD_LIST: Final = TypeAdapter(Sequence[object])
 _BUDGET_SNAPSHOT_FIELDS: Final = tuple(
     chain.from_iterable(
         snapshot.model_fields.values()
@@ -58,10 +61,6 @@ _NON_CREDENTIAL_FIELDS: Final = frozenset(
         *StandardLoggingUserAPIKeyMetadata.__annotations__,
         "user_api_key_object_permission_id",
         "user_api_key_team_object_permission_id",
-        CUSTOMER_USAGE_METADATA_KEY,
-        EXACT_CACHE_PARTITION_METADATA_KEY,
-        MODEL_ACCESS_GROUP_METADATA_KEY,
-        *(field.serialization_alias for field in _BUDGET_SNAPSHOT_FIELDS if field.serialization_alias),
         "access_groups",
         "cache_key",
         "partition_key",
@@ -71,71 +70,121 @@ _NON_CREDENTIAL_FIELDS: Final = frozenset(
         "token_limit",
     }
 )
-_KEY_RECORD_FIELDS: Final = frozenset(
-    {
-        "access_group_ids",
-        "agent_access_groups",
-        "key_alias",
-        "key_id",
-        "key_rotation_at",
-        "key_type",
-        "matched_model_access_groups",
-        "mcp_access_groups",
-    }
-)
 
 
 class _RerankCredentialNames(SensitiveDataMasker):
-    def __init__(self, non_credential_fields: frozenset[str]) -> None:
-        super().__init__(
-            extra_sensitive_patterns=frozenset(
-                ("apikey", "passwd", "pwd", "passphrase", "jwt", "bearer", "signature", "pat", "dsn", "sas")
-            ),
-            split_camel_case=True,
-            visible_prefix=0,
-            visible_suffix=0,
-        )
-        self.non_credential_fields: Final = non_credential_fields
-
     def is_sensitive_key(
         self,
         key: str,
         excluded_keys: set[str] | None = None,  # mutable-ok: the signature it overrides
     ) -> bool:
-        return super().is_sensitive_key(key, {*self.non_credential_fields, *(excluded_keys or ())})
+        return super().is_sensitive_key(key, {*_NON_CREDENTIAL_FIELDS, *(excluded_keys or ())})
 
 
-_CREDENTIAL_NAMES: Final = _RerankCredentialNames(_NON_CREDENTIAL_FIELDS)
-_KEY_RECORD_CREDENTIAL_NAMES: Final = _RerankCredentialNames(_NON_CREDENTIAL_FIELDS | _KEY_RECORD_FIELDS)
+_CREDENTIAL_NAMES: Final = _RerankCredentialNames(
+    extra_sensitive_patterns=frozenset(
+        ("apikey", "passwd", "pwd", "passphrase", "jwt", "bearer", "signature", "pat", "dsn", "sas")
+    ),
+    split_camel_case=True,
+    visible_prefix=0,
+    visible_suffix=0,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _ProxyRecord:
+    readable: frozenset[str]
+    records: Mapping[str, "_ProxyRecord"]
+    record_lists: Mapping[str, "_ProxyRecord"]
+
+
+_NO_RECORDS: Final[Mapping[str, _ProxyRecord]] = MappingProxyType({})
+_PERMISSION_RECORD: Final = _ProxyRecord(
+    frozenset(("agent_access_groups", "mcp_access_groups")), _NO_RECORDS, _NO_RECORDS
+)
+_CUSTOMER_SCOPE_RECORD: Final = _ProxyRecord(frozenset(("key",)), _NO_RECORDS, _NO_RECORDS)
+_CUSTOMER_HIERARCHY_RECORD: Final = _ProxyRecord(
+    frozenset(),
+    _NO_RECORDS,
+    MappingProxyType({"scopes": _CUSTOMER_SCOPE_RECORD, "team_scopes": _CUSTOMER_SCOPE_RECORD}),
+)
+_KEY_RECORD: Final = _ProxyRecord(
+    frozenset(
+        ("access_group_ids", "key_alias", "key_id", "key_rotation_at", "key_type", "matched_model_access_groups")
+    ),
+    MappingProxyType(
+        {
+            "customer_hierarchy": _CUSTOMER_HIERARCHY_RECORD,
+            "end_user_object_permission": _PERMISSION_RECORD,
+            "object_permission": _PERMISSION_RECORD,
+            "team_object_permission": _PERMISSION_RECORD,
+        }
+    ),
+    _NO_RECORDS,
+)
+_PROXY_METADATA_RECORD: Final = _ProxyRecord(
+    frozenset(
+        (
+            CUSTOMER_USAGE_METADATA_KEY,
+            EXACT_CACHE_PARTITION_METADATA_KEY,
+            MODEL_ACCESS_GROUP_METADATA_KEY,
+            *(field.serialization_alias for field in _BUDGET_SNAPSHOT_FIELDS if field.serialization_alias),
+        )
+    ),
+    MappingProxyType({"user_api_key_auth": _KEY_RECORD, "user_api_key_customer_hierarchy": _CUSTOMER_HIERARCHY_RECORD}),
+    _NO_RECORDS,
+)
 
 
 def _params_safe_to_log(optional_rerank_params: Mapping[str, object]) -> Mapping[str, object]:
     return {
         name: _request_snapshot_safe_to_log(value)
         if name == _REQUEST_SNAPSHOT
-        else _proxy_metadata_safe_to_log(optional_rerank_params[name])
+        else _proxy_record_safe_to_log(name, value, _PROXY_METADATA_RECORD)
         if name == _PROXY_METADATA
         else value
-        for name, value in _request_fields_safe_to_log(optional_rerank_params).items()
+        for name, value in _request_fields_safe_to_log(optional_rerank_params, _PROXY_PARAMS).items()
     }
 
 
-def _proxy_metadata_safe_to_log(value: object) -> object:
-    metadata: Final = as_str_mapping(value)
-    if metadata is None or _KEY_RECORD not in metadata:
-        return mask_credentials_in_payload(value, _CREDENTIAL_NAMES)
-    caller_and_proxy_fields: Final = {name: item for name, item in metadata.items() if name != _KEY_RECORD}
+def _proxy_record_safe_to_log(name: str, value: object, record: _ProxyRecord) -> object:
+    fields: Final = as_str_mapping(value.model_dump()) if isinstance(value, BaseModel) else as_str_mapping(value)
+    if fields is None:
+        return _field_safe_to_log(name, value)
+    special: Final = frozenset((*record.readable, *record.records, *record.record_lists))
+    other_fields: Final = _fields_safe_to_log({field: item for field, item in fields.items() if field not in special})
     return {
-        **(as_str_mapping(mask_credentials_in_payload(caller_and_proxy_fields, _CREDENTIAL_NAMES)) or {}),
-        _KEY_RECORD: mask_credentials_in_payload(metadata[_KEY_RECORD], _KEY_RECORD_CREDENTIAL_NAMES),
+        field: mask_credentials_in_payload(item, _CREDENTIAL_NAMES)
+        if field in record.readable
+        else _proxy_record_safe_to_log(field, item, record.records[field])
+        if field in record.records
+        else _proxy_record_list_safe_to_log(field, item, record.record_lists[field])
+        if field in record.record_lists
+        else other_fields[field]
+        for field, item in fields.items()
     }
 
 
-def _request_fields_safe_to_log(request: Mapping[str, object]) -> Mapping[str, object]:
+def _proxy_record_list_safe_to_log(name: str, value: object, record: _ProxyRecord) -> object:
+    try:
+        items: Final = _RECORD_LIST.validate_python(value, strict=True)
+    except ValidationError:
+        return _field_safe_to_log(name, value)
+    safe_items: Final = tuple(_proxy_record_safe_to_log(name, item, record) for item in items)
+    return safe_items if isinstance(items, tuple) else list(safe_items)
+
+
+def _field_safe_to_log(name: str, value: object) -> object:
+    return _fields_safe_to_log({name: value})[name]
+
+
+def _fields_safe_to_log(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return as_str_mapping(mask_credentials_in_payload(fields, _CREDENTIAL_NAMES)) or {}
+
+
+def _request_fields_safe_to_log(request: Mapping[str, object], unmasked: frozenset[str]) -> Mapping[str, object]:
     return {
-        name: value
-        if name in _RERANK_INPUT or name == _REQUEST_SNAPSHOT
-        else mask_credentials_in_payload(value, _CREDENTIAL_NAMES)
+        name: value if name in unmasked else mask_credentials_in_payload(value, _CREDENTIAL_NAMES)
         for name, value in request.items()
         if name not in _REQUEST_HEADERS and not _CREDENTIAL_NAMES.is_sensitive_key(name)
     }
@@ -147,14 +196,10 @@ def _request_snapshot_safe_to_log(value: object) -> object:
     if snapshot is None or body is None:
         return mask_credentials_in_payload(value, _CREDENTIAL_NAMES)
     request_line: Final = {name: item for name, item in snapshot.items() if name != "body"}
-    safe_line: Final = as_str_mapping(mask_credentials_in_payload(request_line, _CREDENTIAL_NAMES)) or {}
     return {
-        **safe_line,
+        **_fields_safe_to_log(request_line),
         **_proxy_field_names(request_line),
-        "body": {
-            name: item if name in _RERANK_INPUT else mask_credentials_in_payload(item, _CREDENTIAL_NAMES)
-            for name, item in _request_fields_safe_to_log(body).items()
-        },
+        "body": _request_fields_safe_to_log(body, _RERANK_INPUT),
     }
 
 

@@ -18,6 +18,8 @@ from litellm.caching.caching import Cache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.secret_redaction import REDACTED
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.rerank import RerankResponse
 from litellm.utils import ProviderConfigManager
 
@@ -977,7 +979,10 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
         "metadata": {
             **metadata,
             "key_id": "*" * len("caller-key-id"),
-            "requester_metadata": {"key_alias": "*" * len("caller-alias"), "mcp_access_groups": ["*" * len("caller-group")]},
+            "requester_metadata": {
+                "key_alias": "*" * len("caller-alias"),
+                "mcp_access_groups": ["*" * len("caller-group")],
+            },
             "user_api_key_auth": {
                 **metadata["user_api_key_auth"],
                 "token": masked,
@@ -1006,6 +1011,117 @@ def test_nvidia_nim_rerank_callbacks_keep_call_settings_and_get_nested_credentia
     }
     assert recorder.outcome_logged.wait(_CALLBACK_DEADLOCK_GUARD_SECONDS)
     assert recorder.optional_params == {"pre_call": expected_params, event: expected_params}, recorder.optional_params
+
+
+def _logged_nvidia_nim_rerank_params(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, **params: object
+) -> dict[str, object]:
+    recorder: Final = _RerankCallbackParamsRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    respx_mock.post("https://nim.example/v1/ranking").return_value = httpx.Response(
+        200, json={"rankings": [{"index": 0, "logit": 1.0}]}
+    )
+    litellm.rerank(
+        model="nvidia_nim/ranking/nvidia/llama-3.2-nv-rerankqa-1b-v2",
+        query="hello",
+        documents=["hello"],
+        api_key=_runtime_built_credential("nvidia_nim"),
+        api_base="https://nim.example",
+        **params,
+    )
+    assert recorder.outcome_logged.wait(_CALLBACK_DEADLOCK_GUARD_SECONDS)
+    assert recorder.optional_params["pre_call"] == recorder.optional_params["success"], recorder.optional_params
+    return recorder.optional_params["success"]
+
+
+def test_nvidia_nim_rerank_callbacks_mask_values_written_under_proxy_field_names_outside_proxy_positions(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    credential: Final = _runtime_built_credential("nvidia_nim")
+    masked: Final = "*" * len(credential)
+    caller_metadata: Final = {
+        "vendor": {
+            "user_api_key_user_alias": credential,
+            "user_api_key_exact_cache_partition": credential,
+            "user_api_key_team_budget_reset_at": credential,
+        }
+    }
+    masked_caller_metadata: Final = {
+        "vendor": {
+            "user_api_key_user_alias": masked,
+            "user_api_key_exact_cache_partition": masked,
+            "user_api_key_team_budget_reset_at": masked,
+        }
+    }
+
+    logged: Final = _logged_nvidia_nim_rerank_params(
+        respx_mock,
+        monkeypatch,
+        metadata={
+            "requester_metadata": caller_metadata,
+            "user_api_key_auth": {
+                "key_alias": "search-team-key",
+                "metadata": {"vendor": {"key_id": credential, "key_alias": credential, "key": credential}},
+                "team_metadata": {"key_alias": credential, "access_group_ids": [credential]},
+                "project_metadata": {"key_type": credential},
+                "organization_metadata": {"key_rotation_at": credential},
+            },
+        },
+        proxy_server_request={"method": "POST", "body": {"model": "rerank", "metadata": caller_metadata}},
+    )
+
+    assert logged["metadata"] == {
+        "requester_metadata": masked_caller_metadata,
+        "user_api_key_auth": {
+            "key_alias": "search-team-key",
+            "metadata": {"vendor": {"key_id": masked, "key_alias": masked, "key": masked}},
+            "team_metadata": {"key_alias": masked, "access_group_ids": [masked]},
+            "project_metadata": {"key_type": masked},
+            "organization_metadata": {"key_rotation_at": masked},
+        },
+    }, logged
+    assert logged["proxy_server_request"] == {
+        "method": "POST",
+        "body": {"model": "rerank", "metadata": masked_caller_metadata},
+    }, logged
+
+
+def test_nvidia_nim_rerank_callbacks_mask_a_key_record_passed_as_a_string(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    credential: Final = _runtime_built_credential("nvidia_nim")
+
+    logged: Final = _logged_nvidia_nim_rerank_params(
+        respx_mock, monkeypatch, metadata={"user_api_key_auth": credential}
+    )
+
+    assert logged["metadata"] == {"user_api_key_auth": "*" * len(credential)}, logged
+
+
+def test_nvidia_nim_rerank_callbacks_keep_customer_scope_types_readable(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hierarchy: Final = CustomerHierarchyAuth(
+        customer_org_id="org-1",
+        customer_team_id="team-1",
+        scopes=(
+            CustomerScopeAuth(key="customer_org", entity_id="org-1", alias="Org One", max_budget=10.0),
+            CustomerScopeAuth(key="customer_team", entity_id="team-1"),
+        ),
+        team_scopes=(CustomerScopeAuth(key="customer_team", entity_id="team-1"),),
+    )
+
+    logged: Final = _logged_nvidia_nim_rerank_params(
+        respx_mock,
+        monkeypatch,
+        metadata={
+            "user_api_key_customer_hierarchy": hierarchy.model_dump(mode="json"),
+            "user_api_key_auth": UserAPIKeyAuth(customer_hierarchy=hierarchy),
+        },
+    )
+
+    assert logged["metadata"]["user_api_key_customer_hierarchy"] == hierarchy.model_dump(mode="json"), logged
+    assert logged["metadata"]["user_api_key_auth"]["customer_hierarchy"] == hierarchy.model_dump(), logged
 
 
 @pytest.mark.parametrize("credentials_param", ["vertex_credentials", "vertex_ai_credentials"])
