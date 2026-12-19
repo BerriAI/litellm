@@ -9,18 +9,20 @@ mode, and supports_prompt_caching were dropped, causing incorrect cost
 calculations for DB-sourced models with prompt caching pricing.
 """
 
+import asyncio
 import copy
 import datetime
 import itertools
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from decimal import Decimal
 from typing import Final, NoReturn
 
 import pytest
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.get_model_cost_map import (
     GetModelCostMap,
     ModelCostMapReloaded,
@@ -1903,6 +1905,65 @@ def test_router_bills_explicit_rates_over_provider_cost_even_when_they_match_the
         **prices,
     )
     assert response._hidden_params["response_cost"] == pytest.approx(expected_cost)
+
+
+class _LoggedCallRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: asyncio.Queue[Mapping[str, object]] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+    ) -> None:
+        self.logged.put_nowait(kwargs)
+
+
+def _logged_model_infos(logged: Mapping[str, object]) -> tuple[object, ...]:
+    litellm_params: Final = logged["litellm_params"]
+    assert isinstance(litellm_params, Mapping)
+    metadata: Final = litellm_params["metadata"]
+    assert isinstance(metadata, Mapping)
+    return (litellm_params["model_info"], metadata["model_info"])
+
+
+async def test_router_loggers_never_receive_the_request_price_mark_while_the_call_bills_the_sent_rates() -> None:
+    recorder: Final = _LoggedCallRecorder()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "request-prices",
+                "litellm_params": {
+                    "model": "openrouter/openai/gpt-4o-mini",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+                "model_info": {"id": "request-prices-deployment"},
+            }
+        ]
+    )
+    response: Final = await router.acompletion(
+        model="request-prices",
+        messages=[{"role": "user", "content": "hello"}],
+        mock_response=ModelResponse(
+            model="openrouter/openai/gpt-4o-mini",
+            usage=Usage(prompt_tokens=14, completion_tokens=1, total_tokens=15, cost=0.0000027),
+        ),
+        input_cost_per_token=0.001,
+        output_cost_per_token=0.002,
+        callbacks=[recorder],
+    )
+    logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=5)
+
+    assert response._hidden_params["response_cost"] == pytest.approx(0.016)
+    assert logged["response_cost"] == pytest.approx(0.016)
+    for model_info in _logged_model_infos(logged):
+        assert isinstance(model_info, Mapping)
+        assert model_info["id"] == "request-prices-deployment"
+        assert "_request_set_prices" not in model_info
 
 
 def test_router_request_rates_matching_a_tiered_deployment_bill_its_tiers_over_provider_cost() -> None:

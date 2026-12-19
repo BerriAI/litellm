@@ -6,6 +6,7 @@ from typing import Final, Literal
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
 
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
@@ -26,6 +27,36 @@ def request_set_prices(kwargs: Mapping[str, object]) -> bool:
     deployment's price."""
     deployment: Final = _router_deployment_model_info(kwargs)
     return deployment is not None and deployment.get(_REQUEST_SET_PRICES) is True
+
+
+def without_request_price_mark(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    """The call's params as its loggers receive them. Only the call's own kwargs keep the mark, where the routes that
+    apply request prices read it."""
+    return {key: _logged_value(key, value) for key, value in litellm_params.items()}
+
+
+def _logged_value(key: str, value: object) -> object:
+    if key == "model_info":
+        return _unmarked(value)
+    if key in ("metadata", "litellm_metadata"):
+        return _with_unmarked_model_info(value)
+    return value
+
+
+def _with_unmarked_model_info(metadata: object) -> object:
+    fields: Final = as_str_mapping(metadata)
+    if fields is None:
+        return metadata
+    model_info: Final = fields.get("model_info")
+    unmarked: Final = _unmarked(model_info)
+    return metadata if unmarked is model_info else {**fields, "model_info": unmarked}
+
+
+def _unmarked(model_info: object) -> object:
+    fields: Final = as_str_mapping(model_info)
+    if fields is None or _REQUEST_SET_PRICES not in fields:
+        return model_info
+    return {key: value for key, value in fields.items() if key != _REQUEST_SET_PRICES}
 
 
 def _router_deployment_model_info(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
