@@ -27,22 +27,27 @@ class FakeStdin:
 
 
 class FakeHandle:
-    def __init__(self, stdout: bytes = b"", stderr: bytes = b"", code: int = 0):
+    def __init__(self, stdout: bytes = b"", stderr: bytes = b"", code: int = 0, *, eof: bool = True):
         self.stdin = FakeStdin()
         self.stdout = asyncio.StreamReader()
-        self.stdout.feed_data(stdout)
-        self.stdout.feed_eof()
         self.stderr = asyncio.StreamReader()
-        self.stderr.feed_data(stderr)
-        self.stderr.feed_eof()
-        self.returncode: Optional[int] = code
+        if eof:
+            self.stdout.feed_data(stdout)
+            self.stdout.feed_eof()
+            self.stderr.feed_data(stderr)
+            self.stderr.feed_eof()
+        self.returncode: Optional[int] = code if eof else None
         self._code = code
+        self.kill_count = 0
 
     async def wait(self) -> int:
         return self._code
 
     async def kill(self) -> None:
-        return None
+        self.kill_count += 1
+        self.returncode = -9
+        self.stdout.feed_eof()
+        self.stderr.feed_eof()
 
 
 class Recorder:
@@ -194,3 +199,34 @@ async def test_missing_docker_binary(monkeypatch):
 
 def test_parse_sha256sum_ignores_junk():
     assert parse_sha256sum("garbage\n\n") == {}
+
+
+async def test_docker_kills_handle_on_cancel(fake):
+    handle = FakeHandle(eof=False)
+    fake.responses["exec"] = handle
+    box = sandbox.docker("img")
+    task = asyncio.create_task(box._docker(["exec", "sleep"]))
+    while not handle.stdin.closed:
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert handle.kill_count == 1
+
+
+async def test_docker_kills_handle_on_timeout(fake):
+    handle = FakeHandle(eof=False)
+    fake.responses["exec"] = handle
+    box = sandbox.docker("img")
+    with pytest.raises(SandboxError, match="timed out"):
+        await box._docker(["exec", "sleep"], timeout=0.01)
+    assert handle.kill_count == 1
+
+
+async def test_docker_normal_completion_does_not_kill(fake):
+    handle = FakeHandle(stdout=b"ok\n", stderr=b"", code=0)
+    fake.responses["exec"] = handle
+    box = sandbox.docker("img")
+    code, out, err = await box._docker(["exec", "echo"])
+    assert (code, out, err) == (0, b"ok\n", b"")
+    assert handle.kill_count == 0
