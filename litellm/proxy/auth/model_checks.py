@@ -7,10 +7,10 @@ import functools
 import itertools
 import os
 import re
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Container, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Final, TypeAlias, TypeVar
 
@@ -403,6 +403,27 @@ _GRANTS_EVERY_MODEL: Final = frozenset(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class ModelListing:
+    names: tuple[str, ...]
+    team_aliases_by_target: Mapping[str, tuple[str, ...]] = field(
+        default_factory=lambda: MappingProxyType[str, tuple[str, ...]]({})
+    )
+
+    def _listed_as(self, name: str, hidden_targets: Container[str]) -> tuple[str, ...]:
+        aliases: Final = self.team_aliases_by_target.get(name)
+        if aliases is None:
+            return (name,)
+        return () if name in hidden_targets else aliases
+
+    def with_team_aliases(
+        self, names: Iterable[str], hidden_targets: Container[str] = frozenset[str]()
+    ) -> tuple[str, ...]:
+        return tuple(
+            dict.fromkeys(itertools.chain.from_iterable(self._listed_as(name, hidden_targets) for name in names))
+        )
+
+
 def _intersect_key_and_team_models(
     key_models: Sequence[str],
     team_models: Sequence[str],
@@ -413,7 +434,7 @@ def _intersect_key_and_team_models(
     team_id: str | None = None,
     expand_wildcard_routes: bool = True,
     model_access_groups: Mapping[str, Sequence[str]] | None = None,
-) -> tuple[str, ...]:
+) -> ModelListing:
     expand: Final = functools.partial(
         _expand_wildcard_models,
         return_wildcard_routes=return_wildcard_routes,
@@ -422,7 +443,7 @@ def _intersect_key_and_team_models(
         expand_wildcard_routes=expand_wildcard_routes,
     )
     if "*" in team_models or not _GRANTS_EVERY_MODEL.isdisjoint(team_models):
-        return expand(key_models)
+        return ModelListing(expand(key_models))
 
     effective_key_models: Final = tuple(
         model for model in key_models if model != SpecialModelNames.no_default_models.value
@@ -431,10 +452,10 @@ def _intersect_key_and_team_models(
         model for model in team_models if model != SpecialModelNames.no_default_models.value
     )
     if not effective_key_models or not effective_team_models:
-        return ()
+        return ModelListing(())
 
     if not _GRANTS_EVERY_MODEL.isdisjoint(effective_key_models):
-        return expand(effective_team_models)
+        return ModelListing(expand(effective_team_models))
 
     team_wildcard_patterns: Final = tuple(model for model in effective_team_models if "*" in model)
     key_wildcard_patterns: Final = tuple(model for model in effective_key_models if "*" in model)
@@ -540,28 +561,37 @@ def _intersect_key_and_team_models(
     listed: Final = tuple(dict.fromkeys((*from_key, *from_team, *team_router_aliases)))
     listed_names: Final = frozenset(listed)
     team_aliases_of_dropped_key_models: Final = tuple(
-        alias
+        (alias, target)
         for alias, target in (str_team_aliases or {}).items()
         if alias not in listed_names and target not in listed_names and _allowed_by_key(target)
     )
-    return (*listed, *team_aliases_of_dropped_key_models)
+    dropped_key_models: Final = tuple(dict.fromkeys(target for _, target in team_aliases_of_dropped_key_models))
+    return ModelListing(
+        (*listed, *dropped_key_models),
+        MappingProxyType(
+            {
+                model: tuple(alias for alias, target in team_aliases_of_dropped_key_models if target == model)
+                for model in dropped_key_models
+            }
+        ),
+    )
 
 
-def get_complete_model_list(
+def get_complete_model_listing(
     key_models: Sequence[str],
     team_models: Sequence[str],
-    proxy_model_list: list[str],
+    proxy_model_list: Sequence[str],
     user_model: str | None,
     infer_model_from_keys: bool | None,
     return_wildcard_routes: bool | None = False,
     llm_router: Router | None = None,
-    model_access_groups: dict[str, list[str]] = {},
+    model_access_groups: Mapping[str, Sequence[str]] = MappingProxyType({}),
     include_model_access_groups: bool | None = False,
     only_model_access_groups: bool | None = False,
     team_id: str | None = None,
     expand_wildcard_routes: bool = True,
     team_model_aliases: Mapping[str, object] | None = None,
-) -> list[str]:
+) -> ModelListing:
     """Logic for returning complete model list for a given key + team pair"""
 
     """
@@ -579,20 +609,23 @@ def get_complete_model_list(
             if model not in unique_models and model != SpecialModelNames.no_default_models.value:
                 unique_models.append(model)
 
-    if key_models and team_models:
-        append_unique(
-            _intersect_key_and_team_models(
-                key_models=key_models,
-                team_models=team_models,
-                proxy_model_list=proxy_model_list,
-                team_model_aliases=team_model_aliases,
-                llm_router=llm_router,
-                return_wildcard_routes=return_wildcard_routes,
-                team_id=team_id,
-                expand_wildcard_routes=expand_wildcard_routes,
-                model_access_groups=model_access_groups,
-            )
+    intersection: Final = (
+        _intersect_key_and_team_models(
+            key_models=key_models,
+            team_models=team_models,
+            proxy_model_list=proxy_model_list,
+            team_model_aliases=team_model_aliases,
+            llm_router=llm_router,
+            return_wildcard_routes=return_wildcard_routes,
+            team_id=team_id,
+            expand_wildcard_routes=expand_wildcard_routes,
+            model_access_groups=model_access_groups,
         )
+        if key_models and team_models
+        else ModelListing(())
+    )
+    if key_models and team_models:
+        append_unique(intersection.names)
     elif key_models:
         append_unique(key_models)
     elif team_models:
@@ -610,14 +643,16 @@ def get_complete_model_list(
             append_unique(valid_models)
 
     if only_model_access_groups:
-        model_access_groups_to_return: Final[list[str]] = []
-        for model in unique_models:
-            if model in model_access_groups:
-                model_access_groups_to_return.append(model)
-        return model_access_groups_to_return
+        return ModelListing(
+            tuple(
+                model
+                for model in unique_models
+                if model in model_access_groups and model not in intersection.team_aliases_by_target
+            )
+        )
 
     if key_models and team_models and expand_wildcard_routes:
-        return unique_models
+        return replace(intersection, names=tuple(unique_models))
 
     all_wildcard_models: Final = _get_wildcard_models(
         unique_models=unique_models,
@@ -627,7 +662,40 @@ def get_complete_model_list(
         expand_wildcard_routes=expand_wildcard_routes,
     )
 
-    return list(dict.fromkeys(unique_models + all_wildcard_models))
+    return replace(intersection, names=tuple(dict.fromkeys(unique_models + all_wildcard_models)))
+
+
+def get_complete_model_list(
+    key_models: Sequence[str],
+    team_models: Sequence[str],
+    proxy_model_list: Sequence[str],
+    user_model: str | None,
+    infer_model_from_keys: bool | None,
+    return_wildcard_routes: bool | None = False,
+    llm_router: Router | None = None,
+    model_access_groups: Mapping[str, Sequence[str]] = MappingProxyType({}),
+    include_model_access_groups: bool | None = False,
+    only_model_access_groups: bool | None = False,
+    team_id: str | None = None,
+    expand_wildcard_routes: bool = True,
+    team_model_aliases: Mapping[str, object] | None = None,
+) -> list[str]:
+    listing: Final = get_complete_model_listing(
+        key_models=key_models,
+        team_models=team_models,
+        proxy_model_list=proxy_model_list,
+        user_model=user_model,
+        infer_model_from_keys=infer_model_from_keys,
+        return_wildcard_routes=return_wildcard_routes,
+        llm_router=llm_router,
+        model_access_groups=model_access_groups,
+        include_model_access_groups=include_model_access_groups,
+        only_model_access_groups=only_model_access_groups,
+        team_id=team_id,
+        expand_wildcard_routes=expand_wildcard_routes,
+        team_model_aliases=team_model_aliases,
+    )
+    return list(listing.with_team_aliases(listing.names))
 
 
 def _hydrate_litellm_credential_name(

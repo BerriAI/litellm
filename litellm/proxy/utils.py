@@ -11939,6 +11939,9 @@ async def _agent_access_group_visible_models(
     )
 
 
+_GENERAL_SETTINGS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+
 async def get_available_models_for_user(
     user_api_key_dict: "UserAPIKeyAuth",
     llm_router: Optional["Router"],
@@ -11952,6 +11955,7 @@ async def get_available_models_for_user(
     return_wildcard_routes: bool = False,
     user_api_key_cache: Optional["UserApiKeyCache"] = None,
     resolve_agent_ceiling: CeilingResolver = resolve_agent_access_group_ceiling,
+    healthy_only: bool | None = None,
 ) -> list[str]:
     """
     Get the list of models available to a user based on their API key and team permissions.
@@ -11978,7 +11982,7 @@ async def get_available_models_for_user(
         personal_key_team_visible_models,
     )
     from litellm.proxy.auth.model_checks import (
-        get_complete_model_list,
+        get_complete_model_listing,
         get_key_models,
         get_team_models,
         run_model_listing,
@@ -12078,9 +12082,9 @@ async def get_available_models_for_user(
     )
 
     # Get complete model list
-    complete_models: Final = await run_model_listing(
+    listing: Final = await run_model_listing(
         partial(
-            get_complete_model_list,
+            get_complete_model_listing,
             key_models=granted_key_models,
             team_models=granted_team_models,
             proxy_model_list=proxy_model_list,
@@ -12095,6 +12099,7 @@ async def get_available_models_for_user(
             team_model_aliases=user_api_key_dict.team_model_aliases,
         )
     )
+    complete_models: Final = list(listing.names)
     owner_filtered_models: Final = (
         list(
             await personal_key_owner_visible_models(
@@ -12140,10 +12145,60 @@ async def get_available_models_for_user(
         team_id=effective_team_id,
         resolve_agent_ceiling=resolve_agent_ceiling,
     )
-    if agent_visible is None:
-        return all_models
-    capped: Final = [m for m in all_models if m in agent_visible]
-    return capped
+    visible_models: Final = all_models if agent_visible is None else [m for m in all_models if m in agent_visible]
+    return list(
+        listing.with_team_aliases(
+            visible_models,
+            await _team_alias_targets_the_listing_hides(
+                tuple(model for model in visible_models if model in listing.team_aliases_by_target),
+                user_api_key_dict=user_api_key_dict,
+                llm_router=llm_router,
+                general_settings=_GENERAL_SETTINGS.validate_python(general_settings),
+                proxy_logging_obj=proxy_logging_obj,
+                team_id=effective_team_id,
+                healthy_only=healthy_only,
+            ),
+        )
+    )
+
+
+async def _team_alias_targets_the_listing_hides(
+    targets: Sequence[str],
+    *,
+    user_api_key_dict: "UserAPIKeyAuth",
+    llm_router: Optional["Router"],
+    general_settings: Mapping[str, object],
+    proxy_logging_obj: Optional["ProxyLogging"],
+    team_id: str | None,
+    healthy_only: bool | None,
+) -> frozenset[str]:
+    from litellm.proxy.common_utils.discoverable_model_filter import undiscoverable_model_names
+    from litellm.proxy.common_utils.healthy_model_filter import get_hidden_unhealthy_model_names
+    from litellm.proxy.common_utils.model_listing_utils import TeamModelNameTranslator
+
+    if not targets:
+        return frozenset()
+    blocked: Final = (
+        frozenset(llm_router.health().fully_blocked_model_names()) if llm_router is not None else frozenset[str]()
+    )
+    unhealthy: Final = await get_hidden_unhealthy_model_names(healthy_only, general_settings, llm_router)
+    undiscoverable: Final = undiscoverable_model_names(targets, llm_router, user_api_key_dict, team_id)
+    internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings)
+    hidden_by_callbacks: Final = (
+        await proxy_logging_obj.hidden_by_listing_callbacks(
+            user_api_key_dict, tuple(internal_to_public.get(target, target) for target in targets)
+        )
+        if proxy_logging_obj is not None
+        else frozenset[str]()
+    )
+    return frozenset(
+        target
+        for target in targets
+        if target in blocked
+        or target in unhealthy
+        or target in undiscoverable
+        or internal_to_public.get(target, target) in hidden_by_callbacks
+    )
 
 
 def _safe_get_model_info(model: str, get_model_info: Callable[[str], ModelInfo]) -> ModelInfo | None:

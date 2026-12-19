@@ -12878,6 +12878,7 @@ async def _key_model_listing(
     include_metadata: bool = False,
     fallback_type: str | None = None,
     offered_model_names: Sequence[str] = (),
+    healthy_only: bool | None = None,
 ) -> _KeyModelListing:
     from litellm.proxy.utils import get_available_models_for_user
 
@@ -12893,6 +12894,7 @@ async def _key_model_listing(
         only_model_access_groups=only_model_access_groups,
         return_wildcard_routes=include_wildcard_routes,
         user_api_key_cache=user_api_key_cache,
+        healthy_only=healthy_only,
     )
     names: Final = (*available, *(name for name in offered_model_names if name not in available))
     excluded: Final = hidden_names | undiscoverable_model_names(
@@ -13171,6 +13173,7 @@ async def model_list(
         include_wildcard_routes=include_wildcard_routes,
         include_metadata=include_metadata or False,
         fallback_type=fallback_type,
+        healthy_only=healthy_only,
     )
     listing: Final = key_listing.rows
     entries: Final = key_listing.entries

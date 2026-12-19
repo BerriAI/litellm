@@ -6,6 +6,7 @@ next to its target and resolves by name.
 """
 
 import json
+import time
 from collections.abc import Sequence
 from itertools import chain
 from typing import Final
@@ -503,6 +504,42 @@ async def test_a_key_lists_a_team_alias_to_a_model_its_team_does_not_list(router
     assert "gpt-4.1" not in groups
     target: Final = await proxy_server.model_info(model_id="gpt-4.1", user_api_key_dict=target_caller)
     assert await proxy_server.model_info(model_id="fast", user_api_key_dict=caller) == {**target, "id": "fast"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target", "gate"),
+    [("paused", None), ("hidden", None), ("gpt-4.1", _ListingGate), ("gpt-4.1", _V2ListingGate)],
+)
+async def test_a_key_does_not_list_a_team_alias_its_team_does_not_list_once_the_listing_hides_the_target(
+    router: Router,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    gate: type[_ListingGate | _V2ListingGate] | None,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [] if gate is None else [gate(frozenset({target}))])
+    ProxyLogging._callback_capabilities_cache.clear()
+    caller: Final = _team_member(
+        models=["gpt-4.1-mini", target], team_models=["gpt-4.1-mini"], team_model_aliases={"fast": target}
+    )
+
+    assert await _v1_models(caller) == ["gpt-4.1-mini"]
+    assert "fast" not in await _model_group_rows(caller)
+
+
+@pytest.mark.asyncio
+async def test_a_healthy_only_listing_drops_a_team_alias_its_team_does_not_list_once_its_target_fails(
+    router: Router,
+) -> None:
+    router.health().health_checks.set_deployment_health_states(
+        {"gpt-4.1-id": {"is_healthy": False, "timestamp": time.time(), "reason": "health check failed"}}
+    )
+    caller: Final = _team_member(
+        models=["gpt-4.1-mini", "gpt-4.1"], team_models=["gpt-4.1-mini"], team_model_aliases={"fast": "gpt-4.1"}
+    )
+
+    listing: Final = await proxy_server.model_list(user_api_key_dict=caller, request=None, healthy_only=True)
+    assert [row["id"] for row in listing["data"]] == ["gpt-4.1-mini"]
 
 
 @pytest.mark.asyncio
