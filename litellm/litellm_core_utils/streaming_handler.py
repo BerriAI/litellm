@@ -2556,13 +2556,6 @@ class CustomStreamWrapper:
         if not cache_hit and self.logging_obj.llm_caching_handler is not None:
             self.logging_obj.llm_caching_handler.sync_add_streaming_response_to_cache(processed_chunk)
 
-    async def async_cache_streaming_response(self, processed_chunk, cache_hit: bool):
-        """
-        Caches the streaming response
-        """
-        if not cache_hit and self.logging_obj.llm_caching_handler is not None:
-            await self.logging_obj.llm_caching_handler.add_streaming_response_to_cache(processed_chunk)
-
     def run_success_logging_and_cache_storage(self, processed_chunk: object, cache_hit: bool):
         """
         Runs success logging in a thread and adds the response to the cache
@@ -3300,16 +3293,13 @@ class CustomStreamWrapper:
                 _stamp_streamed_metrics(response, complete_streaming_response)
                 _stamp_usage_cost(response, complete_streaming_response)
                 await self._async_record_final_response_cost(complete_streaming_response)
-                try:
-                    _copy = complete_streaming_response.model_copy(deep=True)
-                except RuntimeError:
-                    _copy = complete_streaming_response.model_copy()
-                create_cache_write_task(
-                    lambda: self.async_cache_streaming_response(
-                        processed_chunk=_copy,
-                        cache_hit=cache_hit,
-                    )
-                )
+                caching_handler: Final = self.logging_obj.llm_caching_handler
+                if not cache_hit and caching_handler is not None:
+                    try:
+                        _copy = complete_streaming_response.model_copy(deep=True)
+                    except RuntimeError:
+                        _copy = complete_streaming_response.model_copy()
+                    create_cache_write_task(lambda: caching_handler.add_streaming_response_to_cache(_copy))
             # Update hidden_params with final usage from
             # stream_chunk_builder (see sync __next__ for full comment).
             if (
