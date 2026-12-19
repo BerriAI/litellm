@@ -764,12 +764,16 @@ func buildTeamData(d *schema.ResourceData, teamID string) map[string]interface{}
 	}
 
 	for _, key := range []string{
-		"organization_id", "blocked", "team_member_permissions", "model_aliases",
+		"organization_id", "team_member_permissions", "model_aliases",
 		"guardrails", "prompts", "allowed_passthrough_routes",
 	} {
 		if v, ok := d.GetOk(key); ok {
 			teamData[key] = v
 		}
+	}
+
+	if configured, _ := attrConfigured(d, "blocked"); configured {
+		teamData["blocked"] = d.Get("blocked")
 	}
 
 	clearFields := teamClearFieldsSet(d)
