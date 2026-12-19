@@ -2,6 +2,7 @@ import asyncio
 import os
 from collections.abc import Iterator
 from dataclasses import replace
+from pathlib import Path
 from typing import Final
 from uuid import uuid4
 
@@ -9,7 +10,8 @@ import psycopg
 import pytest
 
 from litellm.proxy.agent_discovery.contracts import DiscoverySource
-from litellm.proxy.agent_discovery.database import Conflict, Store, Unavailable
+from litellm.proxy.agent_discovery.database import Conflict, Record, Store, Unavailable
+from litellm.proxy.agent_discovery.scans import Claim, claim, renew
 from litellm.proxy.agent_discovery.sources import DiscoverySourceEdit, create, edit, stop, sync
 
 pytestmark: Final = pytest.mark.asyncio
@@ -43,6 +45,67 @@ def isolated_store() -> Iterator[Store]:
 @pytest.fixture
 def store() -> Iterator[Store]:
     yield from isolated_store()
+
+
+MIGRATIONS: Final = Path(__file__).resolve().parents[3] / "litellm/proxy-extras/litellm_proxy_extras/migrations"
+SOURCE_SQL: Final = MIGRATIONS / "20261215090000_resource_discovery/migration.sql"
+INVENTORY_SQL: Final = MIGRATIONS / "20261215090100_resource_discovery_inventory/migration.sql"
+
+
+@pytest.fixture
+def source_schema(store: Store) -> Iterator[tuple[Store, psycopg.Connection]]:
+    from psycopg import sql
+
+    schema: Final = "partial_" + uuid4().hex
+    url: Final = store.connection()[0]
+    with psycopg.connect(url, autocommit=True) as db:
+        db.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        try:
+            db.execute(
+                sql.SQL('CREATE TABLE {}."LiteLLM_Config" (LIKE "LiteLLM_Config" INCLUDING ALL)').format(
+                    sql.Identifier(schema)
+                )
+            )
+            db.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+            with db.transaction():
+                db.execute(SOURCE_SQL.read_bytes())
+            yield replace(store, connection=lambda: (url, schema)), db
+        finally:
+            db.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
+@pytest.mark.parametrize(
+    ("claim_index", "isolation"),
+    [(True, "read committed"), (False, "read committed"), (False, "repeatable read")],
+    ids=["migrated", "schema_push", "schema_push_repeatable_read"],
+)
+async def test_twenty_replicas_produce_one_source_and_one_claim(
+    source_schema: tuple[Store, psycopg.Connection], claim_index: bool, isolation: str
+) -> None:
+    from psycopg.conninfo import make_conninfo
+
+    original, db = source_schema
+    url, schema = original.connection()
+    escaped: Final = isolation.replace(" ", "\\ ")
+    dsn: Final = make_conninfo(url, options=f"-c default_transaction_isolation={escaped}")
+    isolated: Final = replace(original, connection=lambda: (dsn, schema))
+    with db.transaction():
+        db.execute(INVENTORY_SQL.read_bytes())
+    if not claim_index:
+        db.execute("DROP INDEX discovery_claim, discovery_scope, discovery_name")
+    await create(isolated, AWS.model_copy(update={"name": "staging", "account": "210987654321"}))
+    replicas: Final = tuple(replace(isolated, slots=asyncio.Semaphore(2)) for _ in range(20))
+    created: Final = await asyncio.gather(*(create(replica, AWS) for replica in replicas), return_exceptions=True)
+    assert sum(isinstance(result, Record) for result in created) == 1, created
+    results: Final = await asyncio.gather(*(claim(replica) for replica in replicas), return_exceptions=True)
+    assert sum(isinstance(result, Claim) for result in results) == 1
+    assert all(result is None or isinstance(result, (Claim, psycopg.errors.LockNotAvailable)) for result in results), (
+        results
+    )
+    held: Final = db.execute(
+        'SELECT count(*) FROM "LiteLLM_ResourceDiscoverySource" WHERE scan_id IS NOT NULL'
+    ).fetchone()
+    assert held == (1,)
 
 
 async def test_transaction_uses_utc_for_lease_arithmetic(store: Store):
@@ -115,6 +178,44 @@ async def test_stalled_first_statement_is_abandoned(store: Store, monkeypatch: p
             assert isinstance(task.exception(), asyncio.TimeoutError)
         finally:
             task.cancel()
+
+
+async def require_claim(store: Store) -> Claim:
+    work: Final = await claim(store)
+    assert work is not None
+    return work
+
+
+async def test_partial_migration_makes_discovery_unavailable(source_schema: tuple[Store, psycopg.Connection]):
+    partial, db = source_schema
+    for action in (create(partial, AWS), claim(partial)):
+        with pytest.raises(psycopg.errors.UndefinedTable):
+            await action
+    assert db.execute('SELECT count(*) FROM "LiteLLM_Config"').fetchone() == (0,)
+
+
+@pytest.mark.parametrize("ended", ["expired", "stopped"])
+async def test_repeating_a_claim_returns_it_or_releases_it_once_it_ended(store: Store, ended: str) -> None:
+    source: Final = await create(store, AWS)
+    scan_id: Final = uuid4()
+    work: Final = await claim(store, scan_id)
+    assert work is not None and work.scan_id == scan_id
+    assert await claim(store, scan_id) == work
+    if ended == "stopped":
+        await stop(store, True, "operator")
+    else:
+        async with store.transaction() as tx:
+            await tx.db.execute(
+                """UPDATE "LiteLLM_ResourceDiscoverySource" SET expires=now()-interval '1 second' WHERE source_id=%s""",
+                (source.source_id,),
+            )
+    assert await claim(store, scan_id) is None
+    async with store.transaction(read=True) as tx:
+        released: Final = tx.get(source.source_id)
+    assert (released.pending, released.scan_id, released.result) == (None, None, "cancelled")
+    if ended == "stopped":
+        await stop(store, False, "operator")
+    assert (await require_claim(store)).record.source_id == source.source_id
 
 
 async def test_missing_switch_after_empty_stop_blocks_first_source(store: Store):
@@ -221,6 +322,117 @@ async def test_one_foundry_project_cannot_have_two_sources_that_differ_in_case(s
         await create(azure, project.model_copy(update={"name": "two", "project": "billing"}))
 
 
+async def test_revisions_fence_concurrent_edits_and_invalid_settings(store: Store):
+    source: Final = await create(store, AWS)
+    results: Final = await asyncio.gather(
+        *(edit(store, source.source_id, DiscoverySourceEdit(revision=1, name=name)) for name in ("first", "second")),
+        return_exceptions=True,
+    )
+    assert sum(isinstance(r, Conflict) for r in results) == 1
+    async with store.transaction() as tx:
+        assert tx.get(source.source_id).revision == 2
+        assert tx.get(source.source_id).source.name == ("second" if isinstance(results[0], Conflict) else "first")
+        await tx.db.execute('DELETE FROM "LiteLLM_Config" WHERE param_name=%s', (store.key,))
+    with pytest.raises(Unavailable):
+        await claim(store)
+    with pytest.raises(Unavailable):
+        await create(store, AWS)
+
+
+@pytest.mark.parametrize("interruption", ["failed_commit", "waiting_stop", "none"])
+async def test_dispatch_requires_a_committed_renewal_and_current_ownership(
+    source_schema: tuple[Store, psycopg.Connection], interruption: str
+) -> None:
+    isolated, db = source_schema
+    db.execute((MIGRATIONS / "20261215090100_resource_discovery_inventory/migration.sql").read_bytes())
+    source: Final = await create(isolated, AWS)
+    work: Final = await require_claim(isolated)
+    db.execute("""
+        CREATE TABLE barrier (id int PRIMARY KEY);
+        INSERT INTO barrier VALUES (1);
+        CREATE FUNCTION on_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM id FROM barrier FOR UPDATE;
+            IF NOT FOUND THEN RAISE EXCEPTION 'lease commit failed'; END IF;
+            RETURN NEW;
+        END $$;
+        CREATE CONSTRAINT TRIGGER on_commit AFTER UPDATE ON "LiteLLM_ResourceDiscoverySource"
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.scan_id IS NOT NULL)
+        EXECUTE PROCEDURE on_commit()
+    """)
+    sent: Final = asyncio.Event()
+    if interruption == "failed_commit":
+        db.execute("DELETE FROM barrier")
+        with pytest.raises(psycopg.errors.RaiseException, match="lease commit failed"):
+            await renew(isolated, work, sent.set)
+        assert not sent.is_set()
+        return
+    if interruption == "none":
+        assert await renew(isolated, work, sent.set)
+        assert sent.is_set()
+        return
+    async with await psycopg.AsyncConnection.connect(os.environ["DATABASE_URL"]) as blocker:
+        from psycopg import sql
+
+        _, schema = isolated.connection()
+        assert schema
+        await blocker.execute(sql.SQL("SELECT * FROM {} FOR UPDATE").format(sql.Identifier(schema, "barrier")))
+        pending: Final = asyncio.create_task(renew(isolated, work, sent.set))
+        async with asyncio.timeout(3):
+            while not (
+                row := await (
+                    await blocker.execute(
+                        "SELECT pid FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))"
+                    )
+                ).fetchone()
+            ):
+                await asyncio.sleep(0.01)
+            stopped: Final = asyncio.create_task(stop(isolated, True, "operator"))
+            while not await (
+                await blocker.execute(
+                    "SELECT 1 FROM pg_locks WHERE NOT granted AND %s=ANY(pg_blocking_pids(pid))", (row[0],)
+                )
+            ).fetchone():
+                await asyncio.sleep(0.01)
+    assert (await stopped).stopped
+    assert not await pending
+    assert not sent.is_set()
+    async with isolated.transaction(read=True) as tx:
+        assert tx.get(source.source_id).pending == work.scan_id
+
+
+async def test_other_resource_claim_blocks_dispatch_until_expiry(store: Store):
+    first: Final = await create(store, AWS)
+    work: Final = await require_claim(store)
+    async with store.transaction() as tx:
+        await tx.db.execute(
+            """UPDATE "LiteLLM_ResourceDiscoverySource" SET resource_type='mcp_server'
+            WHERE source_id=%s""",
+            (first.source_id,),
+        )
+    second: Final = await create(store, AWS.model_copy(update={"name": "second", "account": "222222222222"}))
+    assert await claim(store) is None
+    async with store.transaction() as tx:
+        await tx.db.execute(
+            """UPDATE "LiteLLM_ResourceDiscoverySource" SET expires=now() WHERE source_id=%s""",
+            (first.source_id,),
+        )
+    assert (await require_claim(store)).record.source_id == second.source_id
+    async with store.transaction(read=True) as tx:
+        row: Final = await (
+            await tx.db.execute(
+                'SELECT scan_id,pending FROM "LiteLLM_ResourceDiscoverySource" WHERE source_id=%s',
+                (first.source_id,),
+            )
+        ).fetchone()
+        assert row == {"scan_id": None, "pending": work.scan_id}
+
+
+@pytest.fixture
+def other() -> Iterator[Store]:
+    yield from isolated_store()
+
+
 @pytest.mark.parametrize(
     "stopped,timestamp",
     [
@@ -242,3 +454,17 @@ async def test_invalid_switch_blocks_transactions(store: Store, stopped: bool, t
     with pytest.raises(Unavailable):
         async with store.transaction():
             pytest.fail("invalid switch permitted a write transaction")
+
+
+async def test_ownership_requires_current_transaction_record(store: Store):
+    source: Final = await create(store, AWS)
+    work: Final = await claim(store)
+    assert work
+    async with store.transaction(read=True) as tx:
+        record: Final = tx.get(source.source_id)
+        assert tx.owns(record, work.scan_id)
+    async with replace(store, installation=uuid4()).transaction(read=True) as other:
+        assert not other.owns(record, work.scan_id)
+    await edit(store, source.source_id, DiscoverySourceEdit(revision=1, state="paused"))
+    async with store.transaction(read=True) as paused:
+        assert not paused.owns(record, work.scan_id)
