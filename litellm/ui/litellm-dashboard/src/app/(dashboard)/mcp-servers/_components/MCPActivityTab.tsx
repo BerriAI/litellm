@@ -1,15 +1,30 @@
+import { useDebouncedValue } from "@tanstack/react-pacer/debouncer";
 import { RefreshCw } from "lucide-react";
+import { parseAsInteger, parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import { useTranslation } from "react-i18next";
 
 import { useMCPToolCalls, type MCPToolCall } from "@/app/(dashboard)/hooks/mcpServers/useMCPToolCalls";
 import { ErrorState } from "@/components/shared/ErrorState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { displayTimestamp } from "@/i18n/displayDate";
+import { DEBOUNCE_WAIT_MS } from "@/utils/debounceConstants";
 
+const STATUSES = ["all", "success", "failure"] as const;
+const DAY_RANGES = [1, 7, 30] as const;
 const DEFAULT_DAYS = 7;
+
+const filterParsers = {
+  activity_days: parseAsInteger.withDefault(DEFAULT_DAYS),
+  activity_status: parseAsStringLiteral(STATUSES).withDefault("all"),
+  activity_user: parseAsString.withDefault(""),
+  activity_server: parseAsString.withDefault(""),
+  activity_tool: parseAsString.withDefault(""),
+};
 
 const ToolCallRow = ({ call }: { call: MCPToolCall }) => {
   const { t, i18n } = useTranslation();
@@ -34,8 +49,22 @@ const ToolCallRow = ({ call }: { call: MCPToolCall }) => {
 
 export const MCPActivityTab = () => {
   const { t } = useTranslation();
-  const query = useMCPToolCalls({ days: DEFAULT_DAYS });
+  const [filters, setFilters] = useQueryStates(filterParsers);
+  const [user] = useDebouncedValue(filters.activity_user.trim(), { wait: DEBOUNCE_WAIT_MS });
+  const [server] = useDebouncedValue(filters.activity_server.trim(), { wait: DEBOUNCE_WAIT_MS });
+  const [tool] = useDebouncedValue(filters.activity_tool.trim(), { wait: DEBOUNCE_WAIT_MS });
+  const days = DAY_RANGES.find((range) => range === filters.activity_days) ?? DEFAULT_DAYS;
+  const applied = { user, server, tool, days, status: filters.activity_status };
+  const query = useMCPToolCalls(applied);
   const calls = query.data?.pages.flatMap((page) => page.calls) ?? [];
+  const rangeItems = DAY_RANGES.map((range) => ({
+    value: String(range),
+    label: t("mcpServers.activityTab.range.days", { count: range }),
+  }));
+  const statusItems = STATUSES.map((status) => ({
+    value: status,
+    label: t(`mcpServers.activityTab.status.${status}`),
+  }));
 
   return (
     <div className="mt-4 space-y-4">
@@ -48,6 +77,62 @@ export const MCPActivityTab = () => {
           <RefreshCw className={query.isFetching ? "animate-spin" : undefined} />
           {t("mcpServers.activityTab.refresh")}
         </Button>
+      </div>
+
+      <div className="flex flex-wrap gap-3">
+        <Select
+          items={rangeItems}
+          value={String(days)}
+          onValueChange={(value: string | null) => void setFilters({ activity_days: Number(value ?? DEFAULT_DAYS) })}
+        >
+          <SelectTrigger className="w-40" aria-label={t("mcpServers.activityTab.range.label")}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {rangeItems.map(({ value, label }) => (
+              <SelectItem key={value} value={value}>
+                {label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <Select
+          items={statusItems}
+          value={filters.activity_status}
+          onValueChange={(value: (typeof STATUSES)[number] | null) => void setFilters({ activity_status: value })}
+        >
+          <SelectTrigger className="w-40" aria-label={t("mcpServers.activityTab.columns.status")}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {statusItems.map(({ value, label }) => (
+              <SelectItem key={value} value={value}>
+                {label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <Input
+          className="w-48"
+          aria-label={t("mcpServers.activityTab.filters.user")}
+          placeholder={t("mcpServers.activityTab.filters.user")}
+          value={filters.activity_user}
+          onChange={(event) => void setFilters({ activity_user: event.target.value })}
+        />
+        <Input
+          className="w-48"
+          aria-label={t("mcpServers.activityTab.filters.server")}
+          placeholder={t("mcpServers.activityTab.filters.server")}
+          value={filters.activity_server}
+          onChange={(event) => void setFilters({ activity_server: event.target.value })}
+        />
+        <Input
+          className="w-48"
+          aria-label={t("mcpServers.activityTab.filters.tool")}
+          placeholder={t("mcpServers.activityTab.filters.tool")}
+          value={filters.activity_tool}
+          onChange={(event) => void setFilters({ activity_tool: event.target.value })}
+        />
       </div>
 
       {query.isPending && (

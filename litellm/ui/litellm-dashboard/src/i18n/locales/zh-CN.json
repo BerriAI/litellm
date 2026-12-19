@@ -15183,9 +15183,19 @@
       "loading": "正在加载工具调用...",
       "empty": "没有可显示的工具调用。",
       "loadMore": "加载更多",
+      "range": {
+        "label": "时间范围",
+        "days_other": "最近 {{count}} 天"
+      },
       "status": {
+        "all": "所有状态",
         "success": "成功",
         "failure": "失败"
+      },
+      "filters": {
+        "user": "用户 ID",
+        "server": "服务器名称或 ID",
+        "tool": "工具名称"
       },
       "columns": {
         "time": "时间",

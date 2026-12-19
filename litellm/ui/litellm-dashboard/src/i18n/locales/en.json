@@ -15489,9 +15489,20 @@
       "loading": "Loading tool calls...",
       "empty": "No tool calls to show.",
       "loadMore": "Load more",
+      "range": {
+        "label": "Time range",
+        "days_one": "Last {{count}} day",
+        "days_other": "Last {{count}} days"
+      },
       "status": {
+        "all": "All statuses",
         "success": "Success",
         "failure": "Failure"
+      },
+      "filters": {
+        "user": "User ID",
+        "server": "Server name or ID",
+        "tool": "Tool name"
       },
       "columns": {
         "time": "Time",

@@ -1,8 +1,12 @@
-import { screen } from "@testing-library/react";
+import { Profiler } from "react";
+import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { OnUrlUpdateFunction } from "nuqs/adapters/testing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { renderWithProviders, testQueryClient } from "../../../../../tests/test-utils";
+import { chooseSelectOption, fireEvent, renderWithProviders, testQueryClient } from "../../../../../tests/test-utils";
+
+import { DEBOUNCE_WAIT_MS } from "@/utils/debounceConstants";
 
 import { MCPActivityTab } from "./MCPActivityTab";
 
@@ -45,13 +49,65 @@ describe("MCPActivityTab", () => {
     expect(screen.getByRole("row", { name: /bob search tool_two Failure upstream said no/ })).toBeInTheDocument();
   });
 
-  it("asks for the last seven days", async () => {
+  it("asks for the last seven days and narrows by the filters", async () => {
+    const user = userEvent.setup();
     renderWithProviders(<MCPActivityTab />);
     await screen.findByText("tool_one");
     const [first] = asked();
     const days = (Date.parse(first.get("end_date")!) - Date.parse(first.get("start_date")!)) / 86_400_000;
     expect(days).toBe(7);
     expect(first.has("status")).toBe(false);
+
+    await chooseSelectOption(user, screen.getByRole("combobox", { name: "Status" }), "Failure");
+    fireEvent.change(screen.getByRole("textbox", { name: "User ID" }), { target: { value: " bob " } });
+
+    await waitFor(() => expect(asked().at(-1)?.get("user_id")).toBe("bob"));
+    expect(asked().at(-1)?.get("status")).toBe("failure");
+  });
+
+  it("asks for the same calls again when the address with its filters is opened", async () => {
+    const user = userEvent.setup();
+    const onUrlUpdate = vi.fn<OnUrlUpdateFunction>();
+    const { unmount } = renderWithProviders(<MCPActivityTab />, { onUrlUpdate });
+    await screen.findByText("tool_one");
+    await chooseSelectOption(user, screen.getByRole("combobox", { name: "Status" }), "Failure");
+    await chooseSelectOption(user, screen.getByRole("combobox", { name: "Time range" }), "Last 30 days");
+    fireEvent.change(screen.getByRole("textbox", { name: "User ID" }), { target: { value: "bob" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Server name or ID" }), { target: { value: "search" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Tool name" }), { target: { value: "find" } });
+    await waitFor(() => expect(asked().at(-1)?.get("tool")).toBe("find"));
+    const address = onUrlUpdate.mock.calls.at(-1)![0].searchParams;
+    const filtersOf = (asking: URLSearchParams) =>
+      ["status", "user_id", "server", "tool"].map((name) => asking.get(name));
+    expect(filtersOf(asked().at(-1)!)).toEqual(["failure", "bob", "search", "find"]);
+
+    unmount();
+    testQueryClient.clear();
+    fetchMock.mockClear();
+    fetchMock.mockResolvedValue(Response.json({ calls: [call("two")], next_cursor: null }));
+    renderWithProviders(<MCPActivityTab />, { searchParams: address });
+
+    await screen.findByText("tool_two");
+    const [reopened] = asked();
+    expect(filtersOf(reopened)).toEqual(["failure", "bob", "search", "find"]);
+    const days = (Date.parse(reopened.get("end_date")!) - Date.parse(reopened.get("start_date")!)) / 86_400_000;
+    expect(days).toBe(30);
+  });
+
+  it("stops rendering once the filters have settled", async () => {
+    const pause = () => new Promise((resolve) => setTimeout(resolve, 3 * DEBOUNCE_WAIT_MS));
+    const onRender = vi.fn();
+    renderWithProviders(
+      <Profiler id="activity" onRender={onRender}>
+        <MCPActivityTab />
+      </Profiler>,
+    );
+    await screen.findByText("tool_one");
+    await pause();
+    const settled = onRender.mock.calls.length;
+    await pause();
+
+    expect(onRender).toHaveBeenCalledTimes(settled);
   });
 
   it("loads the next page over the same time range", async () => {
