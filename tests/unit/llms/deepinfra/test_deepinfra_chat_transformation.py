@@ -5,7 +5,10 @@ import os
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+from pydantic import TypeAdapter
+import respx
 
 # Add litellm to path
 import litellm
@@ -262,3 +265,42 @@ def test_deepinfra_reasoning_models_support_and_forward_reasoning_effort(
         drop_params=False,
     )
     assert mapped == {"reasoning_effort": "low"}
+
+
+def test_deepinfra_forwards_the_seed_logprobs_and_user_deepinfra_documents(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://api.deepinfra.com/v1/openai/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-deepinfra",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "meta-llama/Llama-3.3-70B-Instruct",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "ok"},
+                        "logprobs": {"content": [{"token": "ok", "logprob": -0.1, "bytes": [111, 107], "top_logprobs": []}]},
+                    }
+                ],
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model="deepinfra/meta-llama/Llama-3.3-70B-Instruct",
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="test-key",
+        seed=7,
+        logprobs=True,
+        user="user-1",
+    )
+
+    assert route.call_count == 1
+    sent: Final = TypeAdapter(dict[str, object]).validate_json(route.calls.last.request.content)
+    assert (sent["seed"], sent["logprobs"], sent["user"]) == (7, True, "user-1")
+    assert isinstance(response, litellm.ModelResponse)
+    logprobs: Final = response.choices[0].logprobs
+    assert logprobs is not None
+    assert logprobs["content"][0]["token"] == "ok"
