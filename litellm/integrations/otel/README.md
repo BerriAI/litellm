@@ -287,7 +287,12 @@ nothing here imports outside it:
   `capture_span_content` gates whether prompt/response bodies may be written as
   span attributes; it defaults **off** (`no_content`). A team or key can override
   the global mode per OTel v2 destination with `capture_message_content`; omitted
-  values follow the proxy's own callback for that backend, else the global mode. The Baggage allowlists are
+  values follow the proxy's own callback for that backend, else the global mode.
+  For the generic OTel V2 callback, set `LITELLM_OTEL_CAPTURE_ROOT_MESSAGES=true`
+  to include `gen_ai.input.messages` and `gen_ai.output.messages` on the proxy
+  request span as well as the child model call. This defaults to false. Span
+  content capture must also be enabled, and the request and callback message
+  redaction settings still apply. The Baggage allowlists are
   configurable, not hard-coded: set `LITELLM_OTEL_BAGGAGE_PROMOTED_KEYS` /
   `LITELLM_OTEL_BAGGAGE_METADATA_KEYS` /
   `LITELLM_OTEL_BAGGAGE_TEAM_METADATA_KEYS` (comma-separated) as env vars, or
