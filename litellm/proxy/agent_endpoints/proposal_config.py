@@ -54,6 +54,7 @@ _FLAG: Final[_Kind] = TypeAdapter(bool)
 _KINDS: Final[Mapping[ParamKind, _Kind]] = MappingProxyType(
     {
         "text": _TEXT,
+        "path": _TEXT,
         "url": _TEXT,
         "secret": _TEXT,
         "amount": _AMOUNT,

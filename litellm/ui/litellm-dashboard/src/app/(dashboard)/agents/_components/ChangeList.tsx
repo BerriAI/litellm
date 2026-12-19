@@ -18,16 +18,16 @@ export function ChangeList({
   const page = useChanges(resourceId, status, !detail || Boolean(resourceId));
   const rows = page.data?.pages.flatMap((part) => part.items) ?? [];
   if (detail && !resourceId) return detail(null);
-  if (page.isError) {
-    return (
-      <div role="alert">
-        {t("loadFailed")}
-        <Button variant="link" onClick={() => void page.refetch()}>
-          {t("retry")}
-        </Button>
-      </div>
-    );
-  }
+  const retry = page.isFetchNextPageError ? page.fetchNextPage : page.refetch;
+  const failed = page.isError && (
+    <div role="alert">
+      {t("loadFailed")}
+      <Button variant="link" disabled={page.isFetching} onClick={() => void retry()}>
+        {t("retry")}
+      </Button>
+    </div>
+  );
+  if (failed && (detail || !page.data)) return failed;
   if (page.isPending || (page.isFetching && !page.isFetchingNextPage)) return <p role="status">{t("loading")}</p>;
   const latest = rows[0];
   if (detail) return detail(latest?.kind === "delete" ? null : latest?.version ?? null);
@@ -59,7 +59,8 @@ export function ChangeList({
           </span>
         </button>
       ))}
-      {page.hasNextPage && (
+      {failed}
+      {page.hasNextPage && !failed && (
         <Button disabled={page.isFetching} variant="outline" onClick={() => void page.fetchNextPage()}>
           {t("more")}
         </Button>

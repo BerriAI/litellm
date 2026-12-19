@@ -192,14 +192,15 @@ def is_sealed(value: str) -> bool:
 
 
 def _opened(envelope: str, key: str) -> bytes:
-    prefix: Final = _FIPS_PREFIX if envelope.startswith(_FIPS_PREFIX) else _PREFIX
+    fips: Final = fips_mode_active()
+    prefix: Final = _FIPS_PREFIX if fips else _PREFIX
     encoded: Final = envelope.removeprefix(prefix)
     if encoded == envelope:
-        raise ValueError("Unknown revision envelope.")
+        raise ValueError("Not an envelope this mode writes.")
     sealed: Final = b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
     if len(sealed) < _NONCE_BYTES + _TAG_BYTES:
         raise ValueError("Truncated revision envelope.")
-    if prefix == _PREFIX:
+    if not fips:
         cipher: Final = AESGCM(sha256(key.encode()).digest())
         return cipher.decrypt(sealed[:_NONCE_BYTES], sealed[_NONCE_BYTES:], prefix.encode())
     try:
@@ -232,7 +233,7 @@ def resealed(envelope: str, *, from_key: str, to_key: str) -> str | None:
 
     Raises HistoryKeyUnavailable when ``to_key`` cannot encrypt, so that a rotation stops instead of skipping it.
     """
-    if from_key == to_key and envelope.startswith(_FIPS_PREFIX if fips_mode_active() else _PREFIX):
+    if from_key == to_key:
         return None
     try:
         snapshot: Final = unseal(envelope, signing_key=from_key)

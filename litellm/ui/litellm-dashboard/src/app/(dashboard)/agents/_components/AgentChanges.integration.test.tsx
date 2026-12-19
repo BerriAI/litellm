@@ -398,6 +398,24 @@ describe("agent change requests", () => {
     expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
   });
 
+  it("keeps the changes it has when the next page fails, and tries that page again", async () => {
+    const user = userEvent.setup();
+    requested
+      .mockImplementationOnce(() => Response.json({ items: [row], next_cursor: "next" }))
+      .mockImplementationOnce(() => Response.json({}, { status: 503 }))
+      .mockImplementationOnce(() =>
+        Response.json({ items: [{ ...row, id: "q", resource_id: "other" }], next_cursor: null }),
+      );
+    renderWithProviders(ui, { searchParams: { changes: "queue" } });
+    await user.click(await screen.findByRole("button", { name: "Load more" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load change requests.");
+    expect(screen.getByText(/a · t/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText(/other · t/)).toBeInTheDocument();
+    expect(requested).toHaveBeenLastCalledWith("GET", `${root}?status=proposed&cursor=next`, null);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("routes the request and rejection note through the selected dataplane", async () => {
     const user = userEvent.setup();
     const plane = {

@@ -58,6 +58,11 @@ _urls: Final = st.builds(
 )
 _by_kind: Final[Mapping[ParamKind, st.SearchStrategy[object]]] = {
     "text": _words,
+    "path": st.builds(
+        lambda start, query: f"{start}card.json{query}",
+        st.sampled_from(("", "/")),
+        st.just("") | _secrets.map(lambda secret: f"?token={secret}&next=https://a.example.com"),
+    ),
     "url": _urls,
     "secret": _secrets,
     "amount": st.integers(0, 3) | st.floats(0, 3),

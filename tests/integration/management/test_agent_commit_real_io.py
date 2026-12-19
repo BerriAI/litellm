@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final
@@ -11,7 +12,7 @@ from fastapi import HTTPException
 
 from litellm.proxy import proxy_server
 from litellm.proxy.agent_endpoints import agent_commit, agent_history
-from litellm.proxy.agent_endpoints.agent_commit import Reviewed, Saved, is_outage, transaction
+from litellm.proxy.agent_endpoints.agent_commit import Reviewed, Saved, is_outage, transaction, with_decoded_json
 from litellm.proxy.agent_endpoints.agent_history import Revision
 from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, unseal
@@ -27,7 +28,7 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 _HISTORY: Final = 'SELECT version, kind FROM "LiteLLM_AgentRevision" WHERE resource_id=%s ORDER BY version'
-_BLOCKED: Final = "SELECT 1 FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0"
+_BLOCKED_BY: Final = "SELECT 1 FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))"
 
 
 @pytest.fixture(scope="module")
@@ -251,6 +252,13 @@ async def test_history_stays_readable_after_the_encryption_key_is_rotated(
     assert [unseal(config, signing_key="rotated-only").rpm_limit for config in (created, patched)] == [None, 7]
 
 
+def test_an_agents_json_reads_the_same_whether_a_query_returns_text_or_values() -> None:
+    values: Final = {"agent_card_params": {"name": "a"}, "litellm_params": {"k": [1]}, "static_headers": {}}
+    stored: Final = {"agent_name": "a", "kill_switch": None}
+    as_text: Final = {name: json.dumps(value) for name, value in values.items()}
+    assert with_decoded_json({**stored, **as_text}) == with_decoded_json({**stored, **values}) == {**stored, **values}
+
+
 Save = Callable[[AgentRegistry, "PrismaClient", str], Awaitable[AgentResponse | Mapping[str, object]]]
 _SAVES: Final[Mapping[str, Save]] = {
     "admin_edit": lambda registry, client, agent: registry.update_agent_in_db(
@@ -267,8 +275,9 @@ async def _race(
     with psycopg.connect(database) as winner, psycopg.connect(database, autocommit=True) as observer:
         winner.execute('SELECT 1 FROM "LiteLLM_AgentsTable" WHERE agent_id=%s FOR UPDATE', (agent,))
         pending: Final = asyncio.create_task(asyncio.wait_for(save(registry, client, agent), timeout=20))
+        held_by: Final = (winner.info.backend_pid,)
         await asyncio.to_thread(
-            eventually, lambda: observer.execute(_BLOCKED).fetchall(), lambda rows: len(rows) == 1, seconds=2.5
+            eventually, lambda: observer.execute(_BLOCKED_BY, held_by).fetchall(), lambda rows: len(rows) == 1, seconds=2.5
         )
         winner.execute(first, (agent,))
         winner.commit()

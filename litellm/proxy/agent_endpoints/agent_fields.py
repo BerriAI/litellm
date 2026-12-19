@@ -10,16 +10,17 @@ from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, FrozenJs
 from litellm.types.agents import AgentCard
 
 ParamKind: TypeAlias = Literal[
-    "text", "url", "secret", "amount", "count", "flag", "names", "headers", "values", "oauth"
+    "text", "path", "url", "secret", "amount", "count", "flag", "names", "headers", "values", "oauth"
 ]
 PARAMS: Final[Mapping[str, ParamKind]] = MappingProxyType(
     {
         **dict.fromkeys(
             "model custom_llm_provider api_version client_id scope aws_region_name aws_role_name vertex_project "
-            "vertex_location instance_id wxo_agent_id username auth_mode thread_id agent_card_path "
+            "vertex_location instance_id wxo_agent_id username auth_mode thread_id tenant_id "
             "a2a_protocol_version".split(),
             "text",
         ),
+        "agent_card_path": "path",
         **dict.fromkeys("api_base base_url workspace_url cp4d_host".split(), "url"),
         **dict.fromkeys(
             "api_key client_secret aws_access_key_id aws_secret_access_key aws_session_token".split(),
@@ -111,11 +112,15 @@ def _public_pieces(text: str) -> Iterator[str]:
     yield text[done:]
 
 
+def _public_path(text: str) -> str:
+    """A path, perhaps after a host, without its parameters."""
+    parameters: Final = _PARAMETERS.search(text)
+    path: Final = "".join(_public_pieces(text if parameters is None else text[: parameters.start()]))
+    return path if parameters is None else f"{path}?{REDACTED_BY_LITELM_STRING}"
+
+
 def _public_text(text: str) -> str:
-    if "://" in text:
-        return "".join(_public_pieces(text))
-    relative: Final = text.startswith("/") and _PARAMETERS.search(text)
-    return f"{_PARAMETERS.split(text)[0]}?{REDACTED_BY_LITELM_STRING}" if relative else text
+    return _public_path(text) if text.startswith("/") else "".join(_public_pieces(text))
 
 
 def shown(value: FrozenJsonValue) -> FrozenJsonValue:
@@ -136,8 +141,10 @@ class Leaf:
 
     @property
     def display(self) -> FrozenJsonValue:
-        empty: Final = self.value is None or self.value == {}
-        return shown(self.value) if empty or is_public(self.path) else REDACTED_BY_LITELM_STRING
+        if self.value is not None and self.value != {} and not is_public(self.path):
+            return REDACTED_BY_LITELM_STRING
+        is_path: Final = self.path[0] == "litellm_params" and PARAMS.get(self.path[-1]) == "path"
+        return _public_path(self.value) if is_path and isinstance(self.value, str) else shown(self.value)
 
     @property
     def hides_something(self) -> bool:

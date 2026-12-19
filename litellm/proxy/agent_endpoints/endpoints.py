@@ -37,7 +37,7 @@ from litellm.proxy.a2a.agent_card import (
     normalize_protocol_version,
     point_agent_card_at_proxy,
 )
-from litellm.proxy.agent_endpoints.agent_commit import is_outage
+from litellm.proxy.agent_endpoints.agent_commit import is_outage, with_decoded_json
 from litellm.proxy.agent_endpoints.agent_registry import (
     AgentIdWhere,
     AgentRegistry,
@@ -169,7 +169,7 @@ def _managed_agent(row: Mapping[str, object]) -> AgentResponse | None:
     # Prisma's own model keeps the response shape that the A2A registry serves. It decodes JSON columns from text.
     try:
         permission: Final = LiteLLM_ObjectPermissionTable.model_validate(stored).model_dump() if stored else None
-        return AgentResponse.model_validate({**row, "object_permission": permission})
+        return AgentResponse.model_validate({**with_decoded_json(row), "object_permission": permission})
     except ValidationError:
         verbose_proxy_logger.warning("Agent %s has a row that cannot be read", row["agent_id"])
         return None

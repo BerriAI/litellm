@@ -160,6 +160,29 @@ def test_a_suggestion_resubmits_to_the_same_visible_change() -> None:
     assert isinstance(again, AgentSnapshot) and same_configuration(again, proposed)
 
 
+def test_a_suggestion_still_removes_the_credential_its_author_removed() -> None:
+    base: Final = agent(litellm_params={"model": "m", "api_key": "k", "extra_headers": {"X-Key": "v"}})
+    proposed: Final = edited(base, {"litellm_params": None})
+    assert isinstance(proposed, AgentSnapshot)
+    suggestion: Final = json.loads(canonical_json_bytes(suggested_change(base, proposed)))
+    assert suggestion == {"litellm_params": {"model": None, "api_key": None, "extra_headers": {"X-Key": None}}}
+    again: Final = edited(base, suggestion)
+    assert isinstance(again, AgentSnapshot)
+    assert not {"model", "api_key"} & (again.litellm_params or {}).keys()
+
+
+def test_a_suggestion_does_not_clear_settings_because_a_hidden_one_was_added() -> None:
+    base: Final = agent(litellm_params=None)
+    proposed: Final = edited(base, {"litellm_params": {"api_key": "k"}})
+    assert isinstance(proposed, AgentSnapshot)
+    assert suggested_change(base, proposed) == {}
+
+
+def test_a_suggestion_leaves_out_a_removal_its_author_could_not_propose() -> None:
+    base: Final = agent(litellm_params={"model": "m", "a_setting_nobody_has_listed": "v"})
+    assert suggested_change(base, agent(litellm_params={})) == {"litellm_params": {"model": None}}
+
+
 @pytest.mark.parametrize("capabilities", [{}, {"streaming": True}])
 def test_the_suggestion_for_a_rejected_new_agent_can_be_sent_again(capabilities: dict[str, object]) -> None:
     def create(change: dict[str, object]) -> AgentSnapshot | Refused:
@@ -178,6 +201,7 @@ def test_a_restore_keeps_the_account_a_live_credential_belongs_to() -> None:
             "model": "new",
             "api_key": "live",
             "client_id": "live-id",
+            "tenant_id": "live-tenant",
             "make_public": True,
             "databricks_oauth": {"client_id": "live-oauth", "client_secret": "live"},
         },
@@ -190,6 +214,7 @@ def test_a_restore_keeps_the_account_a_live_credential_belongs_to() -> None:
             "timeout": 3,
             "api_key": "old",
             "client_id": "old-id",
+            "tenant_id": "old-tenant",
             "make_public": False,
             "extra_body": {"k": "old"},
             "databricks_oauth": {"client_id": "old-oauth", "client_secret": "old", "scope": "all"},
@@ -206,6 +231,7 @@ def test_a_restore_keeps_the_account_a_live_credential_belongs_to() -> None:
             "timeout": 3,
             "api_key": "live",
             "client_id": "live-id",
+            "tenant_id": "live-tenant",
             "make_public": True,
             "databricks_oauth": {"client_id": "live-oauth", "client_secret": "live", "scope": "all"},
         },

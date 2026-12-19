@@ -6,6 +6,7 @@ from typing import Final
 from litellm.proxy.agent_endpoints.agent_destinations import check_destinations, destinations
 from litellm.proxy.agent_endpoints.agent_fields import (
     ADMIN_PARAMS,
+    PARAMS,
     PROXY_CARD_FIELDS,
     Leaf,
     Path,
@@ -22,7 +23,7 @@ from litellm.proxy.agent_endpoints.agent_snapshot import (
 )
 from litellm.proxy.agent_endpoints.change_refusal import Refused
 
-_HALF_CREDENTIALS: Final = frozenset(("client_id", "username", "auth_mode"))
+_HALF_CREDENTIALS: Final = frozenset(("client_id", "tenant_id", "username", "auth_mode"))
 _ADMIN_COLUMNS: Final = frozenset(("static_headers", "extra_headers", "kill_switch"))
 _UPSTREAM_ADDRESSES: Final = frozenset(
     ("agent_card_params", name) for name in ("url", "additionalInterfaces", "supportedInterfaces")
@@ -139,16 +140,20 @@ def review_diff(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJs
 
 def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJsonObject:
     """The visible part of what an author proposed, ready to edit and submit again. A null removes a setting."""
+    sections: Final = frozenset(path[:end] for path in leaves(proposed) for end in range(1, len(path)))
 
     def resubmittable(path: Path, leaf: Leaf | None) -> bool:
         if path[0] not in _PROPOSABLE or (path[0] == "agent_name" and base is not None):
             return False
         if path[1:2] and path[1] in (ADMIN_PARAMS if path[0] == "litellm_params" else PROXY_CARD_FIELDS):
             return False
-        if not is_public(path) or (leaf is not None and leaf.hides_something):
+        if leaf is None:
+            # An empty section that now holds settings was filled, not removed. Removing a secret shows nothing of it.
+            return path not in sections and (is_public(path) or (path[0] == "litellm_params" and path[1] in PARAMS))
+        if not is_public(path) or leaf.hides_something:
             return False
         # A new agent has every column, used or not. Inside a card, even an empty object may be required.
-        unused: Final = leaf is None or leaf.value is None or (len(path) == 1 and leaf.value == {})
+        unused: Final = leaf.value is None or (len(path) == 1 and leaf.value == {})
         return base is not None or not unused
 
     return _nested(

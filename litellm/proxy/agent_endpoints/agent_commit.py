@@ -210,17 +210,20 @@ async def transaction(client: PrismaClient, work: Callable[[PrismaTransaction], 
         return refusal
 
 
-def _snapshot_of(row: AgentResponse | Mapping[str, object]) -> AgentSnapshot:
-    columns: Final = row.model_dump() if isinstance(row, BaseModel) else row
+def with_decoded_json(row: Mapping[str, object]) -> Mapping[str, object]:
+    """``row`` with the agent's JSON columns as values, since a raw query may return them as text."""
 
     def decoded(name: str) -> object:
-        value: Final = columns.get(name)
+        value: Final = row.get(name)
         return _STORED_JSON.validate_json(value) if isinstance(value, str) else value
 
+    return {**row, **{name: decoded(name) for name in _STORED_JSON_COLUMNS}}
+
+
+def _snapshot_of(row: AgentResponse | Mapping[str, object]) -> AgentSnapshot:
+    columns: Final = row.model_dump() if isinstance(row, BaseModel) else row
     try:
-        return AgentSnapshot.from_mapping(
-            {**columns, **{name: decoded(name) for name in _STORED_JSON_COLUMNS}}
-        ).normalized()
+        return AgentSnapshot.from_mapping(with_decoded_json(columns)).normalized()
     except (TypeError, ValueError):
         raise UnreadableRevision("The stored agent configuration has an unexpected shape.") from None
 

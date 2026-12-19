@@ -196,8 +196,9 @@ def test_a_rotation_skips_what_the_old_key_cannot_open_but_stops_when_the_new_ke
         resealed(envelope, from_key=old, to_key=" ")
 
 
-def test_either_mode_reads_what_the_other_stored(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_each_mode_reads_only_the_form_it_writes(monkeypatch: pytest.MonkeyPatch) -> None:
     key, snapshot = _key(), AgentSnapshot("a", litellm_params={"k": "v"})
+    renewed: Final = _key()
     standard: Final = seal(snapshot, signing_key=key)
     # OpenSSL offers these two primitives only on a FIPS build, so the test supplies the same constructions.
     monkeypatch.setattr(
@@ -211,14 +212,16 @@ def test_either_mode_reads_what_the_other_stored(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(agent_snapshot, "fips_mode_active", lambda: True)
     sealed: Final = seal(snapshot, signing_key=key)
     assert (standard.startswith(STANDARD), sealed.startswith(FIPS)) == (True, True)
+    assert unseal(sealed, signing_key=key) == snapshot
+    assert unseal(resealed(sealed, from_key=key, to_key=renewed) or "", signing_key=renewed) == snapshot
     assert resealed(sealed, from_key=key, to_key=key) is None
-    assert (resealed(standard, from_key=key, to_key=key) or "").startswith(FIPS)
-    assert unseal(sealed, signing_key=key) == unseal(standard, signing_key=key) == snapshot
-    with pytest.raises(UnreadableRevision):
-        unseal(sealed, signing_key=_key())
+    assert resealed(standard, from_key=key, to_key=renewed) is None
+    for envelope, opening in ((standard, key), (sealed, renewed)):
+        with pytest.raises(UnreadableRevision):
+            unseal(envelope, signing_key=opening)
     with pytest.raises(HistoryKeyUnavailable):
         seal(snapshot, signing_key="short")
     monkeypatch.setattr(agent_snapshot, "fips_mode_active", lambda: False)
-    assert resealed(standard, from_key=key, to_key=key) is None
-    assert (resealed(sealed, from_key=key, to_key=key) or "").startswith(STANDARD)
-    assert unseal(sealed, signing_key=key) == snapshot
+    assert unseal(standard, signing_key=key) == snapshot
+    with pytest.raises(UnreadableRevision):
+        unseal(sealed, signing_key=key)

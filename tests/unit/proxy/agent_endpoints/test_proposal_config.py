@@ -1,6 +1,7 @@
 import json
 from collections.abc import Mapping
 from functools import reduce
+from importlib.resources import files
 from typing import Final
 
 import pytest
@@ -8,6 +9,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from litellm.constants import REDACTED_BY_LITELM_STRING
+from litellm.proxy.agent_endpoints.agent_fields import PARAMS
 from litellm.proxy.agent_endpoints.agent_review import displayed
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, canonical_json_bytes, same_configuration
 from litellm.proxy.agent_endpoints.change_refusal import Refused
@@ -153,6 +155,17 @@ def test_a_mistake_in_a_new_agent_is_named(change: dict[str, object], refusal: t
 def test_each_parameter_has_one_type(name: str, bad: object) -> None:
     code, field = _why(_with_params(**{name: bad}))
     assert code == "invalid_field" and field is not None and field.startswith(f"litellm_params.{name}")
+
+
+def test_every_parameter_the_create_form_asks_for_can_be_proposed() -> None:
+    forms: Final = json.loads(
+        files("litellm.proxy.public_endpoints").joinpath("agent_create_fields.json").read_text(encoding="utf-8")
+    )
+    asked: Final = {
+        field["key"] for form in forms for field in form["credential_fields"] if field["include_in_litellm_params"]
+    }
+    assert "tenant_id" in asked
+    assert asked - PARAMS.keys() == set()
 
 
 @pytest.mark.parametrize("reference", ["os.environ/SECRET", " oidc/provider", "aws_kms/key-1", "a\x00b"])
@@ -372,6 +385,7 @@ def test_an_agent_can_move_when_its_credentials_do_not_follow(live: AgentSnapsho
 
 NEEDS_KEY: Final = ("invalid_field", "litellm_params.api_key")
 OAUTH: Final = {"client_id": "i", "client_secret": "s"}
+ENTRA: Final = {"tenant_id": "t", "client_id": "i", "client_secret": "s"}
 AGENTCORE: Final = "agentcore/arn:aws:bedrock-agentcore:us-west-2:888602223428:runtime/agent"
 
 
@@ -390,6 +404,8 @@ AGENTCORE: Final = "agentcore/arn:aws:bedrock-agentcore:us-west-2:888602223428:r
         (None, {"custom_llm_provider": "bedrock", "model": AGENTCORE}, A, False),
         (None, {"custom_llm_provider": "bedrock", "model": AGENTCORE, "api_base": B}, A, True),
         (None, {"custom_llm_provider": "bedrock", "model": "nova"}, A, True),
+        (None, {"custom_llm_provider": "azure_ai", "model": "azure_ai/agents/a", **ENTRA}, A, True),
+        (None, ENTRA, A, False),
         (None, {"model": "m"}, A, False),
         ({"custom_llm_provider": "langgraph"}, {"timeout": 5}, A, False),
         ({"custom_llm_provider": "langgraph"}, {}, "https://a.example.com/v2", False),
