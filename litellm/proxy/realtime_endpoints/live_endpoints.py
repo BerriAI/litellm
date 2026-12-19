@@ -28,7 +28,7 @@ from litellm.proxy.realtime_endpoints.live_delegation import (
     deployment_delegation,
     live_client_frame,
 )
-from litellm.proxy.realtime_endpoints.sideband import join_sideband, webrtc_calls_are_metered
+from litellm.proxy.realtime_endpoints.sideband import SidebandJoined, join_sideband, webrtc_calls_are_metered
 from litellm.realtime_api.main import live_guardrails_configured, live_session_upstream
 from litellm.types.llms.custom_http import httpxSpecialProvider
 
@@ -99,7 +99,7 @@ async def _start_live_billing_sideband(session: _LiveSession, user_api_key_dict:
         _route_realtime_websocket_session,  # pyright: ignore[reportPrivateUsage]  # the WebSocket session route owns live metering
     )
 
-    return await join_sideband(
+    joined: Final = await join_sideband(
         _LIVE_SESSIONS_PATH,
         session.session_id,
         lambda client, metered_seconds: _route_realtime_websocket_session(
@@ -120,6 +120,7 @@ async def _start_live_billing_sideband(session: _LiveSession, user_api_key_dict:
             pinned_deployment_id=session.deployment_id,
         ),
     )
+    return isinstance(joined, SidebandJoined)
 
 
 async def _requested_session(request: Request) -> tuple[Mapping[str, object], Mapping[str, object], str] | None:
