@@ -3,6 +3,7 @@ import { Search } from "lucide-react";
 import type { ParseKeys } from "i18next";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -10,6 +11,8 @@ import { cn } from "@/lib/cva.config";
 import { fetchDiscoverableMCPServers } from "@/components/networking";
 import { DiscoverableMCPServer, DiscoverMCPServersResponse } from "@/components/mcp_tools/types";
 import { resolveLogoSrc } from "@/lib/assetPaths";
+import { CatalogInstallBar } from "./CatalogInstall/CatalogInstallBar";
+import { isOneClick, toggled } from "./CatalogInstall/request";
 
 const ALL_CATEGORIES = "All";
 const CATEGORY_LABELS = new Map<string, ParseKeys>([
@@ -31,8 +34,10 @@ interface MCPDiscoveryProps {
   onClose: () => void;
   onSelectServer: (server: DiscoverableMCPServer) => void;
   onCustomServer: () => void;
+  onInstalled: () => void;
   initialQuery?: string;
   accessToken: string | null;
+  canInstall: boolean;
 }
 
 const INITIAL_COLORS = [
@@ -51,6 +56,8 @@ function getInitialAvatar(name: string) {
   const colorIndex = name.split("").reduce((acc, ch) => acc + ch.charCodeAt(0), 0) % INITIAL_COLORS.length;
   return { initial, backgroundClass: INITIAL_COLORS[colorIndex] };
 }
+
+const titleId = (server: DiscoverableMCPServer) => `mcp-catalog-${server.name}`;
 
 const ServerLabel: React.FC<{ server: DiscoverableMCPServer }> = ({ server }) => {
   const avatar = getInitialAvatar(server.title || server.name);
@@ -78,7 +85,9 @@ const ServerLabel: React.FC<{ server: DiscoverableMCPServer }> = ({ server }) =>
       >
         {avatar.initial}
       </div>
-      <span className="flex-1 truncate text-sm">{server.title || server.name}</span>
+      <span id={titleId(server)} className="flex-1 truncate text-sm">
+        {server.title || server.name}
+      </span>
     </>
   );
 };
@@ -88,16 +97,21 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
   onClose,
   onSelectServer,
   onCustomServer,
+  onInstalled,
   initialQuery = "",
   accessToken,
+  canInstall,
 }) => {
   const { t } = useTranslation();
+  const canTick = (server: DiscoverableMCPServer) => canInstall && isOneClick(server);
   const categoryLabel = (category: string) => {
     const key = CATEGORY_LABELS.get(category);
     return key ? t(key) : category;
   };
   const [servers, setServers] = useState<DiscoverableMCPServer[]>([]);
   const [categories, setCategories] = useState<string[]>([]);
+  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const [isAdding, setIsAdding] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
@@ -131,6 +145,7 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
     if (isVisible) {
       setSearchQuery(initialQuery);
       setSelectedCategory(ALL_CATEGORIES);
+      setSelected(new Set());
     }
   }, [isVisible, initialQuery]);
 
@@ -156,20 +171,20 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
   }, [filteredServers]);
 
   return (
-    <Dialog open={isVisible} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="sm:max-w-[1000px]">
+    <Dialog open={isVisible} onOpenChange={(open) => !open && !isAdding && onClose()}>
+      <DialogContent className="flex max-h-[95vh] flex-col overflow-y-auto sm:max-w-[1000px]">
         <DialogHeader>
           <div className="flex items-center justify-between border-b border-border pb-4">
             <div className="flex items-center space-x-3">
               <DialogTitle className="text-xl font-semibold">{t("mcpServers.discovery.title")}</DialogTitle>
             </div>
-            <Button variant="link" size="sm" className="mr-8" onClick={onCustomServer}>
+            <Button variant="link" size="sm" className="mr-8" disabled={isAdding} onClick={onCustomServer}>
               {t("mcpServers.discovery.customServer")}
             </Button>
           </div>
         </DialogHeader>
 
-        <div className="max-h-[65vh] overflow-y-auto">
+        <div className="max-h-[65vh] min-h-48 overflow-y-auto" inert={isAdding}>
           {/* Filter pills */}
           <div className="mb-3 flex flex-wrap gap-1.5">
             {[ALL_CATEGORIES, ...categories].map((cat) => {
@@ -235,31 +250,69 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
                 </div>
                 <div className="grid gap-x-4 sm:grid-cols-2">
                   {categoryServers.map((server) => {
+                    const title = server.title || server.name;
+                    if (!canTick(server)) {
+                      return (
+                        <button
+                          type="button"
+                          aria-label={title}
+                          key={server.name}
+                          onClick={() => onSelectServer(server)}
+                          className="flex min-w-0 items-center rounded-md px-2.5 py-2 text-left transition-colors hover:bg-accent"
+                        >
+                          <ServerLabel server={server} />
+                          {server.self_hosted ? (
+                            <span className="ml-2 shrink-0 text-xs text-muted-foreground">
+                              {t("mcpServers.discovery.needsEndpoint")}
+                            </span>
+                          ) : (
+                            <span aria-hidden className="ml-2 shrink-0 text-sm text-muted-foreground">
+                              &#8250;
+                            </span>
+                          )}
+                        </button>
+                      );
+                    }
                     return (
-                      <button
-                        type="button"
-                        aria-label={server.title || server.name}
+                      <div
                         key={server.name}
-                        onClick={() => onSelectServer(server)}
-                        className="flex min-w-0 items-center rounded-md px-2.5 py-2 text-left transition-colors hover:bg-accent"
+                        className="flex min-w-0 items-center rounded-md px-2.5 transition-colors hover:bg-accent"
                       >
-                        <ServerLabel server={server} />
-                        {server.self_hosted ? (
-                          <span className="ml-2 shrink-0 text-xs text-muted-foreground">
-                            {t("mcpServers.discovery.needsEndpoint")}
-                          </span>
-                        ) : (
-                          <span aria-hidden className="ml-2 shrink-0 text-sm text-muted-foreground">
-                            &#8250;
-                          </span>
-                        )}
-                      </button>
+                        <label className="flex min-w-0 flex-1 cursor-pointer items-center py-2">
+                          <Checkbox
+                            className="mr-3"
+                            aria-labelledby={titleId(server)}
+                            checked={selected.has(server.name)}
+                            onCheckedChange={(checked) => setSelected(toggled(selected, [server.name], checked))}
+                          />
+                          <ServerLabel server={server} />
+                        </label>
+                        <Button
+                          variant="link"
+                          size="xs"
+                          aria-label={t("mcpServers.discovery.configureServer", { server: title })}
+                          onClick={() => onSelectServer(server)}
+                        >
+                          {t("mcpServers.discovery.configure")}
+                        </Button>
+                      </div>
                     );
                   })}
                 </div>
               </div>
             ))}
         </div>
+        {accessToken && (
+          <CatalogInstallBar
+            accessToken={accessToken}
+            selected={selected}
+            onSelectedChange={setSelected}
+            isAdding={isAdding}
+            onAddingChange={setIsAdding}
+            onInstalled={onInstalled}
+            onClose={onClose}
+          />
+        )}
       </DialogContent>
     </Dialog>
   );
