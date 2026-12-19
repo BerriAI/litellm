@@ -525,6 +525,9 @@ public_model_groups: Optional[List[str]] = None
 public_skills_index: bool = False
 public_agent_groups: Optional[List[str]] = None
 agent_search_embedding_model: Optional[str] = None
+memory_v2_enabled: bool = False
+memory_embedding_model: Optional[str] = None
+memory_s3_vector_index: Optional[str] = None
 mcp_tool_search: Optional[Mapping[str, object]] = None
 skill_search_embedding_model: Optional[str] = None
 # Supports both old format (Dict[str, str]) and new format (Dict[str, Dict[str, Any]])
