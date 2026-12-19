@@ -137,7 +137,7 @@ from litellm.proxy.management_endpoints.sso_helper_utils import (
     check_is_admin_only_access,
     has_admin_ui_access,
 )
-from litellm.proxy.management_endpoints.team_endpoints import new_team_with_admin_defaults, team_member_add
+from litellm.proxy.management_endpoints.team_endpoints import new_team, team_member_add
 from litellm.proxy.management_endpoints.types import (
     LITELLM_USER_ROLE_HIERARCHY,
     CustomOpenID,
@@ -4323,28 +4323,24 @@ class SSOAuthenticationHandler:
                 verbose_proxy_logger.debug("Team already exists: %s - %s", litellm_team_id, litellm_team_name)
                 return
 
-            group_request: Final = NewTeamRequest(
+            team_request: NewTeamRequest = NewTeamRequest(
                 team_id=litellm_team_id,
                 team_alias=litellm_team_name,
             )
-            team_request: Final = (
-                SSOAuthenticationHandler._cast_and_deepcopy_litellm_default_team_params(
+            if litellm.default_team_params:
+                team_request = SSOAuthenticationHandler._cast_and_deepcopy_litellm_default_team_params(
                     default_team_params=litellm.default_team_params,
                     litellm_team_id=litellm_team_id,
                     litellm_team_name=litellm_team_name,
-                    team_request=group_request,
+                    team_request=team_request,
                 )
-                if litellm.default_team_params
-                else group_request
-            )
 
-            await new_team_with_admin_defaults(
-                requested=group_request,
-                with_defaults=team_request,
+            await new_team(
+                data=team_request,
                 # params used for Audit Logging
                 http_request=Request(scope={"type": "http", "method": "POST"}),
                 user_api_key_dict=UserAPIKeyAuth(
-                    token="",
+                    user_role=LitellmUserRoles.PROXY_ADMIN,
                     key_alias=f"litellm.{MicrosoftSSOHandler.__name__}",
                 ),
             )

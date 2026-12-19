@@ -18,7 +18,6 @@ import re
 import traceback
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from itertools import chain
@@ -1821,11 +1820,6 @@ def _should_auto_add_team_creator(
     return general_settings.get("disable_auto_add_proxy_admin_to_teams") is not True
 
 
-_REQUEST_BEFORE_ADMIN_DEFAULTS: Final[ContextVar[NewTeamRequest | None]] = ContextVar(
-    "new_team_request_before_admin_defaults", default=None
-)
-
-
 #### TEAM MANAGEMENT ####
 @router.post(
     "/team/new",
@@ -1955,10 +1949,8 @@ async def new_team(
             raise HTTPException(status_code=500, detail={"error": "No db connected"})
 
         validate_semantic_cache_metadata(attribute_or_none(data, "metadata"))
-        request_before_admin_defaults: Final = _REQUEST_BEFORE_ADMIN_DEFAULTS.get()
-        caller_request: Final = data if request_before_admin_defaults is None else request_before_admin_defaults
         enforce_new_blocked_ai_tools_admin(
-            user_api_key_dict, "team", caller_request.blocked_ai_tools, attribute_or_none(caller_request, "metadata")
+            user_api_key_dict, "team", data.blocked_ai_tools, attribute_or_none(data, "metadata")
         )
         validate_blocked_ai_tools(data.blocked_ai_tools, attribute_or_none(data, "metadata"))
         validate_required_customer_headers_metadata(
@@ -2377,19 +2369,6 @@ async def new_team(
             return team_row.dict()
     except Exception as e:
         raise handle_exception_on_proxy(e)
-
-
-async def new_team_with_admin_defaults(
-    requested: NewTeamRequest,
-    with_defaults: NewTeamRequest,
-    http_request: Request,
-    user_api_key_dict: UserAPIKeyAuth,
-) -> None:
-    reset_token: Final = _REQUEST_BEFORE_ADMIN_DEFAULTS.set(requested)
-    try:
-        await new_team(data=with_defaults, http_request=http_request, user_api_key_dict=user_api_key_dict)
-    finally:
-        _REQUEST_BEFORE_ADMIN_DEFAULTS.reset(reset_token)
 
 
 async def _create_team_update_audit_log(
