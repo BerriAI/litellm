@@ -1,12 +1,14 @@
 import hmac
 import json
 import os
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from threading import Event
 from typing import Final
 from uuid import uuid4
 
 import httpx
+import pytest
 from integration._support.client import Gateway, eventually, object_value, string_value
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, wire_server
@@ -27,10 +29,17 @@ def _held_tokenizer(model: str, prompt: str) -> tuple[int, ...]:
     return (42,) if model == _MODEL_ALIAS else (43,)
 
 
+def _held_chat_tokenizer(model: str, messages: Sequence[Mapping[str, object]], tools: object) -> tuple[int, ...]:
+    httpx.get(os.environ["PREFIX_HASH_TEST_TOKENIZER_URL"], timeout=15, trust_env=False).raise_for_status()
+    return (42,)
+
+
 held_prefix_hashes: Final = PrefixBlockHashes(tokenizer=_held_tokenizer)
+held_model_prefix_hashes: Final = PrefixBlockHashes(tokenizer=_held_tokenizer, chat_tokenizer=_held_chat_tokenizer)
+_FIRST_BLOCK_ID: Final = hmac.digest(_HASH_SECRET.encode(), b"[42]", "sha256").hex()[:16]
 
 
-def _config(directory: Path, upstream_url: str) -> Path:
+def _config(directory: Path, upstream_url: str, use_spend_logs_ledger: bool, callback: str) -> Path:
     config: Final = directory / "prefix-hashes.json"
     config.write_text(
         json.dumps(
@@ -46,11 +55,12 @@ def _config(directory: Path, upstream_url: str) -> Path:
                     },
                 ],
                 "litellm_settings": {
-                    "callbacks": ["integration.spend.test_prefix_block_hashes.held_prefix_hashes"],
+                    "callbacks": [f"integration.spend.test_prefix_block_hashes.{callback}"],
                 },
                 "general_settings": {
                     "master_key": "os.environ/LITELLM_MASTER_KEY",
                     "database_url": "os.environ/DATABASE_URL",
+                    "use_spend_logs_ledger": use_spend_logs_ledger,
                     "proxy_batch_write_at": 1,
                     "proxy_batch_polling_interval": 1,
                 },
@@ -97,7 +107,50 @@ def _spend_row(proxy: Gateway, request_id: str) -> dict[str, JsonValue]:
     return row
 
 
-def test_chat_finishes_while_tokenizer_is_held_and_spend_row_gets_hash(gateway: Gateway, tmp_path: Path) -> None:
+@pytest.mark.parametrize("use_spend_logs_ledger", [True, False], ids=["rust-ledger", "legacy-ledger"])
+@pytest.mark.parametrize(
+    ("callback", "prompt_tokens", "expected_trace"),
+    [
+        pytest.param(
+            "held_prefix_hashes",
+            1,
+            {"prefix_block_hashes": {"block_size": _BLOCK_SIZE, "hash_ids": [_FIRST_BLOCK_ID]}},
+            id="proxy-tokenizer-matching-block-count",
+        ),
+        pytest.param(
+            "held_prefix_hashes",
+            _BLOCK_SIZE + 1,
+            {"prefix_block_hashes": {"block_size": _BLOCK_SIZE, "hash_ids": [_FIRST_BLOCK_ID]}},
+            id="proxy-tokenizer-other-provider-block-count",
+        ),
+        pytest.param(
+            "held_model_prefix_hashes",
+            1,
+            {
+                "prefix_block_hashes": {
+                    "block_size": _BLOCK_SIZE,
+                    "hash_ids": [_FIRST_BLOCK_ID],
+                    "tokenizer_source": "model",
+                },
+            },
+            id="model-tokenizer-matching-block-count",
+        ),
+        pytest.param(
+            "held_model_prefix_hashes",
+            _BLOCK_SIZE + 1,
+            {"prefix_block_hashes_status": "token_count_mismatch"},
+            id="model-tokenizer-mismatched-block-count",
+        ),
+    ],
+)
+def test_chat_finishes_while_tokenizer_is_held_and_spend_row_drops_only_mismatched_model_hashes(
+    gateway: Gateway,
+    tmp_path: Path,
+    use_spend_logs_ledger: bool,
+    callback: str,
+    prompt_tokens: int,
+    expected_trace: dict[str, JsonValue],
+) -> None:
     release: Final = Event()
     request_id: Final = f"chatcmpl-prefix-{uuid4()}"
 
@@ -105,13 +158,13 @@ def test_chat_finishes_while_tokenizer_is_held_and_spend_row_gets_hash(gateway: 
         return Reply(status=200 if release.wait(timeout=15) else 504)
 
     def provider_reply(request: Request) -> Reply:
-        return _answer(request_id, 1)
+        return _answer(request_id, prompt_tokens)
 
     with (
         wire_server(provider_reply) as upstream,
         wire_server(tokenizer_reply) as tokenizer,
     ):
-        config: Final = _config(tmp_path, upstream.url)
+        config: Final = _config(tmp_path, upstream.url, use_spend_logs_ledger, callback)
         with owned_proxy(
             gateway,
             tmp_path,
@@ -134,13 +187,17 @@ def test_chat_finishes_while_tokenizer_is_held_and_spend_row_gets_hash(gateway: 
                 release.set()
             assert string_value(response["id"]) == request_id
             row: Final = _spend_row(proxy, request_id)
-            assert row["prompt_tokens"] == 1
+            assert row["prompt_tokens"] == prompt_tokens
             raw_metadata: Final = row["metadata"]
             metadata: Final = (
                 _JSON_OBJECT.validate_json(raw_metadata)
                 if isinstance(raw_metadata, str)
                 else object_value(raw_metadata)
             )
-            trace: Final = object_value(object_value(metadata["spend_logs_metadata"])["prefix_block_hashes"])
-            assert trace["block_size"] == _BLOCK_SIZE
-            assert trace["hash_ids"] == [hmac.digest(_HASH_SECRET.encode(), b"[42]", "sha256").hex()[:16]]
+            spend_metadata: Final = object_value(metadata["spend_logs_metadata"])
+            trace: Final = {
+                key: value
+                for key, value in spend_metadata.items()
+                if key in ("prefix_block_hashes", "prefix_block_hashes_status")
+            }
+            assert trace == expected_trace

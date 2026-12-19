@@ -557,6 +557,26 @@ def _allocation_by_pool(
     return MappingProxyType({pool: sum(limit for p, limit in pooled if p == pool) for pool, _ in pooled})
 
 
+def batch_enqueued_token_pools_raised(
+    requested: Mapping[str, int],
+    stored: Mapping[str, int],
+    pools: Mapping[str, int],
+    model_group_of: Callable[[str], str],
+    pool_group_of: Callable[[str], str],
+) -> tuple[str, ...]:
+    """The pools this request allocates more from than the owner's stored allocations do."""
+    requested_by_pool: Final = _allocation_by_pool(requested, model_group_of, pool_group_of)
+    stored_by_pool: Final = _allocation_by_pool(stored, model_group_of, pool_group_of)
+    pools_by_group: Final = _tightest_limit_by_group(pools, pool_group_of)
+    return tuple(
+        sorted(
+            pool
+            for pool, allocation in requested_by_pool.items()
+            if pool in pools_by_group and allocation > stored_by_pool.get(pool, 0)
+        )
+    )
+
+
 def batch_enqueued_token_overcommits(
     requested: Mapping[str, int],
     stored: Mapping[str, int],
@@ -571,14 +591,9 @@ def batch_enqueued_token_overcommits(
     adds to or raises are checked, so an allocation that is already over its pool can always be lowered or removed.
     """
     requested_by_pool: Final = _allocation_by_pool(requested, model_group_of, pool_group_of)
-    stored_by_pool: Final = _allocation_by_pool(stored, model_group_of, pool_group_of)
     pools_by_group: Final = _tightest_limit_by_group(pools, pool_group_of)
     others_by_pool: Final = tuple(_allocation_by_pool(other, model_group_of, pool_group_of) for other in others)
-    raised: Final = sorted(
-        pool
-        for pool, allocation in requested_by_pool.items()
-        if pool in pools_by_group and allocation > stored_by_pool.get(pool, 0)
-    )
+    raised: Final = batch_enqueued_token_pools_raised(requested, stored, pools, model_group_of, pool_group_of)
     allocated: Final = (
         (pool, requested_by_pool[pool] + sum(other.get(pool, 0) for other in others_by_pool)) for pool in raised
     )

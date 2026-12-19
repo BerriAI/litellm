@@ -15,6 +15,7 @@ from pydantic import ConfigDict, TypeAdapter
 
 import litellm
 from litellm.constants import BEDROCK_EMBEDDING_PROVIDERS_LITERAL
+from litellm.litellm_core_utils.aws_partition import get_bedrock_host_region
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.embedding.transformation import extra_body_fields, with_base64_embeddings
@@ -44,6 +45,7 @@ from ..base_aws_llm import (
     run_aws_signing,
 )
 from ..common_utils import BedrockError, split_bedrock_region_path
+from ..request_metadata import bedrock_request_metadata_headers
 from ..web_identity_session_policy import BEDROCK_EMBEDDING_SESSION_POLICY, WebIdentitySessionPolicy
 from .amazon_nova_transformation import AmazonNovaEmbeddingConfig
 from .amazon_titan_g1_transformation import AmazonTitanG1Config
@@ -639,6 +641,17 @@ class BedrockEmbedding(BaseAWSLLM):
         api_key: str | None = None,
     ) -> EmbeddingResponse:
         model_id_param: Final = _OPTIONAL_STR.validate_python(optional_params.pop("model_id", None)) or None
+        owned_header_names, request_metadata_headers = bedrock_request_metadata_headers(
+            _FIELDS.validate_python(litellm_params)
+        )
+        request_headers: Final = (
+            {
+                **{k: v for k, v in (extra_headers or {}).items() if k.lower() not in owned_header_names},
+                **dict(request_metadata_headers),
+            }
+            if owned_header_names
+            else extra_headers
+        )
         has_async_invoke: Final = "async_invoke/" in model
         model_without_async_route: Final = model.replace("async_invoke/", "", 1)
         path_region: Final = split_bedrock_region_path(model_without_async_route)[0] if model_id_param is None else None
@@ -764,6 +777,7 @@ class BedrockEmbedding(BaseAWSLLM):
             endpoint_url = join_api_base(endpoint_url, "async-invoke")
         else:
             endpoint_url = join_api_base(endpoint_url, f"model/{modelId}/invoke")
+        priced_region: Final = get_bedrock_host_region(endpoint_url) or aws_region_name
 
         if batch_data is not None:
             if aembedding:
@@ -773,9 +787,9 @@ class BedrockEmbedding(BaseAWSLLM):
                     batch_data=batch_data,
                     extra_body=batch_extra_body,
                     credentials=credentials,
-                    extra_headers=extra_headers,
+                    extra_headers=request_headers,
                     endpoint_url=endpoint_url,
-                    aws_region_name=aws_region_name,
+                    aws_region_name=priced_region,
                     model=model_without_async_route,
                     logging_obj=logging_obj,
                     api_key=api_key,
@@ -789,9 +803,9 @@ class BedrockEmbedding(BaseAWSLLM):
                 batch_data=batch_data,
                 extra_body=batch_extra_body,
                 credentials=credentials,
-                extra_headers=extra_headers,
+                extra_headers=request_headers,
                 endpoint_url=endpoint_url,
-                aws_region_name=aws_region_name,
+                aws_region_name=priced_region,
                 model=model_without_async_route,
                 logging_obj=logging_obj,
                 api_key=api_key,
@@ -806,13 +820,13 @@ class BedrockEmbedding(BaseAWSLLM):
             raise Exception("Unable to map Bedrock request to provider")
 
         headers = {"Content-Type": "application/json"}
-        if extra_headers is not None:
-            headers = {"Content-Type": "application/json", **extra_headers}
+        if request_headers is not None:
+            headers = {"Content-Type": "application/json", **request_headers}
 
         prepped: Final = self.get_request_headers(
             credentials=credentials,
             aws_region_name=aws_region_name,
-            extra_headers=extra_headers,
+            extra_headers=request_headers,
             endpoint_url=endpoint_url,
             data=json.dumps(request_data),
             headers=headers,
@@ -822,7 +836,7 @@ class BedrockEmbedding(BaseAWSLLM):
         ## ROUTING ##
         # Convert CaseInsensitiveDict to regular dict for httpx compatibility
         headers_for_request: Final = dict(prepped.headers) if hasattr(prepped, "headers") else {}
-        set_hidden_param(model_response, "region_name", aws_region_name)
+        set_hidden_param(model_response, "region_name", priced_region)
         return cohere_embedding(
             model=model_without_async_route,
             input=input,
@@ -854,11 +868,11 @@ class BedrockEmbedding(BaseAWSLLM):
             dict: Status response from AWS Bedrock
         """
 
-        # Get the runtime endpoint
+        job_region_name: Final = self._get_aws_region_from_model_arn(invocation_arn) or aws_region_name
         endpoint_url, _ = self.get_runtime_endpoint(
-            api_base=None,
+            api_base=_OPTIONAL_STR.validate_python(_FIELDS.validate_python(kwargs).get("api_base")),
             aws_bedrock_runtime_endpoint=kwargs.get("aws_bedrock_runtime_endpoint"),
-            aws_region_name=aws_region_name,
+            aws_region_name=job_region_name,
         )
 
         from urllib.parse import quote
@@ -873,7 +887,10 @@ class BedrockEmbedding(BaseAWSLLM):
         def sign_status_request() -> AWSPreparedRequest:
             credentials, _ = self._load_credentials(kwargs)
             return _sign_get_request(
-                credentials=credentials, url=status_url, headers=headers, aws_region_name=aws_region_name
+                credentials=credentials,
+                url=status_url,
+                headers=headers,
+                aws_region_name=get_bedrock_host_region(endpoint_url) or job_region_name,
             )
 
         prepped: Final = await run_aws_signing(sign_status_request)

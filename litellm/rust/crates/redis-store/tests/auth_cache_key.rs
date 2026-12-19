@@ -24,7 +24,7 @@ const TEAM_ENTRY: &str = concat!(
     r#" "team_id": "kv-team", "agent_id": null, "project_id": null, "max_parallel_requests": 3,"#,
     r#" "metadata": {"a": [1, 2.5], "note": "\u00e9"}, "tpm_limit": 77, "rpm_limit": 5,"#,
     r#" "tpd_limit": null, "budget_duration": null, "budget_reset_at": "2030-01-02T00:00:00Z","#,
-    r#" "allowed_cache_controls": [], "allowed_routes": [], "key_type": null, "permissions": {},"#,
+    r#" "allowed_cache_controls": [], "allowed_routes": [], "allowed_ips": [], "key_type": null, "permissions": {},"#,
     r#" "model_spend": {}, "model_max_budget": {"gpt-4o": 1}, "budget_fallbacks": {},"#,
     r#" "soft_budget_cooldown": false, "blocked": null, "litellm_budget_table": null,"#,
     r#" "budget_id": "kv-budget", "org_id": null, "created_at": "2026-11-19T10:00:00.123000Z","#,
@@ -34,6 +34,7 @@ const TEAM_ENTRY: &str = concat!(
     r#" "mcp_access_groups": [], "mcp_tool_permissions": {"server-a": ["search"]},"#,
     r#" "vector_stores": ["store-a"], "agents": [], "agent_access_groups": [], "models": [],"#,
     r#" "mcp_toolsets": [], "blocked_tools": [], "search_tools": [], "mcp_tool_search_enabled": null,"#,
+    r#" "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,"#,
     r#" "skills": [], "apps": null, "mcp_auth_profiles": {"server-a": "Build"}}, "access_group_ids": [], "rotation_count": 0, "auto_rotate": false,"#,
     r#" "rotation_interval": null, "last_rotation_at": null, "key_rotation_at": null,"#,
     r#" "router_settings": null, "budget_limits": null, "team_spend": 2.25, "team_alias": "Team KV","#,
@@ -60,25 +61,33 @@ const PERMISSION_ENTRY: &str = concat!(
     r#"{"object_permission_id": "kv-permission", "mcp_servers": ["server-a"], "mcp_access_groups": [],"#,
     r#" "mcp_tool_permissions": {"server-a": ["search"]}, "vector_stores": ["store-a"], "agents": [],"#,
     r#" "agent_access_groups": [], "models": [], "mcp_toolsets": [], "blocked_tools": [],"#,
-    r#" "search_tools": [], "mcp_tool_search_enabled": null, "skills": [], "apps": null, "mcp_auth_profiles": {"server-a": "Build"}}"#,
+    r#" "search_tools": [], "mcp_tool_search_enabled": null,"#,
+    r#" "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,"#,
+    r#" "skills": [], "apps": null, "mcp_auth_profiles": {"server-a": "Build"}}"#,
 );
 const UNREADABLE_PERMISSION_ENTRY: &str = concat!(
     r#"{"object_permission_id": "kv-permission", "mcp_servers": ["server-a"], "mcp_access_groups": [],"#,
     r#" "mcp_tool_permissions": {"server-a": ["search"]}, "vector_stores": ["store-a"], "agents": [],"#,
     r#" "agent_access_groups": [], "models": [], "mcp_toolsets": [], "blocked_tools": [],"#,
-    r#" "search_tools": [], "mcp_tool_search_enabled": null, "skills": [], "apps": null, "mcp_auth_profiles": "unreadable"}"#,
+    r#" "search_tools": [], "mcp_tool_search_enabled": null,"#,
+    r#" "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,"#,
+    r#" "skills": [], "apps": null, "mcp_auth_profiles": "unreadable"}"#,
 );
 const EMPTY_GRANTS_PERMISSION_ENTRY: &str = concat!(
     r#"{"object_permission_id": "kv-permission", "mcp_servers": ["server-a"], "mcp_access_groups": [],"#,
     r#" "mcp_tool_permissions": {"server-a": ["search"]}, "vector_stores": ["store-a"], "agents": [],"#,
     r#" "agent_access_groups": [], "models": [], "mcp_toolsets": [], "blocked_tools": [],"#,
-    r#" "search_tools": [], "mcp_tool_search_enabled": null, "skills": [], "apps": null, "mcp_auth_profiles": null}"#,
+    r#" "search_tools": [], "mcp_tool_search_enabled": null,"#,
+    r#" "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,"#,
+    r#" "skills": [], "apps": null, "mcp_auth_profiles": null}"#,
 );
 const GRANTS_NOT_READ_PERMISSION_ENTRY: &str = concat!(
     r#"{"object_permission_id": "kv-permission", "mcp_servers": ["server-a"], "mcp_access_groups": [],"#,
     r#" "mcp_tool_permissions": {"server-a": ["search"]}, "vector_stores": ["store-a"], "agents": [],"#,
     r#" "agent_access_groups": [], "models": [], "mcp_toolsets": [], "blocked_tools": [],"#,
-    r#" "search_tools": [], "mcp_tool_search_enabled": null, "skills": [], "apps": null}"#,
+    r#" "search_tools": [], "mcp_tool_search_enabled": null,"#,
+    r#" "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,"#,
+    r#" "skills": [], "apps": null}"#,
 );
 
 fn utc(text: &str) -> Option<IsoDateTime> {

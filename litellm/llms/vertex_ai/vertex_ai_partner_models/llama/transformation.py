@@ -143,6 +143,14 @@ class VertexAILlama3Config(OpenAIGPTConfig):
                 status_code=raw_response.status_code,
                 headers=response_headers,
             )
+        body: Final[Mapping[str, object]] = payload
+        if body.get("object") == "error":
+            error_code: Final = body.get("code")
+            raise VertexAIError(
+                message=raw_response.text,
+                status_code=error_code if isinstance(error_code, int) and 400 <= error_code <= 599 else 500,
+                headers=getattr(raw_response, "headers", None),
+            )
         model_response.model = completion_response.get("model", model)
         model_response.id = completion_response.get("id", "")
         model_response.created = completion_response.get("created", 0)

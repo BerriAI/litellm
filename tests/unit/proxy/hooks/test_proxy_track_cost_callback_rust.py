@@ -12,10 +12,11 @@ from pydantic import TypeAdapter
 import litellm
 import litellm.proxy.proxy_server as ps
 from litellm._internal_context import nested_tool_call_failure
+from litellm.cost.shared.finalization import FinalizedCost, finalize_cost
+from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs
 from litellm.integrations.custom_logger_v2.rust import RustLogger
-from litellm.litellm_core_utils.llm_cost_calc.finalization import FinalizedCost, finalize_cost
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.db.native_database import ServiceLoggingEvents
 from litellm.proxy.db.rust_spend_log_writer import install_rust_spend_log_writer, uninstall_rust_spend_log_writer
@@ -36,6 +37,7 @@ from litellm.proxy.spend_tracking.rust_spend_log_inputs import SpendLogCall, spe
 from litellm.proxy.utils import BilledFailedAttempt, PrismaClient
 from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustSpendLogWriter, SpendCounters
 from litellm.types.integrations.custom_logger_v2 import Outcome
+from litellm.types.utils import StandardLoggingGuardrailInformation
 from tests.unit.proxy.db.test_rust_spend_log_writer import FakePrismaClient
 
 _SETTINGS: Final = TypeAdapter(Mapping[str, object])
@@ -253,7 +255,11 @@ def _recovered_stream_failure() -> Mapping[str, object]:
 
 
 def _guardrail_only_failure(cost_in_spend: bool) -> Mapping[str, object]:
-    entry: Final = {"guardrail_name": "priced", "guardrail_cost": 0.3, "guardrail_cost_in_spend": cost_in_spend}
+    entry: Final = proxy_recorded(
+        StandardLoggingGuardrailInformation(
+            guardrail_name="priced", guardrail_cost=0.3, guardrail_cost_in_spend=cost_in_spend
+        )
+    )
     return {"litellm_metadata": {"standard_logging_guardrail_information": [entry]}}
 
 
@@ -277,6 +283,11 @@ def _retry_only_failure() -> Mapping[str, object]:
         pytest.param(_recovered_stream_failure(), (0.125,), id="recovered-stream"),
         pytest.param(_retry_only_failure(), (0.0, 0.25), id="retry-only"),
         pytest.param(_guardrail_only_failure(cost_in_spend=True), (0.3,), id="guardrail-only"),
+        pytest.param(
+            {**_guardrail_only_failure(cost_in_spend=True), "litellm_params": {"litellm_metadata": {}}},
+            (0.3,),
+            id="guardrail-only-empty",
+        ),
         pytest.param(_guardrail_only_failure(cost_in_spend=False), (0.0,), id="report-only-guardrail"),
         pytest.param({"combined_usage_object": _FAILED_ATTEMPT_USAGE, "response_cost": 0.0}, (0.0,), id="no-cost"),
     ],

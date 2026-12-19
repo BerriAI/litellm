@@ -305,7 +305,7 @@ class AnthropicBatchesConfig(BaseBatchesConfig):
         api_key: str | None = None,
         json_mode: bool | None = None,
     ) -> ModelResponse:
-        from litellm.cost_calculator import BaseTokenUsageProcessor
+        from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
         from litellm.types.utils import Usage
 
         from ..chat.transformation import response_body

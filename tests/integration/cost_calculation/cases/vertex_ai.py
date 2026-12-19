@@ -1838,6 +1838,7 @@ GEMINI_3_8_FLASH_CACHE_READ: Final = CostTrackingTestCase(
                 "totalTokenCount": 13308,
                 "cachedContentTokenCount": 12288,
                 "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 12928}],
+                "cacheTokensDetails": [{"modality": "TEXT", "tokenCount": 12288}],
                 "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 380}],
                 "trafficType": "ON_DEMAND",
             },

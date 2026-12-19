@@ -2,8 +2,8 @@
 
 use std::{sync::Arc, time::Duration};
 
-use litellm_db::{Call, ErrorKind, Observer, Pools, Statements};
-use sqlx::{PgConnection, Postgres, pool::PoolConnection};
+use litellm_db::{Call, Checkout, ErrorKind, Observer, Pools, Statements};
+use sqlx::{PgConnection, Postgres};
 
 /// Which side of the database a read goes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +71,15 @@ impl Database {
         .await
     }
 
+    pub(crate) async fn query<T>(
+        &self,
+        side: Side,
+        default: DefaultSchema,
+        step: impl for<'e> AsyncFnOnce(Statements<&'e mut PgConnection>) -> Result<T, litellm_db::Error>,
+    ) -> Result<T, litellm_db::Error> {
+        self.open_session(side).await?.query(default, step).await
+    }
+
     /// Runs `steps` in one transaction on the writer. It commits when they return `Ok` and rolls back when they
     /// fail or the operation is dropped, so the second attempt `run` makes on a stale plan starts from nothing.
     pub(crate) async fn transaction<T>(
@@ -78,53 +87,64 @@ impl Database {
         steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
     ) -> Result<T, litellm_db::Error> {
         let mut session = self.open_session(Side::Writer).await?;
-        in_transaction(&mut session.connection, session.named, steps).await
+        session.transaction(DefaultSchema::Public, steps).await
     }
 
     /// A connection from `side` for the queries of one operation.
-    pub(crate) async fn open_session(&self, side: Side) -> Result<Session, litellm_db::Error> {
+    pub(crate) async fn open_session(&self, side: Side) -> Result<Session<'_>, litellm_db::Error> {
         let connection = match side {
             Side::Read => self.pools.read().await?,
             Side::Writer => self.pools.writer_only().await?,
         };
-        Ok(self.session_on(connection))
+        Ok(Session::new(connection, self.names_statements))
     }
 
     /// A connection from the writer, or from the read replica while the writer is marked down, for a read that must
     /// see the latest commit yet keep working through a writer outage, as Python's `WriterPinnedClient` does.
-    pub(crate) async fn writer_preferred_session(&self) -> Result<Session, litellm_db::Error> {
-        Ok(self.session_on(self.pools.read_after_write().await?))
-    }
-
-    fn session_on(&self, connection: PoolConnection<Postgres>) -> Session {
-        Session {
-            connection,
-            named: self.names_statements,
-        }
+    pub(crate) async fn writer_preferred_session(&self) -> Result<Session<'_>, litellm_db::Error> {
+        Ok(Session::new(
+            self.pools.read_after_write().await?,
+            self.names_statements,
+        ))
     }
 }
 
 /// One checked-out connection for the queries of a single repository operation.
-pub(crate) struct Session {
-    connection: PoolConnection<Postgres>,
+pub(crate) struct Session<'a> {
+    checkout: Checkout<'a>,
     named: bool,
 }
 
-impl Session {
-    /// An executor for the next query on this connection.
-    pub(crate) fn executor(&mut self) -> Statements<&mut PgConnection> {
-        Statements::new(&mut *self.connection, self.named)
+#[derive(Clone, Copy, strum::VariantArray)]
+pub(crate) enum DefaultSchema {
+    Public,
+    SearchPath,
+}
+
+impl<'a> Session<'a> {
+    pub(crate) fn new(checkout: Checkout<'a>, named: bool) -> Self {
+        Self { checkout, named }
     }
 
-    /// The connection itself, for a repository that opens a transaction on it. Its queries pass
-    /// [`Session::names_statements`] to `Statements::new`.
-    pub(crate) fn connection(&mut self) -> &mut PgConnection {
-        &mut self.connection
+    pub(crate) async fn query<T>(
+        &mut self,
+        default: DefaultSchema,
+        step: impl for<'e> AsyncFnOnce(Statements<&'e mut PgConnection>) -> Result<T, litellm_db::Error>,
+    ) -> Result<T, litellm_db::Error> {
+        self.transaction(default, async |tx| step(tx.executor()).await)
+            .await
     }
 
-    /// Whether statements on this connection are prepared under a name.
-    pub(crate) fn names_statements(&self) -> bool {
-        self.named
+    pub(crate) async fn transaction<T>(
+        &mut self,
+        default: DefaultSchema,
+        steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
+    ) -> Result<T, litellm_db::Error> {
+        let schema = self.checkout.schema.or(match default {
+            DefaultSchema::Public => Some("public"),
+            DefaultSchema::SearchPath => None,
+        });
+        in_transaction(&mut self.checkout.connection, self.named, schema, steps).await
     }
 }
 
@@ -144,8 +164,7 @@ impl Connections for &Database {
         side: Side,
         step: impl for<'e> AsyncFnOnce(Statements<&'e mut PgConnection>) -> Result<T, litellm_db::Error>,
     ) -> Result<T, litellm_db::Error> {
-        let mut session = self.open_session(side).await?;
-        step(session.executor()).await
+        self.query(side, DefaultSchema::Public, step).await
     }
 }
 
@@ -155,13 +174,19 @@ pub(crate) struct Transaction<'c> {
     named: bool,
 }
 
+impl Transaction<'_> {
+    pub(crate) fn executor(&mut self) -> Statements<&mut PgConnection> {
+        Statements::new(&mut *self.inner, self.named)
+    }
+}
+
 impl Connections for Transaction<'_> {
     async fn with<T>(
         &mut self,
         _side: Side,
         step: impl for<'e> AsyncFnOnce(Statements<&'e mut PgConnection>) -> Result<T, litellm_db::Error>,
     ) -> Result<T, litellm_db::Error> {
-        step(Statements::new(&mut *self.inner, self.named)).await
+        step(self.executor()).await
     }
 }
 
@@ -169,12 +194,25 @@ impl Connections for Transaction<'_> {
 async fn in_transaction<T>(
     connection: &mut PgConnection,
     named: bool,
+    schema: Option<&str>,
     steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
 ) -> Result<T, litellm_db::Error> {
     let mut transaction = Transaction {
         inner: sqlx::Connection::begin(connection).await?,
         named,
     };
+    if let Some(schema) = schema {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "A session setting is independent of the migrated tables"
+        )]
+        sqlx::query(
+            "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)",
+        )
+        .bind(schema)
+        .execute(transaction.executor())
+        .await?;
+    }
     let outcome = steps(&mut transaction).await?;
     transaction.inner.commit().await?;
     Ok(outcome)
@@ -190,6 +228,30 @@ mod tests {
 
     use super::{Connections, Side, in_transaction};
     use crate::test_support::database_pool;
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn an_unqualified_query_keeps_the_search_path_its_session_set(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        use sqlx::{Executor, Row};
+        let pool = database_pool?;
+        let mut connection = pool.acquire().await?;
+        connection
+            .execute("SET search_path TO pg_catalog, public")
+            .await?;
+        let path = in_transaction(&mut connection, false, None, async |transaction| {
+            Ok(transaction
+                .inner
+                .fetch_one("SHOW search_path")
+                .await?
+                .try_get::<String, _>(0)?)
+        })
+        .await?;
+        assert_eq!(path, "pg_catalog, public");
+        Ok(())
+    }
 
     async fn insert_marker(
         db: Statements<&mut PgConnection>,
@@ -217,7 +279,7 @@ mod tests {
         let pool = database_pool?;
         let mut outer = pool.begin().await?;
 
-        in_transaction(&mut outer, false, async |transaction| {
+        in_transaction(&mut outer, false, None, async |transaction| {
             transaction
                 .with(Side::Writer, async |db| {
                     insert_marker(db, "transaction-kept").await
@@ -225,7 +287,7 @@ mod tests {
                 .await
         })
         .await?;
-        let failed = in_transaction(&mut outer, false, async |transaction| {
+        let failed = in_transaction(&mut outer, false, None, async |transaction| {
             transaction
                 .with(Side::Writer, async |db| {
                     insert_marker(db, "transaction-dropped").await
