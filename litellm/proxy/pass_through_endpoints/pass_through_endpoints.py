@@ -1079,11 +1079,14 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
     def update_stream_param_based_on_request_body(
         parsed_body: dict,
         stream: bool | None = None,
+        never_stream: bool = False,
     ) -> bool | None:
         """
         If stream is provided in the request body, use it.
         Otherwise, use the stream parameter passed to the `pass_through_request` function
         """
+        if never_stream:
+            return False
         if "stream" in parsed_body:
             return parsed_body.get("stream", stream)
         return stream
@@ -1892,6 +1895,7 @@ async def pass_through_request(
     preserve_trace_context: bool = False,
     follow_redirects: bool | None = None,
     strip_litellm_params: bool = True,
+    never_stream: bool = False,
 ) -> Response:
     """
     Pass through endpoint handler, makes the httpx request for pass-through endpoints and ensures logging hooks are called
@@ -1924,6 +1928,7 @@ async def pass_through_request(
         follow_redirects: Override the HTTP client's redirect behavior
         strip_litellm_params: Remove body keys named like LiteLLM params from the upstream request, else send
             the client's own values for them
+        never_stream: Relay the response whole even when the request body asks for a stream
     """
     from litellm.exceptions import ModifyResponseException
     from litellm.litellm_core_utils.litellm_logging import Logging
@@ -2063,6 +2068,7 @@ async def pass_through_request(
             HttpPassThroughEndpointHelpers._update_stream_param_based_on_request_body(
                 parsed_body=_parsed_body,
                 stream=stream,
+                never_stream=never_stream,
             )
         )
         guardrail_body: Final = guardrail_request_data_with_streaming(
@@ -2317,6 +2323,7 @@ async def pass_through_request(
         stream = HttpPassThroughEndpointHelpers.update_stream_param_based_on_request_body(
             parsed_body=_parsed_body or {},
             stream=stream,
+            never_stream=never_stream,
         )
         forwarded_json_body: Final = _forwarded_json_body(upstream_body, request.method, request_sent_body(request))
         await pass_through_endpoint_logging.settle_background_response_before_delete(
@@ -3048,6 +3055,7 @@ def create_pass_through_route(
     operation: GenAIOperation | None = None,
     keep_target_query: bool = False,
     late_sse_framing: LateSseFraming = OPENAI_LATE_SSE_FRAMING,
+    never_stream: bool = False,
 ):
     # check if target is an adapter.py or a url
     from litellm._uuid import uuid
@@ -3177,8 +3185,10 @@ def create_pass_through_route(
                 final_custom_body = custom_body_data
 
             native_plan: Final[object] = getattr(getattr(request, "state", None), PASSTHROUGH_FALLBACK_STATE, None)
-            is_stream: Final = bool(is_streaming_request or stream) and not isinstance(
-                native_plan, VectorStorePassthroughPlan
+            is_stream: Final = (
+                not never_stream
+                and bool(is_streaming_request or stream)
+                and not isinstance(native_plan, VectorStorePassthroughPlan)
             )
 
             async def _relay() -> Response:
@@ -3205,6 +3215,7 @@ def create_pass_through_route(
                         keep_target_query=keep_target_query,
                         preserve_trace_context=target_params.get("preserve_trace_context") is True,
                         strip_litellm_params=target_params.get("strip_litellm_params") is not False,
+                        never_stream=never_stream,
                     )
                 finally:
                     _clear_pass_through_request_state(request.state)
