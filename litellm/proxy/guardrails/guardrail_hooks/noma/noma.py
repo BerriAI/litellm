@@ -583,7 +583,11 @@ class NomaGuardrail(CustomGuardrail):
         if call_type in MCP_GUARDRAIL_CALL_TYPES:
             event_type = GuardrailEventHooks.pre_mcp_call
 
-        if self.should_run_guardrail(data=data, event_type=event_type) is False:
+        # a policy pipeline runs its pre_call steps on tool descriptions without filtering by mode first
+        runs_as_pre_call: Final = call_type == CallTypes.list_mcp_tools.value and self.should_run_guardrail(
+            data=data, event_type=GuardrailEventHooks.pre_call
+        )
+        if not runs_as_pre_call and self.should_run_guardrail(data=data, event_type=event_type) is False:
             return data
 
         # In monitor mode, run Noma check in background and return immediately

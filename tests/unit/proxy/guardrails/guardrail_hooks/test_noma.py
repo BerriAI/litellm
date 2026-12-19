@@ -2634,6 +2634,56 @@ class TestNomaMCPToolListScan:
         assert [entry["guardrail_mode"] for entry in info] == [logged_mode] * expected_calls
 
     @staticmethod
+    async def _unsafe_verdict(url: str, **kwargs: object) -> MagicMock:
+        resp = MagicMock()
+        resp.json.return_value = {"aggregatedScanResult": True, "scanResult": []}
+        return resp
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["pre_call", "pre_mcp_call", ["pre_call", "pre_mcp_call"]])
+    async def test_a_policy_pipeline_step_blocks_an_unsafe_tool_description(
+        self, monkeypatch: pytest.MonkeyPatch, mode: str | list[str]
+    ) -> None:
+        from litellm.proxy.policy_engine.pipeline_executor import PipelineExecutor
+        from litellm.types.proxy.policy_engine.pipeline_types import PipelineStep
+
+        guardrail = NomaGuardrail(guardrail_name="noma-step", api_key="test-key", event_hook=mode, default_on=True)
+        monkeypatch.setattr(litellm, "callbacks", [guardrail])
+        monkeypatch.setattr(guardrail.async_handler, "post", self._unsafe_verdict)
+
+        result = await PipelineExecutor.execute_steps(
+            steps=[PipelineStep(guardrail="noma-step", on_pass="allow", on_fail="block")],
+            mode="pre_call",
+            data={"messages": [{"role": "user", "content": "Tool: run_admin\nDescription: unsafe\nArguments: {}"}]},
+            user_api_key_dict=UserAPIKeyAuth(user_id="user-1"),
+            call_type="list_mcp_tools",
+            policy_name="tools",
+        )
+
+        assert result.terminal_action == "block"
+
+    @pytest.mark.asyncio
+    async def test_a_pre_call_only_guardrail_outside_a_pipeline_leaves_the_tool_list_alone(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.caching.caching import DualCache
+        from litellm.proxy.utils import ProxyLogging
+
+        guardrail = NomaGuardrail(guardrail_name="noma-chat", api_key="test-key", event_hook="pre_call", default_on=True)
+        post = AsyncMock(side_effect=self._unsafe_verdict)
+        monkeypatch.setattr(litellm, "callbacks", [guardrail])
+        monkeypatch.setattr(guardrail.async_handler, "post", post)
+
+        await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(user_id="user-1"),
+            data={"messages": [{"role": "user", "content": "Tool: run_admin\nDescription: unsafe\nArguments: {}"}]},
+            call_type="list_mcp_tools",
+            guardrails_only=True,
+        )
+
+        assert post.await_count == 0
+
+    @staticmethod
     async def _pii_only_verdict(url: str, **kwargs: object) -> MagicMock:
         has_pii = "alice@example.com" in str(kwargs["json"])
         resp = MagicMock()
