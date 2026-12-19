@@ -24,8 +24,10 @@ from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messag
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator, _envelope_verdict, make_call, make_sync_call
 from litellm.llms.anthropic.common_utils import AnthropicError, anthropic_server_tool_call_params
+from litellm.llms.anthropic.messages.native.streaming_iterator import parse_anthropic_error_event
 from litellm.llms.base_llm.base_utils import response_format_schema, unwrap_response_format_envelope
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.router_rust.invoke.streaming import _is_retriable_anthropic_status
 from litellm.types.llms.openai import (
     ChatCompletionToolCallChunk,
     ChatCompletionToolCallFunctionChunk,
@@ -4638,6 +4640,16 @@ def test_overloaded_stream_error_frame_stays_a_server_error_on_every_route_that_
 
     assert type(overloaded) is type(server_error)
     assert getattr(overloaded, "status_code", None) == getattr(server_error, "status_code", None)
+
+
+@pytest.mark.parametrize("error_type", ["billing_error", "conflict_error", "request_too_large"])
+def test_stream_error_frame_status_leaves_the_native_messages_route_retrying_the_frame(error_type: str) -> None:
+    frame: Final = {"type": "error", "error": {"type": error_type, "message": "refused by upstream"}}
+
+    parsed: Final = parse_anthropic_error_event(frame)
+
+    assert parsed is not None
+    assert _is_retriable_anthropic_status(parsed[2])
 
 
 def test_stream_error_frame_after_text_delivers_the_text_then_the_typed_error_without_resending() -> None:

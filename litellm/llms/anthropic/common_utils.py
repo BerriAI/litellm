@@ -134,15 +134,23 @@ ANTHROPIC_ERROR_STATUS_CODE_MAP: Final = MappingProxyType(
     {
         "invalid_request_error": 400,
         "authentication_error": 401,
-        "billing_error": 402,
         "permission_error": 403,
         "not_found_error": 404,
-        "conflict_error": 409,
-        "request_too_large": 413,
         "rate_limit_error": 429,
         "api_error": 500,
         "overloaded_error": 503,
         "timeout_error": 504,
+    }
+)
+
+
+_STREAM_ERROR_FRAME_STATUS_CODE_MAP: Final = MappingProxyType(
+    {
+        **ANTHROPIC_ERROR_STATUS_CODE_MAP,
+        "billing_error": 402,
+        "conflict_error": 409,
+        "request_too_large": 413,
+        "overloaded_error": 500,
     }
 )
 
@@ -154,9 +162,7 @@ def anthropic_stream_error(frame: Mapping[str, object]) -> "AnthropicError":
     error_type: Final = fields.get("type")
     return AnthropicError(
         message=str(fields.get("message") or frame),
-        status_code=500
-        if error_type == "overloaded_error"
-        else ANTHROPIC_ERROR_STATUS_CODE_MAP.get(str(error_type), 500),
+        status_code=_STREAM_ERROR_FRAME_STATUS_CODE_MAP.get(str(error_type), 500),
     )
 
 
