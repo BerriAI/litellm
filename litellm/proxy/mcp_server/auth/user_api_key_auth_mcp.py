@@ -410,7 +410,7 @@ def _has_client_supplied_mcp_auth(
 
 def _agent_capped_servers(
     allowed_mcp_servers: Sequence[str],
-    agent_servers: Sequence[str],
+    agent_servers: AbstractSet[str],
     agent_access_group_servers: frozenset[str] | None,
 ) -> tuple[str, ...] | None:
     if not agent_servers and agent_access_group_servers is None:
@@ -2400,18 +2400,15 @@ class MCPRequestHandler:
             #########################################################
             # Check agent permissions if agent_id is set on the key
             #########################################################
-            if user_api_key_auth and user_api_key_auth.agent_id:
-                agent_capped: Final = _agent_capped_servers(
-                    allowed_mcp_servers,
-                    await MCPRequestHandler.get_allowed_mcp_servers_for_agent(user_api_key_auth),
-                    await MCPRequestHandler._get_agent_access_group_server_ceiling(user_api_key_auth),
+            agent_capped: Final = _agent_capped_servers(
+                allowed_mcp_servers, *await MCPRequestHandler._agent_server_limits(user_api_key_auth)
+            )
+            if agent_capped is not None:
+                has_lower_level_mcp_restrictions = True
+                allowed_mcp_servers = list(agent_capped)
+                verbose_logger.debug(
+                    "Applied agent intersection filter. Final allowed servers: %s", allowed_mcp_servers
                 )
-                if agent_capped is not None:
-                    has_lower_level_mcp_restrictions = True
-                    allowed_mcp_servers = list(agent_capped)
-                    verbose_logger.debug(
-                        "Applied agent intersection filter. Final allowed servers: %s", allowed_mcp_servers
-                    )
 
             #########################################################
             # Cap an agent key at what the user and team that invoked the agent may reach
@@ -2472,17 +2469,12 @@ class MCPRequestHandler:
         become one), whereas for a key it may substitute, that being the key ceiling model.
 
         The fail-open arm is reached only for an INDETERMINATE fault: a ceiling the org NAMES but that
-        cannot be read raises out of ``_get_allowed_mcp_servers_for_org`` and never arrives here as
+        cannot be read raises out of ``_org_server_limit`` and never arrives here as
         ``None``, so key auth cannot silently shed a ceiling an operator did configure."""
-        if not (user_api_key_auth and user_api_key_auth.org_id):
-            return allowed_mcp_servers, False
-        allowed_mcp_servers_for_org: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_org(user_api_key_auth)
+        allowed_mcp_servers_for_org: Final = await MCPRequestHandler._org_server_limit(
+            user_api_key_auth, keyless_source=keyless_source
+        )
         if allowed_mcp_servers_for_org is None:
-            verbose_logger.warning(
-                "MCP org ceiling unresolved for org_id=%r; %s",
-                user_api_key_auth.org_id,
-                "denying (keyless admitted subject)" if keyless_source else "leaving uncapped (key auth)",
-            )
             return ([] if keyless_source else allowed_mcp_servers), False
         if len(allowed_mcp_servers_for_org) == 0:
             return allowed_mcp_servers, False
@@ -2492,9 +2484,38 @@ class MCPRequestHandler:
             capped = [s for s in allowed_mcp_servers if s in allowed_mcp_servers_for_org]
         else:
             # No lower-level restrictions → org list becomes the ceiling.
-            capped = allowed_mcp_servers_for_org
+            capped = list(allowed_mcp_servers_for_org)
         verbose_logger.debug("Applied org ceiling filter. Final allowed servers: %s", capped)
         return capped, True
+
+    @staticmethod
+    async def _agent_server_limits(
+        user_api_key_auth: UserAPIKeyAuth | None,
+    ) -> tuple[frozenset[str], frozenset[str] | None]:
+        if user_api_key_auth is None or not user_api_key_auth.agent_id:
+            return frozenset(), None
+        return (
+            frozenset(await MCPRequestHandler.get_allowed_mcp_servers_for_agent(user_api_key_auth)),
+            await MCPRequestHandler._get_agent_access_group_server_ceiling(user_api_key_auth),
+        )
+
+    @staticmethod
+    async def _org_server_limit(
+        user_api_key_auth: UserAPIKeyAuth | None, *, keyless_source: bool
+    ) -> frozenset[str] | None:
+        """Servers the caller's org limits it to, ``None`` when we cannot tell whether it limits at all. A
+        ceiling the org NAMES but that cannot be read raises instead, so key auth never sheds one silently."""
+        if not (user_api_key_auth and user_api_key_auth.org_id):
+            return frozenset()
+        org_servers: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_org(user_api_key_auth)
+        if org_servers is None:
+            verbose_logger.warning(
+                "MCP org ceiling unresolved for org_id=%r; %s",
+                user_api_key_auth.org_id,
+                "denying (keyless admitted subject)" if keyless_source else "leaving uncapped (key auth)",
+            )
+            return None
+        return frozenset(org_servers)
 
     @staticmethod
     def _scoped_source_auth(
@@ -4514,17 +4535,39 @@ class MCPRequestHandler:
         """
         if keyless_source:
             return tuple(allowed_mcp_servers), False
+        entitled: Final = await MCPRequestHandler._user_server_limit(user_api_key_auth)
+        if not entitled:
+            return tuple(allowed_mcp_servers), False
+        capped: Final = tuple(server for server in allowed_mcp_servers if server in entitled)
+        verbose_logger.debug("Applied user ceiling filter. Final allowed servers: %s", capped)
+        return capped, True
+
+    @staticmethod
+    async def _user_server_limit(user_api_key_auth: UserAPIKeyAuth | None) -> frozenset[str]:
+        """Servers the internal user is entitled to, empty when this human places no limit.
+
+        RAISES when the entitlement is known but unreadable, which the resolver's own handler turns
+        into deny-all: dropping a ceiling we know exists would silently widen access.
+        """
         entitled: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_user(user_api_key_auth)
         if entitled is None:
             raise ValueError(
                 f"MCP user ceiling unresolvable for user_id="
                 f"{user_api_key_auth.user_id if user_api_key_auth else None!r}"
             )
-        if not entitled:
-            return tuple(allowed_mcp_servers), False
-        capped: Final = tuple(server for server in allowed_mcp_servers if server in set(entitled))
-        verbose_logger.debug("Applied user ceiling filter. Final allowed servers: %s", capped)
-        return capped, True
+        return frozenset(entitled)
+
+    @staticmethod
+    async def _agent_caller_server_limits(
+        user_api_key_auth: UserAPIKeyAuth | None,
+    ) -> tuple[frozenset[str], frozenset[str]]:
+        caller_auth: Final = agent_caller_auth(user_api_key_auth) if user_api_key_auth else None
+        if caller_auth is None:
+            return frozenset(), frozenset()
+        return (
+            frozenset(await MCPRequestHandler._get_allowed_mcp_servers_for_team(caller_auth)),
+            await MCPRequestHandler._user_server_limit(caller_auth),
+        )
 
     @staticmethod
     async def apply_agent_caller_ceiling(
@@ -4535,18 +4578,10 @@ class MCPRequestHandler:
         as ``x-litellm-user-id`` / ``x-litellm-team-id``) may reach: the echoed team's grants when it
         names any, then the echoed user's own entitlement. Raises like the user ceiling when that
         entitlement is known but unreadable, so the resolver denies rather than widens."""
-        caller_auth: Final = agent_caller_auth(user_api_key_auth) if user_api_key_auth else None
-        if caller_auth is None:
-            return tuple(allowed_mcp_servers), False
-        team_servers: Final = frozenset(await MCPRequestHandler._get_allowed_mcp_servers_for_team(caller_auth))
-        team_capped: Final = (
-            tuple(server for server in allowed_mcp_servers if server in team_servers)
-            if team_servers
-            else tuple(allowed_mcp_servers)
+        limits: Final = tuple(
+            limit for limit in await MCPRequestHandler._agent_caller_server_limits(user_api_key_auth) if limit
         )
-        user_capped, user_restricts = await MCPRequestHandler._apply_user_server_ceiling(team_capped, caller_auth)
-        verbose_logger.debug("Applied agent caller ceiling. Final allowed servers: %s", user_capped)
-        return user_capped, bool(team_servers) or user_restricts
+        return tuple(server for server in allowed_mcp_servers if all(server in limit for limit in limits)), bool(limits)
 
     @staticmethod
     async def _user_places_mcp_ceiling(user_api_key_auth: UserAPIKeyAuth | None = None) -> bool:
