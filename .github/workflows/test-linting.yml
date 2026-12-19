@@ -113,11 +113,27 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Load runtime assertion checks for PR heads that predate them
+        if: steps.changes.outputs.decision != 'skip'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ -f .github/scripts/check_runtime_asserts.py && -f .github/scripts/test_check_runtime_asserts.py ]]; then
+            exit 0
+          fi
+          checks=$(mktemp -d)
+          git -c 'credential.https://github.com.helper=!gh auth git-credential' fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          for script in check_runtime_asserts.py test_check_runtime_asserts.py; do
+            git show "$GITHUB_SHA:.github/scripts/$script" > "$checks/$script"
+          done
+          echo "RUNTIME_ASSERT_DIR=$checks" >> "$GITHUB_ENV"
+
       - name: Reject new or edited Python assertions in runtime code
         if: steps.changes.outputs.decision != 'skip'
         run: |
-          python .github/scripts/test_check_runtime_asserts.py
-          python .github/scripts/check_runtime_asserts.py "$GATE_BASE_SHA"
+          checks=${RUNTIME_ASSERT_DIR:-.github/scripts}
+          python "$checks/test_check_runtime_asserts.py"
+          python "$checks/check_runtime_asserts.py" "$GATE_BASE_SHA"
 
       - &setup-uv
         name: Set up uv
