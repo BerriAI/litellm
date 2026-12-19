@@ -1235,15 +1235,18 @@ class CustomPricing(BaseModel):
         return prompt_tokens * self.input_cost_per_token + completion_tokens * self.output_cost_per_token
 
 
+class ModelInfoMetadata(CustomPricing):
+    id: str | None = None
+    custom_tag: str | None = None
+
+
 class ModelInfoEntry(BaseModel):
-    """One /model/info row. `litellm_params` is the configured deployment (carries
-    any custom-pricing override); `model_info` is the price the proxy resolved for
-    it - the override merged over the cost-map defaults."""
+    """One /model/info row with its configured params and resolved model info."""
 
     model_config = ConfigDict(protected_namespaces=())
     model_name: str
     litellm_params: CustomPricing = CustomPricing()
-    model_info: CustomPricing = CustomPricing()
+    model_info: ModelInfoMetadata = ModelInfoMetadata()
 
 
 class ModelInfoResponse(BaseModel):
@@ -1529,6 +1532,7 @@ class ModelInfoBody(BaseModel):
     # constraint when a prior run's teardown had not removed the row.
     id: str | None = None
     mode: ModelMode | None = None
+    custom_tag: str | None = None
     supported_endpoints: list[str] | None = None
     access_groups: list[str] | None = None
     team_id: str | None = None
@@ -1558,6 +1562,11 @@ class ModelUpdateBody(BaseModel):
     model_config = ConfigDict(protected_namespaces=())
     litellm_params: LiteLLMParamsBody
     model_info: ModelInfoBody
+
+
+class ModelInfoPatchBody(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
+    model_info_to_remove: tuple[str, ...]
 
 
 class ModelListEntry(BaseModel):
