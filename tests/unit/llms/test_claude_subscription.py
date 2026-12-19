@@ -678,3 +678,40 @@ def test_router_pins_subscription_credential() -> None:
             messages=[{"role": "user", "content": "ping"}],
         )
     assert not transport.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("api_rates", "overage"), ((False, False), (True, False), (False, True)))
+async def test_subscription_messages_stream_cost(
+    subscription_transport: tuple[respx.MockRouter, AsyncHTTPHandler],
+    monkeypatch: pytest.MonkeyPatch,
+    api_rates: bool,
+    overage: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", True)
+    monkeypatch.setattr(litellm, "price_subscriptions_at_api_rates", api_rates)
+    transport, client = subscription_transport
+    response: Final = streaming_response()
+    if overage:
+        response.headers["anthropic-ratelimit-unified-overage-in-use"] = "true"
+    transport.post(MESSAGES_URL).mock(return_value=response)
+    stream: Final = await litellm.anthropic.messages.acreate(
+        anthropic_auth_type="claude_subscription",
+        model=f"anthropic/{MODEL}",
+        api_key=TOKEN,
+        client=client,
+        max_tokens=16,
+        stream=True,
+        messages=[{"role": "user", "content": "ping"}],
+    )
+    body: Final = b"".join([chunk async for chunk in stream])
+    delta: Final = next(
+        event
+        for line in body.splitlines()
+        if line.startswith(b"data: ") and (event := json.loads(line[6:]))["type"] == "message_delta"
+    )
+    assert delta["usage"]["output_tokens"] == 2
+    if api_rates or overage:
+        assert delta["usage"]["cost"] > 0
+    else:
+        assert delta["usage"]["cost"] == 0
