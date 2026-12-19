@@ -11,13 +11,12 @@ import ipaddress
 import json
 import os
 import tempfile
-import urllib.error
-import urllib.request
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
+import httpx
 import yaml
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
@@ -136,13 +135,15 @@ def discover_ollama_models(
     *,
     timeout_s: float = 0.5,
 ) -> tuple[str, ...]:
+    from litellm.llms.custom_httpx.http_handler import get_ssl_configuration
+
     base: Final = (api_base or os.environ.get("OLLAMA_API_BASE") or DEFAULT_OLLAMA_API_BASE).rstrip("/")
     tags_url: Final = f"{base}/api/tags"
-    request: Final = urllib.request.Request(tags_url, method="GET")
     try:
-        with urllib.request.urlopen(request, timeout=timeout_s) as response:
-            raw_bytes: Final[bytes] = response.read()
-    except (urllib.error.URLError, TimeoutError, OSError):
+        response: Final = httpx.get(tags_url, timeout=timeout_s, verify=get_ssl_configuration())
+        response.raise_for_status()
+        raw_bytes: Final[bytes] = response.content
+    except (httpx.HTTPError, OSError):
         return ()
 
     try:

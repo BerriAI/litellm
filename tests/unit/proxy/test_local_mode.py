@@ -1,12 +1,12 @@
 """Unit tests for zero-config local coding-agent proxy mode."""
 
-import io
 import json
 import os
-import urllib.error
+import ssl
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 import pytest
 import yaml
 
@@ -77,28 +77,34 @@ def test_discover_env_providers_finds_configured_keys_and_ignores_blank_values()
     ]
 
 
-def test_discover_ollama_models_parses_tags_response() -> None:
+def test_discover_ollama_models_parses_tags_response_and_uses_ssl_config() -> None:
     payload = json.dumps({"models": [{"name": "qwen2.5-coder:7b"}, {"name": "llama3.2:latest"}, {"name": ""}]}).encode(
         "utf-8"
     )
+    ssl_ctx = ssl.create_default_context()
+    captured: dict[str, object] = {}
 
-    class _FakeResponse(io.BytesIO):
-        def __enter__(self) -> "_FakeResponse":
-            return self
+    def _fake_get(url: str, *, timeout: float, verify: object) -> httpx.Response:
+        captured["url"] = url
+        captured["timeout"] = timeout
+        captured["verify"] = verify
+        return httpx.Response(200, content=payload, request=httpx.Request("GET", url))
 
-        def __exit__(self, *args: object) -> None:
-            self.close()
-
-    with patch("litellm.proxy.local_mode.urllib.request.urlopen", return_value=_FakeResponse(payload)):
-        models = discover_ollama_models("http://127.0.0.1:11434", timeout_s=0.1)
+    with (
+        patch("litellm.llms.custom_httpx.http_handler.get_ssl_configuration", return_value=ssl_ctx),
+        patch("litellm.proxy.local_mode.httpx.get", side_effect=_fake_get),
+    ):
+        models = discover_ollama_models("https://ollama.example.test:11434", timeout_s=0.1)
 
     assert models == ("llama3.2:latest", "qwen2.5-coder:7b")
+    assert captured["url"] == "https://ollama.example.test:11434/api/tags"
+    assert captured["verify"] is ssl_ctx
 
 
 def test_discover_ollama_models_returns_empty_when_unreachable() -> None:
     with patch(
-        "litellm.proxy.local_mode.urllib.request.urlopen",
-        side_effect=urllib.error.URLError("connection refused"),
+        "litellm.proxy.local_mode.httpx.get",
+        side_effect=httpx.ConnectError("connection refused"),
     ):
         assert discover_ollama_models("http://127.0.0.1:11434", timeout_s=0.1) == ()
 
