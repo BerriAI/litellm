@@ -85,7 +85,7 @@ def kept(previous: dict[str, object] | None, registration: Mapping[str, object])
     into the one kept before it."""
     from litellm.utils import base_fields_replaced_by, update_dictionary
 
-    replaced: Final = base_fields_replaced_by(registration)
+    replaced: Final = base_fields_replaced_by(registration, previous)
     return {
         name: value
         for name, value in update_dictionary(dict(previous or {}), registration).items()
