@@ -2296,8 +2296,9 @@ async def _list_tools_before_first_call(
 def _is_credential_outage(server: MCPServer, outcome: ServerOutcome | None) -> bool:
     if not isinstance(outcome, ServerListFault) or list_fault_http_status(outcome) != 503:
         return False
-    # OAuth endpoint discovery answers 503 too, for a setup that retrying does not fix
-    registered: Final = global_mcp_server_manager.get_mcp_server_by_id(server.server_id) or server
+    # OAuth endpoint discovery answers 503 too, for a setup that retrying does not fix.
+    # Read live: this request's snapshot can predate the endpoints discovery found.
+    registered: Final = global_mcp_server_manager.live_registry().get(server.server_id, server)
     return registered.is_client_forwarded_token or not oauth_endpoints_unresolved(
         registered, include_client_metadata=False
     )

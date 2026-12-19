@@ -3842,6 +3842,23 @@ async def test_first_call_reports_a_missing_tool_when_oauth_endpoints_cannot_be_
 
 
 @pytest.mark.asyncio
+async def test_first_call_answers_503_when_endpoints_were_discovered_during_the_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _discover_then_fail(**_: object) -> AggregateToolListing:
+        endpoints: Final = {"authorization_url": "https://idp.example/authorize", "token_url": "https://idp.example/t"}
+        manager.registry = {server.server_id: server.model_copy(update=endpoints)}
+        return AggregateToolListing(tools=[], outcomes={"payments": _INTERNAL_503})
+
+    manager, server = _cold_rig(monkeypatch, AsyncMock(side_effect=_discover_then_fail), **_SIGN_IN_SERVER)
+
+    with pytest.raises(HTTPException) as refused:
+        await _call_cold_tool(manager, server, "charge", "billing-id")
+
+    assert refused.value.status_code == 503
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "server_fields",
     [
