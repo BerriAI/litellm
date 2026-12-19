@@ -13,7 +13,6 @@ test_paths:
       - tests/e2e/migrations/test_shaped_database.py
       - tests/e2e/migrations/test_startup.py
       - tests/e2e/migrations/test_upgrade.py
-      - tests/integration/database/test_roi_observed.py
   - reason: >-
       litellm.agent() end-to-end suite. It drives the real claude, codex, opencode and pi CLIs and
       deepagents against a live LiteLLM AI Gateway, so it needs those binaries on PATH plus
