@@ -229,7 +229,7 @@
     "base_url": "https://api.cortecs.ai/v1",
     "api_key_env": "CORTECS_API_KEY",
     "api_base_env": "CORTECS_API_BASE",
-    "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/embeddings", "/v1/images/generations", "/v1/audio/transcriptions", "/v1/audio/speech", "/v1/rerank"]
   },
   "pinstripes": {
     "base_url": "https://pinstripes.io/v1",
