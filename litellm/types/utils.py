@@ -3488,6 +3488,7 @@ class StandardLoggingPayloadErrorInformation(TypedDict, total=False):
     error_budget_limit: float | None
     error_budget_spend: float | None
     normalized_error: ReadOnly[str | None]
+    provider_specific_fields: ReadOnly[Mapping[str, object] | None]
 
 
 class GuardrailMode(TypedDict, total=False):
