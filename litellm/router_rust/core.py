@@ -4790,6 +4790,11 @@ class _Driver:
         self._hop_first: Final[dict[int, BaseException]] = {}  # mutable-ok: filled as the call runs
         # Each level's latest pick error: the one object it logged, recorded and raises.
         self._level_picks: Final[dict[int, BaseException]] = {}  # mutable-ok: filled as the call runs
+        # A callback filter's refusal of a known group, by (level, group): a pass-through call
+        # must raise it instead of serving the group name directly, as it does a name no
+        # deployment serves. Only a pick with candidates records one, so an unknown model
+        # still reaches the direct call.
+        self._filter_refusals: Final[dict[tuple[int, str], BaseException]] = {}  # mutable-ok: filled as the call runs
         # Failures a retry or a later hop raised past the request's first logged failure, which the
         # attempt itself recorded: the failed hop's fallback cooldown leaves them alone.
         self._recorded_blocked: Final[set[int]] = set()  # mutable-ok: filled as the call runs
@@ -4838,6 +4843,7 @@ class _Driver:
         self._attempt_errors.clear()
         self._raises_stream_origin = False
         self._level_picks.clear()
+        self._filter_refusals.clear()
         self._order_hops.clear()
         self._order_attempt_failed = False
         self._hop_labels.clear()
@@ -5717,6 +5723,18 @@ class _Driver:
         if passthrough is None:
             raise RuntimeError("router-core asked for an unrouted attempt the host did not offer")
         name: Final = str(step.get("model"))
+        fallback_level: Final = step.get("fallback_level")
+        refusal: Final = self._filter_refusals.get(
+            (fallback_level if isinstance(fallback_level, int) else self._level, name)
+        ) or self._filter_refusals.get((self._level, name))
+        if refusal is not None:
+            # The pick failed because a callback filter refused this known group, not because
+            # no deployment serves the name: serving it directly would lose the refusal (a
+            # filter's 429 became a provider-inference 400). Fail the attempt with it instead,
+            # so retries and fallbacks run and the level raises the filter's error.
+            self._attempts += 1
+            self._attempt_started = datetime.now()  # noqa: DTZ005  # see _call
+            return {**self._failed(step, {}, None, refusal), "recorded": True}
         params: Final = as_str_mapping(step.get("params"))
         self._attempts += 1
         self._attempt_started = datetime.now()  # noqa: DTZ005  # see _call
@@ -6045,6 +6063,13 @@ class _Driver:
             if isinstance(error, Exception):
                 # The try failed with the filter's error: the level raises it if nothing else serves.
                 _ = self._pick_raised(error, logged=True)
+                if step.get("candidates"):
+                    for name in {str(step.get("model")), str(step.get("model_group"))}:
+                        self._filter_refusals[(self._level, name)] = error
+            elif step.get("candidates"):
+                # A retry whose filter passes no longer refuses the group.
+                for name in {str(step.get("model")), str(step.get("model_group"))}:
+                    _ = self._filter_refusals.pop((self._level, name), None)
             return answer
         try:
             return await self._core._answer_select(step, request, messages, input)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core

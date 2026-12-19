@@ -9,6 +9,7 @@ from typing import Final
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import HTTPException
 from starlette.websockets import WebSocket
 
 from litellm.integrations.custom_logger import CustomLogger
@@ -16,10 +17,20 @@ from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import RouterUsageStore
 from litellm.router_rust.steps.callbacks import OptionalChecks, filtered_ids, filters_deployments
 from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
+from tests.unit.test_router.core.endpoints_helpers import EndpointHost, patch_direct_endpoints
 from tests.unit.test_router.core.registry_helpers import MakeCore
 from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment
 
 GROUP: Final = [deployment("g", "a"), deployment("g", "b"), deployment("g", "c")]
+
+
+@pytest.fixture
+def host(monkeypatch: pytest.MonkeyPatch) -> EndpointHost:
+    endpoint_host: Final = EndpointHost()
+    patch_direct_endpoints(monkeypatch, endpoint_host)
+    return endpoint_host
+
+
 _CLIENT_SOCKET: Final = WebSocket({"type": "websocket"}, AsyncMock(), AsyncMock())
 
 
@@ -125,3 +136,57 @@ async def test_a_plain_request_still_runs_a_filter_beside_the_model_rate_limit_c
     picked: Final = {(await core.select("g", {"messages": []}))["model_info"]["id"] for _ in range(30)}  # pyright: ignore[reportIndexIssue]
 
     assert picked == {"a", "c"}
+
+
+class Refuse(CustomLogger):
+    """Refuses every group it filters, as a capacity limit would."""
+
+    async def async_filter_deployments(
+        self,
+        model: str,
+        healthy_deployments: list,
+        messages: object,
+        request_kwargs: object = None,
+        parent_otel_span: object = None,
+    ) -> list:
+        raise HTTPException(429, "capacity_limit", headers={"Retry-After": "7"})
+
+
+@pytest.mark.asyncio
+async def test_a_pass_through_raises_a_filter_refusal_instead_of_serving_the_group_name(
+    make_core: MakeCore, host: EndpointHost
+) -> None:
+    host.lists["callbacks"].append(Refuse())
+    core: Final = make_core(model_list=[deployment("g", "d1")], num_retries=0)
+
+    with pytest.raises(HTTPException) as raised:
+        await core.allm_passthrough_route(  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # an endpoint
+            model="g",
+            method="POST",
+            endpoint="chat/completions",
+            json={"model": "g", "messages": [{"role": "user", "content": "test"}]},
+            stream=False,
+            request_query_params={},
+            request_headers={},
+        )
+
+    assert raised.value.status_code == 429
+    assert raised.value.headers == {"Retry-After": "7"}
+    assert host.calls_to("allm_passthrough_route") == []
+
+
+@pytest.mark.asyncio
+async def test_a_pass_through_to_an_unknown_model_still_calls_the_handler(
+    make_core: MakeCore, host: EndpointHost
+) -> None:
+    host.lists["callbacks"].append(Refuse())
+    core: Final = make_core(model_list=[deployment("g", "d1")], num_retries=0)
+    host.answer("nope", HTTPException(400, "no provider"))
+
+    with pytest.raises(HTTPException) as raised:
+        await core.allm_passthrough_route(  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # an endpoint
+            model="nope", method="GET", endpoint="/models"
+        )
+
+    assert raised.value.status_code == 400
+    assert [call.model for call in host.calls_to("allm_passthrough_route")] == ["nope"]
