@@ -22,10 +22,11 @@ from integration._support.database import scratch_database, write_rows
 from integration._support.mcp import McpCaller, McpPeer, Outcome, mcp_peer, tool_calls
 from integration._support.mcp_grants import create_toolset
 from integration._support.process import graceful_stop_seconds, owned_proxy_process
-from integration._support.redis_process import owned_redis
+from integration._support.redis_process import OwnedRedis, owned_redis
 from integration._support.wire import wire_server
 from integration.database.test_migration_entrypoint import deploy_pending_migrations
 from integration.mcp.test_mcp_llm_endpoints import AUTO, _fixed_turn, _model_double, _tool_names
+from redis import Redis
 
 CONFIG_A: Final = "cfgts_a"
 CONFIG_B: Final = "cfgts_b"
@@ -47,6 +48,7 @@ class Rig:
     second: McpPeer
     database_peer: McpPeer
     database: str
+    cache: OwnedRedis
     clash_toolset_id: str
     pinned_toolset_id: str
 
@@ -111,7 +113,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
         owned: Final = stack.enter_context(
             owned_proxy_process(shared, directory / "rig", overrides, config=config, workers=2)
         )
-        yield Rig(owned.gateway, owned.log, first, second, database_peer, database, clash_id, pinned_id)
+        yield Rig(owned.gateway, owned.log, first, second, database_peer, database, cache, clash_id, pinned_id)
 
 
 def _caller(rig: Rig, key: str, route: str | None) -> McpCaller:
@@ -269,6 +271,10 @@ def test_unknown_unserved_and_excluded_entries_behave_like_the_same_database_too
 
         from_config: Final = _observed(rig, scenario, _config_toolset_id(rig, "parity"), "parity")
         from_database: Final = _observed(rig, scenario, database_id, database_name)
+        parity_key: Final = scenario.key(object_permission={"mcp_toolsets": [_config_toolset_id(rig, "parity")]})
+        servers: Final = rig.gateway.request("GET", "/v1/mcp/server", key=parity_key)
+        eventually(lambda: b"not-a-config-mcp-server" in rig.log.read_bytes(), bool)
+        log: Final = rig.log.read_bytes()
 
         assert from_config == from_database
         assert from_config[0] == ((f"{CONFIG_B}-add",),) * 3, from_config
@@ -276,6 +282,9 @@ def test_unknown_unserved_and_excluded_entries_behave_like_the_same_database_too
         assert from_config[2] == (200, False), from_config
         assert tool_calls(rig.second.drain()) == ()
         assert "MCP toolset 'parity' in config.yaml names nowhere," in rig.log.read_text()
+        assert servers.status_code == 200, servers.text
+        assert log.count(b"\x00") == 0
+        assert log.count(b"MCP Server '\\x00not-a-config-mcp-server' not found") > 0
 
 
 def test_a_config_toolset_never_reaches_a_database_server_named_in_its_tools(rig: Rig) -> None:
@@ -377,6 +386,27 @@ def test_a_database_fault_denies_a_team_mixing_config_and_database_toolsets_unti
         assert recovered == (200, (f"{CONFIG_A}-add", f"{CONFIG_B}-multiply", f"{DB_SERVER_ALIAS}-add")), recovered
         assert served.ok and served.text == "9", served.raw
         assert len(tool_calls(rig.database_peer.drain())) == 1
+
+
+def test_a_stale_empty_cache_entry_never_widens_a_team_mixing_config_and_database_toolsets(rig: Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        database_id: Final = create_toolset(
+            scenario, ((DB_SERVER_ID, "add"),), toolset_name="cfgts_stale_" + uuid.uuid4().hex[:8]
+        )
+        team_key: Final = _team_key(
+            scenario, mcp_servers=[DB_SERVER_ID], mcp_toolsets=[_config_toolset_id(rig, "triage"), database_id]
+        )
+        with Redis(host=rig.cache.host, port=rig.cache.port) as cache:
+            cache.set(f"toolset_perms:{database_id}", "{}", ex=3600)
+        rig.database_peer.drain()
+
+        with _toolset_table_offline(rig.database):
+            listed: Final = _seen(_listing(rig, team_key, None))
+            refused: Final = _call(rig, team_key, None, f"{DB_SERVER_ALIAS}-multiply")
+
+        assert listed[1] == (), listed
+        assert not refused.ok, refused.raw
+        assert tool_calls(rig.database_peer.drain()) == ()
 
 
 def _boot_fault_call(gateway: Gateway, key: str, name: str | None) -> Outcome:
