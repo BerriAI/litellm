@@ -1,6 +1,6 @@
 "use client";
 
-import React, { Suspense, useState, useRef, useEffect } from "react";
+import React, { Suspense, useState, useRef, useEffect, useEffectEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { DashboardHeader } from "@/components/DashboardHeader";
 import Navbar from "@/components/navbar";
@@ -143,6 +143,7 @@ const FRAMED_SEGMENTS: ReadonlyMap<string, keyof typeof PAGE_FRAME_CLASS_NAMES> 
   ["apps", "default"],
   ["budgets", "fill"],
   ["caching", "default"],
+  ["connect", "default"],
   ["cost-optimization", "default"],
   ["cost-tracking", "default"],
   ["customers", "default"],
@@ -181,6 +182,12 @@ const CUSTOMER_PORTAL_SEGMENTS = new Set(["customers", "apps", "app-groups"]);
 
 function useDashboardPluginMode(routeSegment: string, isControlPlane: boolean) {
   const { mode, setMode } = usePluginMode();
+  const enterGateway = useEffectEvent(() => {
+    if (mode !== "ai-gateway") setMode("ai-gateway");
+  });
+  useEffect(() => {
+    if (routeSegment === "connect" && !isControlPlane) enterGateway();
+  }, [routeSegment, isControlPlane]);
   const isPortalRoute = CUSTOMER_PORTAL_SEGMENTS.has(routeSegment);
   useEffect(() => {
     if (isControlPlane) return;
@@ -258,6 +265,18 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
   const setSidebarOpen = (open: boolean) => setSidebarOverride({ segment: routeSegment, collapsed: !open });
 
   const isGateway = Boolean(controlPlane) || mode === "ai-gateway" || mode === "customer-portal";
+  const isConnectConsentFlow = routeSegment === "connect" && searchParams.get("connect_flow") !== null;
+
+  if (isConnectConsentFlow) {
+    return (
+      <div className="flex h-screen flex-col overflow-hidden bg-background">
+        <Navbar accessToken={accessToken} isPublicPage={false} />
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <div className="mx-auto w-full max-w-5xl px-8 py-8">{visibleContent}</div>
+        </div>
+      </div>
+    );
+  }
 
   // Non-gateway (agent control plane) mode keeps the original full-width Navbar,
   // which carries the account menu; the redesigned sidebar + header shell is

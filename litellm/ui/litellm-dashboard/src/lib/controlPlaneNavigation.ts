@@ -62,6 +62,7 @@ const proxiedPages = new Set([
   "guardrails",
   "usage",
   "mcp-servers",
+  "connect",
   "projects",
   "agents",
   "access-groups",
@@ -80,7 +81,7 @@ export function controlPlaneModeDestination(
   page: string,
   session: { selected: string | null; fleetPages: string[] } | null,
 ) {
-  if (!session) return null;
+  if (!session || route === "connect") return null;
   if (session.selected !== null) {
     if (!route) return "api-keys";
     return route === "control-plane" ? gatewayPageForFleet(page) ?? "api-keys" : null;

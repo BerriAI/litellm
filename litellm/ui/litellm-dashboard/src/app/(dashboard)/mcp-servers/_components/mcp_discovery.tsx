@@ -9,7 +9,6 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/cva.config";
 import { fetchDiscoverableMCPServers } from "@/components/networking";
 import { DiscoverableMCPServer, DiscoverMCPServersResponse } from "@/components/mcp_tools/types";
-import { mcpLogoImg } from "./CreateMCPServer";
 import { resolveLogoSrc } from "@/lib/assetPaths";
 
 const ALL_CATEGORIES = "All";
@@ -32,6 +31,7 @@ interface MCPDiscoveryProps {
   onClose: () => void;
   onSelectServer: (server: DiscoverableMCPServer) => void;
   onCustomServer: () => void;
+  initialQuery?: string;
   accessToken: string | null;
 }
 
@@ -57,6 +57,7 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
   onClose,
   onSelectServer,
   onCustomServer,
+  initialQuery = "",
   accessToken,
 }) => {
   const { t } = useTranslation();
@@ -77,7 +78,13 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
       setError(null);
       fetchDiscoverableMCPServers(accessToken)
         .then((data: DiscoverMCPServersResponse) => {
-          setServers(data.servers || []);
+          setServers(
+            (data.servers || []).map((server) =>
+              server.oauth_client && data.oauth_callback_url
+                ? { ...server, oauth_client: { ...server.oauth_client, redirect_uri: data.oauth_callback_url } }
+                : server,
+            ),
+          );
           setCategories(data.categories || []);
         })
         .catch((err: Error) => {
@@ -91,26 +98,20 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
 
   useEffect(() => {
     if (isVisible) {
-      setSearchQuery("");
+      setSearchQuery(initialQuery);
       setSelectedCategory(ALL_CATEGORIES);
     }
-  }, [isVisible]);
+  }, [isVisible, initialQuery]);
 
   const filteredServers = useMemo(() => {
-    let result = servers;
-    if (selectedCategory !== ALL_CATEGORIES) {
-      result = result.filter((s) => s.category === selectedCategory);
-    }
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      result = result.filter(
-        (s) =>
-          s.name.toLowerCase().includes(q) ||
-          s.title.toLowerCase().includes(q) ||
-          s.description.toLowerCase().includes(q),
+    const query = searchQuery.trim().toLowerCase();
+    return servers.filter((server) => {
+      const inCategory = selectedCategory === ALL_CATEGORIES || server.category === selectedCategory;
+      const matchesQuery = [server.name, server.title, server.description].some((value) =>
+        value.toLowerCase().includes(query),
       );
-    }
-    return result;
+      return inCategory && matchesQuery;
+    });
   }, [servers, selectedCategory, searchQuery]);
 
   const groupedServers = useMemo(() => {
@@ -129,11 +130,6 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
         <DialogHeader>
           <div className="flex items-center justify-between border-b border-border pb-4">
             <div className="flex items-center space-x-3">
-              <img
-                src={resolveLogoSrc(mcpLogoImg)}
-                alt={t("mcpServers.discovery.logoAlt")}
-                className="mr-2 size-5 object-contain"
-              />
               <DialogTitle className="text-xl font-semibold">{t("mcpServers.discovery.title")}</DialogTitle>
             </div>
             <Button variant="link" size="sm" className="mr-8" onClick={onCustomServer}>
@@ -142,7 +138,7 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
           </div>
         </DialogHeader>
 
-        <div className="max-h-[70vh] overflow-y-auto">
+        <div className="max-h-[65vh] overflow-y-auto">
           {/* Filter pills */}
           <div className="mb-3 flex flex-wrap gap-1.5">
             {[ALL_CATEGORIES, ...categories].map((cat) => {
@@ -206,14 +202,16 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
                 <div className="mb-1 border-b border-border py-1.5 text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
                   {categoryLabel(category)}
                 </div>
-                <div className="grid grid-cols-2 gap-x-4">
+                <div className="grid gap-x-4 sm:grid-cols-2">
                   {categoryServers.map((server) => {
                     const avatar = getInitialAvatar(server.title || server.name);
                     return (
-                      <div
+                      <button
+                        type="button"
+                        aria-label={server.title || server.name}
                         key={server.name}
                         onClick={() => onSelectServer(server)}
-                        className="flex cursor-pointer items-center rounded-md px-2.5 py-2 transition-colors hover:bg-accent"
+                        className="flex min-w-0 items-center rounded-md px-2.5 py-2 text-left transition-colors hover:bg-accent"
                       >
                         {server.icon_url ? (
                           <img
@@ -238,8 +236,16 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
                           {avatar.initial}
                         </div>
                         <span className="flex-1 truncate text-sm">{server.title || server.name}</span>
-                        <span className="ml-2 shrink-0 text-sm text-muted-foreground">&#8250;</span>
-                      </div>
+                        {server.self_hosted ? (
+                          <span className="ml-2 shrink-0 text-xs text-muted-foreground">
+                            {t("mcpServers.discovery.needsEndpoint")}
+                          </span>
+                        ) : (
+                          <span aria-hidden className="ml-2 shrink-0 text-sm text-muted-foreground">
+                            &#8250;
+                          </span>
+                        )}
+                      </button>
                     );
                   })}
                 </div>

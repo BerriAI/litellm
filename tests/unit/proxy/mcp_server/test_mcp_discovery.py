@@ -22,9 +22,7 @@ class TestMCPRegistryFile:
         )
 
     def test_registry_file_exists(self, registry_path):
-        assert os.path.exists(
-            registry_path
-        ), f"Registry file not found at {registry_path}"
+        assert os.path.exists(registry_path), f"Registry file not found at {registry_path}"
 
     def test_registry_file_is_valid_json(self, registry_path):
         with open(registry_path, "r") as f:
@@ -41,44 +39,46 @@ class TestMCPRegistryFile:
         required_fields = ["name", "title", "description", "category", "transport"]
         for server in servers:
             for field in required_fields:
-                assert (
-                    field in server
-                ), f"Server {server.get('name', '?')} missing field '{field}'"
+                assert field in server, f"Server {server.get('name', '?')} missing field '{field}'"
 
     def test_registry_server_names_are_unique(self, registry_path):
         with open(registry_path, "r") as f:
             data = json.load(f)
         names = [s["name"] for s in data["servers"]]
-        assert len(names) == len(
-            set(names)
-        ), f"Duplicate server names found: {[n for n in names if names.count(n) > 1]}"
+        assert len(names) == len(set(names)), (
+            f"Duplicate server names found: {[n for n in names if names.count(n) > 1]}"
+        )
 
     def test_registry_transport_values_are_valid(self, registry_path):
         with open(registry_path, "r") as f:
             data = json.load(f)
         valid_transports = {"stdio", "http", "sse"}
         for server in data["servers"]:
-            assert (
-                server["transport"] in valid_transports
-            ), f"Server {server['name']} has invalid transport '{server['transport']}'"
+            assert server["transport"] in valid_transports, (
+                f"Server {server['name']} has invalid transport '{server['transport']}'"
+            )
 
-    def test_stdio_servers_have_command(self, registry_path):
-        with open(registry_path, "r") as f:
-            data = json.load(f)
-        for server in data["servers"]:
-            if server["transport"] == "stdio":
-                assert (
-                    "command" in server and server["command"]
-                ), f"stdio server {server['name']} missing 'command'"
+    def test_local_launchers_belong_to_catalog_presets(self, registry_path: str) -> None:
+        with open(registry_path) as f:
+            registry: Final = json.load(f)
+        names: Final = {server["name"] for server in registry["servers"]}
+        for launcher in registry["stdio_launchers"]:
+            assert launcher["name"] in names
+            if launcher["args"]:
+                assert launcher["command"]
 
-    def test_http_servers_have_url(self, registry_path):
+    def test_http_servers_provide_an_endpoint_or_deployment_instructions(self, registry_path):
         with open(registry_path, "r") as f:
             data = json.load(f)
         for server in data["servers"]:
             if server["transport"] in ("http", "sse"):
-                assert (
-                    "url" in server and server["url"]
-                ), f"HTTP/SSE server {server['name']} missing 'url'"
+                assert server.get("url") or (server.get("self_hosted") and server.get("http_setup_url")), server["name"]
+
+    def test_github_preset_requests_repository_access(self, registry_path: str) -> None:
+        with open(registry_path) as f:
+            registry: Final = json.load(f)
+        github: Final = next(server for server in registry["servers"] if server["name"] == "github")
+        assert "repo" in github["oauth_client"]["scopes"]
 
     def test_linear_uses_streamable_http(self, registry_path):
         """Linear's MCP server should default to streamable HTTP at /mcp, not SSE at /sse."""
@@ -94,11 +94,12 @@ class TestMCPRegistryFile:
 
         with open(registry_path, "r") as f:
             data: Final = json.load(f)
-        with_auth: Final = tuple(server for server in data["servers"] if "auth_type" in server)
-        assert with_auth, "expected at least one catalog entry to carry a default auth_type"
-        for server in with_auth:
-            assert server["transport"] != "stdio", f"{server['name']} is stdio and takes no auth_type"
-            assert server["auth_type"] in {auth.value for auth in MCPAuth}, server["name"]
+        supported: Final = {auth.value for auth in MCPAuth}
+        for server in data["servers"]:
+            if server["transport"] == "stdio":
+                assert "auth_type" not in server, server["name"]
+            elif not server.get("self_hosted") or server.get("auth_type") is not None:
+                assert server["auth_type"] in supported, server["name"]
 
     @pytest.mark.parametrize("name", ["notion", "linear", "granola", "attio", "pylon"])
     def test_hosted_oauth_servers_prefill_streamable_http_and_oauth(self, registry_path: str, name: str) -> None:
@@ -112,22 +113,12 @@ class TestMCPRegistryFile:
         with open(registry_path, "r") as f:
             data: Final = json.load(f)
 
-        parallel_search: Final = next(
-            server for server in data["servers"] if server["name"] == "parallel_search"
-        )
-        assert parallel_search == {
-            "name": "parallel_search",
-            "title": "Parallel Search",
-            "description": "AI-optimized web search and extraction for agents",
-            "icon_url": "https://assets.parallel.ai/dark-parallel-avatar-270.png",
-            "category": "Search",
-            "registry_url": None,
-            "transport": "http",
-            # Parallel's MCP quickstart (checked 2026-11-16) names this URL for new installs and says
-            # web_search and web_fetch need no API key https://docs.parallel.ai/integrations/mcp/quickstart
-            "url": "https://mcp.parallel.ai/mcp",
-            "env_vars": [],
-        }
+        parallel_search: Final = next(server for server in data["servers"] if server["name"] == "parallel_search")
+        # Parallel Search documents anonymous access at this endpoint, checked 2026-12-10.
+        # https://docs.parallel.ai/integrations/mcp/search-mcp
+        assert parallel_search["url"] == "https://search.parallel.ai/mcp"
+        assert parallel_search["transport"] == "http"
+        assert parallel_search["auth_type"] == "none"
 
     def test_well_known_servers_present(self, registry_path):
         """Ensure key well-known MCPs are in the registry."""
@@ -144,7 +135,7 @@ class TestMCPRegistryFile:
             data = json.load(f)
         entry: Final = next(s for s in data["servers"] if s["name"] == "microsoft_365")
         assert entry["transport"] == "http"
-        assert entry["url"].endswith("/mcp")
+        assert entry["self_hosted"] and entry["http_setup_url"]
         assert entry["category"] == "Productivity"
         assert "ms-365-mcp-server" in entry["registry_url"]
 
@@ -153,14 +144,13 @@ class TestMCPRegistryFile:
         with open(registry_path, "r") as f:
             data = json.load(f)
         proxy_dir: Final = os.path.dirname(registry_path)
-        source_logos_dir: Final = os.path.join(
-            proxy_dir, "..", "ui", "litellm-dashboard", "public", "assets", "logos"
-        )
-        bundled: Final = [s for s in data["servers"] if s.get("icon_url", "").startswith("/ui/assets/logos/")]
+        source_logos_dir: Final = os.path.join(proxy_dir, "..", "ui", "litellm-dashboard", "public", "assets", "logos")
+        logo_prefix: Final = "/ui/assets/logos/"
+        bundled: Final = [s for s in data["servers"] if s.get("icon_url", "").startswith(logo_prefix)]
         assert bundled, "at least one registry entry ships its own icon"
         for server in bundled:
-            file_name: Final = os.path.basename(server["icon_url"])
-            source: Final = os.path.join(source_logos_dir, file_name)
+            relative_path: Final = server["icon_url"].removeprefix(logo_prefix)
+            source: Final = os.path.join(source_logos_dir, relative_path)
             assert os.path.isfile(source), f"{server['name']}: {server['icon_url']} missing from the dashboard source"
 
     def test_env_vars_structure(self, registry_path):

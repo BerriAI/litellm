@@ -16,15 +16,19 @@ import Layout from "./layout";
 vi.unmock("@/app/(dashboard)/hooks/useAuthorized");
 vi.unmock("@/lib/toast");
 let deploymentWarnings: { warnings: { id: string; severity: string; ignore: null }[]; ignore_available: boolean };
+let pathname: string;
+let searchParams: URLSearchParams;
 let plugins: { name: string; display_name: string; url: string }[];
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
-  useSearchParams: () => new URLSearchParams(),
-  usePathname: () => "/ui/guardrails",
+  useSearchParams: () => searchParams,
+  usePathname: () => pathname,
 }));
 
 beforeEach(() => {
+  pathname = "/ui/guardrails";
+  searchParams = new URLSearchParams();
   vi.stubGlobal("innerWidth", 390);
   testQueryClient.clear();
   localStorage.clear();
@@ -199,6 +203,41 @@ describe("dashboard overlay boundaries", () => {
     await user.keyboard("{Escape}");
     await waitFor(() => expect(trigger).toHaveFocus());
   });
+});
+
+it("opens a My Connections bookmark in the gateway when the previous workspace was a plugin", async () => {
+  pathname = "/ui/connect/";
+  plugins = [{ name: "agent-plane", display_name: "Agent plane", url: "" }];
+  localStorage.setItem("litellm_plugin_mode", "agent-plane");
+
+  renderWithProviders(
+    <AuthProvider>
+      <Layout>
+        <p>Connected servers</p>
+      </Layout>
+    </AuthProvider>,
+  );
+
+  expect(await screen.findByRole("heading", { name: "My Connections" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Toggle Sidebar" })).toBeVisible();
+  expect(screen.getByText("Connected servers")).toBeVisible();
+});
+
+it("hides the dashboard sidebar on /ui/connect/ during an OAuth connect_flow", async () => {
+  pathname = "/ui/connect/";
+  searchParams = new URLSearchParams("connect_flow=flow-123");
+
+  renderWithProviders(
+    <AuthProvider>
+      <Layout>
+        <p>Consent flow surface</p>
+      </Layout>
+    </AuthProvider>,
+  );
+
+  expect(await screen.findByText("Consent flow surface")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Toggle Sidebar" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("heading", { name: "My Connections" })).not.toBeInTheDocument();
 });
 
 describe("deployment health in the dashboard shells", () => {

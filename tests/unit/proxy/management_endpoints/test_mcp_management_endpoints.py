@@ -54,6 +54,48 @@ from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores
 OAUTH_TEST_ORIGIN: Final = "https://93.184.216.34"
 
 
+def test_discovery_selects_a_launchable_transport_for_the_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    app: Final = FastAPI()
+    app.include_router(mgmt_endpoints.router)
+    app.dependency_overrides[mgmt_endpoints.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN
+    )
+
+    with TestClient(app) as client:
+        for enabled in (False, True, False):
+            monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", str(enabled))
+            catalog: Final = client.get("/v1/mcp/discover").json()
+            result: Final = client.get("/v1/mcp/discover", params={"query": "Filesystem"}).json()
+            assert result["categories"] == catalog["categories"]
+            (filesystem,) = result["servers"]
+            slack: Final = next(server for server in catalog["servers"] if server["name"] == "slack")
+            assert slack["transport"] == "http" and slack["url"]
+            if enabled:
+                assert slack["command"]
+                assert filesystem["transport"] == "stdio"
+                assert filesystem["command"] and filesystem["args"]
+                assert filesystem["http_setup_url"]
+            else:
+                assert all(server["transport"] != "stdio" and "command" not in server for server in catalog["servers"])
+                assert filesystem["transport"] == "http"
+                assert filesystem["self_hosted"] and filesystem["http_setup_url"]
+                assert "command" not in filesystem
+
+
+@pytest.mark.parametrize("team_id", [None, "example-team"])
+def test_discovery_remains_admin_only_for_internal_users(monkeypatch: pytest.MonkeyPatch, team_id: str | None) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+    app: Final = FastAPI()
+    app.include_router(mgmt_endpoints.router)
+    app.dependency_overrides[mgmt_endpoints.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.INTERNAL_USER, team_id=team_id
+    )
+
+    with TestClient(app) as client:
+        response: Final = client.get("/v1/mcp/discover")
+        assert response.status_code == 403
+
+
 def generate_mock_mcp_server_db_record(
     server_id: Optional[str] = None,
     alias: str = "Test DB Server",

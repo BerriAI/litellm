@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
+import { useState, type ComponentProps, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Combobox,
@@ -36,6 +36,7 @@ interface MultiSelectProps {
   disabled?: boolean;
   loading?: boolean;
   allowCustomValues?: boolean;
+  commitInputOnEnter?: boolean;
   className?: string;
   contentClassName?: string;
 }
@@ -65,6 +66,7 @@ export function MultiSelect({
   disabled = false,
   loading = false,
   allowCustomValues = false,
+  commitInputOnEnter = false,
   className,
   contentClassName,
 }: MultiSelectProps) {
@@ -85,9 +87,9 @@ export function MultiSelect({
         },
     );
   const customOption = query.trim();
-  const customOptionExists = safeOptions.some((option) => option.value.toLowerCase() === customOption.toLowerCase());
+  const exactOption = safeOptions.find((option) => option.value.toLowerCase() === customOption.toLowerCase());
   const items =
-    allowCustomValues && customOption && !customOptionExists
+    allowCustomValues && customOption && !exactOption
       ? [...safeOptions, { label: t("shared.multiSelect.createOption", { value: customOption }), value: customOption }]
       : safeOptions;
 
@@ -100,6 +102,16 @@ export function MultiSelect({
       : selected.map((option) => option.value);
     onValueChange(Array.from(new Set(next)));
     setQuery("");
+  };
+
+  const commitTypedValue: ComponentProps<typeof ComboboxChipsInput>["onKeyDown"] = (event) => {
+    if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+    if (!customOption || event.currentTarget.hasAttribute("aria-activedescendant")) return;
+    event.preventDefault();
+    event.preventBaseUIHandler();
+    if (!exactOption?.disabled) {
+      handleValueChange([...selectedOptions, exactOption ?? { label: customOption, value: customOption }]);
+    }
   };
 
   return (
@@ -134,6 +146,7 @@ export function MultiSelect({
               ))}
               <ComboboxChipsInput
                 id={id}
+                onKeyDown={allowCustomValues && commitInputOnEnter ? commitTypedValue : undefined}
                 aria-describedby={describedBy}
                 placeholder={loading ? t("shared.multiSelect.loading") : inputPlaceholder}
                 className="min-w-8"
