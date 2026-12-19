@@ -1898,3 +1898,154 @@ async def test_jwks_outage_raises_http_503(monkeypatch: pytest.MonkeyPatch, _idp
     with pytest.raises(HTTPException) as exc:
         await check_forwarded_token(server, _ACCEPTED)
     assert exc.value.status_code == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("credential", "expected_status"),
+    [
+        pytest.param(_bearer(_token({"scp": "Billing.Read"})), None, id="valid-with-iss"),
+        pytest.param(_bearer(_token({"iss": None, "scp": "Billing.Read"})), None, id="valid-without-iss"),
+        pytest.param(_bearer(_token({"aud": "api://other-mcp", "scp": "Billing.Read"})), 401, id="wrong-audience"),
+        pytest.param(_bearer(_token({"exp": None, "scp": "Billing.Read"})), 401, id="missing-exp"),
+        pytest.param(_bearer(_token({"exp": _PAST, "scp": "Billing.Read"})), 401, id="expired"),
+        pytest.param(_bearer(_token({"scp": "Billing.Read"}, _OTHER_KEY)), 401, id="wrong-signer"),
+        pytest.param(_bearer(_token({"scp": "Billing.Write"})), 403, id="wrong-scope"),
+    ],
+)
+async def test_jwks_only_proxy_verifies_forwarded_tokens_without_issuer(
+    monkeypatch: pytest.MonkeyPatch,
+    _idp: None,
+    credential: str,
+    expected_status: int | None,
+) -> None:
+    monkeypatch.delenv("JWT_ISSUER", raising=False)
+    if expected_status is None:
+        assert await _forward(credential, _CHECKED) == credential
+        return
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await _forward(credential, _CHECKED)
+    assert refused.value.status_code == expected_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("accepts", "expected_status"),
+    [
+        pytest.param(True, None, id="accepted"),
+        pytest.param(False, 401, id="rejected"),
+    ],
+)
+async def test_jwks_only_forwarded_token_enforces_custom_validate(
+    monkeypatch: pytest.MonkeyPatch,
+    _idp: None,
+    accepts: bool,
+    expected_status: int | None,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_JWTAuth
+
+    monkeypatch.delenv("JWT_ISSUER", raising=False)
+    jwtauth: Final = LiteLLM_JWTAuth()
+    jwtauth.custom_validate = lambda _claims: accepts
+    monkeypatch.setattr(proxy_server, "litellm_jwtauth", jwtauth)
+    credential: Final = _bearer(_token({"scp": "Billing.Read"}))
+    if expected_status is None:
+        assert await _forward(credential, _CHECKED) == credential
+        return
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await _forward(credential, _CHECKED)
+    assert refused.value.status_code == expected_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("token_claims", "expected_status"),
+    [
+        pytest.param({"iss": _ISSUER, "scp": "Billing.Read"}, None, id="listed-iss"),
+        pytest.param({"iss": "https://login.example/unlisted", "scp": "Billing.Read"}, 401, id="unlisted-iss"),
+        pytest.param({"iss": None, "scp": "Billing.Read"}, 401, id="missing-iss"),
+    ],
+)
+async def test_configured_issuers_with_global_jwks_reject_unlisted_issuer(
+    monkeypatch: pytest.MonkeyPatch,
+    _idp: None,
+    token_claims: Mapping[str, object],
+    expected_status: int | None,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth
+
+    monkeypatch.delenv("JWT_ISSUER", raising=False)
+    jwtauth: Final = LiteLLM_JWTAuth(
+        issuers=[JWTIssuerConfig(issuer=_ISSUER, jwks_url="https://login.example/keys", audience=_AUDIENCE)]
+    )
+    monkeypatch.setattr(proxy_server, "litellm_jwtauth", jwtauth)
+    credential: Final = _bearer(_token(token_claims))
+    if expected_status is None:
+        assert await _forward(credential, _CHECKED) == credential
+        return
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await _forward(credential, _CHECKED)
+    assert refused.value.status_code == expected_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env_url", "env_issuer", "general_jwtauth", "expected_fragment"),
+    [
+        pytest.param(None, None, None, "refuses every call", id="no-keys-or-issuers"),
+        pytest.param(" , ", None, None, "refuses every call", id="blank-url-list"),
+        pytest.param("https://login.example/keys", None, None, "without a configured issuer", id="env-jwks-only"),
+        pytest.param("https://login.example/keys", _ISSUER, None, None, id="env-jwks-and-issuer"),
+        pytest.param(
+            None,
+            _ISSUER,
+            {"public_key_url": "https://login.example/keys"},
+            None,
+            id="config-public-key-url-and-issuer",
+        ),
+        pytest.param(
+            None,
+            None,
+            {"issuers": [{"issuer": _ISSUER, "jwks_url": "https://login.example/keys"}]},
+            None,
+            id="config-issuers",
+        ),
+    ],
+)
+async def test_startup_warns_when_checked_server_has_no_jwt_verification_keys(
+    monkeypatch: pytest.MonkeyPatch,
+    config_only_mcp_manager_factory: type[MCPServerManager],
+    caplog: pytest.LogCaptureFixture,
+    env_url: str | None,
+    env_issuer: str | None,
+    general_jwtauth: Mapping[str, object] | None,
+    expected_fragment: str | None,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_JWTAuth
+
+    if env_url is None:
+        monkeypatch.delenv("JWT_PUBLIC_KEY_URL", raising=False)
+    else:
+        monkeypatch.setenv("JWT_PUBLIC_KEY_URL", env_url)
+    if env_issuer is None:
+        monkeypatch.delenv("JWT_ISSUER", raising=False)
+    else:
+        monkeypatch.setenv("JWT_ISSUER", env_issuer)
+    monkeypatch.setattr(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth())
+    monkeypatch.setattr(
+        proxy_server,
+        "current_general_settings",
+        lambda: {} if general_jwtauth is None else {"litellm_jwtauth": general_jwtauth},
+    )
+
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
+        await _load_from_config(config_only_mcp_manager_factory, {"billing": {**_SERVER, **_CHECKED}})
+
+    messages: Final = [r.getMessage() for r in caplog.records if "MCP server billing" in r.getMessage()]
+    if expected_fragment is None:
+        assert not messages
+    else:
+        assert any(expected_fragment in msg for msg in messages), messages

@@ -4,10 +4,13 @@ host a call needs and turns a denial into the proxy's public error."""
 
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
+
+from pydantic import TypeAdapter
 
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy._types import JWTAuthBuilderResult, LiteLLM_JWTAuth
@@ -36,6 +39,7 @@ if TYPE_CHECKING:
     from opentelemetry.trace import Span
 
 ID_JAG_TYP: Final = JWT_ID_JAG_TYP
+_CONFIG_MAPPING: Final = TypeAdapter(Mapping[str, object])
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +126,58 @@ async def verify_assertion(
     if outcome.assertion_rejected and isinstance(denial, RustDenial.Plain):
         return AssertionRejection(reason=denial.message)
     auth_denial.raise_denial(outcome)
+
+
+def has_configured_issuer() -> bool:
+    """Whether the proxy restricts JWT verification to at least one configured issuer."""
+    from litellm.proxy import proxy_server  # noqa: PLC0415  # proxy_server imports auth.jwt
+
+    if (os.getenv("JWT_ISSUER") or "").strip():
+        return True
+    if proxy_server.litellm_jwtauth.issuers:
+        return True
+    raw_jwtauth: Final = proxy_server.current_general_settings().get("litellm_jwtauth")
+    return isinstance(raw_jwtauth, Mapping) and bool(_CONFIG_MAPPING.validate_python(raw_jwtauth).get("issuers"))
+
+
+async def verify_bearer_claims(
+    settings: RustAuthSettings,
+    token: str,
+    audience: Sequence[str],
+    required_claims: Sequence[str] = (),
+) -> Mapping[str, object] | AssertionRejection:
+    """Verify a bearer JWT against the proxy's configured JWKS (and issuer when set).
+
+    Delegates to `verify_assertion` whenever an issuer is configured so unlisted issuers cannot fall
+    through to a global JWKS key. Returns verified claims or an `AssertionRejection`; a JWKS outage
+    raises the proxy's 503 error so callers do not misreport it as a bad token."""
+    if has_configured_issuer():
+        return await verify_assertion(settings, token, audience, required_claims)
+    outcome: Final = await _drive(
+        RustAuth.verify_jwt(token, time.time(), settings, audience=list(audience)),
+        token,
+    )
+    verified: Final = outcome.claims
+    if verified is not None:
+        if missing := next((claim for claim in required_claims if verified.get(claim) is None), None):
+            return AssertionRejection(reason=f"missing required claim: {missing}")
+        from litellm.proxy import proxy_server  # noqa: PLC0415  # proxy_server imports auth.jwt
+
+        custom_validate: Final = proxy_server.litellm_jwtauth.custom_validate
+        if custom_validate is not None and not custom_validate(dict(verified)):
+            return AssertionRejection(reason="custom JWT validation failed")
+        return verified
+    match outcome.denial:
+        case (
+            RustDenial.Plain(message=message)
+            | RustDenial.NoMatchingJwtPublicKey(message=message)
+            | RustDenial.IdJagNotBearer(message=message)
+        ):
+            return AssertionRejection(reason=message)
+        case RustDenial.Proxy(status=401, message=message):
+            return AssertionRejection(reason=message)
+        case _:
+            auth_denial.raise_denial(outcome)
 
 
 async def authorize(

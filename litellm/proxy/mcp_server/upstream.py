@@ -112,6 +112,10 @@ _SCOPES_REQUIRE_ACCEPTED_AUDIENCES: Final = "scope checks require at least one a
 _STDIO_ENV_NON_AUTH_HEADER: Final = (
     "its stdio env expands a non-Authorization request header, which cannot be checked as a forwarded token"
 )
+_NO_JWT_VERIFICATION_KEYS: Final = (
+    "no JWT_PUBLIC_KEY_URL, litellm_jwtauth.public_key_url, or litellm_jwtauth.issuers is configured to verify tokens"
+)
+_NO_JWT_ISSUER_CONFIGURED: Final = "set JWT_ISSUER or litellm_jwtauth.issuers to restrict token issuers"
 STDIO_ENV_TEMPLATE_PATTERN: Final = re.compile(r"^\$\{(X-[^}]+)\}$")
 
 
@@ -196,7 +200,7 @@ async def _verified_claims(
     if scheme.lower() != "bearer" or not token:
         return proxy_jwt.AssertionRejection(reason="no bearer token")
     try:
-        return await proxy_jwt.verify_assertion(proxy_settings(), token, server.accepted_audiences, ("exp",))
+        return await proxy_jwt.verify_bearer_claims(proxy_settings(), token, server.accepted_audiences, ("exp",))
     except ProxyException as exc:
         if str(exc.code) == "503":
             raise HTTPException(status_code=503, detail=exc.message) from exc
@@ -266,6 +270,26 @@ async def _check_sent_authorization(server: MCPServer, client: MCPClient, openap
         await check_forwarded_token(server, credential)
 
 
+def _has_nonempty_url_list(value: object) -> bool:
+    return isinstance(value, str) and any(url.strip() for url in value.split(","))
+
+
+def _has_jwt_verification_keys() -> bool:
+    from litellm.proxy import proxy_server  # noqa: PLC0415  # proxy_server imports mcp_server_manager
+
+    if _has_nonempty_url_list(os.getenv("JWT_PUBLIC_KEY_URL")):
+        return True
+    jwtauth: Final = proxy_server.litellm_jwtauth
+    if _has_nonempty_url_list(jwtauth.public_key_url) or bool(jwtauth.issuers):
+        return True
+    raw_jwtauth: Final = proxy_server.current_general_settings().get("litellm_jwtauth")
+    if isinstance(raw_jwtauth, Mapping):
+        config: Final = _CLAIMS.validate_python(raw_jwtauth)
+        if _has_nonempty_url_list(config.get("public_key_url")) or bool(config.get("issuers")):
+            return True
+    return False
+
+
 def warn_if_claims_unenforced(server: MCPServer) -> None:
     if not _sets_claim_checks(server):
         return
@@ -292,6 +316,18 @@ def warn_if_claims_unenforced(server: MCPServer) -> None:
             "MCP server %s refuses every call: %s",
             server.name,
             _STDIO_ENV_NON_AUTH_HEADER,
+        )
+    elif not _has_jwt_verification_keys():
+        verbose_proxy_logger.warning(
+            "MCP server %s refuses every call: %s",
+            server.name,
+            _NO_JWT_VERIFICATION_KEYS,
+        )
+    elif not proxy_jwt.has_configured_issuer():
+        verbose_proxy_logger.warning(
+            "MCP server %s checks forwarded token claims without a configured issuer: %s",
+            server.name,
+            _NO_JWT_ISSUER_CONFIGURED,
         )
 
 
