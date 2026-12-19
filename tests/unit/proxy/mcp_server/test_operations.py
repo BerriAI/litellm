@@ -3670,119 +3670,121 @@ async def test_cold_worker_first_call_returns_503_during_jwks_outage(
     assert exc.value.status_code == 503
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "listing_mock",
-    [
-        AsyncMock(
-            return_value=AggregateToolListing(
-                tools=[],
-                outcomes={"billing": ServerListFault(tag="internal", status_code=503)},
-            )
-        ),
-        AsyncMock(side_effect=HTTPException(status_code=503, detail="JWKS unavailable")),
-    ],
-)
-async def test_first_call_warmup_propagates_503_fault(
-    monkeypatch: pytest.MonkeyPatch,
-    listing_mock: AsyncMock,
-) -> None:
+def _cold_rig(monkeypatch: pytest.MonkeyPatch, listing: AsyncMock) -> tuple[MCPServerManager, MCPServer]:
     server: Final = MCPServer(
-        server_id="billing",
+        server_id="billing-id",
         name="billing",
         server_name="billing",
+        alias="payments",
         url="https://billing.example.com/mcp",
         transport=MCPTransport.http,
     )
-    caller: Final = UserAPIKeyAuth(api_key=hash_token("test-warmup-503-caller"))
+    manager: Final = MCPServerManager()
+    manager.config_mcp_servers = {server.server_id: server}
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(global_mcp_tool_registry, "published_tools", {})
+    monkeypatch.setattr(operations, "_get_tools_from_mcp_servers", listing)
+    return manager, server
 
-    def _not_exposed(*_args: object) -> bool:
-        return False
 
-    monkeypatch.setattr(operations.global_mcp_server_manager, "server_exposes_tool", _not_exposed)
-    monkeypatch.setattr(operations, "_get_tools_from_mcp_servers", listing_mock)
+def _listing_fault(fault: ServerListFault) -> AsyncMock:
+    return AsyncMock(return_value=AggregateToolListing(tools=[], outcomes={"payments": fault}))
 
-    with pytest.raises(HTTPException) as exc:
-        await operations._list_tools_before_first_call(
-            server=server,
-            tool_name="charge",
+
+async def _call_cold_tool(
+    manager: MCPServerManager, server: MCPServer, tool_name: str, requested_server_id: str | None
+) -> CallToolResult:
+    async with manager.catalog.operation():
+        result: Final = await operations.execute_mcp_tool(
+            name=tool_name,
+            arguments={},
             allowed_mcp_servers=[server],
-            user_api_key_auth=caller,
-            mcp_auth_header=None,
-            mcp_server_auth_headers=None,
-            oauth2_headers=None,
-            raw_headers=None,
+            start_time=datetime(2026, 1, 1, tzinfo=UTC),
+            user_api_key_auth=UserAPIKeyAuth(api_key=hash_token("test-cold-listing-caller")),
+            requested_server_id=requested_server_id,
         )
+    assert isinstance(result, CallToolResult)
+    return result
 
-    assert exc.value.status_code == 503
+
+_INTERNAL_503: Final = ServerListFault(tag="internal", status_code=503)
+_COLD_CALLS: Final = pytest.mark.parametrize(
+    ("tool_name", "requested_server_id"),
+    [
+        pytest.param("charge", "billing-id", id="scoped-rest"),
+        pytest.param("payments-charge", "billing-id", id="scoped-rest-prefixed"),
+        pytest.param("billing-charge", None, id="prefixed-by-name"),
+        pytest.param("payments-charge", None, id="prefixed-by-alias"),
+    ],
+)
+
+
+@pytest.mark.asyncio
+@_COLD_CALLS
+@pytest.mark.parametrize(
+    "listing",
+    [
+        pytest.param(_listing_fault(_INTERNAL_503), id="reported-outcome"),
+        pytest.param(AsyncMock(side_effect=HTTPException(503, "JWKS unavailable")), id="raised"),
+    ],
+)
+async def test_first_call_answers_503_when_the_listing_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch, listing: AsyncMock, tool_name: str, requested_server_id: str | None
+) -> None:
+    manager, server = _cold_rig(monkeypatch, listing)
+
+    with pytest.raises(HTTPException) as refused:
+        await _call_cold_tool(manager, server, tool_name, requested_server_id)
+
+    assert (refused.value.status_code, refused.value.detail) == (
+        503,
+        "MCP server payments is temporarily unavailable",
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("listing_mock", "expected_outcome"),
+    "listing",
     [
-        (
-            AsyncMock(
-                return_value=AggregateToolListing(
-                    tools=[],
-                    outcomes={"billing": ServerListFault(tag="internal", status_code=500)},
-                )
-            ),
-            ServerListFault(tag="internal", status_code=500),
-        ),
-        (
-            AsyncMock(
-                return_value=AggregateToolListing(
-                    tools=[],
-                    outcomes={"billing": ServerListFault(tag="upstream_error", status_code=503)},
-                )
-            ),
-            ServerListFault(tag="upstream_error", status_code=503),
-        ),
-        (
-            AsyncMock(
-                return_value=AggregateToolListing(
-                    tools=[],
-                    outcomes={"billing": ServerListFault(tag="timeout")},
-                )
-            ),
-            ServerListFault(tag="timeout"),
-        ),
-        (AsyncMock(side_effect=HTTPException(status_code=502, detail="bad gateway")), None),
+        pytest.param(_listing_fault(ServerListFault(tag="internal", status_code=500)), id="internal-500"),
+        pytest.param(_listing_fault(ServerListFault(tag="upstream_error", status_code=503)), id="upstream-503"),
+        pytest.param(_listing_fault(ServerListFault(tag="timeout")), id="timeout"),
+        pytest.param(AsyncMock(side_effect=HTTPException(502, "bad gateway")), id="raised-502"),
     ],
 )
-async def test_first_call_warmup_swallows_non_503_internal_faults(
-    monkeypatch: pytest.MonkeyPatch,
-    listing_mock: AsyncMock,
-    expected_outcome: ServerListFault | None,
+async def test_first_call_reports_a_missing_tool_for_every_other_listing_fault(
+    monkeypatch: pytest.MonkeyPatch, listing: AsyncMock
 ) -> None:
-    server: Final = MCPServer(
-        server_id="billing",
-        name="billing",
-        server_name="billing",
-        url="https://billing.example.com/mcp",
-        transport=MCPTransport.http,
-    )
-    caller: Final = UserAPIKeyAuth(api_key=hash_token("test-warmup-non503-caller"))
+    manager, server = _cold_rig(monkeypatch, listing)
 
-    def _not_exposed(*_args: object) -> bool:
-        return False
+    with pytest.raises(HTTPException) as unscoped:
+        await _call_cold_tool(manager, server, "billing-charge", None)
+    with pytest.raises(ValueError, match="^Tool charge not found$"):
+        await _call_cold_tool(manager, server, "charge", "billing-id")
 
-    monkeypatch.setattr(operations.global_mcp_server_manager, "server_exposes_tool", _not_exposed)
-    monkeypatch.setattr(operations, "_get_tools_from_mcp_servers", listing_mock)
+    assert (unscoped.value.status_code, unscoped.value.detail) == (404, "Tool 'charge' not found")
 
-    result: Final = await operations._list_tools_before_first_call(
-        server=server,
-        tool_name="charge",
-        allowed_mcp_servers=[server],
-        user_api_key_auth=caller,
-        mcp_auth_header=None,
-        mcp_server_auth_headers=None,
-        oauth2_headers=None,
-        raw_headers=None,
-    )
 
-    assert result == expected_outcome
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "requested_server_id"),
+    [
+        pytest.param("charge", "billing-id", id="scoped-rest"),
+        pytest.param("billing-charge", None, id="prefixed"),
+    ],
+)
+async def test_a_tool_the_gateway_runs_itself_survives_an_unavailable_listing(
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, requested_server_id: str | None
+) -> None:
+    manager, server = _cold_rig(monkeypatch, _listing_fault(_INTERNAL_503))
+    handler: Final = AsyncMock(return_value="charged")
+    global_mcp_tool_registry.register_tool("charge", "charge", {}, handler)
+
+    result: Final = await _call_cold_tool(manager, server, tool_name, requested_server_id)
+
+    assert result.is_error is False
+    handler.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio

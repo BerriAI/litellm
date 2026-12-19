@@ -2250,7 +2250,6 @@ async def _list_tools_before_first_call(
     oauth2_headers: dict[str, str] | None,
     raw_headers: dict[str, str] | None,
     client_ip: str | None = None,
-    propagate_503: bool = True,
 ) -> ServerOutcome | None:
     """List ``server`` with the caller's own credentials when it does not yet expose ``tool_name`` here.
 
@@ -2280,21 +2279,10 @@ async def _list_tools_before_first_call(
         )
     except ProfileUnavailable:
         raise
-    except HTTPException as e:
-        if propagate_503 and e.status_code == 503:
-            raise
+    except Exception as e:  # noqa: BLE001  # best effort: the caller decides what the outcome means for the call
         verbose_logger.debug("MCP tools/call: listing %s before its first call failed: %s", server.name, e)
-        return None
-    except Exception as e:  # noqa: BLE001  # best effort: resolution below answers as it did before
-        verbose_logger.debug("MCP tools/call: listing %s before its first call failed: %s", server.name, e)
-        return None
-    outcome: Final = listing.outcomes.get(_aggregate_server_key(server))
-    if propagate_503 and isinstance(outcome, ServerListFault) and list_fault_http_status(outcome) == 503:
-        raise HTTPException(
-            status_code=503,
-            detail=outcome.public_message or f"MCP server {get_server_prefix(server)} is temporarily unavailable",
-        )
-    return outcome
+        return classify_list_exception(e)
+    return listing.outcomes.get(_aggregate_server_key(server))
 
 
 async def execute_mcp_tool(
@@ -2431,9 +2419,6 @@ async def _execute_mcp_tool(
         oauth2_headers=oauth2_headers,
         raw_headers=raw_headers,
     )
-    known_owner: Final = (
-        global_mcp_server_manager.get_mcp_server_from_tool_name(name) if requested_server is None else requested_server
-    )
     first_call_outcome: Final = await _list_tools_before_first_call(
         server=first_call_target,
         tool_name=first_call_tool_name,
@@ -2444,8 +2429,6 @@ async def _execute_mcp_tool(
         oauth2_headers=oauth2_headers,
         raw_headers=raw_headers,
         client_ip=client_ip,
-        propagate_503=known_owner is None
-        or (first_call_target is not None and first_call_target.server_id == known_owner.server_id),
     )
 
     if requested_server is not None and not name_is_prefixed:
@@ -2491,6 +2474,21 @@ async def _execute_mcp_tool(
                 mcp_server = requested_server
                 server_name = requested_server.name
                 original_tool_name = resolve_native_tool_name_for_server(name, requested_server, allowed_mcp_servers)
+
+    if (
+        first_call_target is not None
+        and isinstance(first_call_outcome, ServerListFault)
+        and list_fault_http_status(first_call_outcome) == 503
+    ):
+        called_server: Final = mcp_server or first_call_target
+        if (
+            called_server.server_id == first_call_target.server_id
+            and global_mcp_tool_registry.get_tool(original_tool_name) is None
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail=f"MCP server {get_server_prefix(first_call_target)} is temporarily unavailable",
+            )
 
     # Only enforce server-level permissions when we can resolve a server
     if server_name:
