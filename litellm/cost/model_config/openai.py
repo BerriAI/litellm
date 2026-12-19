@@ -1,5 +1,3 @@
-from pydantic import StrictBool
-
 from litellm.cost.model_config.base import ChatModelCostMapConfig
 from litellm.cost.price_fields import Price
 
@@ -10,8 +8,6 @@ class OpenAIChatModelCostMapConfig(ChatModelCostMapConfig):
     A default is what a new OpenAI model gets when its row leaves the key out. `model_fields_set` holds the keys
     the row wrote, so a row that writes `null` stays unset and a reader can prefer the row's flat value.
     """
-
-    supports_reasoning: StrictBool | None = True
 
     reasoning_contexts: tuple[str, ...] | None = None
     reasoning_modes: tuple[str, ...] | None = None

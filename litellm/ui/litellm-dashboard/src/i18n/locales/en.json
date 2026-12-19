@@ -15896,6 +15896,7 @@
         "outcome": {
           "passed": "PASSED",
           "flagged": "FLAGGED",
+          "intervened": "INTERVENED",
           "failed": "FAILED",
           "notRun": "NOT RUN"
         },
