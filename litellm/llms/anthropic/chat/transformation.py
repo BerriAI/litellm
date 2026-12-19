@@ -3563,9 +3563,20 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             for result in _RESPONSE_BLOCKS.validate_python(web_search_results)
             if isinstance((tool_use_id := result.get("tool_use_id")), str)
         }
+        tool_uses: Final = tuple(filter(None, map(_hosted_web_tool_use, blocks)))
+        tool_use_ids: Final = frozenset(call_id for call_id, _, _ in tool_uses)
         return [
-            _hosted_web_call(call_id, tool_name, tool_input, results_by_call.get((call_id, f"{tool_name}_tool_result")))
-            for call_id, tool_name, tool_input in filter(None, map(_hosted_web_tool_use, blocks))
+            *(
+                _hosted_web_call(call_id, str(result_type).removesuffix("_tool_result"), {}, result)
+                for (call_id, result_type), result in results_by_call.items()
+                if call_id not in tool_use_ids
+            ),
+            *(
+                _hosted_web_call(
+                    call_id, tool_name, tool_input, results_by_call.get((call_id, f"{tool_name}_tool_result"))
+                )
+                for call_id, tool_name, tool_input in tool_uses
+            ),
         ]
 
     def _build_provider_specific_fields(
@@ -3757,6 +3768,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         model_response.model = completion_response["model"]
 
         _hidden_params["provider_specific_fields"] = provider_specific_fields
+        if self.custom_llm_provider == "claude_subscription":
+            _hidden_params["custom_llm_provider"] = self.custom_llm_provider
         model_response.hidden_params = _hidden_params
         return model_response
 

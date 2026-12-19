@@ -90,6 +90,7 @@ from litellm.constants import (
     TOGETHER_AI_API_KEY_ENV_VARS,
     TOOL_CHOICE_OBJECT_TOKEN_COUNT,
 )
+from litellm.cost.row_configs import with_row_configs
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
 from litellm.litellm_core_utils.agentic_followup_failure import is_agentic_followup_failure
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
@@ -4050,6 +4051,10 @@ def _supports_provider_info_factory(model: str, custom_llm_provider: str | None,
     return None
 
 
+def _registered_fields(row: Mapping[str, object]) -> frozenset[str]:
+    return row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset()
+
+
 def supports_factory(model: str, custom_llm_provider: str | None, key: str) -> bool:
     """
     Check if the given model supports function calling and return a boolean value.
@@ -4087,8 +4092,8 @@ def supports_factory(model: str, custom_llm_provider: str | None, key: str) -> b
             # which may carry the complete metadata.  See #20885.
             bare_model_key: Final = get_model_cost_key(model)
             if bare_model_key is not None:
-                bare_entry: Final = litellm.model_cost.get(bare_model_key) or {}
-                if bare_entry.get(key, False) is True:
+                bare_entry: Final = _get_model_info_from_model_cost(bare_model_key)
+                if with_row_configs(bare_entry, registered=_registered_fields(bare_entry)).get(key, False) is True:
                     return True
 
             supported_by_provider = _supports_provider_info_factory(model, custom_llm_provider, key)
@@ -8182,12 +8187,13 @@ def _look_up_model_info(
             _model_info: dict[str, Any] | None = lookup[1]
 
             if _model_info is not None and key is not None:
-                fill_missing: Final = mapped_model_fill_missing(key, _model_info)
-                if fill_missing is not None:
-                    _model_info = {
-                        **{k: v for k, v in fill_missing.items() if k not in _model_info},
-                        **_model_info,
-                    }
+                _model_info = dict(
+                    with_row_configs(
+                        _model_info,
+                        registered=_registered_fields(_model_info),
+                        rule_filled=mapped_model_fill_missing(key, _model_info),
+                    )
+                )
 
             if _model_info is None:
                 generalization: Final = _get_model_info_from_generalization(
@@ -10884,11 +10890,14 @@ class ProviderConfigManager:
         Returns a dict mapping provider to (factory_function, needs_model_parameter).
         This avoids expensive inspect.signature() calls at runtime.
         """
+        from litellm.llms.claude_subscription import ClaudeSubscriptionConfig
+
         return {
             # Most common providers first for readability
             # Format: (factory_function, needs_model_parameter: bool)
             LlmProviders.OPENAI: (lambda: litellm.OpenAIGPTConfig(), False),
             LlmProviders.ANTHROPIC: (lambda: litellm.AnthropicConfig(), False),
+            LlmProviders.CLAUDE_SUBSCRIPTION: (ClaudeSubscriptionConfig, False),
             LlmProviders.ANTHROPIC_GOOGLE_CLOUD: (lambda: litellm.AnthropicGoogleCloudConfig(), False),
             # AZURE is handled as a special case in get_provider_chat_config()
             # so that base_model can be threaded through for model-type detection.
@@ -11396,8 +11405,11 @@ class ProviderConfigManager:
             }[provider]()
         if provider == LlmProviders.TYPESAFE:
             return litellm.TypeSafeDecisionsConfig()
-        if provider == LlmProviders.NACE:
-            return litellm.NaceDecisionsConfig(model=model)
+        if provider in (LlmProviders.NACE, LlmProviders.VERTEX_AI):
+            return {
+                LlmProviders.NACE: litellm.NaceDecisionsConfig,
+                LlmProviders.VERTEX_AI: litellm.VertexAIDecisionsConfig.for_model,
+            }[provider](model=model)
         if provider == LlmProviders.OPENROUTER:
             return litellm.OpenRouterDecisionsConfig()
         if provider == LlmProviders.FIREWORKS_AI:
@@ -11470,6 +11482,10 @@ class ProviderConfigManager:
 
             return OpenCodeGoMessagesConfig() if go_endpoint(model) == "/v1/messages" else None
         model_lower: Final = model.lower()
+        if provider == LlmProviders.CLAUDE_SUBSCRIPTION:
+            from litellm.llms.claude_subscription import ClaudeSubscriptionMessagesConfig
+
+            return ClaudeSubscriptionMessagesConfig()
         if litellm.LlmProviders.ANTHROPIC == provider:
             return litellm.AnthropicMessagesConfig()
         if litellm.LlmProviders.ANTHROPIC_GOOGLE_CLOUD == provider:

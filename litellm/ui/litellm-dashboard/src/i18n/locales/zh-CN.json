@@ -15590,6 +15590,7 @@
         "outcome": {
           "passed": "通过",
           "flagged": "已标记",
+          "intervened": "已干预",
           "failed": "失败",
           "notRun": "未运行"
         },
