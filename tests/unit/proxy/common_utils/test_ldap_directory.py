@@ -304,8 +304,12 @@ def test_disabled_configuration_needs_no_connection_details():
         {"bind_dn": "cn=admin", "bind_password": "password", "start_tls": False},
         {"group_id_attribute": "cn)(uid=*"},
         {"litellm_match_field": "user_role"},
-        {"interval_minutes": 0},
-        {"interval_minutes": 4.9},
+        {"interval_minutes": 30},
+        {"schedule": "not a cron"},
+        {"schedule": "*/5 * * *"},
+        {"schedule": "0 0 31 2 *"},
+        {"max_run_seconds": 0},
+        {"max_run_seconds": 86401},
     ],
 )
 def test_invalid_configuration_is_rejected(updates: Mapping[str, object]):
