@@ -105,6 +105,19 @@
           ],
           "title": "_A2AJsonRpcResponse",
           "type": "object"
+        },
+        "_PushDelivery": {
+          "properties": {
+            "delivered": {
+              "title": "Delivered",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "delivered"
+          ],
+          "title": "_PushDelivery",
+          "type": "object"
         }
       }
     },
@@ -401,6 +414,80 @@
             }
           ],
           "summary": "Invoke Agent A2A",
+          "tags": [
+            "a2a"
+          ]
+        }
+      },
+      "/a2a/{agent_id}/push": {
+        "post": {
+          "description": "Receive a push notification from an agent and post it to the webhook the client registered.\n\nThe agent authenticates with the ``X-A2A-Notification-Token`` the proxy gave it, not a virtual key.",
+          "operationId": "relay_push_notification_a2a__agent_id__push_post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "agent_id",
+              "required": true,
+              "schema": {
+                "title": "Agent Id",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "contextId": "ctx-1",
+                  "id": "task-1",
+                  "kind": "task",
+                  "status": {
+                    "state": "completed"
+                  }
+                },
+                "schema": {
+                  "additionalProperties": true,
+                  "properties": {},
+                  "title": "_PushNotification",
+                  "type": "object"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/_PushDelivery"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            },
+            "502": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/_PushDelivery"
+                  }
+                }
+              },
+              "description": "Bad Gateway"
+            }
+          },
+          "summary": "Relay Push Notification",
           "tags": [
             "a2a"
           ]
