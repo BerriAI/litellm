@@ -810,6 +810,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 responses=chunks,
                 guardrailed_texts=guardrailed_texts,
                 task_mappings=task_mappings,
+                original_texts=combined_texts,
             )
 
         verbose_proxy_logger.debug(
@@ -1326,6 +1327,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             responses=responses_so_far,
             guardrailed_texts=list(rewrites.values()),
             task_mappings=list(rewrites),
+            original_texts=pre_guardrail_texts,
         )
 
     @staticmethod
@@ -1428,6 +1430,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         responses: Sequence["ModelResponseStream"],
         guardrailed_texts: list[str],
         task_mappings: list[tuple[int, int | None]],
+        original_texts: Mapping[tuple[int, int | None], str],
     ) -> None:
         """
         Apply guardrail responses back to output streaming responses.
@@ -1440,6 +1443,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             guardrailed_texts: List of guardrailed text responses (combined from all chunks)
             task_mappings: List of tuples (choice_idx, content_idx), where choice_idx
                 is the choice's ``index`` field, not its position in a chunk's list
+            original_texts: The combined texts the guardrail was given, keyed like task_mappings
 
         Override this method to customize how responses are applied to streaming responses.
         """
@@ -1459,7 +1463,6 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         # choice by its index field: on n>1 streams a chunk usually carries one
         # choice at list position 0 whose index names the logical choice.
         rewritten_choice_indices: Final = frozenset(choice_idx for choice_idx, _ in guardrail_map)
-        original_texts: Final = self._combine_streaming_texts(responses)
         renoted_choice_indices: Final = frozenset(
             choice_idx
             for (choice_idx, position), text in guardrail_map.items()

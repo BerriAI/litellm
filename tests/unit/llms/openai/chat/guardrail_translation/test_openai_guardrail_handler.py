@@ -3258,7 +3258,7 @@ class TestStreamedNoteRewrites:
             {0: len("Sent it to <EMAIL>")},
         )
 
-    def _noted_stream(self, note: str, answer: str) -> list[ModelResponseStream]:
+    def _noted_stream(self, note: str, answer: str, finish_reason: str | None = "stop") -> list[ModelResponseStream]:
         return [
             ModelResponseStream(
                 choices=[StreamingChoices(index=0, delta=Delta(provider_specific_fields={"commentary": note}))]
@@ -3269,7 +3269,7 @@ class TestStreamedNoteRewrites:
                     StreamingChoices(
                         index=0,
                         delta=Delta(provider_specific_fields={"commentary_annotations": [self._CITATION]}),
-                        finish_reason="stop",
+                        finish_reason=finish_reason,
                     )
                 ]
             ),
@@ -3290,6 +3290,7 @@ class TestStreamedNoteRewrites:
         assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Sent."
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("finish_reason", ["stop", None], ids=["ended-stream", "mid-stream"])
     @pytest.mark.parametrize(
         ("note", "answer", "expected_note", "expected_citations"),
         [
@@ -3298,10 +3299,15 @@ class TestStreamedNoteRewrites:
         ],
         ids=["masked-note", "unchanged-note"],
     )
-    async def test_an_ended_stream_keeps_note_citations_only_while_the_note_is_unchanged(
-        self, note: str, answer: str, expected_note: str, expected_citations: list[dict[str, str]] | None
+    async def test_a_stream_keeps_note_citations_only_while_the_note_is_unchanged(
+        self,
+        note: str,
+        answer: str,
+        expected_note: str,
+        expected_citations: list[dict[str, str]] | None,
+        finish_reason: str | None,
     ):
-        chunks: Final = self._noted_stream(note, answer)
+        chunks: Final = self._noted_stream(note, answer, finish_reason)
 
         await OpenAIChatCompletionsHandler().process_output_streaming_response(
             responses_so_far=chunks,

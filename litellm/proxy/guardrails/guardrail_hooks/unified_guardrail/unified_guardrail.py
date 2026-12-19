@@ -374,7 +374,7 @@ def _joined_notes(items: Sequence[object]) -> Mapping[object, str]:
 
 
 def _note_before_kept_trailer(scanned: str, released: str, held: str) -> str | None:
-    paragraphs: Final = released.split("\n\n")
+    paragraphs: Final = re.split(r"\n\n(?=\S)", released)
     splits: Final = (
         ("\n\n".join(paragraphs[:end]), "\n\n".join(paragraphs[end:])) for end in range(len(paragraphs) - 1, 0, -1)
     )
@@ -382,9 +382,7 @@ def _note_before_kept_trailer(scanned: str, released: str, held: str) -> str | N
         (
             scanned[len(body) + 2 : -len(trailer) - 2]
             for body, trailer in splits
-            if trailer not in held
-            and scanned.startswith(f"{body}\n\n")
-            and scanned[len(body) + 2 :].endswith(f"\n\n{trailer}")
+            if trailer not in held and scanned.startswith(f"{body}\n\n") and scanned.endswith(f"\n\n{trailer}")
         ),
         None,
     )
@@ -398,6 +396,14 @@ def _text_after_sent_words(scanned: str, released: str) -> str:
     return scanned[words[kept - 1].end() :].removeprefix("\n\n") if kept else scanned
 
 
+def _held_note_onward(scanned: str, released: str, held_at: int, held_end: int) -> str:
+    start: Final = len(scanned[:held_at].rstrip(" \t"))
+    after_held: Final = scanned[held_end:]
+    if after_held.startswith("\n\n") and released.endswith(after_held):
+        return scanned[start:held_end]
+    return scanned[start:]
+
+
 def _unsent_note(scanned: str, released: str, held: str) -> str:
     if not released:
         return scanned
@@ -408,7 +414,7 @@ def _unsent_note(scanned: str, released: str, held: str) -> str:
         return before_trailer
     held_at: Final = scanned.rfind(held)
     if held_at >= 0:
-        return scanned[held_at:]
+        return _held_note_onward(scanned, released, held_at, held_at + len(held))
     return _text_after_sent_words(scanned, released)
 
 
