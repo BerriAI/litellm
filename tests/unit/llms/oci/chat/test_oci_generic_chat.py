@@ -4,6 +4,7 @@ Unit tests for litellm/llms/oci/chat/generic.py — error paths and stream handl
 
 import copy
 from collections.abc import Sequence
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
@@ -242,13 +243,13 @@ class TestGenericMessageAdaptation:
     def test_out_of_order_parallel_tool_results_reordered_to_match_tool_calls(
         self, call_ids, arrival_results, expected_results
     ):
-        messages = [
+        messages: Final = [
             {"role": "user", "content": "run tools"},
             _assistant_tool_calls_message(*call_ids),
             *[_tool_result_message(call_id, content) for call_id, content in arrival_results],
         ]
 
-        adapted = adapt_messages_to_generic_oci_standard(messages)
+        adapted: Final = adapt_messages_to_generic_oci_standard(messages)
 
         assert [tc.id for tc in adapted[1].toolCalls] == list(call_ids)
         assert _message_summaries(adapted) == [
@@ -258,7 +259,7 @@ class TestGenericMessageAdaptation:
         ]
 
     def test_already_ordered_parallel_tool_results_remain_unchanged(self):
-        messages = [
+        messages: Final = [
             {"role": "user", "content": "run tools"},
             _assistant_tool_calls_message("call_1", "call_2", "call_3"),
             _tool_result_message("call_1", "result_1"),
@@ -266,7 +267,7 @@ class TestGenericMessageAdaptation:
             _tool_result_message("call_3", "result_3"),
         ]
 
-        adapted = adapt_messages_to_generic_oci_standard(messages)
+        adapted: Final = adapt_messages_to_generic_oci_standard(messages)
 
         assert _message_summaries(adapted) == [
             ("USER", None, "run tools"),
@@ -277,13 +278,13 @@ class TestGenericMessageAdaptation:
         ]
 
     def test_single_tool_result_remains_unchanged(self):
-        messages = [
+        messages: Final = [
             {"role": "user", "content": "run one"},
             _assistant_tool_calls_message("call_1"),
             _tool_result_message("call_1", "result_1"),
         ]
 
-        adapted = adapt_messages_to_generic_oci_standard(messages)
+        adapted: Final = adapt_messages_to_generic_oci_standard(messages)
 
         assert _message_summaries(adapted) == [
             ("USER", None, "run one"),
@@ -292,7 +293,7 @@ class TestGenericMessageAdaptation:
         ]
 
     def test_unknown_tool_call_ids_follow_matched_results_in_arrival_order(self):
-        messages = [
+        messages: Final = [
             {"role": "user", "content": "run tools"},
             _assistant_tool_calls_message("call_1", "call_2"),
             _tool_result_message("unknown_first", "u1"),
@@ -301,7 +302,7 @@ class TestGenericMessageAdaptation:
             _tool_result_message("call_1", "result_1"),
         ]
 
-        adapted = adapt_messages_to_generic_oci_standard(messages)
+        adapted: Final = adapt_messages_to_generic_oci_standard(messages)
 
         assert _message_summaries(adapted) == [
             ("USER", None, "run tools"),
@@ -313,7 +314,7 @@ class TestGenericMessageAdaptation:
         ]
 
     def test_duplicate_tool_call_ids_preserve_relative_arrival_order(self):
-        messages = [
+        messages: Final = [
             {"role": "user", "content": "run tools"},
             _assistant_tool_calls_message("call_1", "call_2"),
             _tool_result_message("call_2", "result_2_first"),
@@ -321,7 +322,7 @@ class TestGenericMessageAdaptation:
             _tool_result_message("call_2", "result_2_second"),
         ]
 
-        adapted = adapt_messages_to_generic_oci_standard(messages)
+        adapted: Final = adapt_messages_to_generic_oci_standard(messages)
 
         assert _message_summaries(adapted) == [
             ("USER", None, "run tools"),
@@ -332,7 +333,7 @@ class TestGenericMessageAdaptation:
         ]
 
     def test_duplicate_assistant_tool_call_ids_use_first_position(self):
-        messages = [
+        messages: Final = [
             {"role": "user", "content": "run tools"},
             _assistant_tool_calls_message("dup", "other", "dup"),
             _tool_result_message("other", "result_other"),
@@ -340,7 +341,7 @@ class TestGenericMessageAdaptation:
             _tool_result_message("dup", "result_dup_second"),
         ]
 
-        adapted = adapt_messages_to_generic_oci_standard(messages)
+        adapted: Final = adapt_messages_to_generic_oci_standard(messages)
 
         assert _message_summaries(adapted) == [
             ("USER", None, "run tools"),
@@ -351,7 +352,7 @@ class TestGenericMessageAdaptation:
         ]
 
     def test_multi_turn_parallel_tool_rounds_reordered_independently(self):
-        messages = [
+        messages: Final = [
             {"role": "user", "content": "first question"},
             _assistant_tool_calls_message("a1", "a2"),
             _tool_result_message("a2", "res_a2"),
@@ -365,7 +366,7 @@ class TestGenericMessageAdaptation:
             {"role": "assistant", "content": "second answer"},
         ]
 
-        adapted = adapt_messages_to_generic_oci_standard(messages)
+        adapted: Final = adapt_messages_to_generic_oci_standard(messages)
 
         assert _message_summaries(adapted) == [
             ("USER", None, "first question"),
@@ -382,20 +383,20 @@ class TestGenericMessageAdaptation:
         ]
 
     def test_orphan_tool_results_without_preceding_assistant_tool_calls_stay_in_place(self):
-        leading_orphans = [
+        leading_orphans: Final = [
             _tool_result_message("call_2", "result_2"),
             _tool_result_message("call_1", "result_1"),
             _assistant_tool_calls_message("call_1", "call_2"),
         ]
-        interrupted_orphans = [
+        interrupted_orphans: Final = [
             _assistant_tool_calls_message("call_1", "call_2"),
             {"role": "user", "content": "interjection"},
             _tool_result_message("call_2", "result_2"),
             _tool_result_message("call_1", "result_1"),
         ]
 
-        adapted_leading = adapt_messages_to_generic_oci_standard(leading_orphans)
-        adapted_interrupted = adapt_messages_to_generic_oci_standard(interrupted_orphans)
+        adapted_leading: Final = adapt_messages_to_generic_oci_standard(leading_orphans)
+        adapted_interrupted: Final = adapt_messages_to_generic_oci_standard(interrupted_orphans)
 
         assert _message_summaries(adapted_leading) == [
             ("TOOL", "call_2", "result_2"),
@@ -410,15 +411,15 @@ class TestGenericMessageAdaptation:
         ]
 
     def test_reordering_tool_results_does_not_mutate_input_messages(self):
-        messages = [
+        messages: Final = [
             {"role": "user", "content": "run tools"},
             _assistant_tool_calls_message("call_1", "call_2"),
             _tool_result_message("call_2", "result_2"),
             _tool_result_message("call_1", "result_1"),
         ]
-        original_snapshot = copy.deepcopy(messages)
+        original_snapshot: Final = copy.deepcopy(messages)
 
-        adapted = adapt_messages_to_generic_oci_standard(messages)
+        adapted: Final = adapt_messages_to_generic_oci_standard(messages)
 
         assert messages == original_snapshot
         assert _message_summaries(adapted[2:]) == [
