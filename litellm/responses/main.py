@@ -976,6 +976,14 @@ _PROVIDERS_WITHOUT_STORED_INPUT_ITEMS: Final = frozenset(
 )
 
 
+def _raise_unsupported_response_operation(operation: str, provider: str, model: str | None) -> NoReturn:
+    raise litellm.BadRequestError(
+        message=f"{operation} is not supported for {provider}",
+        model=model,
+        llm_provider=provider,
+    )
+
+
 def _stored_response_provider_config(
     provider: str, model: str | None, api_base: str | None
 ) -> BaseResponsesAPIConfig | None:
@@ -2344,7 +2352,7 @@ def delete_responses(
         )
 
         if responses_api_provider_config is None:
-            raise ValueError(f"DELETE responses is not supported for {custom_llm_provider}")
+            _raise_unsupported_response_operation("DELETE responses", custom_llm_provider, str_param(kwargs, "model"))
 
         local_vars.update(kwargs)
 
@@ -2574,7 +2582,7 @@ def get_responses(
         )
 
         if responses_api_provider_config is None:
-            raise ValueError(f"GET responses is not supported for {custom_llm_provider}")
+            _raise_unsupported_response_operation("GET responses", custom_llm_provider, str_param(kwargs, "model"))
 
         stream_query: Final = _supported_retrieve_stream_query(
             requested=_requested_retrieve_stream_query(
@@ -2769,7 +2777,7 @@ def list_input_items(
         )
 
         if responses_api_provider_config is None:
-            raise ValueError(f"list_input_items is not supported for {custom_llm_provider}")
+            _raise_unsupported_response_operation("list_input_items", custom_llm_provider, str_param(kwargs, "model"))
 
         local_vars.update(kwargs)
 
@@ -2932,7 +2940,7 @@ def cancel_responses(
         )
 
         if responses_api_provider_config is None:
-            raise ValueError(f"CANCEL responses is not supported for {custom_llm_provider}")
+            _raise_unsupported_response_operation("CANCEL responses", custom_llm_provider, str_param(kwargs, "model"))
 
         local_vars.update(kwargs)
 
@@ -3117,7 +3125,7 @@ def compact_responses(
         )
 
         if responses_api_provider_config is None:
-            raise ValueError(f"COMPACT responses is not supported for {custom_llm_provider}")
+            _raise_unsupported_response_operation("COMPACT responses", custom_llm_provider, model)
 
         local_vars.update(kwargs)
 
