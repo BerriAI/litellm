@@ -304,55 +304,52 @@ def test_convert_basic_openai_request_to_vertex_request():
 
 
 @pytest.mark.asyncio
-async def test_mock_openai_create_fine_tune_job():
+async def test_mock_openai_create_fine_tune_job(respx_mock: respx.MockRouter):
     """Test that create_fine_tuning_job sends correct parameters to OpenAI"""
     from openai import AsyncOpenAI
-    from openai.types.fine_tuning.fine_tuning_job import FineTuningJob, Hyperparameters
 
     custom_logger = TestCustomLogger()
     previous_callbacks = litellm.callbacks
     litellm.callbacks = [custom_logger]
     client = AsyncOpenAI(api_key="fake-api-key")
-
-    with patch.object(client.fine_tuning.jobs, "create") as mock_create:
-        mock_create.return_value = FineTuningJob(
-            id="ft-123",
-            model="gpt-4o-mini-2024-07-18",
-            created_at=1677610602,
-            status="validating_files",
-            fine_tuned_model="ft:gpt-4o-mini-2024-07-18:org:custom_suffix:id",
-            object="fine_tuning.job",
-            hyperparameters=Hyperparameters(
-                n_epochs=3,
-            ),
-            organization_id="org-123",
-            seed=42,
-            training_file="file-123",
-            result_files=[],
+    create_route = respx_mock.post("https://api.openai.com/v1/fine_tuning/jobs").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "ft-123",
+                "model": "gpt-4o-mini-2024-07-18",
+                "created_at": 1677610602,
+                "status": "validating_files",
+                "fine_tuned_model": "ft:gpt-4o-mini-2024-07-18:org:custom_suffix:id",
+                "object": "fine_tuning.job",
+                "hyperparameters": {"n_epochs": 3},
+                "organization_id": "org-123",
+                "seed": 42,
+                "training_file": "file-123",
+                "result_files": [],
+            },
         )
+    )
 
-        response = await litellm.acreate_fine_tuning_job(
-            model="gpt-4o-mini-2024-07-18",
-            training_file="file-123",
-            hyperparameters={"n_epochs": 3},
-            suffix="custom_suffix",
-            client=client,
-        )
+    response = await litellm.acreate_fine_tuning_job(
+        model="gpt-4o-mini-2024-07-18",
+        training_file="file-123",
+        hyperparameters={"n_epochs": 3},
+        suffix="custom_suffix",
+        client=client,
+    )
 
-        # Verify the request
-        mock_create.assert_called_once()
-        request_params = mock_create.call_args.kwargs
+    assert create_route.call_count == 1
+    request_params = json.loads(create_route.calls.last.request.content)
+    assert request_params["model"] == "gpt-4o-mini-2024-07-18"
+    assert request_params["training_file"] == "file-123"
+    assert request_params["hyperparameters"] == {"n_epochs": 3}
+    assert request_params["suffix"] == "custom_suffix"
 
-        assert request_params["model"] == "gpt-4o-mini-2024-07-18"
-        assert request_params["training_file"] == "file-123"
-        assert request_params["hyperparameters"] == {"n_epochs": 3}
-        assert request_params["suffix"] == "custom_suffix"
-
-        # Verify the response
-        assert response.id == "ft-123"
-        assert response.model == "gpt-4o-mini-2024-07-18"
-        assert response.status == "validating_files"
-        assert response.fine_tuned_model == "ft:gpt-4o-mini-2024-07-18:org:custom_suffix:id"
+    assert response.id == "ft-123"
+    assert response.model == "gpt-4o-mini-2024-07-18"
+    assert response.status == "validating_files"
+    assert response.fine_tuned_model == "ft:gpt-4o-mini-2024-07-18:org:custom_suffix:id"
 
     try:
         for _ in range(20):
