@@ -10970,6 +10970,26 @@ export interface paths {
         patch: operations["update_customer_team_management_v1_customer_teams__customer_team_id__patch"];
         trace?: never;
     };
+    "/management/v1/roles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Roles
+         * @description List the built-in roles, the custom roles and every permission a role can contain. Proxy admins only.
+         */
+        get: operations["list_roles_management_v1_roles_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/management/v1/spend_logs/end_users": {
         parameters: {
             query?: never;
@@ -50614,6 +50634,24 @@ export interface components {
                 [key: string]: string[];
             };
         };
+        /** RoleResponse */
+        RoleResponse: {
+            /** Built In */
+            built_in: boolean;
+            /** Description */
+            description: string;
+            /** Name */
+            name: string;
+            /** Permissions */
+            permissions: string[];
+            /** Role Id */
+            role_id: string;
+        };
+        /** RolesResponse */
+        RolesResponse: {
+            /** Roles */
+            roles: components["schemas"]["RoleResponse"][];
+        };
         /** RouterFieldsResponse */
         RouterFieldsResponse: {
             /**
@@ -75763,6 +75801,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_roles_management_v1_roles_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RolesResponse"];
                 };
             };
         };
