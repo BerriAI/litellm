@@ -13,6 +13,9 @@ class Permission(str, Enum):
     MCP_SERVER_READ = "mcp.server.read"
     MCP_SERVER_CONFIG_READ = "mcp.server.config.read"
     MCP_SERVER_HEALTH_RUN = "mcp.server.health.run"
+    MCP_SERVER_LIMITS_UPDATE = "mcp.server.limits.update"
+    MCP_SERVER_METADATA_UPDATE = "mcp.server.metadata.update"
+    MCP_SERVER_CONNECTION_UPDATE = "mcp.server.connection.update"
     MCP_LOGS_READ = "mcp.logs.read"
     MCP_AUDIT_READ = "mcp.audit.read"
 
@@ -36,6 +39,11 @@ PERMISSIONS: Final[Mapping[Permission, PermissionInfo]] = MappingProxyType(
         Permission.MCP_SERVER_READ: PermissionInfo("See every MCP server and its tools, without connection settings"),
         Permission.MCP_SERVER_CONFIG_READ: PermissionInfo("See a server's host, header names and sign-in settings"),
         Permission.MCP_SERVER_HEALTH_RUN: PermissionInfo("Run a health check on any server"),
+        Permission.MCP_SERVER_LIMITS_UPDATE: PermissionInfo("Change a server's rate and concurrency limits"),
+        Permission.MCP_SERVER_METADATA_UPDATE: PermissionInfo("Change a server's description, logo and tool labels"),
+        Permission.MCP_SERVER_CONNECTION_UPDATE: PermissionInfo(
+            "Change where a server connects, how it signs in and who can use it", trusted=True
+        ),
         Permission.MCP_LOGS_READ: PermissionInfo("See everyone's tool calls, without arguments or results"),
         Permission.MCP_AUDIT_READ: PermissionInfo("See who changed MCP servers and toolsets"),
     }

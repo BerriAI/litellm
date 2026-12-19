@@ -198,6 +198,20 @@ def test_a_holder_hears_that_no_role_covers_an_admin_only_change() -> None:
     assert refused.value.detail == {"error": "Only a proxy admin can do this. No role includes it."}
 
 
+def test_a_refusal_names_every_missing_permission() -> None:
+    viewer: Final = _holding([{"role_id": "mcp-viewer", "permissions": None}])
+    needs: Final = NeedsPermissions(
+        frozenset(
+            {Permission.MCP_SERVER_READ, Permission.MCP_SERVER_LIMITS_UPDATE, Permission.MCP_SERVER_METADATA_UPDATE}
+        )
+    )
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(require(_caller(), viewer, needs, REFUSAL))
+    assert refused.value.detail == {
+        "error": "Your roles do not include this. Missing: mcp.server.limits.update, mcp.server.metadata.update"
+    }
+
+
 @pytest.mark.parametrize(
     "key, carries_roles",
     [
