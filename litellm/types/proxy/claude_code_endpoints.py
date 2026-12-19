@@ -4,11 +4,16 @@ Claude Code Marketplace endpoint types for LiteLLM Proxy
 
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Final, Literal, TypeAlias
+from typing import Annotated, Final, Literal, TypeAlias
 
 from pydantic import AliasChoices, ConfigDict, Field, TypeAdapter, model_validator
 
 from litellm.types.llms.base import LiteLLMBaseModel
+
+ClaudeCodeMarketplaceName: TypeAlias = Annotated[str, Field(pattern=r"^[A-Za-z0-9](?:\.?[A-Za-z0-9_-])*\.?$")]
+CLAUDE_CODE_MARKETPLACE_NAME_SETTING: Final = "claude_code_marketplace_name"
+DEFAULT_CLAUDE_CODE_MARKETPLACE_NAME: Final = "litellm"
+CLAUDE_CODE_MARKETPLACE_NAME_ADAPTER: Final = TypeAdapter[ClaudeCodeMarketplaceName](ClaudeCodeMarketplaceName)
 
 InstallationPreference: TypeAlias = Literal["available", "auto_install", "required"]
 _BOTH_PREFERENCE_SPELLINGS: Final = frozenset({"installation_preference", "installationPreference"})

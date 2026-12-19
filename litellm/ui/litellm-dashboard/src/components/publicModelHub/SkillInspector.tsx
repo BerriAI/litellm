@@ -4,6 +4,7 @@ import { DateCell } from "@/components/shared/table_cells";
 import { ExternalLink } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { useClaudeCodeMarketplaceName } from "@/app/(dashboard)/hooks/claudeCodeMarketplace/useClaudeCodeMarketplaceName";
 import { getSourceDisplayText, getSourceLink } from "@/components/claude_code_plugins/helpers";
 import type { Plugin } from "@/components/claude_code_plugins/types";
 import { Button } from "@/components/ui/button";
@@ -31,6 +32,7 @@ function sourceValue(source: Plugin["source"]) {
 
 export function SkillInspector({ skill }: { skill: Plugin }) {
   const { t } = useTranslation();
+  const marketplaceName = useClaudeCodeMarketplaceName();
   const keywords = skill.keywords ?? [];
   return (
     <div className="flex flex-col gap-6 p-6">
@@ -83,7 +85,7 @@ export function SkillInspector({ skill }: { skill: Plugin }) {
         </Field>
         <Field>
           <FieldDescription>{t("publicModelHub.skillInspector.install.skill")}</FieldDescription>
-          <CodeBlock code={skillInstallCommand(skill)} />
+          <CodeBlock code={skillInstallCommand(skill, marketplaceName)} />
         </Field>
       </PaneSection>
     </div>

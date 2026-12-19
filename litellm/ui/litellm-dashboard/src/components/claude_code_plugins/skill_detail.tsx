@@ -3,6 +3,7 @@ import React, { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Check, Copy, Download, Link2, RefreshCw } from "lucide-react";
 import { Trans, useTranslation } from "react-i18next";
+import { useClaudeCodeMarketplaceName } from "@/app/(dashboard)/hooks/claudeCodeMarketplace/useClaudeCodeMarketplaceName";
 import { useClaudeCodeMarketplaceRequiresKey } from "@/app/(dashboard)/hooks/claudeCodeMarketplace/useClaudeCodeMarketplaceRequiresKey";
 import { cn } from "@/lib/cva.config";
 import { downloadBlob } from "@/components/EntityUsageExport/utils";
@@ -282,6 +283,7 @@ const SkillDetail: React.FC<SkillDetailProps> = ({
   const [installOpen, setInstallOpen] = useState(false);
   const [refreshOpen, setRefreshOpen] = useState(false);
   const marketplaceRequiresKey = useClaudeCodeMarketplaceRequiresKey();
+  const marketplaceName = useClaudeCodeMarketplaceName();
   const visibleTab = activeTab === "downloads" && !isAdmin ? "overview" : activeTab;
   const portableArchivePath = skill.downloadAvailable
     ? `/skill-hub/skills/${encodeURIComponent(skill.name)}/archive`
@@ -302,11 +304,11 @@ const SkillDetail: React.FC<SkillDetailProps> = ({
     setTimeout(() => setCopiedKey(null), 2000);
   };
 
-  const installCommand = formatInstallCommand(skill);
+  const installCommand = formatInstallCommand(skill, marketplaceName);
 
   const proxyBaseUrl = getProxyBaseUrl().replace(/\/+$/, "");
   const marketplaceCommand = `/plugin marketplace add ${proxyBaseUrl}/claude-code/marketplace.json`;
-  const settingsSnippet = buildMarketplaceSettingsSnippet(proxyBaseUrl, marketplaceRequiresKey);
+  const settingsSnippet = buildMarketplaceSettingsSnippet(proxyBaseUrl, marketplaceRequiresKey, marketplaceName);
   const creator = skill.created_by ? users[skill.created_by] : undefined;
   const author = skill.author ?? (creator ? { name: creator.user_alias, email: creator.user_email } : undefined);
 
@@ -564,7 +566,7 @@ const SkillDetail: React.FC<SkillDetailProps> = ({
               {t("claudeCodePlugins.skillDetail.usage.staleCatalog", { name: skill.name })}
             </p>
             <pre className="m-0 bg-transparent font-mono text-[13px] text-foreground">
-              /plugin marketplace update litellm
+              /plugin marketplace update {marketplaceName}
             </pre>
           </div>
 
@@ -591,7 +593,7 @@ const SkillDetail: React.FC<SkillDetailProps> = ({
                   {t("claudeCodePlugins.skillDetail.setup.removeFirst")}
                 </p>
                 <pre className="m-0 bg-transparent font-mono text-[13px] text-foreground">
-                  /plugin marketplace remove litellm
+                  /plugin marketplace remove {marketplaceName}
                 </pre>
               </div>
               <p className="m-0 mb-3 text-sm leading-relaxed text-muted-foreground">

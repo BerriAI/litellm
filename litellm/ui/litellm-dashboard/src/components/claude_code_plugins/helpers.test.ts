@@ -61,7 +61,7 @@ describe.each(["legacy", "neutral"])("getManagedSkillArchivePath %s", (format) =
 
 describe("buildMarketplaceSettingsSnippet", () => {
   it("sends the key placeholder as a bearer header when the proxy requires a key", () => {
-    expect(JSON.parse(buildMarketplaceSettingsSnippet("https://proxy.example.com", true))).toEqual({
+    expect(JSON.parse(buildMarketplaceSettingsSnippet("https://proxy.example.com", true, "litellm"))).toEqual({
       extraKnownMarketplaces: {
         litellm: {
           source: {
@@ -75,9 +75,22 @@ describe("buildMarketplaceSettingsSnippet", () => {
   });
 
   it("nests the url under a source object so Claude Code accepts the marketplace", () => {
-    expect(JSON.parse(buildMarketplaceSettingsSnippet("https://proxy.example.com", false))).toEqual({
+    expect(JSON.parse(buildMarketplaceSettingsSnippet("https://proxy.example.com", false, "litellm"))).toEqual({
       extraKnownMarketplaces: {
         litellm: {
+          source: {
+            source: "url",
+            url: "https://proxy.example.com/claude-code/marketplace.json",
+          },
+        },
+      },
+    });
+  });
+
+  it("registers the marketplace under the name the proxy reports", () => {
+    expect(JSON.parse(buildMarketplaceSettingsSnippet("https://proxy.example.com", false, "acme-internal"))).toEqual({
+      extraKnownMarketplaces: {
+        "acme-internal": {
           source: {
             source: "url",
             url: "https://proxy.example.com/claude-code/marketplace.json",
@@ -89,12 +102,15 @@ describe("buildMarketplaceSettingsSnippet", () => {
 });
 
 describe("formatInstallCommand", () => {
-  it("produces a /plugin install command scoped to the litellm marketplace", () => {
-    expect(formatInstallCommand({ name: "my-plugin" })).toBe("/plugin install my-plugin@litellm");
+  it("produces a /plugin install command scoped to the given marketplace", () => {
+    expect(formatInstallCommand({ name: "my-plugin" }, "litellm")).toBe("/plugin install my-plugin@litellm");
+    expect(formatInstallCommand({ name: "my-plugin" }, "acme-internal")).toBe(
+      "/plugin install my-plugin@acme-internal",
+    );
   });
 
   it("uses the plugin name as the identifier", () => {
-    expect(formatInstallCommand({ name: "code-review" })).toBe("/plugin install code-review@litellm");
+    expect(formatInstallCommand({ name: "code-review" }, "litellm")).toBe("/plugin install code-review@litellm");
   });
 });
 

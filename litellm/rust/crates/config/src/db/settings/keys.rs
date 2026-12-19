@@ -29,6 +29,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "cancel_on_disconnect",
     "claude_code_gateway_managed_settings",
     "claude_code_marketplace_auth_required",
+    "claude_code_marketplace_name",
     "completion_model",
     "control_plane_url",
     "coordination_redis",
