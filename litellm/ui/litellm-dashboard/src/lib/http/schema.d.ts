@@ -37899,9 +37899,9 @@ export interface components {
         /** GoogleDecisionsResponse */
         GoogleDecisionsResponse: {
             /** Answers */
-            answers: {
+            answers?: {
                 [key: string]: components["schemas"]["NoulAnswer"] | components["schemas"]["ChoiceAnswer"] | components["schemas"]["ScoreAnswer"] | components["schemas"]["BoxAnswer"];
-            };
+            } | null;
             usage?: components["schemas"]["GoogleDecisionsUsage"] | null;
         } & {
             [key: string]: unknown;

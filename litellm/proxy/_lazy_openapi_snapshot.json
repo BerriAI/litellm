@@ -11747,33 +11747,40 @@
           "additionalProperties": true,
           "properties": {
             "answers": {
-              "additionalProperties": {
-                "discriminator": {
-                  "mapping": {
-                    "box": "#/components/schemas/BoxAnswer",
-                    "choice": "#/components/schemas/ChoiceAnswer",
-                    "noul": "#/components/schemas/NoulAnswer",
-                    "score": "#/components/schemas/ScoreAnswer"
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "discriminator": {
+                      "mapping": {
+                        "box": "#/components/schemas/BoxAnswer",
+                        "choice": "#/components/schemas/ChoiceAnswer",
+                        "noul": "#/components/schemas/NoulAnswer",
+                        "score": "#/components/schemas/ScoreAnswer"
+                      },
+                      "propertyName": "type"
+                    },
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/NoulAnswer"
+                      },
+                      {
+                        "$ref": "#/components/schemas/ChoiceAnswer"
+                      },
+                      {
+                        "$ref": "#/components/schemas/ScoreAnswer"
+                      },
+                      {
+                        "$ref": "#/components/schemas/BoxAnswer"
+                      }
+                    ]
                   },
-                  "propertyName": "type"
+                  "type": "object"
                 },
-                "oneOf": [
-                  {
-                    "$ref": "#/components/schemas/NoulAnswer"
-                  },
-                  {
-                    "$ref": "#/components/schemas/ChoiceAnswer"
-                  },
-                  {
-                    "$ref": "#/components/schemas/ScoreAnswer"
-                  },
-                  {
-                    "$ref": "#/components/schemas/BoxAnswer"
-                  }
-                ]
-              },
-              "title": "Answers",
-              "type": "object"
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Answers"
             },
             "usage": {
               "anyOf": [
@@ -11786,9 +11793,6 @@
               ]
             }
           },
-          "required": [
-            "answers"
-          ],
           "title": "GoogleDecisionsResponse",
           "type": "object"
         },

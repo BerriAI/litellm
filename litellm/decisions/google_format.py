@@ -106,7 +106,7 @@ class GoogleDecisionsUsage(LiteLLMPydanticObjectBase):
 
 
 class GoogleDecisionsResponse(LiteLLMPydanticObjectBase):
-    answers: Mapping[str, DecisionAnswer]
+    answers: Mapping[str, DecisionAnswer] | None = None
     usage: GoogleDecisionsUsage | None = None
 
     model_config = ConfigDict(extra="allow", frozen=True)
@@ -356,6 +356,10 @@ def google_response(response: DecisionsResponse) -> Mapping[str, JsonValue]:
     usage: Final = response.usage
     return {
         **_JSON_OBJECT.validate_python(response.model_dump(mode="json", exclude={"model", "answers", "usage"})),
-        "answers": {name: dict(_google_answer(answer)) for name, answer in response.answers.items()},
+        **(
+            {"answers": {name: dict(_google_answer(answer)) for name, answer in response.answers.items()}}
+            if response.answers
+            else {}
+        ),
         **({} if usage is None else {"usage": dict(_google_usage(usage))}),
     }

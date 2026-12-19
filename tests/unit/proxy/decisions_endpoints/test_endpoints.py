@@ -3277,7 +3277,7 @@ def test_a_google_genai_request_reaches_a_gemini_deployment_and_returns_googles_
     )
 
     assert response.status_code == 200, response.text
-    assert response.json() == {"answers": {}, **gemini_answer}
+    assert response.json() == gemini_answer
     assert upstream.calls[0].request.headers["x-goog-api-key"] == "test-key"
     assert json.loads(upstream.calls[0].request.content) == {
         "model": "gemini-decision-2",
@@ -3537,7 +3537,7 @@ def test_a_blocked_gemini_reply_to_a_google_request_a_hook_changed_returns_its_p
     )
 
     assert response.status_code == 200, response.text
-    assert response.json() == {"answers": {}, **blocked}
+    assert response.json() == blocked
 
 
 def test_gemini_gets_more_images_than_the_proxy_caps_a_system_one_request_at_when_they_come_in_googles_format(
