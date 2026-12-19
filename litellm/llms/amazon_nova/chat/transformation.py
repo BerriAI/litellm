@@ -3,26 +3,21 @@ Translate from OpenAI's `/v1/chat/completions` to Amazon Nova's `/v1/chat/comple
 """
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final
-
-import httpx
+from typing import Final
 
 import litellm
-from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.llms.openai import (
-    AllMessageValues,
-)
-from litellm.types.utils import ModelResponse
 
+from ...base_llm.chat.transformation import ChatCallTarget
+from ...openai_like.chat.handler_call import OpenAILikeHandlerCall
 from ...openai_like.chat.transformation import OpenAILikeChatConfig
 
-if TYPE_CHECKING:
-    from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
+class AmazonNovaChatConfig(OpenAILikeHandlerCall, OpenAILikeChatConfig):
+    _handler_provider = "amazon_nova"
 
-class AmazonNovaChatConfig(OpenAILikeChatConfig):
     max_completion_tokens: int | None = None
     max_tokens: int | None = None
     metadata: int | None = None
@@ -78,35 +73,15 @@ class AmazonNovaChatConfig(OpenAILikeChatConfig):
             "reasoning_effort",
         ]
 
-    def transform_response(
-        self,
-        model: str,
-        raw_response: httpx.Response,
-        model_response: ModelResponse,
-        logging_obj: LiteLLMLoggingObj,
-        request_data: dict[str, object],
-        messages: list[AllMessageValues],
-        optional_params: dict[str, object],
-        litellm_params: dict[str, object],
-        encoding: "Tokenizer | None",
-        api_key: str | None = None,
-        json_mode: bool | None = None,
-    ) -> ModelResponse:
-        model_response = super().transform_response(
-            model=model,
-            model_response=model_response,
-            raw_response=raw_response,
-            messages=messages,
-            logging_obj=logging_obj,
-            request_data=request_data,
-            encoding=encoding,
-            optional_params=optional_params,
-            json_mode=json_mode,
-            litellm_params=litellm_params,
-            api_key=api_key,
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_key=target.api_key
+            or litellm.amazon_nova_api_key
+            or get_secret_str("AMAZON_NOVA_API_KEY")
+            or litellm.api_key,
+            api_base=target.api_base
+            or litellm.api_base
+            or get_secret_str("AMAZON_NOVA_API_BASE")
+            or "https://api.nova.amazon.com/v1",
         )
-
-        # Storing amazon_nova in the model response for easier cost calculation later
-        setattr(model_response, "model", "amazon-nova/" + model)
-
-        return model_response

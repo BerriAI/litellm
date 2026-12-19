@@ -1,3 +1,4 @@
+import json
 import httpx
 from typing import Final
 from unittest.mock import patch, PropertyMock
@@ -268,3 +269,30 @@ def test_sap_chat_fetches_a_new_token_after_the_completion_rejects_the_cached_on
 
     assert response.choices[0].message.content == "Hello from SAP!"
     assert aicore.token.call_count == 2
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_sap_streaming_request_enables_stream_inside_the_orchestration_config(
+    respx_mock: respx.MockRouter, aicore: MockAICore, sync_mode: bool
+) -> None:
+    import litellm
+
+    aicore.token.respond(json={"access_token": "mock-token", "expires_in": 43200})
+    completion: Final = respx_mock.post(f"{aicore.deployment_url}/v2/completion").mock(
+        return_value=httpx.Response(200, content=b"".join(mock_stream_response))
+    )
+    messages: Final = [{"role": "user", "content": "Hello"}]
+
+    if sync_mode:
+        text = "".join(
+            chunk.choices[0].delta.content or ""
+            for chunk in litellm.completion(model="sap/gpt-4o", messages=messages, stream=True)
+        )
+    else:
+        stream: Final = await litellm.acompletion(model="sap/gpt-4o", messages=messages, stream=True)
+        text = "".join([chunk.choices[0].delta.content or "" async for chunk in stream])
+
+    body: Final = json.loads(completion.calls.last.request.content)
+    assert text == "Hello from SAP!"
+    assert "stream" not in body, body
+    assert body["config"]["stream"] == {"enabled": True}, body

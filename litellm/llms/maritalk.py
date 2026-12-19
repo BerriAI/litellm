@@ -1,10 +1,14 @@
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Final
 
 from httpx._models import Headers
 
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
+import litellm
+from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
+from litellm.llms.openai_like.chat.handler_call import OpenAILikeHandlerCall
+from litellm.secret_managers.main import get_secret
 
 
 class MaritalkError(BaseLLMException):
@@ -17,7 +21,9 @@ class MaritalkError(BaseLLMException):
         super().__init__(status_code=status_code, message=message, headers=headers)
 
 
-class MaritalkConfig(OpenAIGPTConfig):
+class MaritalkConfig(OpenAILikeHandlerCall, OpenAIGPTConfig):
+    _handler_provider = "maritalk"
+
     def __init__(
         self,
         frequency_penalty: float | None = None,
@@ -58,5 +64,10 @@ class MaritalkConfig(OpenAIGPTConfig):
             "tool_choice",
         ]
 
-    def get_error_class(self, error_message: str, status_code: int, headers: dict | Headers) -> BaseLLMException:
-        return MaritalkError(status_code=status_code, message=error_message, headers=headers)
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        api_key: Final = target.api_key or litellm.maritalk_key or get_secret("MARITALK_API_KEY") or litellm.api_key
+        api_base: Final = (
+            target.api_base or litellm.api_base or get_secret("MARITALK_API_BASE") or "https://chat.maritaca.ai/api"
+        )
+        # FIXME: a key or base that is not a string (`MARITALK_API_KEY=true` reads as a bool) is sent as its `str()`
+        return replace(target, api_key=api_key, api_base=api_base)  # pyright: ignore[reportArgumentType]  # the dispatch function passed them on untyped

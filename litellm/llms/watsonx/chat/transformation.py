@@ -5,20 +5,23 @@ Docs: https://cloud.ibm.com/apidocs/watsonx-ai#text-chat
 """
 
 import copy
-from collections.abc import Mapping
-from typing import Final, Protocol
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Final, Protocol
 
+import httpx
 from pydantic import StrictInt, TypeAdapter, ValidationError
 
 import litellm
 from litellm import verbose_logger
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.databricks.streaming_utils import ModelResponseIterator
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.llms.watsonx import (
     WatsonXAIEndpoint,
     WatsonXModelPattern,
 )
-from litellm.types.utils import LlmProviders
+from litellm.types.utils import LlmProviders, ModelResponse
 
 from ....utils import (
     _get_model_cost_entry_for_provider_config,  # pyright: ignore[reportPrivateUsage]  # the typed cost map row lookup
@@ -26,7 +29,16 @@ from ....utils import (
     remove_strict_from_schema,
 )
 from ...openai.chat.gpt_transformation import OpenAIGPTConfig
-from ..common_utils import IBMWatsonXMixin
+from ...openai_like.chat.handler_call import OpenAILikeHandlerStreamCall
+from ...openai_like.chat.transformation import OpenAILikeChatConfig
+from ..common_utils import (
+    IBMWatsonXMixin,
+    get_api_params,  # pyright: ignore[reportUnknownVariableType]  # its `params` is an unparameterized dict
+)
+
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
 
 class _HFTemplateFn(Protocol):
@@ -62,7 +74,7 @@ def _without_a_logit_bias_to_drop(params: Mapping[str, object], drop_params: boo
     return {param: value for param, value in params.items() if not (drops and param == "logit_bias")}
 
 
-class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
+class IBMWatsonXChatConfig(OpenAILikeHandlerStreamCall, IBMWatsonXMixin, OpenAIGPTConfig):
     def get_supported_openai_params(self, model: str) -> list[str]:
         params: Final = [
             "temperature",  # equivalent to temperature
@@ -135,6 +147,89 @@ class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
         api_base = api_base or get_secret_str("HOSTED_VLLM_API_BASE")
         dynamic_api_key = api_key or get_secret_str("HOSTED_VLLM_API_KEY") or ""  # vllm does not require an api key
         return api_base, dynamic_api_key
+
+    def validate_environment(
+        self,
+        headers: dict[str, object],  # mutable-ok: the mixin adds the auth headers to it
+        model: str,
+        messages: Sequence[AllMessageValues],
+        optional_params: dict[str, object],  # mutable-ok: the auth payload is added to the call's params
+        litellm_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+    ) -> dict[str, object]:  # mutable-ok: the http handler signs and sends these headers
+        api_params: Final = get_api_params(params=optional_params, model=model)
+        request_headers: Final[dict[str, object]] = super().validate_environment(
+            headers=headers,
+            model=model,
+            messages=list(messages),
+            optional_params=optional_params,
+            litellm_params=dict(litellm_params),
+            api_key=api_key,
+            api_base=api_base,
+        )
+        optional_params.update(self.prepare_payload(model=model, api_params=api_params))
+        return request_headers
+
+    def transform_request(
+        self,
+        model: str,
+        messages: Sequence[AllMessageValues],
+        optional_params: dict[str, object],  # mutable-ok: the handler popped these keys off the call's params
+        litellm_params: Mapping[str, object],
+        headers: Mapping[str, object],
+    ) -> dict[str, object]:  # mutable-ok: the http handler sends this dict as the request body
+        optional_params.pop("base_model", None)
+        optional_params.pop("max_retries", None)
+        optional_params["stream"] = optional_params.pop("stream", None) or False
+        request_model: Final = self.streamed_chunk_model(model=model, optional_params=optional_params)
+        return {
+            "model": request_model,
+            "messages": self.transform_messages(messages=list(messages), model=request_model),
+            **optional_params,
+        }
+
+    def transform_response(
+        self,
+        model: str,
+        raw_response: httpx.Response,
+        model_response: ModelResponse,
+        logging_obj: "LiteLLMLoggingObj",
+        request_data: Mapping[str, object],
+        messages: Sequence[AllMessageValues],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        encoding: "Tokenizer | None",
+        api_key: str | None = None,
+        json_mode: bool | None = None,
+    ) -> ModelResponse:
+        return OpenAILikeChatConfig._transform_response(  # pyright: ignore[reportPrivateUsage]  # the OpenAI-like response parser watsonx chat has always used
+            model=model,
+            response=raw_response,
+            model_response=model_response,
+            stream=bool(optional_params.get("stream")),
+            logging_obj=logging_obj,
+            optional_params=dict(optional_params),
+            api_key=api_key,
+            data=dict(request_data),
+            messages=list(messages),
+            print_verbose=None,
+            encoding=encoding,
+            json_mode=json_mode,
+            custom_llm_provider=LlmProviders.WATSONX.value,
+            base_model=None,
+        )
+
+    def get_model_response_iterator(
+        self,
+        streaming_response: "Iterator[str] | AsyncIterator[str] | ModelResponse",
+        sync_stream: bool,
+        json_mode: bool | None = False,
+    ) -> ModelResponseIterator:
+        return ModelResponseIterator(streaming_response=streaming_response, sync_stream=sync_stream)
+
+    def streamed_chunk_model(self, model: str, optional_params: Mapping[str, object]) -> str:
+        return "" if model.startswith("deployment/") else model
 
     def get_complete_url(
         self,

@@ -712,3 +712,260 @@ def test_watsonx_chat_global_drop_params_drops_a_logit_bias_watsonx_rejects(monk
     )
 
     assert optional_params == {"stream": False}
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_watsonx_chat_request_carries_the_model_and_project_and_an_explicit_stream_flag(
+    monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    monkeypatch.setenv("WATSONX_API_KEY", "mock-api-key")
+    monkeypatch.setenv("WATSONX_TOKEN", "mock-watsonx-token")
+    monkeypatch.setenv("WATSONX_API_BASE", "https://us-south.ml.cloud.ibm.com")
+    monkeypatch.setenv("WATSONX_PROJECT_ID", "mock-project-id")
+    requests: Final[list[httpx.Request]] = []
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "ibm/granite-3-8b-instruct",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    messages: Final = [{"role": "user", "content": "hello"}]
+    if sync_mode:
+        response = litellm.completion(
+            model="watsonx/ibm/granite-3-8b-instruct",
+            messages=messages,
+            max_tokens=5,
+            headers={"X-Call": "call"},
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handle_request))),
+        )
+    else:
+        response = await litellm.acompletion(
+            model="watsonx/ibm/granite-3-8b-instruct",
+            messages=messages,
+            max_tokens=5,
+            headers={"X-Call": "call"},
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(handle_request)),
+        )
+
+    assert response.choices[0].message.content == "hi"
+    assert len(requests) == 1
+    assert str(requests[0].url) == "https://us-south.ml.cloud.ibm.com/ml/v1/text/chat?version=2024-03-13"
+    assert requests[0].headers["authorization"].split() == ["Bearer", "mock-watsonx-token"]
+    assert requests[0].headers["x-call"] == "call"
+    assert json.loads(requests[0].content) == {
+        "model": "ibm/granite-3-8b-instruct",
+        "model_id": "ibm/granite-3-8b-instruct",
+        "project_id": "mock-project-id",
+        "messages": messages,
+        "max_tokens": 5,
+        "stream": False,
+    }
+
+
+def test_watsonx_chat_stream_carries_no_provider_response_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WATSONX_API_KEY", "mock-api-key")
+    monkeypatch.setenv("WATSONX_TOKEN", "mock-watsonx-token")
+    monkeypatch.setenv("WATSONX_API_BASE", "https://us-south.ml.cloud.ibm.com")
+    monkeypatch.setenv("WATSONX_PROJECT_ID", "mock-project-id")
+    chunk: Final = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "ibm/granite-3-8b-instruct",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+    }
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode(),
+            headers={"content-type": "text/event-stream", "x-request-id": "req-1"},
+            request=request,
+        )
+
+    stream: Final = litellm.completion(
+        model="watsonx/ibm/granite-3-8b-instruct",
+        messages=[{"role": "user", "content": "hello"}],
+        stream=True,
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handle_request))),
+    )
+
+    assert "".join(part.choices[0].delta.content or "" for part in stream) == "hi"
+    assert stream._hidden_params["additional_headers"] == {}
+
+
+async def test_watsonx_async_chat_returns_a_tool_call_without_running_agentic_loop_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.custom_logger import CustomLogger
+
+    monkeypatch.setenv("WATSONX_API_KEY", "mock-api-key")
+    monkeypatch.setenv("WATSONX_TOKEN", "mock-watsonx-token")
+    monkeypatch.setenv("WATSONX_API_BASE", "https://us-south.ml.cloud.ibm.com")
+    monkeypatch.setenv("WATSONX_PROJECT_ID", "mock-project-id")
+    hook_calls: Final[list[str]] = []
+
+    class AgenticLogger(CustomLogger):
+        async def async_should_run_chat_completion_agentic_loop(self, *args: object, **kwargs: object):
+            hook_calls.append("should_run")
+            return True, {}
+
+        async def async_run_chat_completion_agentic_loop(self, *args: object, **kwargs: object):
+            hook_calls.append("run_loop")
+            return litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "replaced"}}])
+
+    monkeypatch.setattr(litellm, "callbacks", [AgenticLogger()])
+    tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "get_time", "arguments": "{}"}}
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "ibm/granite-3-8b-instruct",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    response = await litellm.acompletion(
+        model="watsonx/ibm/granite-3-8b-instruct",
+        messages=[{"role": "user", "content": "what time is it"}],
+        tools=[{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}],
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(handle_request)),
+    )
+
+    assert hook_calls == []
+    assert response.choices[0].message.content is None
+    assert [call.id for call in response.choices[0].message.tool_calls] == ["call_1"]
+
+
+def test_the_old_watsonx_chat_handler_still_sends_a_project_id_given_only_as_a_param(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.main import watsonx_chat_completion
+
+    for name in ("WATSONX_PROJECT_ID", "WX_PROJECT_ID", "PROJECT_ID", "WATSONX_API_KEY", "WATSONX_APIKEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("WATSONX_TOKEN", "mock-watsonx-token")
+    monkeypatch.setenv("WATSONX_URL", "https://us-south.ml.cloud.ibm.com")
+    sent: Final[list[httpx.Request]] = []
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "ibm/granite-3-8b-instruct",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    model: Final = "ibm/granite-3-8b-instruct"
+    messages: Final = [{"role": "user", "content": "hi"}]
+    watsonx_chat_completion.completion(
+        model=model,
+        messages=messages,
+        api_base=None,
+        custom_llm_provider="watsonx",
+        custom_prompt_dict={},
+        model_response=litellm.ModelResponse(),
+        print_verbose=print,
+        encoding=None,
+        api_key=None,
+        logging_obj=Logging(
+            model=model,
+            messages=messages,
+            stream=False,
+            call_type="completion",
+            start_time=None,
+            litellm_call_id="call-1",
+            function_id="call-1",
+        ),
+        optional_params={"project_id": "param-project"},
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handle_request))),
+    )
+
+    assert [(str(request.url), json.loads(request.content)) for request in sent] == [
+        (
+            "https://us-south.ml.cloud.ibm.com/ml/v1/text/chat?version=2024-03-13",
+            {
+                "model": model,
+                "messages": messages,
+                "model_id": model,
+                "project_id": "param-project",
+                "stream": False,
+            },
+        )
+    ]
+
+
+def test_watsonx_chat_refused_connection_keeps_the_500_as_its_provider_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("WATSONX_API_KEY", "mock-api-key")
+    monkeypatch.setenv("WATSONX_TOKEN", "mock-watsonx-token")
+    monkeypatch.setenv("WATSONX_API_BASE", "https://us-south.ml.cloud.ibm.com")
+    monkeypatch.setenv("WATSONX_PROJECT_ID", "mock-project-id")
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    with pytest.raises(litellm.InternalServerError) as raised:
+        litellm.completion(
+            model="watsonx/ibm/granite-3-8b-instruct",
+            messages=[{"role": "user", "content": "hello"}],
+            num_retries=0,
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(refuse))),
+        )
+
+    assert getattr(raised.value, "litellm_provider_origin_status", None) == 500
+
+
+def test_watsonx_chat_403_is_raised_from_the_old_handlers_error_with_no_cause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("WATSONX_API_KEY", "mock-api-key")
+    monkeypatch.setenv("WATSONX_TOKEN", "mock-watsonx-token")
+    monkeypatch.setenv("WATSONX_API_BASE", "https://us-south.ml.cloud.ibm.com")
+    monkeypatch.setenv("WATSONX_PROJECT_ID", "mock-project-id")
+
+    def forbid(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"errors": [{"message": "forbidden"}]}, request=request)
+
+    with pytest.raises(litellm.PermissionDeniedError) as raised:
+        litellm.completion(
+            model="watsonx/ibm/granite-3-8b-instruct",
+            messages=[{"role": "user", "content": "hello"}],
+            num_retries=0,
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(forbid))),
+        )
+
+    handler_error: Final = raised.value.__context__
+    assert (
+        type(handler_error).__name__,
+        handler_error.__cause__,
+        str(raised.value.response.request.url),
+    ) == ("OpenAILikeError", None, "https://www.litellm.ai")
