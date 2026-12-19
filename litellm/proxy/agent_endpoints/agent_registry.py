@@ -254,14 +254,6 @@ def _binding_cache_keys(identity: _BoundIdentity) -> tuple[tuple[str, str, str],
     return (primary,)
 
 
-_DELETE_AGENT_TOKENS_SQL: Final = (
-    'WITH locked AS (SELECT "token" FROM "LiteLLM_VerificationToken" WHERE "agent_id" = $1 '
-    'ORDER BY "token" COLLATE "C" FOR UPDATE) '
-    'DELETE FROM "LiteLLM_VerificationToken" USING locked '
-    'WHERE "LiteLLM_VerificationToken"."token" = locked."token"'
-)
-
-
 def _binding_keys(*identities: _BoundIdentity | None) -> BindingKeys:
     from itertools import chain
 
@@ -837,8 +829,6 @@ class AgentRegistry:
         existing: Final = await tx.litellm_agentstable.find_unique(where=where, include={"identity": True})
         if existing is None:
             raise ValueError(f"Agent not found, passed agent_id={agent_id}")
-        if existing.identity_managed:
-            await tx.execute_raw(_DELETE_AGENT_TOKENS_SQL, agent_id)
         deleted_agent: Final = await tx.litellm_agentstable.delete(where=where)
         if deleted_agent is None:
             raise ValueError(f"Agent not found, passed agent_id={agent_id}")

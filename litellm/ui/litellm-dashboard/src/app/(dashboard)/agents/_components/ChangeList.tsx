@@ -35,9 +35,16 @@ export function ChangeList({
   const page = useChanges(resourceId, status, !detail || Boolean(resourceId));
   const rows = page.data?.pages.flatMap((part) => part.items) ?? [];
   if (detail && !resourceId) return detail(null);
-  if (page.isError && (detail || !page.data)) return <LoadFailed page={page} />;
+  if (page.isError && !page.data && !detail) return <LoadFailed page={page} />;
   if (page.isPending || (page.isFetching && !page.isFetchingNextPage)) return <p role="status">{t("loading")}</p>;
-  if (detail) return detail(headVersion(rows[0]));
+  if (detail) {
+    return (
+      <>
+        {page.isError && <LoadFailed page={page} />}
+        {detail(headVersion(rows[0]))}
+      </>
+    );
+  }
   return (
     <div className="grid min-w-0 gap-2">
       {resourceId && (

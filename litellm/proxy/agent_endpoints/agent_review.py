@@ -1,5 +1,6 @@
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
+from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
@@ -138,9 +139,13 @@ def review_diff(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJs
     )
 
 
+def _sections(path: Path) -> Iterator[Path]:
+    return (path[:end] for end in range(1, len(path)))
+
+
 def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> FrozenJsonObject:
     """The visible part of what an author proposed, ready to edit and submit again. A null removes a setting."""
-    sections: Final = frozenset(path[:end] for path in leaves(proposed) for end in range(1, len(path)))
+    sections: Final = frozenset(chain.from_iterable(map(_sections, leaves(proposed))))
 
     def resubmittable(path: Path, leaf: Leaf | None) -> bool:
         if path[0] not in _PROPOSABLE or (path[0] == "agent_name" and base is not None):

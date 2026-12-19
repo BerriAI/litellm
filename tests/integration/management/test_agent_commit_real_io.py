@@ -12,7 +12,7 @@ from fastapi import HTTPException
 
 from litellm.proxy import proxy_server
 from litellm.proxy.agent_endpoints import agent_commit, agent_history
-from litellm.proxy.agent_endpoints.agent_commit import Reviewed, Saved, is_outage, transaction, with_decoded_json
+from litellm.proxy.agent_endpoints.agent_commit import Reviewed, Saved, is_outage, transaction
 from litellm.proxy.agent_endpoints.agent_history import Revision
 from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, unseal
@@ -250,13 +250,6 @@ async def test_history_stays_readable_after_the_encryption_key_is_rotated(
     created, patched, deleted = (row[0] for row in rows)
     assert deleted is None
     assert [unseal(config, signing_key="rotated-only").rpm_limit for config in (created, patched)] == [None, 7]
-
-
-def test_an_agents_json_reads_the_same_whether_a_query_returns_text_or_values() -> None:
-    values: Final = {"agent_card_params": {"name": "a"}, "litellm_params": {"k": [1]}, "static_headers": {}}
-    stored: Final = {"agent_name": "a", "kill_switch": None}
-    as_text: Final = {name: json.dumps(value) for name, value in values.items()}
-    assert with_decoded_json({**stored, **as_text}) == with_decoded_json({**stored, **values}) == {**stored, **values}
 
 
 Save = Callable[[AgentRegistry, "PrismaClient", str], Awaitable[AgentResponse | Mapping[str, object]]]

@@ -474,6 +474,25 @@ describe("agent change requests", () => {
     expect(await screen.findByRole("heading", { name: /Original · Deployed/ })).toBeInTheDocument();
   });
 
+  it("opens a saved version while the list of versions cannot load, and offers to restore it once it can", async () => {
+    const user = userEvent.setup();
+    const saved = { ...row, status: "deployed", version: 1, actions: [], config: { agent_name: "Original" } };
+    let items: object[] | null = null;
+    requested.mockImplementation((_, path) => {
+      if (!path.includes("?")) return Response.json(saved);
+      return items ? Response.json({ items, next_cursor: null }) : Response.json({}, { status: 503 });
+    });
+    renderWithProviders(ui, { searchParams: { changes: "history", historyAgent: "a", changeId: "p" } });
+    expect(await screen.findByRole("heading", { name: /Original · Deployed/ })).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load change requests.");
+    expect(screen.queryByRole("button", { name: "Restore version" })).not.toBeInTheDocument();
+
+    items = [{ ...saved, id: "newer", version: 2 }];
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: "Restore version" })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("offers the agents again once a refresh can list them", async () => {
     const user = userEvent.setup();
     server.agents = null;
