@@ -815,10 +815,11 @@ def test_bedrock_converse_extra_body_without_tools_keeps_the_top_level_tools() -
     assert sorted(tool["toolSpec"]["name"] for tool in sent["toolConfig"]["tools"]) == ["get_weather", "json_tool_call"]
 
 
-def test_bedrock_converse_extra_body_skips_the_model_and_additional_drop_params() -> None:
+def test_bedrock_converse_extra_body_skips_the_model_and_additional_drop_params_under_drop_params() -> None:
     sent: Final = _converse_body_sent(
         extra_body={"instructions": "Answer in French.", "store": True, "model": "bedrock/converse/other-model"},
         additional_drop_params=["store"],
+        drop_params=True,
     )
 
     assert sent == _converse_body_sent(instructions="Answer in French.")

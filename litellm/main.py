@@ -233,6 +233,7 @@ from litellm.types.utils import (
     RawRequestTypedDict,
     StreamingChoices,
     provider_oauth_litellm_params,
+    with_deployment_extra_body,
 )
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
 from litellm.utils import (
@@ -4198,7 +4199,7 @@ def _complete_custom(ctx: CompletionDispatchContext) -> _CompletionDispatchResul
                 "top_p": top_p,
                 "top_k": kwargs.get("top_k"),
             },
-            **kwargs.get("extra_body", {}),
+            **(as_str_mapping(ctx.optional_params.get("extra_body")) or {}),
         },
     )
     """
@@ -8721,7 +8722,7 @@ async def ahealth_check(
     )
     model_params["litellm_logging_obj"] = litellm_logging_obj
     model_params = HealthCheckHelpers.update_model_params_with_health_check_tracking_information(
-        model_params=model_params
+        model_params=dict(with_deployment_extra_body(model_params))
     )
     #########################################################
     try:

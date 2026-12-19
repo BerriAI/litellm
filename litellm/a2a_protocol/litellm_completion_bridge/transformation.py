@@ -26,7 +26,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
-from litellm.types.utils import ModelResponse
+from litellm.types.utils import ModelResponse, keep_extra_body_origin
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -126,7 +126,8 @@ class A2ACompletionBridgeTransformation:
         # and an A2A caller cannot overwrite server-set run metadata.
         existing_dict: Final = _as_object_mapping(extra_body.get("metadata"))
         merged_metadata: Final[dict[str, object]] = {**forward_metadata, **existing_dict}
-        completion_params["extra_body"] = {**extra_body, "metadata": merged_metadata}
+        merged_extra_body: Final = {**extra_body, "metadata": merged_metadata}
+        completion_params["extra_body"] = keep_extra_body_origin(completion_params.get("extra_body"), merged_extra_body)
 
         verbose_logger.debug("A2A -> completion forward metadata keys=%s", list(forward_metadata.keys()))
 

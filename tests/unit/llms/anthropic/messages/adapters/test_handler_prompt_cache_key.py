@@ -4,12 +4,17 @@ import sys
 from typing import Final
 
 import pytest
+import respx
+
+import litellm
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../../..")))
 
 from litellm.llms.anthropic.messages.adapters.handler import (
     LiteLLMMessagesToCompletionTransformationHandler,
 )
+from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages_key_hash_stamp
+from litellm.types.utils import DeploymentExtraBody
 
 MESSAGES = [{"role": "user", "content": "hello"}]
 CLAUDE_CODE_USER_ID = json.dumps({"device_id": "d" * 64, "account_uuid": "", "session_id": "session-abc"})
@@ -138,3 +143,70 @@ def test_prepare_completion_kwargs_derives_no_prompt_cache_key_mistral_cannot_ta
 
     assert "prompt_cache_key" not in mistral_kwargs
     assert openai_kwargs["prompt_cache_key"] == "sitzung-ü"
+
+
+@respx.mock
+async def test_the_key_hash_stamp_keeps_the_extra_body_the_deployment_configures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx.post("https://gateway.internal/v1/chat/completions").respond(
+        200,
+        json={
+            "id": "chatcmpl-stamp",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "configured-model",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    )
+
+    with messages_key_hash_stamp(MessagesKeyHashStamp("authenticated-id", None)):
+        await LiteLLMMessagesToCompletionTransformationHandler.async_anthropic_messages_handler(
+            max_tokens=16,
+            messages=MESSAGES,
+            model="custom_openai/served-model",
+            api_base="https://gateway.internal/v1",
+            api_key="<API_KEY>",
+            extra_body=DeploymentExtraBody({"model": "configured-model", "user": "deployment-user"}),
+        )
+
+    assert json.loads(upstream.calls.last.request.content) == {
+        "model": "configured-model",
+        "messages": MESSAGES,
+        "max_tokens": 16,
+        "user": "authenticated-id",
+    }
+
+
+@respx.mock
+async def test_the_converse_claude_key_hash_stamp_keeps_the_extra_body_the_deployment_configures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    converse: Final = respx.post(url__regex=r"/converse$").respond(
+        200,
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        },
+    )
+
+    with messages_key_hash_stamp(MessagesKeyHashStamp("authenticated-id", None)):
+        await LiteLLMMessagesToCompletionTransformationHandler.async_anthropic_messages_handler(
+            max_tokens=16,
+            messages=MESSAGES,
+            model="bedrock/converse/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            custom_llm_provider="bedrock",
+            aws_access_key_id="qa-access",
+            aws_secret_access_key="qa-secret",
+            aws_region_name="us-west-2",
+            extra_body=DeploymentExtraBody({"model": "configured-model", "top_k": 3}),
+        )
+
+    assert json.loads(converse.calls.last.request.content)["additionalModelRequestFields"] == {
+        "metadata": {"user_id": "authenticated-id"},
+        "top_k": 3,
+    }

@@ -106,6 +106,55 @@ async def test_databricks_agent_message_send_through_the_bridge(httpx_transport:
     assert result["parts"] == [{"kind": "text", "text": "pong"}]
 
 
+@pytest.mark.parametrize(
+    ("message_metadata", "forwarded"),
+    [(None, {}), ({"run_id": "run-1"}, {"metadata": {"run_id": "run-1"}})],
+)
+@respx.mock
+async def test_agent_extra_body_reaches_the_chat_provider_through_the_bridge(
+    httpx_transport: None, message_metadata: dict[str, object] | None, forwarded: dict[str, object]
+) -> None:
+    route = respx.post("https://gateway.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-agent",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "configured-model",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    message: Final = {
+        "role": "user",
+        "parts": [{"kind": "text", "text": "ping"}],
+        "messageId": "m-1",
+        **({} if message_metadata is None else {"metadata": message_metadata}),
+    }
+    response = await A2ACompletionBridgeHandler.handle_non_streaming(
+        request_id="req-1",
+        params={"message": message},
+        litellm_params={
+            "model": "custom_openai/served-model",
+            "api_base": "https://gateway.internal/v1",
+            "api_key": "test-key",
+            "extra_body": {"model": "configured-model", "top_k": 5},
+        },
+        api_base=None,
+    )
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "configured-model",
+        "messages": [{"role": "user", "content": "ping"}],
+        "top_k": 5,
+        **forwarded,
+    }
+    assert response["result"]["parts"] == [{"kind": "text", "text": "pong"}]
+
+
 @respx.mock
 async def test_databricks_app_credential_wins_over_a_forwarded_client_authorization(httpx_transport: None) -> None:
     route = respx.post(APP_URL).mock(return_value=httpx.Response(200, json={"output": [MESSAGE_ITEM]}))

@@ -290,6 +290,7 @@ from litellm.types.utils import (
     CredentialItem,
     CustomHuggingfaceTokenizer,
     Delta,
+    DeploymentExtraBody,
     Embedding,
     EmbeddingResponse,
     Function,
@@ -6250,6 +6251,9 @@ def pre_process_non_default_params(
             custom_llm_provider=custom_llm_provider,
             openai_params=list(DEFAULT_CHAT_COMPLETION_PARAM_VALUES.keys()),
             additional_drop_params=additional_drop_params,
+            extra_body_request_fields=_extra_body_request_fields_checked(
+                passed_params, provider_config, custom_llm_provider
+            ),
         )
 
     if remove_sensitive_keys:
@@ -7151,6 +7155,23 @@ def get_optional_params(
         ):
             litellm.verbose_logger.warning(_DROP_UNREAD_OUTPUT_CONFIG_WARNING, model, custom_llm_provider)
             passed_params.pop("output_config")
+    request_fields_guarded_here: Final = _extra_body_request_fields_checked(
+        passed_params, provider_config, custom_llm_provider
+    )
+    extra_body_request_fields: Final = _request_fields_in_extra_body(
+        passed_params.get("extra_body"), request_fields_guarded_here, additional_drop_params
+    )
+    if extra_body_request_fields and not (litellm.drop_params is True or drop_params is True):
+        raise UnsupportedParamsError(
+            status_code=400,
+            llm_provider=custom_llm_provider,
+            model=model,
+            message=_extra_body_request_fields_error(extra_body_request_fields),
+        )
+    if extra_body_request_fields:
+        verbose_logger.warning(
+            "drop_params dropped extra_body keys %s, since litellm builds them", extra_body_request_fields
+        )
     # if user passed in non-default kwargs for specific providers/models, pass them along
     optional_params = add_provider_specific_params_to_optional_params(
         optional_params=optional_params,
@@ -7158,6 +7179,7 @@ def get_optional_params(
         custom_llm_provider=custom_llm_provider,
         openai_params=list(DEFAULT_CHAT_COMPLETION_PARAM_VALUES.keys()),
         additional_drop_params=additional_drop_params,
+        extra_body_request_fields=request_fields_guarded_here,
     )
     if _print_verbose_is_active():
         print_verbose(
@@ -7186,6 +7208,8 @@ def get_optional_params(
 
 
 EXTRA_BODY_ROUTING_KEYS: Final = frozenset({"model"})
+CHAT_EXTRA_BODY_REQUEST_FIELDS: Final = EXTRA_BODY_ROUTING_KEYS | frozenset({"messages"})
+CUSTOM_API_EXTRA_BODY_REQUEST_FIELDS: Final = CHAT_EXTRA_BODY_REQUEST_FIELDS | frozenset({"params"})
 
 
 LITELLM_ONLY_PARAMS: Final = frozenset(("cache_control_injection_points",))
@@ -7210,12 +7234,65 @@ def header_auth_params(custom_llm_provider: str) -> frozenset[str]:
     return AZURE_ENTRA_CREDENTIAL_PARAM_KEYS
 
 
+def _guards_its_own_extra_body(provider_config: BaseConfig | None) -> bool:
+    return isinstance(provider_config, litellm.AnthropicConfig) and not isinstance(
+        provider_config, litellm.OpenAIGPTConfig
+    )
+
+
+def _extra_body_request_fields_checked(
+    passed_params: Mapping[str, object], provider_config: BaseConfig | None, custom_llm_provider: str
+) -> frozenset[str]:
+    if _guards_its_own_extra_body(provider_config) or isinstance(passed_params.get("extra_body"), DeploymentExtraBody):
+        return frozenset()
+    if custom_llm_provider == "custom":
+        return CUSTOM_API_EXTRA_BODY_REQUEST_FIELDS
+    return CHAT_EXTRA_BODY_REQUEST_FIELDS
+
+
+_EXTRA_BODY_FIELD_FIXES: Final = MappingProxyType(
+    {
+        "messages": "send messages as the request's messages",
+        "model": "set the upstream model as the request's model or in the deployment's litellm_params",
+    }
+)
+
+
+def _extra_body_request_fields_error(fields: tuple[str, ...]) -> str:
+    pronoun: Final = "it" if len(fields) == 1 else "them"
+    fixes: Final = " and ".join(
+        _EXTRA_BODY_FIELD_FIXES.get(field, f"send {field} as a request field") for field in fields
+    )
+    return (
+        f"extra_body can't set {', '.join(fields)}, since litellm builds {pronoun}. "
+        f"Instead, {fixes}, or set drop_params to drop {pronoun}"
+    )
+
+
+def _request_fields_in_extra_body(
+    extra_body: object, request_fields: frozenset[str], additional_drop_params: Sequence[str] | None
+) -> tuple[str, ...]:
+    extra_body_fields: Final = as_str_mapping(extra_body)
+    if extra_body_fields is None or _should_drop_param(k="extra_body", additional_drop_params=additional_drop_params):
+        return ()
+    dropped_by_admin: Final = frozenset(param.removeprefix("extra_body.") for param in additional_drop_params or ())
+    return tuple(sorted(request_fields.intersection(extra_body_fields) - dropped_by_admin))
+
+
+def _without_request_fields(extra_body: object, request_fields: frozenset[str]) -> object:
+    extra_body_fields: Final = as_str_mapping(extra_body)
+    if extra_body_fields is None:
+        return extra_body
+    return {key: value for key, value in extra_body_fields.items() if key not in request_fields}
+
+
 def add_provider_specific_params_to_optional_params(
     optional_params: dict,
     passed_params: dict,
     custom_llm_provider: str,
     openai_params: list[str],
     additional_drop_params: Sequence[object] | None = None,
+    extra_body_request_fields: frozenset[str] = frozenset(),
 ) -> dict:
     """
     Add provider specific params to optional_params
@@ -7251,6 +7328,7 @@ def add_provider_specific_params_to_optional_params(
 
             dropped_keys: Final = (
                 EXTRA_BODY_ROUTING_KEYS
+                | extra_body_request_fields
                 | header_auth_params(custom_llm_provider)
                 | frozenset(param for param in (additional_drop_params or ()) if isinstance(param, str))
             )
@@ -7263,7 +7341,11 @@ def add_provider_specific_params_to_optional_params(
             if k not in openai_params and k not in vector_store_params_withheld and passed_params[k] is not None:
                 if _should_drop_param(k=k, additional_drop_params=additional_drop_params):
                     continue
-                optional_params[k] = passed_params[k]
+                optional_params[k] = (
+                    _without_request_fields(_OPAQUE_VALUE.validate_python(passed_params[k]), extra_body_request_fields)
+                    if k == "extra_body"
+                    else passed_params[k]
+                )
     return optional_params
 
 

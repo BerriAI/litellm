@@ -26,7 +26,7 @@ from litellm.constants import A2A_CHAT_COMPLETION_BRIDGE_PROVIDERS, A2A_COMPLETI
 from litellm.interactions.agents.utils import merge_agent_headers
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.types.utils import ModelResponse
+from litellm.types.utils import ModelResponse, with_deployment_extra_body
 
 # Internal hashed principal for provider-side session scoping. Normally the
 # virtual key hash. AgentCore custom-auth requests can carry a key-and-user digest.
@@ -64,11 +64,13 @@ def bridge_model_name(litellm_params: Mapping[str, object]) -> str:
 def agent_completion_kwargs(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
     """The agent's litellm_params that are valid litellm.acompletion kwargs (api_key, api_base, ...)."""
     return MappingProxyType(
-        {
-            key: value
-            for key, value in litellm_params.items()
-            if key not in ("model", "custom_llm_provider") and key not in _AGENT_ONLY_PARAMS
-        }
+        with_deployment_extra_body(
+            {
+                key: value
+                for key, value in litellm_params.items()
+                if key not in ("model", "custom_llm_provider") and key not in _AGENT_ONLY_PARAMS
+            }
+        )
     )
 
 
