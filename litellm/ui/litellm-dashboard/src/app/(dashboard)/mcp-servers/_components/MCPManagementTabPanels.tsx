@@ -11,12 +11,19 @@ import MCPConnect from "./mcp_connect";
 
 interface MCPManagementTabPanelsProps {
   accessToken: string;
+  userID: string | null;
   userRole: string;
   isViewOnly: boolean;
   access: McpPageAccess;
 }
 
-export function MCPManagementTabPanels({ accessToken, userRole, isViewOnly, access }: MCPManagementTabPanelsProps) {
+export function MCPManagementTabPanels({
+  accessToken,
+  userID,
+  userRole,
+  isViewOnly,
+  access,
+}: MCPManagementTabPanelsProps) {
   return (
     <>
       <TabsContent value="toolsets" keepMounted>
@@ -40,10 +47,12 @@ export function MCPManagementTabPanels({ accessToken, userRole, isViewOnly, acce
           <TabsContent value="network-settings" keepMounted>
             <MCPNetworkSettings accessToken={accessToken} />
           </TabsContent>
-          <TabsContent value="submitted" keepMounted>
-            <MCPSubmissionsTab accessToken={accessToken} />
-          </TabsContent>
         </>
+      )}
+      {access.canReadSubmissions && (
+        <TabsContent value="submitted" keepMounted>
+          <MCPSubmissionsTab accessToken={accessToken} userID={userID} access={access} />
+        </TabsContent>
       )}
       {access.canViewLiveConnections && (
         <TabsContent value="connections">

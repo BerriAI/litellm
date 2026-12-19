@@ -472,6 +472,17 @@ describe("MCPServers for a person with roles", () => {
     expect(screen.queryByRole("tab", { name: "Settings" })).not.toBeInTheDocument();
   });
 
+  it.each([["mcp.submission.read", "Submitted MCPs"]])("adds for %s only the %s tab", async (permission, tab) => {
+    holding(permission);
+    await open();
+
+    expect(await screen.findByRole("tab", { name: tab })).toBeInTheDocument();
+    const others = ["Activity", "Submitted MCPs", "Network Settings", "Live Connections"].filter(
+      (name) => name !== tab,
+    );
+    others.forEach((name) => expect(screen.queryByRole("tab", { name })).not.toBeInTheDocument());
+  });
+
   it("shows settings to read without a way to edit them", async () => {
     holding("mcp.server.config.read");
     await open("?server=alpha&server_tab=settings");

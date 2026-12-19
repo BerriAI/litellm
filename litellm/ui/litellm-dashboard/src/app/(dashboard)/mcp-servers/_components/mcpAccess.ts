@@ -1,4 +1,4 @@
-import { AUTH_TYPE, TRANSPORT } from "@/components/mcp_tools/types";
+import { AUTH_TYPE, TRANSPORT, type MCPServer } from "@/components/mcp_tools/types";
 import { hasPermission, type PermissionName, type Permissions } from "@/utils/permissions";
 import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
 
@@ -27,6 +27,14 @@ const PROXY_ADMIN_AUTH_TYPES: ReadonlySet<string> = new Set([
 
 export const canChooseAuthType = (authType: string, editable: ReadonlySet<EditGroup>): boolean =>
   editable.has("proxy_admin") || !PROXY_ADMIN_AUTH_TYPES.has(authType);
+
+export const canDecideSubmission = (
+  { approval_status, submitted_by }: Pick<MCPServer, "approval_status" | "submitted_by">,
+  { isAdmin, canDecideSubmissions }: Pick<McpPageAccess, "isAdmin" | "canDecideSubmissions">,
+  userId: string | null,
+): boolean =>
+  isAdmin ||
+  (canDecideSubmissions && approval_status === "pending_review" && !!submitted_by && submitted_by !== userId);
 
 const GROUP_FIELDS: Readonly<Record<Exclude<EditGroup, "connection">, readonly string[]>> = {
   limits: ["rpm", "max_concurrent_requests"],
@@ -81,6 +89,8 @@ export const mcpPageAccess = (role: string | null, permissions: Permissions) => 
     canViewLiveConnections: isProxyAdminTierRole(userRole),
     canReadServers: isAdmin || hasPermission(permissions, "mcp.server.read"),
     canAddServer: isAdmin || hasPermission(permissions, "mcp.server.create"),
+    canReadSubmissions: isAdmin || hasPermission(permissions, "mcp.submission.read"),
+    canDecideSubmissions: isAdmin || hasPermission(permissions, "mcp.submission.decide"),
     canWriteToolsets: isProxyAdminRole(userRole) || hasPermission(permissions, "mcp.toolset.write"),
   } as const;
 };

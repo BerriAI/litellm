@@ -21,10 +21,12 @@ vi.mock("./mcp_server_edit", () => ({ EDIT_OAUTH_UI_STATE_KEY: "litellm-mcp-oaut
 const ADMIN: McpTabAccess = {
   isAdmin: true,
   canViewLiveConnections: true,
+  canReadSubmissions: true,
 };
 const ROLE_LOADING: McpTabAccess = {
   isAdmin: false,
   canViewLiveConnections: false,
+  canReadSubmissions: false,
 };
 
 const server = (server_id: string): MCPServer => ({
@@ -91,10 +93,11 @@ describe("visiblePageTabs", () => {
       ],
     ],
     [
-      { isAdmin: true, canViewLiveConnections: false },
+      { ...ADMIN, canViewLiveConnections: false },
       ["servers", "toolsets", "connect", "semantic-filter", "tool-search", "network-settings", "submitted"],
     ],
     [ROLE_LOADING, ["servers", "toolsets", "connect"]],
+    [{ ...ROLE_LOADING, canReadSubmissions: true }, ["servers", "toolsets", "connect", "submitted"]],
   ])("gives %o the tabs %o", (access, tabs) => {
     expect(visiblePageTabs(access)).toEqual(tabs);
   });

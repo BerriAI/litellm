@@ -1,7 +1,13 @@
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MCPServer, MCPSubmissionsSummary } from "@/components/mcp_tools/types";
-import { fetchMCPSubmissions, getGeneralSettingsCall, updateConfigFieldSetting } from "@/components/networking";
+import {
+  approveMCPServer,
+  fetchMCPSubmissions,
+  getGeneralSettingsCall,
+  rejectMCPServer,
+  updateConfigFieldSetting,
+} from "@/components/networking";
 import { MCPSubmissionsTab } from "./MCPSubmissionsTab";
 import type { OnUrlUpdateFunction } from "nuqs/adapters/testing";
 import { act, fireEvent, renderWithProviders, screen, waitFor } from "@/../tests/test-utils";
@@ -19,6 +25,9 @@ vi.mock("@/lib/toast", () => ({
 }));
 
 const token = "token";
+const ADMIN = { isAdmin: true, canDecideSubmissions: true };
+const REVIEWER = { isAdmin: false, canDecideSubmissions: true };
+const READER = { isAdmin: false, canDecideSubmissions: false };
 
 const pendingSubmission: MCPServer = {
   server_id: "submission-1",
@@ -62,7 +71,7 @@ describe("MCPSubmissionsTab", () => {
   });
 
   it("renders configured submission rules and card compliance checks", async () => {
-    renderWithProviders(<MCPSubmissionsTab accessToken={token} />);
+    renderWithProviders(<MCPSubmissionsTab accessToken={token} userID="admin" access={ADMIN} />);
 
     expect(await screen.findByText("(3 required fields)")).toBeInTheDocument();
     expect(screen.queryByText("no rules set")).not.toBeInTheDocument();
@@ -70,9 +79,44 @@ describe("MCPSubmissionsTab", () => {
     expect(screen.getAllByText("Passes")).toHaveLength(3);
   });
 
+  it("shows a reader the submissions with no way to decide or change the rules", async () => {
+    renderWithProviders(<MCPSubmissionsTab accessToken={token} userID="reviewer" access={READER} />);
+
+    expect(await screen.findByText(submissionSummary.items[0].alias!)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Approve|Reject/ })).not.toBeInTheDocument();
+    expect(screen.queryByText("Submission Rules")).not.toBeInTheDocument();
+    expect(getGeneralSettingsCall).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["Approve", approveMCPServer],
+    ["Reject", rejectMCPServer],
+  ])("lets a reviewer %s someone else's submission", async (decision, request) => {
+    const user = userEvent.setup();
+    const items = [{ ...pendingSubmission, submitted_by: "ann" }];
+    vi.mocked(fetchMCPSubmissions).mockResolvedValue({ ...submissionSummary, items });
+    renderWithProviders(<MCPSubmissionsTab accessToken={token} userID="reviewer" access={REVIEWER} />);
+
+    await user.click(await screen.findByRole("button", { name: decision }));
+    const [, confirm] = await screen.findAllByRole("button", { name: decision });
+    await user.click(confirm);
+
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(request).mock.calls[0].slice(0, 2)).toEqual([token, "submission-1"]);
+  });
+
+  it("gives a reviewer no say over their own submission", async () => {
+    const items = [{ ...pendingSubmission, submitted_by: "reviewer" }];
+    vi.mocked(fetchMCPSubmissions).mockResolvedValue({ ...submissionSummary, items });
+    renderWithProviders(<MCPSubmissionsTab accessToken={token} userID="reviewer" access={REVIEWER} />);
+
+    expect(await screen.findByText(pendingSubmission.alias!)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Approve|Reject/ })).not.toBeInTheDocument();
+  });
+
   it("preloads the rules editor and preserves them when adding a field", async () => {
     const user = userEvent.setup();
-    renderWithProviders(<MCPSubmissionsTab accessToken={token} />);
+    renderWithProviders(<MCPSubmissionsTab accessToken={token} userID="admin" access={ADMIN} />);
 
     await user.click(await screen.findByText("Submission Rules"));
 
@@ -101,7 +145,7 @@ describe("MCPSubmissionsTab", () => {
       Promise.withResolvers<Awaited<ReturnType<typeof getGeneralSettingsCall>>>();
     vi.mocked(getGeneralSettingsCall).mockReturnValue(settingsPromise);
 
-    renderWithProviders(<MCPSubmissionsTab accessToken={token} />);
+    renderWithProviders(<MCPSubmissionsTab accessToken={token} userID="admin" access={ADMIN} />);
     await user.click(screen.getByText("Submission Rules"));
 
     const descriptionCheckbox = screen.getByRole("checkbox", { name: /Description/ });
@@ -135,7 +179,7 @@ describe("MCPSubmissionsTab", () => {
   it("shows no rules when the general settings array is empty", async () => {
     vi.mocked(getGeneralSettingsCall).mockResolvedValue([]);
 
-    renderWithProviders(<MCPSubmissionsTab accessToken={token} />);
+    renderWithProviders(<MCPSubmissionsTab accessToken={token} userID="admin" access={ADMIN} />);
 
     expect(await screen.findByText("no rules set")).toBeInTheDocument();
   });
@@ -161,7 +205,10 @@ const shownSubmissions = () =>
     .filter((name) => name !== null && SUBMISSION_NAMES.includes(name));
 
 const renderAt = (searchParams: string, onUrlUpdate?: OnUrlUpdateFunction) =>
-  renderWithProviders(<MCPSubmissionsTab accessToken={token} />, { searchParams, onUrlUpdate });
+  renderWithProviders(<MCPSubmissionsTab accessToken={token} userID="admin" access={ADMIN} />, {
+    searchParams,
+    onUrlUpdate,
+  });
 
 const filterSummary: MCPSubmissionsSummary = {
   total: 3,

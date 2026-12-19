@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   canChooseAuthType,
+  canDecideSubmission,
   editableGroups,
   EVERY_GROUP,
   groupOfField,
@@ -15,6 +16,8 @@ const NOTHING = {
   canViewLiveConnections: false,
   canReadServers: false,
   canAddServer: false,
+  canReadSubmissions: false,
+  canDecideSubmissions: false,
   canWriteToolsets: false,
 };
 
@@ -30,6 +33,8 @@ describe("mcpPageAccess", () => {
   it.each([
     ["mcp.server.read", "canReadServers"],
     ["mcp.server.create", "canAddServer"],
+    ["mcp.submission.read", "canReadSubmissions"],
+    ["mcp.submission.decide", "canDecideSubmissions"],
     ["mcp.toolset.write", "canWriteToolsets"],
   ])("lets %s open only %s", (permission, action) => {
     expect(mcpPageAccess("Internal User", [permission])).toEqual({ ...NOTHING, [action]: true });
@@ -79,6 +84,27 @@ describe("canChooseAuthType", () => {
 
   it("leaves the other sign-in types to a role", () => {
     expect(canChooseAuthType("bearer_token", new Set(["connection"]))).toBe(true);
+  });
+});
+
+describe("canDecideSubmission", () => {
+  const reviewer = { isAdmin: false, canDecideSubmissions: true };
+  const pending = { approval_status: "pending_review", submitted_by: "ann" } as const;
+
+  it.each([
+    ["someone else's pending server", pending, true],
+    ["their own", { ...pending, submitted_by: "bob" }, false],
+    ["one with no known submitter", { ...pending, submitted_by: null }, false],
+    ["an active one", { ...pending, approval_status: "active" as const }, false],
+    ["a rejected one", { ...pending, approval_status: "rejected" as const }, false],
+  ])("answers a reviewer about %s", (_, server, expected) => {
+    expect(canDecideSubmission(server, reviewer, "bob")).toBe(expected);
+  });
+
+  it("leaves a proxy admin every decision and a reader none", () => {
+    const own = { approval_status: "active", submitted_by: "bob" } as const;
+    expect(canDecideSubmission(own, { isAdmin: true, canDecideSubmissions: true }, "bob")).toBe(true);
+    expect(canDecideSubmission(pending, { isAdmin: false, canDecideSubmissions: false }, "bob")).toBe(false);
   });
 });
 
