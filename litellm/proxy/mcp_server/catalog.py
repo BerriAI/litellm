@@ -8,7 +8,7 @@ import hashlib
 import json
 import time
 from collections import UserDict
-from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Mapping, MutableMapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Iterator, Mapping, MutableMapping, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -18,12 +18,13 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Generic, ParamSpec, Protocol, TypeAlias, TypeVar, cast
 
 from mcp.shared.exceptions import MCPError
-from mcp.types import CacheableResult
+from mcp.types import CacheableResult, ListToolsResult
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 from typing_extensions import Self
 
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.proxy._types import MCPToolPageSizes
 from litellm.proxy.mcp_server.artifact_tools import BuiltinArtifactsServer
 from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
 from litellm.proxy.mcp_server.lens import BuiltinLensServer
@@ -31,7 +32,7 @@ from litellm.proxy.mcp_server.policy_freshness import validated_listing
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
 
 if TYPE_CHECKING:
-    from mcp.types import ListToolsResult, PaginatedRequestParams, PaginatedResult
+    from mcp.types import PaginatedRequestParams, PaginatedResult
 
     from litellm.proxy.mcp_server.contracts import CatalogListRequest, CatalogListResult, OperationContext
     from litellm.proxy.mcp_server.db import OAuthCredentialPayload
@@ -44,6 +45,7 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 _Page = TypeVar("_Page", bound="PaginatedResult")
 _JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
+_TOOL_PAGE_SIZES: Final = TypeAdapter(MCPToolPageSizes)
 _OUTCOME_VALUES: Final[TypeAdapter[dict[str, JsonValue]]] = TypeAdapter(dict[str, JsonValue])
 
 
@@ -669,6 +671,51 @@ def _page_has_failure(result: PaginatedResult, outcomes_key: str) -> bool:
     return any(isinstance(value, dict) and value.get("tag") != "ok" for value in outcomes.values())
 
 
+async def _tool_page_size(context: OperationContext) -> int | None:
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+    from litellm.proxy.proxy_server import general_settings_view
+    from litellm.types.proxy.auth.user_api_key_auth import user_api_key_has_admin_view
+
+    configured: Final = general_settings_view().get("mcp_tools_page_size_by_group")
+    if not isinstance(configured, Mapping) or not configured:
+        return None
+    caller: Final = context.user_api_key_auth
+    if caller is None or user_api_key_has_admin_view(caller):
+        return None
+    key: Final = await MCPRequestHandler.key_object_permission_hydrated(caller)
+    team: Final = await MCPRequestHandler.team_object_permission(caller)
+    key_groups: Final = frozenset(key.mcp_access_groups or ()) if key else frozenset[str]()
+    team_groups: Final = frozenset(team.mcp_access_groups or ()) if team else frozenset[str]()
+    groups: Final = key_groups & team_groups if key_groups and team_groups else key_groups or team_groups
+    sizes: Final = _TOOL_PAGE_SIZES.validate_python(configured)
+    return max(sizes[group] for group in groups) if groups and groups.issubset(sizes) else None
+
+
+def _limit_tool_pages(
+    positions: tuple[_UpstreamPosition, ...],
+    results: Sequence[tuple[_UpstreamPosition, _Page | None]],
+    limit: int,
+) -> Iterator[tuple[_UpstreamPosition, _Page | None]]:
+    remaining = limit  # rebind-ok: each upstream page consumes the shared response limit
+    for previous, (following, page) in zip(positions, results, strict=True):
+        if not isinstance(page, ListToolsResult) or following.failed:
+            yield following, page
+            continue
+        available = sorted(
+            (tool for tool in page.tools if previous.after_tool is None or tool.name > previous.after_tool),
+            key=lambda tool: tool.name,
+        )
+        selected = available[:remaining]
+        if len(selected) == len(available):
+            resume = following
+        elif selected:
+            resume = previous.model_copy(update={"after_tool": selected[-1].name})
+        else:
+            resume = previous
+        yield resume, page.model_copy(update={"tools": selected})
+        remaining -= len(selected)
+
+
 async def paginate_catalog(
     *,
     method: str,
@@ -678,6 +725,7 @@ async def paginate_catalog(
     server_ids: tuple[str, ...],
     fetch: Callable[[str, str | None], Awaitable[_Page]],
     now: int,
+    tool_page_size: int | None = None,
 ) -> tuple[tuple[_Page, ...], str | None, Mapping[str, JsonValue]]:
     from mcp.shared.exceptions import MCPError
     from mcp.types import INVALID_PARAMS
@@ -757,13 +805,16 @@ async def paginate_catalog(
     started: Final = time.monotonic()
     tasks: Final = tuple(asyncio.create_task(advance(position)) for position in state.positions)
     try:
-        results: Final = await asyncio.gather(*tasks)
+        fetched: Final = await asyncio.gather(*tasks)
     finally:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
     elapsed: Final = time.monotonic() - started
+    results: Final = (
+        fetched if tool_page_size is None else tuple(_limit_tool_pages(state.positions, fetched, tool_page_size))
+    )
     pages: Final = tuple(
         age_freshness(result, elapsed) if isinstance(result, CacheableResult) else result
         for _, result in results
@@ -791,7 +842,7 @@ async def paginate_catalog(
     next_cursor: str | None = None
     if any(not position.complete for position in following_state.positions):
         sealed: Final = seal_state(
-            _JSON_VALUE.validate_json(following_state.model_dump_json()),
+            _JSON_VALUE.validate_json(following_state.model_dump_json(exclude_none=True)),
             purpose=purpose,
             expires_at=following_state.expires_at,
             now=now,
@@ -810,19 +861,19 @@ async def list_tools_page(
     server_ids: tuple[str, ...],
     fetch: Callable[[str, str | None], Awaitable[ListToolsResult]],
     now: int,
+    page_size: int | None = None,
 ) -> ListToolsResult:
-    from mcp.types import ListToolsResult
-
     from litellm.proxy.mcp_server.faults.list_outcomes import SERVER_OUTCOMES_META_KEY
 
     pages, next_cursor, outcomes = await paginate_catalog(
         method="tools/list",
         cursor=cursor,
-        caller_scope=caller_scope,
+        caller_scope=caller_scope if page_size is None else f"{caller_scope}:limit={page_size}",
         snapshot=snapshot,
         server_ids=server_ids,
         fetch=fetch,
         now=now,
+        tool_page_size=page_size,
     )
     return ListToolsResult(
         tools=list(chain.from_iterable(page.tools for page in pages)),
@@ -839,6 +890,7 @@ class _UpstreamPosition(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
 
     server_id: str
+    after_tool: str | None = None
     cursor: str | None = None
     complete: bool = False
     failed: bool = False
@@ -1177,6 +1229,7 @@ async def aggregate_gateway_tools(
             server_ids=tuple(servers),
             fetch=fetch,
             now=int(time.time()),
+            page_size=await _tool_page_size(context),
         )
         if params.cursor is None and servers and len(rejections) == len(servers):
             raise rejections[0]
