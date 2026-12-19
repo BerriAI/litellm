@@ -81,6 +81,7 @@ from litellm.constants import (
 )
 from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
 from litellm.cost.shared.model_resolution import base_model_for_pricing
+from litellm.cost.shared.ptu import is_covered_by_ptu
 from litellm.cost.shared.response_usage import served_service_tier
 from litellm.decisions.call import log_caller_request
 from litellm.integrations.otel.runtime import background_job_span, seed_request_identity
@@ -275,6 +276,7 @@ from litellm.proxy.common_utils.config_sync_pubsub import publish_config_param_c
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_settings
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db import tool_registry_writer
+from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.db.create_views import (
     create_missing_views,
     create_view_tolerating_race,
@@ -1540,7 +1542,11 @@ def _current_failure_usage_to_lift(
     if not provider_billed:
         return estimated_usage, 0.0
     return estimated_usage, _estimated_input_cost(
-        model_call_details, estimated_usage.prompt_tokens, deployment_id=deployment_id, base_model=base_model
+        model_call_details,
+        estimated_usage.prompt_tokens,
+        deployment_id=deployment_id,
+        base_model=base_model,
+        response_headers=model_call_details.get("response_headers"),
     )
 
 
@@ -1857,10 +1863,13 @@ def _estimated_input_cost(
     prompt_tokens: int,
     deployment_id: str | None,
     base_model: str | None,
+    response_headers: object = None,
 ) -> float:
     """A rerank model the provider prices per query bills the one query sent, the way the success path
     bills one search unit per query; every other estimate is priced per token, at the routed deployment's
     model or, when the cost map cannot price that, at the logged model."""
+    if _failed_attempt_is_covered_by_ptu(deployment_id, response_headers):
+        return 0.0
     priced_base_model: Final = base_model_for_pricing(base_model)
     pricing_details: Final = _routed_deployment_pricing_details(model_call_details, deployment_id)
     query_rate: Final = (
@@ -1875,6 +1884,21 @@ def _estimated_input_cost(
         for details in (pricing_details, model_call_details)
     )
     return next((cost for cost in token_costs if cost is not None), 0.0)
+
+
+def _failed_attempt_is_covered_by_ptu(deployment_id: str | None, response_headers: object) -> bool:
+    from litellm.proxy.proxy_server import llm_router
+
+    deployment: Final = (
+        llm_router.registry().deployment_dict(deployment_id) if llm_router is not None and deployment_id else None
+    )
+    if deployment is None:
+        return False
+    return is_covered_by_ptu(
+        _as_str_mapping(deployment.get("model_info")),
+        response_headers if isinstance(response_headers, Mapping) else None,
+        None,
+    )
 
 
 def _routed_deployment_pricing_details(
@@ -5359,7 +5383,13 @@ class ProxyLogging:
         )
 
         # Remove before callbacks iterate — not serialisable
-        request_data.pop("litellm_logging_obj", None)
+        from litellm.proxy.litellm_pre_call_utils import carry_custom_guardrail_billing_provenance
+
+        popped_logging_obj: Final[object] = request_data.pop("litellm_logging_obj", None)
+        carry_custom_guardrail_billing_provenance(
+            cast("dict[str, object]", request_data),  # cast-ok: untyped hook input dict
+            popped_logging_obj,
+        )
 
         charged_costs_to_alert: Final = (
             _charged_failure_costs(_REQUEST_FIELDS.validate_python(request_data), original_exception, user_api_key_dict)
@@ -10463,7 +10493,9 @@ class ProxyUpdateSpend:
                     else:
                         for j in range(0, len(rows_to_write), BATCH_SIZE):
                             batch = rows_to_write[j : j + BATCH_SIZE]
-                            batch_with_dates = [prisma_client.jsonify_object({**entry}) for entry in batch]
+                            batch_with_dates = [
+                                prisma_client.jsonify_object(conform_spend_log_columns(entry)) for entry in batch
+                            ]
                             isolation_budget = MAX_SPEND_LOG_ISOLATION_FAILURES_PER_BATCH
                             for statement_rows in spend_log_write_batches(
                                 batch_with_dates,
@@ -12195,6 +12227,28 @@ def _group_token_limit(candidate_sets: tuple[tuple[ModelInfo, ...], ...], field:
     return max(limits) if limits else None
 
 
+def _declared_endpoints(info: Mapping[str, object] | None) -> tuple[str, ...] | None:
+    endpoints: Final = None if info is None else info.get("supported_endpoints")
+    if not isinstance(endpoints, (list, tuple)):
+        return None
+    return tuple(
+        endpoint
+        for endpoint in cast("Sequence[object]", endpoints)  # cast-ok: isinstance leaves the item type unknown
+        if isinstance(endpoint, str)
+    )
+
+
+def _shared_supported_endpoints(infos: Iterable[Mapping[str, object] | None]) -> tuple[str, ...]:
+    """The endpoints every info that declares `supported_endpoints` agrees on, in the
+    first declaration's order, so a listed name never advertises an endpoint that one
+    of its deployments would reject.
+    """
+    declared: Final = tuple(endpoints for endpoints in map(_declared_endpoints, infos) if endpoints is not None)
+    if not declared:
+        return ()
+    return tuple(endpoint for endpoint in declared[0] if all(endpoint in other for other in declared[1:]))
+
+
 def create_model_info_response(
     model_id: str,
     provider: str,
@@ -12280,8 +12334,20 @@ def create_model_info_response(
     if max_output_tokens is not None:
         base["max_output_tokens"] = max_output_tokens
 
+    routable_infos: Final = (
+        llm_router.registry().group(lookup_model, field="deployment_model_info", team_id=team_id)
+        if llm_router is not None
+        else ()
+    )
+    supported_endpoints: Final = _shared_supported_endpoints(
+        routable_infos if routable_infos else tuple(candidates[0] for candidates in candidate_sets if candidates)
+    )
+    listed: Final[ModelInfoResponse] = (
+        {**base, "supported_endpoints": supported_endpoints} if supported_endpoints else base
+    )
+
     if not include_metadata:
-        return base
+        return listed
 
     effective_fallback_type: Final = fallback_type if fallback_type is not None else "general"
 
@@ -12297,7 +12363,7 @@ def create_model_info_response(
         llm_router=llm_router,
         fallback_type=effective_fallback_type,
     )
-    return {**base, "metadata": {"fallbacks": fallbacks}}
+    return {**listed, "metadata": {"fallbacks": fallbacks}}
 
 
 def validate_model_access(
