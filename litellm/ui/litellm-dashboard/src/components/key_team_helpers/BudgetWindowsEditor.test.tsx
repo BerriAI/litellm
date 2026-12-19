@@ -32,9 +32,15 @@ describe("BudgetWindowsEditor", () => {
     expect(onChange).toHaveBeenCalledWith([{ budget_duration: "24h", max_budget: null }]);
   });
 
-  it("tells the user a weekly window resets on Monday, the day the proxy resets a 7d budget", () => {
-    renderWithProviders(<BudgetWindowsEditor value={[{ budget_duration: "7d", max_budget: 5 }]} onChange={vi.fn()} />);
+  it.each([
+    ["24h", "Resets daily in the proxy's time zone"],
+    ["7d", "Resets every Monday in the proxy's time zone"],
+    ["30d", "Resets on the 1st of every month in the proxy's time zone"],
+  ])("describes the %s reset without assuming a UTC proxy", (duration, hint) => {
+    renderWithProviders(
+      <BudgetWindowsEditor value={[{ budget_duration: duration, max_budget: 5 }]} onChange={vi.fn()} />,
+    );
 
-    expect(screen.getByText(/Resets every Monday at midnight UTC/)).toBeInTheDocument();
+    expect(screen.getByText(`↻ ${hint}`)).toBeInTheDocument();
   });
 });
