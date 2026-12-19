@@ -16644,6 +16644,7 @@
         "remove": "移除",
         "noDeployments": "无",
         "notTracked": "未跟踪固定成本",
+        "feeNotSet": "尚未为 {{provider}} 订阅账号 {{accountId}} 设置月费，因此未跟踪其固定成本",
         "noPeriodsInRange": "范围内无",
         "title": "订阅固定成本",
         "loadFailed": "无法加载此时间范围内的订阅账号。",
