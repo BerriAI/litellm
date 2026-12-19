@@ -149,14 +149,16 @@ def _keeping_unbalanceable_deployments(router_config: Mapping[str, object]) -> M
     """``router_config``, built the way the proxy builds its own router when a deployment in it has a
     negative, infinite or NaN ``weight``, ``rpm`` or ``tpm``: the deployment is kept with a warning
     and simple-shuffle counts the value as 0, so the request is served instead of failing."""
-    if not any(
-        invalid_routing_metrics(params)
-        for deployment in map(as_str_mapping, as_object_list(router_config.get("model_list")) or ())
-        if deployment is not None
-        for params in (deployment, as_str_mapping(deployment.get("litellm_params")) or {})
-    ):
+    deployments: Final = as_object_list(router_config.get("model_list")) or ()
+    if not any(map(_has_unbalanceable_metric, deployments)):
         return router_config
     return {**router_config, "ignore_invalid_deployments": True}
+
+
+def _has_unbalanceable_metric(deployment: object) -> bool:
+    stored: Final = as_str_mapping(deployment) or {}
+    litellm_params: Final = as_str_mapping(stored.get("litellm_params")) or {}
+    return bool(invalid_routing_metrics(stored) or invalid_routing_metrics(litellm_params))
 
 
 def _router_init_config(router_config: Mapping[str, object]) -> Mapping[str, object]:
