@@ -1,4 +1,5 @@
 from base64 import b64encode
+from datetime import datetime, timezone
 from typing import Final
 from urllib.parse import quote
 
@@ -17,6 +18,7 @@ from litellm.proxy.mcp_server.role_view import (
     hide_upstream_details,
     host_only,
     server_for_role,
+    shared_credential_version,
     union_of_views,
 )
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -177,3 +179,25 @@ def test_the_running_servers_own_credentials_are_hidden_too() -> None:
         server_id="server", name="srv", transport="http", url="https://mcp.example.com", authentication_token="zq-live"
     )
     assert hide_upstream_details("key zq-live was refused", running) == f"key {HIDDEN} was refused"
+
+
+@pytest.mark.parametrize(
+    "fields, shared",
+    [
+        ({}, True),
+        ({"auth_type": "bearer_token", "authentication_token": "zq-live"}, True),
+        ({"env_vars": [{"name": "REGION", "value": "eu", "scope": "global"}]}, True),
+        ({"auth_type": "api_key", "is_byok": True}, False),
+        ({"auth_type": "oauth2"}, False),
+        ({"auth_type": "true_passthrough"}, False),
+        ({"extra_headers": ["X-User-Token"]}, False),
+        ({"auth_type": "bearer_token", "auth_profile_id": "finance"}, False),
+        ({"updated_at": None}, False),
+        ({"env_vars": [{"name": "TOKEN", "value": "", "scope": "user"}]}, False),
+    ],
+    ids=str,
+)
+def test_which_servers_never_see_a_callers_own_credential(fields: dict[str, object], shared: bool) -> None:
+    saved: Final = datetime(2026, 3, 1, tzinfo=timezone.utc)
+    given: Final = {"server_id": "server", "name": "srv", "transport": "http", "updated_at": saved, **fields}
+    assert shared_credential_version(MCPServer.model_validate(given)) == (saved.isoformat() if shared else None)

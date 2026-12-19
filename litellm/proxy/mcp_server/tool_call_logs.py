@@ -8,7 +8,9 @@ from typing import Annotated, Final, Literal, Protocol
 from fastapi import HTTPException, status
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
 
+from litellm.proxy.mcp_server.role_view import hide_upstream_details, shared_credential_version
 from litellm.proxy.spend_tracking.session_page import MCP_CALL_TYPES_SQL
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 _LONGEST_RANGE: Final = timedelta(days=31)
 _CALL: Final = "metadata->'mcp_tool_call_metadata'"
@@ -20,7 +22,8 @@ _PAGE: Final = f"""
 SELECT request_id, "startTime" AS started_at, "endTime" AS ended_at, call_type, "user" AS user_id, team_id,
        COALESCE(status, 'success') AS status,
        {_CALL}->>'name' AS tool, {_CALL}->>'mcp_server_name' AS server_name, {_CALL}->>'mcp_server_id' AS server_id,
-       {_ERROR}->>'error_code' AS error_code
+       {_ERROR}->>'error_code' AS error_code, {_ERROR}->>'error_message' AS error_message,
+       {_CALL}->>'mcp_shared_credential_version' AS credential_version
 FROM "LiteLLM_SpendLogs"
 WHERE call_type IN {MCP_CALL_TYPES_SQL}
   AND "startTime" >= ($1{_UTC}) AND "startTime" <= ($2{_UTC})
@@ -49,7 +52,7 @@ class ToolCallFilters(BaseModel):
     cursor: Annotated[str | None, Field(description="next_cursor of the previous page")] = None
 
 
-class _StoredCall(BaseModel):
+class _Call(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     request_id: str
@@ -63,10 +66,17 @@ class _StoredCall(BaseModel):
     server_name: str | None
     server_id: str | None
     error_code: str | None
+    error_message: str | None
 
 
-class ToolCall(_StoredCall):
+class _StoredCall(_Call):
+    credential_version: str | None
+
+
+class ToolCall(_Call):
     """One MCP call as a role shows it."""
+
+    error_hidden: Annotated[bool, Field(description="The call has an error text that a role may not see")]
 
 
 class ToolCallPage(BaseModel):
@@ -78,6 +88,10 @@ class ToolCallPage(BaseModel):
 
 class ReadRows(Protocol):
     async def __call__(self, query: str, /, *args: object) -> Sequence[Mapping[str, object]]: ...
+
+
+class FindServer(Protocol):
+    def __call__(self, server_id: str) -> MCPServer | None: ...
 
 
 _ROWS: Final = TypeAdapter(tuple[_StoredCall, ...])
@@ -111,7 +125,23 @@ def _position(cursor: str | None) -> _Position:
     return _Position(moment.isoformat(), request_id)
 
 
-async def read_tool_calls(filters: ToolCallFilters, read_rows: ReadRows) -> ToolCallPage:
+def _error_shown(call: _StoredCall, find_server: FindServer) -> str | None:
+    """Only a server's current secrets can be cleaned out, so text shows only for a call that sent no others."""
+    running: Final = find_server(call.server_id) if call.server_id else None
+    if running is None or not call.credential_version:
+        return None
+    if call.credential_version != shared_credential_version(running):
+        return None
+    return hide_upstream_details(call.error_message, running)
+
+
+def _as_shown(call: _StoredCall, error: str | None) -> ToolCall:
+    return ToolCall.model_validate(
+        {**call.model_dump(), "error_message": error, "error_hidden": error is None and bool(call.error_message)}
+    )
+
+
+async def read_tool_calls(filters: ToolCallFilters, read_rows: ReadRows, find_server: FindServer) -> ToolCallPage:
     if not timedelta(0) <= filters.end_date - filters.start_date <= _LONGEST_RANGE:
         raise _bad_request(f"end_date must be at most {_LONGEST_RANGE.days} days after start_date.")
     position: Final = _position(filters.cursor)
@@ -132,6 +162,6 @@ async def read_tool_calls(filters: ToolCallFilters, read_rows: ReadRows) -> Tool
     )
     page: Final = rows[: filters.page_size]
     return ToolCallPage(
-        calls=tuple(ToolCall.model_validate(call.model_dump()) for call in page),
+        calls=tuple(_as_shown(call, _error_shown(call, find_server)) for call in page),
         next_cursor=f"{_utc(page[-1].started_at).isoformat()}|{page[-1].request_id}" if len(rows) > len(page) else None,
     )

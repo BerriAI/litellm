@@ -2067,6 +2067,7 @@ if MCP_AVAILABLE:
         return await read_tool_calls(
             filters,
             partial(query_raw_within_statement_timeout, prisma_client),
+            global_mcp_server_manager.get_mcp_server_by_id,
         )
 
     @router.get(

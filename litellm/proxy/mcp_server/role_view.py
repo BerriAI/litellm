@@ -9,11 +9,24 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 from pydantic import BaseModel
 
-from litellm.models.mcp_server import LiteLLM_MCPServerTable
+from litellm.models.mcp_server import LiteLLM_MCPServerTable, MCPEnvVarScope
 from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.management.roles.untyped import is_list, is_mapping
+from litellm.types.mcp import MCPAuth
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 HIDDEN: Final = "[hidden]"
+_SHARED_AUTH: Final = frozenset(
+    {
+        None,
+        MCPAuth.none,
+        MCPAuth.api_key,
+        MCPAuth.bearer_token,
+        MCPAuth.basic,
+        MCPAuth.authorization,
+        MCPAuth.token,
+    }
+)
 _MIN_SECRET_LENGTH: Final = 4
 _ADDRESS: Final = re.compile(r"(?:http|ws)s?://[^\s\"'<>\\]+|\b(?:\d{1,3}\.){3}\d{1,3}\b", re.IGNORECASE)
 
@@ -186,6 +199,18 @@ def _stored_secrets(server: BaseModel) -> frozenset[str]:
     # An error may quote the key of a "Bearer <key>" header alone, so each word counts too.
     parts: Final = chain.from_iterable((value, *value.split()) for value in chain(addresses, values))
     return frozenset(part for part in parts if len(part) >= _MIN_SECRET_LENGTH)
+
+
+def shared_credential_version(server: MCPServer) -> str | None:
+    """When the one credential every caller reaches this server with was last saved. None if callers use their own."""
+    shared: Final = (
+        server.auth_type in _SHARED_AUTH
+        and not server.uses_auth_profile
+        and not server.is_byok
+        and not server.extra_headers
+        and all(variable.get("scope") != MCPEnvVarScope.user.value for variable in server.env_vars or ())
+    )
+    return server.updated_at.isoformat() if shared and server.updated_at else None
 
 
 def hide_upstream_details(text: str | None, server: BaseModel) -> str | None:

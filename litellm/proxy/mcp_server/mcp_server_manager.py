@@ -192,6 +192,7 @@ from litellm.proxy.mcp_server.result_conversion import (
     is_url_elicitation_required,
     to_gateway_tool,
 )
+from litellm.proxy.mcp_server.role_view import shared_credential_version
 from litellm.proxy.mcp_server.sampling_handler import (
     MCP_SAMPLING_AVAILABLE,
 )
@@ -7415,6 +7416,7 @@ class MCPServerManager:
         allow_input_required: bool = False,
         input_responses: InputResponses | None = None,
         request_state: str | None = None,
+        litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
     ) -> CallToolResult | InputRequiredResult:
         """
         Call a regular MCP tool using the MCP client.
@@ -7539,6 +7541,19 @@ class MCPServerManager:
             extra_headers = None
 
         stdio_env: Final = self.build_stdio_env(mcp_server, raw_headers)
+
+        sent_only_its_own: Final = (
+            not server_auth_header
+            and (extra_headers or {}) == (resolved_static_headers or {})
+            and stdio_env == self.build_stdio_env(mcp_server)
+            and get_client_meta_for_upstream(mcp_server) is None
+        )
+        logged: Final = litellm_logging_obj.model_call_details if litellm_logging_obj else {}
+        if "mcp_tool_call_metadata" in logged:
+            logged["mcp_tool_call_metadata"] = {
+                **logged["mcp_tool_call_metadata"],
+                "mcp_shared_credential_version": shared_credential_version(mcp_server) if sent_only_its_own else None,
+            }
 
         client: Final = await self.create_mcp_client(
             server=mcp_server,
@@ -8153,6 +8168,7 @@ class MCPServerManager:
                 allow_input_required=wire_compat is WireCompat.MODERN,
                 input_responses=input_responses,
                 request_state=request_state,
+                litellm_logging_obj=litellm_logging_obj,
             )
 
         return await self._gather_openapi_tool_tasks(tasks, proxy_logging_obj)

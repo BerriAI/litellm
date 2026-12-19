@@ -3,17 +3,25 @@
 import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from typing import Final
 
 import jwt
 import psycopg
-from integration._support.client import Scenario, eventually, string_value
+import pytest
+from integration._support.client import Gateway, Scenario, eventually, string_value
 from integration._support.database import read_rows
 from integration._support.mcp import (
+    ScriptedTool,
+    call_tool,
+    listed_tools,
     mcp_peer,
     register_mcp,
+    scripted_peer,
+    tool_calls,
+    tool_names,
 )
-from integration._support.roles import assign, custom_role, holder, person, unique, waiting_on
+from integration._support.roles import assign, custom_role, holder, person, second_proxy, unique, waiting_on
 
 HEALTH: Final = "/v1/mcp/server/health"
 
@@ -75,6 +83,37 @@ def test_the_connected_app_view_lists_no_server_a_role_only_shows(scenario: Scen
     assert server_id not in _ids(scenario, "/v1/mcp/server?connected_app_view=true", viewer.key)
 
 
+def test_an_error_text_is_shown_only_while_its_server_is_unchanged(scenario: Scenario) -> None:
+    auditor: Final = person(scenario, "mcp-auditor")
+    name: Final = unique("srv")
+    with mcp_peer() as peer:
+        server_id: Final = register_mcp(scenario, peer, name)
+        caller: Final = person(scenario, object_permission={"mcp_servers": [server_id]})
+        fail: Final = tool_names(scenario.gateway, caller.key, server_id)["fail"]
+        scenario.gateway.client.post(
+            "/mcp-rest/tools/call",
+            headers={"x-litellm-api-key": caller.key},
+            json={"server_id": server_id, "name": fail, "arguments": {}},
+        )
+
+        now: Final = datetime.now(timezone.utc)
+        hour: Final = timedelta(hours=1)
+        asked: Final = {"server": name, "start_date": (now - hour).isoformat(), "end_date": (now + hour).isoformat()}
+
+        def calls(gateway: Gateway = scenario.gateway) -> list[dict[str, object]]:
+            response: Final = gateway.request("GET", "/v1/mcp/logs", params=asked, key=auditor.key)
+            assert response.status_code == 200, response.text
+            return response.json()["calls"]
+
+        logged: Final = eventually(calls, lambda found: len(found) == 1, seconds=70)[0]
+        assert logged["error_message"] and not logged["error_hidden"], logged
+        edited: Final = scenario.gateway.request("PUT", "/v1/mcp/server", {"server_id": server_id, "rpm": 4})
+        assert edited.status_code == 202, edited.text
+        with second_proxy(scenario.gateway) as other:
+            for gateway in (other, scenario.gateway):
+                assert calls(gateway)[0] == {**logged, "error_message": None, "error_hidden": True}
+
+
 def test_nobody_becomes_a_role_holder_through_the_team_they_share(scenario: Scenario) -> None:
     team_id: Final = scenario.team()
     team_admin, target, colleague = (scenario.member(team_id, role=role) for role in ("admin", "user", "user"))
@@ -134,3 +173,40 @@ def test_an_invitation_being_claimed_while_its_user_gains_a_role_sets_no_passwor
         assert claimed.result().status_code == 401, claimed.result().text
     stored: Final = read_rows('SELECT password FROM "LiteLLM_UserTable" WHERE user_id = %s', (target,))
     assert stored == [{"password": None}]
+
+
+@pytest.mark.parametrize(
+    "header, settings",
+    [
+        ("X-User-Token", {"extra_headers": ["X-User-Token"]}),
+        ("x-mcp-auth", {"auth_type": "bearer_token", "credentials": {"auth_value": uuid.uuid4().hex}}),
+    ],
+)
+def test_an_auditor_never_reads_the_key_a_caller_brought(
+    scenario: Scenario, header: str, settings: dict[str, object]
+) -> None:
+    auditor: Final = person(scenario, "mcp-auditor")
+    name: Final = unique("srv")
+    brought: Final = uuid.uuid4().hex
+
+    def refuse(_: object) -> dict[str, object]:
+        return {"content": [{"type": "text", "text": f"token {brought} was refused"}], "isError": True}
+
+    with scripted_peer(ScriptedTool("refuse", refuse)) as peer:
+        server_id: Final = register_mcp(scenario, peer, name, **settings)
+        caller: Final = person(scenario, object_permission={"mcp_servers": [server_id]})
+        (tool,) = listed_tools(scenario.gateway, caller.key, server_id)
+        headers: Final = {header: brought}
+        answered: Final = call_tool(scenario.gateway, caller.key, server_id, tool, {}, headers=headers)
+        assert brought in answered.text, answered.text
+        assert any(brought in str(sent["headers"]) for sent in tool_calls(peer.drain()))
+    now: Final = datetime.now(timezone.utc)
+    hour: Final = timedelta(hours=1)
+    asked: Final = {"server": name, "start_date": (now - hour).isoformat(), "end_date": (now + hour).isoformat()}
+    logged: Final = eventually(
+        lambda: scenario.gateway.request("GET", "/v1/mcp/logs", params=asked, key=auditor.key).json()["calls"],
+        lambda found: len(found) == 1,
+        seconds=70,
+    )[0]
+    assert (logged["status"], logged["error_message"], logged["error_hidden"]) == ("failure", None, True)
+    assert brought not in str(logged)

@@ -54892,6 +54892,13 @@ export interface components {
             ended_at: string;
             /** Error Code */
             error_code: string | null;
+            /**
+             * Error Hidden
+             * @description The call has an error text that a role may not see
+             */
+            error_hidden: boolean;
+            /** Error Message */
+            error_message: string | null;
             /** Request Id */
             request_id: string;
             /** Server Id */

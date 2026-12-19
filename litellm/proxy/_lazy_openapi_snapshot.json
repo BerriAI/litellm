@@ -48477,6 +48477,22 @@
               ],
               "title": "Error Code"
             },
+            "error_hidden": {
+              "description": "The call has an error text that a role may not see",
+              "title": "Error Hidden",
+              "type": "boolean"
+            },
+            "error_message": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Error Message"
+            },
             "request_id": {
               "title": "Request Id",
               "type": "string"
@@ -48557,7 +48573,9 @@
             "tool",
             "server_name",
             "server_id",
-            "error_code"
+            "error_code",
+            "error_message",
+            "error_hidden"
           ],
           "title": "ToolCall",
           "type": "object"

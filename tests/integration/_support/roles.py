@@ -1,8 +1,12 @@
+import os
 import uuid
-from dataclasses import dataclass
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from typing import Final
 from urllib.parse import quote
 
+import httpx
 from integration._support.client import Gateway, Scenario, string_value
 from integration._support.database import read_rows
 
@@ -57,3 +61,10 @@ def person(scenario: Scenario, *role_ids: str, user_role: str = "internal_user",
 
 def holder(scenario: Scenario, *permissions: str, user_role: str = "internal_user") -> Person:
     return person(scenario, custom_role(scenario, *permissions), user_role=user_role)
+
+
+@contextmanager
+def second_proxy(gateway: Gateway) -> Iterator[Gateway]:
+    """Another proxy on the same database and Redis."""
+    with httpx.Client(base_url=os.environ["INTEGRATION_PEER_URL"], timeout=15, trust_env=False) as client:
+        yield replace(gateway, client=client)

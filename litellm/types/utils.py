@@ -3263,6 +3263,12 @@ class StandardLoggingMCPToolCall(TypedDict, total=False):
     Id of the MCP server that the tool call was made to. Unlike the name, it never changes
     """
 
+    mcp_shared_credential_version: ReadOnly[str | None]
+    """
+    When the credential the MCP server was sent was last saved. None when it was sent anything of the caller's
+    but the arguments, so its error could repeat a credential of theirs. Absent when the call never got that far
+    """
+
     mcp_server_logo_url: str | None
     """
     Optional logo URL of the MCP server that the tool call was made to
