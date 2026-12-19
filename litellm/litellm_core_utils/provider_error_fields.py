@@ -18,7 +18,13 @@ _OPENAI_ERROR_OBJECT_FIELDS: Final = frozenset(
     {"object", "message", "type", "param", "code", "provider_specific_fields"}
 )
 PROMPT_BEARING_PROVIDER_ERROR_KEYS: Final = frozenset(
-    {"input", "messages", "prompt", "input_value", "contents", "system", "instructions", "content"}
+    {"input", "messages", "prompt", "input_value", "contents", "system", "instructions", "content", "flagged_input"}
+)
+_JSON_STYLES: Final = (
+    ((",", ":"), False),
+    ((", ", ": "), False),
+    ((",", ":"), True),
+    ((", ", ": "), True),
 )
 
 
@@ -68,7 +74,21 @@ def _redact_json_prompt_string(value: str) -> str:
         _OBJECT_MAPPING.validate_python(parsed) if isinstance(parsed, Mapping) else _OBJECT_LIST.validate_python(parsed)
     )
     redacted: Final = redact_prompt_fields_from_provider_error(typed_parsed)
-    return json.dumps(redacted, default=str) if redacted != typed_parsed else value
+    if redacted == typed_parsed:
+        return value
+    separators, ensure_ascii = next(
+        (
+            style
+            for style in _JSON_STYLES
+            if json.dumps(typed_parsed, separators=style[0], ensure_ascii=style[1]) == stripped
+        ),
+        ((", ", ": "), False),
+    )
+    return json.dumps(redacted, separators=separators, ensure_ascii=ensure_ascii, default=str)
+
+
+def redact_prompt_fields_from_provider_mapping(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return _ERROR_BODY.validate_python(redact_prompt_fields_from_provider_error(fields))
 
 
 def redact_prompt_fields_from_provider_error(
@@ -80,9 +100,7 @@ def redact_prompt_fields_from_provider_error(
         {} if isinstance(fields, Mapping) else []
     )
     initial: Final[object] = (
-        _OBJECT_MAPPING.validate_python(fields)
-        if isinstance(fields, Mapping)
-        else _OBJECT_LIST.validate_python(fields)
+        _OBJECT_MAPPING.validate_python(fields) if isinstance(fields, Mapping) else _OBJECT_LIST.validate_python(fields)
     )
     stack: Final[list[tuple[object, dict[object, object] | list[object]]]] = [  # mutable-ok: explicit DFS work stack
         (initial, root)

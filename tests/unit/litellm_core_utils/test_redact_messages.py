@@ -2869,3 +2869,52 @@ def test_redact_standard_logging_payload_redacts_error_provider_specific_fields(
     assert "encoded prompt" not in str(provider_fields["request"])
     assert json.loads(str(provider_fields["request"]))["messages"] == "REDACTED_BY_LITELM"
 
+
+
+def _failure_payload_with_provider_fields(provider_fields: dict[str, object]) -> dict[str, object]:
+    return {
+        "messages": [{"role": "user", "content": "secret prompt"}],
+        "error_information": {
+            "error_code": "403",
+            "error_class": "PermissionDeniedError",
+            "error_message": "Input was flagged",
+            "provider_specific_fields": provider_fields,
+        },
+    }
+
+
+def test_redact_standard_logging_payload_redacts_moderation_flagged_input() -> None:
+    from typing import Final
+
+    from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
+
+    redacted: Final = redacted_standard_logging_payload(
+        _failure_payload_with_provider_fields(
+            {"metadata": {"reasons": ["harassment"], "flagged_input": "secret prompt", "model_slug": "m"}}
+        )
+    )
+    error_info: Final = redacted["error_information"]
+    assert isinstance(error_info, dict)
+    assert error_info["provider_specific_fields"] == {
+        "metadata": {"reasons": ["harassment"], "flagged_input": "REDACTED_BY_LITELM", "model_slug": "m"}
+    }
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"detail":[{"type":"enum","msg":"Rôle invalide","input":"secret prompt"}]}',
+        '{"detail": [{"type": "enum", "msg": "R\\u00f4le invalide", "input": "secret prompt"}]}',
+    ],
+)
+def test_redact_standard_logging_payload_keeps_provider_json_string_format(raw: str) -> None:
+    from typing import Final
+
+    from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
+
+    redacted: Final = redacted_standard_logging_payload(_failure_payload_with_provider_fields({"metadata": {"raw": raw}}))
+    error_info: Final = redacted["error_information"]
+    assert isinstance(error_info, dict)
+    assert error_info["provider_specific_fields"] == {
+        "metadata": {"raw": raw.replace('"secret prompt"', '"REDACTED_BY_LITELM"')}
+    }

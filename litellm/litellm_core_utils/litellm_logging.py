@@ -119,7 +119,7 @@ from litellm.litellm_core_utils.logging_utils import (
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.provider_error_fields import (
-    redact_prompt_fields_from_provider_error,
+    redact_prompt_fields_from_provider_mapping,
     relayed_provider_specific_fields,
 )
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
@@ -7672,11 +7672,11 @@ def get_standard_logging_object_payload(
             original_exception=original_exception,
             error_str=error_str,
         )
-        raw_provider_fields: Final[object] = raw_error_information.get("provider_specific_fields")
-        error_information: Final = (
+        raw_provider_fields: Final = raw_error_information.get("provider_specific_fields")
+        error_information: Final[StandardLoggingPayloadErrorInformation] = (
             {
                 **raw_error_information,
-                "provider_specific_fields": redact_prompt_fields_from_provider_error(raw_provider_fields),
+                "provider_specific_fields": redact_prompt_fields_from_provider_mapping(raw_provider_fields),
             }
             if should_redact_message_logging(kwargs) and isinstance(raw_provider_fields, Mapping)
             else raw_error_information

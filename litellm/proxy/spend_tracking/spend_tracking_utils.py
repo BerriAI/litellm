@@ -1518,7 +1518,9 @@ def sanitize_error_information_for_spend_logs(
             )
 
             sanitized["provider_specific_fields"] = _map_nested_error_strings(
-                _OBJECT_MAPPING.validate_python(redact_prompt_fields_from_provider_error(provider_fields)),
+                _OBJECT_MAPPING.validate_python(
+                    redact_prompt_fields_from_provider_error(_OBJECT_MAPPING.validate_python(provider_fields))
+                ),
                 _redact_prompt_leaks_in_error_string,
                 redacted_keys=PROMPT_BEARING_PROVIDER_ERROR_KEYS,
             )

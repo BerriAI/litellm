@@ -107,7 +107,6 @@ def _span_error_from_exception(
     *,
     status_code: int | None = None,
     traceback_str: str | None = None,
-    capture_content: bool = False,
 ) -> SpanError:
     """A ``SpanError`` for a proxy-level failure that never produced a
     ``StandardLoggingPayload`` (auth / validation / malformed-body rejections),
@@ -125,12 +124,7 @@ def _span_error_from_exception(
     )
     provider_fields: Final = info.get("provider_specific_fields")
     serialized_provider_fields: Final = (
-        json.dumps(
-            provider_fields if capture_content else redact_prompt_fields_from_provider_error(provider_fields),
-            default=str,
-        )
-        if provider_fields
-        else None
+        json.dumps(redact_prompt_fields_from_provider_error(provider_fields), default=str) if provider_fields else None
     )
     return SpanError(
         error_type=info.get("error_class") or info.get("error_code") or None,
@@ -807,7 +801,7 @@ class OpenTelemetryV2(CustomLogger):
                 if is_recordable_span(span):
                     stamp_error(
                         span,
-                        _span_error_from_exception(exc, capture_content=self._capture_span_content()),
+                        _span_error_from_exception(exc),
                         record_event=False,
                         set_status=False,
                     )
@@ -862,9 +856,7 @@ class OpenTelemetryV2(CustomLogger):
         already_stamped: Final = Error.TYPE in (getattr(span, "attributes", None) or ())
         stamp_error(
             span,
-            _span_error_from_exception(
-                exception, status_code=status_code, capture_content=self._capture_span_content()
-            ),
+            _span_error_from_exception(exception, status_code=status_code),
             record_event=not already_stamped,
         )
 
@@ -892,9 +884,7 @@ class OpenTelemetryV2(CustomLogger):
             return
         stamp_error(
             span,
-            _span_error_from_exception(
-                original_exception, traceback_str=traceback_str, capture_content=self._capture_span_content()
-            ),
+            _span_error_from_exception(original_exception, traceback_str=traceback_str),
         )
         return
 

@@ -5350,6 +5350,44 @@ class TestOpenTelemetryFailureHookStampsServerSpan(unittest.TestCase):
         assert "http.response.status_code" not in span.attributes
         assert span.attributes["error.code"] == "ContextWindowExceeded"
 
+    def _exception_echoing_prompt(self):
+        from litellm.proxy._types import ProxyException
+
+        return ProxyException(
+            message="Filtered",
+            type="invalid_request_error",
+            param=None,
+            code=400,
+            provider_specific_fields={
+                "innererror": {"code": "ContentFiltered"},
+                "input": [{"content": "secret prompt"}],
+            },
+        )
+
+    def _stored_provider_fields(self, span):
+        from litellm.integrations._types.open_inference import ErrorAttributes
+
+        return json.loads(span.attributes[ErrorAttributes.ERROR_PROVIDER_SPECIFIC_FIELDS])
+
+    def test_server_span_redacts_prompts_in_provider_fields_while_spans_capture_content(self):
+        stored = self._stored_provider_fields(self._run_hook(self._exception_echoing_prompt()))
+        assert stored == {"innererror": {"code": "ContentFiltered"}, "input": "REDACTED_BY_LITELM"}
+
+    def test_client_exception_stamp_redacts_prompts_in_provider_fields(self):
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        server_span = provider.get_tracer(__name__).start_span("Received Proxy Server Request")
+
+        OpenTelemetry().record_error_attributes_on_span(server_span, self._exception_echoing_prompt(), 400)
+        server_span.end()
+
+        (span,) = exporter.get_finished_spans()
+        assert self._stored_provider_fields(span) == {
+            "innererror": {"code": "ContentFiltered"},
+            "input": "REDACTED_BY_LITELM",
+        }
+
     def test_no_parent_span_is_noop(self):
         otel = OpenTelemetry()
         otel.tracer = MagicMock()
