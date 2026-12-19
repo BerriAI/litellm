@@ -891,7 +891,10 @@ def init_verbose_loggers():
             return
         if os.path.isfile(worker_config):
             return
-        _settings: Final = as_str_mapping(_DECODED_JSON.validate_python(json.loads(worker_config)))
+        try:
+            _settings: Final = as_str_mapping(_DECODED_JSON.validate_python(json.loads(worker_config)))
+        except (json.JSONDecodeError, ValueError):
+            return
         if _settings is None:
             return
 
