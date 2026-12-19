@@ -4968,6 +4968,7 @@ class LlmProviders(str, Enum):
     CORALBRICKS = "coralbricks"
     CORTECS = "cortecs"
     SCX_AI = "scx-ai"
+    OPENZOO = "openzoo"
     PRISM = "prism"
     OPENINFER = "openinfer"
     INFERENCEAPIS = "inferenceapis"
