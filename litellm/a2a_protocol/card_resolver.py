@@ -258,11 +258,12 @@ def _covers(endpoint: str, agent_url: str) -> bool:
 
 
 def _as_reached_from_the_proxy(endpoint: str, agent_url: str) -> str:
-    """Read a loopback or internal endpoint, as agents often advertise, as the agent's own host."""
-    if not is_localhost_or_internal_url(endpoint):
+    """Read a loopback or internal HTTP endpoint, as agents often advertise, as the agent's own host."""
+    parts: Final = urlsplit(endpoint)
+    if parts.scheme not in ("http", "https") or not is_localhost_or_internal_url(endpoint):
         return endpoint
     agent: Final = urlsplit(agent_url)
-    return urlsplit(endpoint)._replace(scheme=agent.scheme, netloc=agent.netloc).geturl()
+    return parts._replace(scheme=agent.scheme, netloc=agent.netloc).geturl()
 
 
 _RELATIVE_CARD_PATHS: Final = (AGENT_CARD_WELL_KNOWN_PATH, PREV_AGENT_CARD_WELL_KNOWN_PATH, FOUNDRY_AGENT_CARD_PATH)

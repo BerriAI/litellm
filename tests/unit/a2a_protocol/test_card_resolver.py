@@ -529,6 +529,7 @@ async def test_card_resolver_reads_a_loopback_origin_card_endpoint_as_the_agents
         "supportedInterfaces": [
             {"url": "http://localhost:3000/jsonrpc", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"},
             {"url": "http://localhost:3000/rest", "protocolBinding": "HTTP+JSON", "protocolVersion": "1.0"},
+            {"url": "localhost:50051", "protocolBinding": "GRPC", "protocolVersion": "1.0"},
         ],
     }
     httpx_client = _FakeHttpxClient(
@@ -541,7 +542,7 @@ async def test_card_resolver_reads_a_loopback_origin_card_endpoint_as_the_agents
     result = await resolver.get_agent_card()
 
     origin = agent_url.removesuffix("/jsonrpc")
-    assert [interface.url for interface in result.supported_interfaces] == [agent_url, f"{origin}/rest"]
+    assert [interface.url for interface in result.supported_interfaces] == [agent_url, f"{origin}/rest", "localhost:50051"]
 
 
 @pytest.mark.asyncio
