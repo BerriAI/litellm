@@ -184,3 +184,37 @@ def drop_unsupported_tools(
         )
     )
     return kept, dropped_types
+
+
+def drop_unsupported_input_items(
+    input: "str | ResponseInputParam", rejected_types: "frozenset[str]"
+) -> "tuple[str | ResponseInputParam, tuple[str, ...]]":
+    """Drop the history items whose ``type`` a backend's input does not accept.
+
+    Unlike ``normalize_codex_input_items``, which rewrites an item into a spelling the
+    backend takes, some backends have no equivalent for a type at all. A ``compaction``
+    item marks history that is still present in ``input``, so dropping it costs tokens
+    but not context.
+
+    Returns the kept input and the sorted set of dropped types, so the caller logs in
+    its own words. Non-list input is returned untouched.
+    """
+    if not isinstance(input, list):
+        return input, ()
+    dropped_types: Final = tuple(
+        sorted(
+            frozenset(
+                str(item_object.get("type"))
+                for item_object in map(_json_object, input)
+                if item_object is not None and item_object.get("type") in rejected_types
+            )
+        )
+    )
+    if not dropped_types:
+        return input, ()
+    kept: Final = [
+        item
+        for item in input
+        if (item_object := _json_object(item)) is None or item_object.get("type") not in rejected_types
+    ]
+    return kept, dropped_types  # pyright: ignore[reportReturnType]  # surviving items keep their shape
