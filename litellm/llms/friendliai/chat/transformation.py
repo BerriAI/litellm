@@ -15,12 +15,10 @@ _UNSUPPORTED_OPENAI_PARAMS: Final = frozenset({"web_search_options", "prompt_cac
 
 class FriendliaiChatConfig(OpenAILikeChatConfig):
     def get_supported_openai_params(self, model: str) -> list[str]:  # mutable-ok: inherited contract
-        supported: Final = [
+        filtered: Final = [
             param for param in super().get_supported_openai_params(model) if param not in _UNSUPPORTED_OPENAI_PARAMS
         ]
-        if "reasoning_effort" not in supported:
-            supported.append("reasoning_effort")
-        return supported
+        return filtered if "reasoning_effort" in filtered else [*filtered, "reasoning_effort"]
 
     @overload
     def _transform_messages(
