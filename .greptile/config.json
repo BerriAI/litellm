@@ -1,4 +1,31 @@
 {
+  "autoReview": [],
+  "effort": "base",
+  "strictness": 2,
+  "statusCheck": false,
+  "statusCommentsEnabled": false,
+  "fixWithAI": false,
+  "ignorePatterns": "greptile.json\n",
+  "confidenceScoreSection": {
+    "included": true,
+    "collapsible": false,
+    "defaultOpen": false
+  },
+  "issuesTableSection": {
+    "included": true,
+    "collapsible": true,
+    "defaultOpen": false
+  },
+  "summarySection": {
+    "included": true,
+    "collapsible": true,
+    "defaultOpen": false
+  },
+  "sequenceDiagramSection": {
+    "included": true,
+    "collapsible": true,
+    "defaultOpen": false
+  },
   "rules": [
     {
       "id": "sql-work-budget",
@@ -22,5 +49,49 @@
       ],
       "rule": "Every cryptographic operation in the FIPS image, which always runs in fips_mode, must be FIPS 140-3 compliant. That means an approved algorithm run by the validated module, OpenSSL's FIPS provider in Python and aws-lc-rs with its fips feature in Rust, with keys of at least 112 bits and randomness from that module, as the FIPS section of litellm/AGENTS.md says. Flag new or changed code that breaks this on a path the FIPS image runs. Common breaks are hmac.new instead of hmac.digest, nonces, IVs, or salts from os.urandom or secrets, encryption keys not derived from LITELLM_SALT_KEY by the provider's KBKDF, MD5 used for security, BLAKE2b, scrypt, ChaCha20, PyNaCl, libsodium, TLS contexts built outside get_ssl_configuration, ring in Rust, RustCrypto crates used for anything but hashing values that protect nothing, and a new fips_mode branch with no test that runs it with fips_mode on. Do not flag code that only runs in a standard build."
     }
-  ]
+  ],
+  "disabledRules": [
+    "48893f0f-655c-46bc-b9aa-a1f8aa94b741"
+  ],
+  "autoApprove": {
+    "enabled": true,
+    "riskCeiling": "medium",
+    "filters": {
+      "includeAuthors": [
+        "yuneng-berri",
+        "mateo-berri",
+        "ryan-crabbe-berri",
+        "tin-berri",
+        "yassin-berriai",
+        "kerry-berri",
+        "yujonglee-berri",
+        "yucheng-berri",
+        "narmstrong-berri",
+        "moe-berri",
+        "shrey-berri",
+        "joshua-berri",
+        "shivamrawat1",
+        "ishaan-j-berri",
+        "mrinal-berri",
+        "jesus-berri",
+        "kenneth-berri",
+        "maciej-berri",
+        "ojensen-berri",
+        "krrish-berri-2",
+        "devin-ai-integration[bot]"
+      ],
+      "labels": [
+        "autoapprove"
+      ],
+      "excludePaths": [
+        ".github/workflows/**",
+        "litellm/**/migrations/**",
+        "litellm/**/schema.prisma",
+        "litellm/schema.prisma"
+      ],
+      "includeRepositories": [
+        "berriai/litellm"
+      ]
+    }
+  }
 }

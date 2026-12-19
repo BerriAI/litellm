@@ -1,0 +1,7 @@
+## Resurface caveats from the PR description
+
+What: do not treat the caveats mentioned in the PR description as acceptable tradeoffs that some human has read and signed off on.
+
+Why: almost every time, the PR description is AI-generated, and in fact, many times, the PR description is very long. Hiding a caveat or a problem somewhere in the PR description can be hard for a human reader to spot if they were to read the PR description, and oftentimes PR descriptions are not even read. That's why surfacing the same thing again adds friction, so that either a human reads that reflag, or their agent does and has to. This friction is a feature, not a bug. That way, caveats don't fall through the cracks as easily and are surfaced. To be honest, most of the time, it's the human's agent talking with Greptile and reviewing its concerns, but at least that agent has to either defend the caveat, and have a darn good argument, or, if the agent realizes that it's wrong, make a code change or something to resolve the caveat. If Greptile holds strongly that it's a bad trade-off or caveat, then it can actually continually fight back until the human's agent or the human themselves caves (or Greptile realizes that it itself is actually wrong, and it caves instead. Of course, it's case-by-case).
+
+Good: Resurface any caveats you find in the PR description because they may have been missed by a human reviewer, especially when the PR description is very long, filled with, say, QA proof and stuff like that
