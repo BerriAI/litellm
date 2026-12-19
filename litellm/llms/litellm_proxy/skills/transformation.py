@@ -10,6 +10,7 @@ Pattern follows litellm/llms/litellm_proxy/responses/transformation.py
 from collections.abc import Coroutine, Sequence
 from typing import TYPE_CHECKING, Final, Optional
 
+from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.types.llms.anthropic_skills import (
     DeleteSkillResponse,
     ListSkillsResponse,
@@ -104,20 +105,17 @@ class LiteLLMSkillsTransformationHandler:
                 user_api_key_dict=user_api_key_dict,
             )
 
-        import asyncio
-
-        return asyncio.get_event_loop().run_until_complete(
-            self._async_create_skill(
-                display_title=display_title,
-                description=description,
-                instructions=instructions,
-                file_content=file_content,
-                file_name=file_name,
-                file_type=file_type,
-                metadata=metadata,
-                user_id=user_id,
-                user_api_key_dict=user_api_key_dict,
-            )
+        return run_async_function(
+            self._async_create_skill,
+            display_title=display_title,
+            description=description,
+            instructions=instructions,
+            file_content=file_content,
+            file_name=file_name,
+            file_type=file_type,
+            metadata=metadata,
+            user_id=user_id,
+            user_api_key_dict=user_api_key_dict,
         )
 
     async def _async_create_skill(
@@ -195,14 +193,11 @@ class LiteLLMSkillsTransformationHandler:
                 user_api_key_dict=user_api_key_dict,
             )
 
-        import asyncio
-
-        return asyncio.get_event_loop().run_until_complete(
-            self._async_list_skills(
-                limit=limit,
-                offset=offset,
-                user_api_key_dict=user_api_key_dict,
-            )
+        return run_async_function(
+            self._async_list_skills,
+            limit=limit,
+            offset=offset,
+            user_api_key_dict=user_api_key_dict,
         )
 
     async def _async_list_skills(
@@ -265,13 +260,10 @@ class LiteLLMSkillsTransformationHandler:
                 user_api_key_dict=user_api_key_dict,
             )
 
-        import asyncio
-
-        return asyncio.get_event_loop().run_until_complete(
-            self._async_get_skill(
-                skill_id=skill_id,
-                user_api_key_dict=user_api_key_dict,
-            )
+        return run_async_function(
+            self._async_get_skill,
+            skill_id=skill_id,
+            user_api_key_dict=user_api_key_dict,
         )
 
     async def _async_get_skill(
@@ -326,13 +318,10 @@ class LiteLLMSkillsTransformationHandler:
                 user_api_key_dict=user_api_key_dict,
             )
 
-        import asyncio
-
-        return asyncio.get_event_loop().run_until_complete(
-            self._async_delete_skill(
-                skill_id=skill_id,
-                user_api_key_dict=user_api_key_dict,
-            )
+        return run_async_function(
+            self._async_delete_skill,
+            skill_id=skill_id,
+            user_api_key_dict=user_api_key_dict,
         )
 
     async def _async_delete_skill(

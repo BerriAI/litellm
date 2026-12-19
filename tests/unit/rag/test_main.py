@@ -13,8 +13,8 @@ aquery carries the completion response with real usage and cost.
 import asyncio
 import datetime
 import json
-from collections.abc import Callable, Mapping
-from concurrent.futures import Future
+from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import MappingProxyType
 from typing import Final, cast
 from unittest.mock import patch
@@ -30,6 +30,7 @@ from litellm._internal_context import is_internal_call
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils import litellm_logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.types.rag import RAGIngestResponse
 from litellm.types.utils import CallTypes, ModelResponse
 
 
@@ -731,3 +732,105 @@ def test_rag_call_types_are_registered():
     assert CallTypes("aquery") is CallTypes.aquery
     assert CallTypes("ingest") is CallTypes.ingest
     assert CallTypes("aingest") is CallTypes.aingest
+
+
+_RAG_API_BASE: Final = "https://example.com/v1"
+_RAG_API_KEY: Final = "<API_KEY>"
+
+
+@pytest.fixture
+def openai_rag_endpoints(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    with respx.mock(assert_all_called=False) as respx_mock:
+        respx_mock.post(f"{_RAG_API_BASE}/vector_stores/vs_test_123/search").mock(
+            return_value=httpx.Response(
+                200,
+                content='{"object":"vector_store.search_results.page","search_query":"q","data":[]}',
+            )
+        )
+        respx_mock.post(f"{_RAG_API_BASE}/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                content=(
+                    '{"id":"chatcmpl-test","object":"chat.completion","created":1,"model":"gpt-4o-mini",'
+                    '"choices":[{"index":0,"message":{"role":"assistant","content":"answer"},"finish_reason":"stop"}],'
+                    '"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+                ),
+            )
+        )
+        respx_mock.post(f"{_RAG_API_BASE}/files").mock(
+            return_value=httpx.Response(
+                200,
+                content=(
+                    '{"id":"file-1","object":"file","bytes":10,"created_at":1767323045,'
+                    '"filename":"notes.txt","purpose":"assistants","status":"processed"}'
+                ),
+            )
+        )
+        respx_mock.post(f"{_RAG_API_BASE}/vector_stores/vs_test_123/files").mock(
+            return_value=httpx.Response(
+                200,
+                content=(
+                    '{"id":"file-1","object":"vector_store.file","created_at":1767323045,'
+                    '"vector_store_id":"vs_test_123","status":"completed","usage_bytes":10}'
+                ),
+            )
+        )
+        yield
+
+
+def _sync_query() -> ModelResponse:
+    response: Final = litellm.query(
+        model="openai/gpt-4o-mini",
+        messages=json.loads('[{"role":"user","content":"most frequent causes of low nicotine"}]'),
+        retrieval_config={"vector_store_id": "vs_test_123", "custom_llm_provider": "openai"},
+        api_key=_RAG_API_KEY,
+        api_base=_RAG_API_BASE,
+    )
+    assert isinstance(response, ModelResponse)
+    return response
+
+
+def _sync_ingest() -> RAGIngestResponse:
+    response: Final = litellm.ingest(
+        ingest_options={
+            "vector_store": {
+                "custom_llm_provider": "openai",
+                "vector_store_id": "vs_test_123",
+                "api_key": _RAG_API_KEY,
+                "api_base": _RAG_API_BASE,
+            }
+        },
+        file_data=("notes.txt", b"first note", "text/plain"),
+    )
+    assert isinstance(response, dict)
+    return response
+
+
+def test_sync_query_and_ingest_work_in_a_thread_without_an_event_loop(openai_rag_endpoints: None):
+    """
+    asyncio.get_event_loop() raises in a thread that has no event loop, and on
+    Python 3.14+ in the main thread too, so the sync entry points must not use it.
+    The second query checks that a call still works after an earlier one finished.
+    """
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first_answer: Final = executor.submit(_sync_query).result()
+        second_answer: Final = executor.submit(_sync_query).result()
+        ingested: Final = executor.submit(_sync_ingest).result()
+
+    assert first_answer.choices[0].message.content == "answer"
+    assert second_answer.choices[0].message.content == "answer"
+    assert (ingested.get("status"), ingested.get("vector_store_id"), ingested.get("file_id")) == (
+        "completed",
+        "vs_test_123",
+        "file-1",
+    )
+
+
+@pytest.mark.asyncio
+async def test_sync_query_works_when_called_from_a_running_event_loop(openai_rag_endpoints: None):
+    """A sync call made from a coroutine, as in a notebook, can't run the pipeline on the busy loop."""
+    response: Final = _sync_query()
+
+    assert response.choices[0].message.content == "answer"
