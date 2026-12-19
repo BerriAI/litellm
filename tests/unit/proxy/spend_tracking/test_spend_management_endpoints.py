@@ -835,6 +835,12 @@ def client():
 
 
 @pytest.fixture(autouse=True)
+def spend_reconciliation_flag_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Spend reconciliation and prompt cache alerts are behind this flag; the tests of them run with it on."""
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", "true")
+
+
+@pytest.fixture(autouse=True)
 def add_anthropic_api_key_to_env(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-1234567890")
 
@@ -8934,6 +8940,28 @@ def test_capture_rate_is_admin_only(client, monkeypatch):
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
     assert response.status_code == 403
+
+
+def test_capture_rate_is_404_naming_the_flag_while_the_flag_is_off(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION")
+    prisma = MagicMock()
+    prisma.db.query_raw = AsyncMock(return_value=[])
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    app.dependency_overrides[ps.user_api_key_auth] = _admin_auth
+    try:
+        response = client.get("/spend/capture_rate", params={"start_date": "2026-09-17", "end_date": "2026-09-23"})
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+    assert response.status_code == 404, response.text
+    assert response.json() == {
+        "detail": (
+            "This feature is experimental and disabled. Set LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION=true to enable it."
+        )
+    }
+    prisma.db.query_raw.assert_not_awaited()
 
 
 def test_capture_rate_without_the_admin_key_is_503(client, monkeypatch):
