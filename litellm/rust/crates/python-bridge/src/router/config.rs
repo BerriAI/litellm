@@ -212,6 +212,8 @@ struct RequestSpec {
     context_window_fallbacks: Option<Option<Fallbacks>>,
     #[serde(default, deserialize_with = "present")]
     content_policy_fallbacks: Option<Option<Fallbacks>>,
+    #[serde(default)]
+    provider_prefixed: BTreeMap<String, String>,
     max_fallbacks: Option<u32>,
     mock_failure: Option<MockFailure>,
     cooldown_time: Option<f64>,
@@ -282,6 +284,7 @@ pub(crate) fn parse_request(value: Value, model: Option<&str>) -> Result<RouterR
         fallbacks: spec.fallbacks,
         context_window_fallbacks: spec.context_window_fallbacks,
         content_policy_fallbacks: spec.content_policy_fallbacks,
+        provider_prefixed: spec.provider_prefixed,
         max_fallbacks: spec.max_fallbacks,
         mock_failure: spec.mock_failure,
         cooldown_time: spec.cooldown_time,
