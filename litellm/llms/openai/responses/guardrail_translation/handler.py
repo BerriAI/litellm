@@ -48,7 +48,19 @@ from dataclasses import dataclass
 from functools import partial
 from itertools import accumulate, chain, groupby, repeat
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, NamedTuple, Protocol, TypeAlias, TypeVar, Union, cast, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Final,
+    Literal,
+    NamedTuple,
+    Protocol,
+    TypeAlias,
+    TypeVar,
+    Union,
+    cast,
+    overload,
+    runtime_checkable,
+)
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import (
@@ -91,7 +103,7 @@ from litellm.llms.openai.responses.guardrail_translation.tool_merge import (
     append_returned_tools,
     merge_guardrailed_tools,
 )
-from litellm.responses.additional_tools import additional_tools_in_input
+from litellm.responses.additional_tools import additional_tools_in_input, additional_tools_items
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     compaction_summary,
     output_compaction_summary,
@@ -384,6 +396,13 @@ class ResponsesStreamChunk(TypedDict, total=False):
 
 
 class _StreamEventFields(Protocol):
+    def get(self, key: str, /) -> object: ...
+
+
+class _EnvelopeCarryingEvent(Protocol):
+    @overload
+    def get(self, key: Literal["response"], /) -> ResponseOutputEnvelope | None: ...
+    @overload
     def get(self, key: str, /) -> object: ...
 
 
@@ -845,10 +864,6 @@ def _has_answer_stream_text(responses_so_far: Sequence[object]) -> bool:
     return any(_carries_stream_text(event) and not _is_reasoning_event(event) for event in responses_so_far)
 
 
-def _reads_like_a_dict(chunk: object) -> bool:
-    return hasattr(chunk, "get")
-
-
 def _envelope_has_reasoning_text(chunk: object) -> bool:
     outputs: Final = stream_item_items(stream_item_field(chunk, "response"), "output")
     return any(_reasoning_output_texts(item, output_index) for output_index, item in enumerate(outputs))
@@ -1088,7 +1103,7 @@ def _tool_output_part_text(part: object) -> str | None:
 
 
 def tool_output_texts(item: object) -> tuple[tuple[int | None, str], ...]:
-    if not stream_item_field(item, "call_id") or stream_item_field(item, "type") == "computer_call_output":
+    if stream_item_field(item, "type") == "computer_call_output":
         return ()
     parts: Final = stream_item_items(item, "output")
     part_texts: Final = tuple(
@@ -1120,12 +1135,12 @@ def _texts_by_tool_row(
     if isinstance(input_data, str):
         return MappingProxyType({})
     output_texts_by_call_id: Final = _grouped_by_call_id(
-        (str(stream_item_field(item, "call_id")), tuple(text for _, text in tool_output_texts(item)))
+        (str(stream_item_field(item, "call_id") or ""), tuple(text for _, text in tool_output_texts(item)))
         for item in input_data
         if stream_item_field(item, "type") in TOOL_CALL_OUTPUT_ITEM_TYPES
     )
     row_indices_by_call_id: Final = _grouped_by_call_id(
-        (str(message.get("tool_call_id")), index)
+        (str(message.get("tool_call_id") or ""), index)
         for index, message in enumerate(messages)
         if message.get("role") == "tool"
     )
@@ -1256,7 +1271,8 @@ def _patch_or_convert_request_fields(
         LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(structured_messages)
     )
     return _RequestFields(
-        input=_with_tool_searches_restored(input_items, raw_input), instructions=converted_instructions
+        input=(*additional_tools_items(raw_input), *_with_tool_searches_restored(input_items, raw_input)),
+        instructions=converted_instructions,
     )
 
 
@@ -1819,7 +1835,7 @@ class OpenAIResponsesHandler(BaseTranslation):
 
     async def process_output_streaming_response(
         self,
-        responses_so_far: list[Any],
+        responses_so_far: Sequence[object],
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
         user_api_key_dict: "UserAPIKeyAuth | None" = None,
@@ -1857,7 +1873,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         final_chunk: Final = responses_so_far[-1]
         # Accept both plain dicts and Pydantic models (BaseLiteLLMOpenAIResponseObject
         # exposes a .get() shim, so all the .get() calls below work for both).
-        if not _reads_like_a_dict(final_chunk):
+        if not has_attributes(final_chunk, _EnvelopeCarryingEvent, "get"):
             return responses_so_far
 
         # ------------------------------------------------------------------ #
@@ -2032,9 +2048,10 @@ class OpenAIResponsesHandler(BaseTranslation):
         string_so_far: Final = self.get_streaming_string_so_far(responses_so_far)
         if string_so_far:
             fallback_inputs: Final = GenericGuardrailAPIInputs(texts=[string_so_far])
-            response_model = (
-                final_chunk.get("response", {}).get("model") if isinstance(final_chunk.get("response"), dict) else None
+            fallback_envelope: Final[ResponseOutputEnvelope | None] = (
+                final_chunk.get("response") if isinstance(final_chunk.get("response"), dict) else None
             )
+            response_model = fallback_envelope.get("model") if fallback_envelope is not None else None
             if response_model:
                 fallback_inputs["model"] = response_model
             fallback_outputs: Final = await guardrail_to_apply.apply_guardrail(
@@ -2293,7 +2310,6 @@ class OpenAIResponsesHandler(BaseTranslation):
         content_position: Final = (output_index, _stream_event_field(event, "content_index"))
         write_field: Final = OpenAIResponsesHandler._write_event_field
         part: Final = _stream_event_field(event, "part")
-        part_field: Final = "reasoning" if isinstance(stream_item_field(part, "reasoning"), str) else "text"
         match _stream_event_field(event, "type"):
             case "response.reasoning_summary_text.delta" if summary_position in rewrites.summaries:
                 write_field(event, "delta", next(rewrites.summary_deltas[summary_position]))
@@ -2307,12 +2323,15 @@ class OpenAIResponsesHandler(BaseTranslation):
                 write_field(event, "delta", next(rewrites.content_deltas[content_position]))
             case "response.reasoning_text.done" if content_position in rewrites.contents:
                 write_field(event, "text", rewrites.contents[content_position])
-            case "response.content_part.added" if content_position in rewrites.contents and stream_item_field(
-                part, part_field
-            ):
-                write_field(part, part_field, rewrites.contents[content_position])
+            case "response.content_part.added" if content_position in rewrites.contents:
+                for field in ("text", "reasoning"):
+                    if stream_item_field(part, field):
+                        write_field(part, field, rewrites.contents[content_position])
             case "response.content_part.done" if content_position in rewrites.contents and part is not None:
-                write_field(part, part_field, rewrites.contents[content_position])
+                for field in [
+                    name for name in ("text", "reasoning") if isinstance(stream_item_field(part, name), str)
+                ] or ["text"]:
+                    write_field(part, field, rewrites.contents[content_position])
             case _:
                 pass
 

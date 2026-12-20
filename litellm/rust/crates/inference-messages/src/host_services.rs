@@ -11,7 +11,7 @@ use litellm_host::{machine::HostServices, protocol::Reply};
 use serde_json::Value;
 
 use crate::{
-    Delivered, Error, HostAnswer, MessagesBody, MessagesCall, MessagesRoute, PreRequestHooks,
+    Delivered, Error, HostResponder, MessagesBody, MessagesCall, MessagesRoute, PreRequestHooks,
     Safeguards, Transport, TransportRequest, TransportResponse, route::Messages,
 };
 
@@ -21,13 +21,13 @@ pub struct MessagesHostServices {
     pub transport: bool,
     pub pre_request_hooks: bool,
     pub safeguards: bool,
-    pub answer: bool,
+    pub respond: bool,
     pub cache_namespace: Option<String>,
 }
 
 /// An operation the Messages route asks its host to perform.
 pub enum MessagesHostCall {
-    Answer { stream: bool, reply: Reply<()> },
+    Respond { stream: bool, reply: Reply<()> },
     Intercept { stream: bool, reply: Reply<bool> },
     Cache(CacheCall),
     PreRequest(Reply<Result<MessagesCall, Error>>),
@@ -118,10 +118,10 @@ impl MessagesHostServices {
                 .safeguards
                 .then(|| Arc::clone(&calls) as Arc<dyn Safeguards>)
                 .or(route.safeguards),
-            host_answer: self
-                .answer
-                .then_some(calls as Arc<dyn HostAnswer>)
-                .or(route.host_answer),
+            host_responder: self
+                .respond
+                .then_some(calls as Arc<dyn HostResponder>)
+                .or(route.host_responder),
             cache: cache.or(route.cache),
             ..route
         }
@@ -209,11 +209,11 @@ impl Safeguards for HostCalls {
     }
 }
 
-impl HostAnswer for HostCalls {
-    fn answer(&self, stream: bool) -> BoxFuture<'_, Result<(), Error>> {
+impl HostResponder for HostCalls {
+    fn respond(&self, stream: bool) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(
             self.0
-                .call(move |reply| MessagesHostCall::Answer { stream, reply }),
+                .call(move |reply| MessagesHostCall::Respond { stream, reply }),
         )
     }
 

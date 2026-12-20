@@ -23,7 +23,7 @@ from litellm.proxy.auth.auth_checks import (
 from litellm.proxy.auth.auth_object_prefetch import AuthObjectRefs, prefetch_auth_objects, prefetch_identity_keys
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from tests.unit.proxy.rust_auth_stores import FakeKeyOwnersStore, RustAuthStores, install_rust_auth_stores
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 
@@ -287,7 +287,7 @@ async def test_absent_rows_are_not_cached_as_present(owners: FakeKeyOwnersStore)
 @pytest.mark.asyncio
 async def test_a_failed_redis_read_reads_as_a_miss_and_the_database_fill_takes_over(owners: FakeKeyOwnersStore):
     prisma = _prisma()
-    cache = _cache(FakeAuthCache(fail=NativeRedisStoreError("transport", "redis down")))
+    cache = _cache(FakeAuthCache(fail=RedisStoreError("transport", "redis down")))
 
     await prefetch_auth_objects(refs=_refs(), user_api_key_cache=cache, prisma_client=prisma)
 

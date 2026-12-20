@@ -172,7 +172,7 @@ async fn a_project_read_from_the_database_is_the_entry_python_caches(
         .unwrap();
     let read = projects
         .database
-        .project(project_id)
+        .find_project(project_id)
         .await
         .unwrap()
         .unwrap();
@@ -189,7 +189,7 @@ async fn a_project_read_from_the_database_is_the_entry_python_caches(
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_project_no_row_has_is_not_found(#[future(awt)] projects: Projects) {
-    let read = projects.database.project("gone").await.unwrap();
+    let read = projects.database.find_project("gone").await.unwrap();
 
     assert_eq!(read, None);
 }
@@ -219,7 +219,7 @@ async fn a_project_row_the_model_refuses_fails_the_read(
 ) {
     execute(projects.postgres.pool(), corrupt).await;
 
-    let read = projects.database.project("full").await;
+    let read = projects.database.find_project("full").await;
 
     assert!(
         matches!(&read, Err(Error::Row { column, within }) if (*column, *within) == refused),

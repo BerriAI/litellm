@@ -22,7 +22,7 @@ impl OrganizationDatabase {
     /// `include_budget_table` it is the shape `get_org_object` caches under `org_id:{id}:with_budget`,
     /// and without it the shape under `org_id:{id}`, where `litellm_budget_table` is `None`. The
     /// object permission the organization points at is not read.
-    pub async fn organization(
+    pub async fn find_organization(
         &self,
         organization_id: &str,
         include_budget_table: bool,

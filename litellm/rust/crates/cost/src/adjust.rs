@@ -30,7 +30,7 @@ pub enum MarginRule {
         percentage: Option<f64>,
         fixed_amount: Option<f64>,
     },
-    /// A value of another type. Main still counts the provider as configured and adds nothing
+    /// A value of another type. Python still counts the provider as configured and adds nothing
     Ignored,
 }
 

@@ -43,7 +43,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3_native import (
 from litellm.proxy.utils import HookRun, hook_fields
 from litellm.proxy.v2_proxy_fields import DERIVED_POST_CALL_FAILURE_PROXY_FIELDS, PRE_CALL_SOURCES, proxy_call_facts
 from litellm.redis.stores.rate_limits import RateLimitScope
-from litellm.rust_bridge._native import NativeParallelRequestLimiter
+from litellm.rust_bridge._rust import ParallelRequestLimiter
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
 from litellm.types.utils import CallTypes
 
@@ -83,7 +83,7 @@ def _raise(outcome: object) -> None:
         raise outcome.exception
 
 
-_NATIVES: Final[list[NativeParallelRequestLimiter]] = []
+_NATIVES: Final[list[ParallelRequestLimiter]] = []
 
 
 def get_request_stash() -> RequestRateLimiterStash | None:
@@ -91,7 +91,7 @@ def get_request_stash() -> RequestRateLimiterStash | None:
     if live is None or live.native_state is None or not _NATIVES:
         return live
     native: Final = _NATIVES[-1]
-    if not native.owned(live.native_state):
+    if not native.is_owned(live.native_state):
         return live
     exported: Final = _NATIVE_STASH.validate_python(native.view(live.native_state))
     slot: Final = exported["parallel_slot"]
@@ -134,7 +134,7 @@ def rate_limit_descriptors() -> list[RateLimitDescriptor] | None:
     if live is None or live.native_state is None or not _NATIVES:
         return None
     native: Final = _NATIVES[-1]
-    if not native.owned(live.native_state):
+    if not native.is_owned(live.native_state):
         return None
     return _DESCRIPTORS.validate_python(native.descriptors(live.native_state)) or None
 

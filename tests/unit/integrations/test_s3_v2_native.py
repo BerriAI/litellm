@@ -704,7 +704,7 @@ async def test_a_payload_changed_before_the_flush_is_stored_as_it_is_at_the_flus
     stored: Final = json.loads(bucket.puts()[0].body)
     assert stored["metadata"]["late"] == "written after the event"
     assert stored["response_cost"] == 0.000123
-    assert logger.sink.stashed() == 0
+    assert logger.sink.held_count() == 0
 
 
 def test_both_loggers_need_a_running_event_loop(golden: Golden, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1082,7 +1082,7 @@ async def test_a_sync_line_delivery_is_skipped_by_the_native_logger(
         SimpleNamespace(call=None, state=None),  # pyright: ignore[reportArgumentType]  # run_rust reads only call and state
     )
     assert logger.sink.queued_keys() == []
-    assert logger.sink.stashed() == 0
+    assert logger.sink.held_count() == 0
 
 
 @pytest.mark.asyncio
@@ -1297,7 +1297,7 @@ async def test_cold_storage_handles_odd_metadata_like_python(
     _assert_same_puts(golden, bucket, puts)
     assert golden.expected("failures") == rust_failures.call_count
     assert rust_failures.call_count == 1 - puts
-    assert logger.sink.stashed() == 0
+    assert logger.sink.held_count() == 0
 
 
 AWARE_START: Final = datetime(2026, 11, 13, 23, 30, 0, 5, tzinfo=timezone(timedelta(hours=5)))
@@ -1405,7 +1405,7 @@ async def test_a_payload_whose_alias_lookup_fails_is_counted_and_released(
     _assert_same_puts(golden, bucket, 0)
     assert golden.expected("failures") == rust_failures.call_count
     assert rust_failures.call_count == 1
-    assert logger.sink.stashed() == 0
+    assert logger.sink.held_count() == 0
 
 
 @pytest.mark.asyncio

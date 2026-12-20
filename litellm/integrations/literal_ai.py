@@ -18,11 +18,39 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
 )
+from litellm.types.logged_response import (
+    LoggedChatResponse,
+    LoggedEmbeddingResponse,
+    LoggedImageResponse,
+    LoggedItemsResponse,
+    LoggedOtherResponse,
+    LoggedRerankResponse,
+    LoggedTextResponse,
+    parse_logged_response,
+)
 from litellm.types.utils import StandardLoggingPayload
 
 
 class _LiteralAILoggingKwargs(TypedDict, total=False, extra_items=object):
     standard_logging_object: ReadOnly[StandardLoggingPayload | None]
+
+
+def _first_message(response: object) -> object:
+    """The first choice's message of a logged chat response, else None."""
+    match parse_logged_response(response):
+        case LoggedChatResponse(choices=(first_choice, *_)):
+            return first_choice.message if first_choice.message is not None else first_choice.extra["message"]
+        case (
+            LoggedChatResponse()
+            | LoggedEmbeddingResponse()
+            | LoggedImageResponse()
+            | LoggedRerankResponse()
+            | LoggedTextResponse()
+            | LoggedItemsResponse()
+            | LoggedOtherResponse()
+            | None
+        ):
+            return None
 
 
 class LiteralAILogger(CustomBatchLogger):
@@ -190,17 +218,14 @@ class LiteralAILogger(CustomBatchLogger):
         settings: Final = logging_payload["model_parameters"]
         messages: Final = logging_payload["messages"]
         response: Final = logging_payload["response"]
-        choices: list = []
-        if isinstance(response, dict) and "choices" in response:
-            choices = response["choices"]
-        message_completion: Final = choices[0]["message"] if choices else None
+        message_completion: Final = _first_message(response)
         prompt_id = None
         variables = None
 
         if messages and isinstance(messages, list) and isinstance(messages[0], dict):
             for message in messages:
                 literal_prompt: Mapping[str, object] | None = getattr(message, "__literal_prompt__", None)
-                if literal_prompt:
+                if literal_prompt and isinstance(message, dict):
                     prompt_id = literal_prompt.get("prompt_id")
                     variables = literal_prompt.get("variables")
                     message["uuid"] = literal_prompt.get("uuid")

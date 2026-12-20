@@ -7,7 +7,7 @@ from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import TeamNotFoundError, get_key_object, get_team_object
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.management_helpers.apps import AppStore
-from litellm.rust_bridge._native import NativeDatabaseFailure
+from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.types.proxy.management_endpoints.apps import AppFailure, AppResourceType
 
 
@@ -29,7 +29,7 @@ async def app_resource_models(
     try:
         auth: Final = await _app_resource_auth(store, resource_type, resource_id)
         return auth if isinstance(auth, AppFailure) else await accessible_model_names(auth)
-    except (HTTPException, ProxyException, NativeDatabaseFailure, DBLookupDeadlineExceeded) as error:
+    except (HTTPException, ProxyException, RustDatabaseFailure, DBLookupDeadlineExceeded) as error:
         missing: Final = isinstance(error, TeamNotFoundError) or (
             isinstance(error, ProxyException) and error.type == ProxyErrorTypes.token_not_found_in_db
         )

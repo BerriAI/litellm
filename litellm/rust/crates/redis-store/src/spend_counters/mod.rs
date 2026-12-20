@@ -55,13 +55,13 @@ pub struct SeedLocks<'a> {
 impl SeedLocks<'_> {
     /// Whether another seed held one of the locks first, so a counter may have been seeded since
     /// the caller last read it.
-    pub fn waited(&self) -> bool {
+    pub fn has_waited(&self) -> bool {
         self.waited
     }
 }
 
 /// The proxy's spend counters: Redis shared by every pod, and this pod's memory copy that answers
-/// only when Redis cannot. Like `spend_counter_cache`'s callers on `main`, most ops reach past
+/// only when Redis cannot. Like `spend_counter_cache`'s callers in Python, most ops reach past
 /// `DualCache` to its Redis and its memory.
 pub struct SpendCounters {
     cache: DualCache<Number>,
@@ -89,7 +89,7 @@ impl SpendCounters {
     }
 
     /// Locks `counters` against another seed in this process, as `SpendCounterReseed.coalesced`
-    /// does around its DB read. When [`SeedLocks::waited`], the caller reads the counters again, so
+    /// does around its DB read. When [`SeedLocks::has_waited`], the caller reads the counters again, so
     /// a counter another task seeded meanwhile is not read from the DB twice; an uncontended seed
     /// skips that read. Stripes are taken in index order, so two callers locking overlapping sets
     /// never wait on each other.
@@ -303,7 +303,7 @@ impl SpendCounters {
             .any(|(counter, _)| matches!(counter, SpendCounter::Committed(_)));
         let mirror = async move {
             for (counter, total) in declared {
-                match total.settled().await {
+                match total.await_reply().await {
                     Ok(total) => {
                         if let Err(error) =
                             store
@@ -394,7 +394,7 @@ impl SpendCounters {
             match types::decode(client.send(commands::get::<Vec<u8>>(&key)).await?)? {
                 Some(winner) => Number::Float(winner.as_f64()),
                 None => match lost {
-                    LostSeed::Answer => spend,
+                    LostSeed::ReturnSeed => spend,
                     LostSeed::Increment => {
                         let increment = commands::incr_by_float(
                             &key,

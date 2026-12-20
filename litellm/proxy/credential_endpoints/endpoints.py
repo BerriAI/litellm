@@ -61,6 +61,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     encrypt_value_helper,
 )
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.utils import handle_exception_on_proxy, jsonify_object
 from litellm.repositories.base_repository import is_unique_violation
 from litellm.repositories.credentials_repository import CredentialsRepository
@@ -269,6 +270,18 @@ def _normalized_display_name(display_name: str | None) -> str | None:
     return trimmed
 
 
+def _normalized_credential_name(credential_name: str) -> str:
+    trimmed: Final = credential_name.strip()
+    if not trimmed:
+        raise ProxyException(
+            message="credential_name cannot be blank.",
+            type=ProxyErrorTypes.validation_error.value,
+            code=status.HTTP_400_BAD_REQUEST,
+            param="credential_name",
+        )
+    return trimmed
+
+
 def _reject_config_defined_name(credential_name: str) -> None:
     in_memory: Final = CredentialAccessor.find_credential(credential_name)
     if in_memory is None or in_memory.source != "config":
@@ -353,6 +366,7 @@ async def create_credential(
     from litellm.proxy.proxy_server import DB_RECONCILE_LOCK, prisma_client
 
     try:
+        credential_name: Final = _normalized_credential_name(credential.credential_name)
         if prisma_client is None:
             raise HTTPException(
                 status_code=500,
@@ -379,11 +393,11 @@ async def create_credential(
         normalized_values: Final = _without_keys(copilot_values, blank_app_fields(copilot_values))
         _validate_github_app_values(normalized_values)
         _reject_non_admin_wif_fields(
-            await named_credential_wif_fields(credential.credential_name, prisma_client), user_api_key_dict
+            await named_credential_wif_fields(credential_name, prisma_client), user_api_key_dict
         )
-        _reject_config_defined_name(credential.credential_name)
+        _reject_config_defined_name(credential_name)
         processed_credential: Final = CredentialItem(
-            credential_name=credential.credential_name,
+            credential_name=credential_name,
             display_name=_normalized_display_name(credential.display_name),
             credential_values=_without_null_values(normalized_values),
             credential_info=credential_info,
@@ -405,7 +419,7 @@ async def create_credential(
             except Exception as e:
                 if not is_unique_violation(e):
                     raise
-                raise HTTPException(status_code=409, detail=_credential_exists_detail(credential.credential_name))
+                raise HTTPException(status_code=409, detail=_credential_exists_detail(credential_name))
 
             ## ADD TO LITELLM ##
             CredentialAccessor.upsert_credentials([processed_credential])
@@ -615,6 +629,7 @@ def _per_user_credential_names() -> tuple[str, ...]:
 
 @router.get(
     "/credentials/user_connections",
+    openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
     dependencies=[Depends(user_api_key_auth)],
     tags=["credential management"],
     response_model=UserProviderConnectionsResponse,
@@ -674,6 +689,7 @@ def _decode_flow_handle(flow_handle: str) -> UserConnectionFlowHandle | None:
 
 @router.post(
     "/credentials/{credential_name:path}/user_connection/start",
+    openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
     dependencies=[Depends(user_api_key_auth)],
     tags=["credential management"],
     response_model=UserConnectionStartResponse,
@@ -722,6 +738,7 @@ async def start_user_connection(
 
 @router.post(
     "/credentials/{credential_name:path}/user_connection/poll",
+    openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
     dependencies=[Depends(user_api_key_auth)],
     tags=["credential management"],
     response_model=UserConnectionPollResponse,
@@ -808,6 +825,7 @@ async def poll_user_connection(
 
 @router.delete(
     "/credentials/{credential_name:path}/user_connection",
+    openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
     dependencies=[Depends(user_api_key_auth)],
     tags=["credential management"],
     response_model=UserConnectionDeleteResponse,

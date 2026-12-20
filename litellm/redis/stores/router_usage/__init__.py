@@ -17,7 +17,7 @@ from litellm.redis.stores.router_usage.types import (
     CounterScope,
     UsageCounter,
 )
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 
 if TYPE_CHECKING:
     from litellm.redis.stores.connection import RedisStores
@@ -182,7 +182,7 @@ class RouterUsageStore:
         so ``log_redis_failure`` keeps an open breaker at DEBUG and throttles timeouts."""
         try:
             return await self._handle.increment_remote(increments)
-        except NativeRedisStoreError as e:
+        except RedisStoreError as e:
             details: Final[tuple[object, ...]] = e.args[1:]
             match e.args[:1]:
                 case ("breaker_open",):

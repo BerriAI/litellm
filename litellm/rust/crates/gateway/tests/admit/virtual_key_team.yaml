@@ -1,8 +1,8 @@
-# A virtual key in a team has its team read natively. A team that holds only what the native app
-# honors, its model list included, is found, and its key still goes to Python, since the native
+# A virtual key in a team has its team read in Rust. A team that holds only what the Rust app
+# honors, its model list included, is found, and its key still goes to Python, since the Rust
 # spend log charges no team yet. A team that holds a limit, a budget or the per-model limits or
 # priority in its metadata goes to Python over that column. A team whose metadata holds anything
-# else, or a model entry the model rule does not read, is not native, and neither is the UI team
+# else, or a model entry the model rule does not read, needs Python, and neither is the UI team
 # or a team with no row.
 config:
   model_list:
@@ -72,7 +72,7 @@ requests:
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
     reason: credential
-    over: not_native
+    over: needs_python
 
   - name: a key in a team with a per-model request limit in its metadata
     headers: {authorization: Bearer sk-rpm-by-model}
@@ -100,21 +100,21 @@ requests:
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
     reason: credential
-    over: not_native
+    over: needs_python
 
   - name: a key in a team the database does not hold
     headers: {authorization: Bearer sk-gone}
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
     reason: credential
-    over: not_native
+    over: needs_python
 
   - name: a key in the UI team
     headers: {authorization: Bearer sk-ui}
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
     reason: credential
-    over: not_native
+    over: needs_python
 
   - name: a key in no team
     headers: {authorization: Bearer sk-teamless}

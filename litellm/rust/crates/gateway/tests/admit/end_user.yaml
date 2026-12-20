@@ -1,7 +1,7 @@
 # A body's `metadata.user_id` names the request's end user to the proxy, which reads that end
 # user's row and refuses the request over its budget or its model list. The gateway reads the row
 # the same way and serves a request whose end user has no row, or a row that only describes it.
-# An end user whose row holds anything the native app does not apply goes to Python, whoever the
+# An end user whose row holds anything the Rust app does not apply goes to Python, whoever the
 # caller is, over the column when the gateway copies it and over `end_user` when it declines the
 # row.
 config:

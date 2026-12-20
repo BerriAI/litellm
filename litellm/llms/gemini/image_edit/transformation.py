@@ -1,7 +1,7 @@
 import base64
 from collections.abc import Mapping, Sequence
 from io import BufferedReader, BytesIO
-from typing import TYPE_CHECKING, Any, Final, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 import httpx
 from httpx._types import RequestFiles
@@ -17,11 +17,17 @@ from litellm.llms.gemini.common_utils import (
     map_openai_image_params_to_gemini,
 )
 from litellm.llms.gemini.empty_image_response import empty_image_response_error
+from litellm.llms.gemini.image_edit_references import (
+    async_transform_with_image_references,
+    image_reference_parts,
+    image_reference_urls,
+)
 from litellm.llms.gemini.image_usage_transformation import (
     transform_gemini_image_usage,
 )
+from litellm.llms.vertex_ai.gemini_image_params import raise_unsupported_image_param
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.images.main import ImageEditOptionalRequestParams
+from litellm.types.images.main import ImageEditOptionalRequestParams, UnsupportedImageParam
 from litellm.types.llms.vertex_ai import GenerateContentResponseBody
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
@@ -49,10 +55,13 @@ def _json_body(response: _JsonResponse) -> object:
 
 class GeminiImageEditConfig(BaseImageEditConfig):
     DEFAULT_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta"
-    SUPPORTED_PARAMS: list[str] = ["n", "size", "imageConfig"]
+    SUPPORTED_PARAMS: tuple[str, ...] = ("n", "size", "imageConfig", "images")
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         return list(self.SUPPORTED_PARAMS)
+
+    def get_native_response_format(self, model: str) -> Literal["b64_json"]:
+        return "b64_json"
 
     def map_openai_params(
         self,
@@ -60,12 +69,19 @@ class GeminiImageEditConfig(BaseImageEditConfig):
         model: str,
         drop_params: bool,
     ) -> dict[str, object]:
-        return map_openai_image_params_to_gemini(
-            params=image_edit_optional_params,
-            model=model,
-            supported_params=self.get_supported_openai_params(model),
-            parse_image_config_string=True,
-        )
+        params: Final[Mapping[str, object]] = image_edit_optional_params
+        references: Final = image_reference_urls(params, drop_params)
+        if isinstance(references, UnsupportedImageParam):
+            raise_unsupported_image_param(references, model, llm_provider="gemini")
+        return {
+            **map_openai_image_params_to_gemini(
+                params={key: value for key, value in params.items() if key != "images"},
+                model=model,
+                supported_params=self.get_supported_openai_params(model),
+                parse_image_config_string=True,
+            ),
+            **({"images": references} if references else {}),
+        }
 
     def get_request_count(self, model: str, image_edit_optional_request_params: Mapping[str, object]) -> int:
         return image_request_count(
@@ -109,19 +125,20 @@ class GeminiImageEditConfig(BaseImageEditConfig):
         image_edit_optional_request_params: Mapping[str, object],
         litellm_params: GenericLiteLLMParams,
         headers: Mapping[str, object],
-    ) -> tuple[dict[str, object], RequestFiles | None]:
+    ) -> tuple[dict[str, object], RequestFiles]:
         inline_parts: Final = self._prepare_inline_image_parts(image) if image else []
-        if not inline_parts:
+        reference_parts: Final = image_reference_parts(
+            image_edit_optional_request_params, model=model, custom_llm_provider="gemini"
+        )
+        if not inline_parts and not reference_parts:
             raise litellm.BadRequestError(
                 message="Gemini image edit requires at least one image.",
                 model=model,
                 llm_provider="gemini",
             )
 
-        # Build parts list with image and prompt (if provided)
-        parts: Final = inline_parts.copy()
-        if prompt is not None and prompt != "":
-            parts.append({"text": prompt})
+        text_parts: Final = [{"text": prompt}] if prompt is not None and prompt != "" else []
+        parts: Final = [*inline_parts, *reference_parts, *text_parts]
 
         contents: Final = [
             {
@@ -138,6 +155,28 @@ class GeminiImageEditConfig(BaseImageEditConfig):
 
         empty_files: Final = cast(RequestFiles, [])
         return request_body, empty_files
+
+    async def async_transform_image_edit_request(
+        self,
+        model: str,
+        prompt: str | None,
+        image: FileTypes | Sequence[FileTypes | None] | None,
+        image_edit_optional_request_params: Mapping[str, object],
+        litellm_params: GenericLiteLLMParams,
+        headers: Mapping[str, object],
+    ) -> tuple[dict[str, object], RequestFiles]:
+        return await async_transform_with_image_references(
+            image_edit_optional_request_params,
+            "gemini",
+            lambda params: self.transform_image_edit_request(
+                model=model,
+                prompt=prompt,
+                image=image,
+                image_edit_optional_request_params=params,
+                litellm_params=litellm_params,
+                headers=headers,
+            ),
+        )
 
     def transform_image_edit_response(
         self,

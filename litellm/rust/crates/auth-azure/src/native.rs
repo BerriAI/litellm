@@ -991,7 +991,7 @@ mod tests {
     async fn a_failed_token_post_keeps_what_python_reports_from_it(
         #[case] status: StatusCode,
         #[case] retry_after: Option<&'static str>,
-        #[case] answered: Option<u16>,
+        #[case] reported_status: Option<u16>,
     ) {
         let endpoint = Arc::new(FailingTokenEndpoint {
             status,
@@ -1008,7 +1008,7 @@ mod tests {
 
         match (
             litellm_error::find::<crate::EntraTokenFailure>(&error),
-            answered,
+            reported_status,
         ) {
             (Some(crate::EntraTokenFailure::Response(response)), Some(expected)) => {
                 assert_eq!(response.status, expected);
@@ -1361,6 +1361,52 @@ mod tests {
             "{}",
             litellm_error::Report::new(&error)
         );
+    }
+
+    #[rstest::rstest]
+    #[case::aks(None)]
+    #[case::empty_app_service_endpoint(Some("IDENTITY_ENDPOINT"))]
+    #[case::empty_msi_endpoint(Some("MSI_ENDPOINT"))]
+    #[tokio::test]
+    async fn a_managed_identity_exchanges_the_projected_assertion_for_the_configured_client(
+        #[case] empty_endpoint: Option<&str>,
+    ) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "projected-assertion").unwrap();
+        let environment = |name: &str| match name {
+            "AZURE_AUTHORITY_HOST" => Some("https://login.test/".to_owned()),
+            "AZURE_TENANT_ID" => Some("pod-tenant".to_owned()),
+            "AZURE_FEDERATED_TOKEN_FILE" => Some(file.path().to_str().unwrap().to_owned()),
+            "AZURE_CLIENT_ID" => Some("pod-client".to_owned()),
+            _ if Some(name) == empty_endpoint => Some(String::new()),
+            _ => None,
+        };
+        let transport = Arc::new(RecordingTokenClient::default());
+        let service = crate::AzureAuthService::with_acquirer(Arc::new(
+            NativeAzureTokenAcquirer::with_transport(4, Transport::new(transport.clone())),
+        ));
+        let scope = "https://redis.azure.com/.default";
+        let identity = crate::AzureIdentity::ManagedIdentity {
+            client_id: "redis-client".to_owned(),
+        };
+
+        let token = service
+            .identity_token(&identity, scope, &environment)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(token.secret().expose(), "native-token");
+        let requests = transport.requests.lock().unwrap();
+        let [(url, body)] = requests.as_slice() else {
+            panic!("expected a single token exchange");
+        };
+        assert_eq!(url, "https://login.test/pod-tenant/oauth2/v2.0/token");
+        let form = url::form_urlencoded::parse(body.as_bytes())
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(form["client_id"], "redis-client");
+        assert_eq!(form["client_assertion"], "projected-assertion");
+        assert_eq!(form["scope"], scope);
     }
 
     #[rstest::rstest]

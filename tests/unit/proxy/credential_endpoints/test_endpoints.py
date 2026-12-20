@@ -1704,6 +1704,44 @@ def test_create_credential_still_answers_200_for_a_name_that_is_free(credential_
     find_by_name.assert_not_awaited(), "the unique index is the guard; create must not add a lookup"
 
 
+def test_create_credential_stores_the_name_without_surrounding_whitespace(credential_store):
+    """Regression for #46598: a padded name was stored verbatim, so the trimmed name a browser
+    sends on delete and update never matched it."""
+    create: Final = AsyncMock(return_value=None)
+    credential_store(create=create)
+
+    response: Final = _create_credential(
+        {
+            "credential_name": "  Openrouter 11/08 ",
+            "credential_values": {"api_base": "https://example.com"},
+            "credential_info": {},
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert create.await_args.kwargs["data"]["credential_name"] == "Openrouter 11/08"
+    served_names: Final = [credential.credential_name for credential in litellm.credential_list]
+    assert served_names == ["Openrouter 11/08"], f"memory must serve the stored name: {served_names}"
+
+
+@pytest.mark.parametrize("blank_name", ("", "   ", "\t\n"))
+def test_create_credential_rejects_a_blank_name(credential_store, blank_name):
+    create: Final = AsyncMock(return_value=None)
+    credential_store(create=create)
+
+    response: Final = _create_credential(
+        {
+            "credential_name": blank_name,
+            "credential_values": {"api_base": "https://example.com"},
+            "credential_info": {},
+        },
+    )
+
+    assert response.status_code == 400, f"blank name answered {response.status_code}: {response.text}"
+    assert response.json()["error"]["param"] == "credential_name", response.text
+    create.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "host",
     ["https://x.ghe.com", "ghes.example.com", "x.ghe.com:443", "a.b.ghe.com"],
