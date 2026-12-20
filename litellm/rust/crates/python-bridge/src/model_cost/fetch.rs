@@ -11,7 +11,7 @@ use pyo3::types::PyBytes;
 
 /// A cost map URL and how to connect to it. An `s3://` URL reaches S3 as an AWS SDK finds it in the environment,
 /// with LiteLLM's `AWS_REGION_NAME` winning over the region it finds. A `gs://` URL reaches Cloud Storage with Google
-/// application default credentials
+/// application default credentials. A `file://` URL is read from the local disk, with no network
 #[pyclass(frozen, name = "CostMapSource", module = "litellm.rust_bridge._rust")]
 pub(crate) struct CostMapSource(pub(super) Connection);
 

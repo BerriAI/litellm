@@ -312,6 +312,7 @@ async fn a_failure_reason_drops_url_credentials() {
     "<unparseable URL>"
 )]
 #[case::s3_without_a_key("s3://prices", "s3://prices")]
+#[case::file_on_another_host("file://fileserver/cost.json", "file://fileserver/cost.json")]
 #[tokio::test]
 async fn an_unfetchable_url_fails_without_a_request(#[case] url: &str, #[case] shown: &str) {
     let failed = fetched(url, POLICY).await.unwrap_err();
@@ -780,4 +781,70 @@ async fn a_body_of_exactly_100_mib_is_fetched() {
     ))]);
     let fetched = fetched(&upstream.url(), POLICY).await.unwrap();
     assert_eq!(fetched.body.len(), 100 * 1024 * 1024);
+}
+
+fn file_url(path: &std::path::Path) -> String {
+    url::Url::from_file_path(path).unwrap().into()
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_file_url_reads_the_local_file_without_an_etag() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("cost map.json");
+    std::fs::write(&path, br#"{"pinned": {"litellm_provider": "openai"}}"#).unwrap();
+    let fetched = fetched(&file_url(&path), POLICY).await.unwrap();
+    assert_eq!(
+        fetched,
+        Fetched {
+            body: br#"{"pinned": {"litellm_provider": "openai"}}"#.to_vec(),
+            etag: None,
+        }
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_missing_file_fails_once_with_the_io_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = file_url(&directory.path().join("missing.json"));
+    let failed = fetched(&url, POLICY).await.unwrap_err();
+    assert!(
+        failed.reason.starts_with(&format!(
+            "error fetching {url}: could not read the cost map file: "
+        )),
+        "{}",
+        failed.reason
+    );
+    assert!(!failed.reason.contains("attempts"), "{}", failed.reason);
+    assert!(!failed.retryable);
+}
+
+fn file_of(length: u64) -> tempfile::NamedTempFile {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    file.as_file().set_len(length).unwrap();
+    file
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_file_of_exactly_100_mib_is_read() {
+    let file = file_of(100 * 1024 * 1024);
+    let fetched = fetched(&file_url(file.path()), POLICY).await.unwrap();
+    assert_eq!(fetched.body.len(), 100 * 1024 * 1024);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_file_over_100_mib_fails_without_a_retry() {
+    let file = file_of(100 * 1024 * 1024 + 1);
+    let failed = fetched(&file_url(file.path()), POLICY).await.unwrap_err();
+    assert!(
+        failed
+            .reason
+            .contains("response body is over the 104857600 byte limit"),
+        "{}",
+        failed.reason
+    );
+    assert!(!failed.retryable);
 }

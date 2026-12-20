@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -9,6 +10,7 @@ use litellm_s3::sdk::config::retry::RetryConfig;
 use litellm_s3::sdk::config::timeout::TimeoutConfig;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::header::{ETAG, HeaderMap, RETRY_AFTER};
+use tokio::io::AsyncReadExt;
 use url::Url;
 
 use crate::{Error, GcsAccess, GcsUri, RETRYABLE_STATUSES, S3Access};
@@ -197,6 +199,26 @@ pub(crate) async fn gcs(
         timeout.saturating_sub(started.elapsed()),
     )
     .await
+}
+
+/// A missing or unreadable file stays that way, so no failure is retried
+pub(crate) async fn file(path: &Path) -> Result<Fetched, Rejected> {
+    let read = async {
+        let mut body = Vec::new();
+        tokio::fs::File::open(path)
+            .await?
+            .take(MAX_BODY_BYTES + 1)
+            .read_to_end(&mut body)
+            .await?;
+        Ok::<_, std::io::Error>(body)
+    };
+    let body = read
+        .await
+        .map_err(|error| Rejected::fatal(Error::file_read(error)))?;
+    if body.len() as u64 > MAX_BODY_BYTES {
+        return Err(Rejected::fatal(Error::body_too_large(MAX_BODY_BYTES)));
+    }
+    Ok(Fetched { body, etag: None })
 }
 
 async fn bounded_token<T>(

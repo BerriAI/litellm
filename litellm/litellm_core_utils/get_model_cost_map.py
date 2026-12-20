@@ -12,8 +12,8 @@ Invariant: the Rust core holds the logic every host shares, and each host owns i
 
 A rule the Rust gateway would also need does not belong in this file.
 
-``LITELLM_LOCAL_MODEL_COST_MAP=True`` or offline mode turns the remote map off. The ``lite`` and ``litellm-proxy`` CLI
-entry points also serve the bundled map without fetching.
+``LITELLM_LOCAL_MODEL_COST_MAP=True`` or offline mode turns the remote map off, though offline mode still reads a
+``file://`` URL. The ``lite`` and ``litellm-proxy`` CLI entry points also serve the bundled map without fetching.
 """
 
 import atexit
