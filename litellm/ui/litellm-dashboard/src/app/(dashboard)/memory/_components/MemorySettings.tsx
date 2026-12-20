@@ -35,7 +35,7 @@ export function MemorySettings() {
           {t("memory.settings.enable")}{" "}
           <a
             className="underline"
-            href="https://github.com/BerriAI/litellm/discussions/new?category=ideas&title=Feedback+on+beta+memory+features"
+            href="https://github.com/BerriAI/litellm/discussions/60052"
             target="_blank"
             rel="noreferrer"
           >

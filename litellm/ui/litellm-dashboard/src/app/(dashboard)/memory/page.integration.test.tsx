@@ -44,7 +44,7 @@ describe("Memory page access by role", () => {
     expect(screen.getByText(/For semantic search/)).toHaveTextContent("memory_embedding_model");
     expect(screen.getByRole("link", { name: "Share feedback on GitHub" })).toHaveAttribute(
       "href",
-      expect.stringContaining("/discussions/"),
+      "https://github.com/BerriAI/litellm/discussions/60052",
     );
   });
 
