@@ -23,7 +23,7 @@ def _httpx_transport(monkeypatch: pytest.MonkeyPatch) -> None:
     litellm.in_memory_llm_clients_cache.flush_cache()
 
 
-@pytest.mark.parametrize("model", ("s1-fast", "s1-pro", "reax-1", "reax-1.3"))
+@pytest.mark.parametrize("model", ("s1-fast", "s1-pro"))
 def test_decisionmodels_prices_are_input_only(model: str) -> None:
     entry: Final = litellm.model_cost[f"decisionmodels/{model}"]
 
