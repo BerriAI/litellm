@@ -224,7 +224,7 @@ class BaseAnthropicMessagesConfig(ABC):
             is_claude_strict_tools_rejection,
             messages_with_renamed_tool_use_ids,
             stripped_the_unsigned_thinking_that_opened_the_final_turn,
-            strips_thinking_from_anthropic_messages_request,
+            strips_invalid_thinking_block_from_anthropic_messages_request,
             tools_without_strict,
             validated_object_mapping,
         )
@@ -256,7 +256,7 @@ class BaseAnthropicMessagesConfig(ABC):
         strips_an_invalid_thinking_block: Final = (
             is_anthropic_thinking_strip_error(error_text)
             and body is not None
-            and strips_thinking_from_anthropic_messages_request(body)
+            and strips_invalid_thinking_block_from_anthropic_messages_request(body, error_text)
         )
         return strips_an_invalid_thinking_block or lost_leading_thinking_to_the_strip
 
@@ -273,6 +273,7 @@ class BaseAnthropicMessagesConfig(ABC):
             is_anthropic_tool_use_id_pattern_error,
             is_claude_strict_tools_rejection,
             messages_with_renamed_tool_use_ids,
+            strip_invalid_thinking_blocks_from_anthropic_messages_request_dict,
             strip_thinking_blocks_from_anthropic_messages_request_dict,
             tools_without_strict,
             warn_claude_strict_tools_dropped,
@@ -283,10 +284,9 @@ class BaseAnthropicMessagesConfig(ABC):
         )
         if lost_leading_thinking:
             drop_clear_thinking_edits(request_data)
-        if lost_leading_thinking or (
-            e.response.status_code == 400 and is_anthropic_thinking_strip_error(e.response.text)
-        ):
             strip_thinking_blocks_from_anthropic_messages_request_dict(request_data)
+        elif e.response.status_code == 400 and is_anthropic_thinking_strip_error(e.response.text):
+            strip_invalid_thinking_blocks_from_anthropic_messages_request_dict(request_data, e.response.text)
         renamed_messages: Final = (
             messages_with_renamed_tool_use_ids(request_data.get("messages"))
             if e.response.status_code == 400 and is_anthropic_tool_use_id_pattern_error(e.response.text)

@@ -73,7 +73,9 @@ def test_is_anthropic_messages_url(url: str, expected: bool) -> None:
         pytest.param(None, "https://api.anthropic.com/v1/messages", 512, id="default-upstream"),
         pytest.param(None, "https://api.anthropic.com:443/v1/messages/", 512, id="default-upstream-explicit-port"),
         pytest.param("http://relay.test:8080", "https://api.anthropic.com/v1/messages", 512, id="direct-target"),
-        pytest.param("https://api.anthropic.com", "https://api.anthropic.com/v1/messages", 512, id="configured-default"),
+        pytest.param(
+            "https://api.anthropic.com", "https://api.anthropic.com/v1/messages", 512, id="configured-default"
+        ),
         pytest.param("http://relay.test:8080", "http://relay.test:8080/v1/messages", 255, id="configured-upstream"),
         pytest.param("http://relay.test:8080/a", "http://relay.test:8080/a/v1/messages", 255, id="configured-prefix"),
         pytest.param("https://Relay.Test", "https://relay.test/v1/messages", 255, id="configured-upper-case-host"),
@@ -1741,6 +1743,95 @@ class TestAnthropicThinkingSignatureSelfHeal:
             "context_management": context_management,
         }
 
+    @pytest.mark.parametrize(
+        ("error_text", "expected_messages"),
+        [
+            pytest.param(
+                "messages.1.content.0: Invalid `signature` in `thinking` block",
+                [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": [{"type": "text", "text": "one"}]},
+                    {"role": "user", "content": "again"},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": "good", "signature": "y"},
+                            {"type": "text", "text": "two"},
+                        ],
+                    },
+                ],
+                id="only-the-named-block-is-removed",
+            ),
+            pytest.param(
+                "Invalid `signature` in `thinking` block",
+                [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": [{"type": "text", "text": "one"}]},
+                    {"role": "user", "content": "again"},
+                    {"role": "assistant", "content": [{"type": "text", "text": "two"}]},
+                ],
+                id="an-unnamed-rejection-removes-every-thinking-block",
+            ),
+        ],
+    )
+    def test_strip_invalid_thinking_blocks_keeps_thinking_and_other_turns(
+        self, error_text: str, expected_messages: list[dict[str, object]]
+    ) -> None:
+        from litellm.llms.anthropic.common_utils import (
+            strip_invalid_thinking_blocks_from_anthropic_messages_request_dict,
+            strips_invalid_thinking_block_from_anthropic_messages_request,
+        )
+
+        data: Final[dict[str, object]] = {
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "bad", "signature": "x"},
+                        {"type": "text", "text": "one"},
+                    ],
+                },
+                {"role": "user", "content": "again"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "good", "signature": "y"},
+                        {"type": "text", "text": "two"},
+                    ],
+                },
+            ],
+            "thinking": {"type": "adaptive"},
+        }
+        assert strips_invalid_thinking_block_from_anthropic_messages_request(data, error_text) is True
+        strip_invalid_thinking_blocks_from_anthropic_messages_request_dict(data, error_text)
+        assert data == {"messages": expected_messages, "thinking": {"type": "adaptive"}}
+
+    def test_strip_invalid_thinking_blocks_leaves_a_request_without_the_named_block_alone(self) -> None:
+        from litellm.llms.anthropic.common_utils import (
+            strip_invalid_thinking_blocks_from_anthropic_messages_request_dict,
+            strips_invalid_thinking_block_from_anthropic_messages_request,
+        )
+
+        data: Final[dict[str, object]] = {
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "good", "signature": "y"},
+                        {"type": "text", "text": "one"},
+                    ],
+                },
+            ],
+            "thinking": {"type": "adaptive"},
+        }
+        error_text: Final = "messages.3.content.3: Invalid `signature` in `thinking` block"
+        assert strips_invalid_thinking_block_from_anthropic_messages_request(data, error_text) is False
+        strip_invalid_thinking_blocks_from_anthropic_messages_request_dict(data, error_text)
+        assert data["thinking"] == {"type": "adaptive"}
+        assert data["messages"][1]["content"][0]["type"] == "thinking"
+
     def test_strip_thinking_request_dict_drops_thinking_without_a_clear_thinking_edit(self) -> None:
         from litellm.llms.anthropic.common_utils import (
             strip_thinking_blocks_from_anthropic_messages_request_dict,
@@ -2249,7 +2340,7 @@ class TestAnthropicThinkingSignatureSelfHeal:
         req = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
         err_text = (
             '{"type":"error","error":{"type":"invalid_request_error",'
-            '"message":"messages.3.content.3: Invalid `signature` in `thinking` block"},'
+            '"message":"messages.0.content.0: Invalid `signature` in `thinking` block"},'
             '"request_id":"req_011Ca2EtQDxp7x6RGUY2jVn9"}'
         )
         resp = httpx.Response(400, request=req, text=err_text)
@@ -2287,7 +2378,7 @@ class TestAnthropicThinkingSignatureSelfHeal:
             "thinking": {"type": "enabled", "budget_tokens": 1024},
         }
         config.transform_anthropic_messages_request_on_http_error(err, data)
-        assert "thinking" not in data
+        assert data["thinking"] == {"type": "enabled", "budget_tokens": 1024}
         assert data["messages"] == []
 
     @pytest.mark.parametrize(
@@ -4834,7 +4925,12 @@ def test_a_replayed_tool_search_keeps_the_tools_it_found_that_the_follow_up_stil
             },
         }
 
-    weather_call: Final = {"type": "tool_use", "id": "toolu_01Weather", "name": "get_weather", "input": {"city": "Paris"}}
+    weather_call: Final = {
+        "type": "tool_use",
+        "id": "toolu_01Weather",
+        "name": "get_weather",
+        "input": {"city": "Paris"},
+    }
     messages: Final = [
         {"role": "user", "content": "What is the weather and the time in Paris?"},
         {"role": "assistant", "content": [search_use, search_result("get_weather", "get_local_time"), weather_call]},
@@ -4898,7 +4994,9 @@ def test_auto_injection_reads_a_deployments_own_prompt_caching_flag_not_a_siblin
         ]
     )
 
-    assert {name: supports_anthropic_cache_control(model, "bedrock", model_infos[name]) for name in registration_order} == {
+    assert {
+        name: supports_anthropic_cache_control(model, "bedrock", model_infos[name]) for name in registration_order
+    } == {
         "caching-off": False,
         "unflagged": True,
     }
@@ -4925,7 +5023,9 @@ def test_auto_injection_honors_a_register_model_opt_out_made_under_the_provider_
 
 
 @pytest.mark.parametrize("route_prefix", ["bedrock/", "bedrock/converse/"])
-def test_auto_injection_honors_a_register_model_opt_out_made_under_a_bedrock_route_prefixed_name(route_prefix: str) -> None:
+def test_auto_injection_honors_a_register_model_opt_out_made_under_a_bedrock_route_prefixed_name(
+    route_prefix: str,
+) -> None:
     from litellm.llms.anthropic.common_utils import supports_anthropic_cache_control
     from litellm.utils import catalog_with_runtime_registrations
 

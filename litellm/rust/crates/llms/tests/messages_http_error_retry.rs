@@ -51,9 +51,11 @@ fn every_messages_provider_retries_like_the_python_base_config(
             let status = u16::try_from(case["status"].as_u64().unwrap()).unwrap();
             let expected = case["retried"].as_bool().unwrap().then(|| {
                 if case["stripped"].as_bool().unwrap() {
+                    let mut stripped = table["stripped_request"].clone();
+                    stripped["thinking"] = case["thinking"].clone();
                     RetriedRequest {
                         reasons: vec![RetryReason::ThinkingSignature],
-                        body: table["stripped_request"].clone(),
+                        body: stripped,
                         recovered_error: None,
                     }
                 } else {
@@ -111,7 +113,9 @@ fn every_messages_provider_drops_rejected_strict_tools_like_the_python_base_conf
                 let mut reasons = Vec::new();
                 let mut expected = if case["stripped"].as_bool().unwrap() {
                     reasons.push(RetryReason::ThinkingSignature);
-                    replay["stripped_request"].clone()
+                    let mut stripped = replay["stripped_request"].clone();
+                    stripped["thinking"] = case["thinking"].clone();
+                    stripped
                 } else {
                     body.clone()
                 };

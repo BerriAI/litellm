@@ -44,6 +44,7 @@ use crate::{
         optionally_handle_anthropic_oauth, requires_native_compaction_beta, strip_advisor_blocks,
         strip_encrypted_reasoning_blocks_restoring_redacted_data, strip_raw_advisor_blocks,
         strip_raw_encrypted_reasoning_blocks, strip_raw_unsigned_thinking_blocks,
+        strip_invalid_thinking_blocks_from_anthropic_messages_request,
         strip_thinking_blocks_from_anthropic_messages_request, strip_unsigned_thinking_blocks,
         tools_without_strict, without_clear_thinking_edits,
     },
@@ -311,8 +312,10 @@ pub fn should_retry_anthropic_messages_on_http_error(
             && context.caller_final_turn_opens_with_unsigned_thinking
             && !raw_final_turn_opens_with_unsigned_thinking(request_body.get("messages"));
     let strips_an_invalid_thinking_block = is_anthropic_thinking_strip_error(error_text)
-        && strip_thinking_blocks_from_anthropic_messages_request(request_body.clone())
-            != *request_body;
+        && strip_invalid_thinking_blocks_from_anthropic_messages_request(
+            request_body.clone(),
+            error_text,
+        ) != *request_body;
     strips_an_invalid_thinking_block || lost_leading_thinking_to_the_strip
 }
 
@@ -329,7 +332,7 @@ pub fn transform_anthropic_messages_request_on_http_error(
         ))
     } else if status == 400 && is_anthropic_thinking_strip_error(error_text) {
         reasons.push(RetryReason::ThinkingSignature);
-        strip_thinking_blocks_from_anthropic_messages_request(request_body)
+        strip_invalid_thinking_blocks_from_anthropic_messages_request(request_body, error_text)
     } else {
         request_body
     };
@@ -2601,9 +2604,16 @@ mod tests {
                     body.clone(),
                 );
                 let expected = if stripped {
+                    let body = if error_text.contains("must start with a thinking block") {
+                        table["fully_stripped_request"].clone()
+                    } else {
+                        let mut stripped = table["stripped_request"].clone();
+                        stripped["thinking"] = case["thinking"].clone();
+                        stripped
+                    };
                     RetriedRequest {
                         reasons: vec![RetryReason::ThinkingSignature],
-                        body: table["stripped_request"].clone(),
+                        body,
                         recovered_error: None,
                     }
                 } else {
@@ -2696,7 +2706,9 @@ mod tests {
                 let mut reasons = Vec::new();
                 let mut expected = if case["stripped"].as_bool().unwrap() {
                     reasons.push(RetryReason::ThinkingSignature);
-                    replay["stripped_request"].clone()
+                    let mut stripped = replay["stripped_request"].clone();
+                    stripped["thinking"] = case["thinking"].clone();
+                    stripped
                 } else {
                     body.clone()
                 };

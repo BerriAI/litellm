@@ -49,6 +49,7 @@ class _RetryCase(TypedDict):
 class _RetryTable(TypedDict):
     request: ReadOnly[Mapping[str, object]]
     stripped_request: ReadOnly[Mapping[str, object]]
+    fully_stripped_request: ReadOnly[Mapping[str, object]]
     cases: ReadOnly[tuple[_RetryCase, ...]]
 
 
@@ -220,7 +221,12 @@ def test_the_http_error_retry_matches_the_shared_cases(config: BaseAnthropicMess
     )
 
     assert retried is case["retried"]
-    assert transformed == (RETRY["stripped_request"] if case["stripped"] else body)
+    if not case["stripped"]:
+        assert transformed == body
+    elif is_anthropic_missing_leading_thinking_error(case["error_text"]):
+        assert transformed == RETRY["fully_stripped_request"]
+    else:
+        assert transformed == {**RETRY["stripped_request"], "thinking": case["thinking"]}
 
 
 @pytest.mark.parametrize(
@@ -300,6 +306,7 @@ def test_the_strict_tools_retry_matches_the_shared_cases(
     }
     expected: Final = {
         **copy.deepcopy(RETRY["stripped_request"] if case["stripped"] else body),
+        **({"thinking": case["thinking"]} if case["stripped"] else {}),
         "tools": list(STRICT_RETRY["tools_without_strict"] if case["strict_dropped"] else STRICT_RETRY["tools"]),
     }
 

@@ -1511,6 +1511,64 @@ pub fn strip_thinking_blocks_from_anthropic_messages_request(request_body: Value
     Value::Object(body)
 }
 
+fn named_thinking_block_locations(error_text: &str) -> HashSet<(usize, usize)> {
+    error_text
+        .match_indices("messages.")
+        .filter_map(|(start, _)| {
+            let rest = &error_text[start + "messages.".len()..];
+            let (message_index, rest) = rest.split_once(".content.")?;
+            let block_digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            Some((message_index.parse().ok()?, block_digits.parse().ok()?))
+        })
+        .collect()
+}
+
+/// The request with only the thinking block the provider error names removed, so
+/// valid thinking in other turns and the top-level `thinking` parameter survive
+/// the retry. An error naming no block removes every thinking block, and an
+/// error naming a block this request does not hold changes nothing.
+pub fn strip_invalid_thinking_blocks_from_anthropic_messages_request(
+    request_body: Value,
+    error_text: &str,
+) -> Value {
+    let locations = named_thinking_block_locations(error_text);
+    let Value::Object(mut body) = request_body else {
+        return request_body;
+    };
+    if let Some(Value::Array(messages)) = body.get_mut("messages") {
+        if locations.is_empty() {
+            *messages = std::mem::take(messages)
+                .into_iter()
+                .filter_map(without_thinking_value_blocks)
+                .collect();
+        } else {
+            *messages = std::mem::take(messages)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(message_index, message)| {
+                    let Value::Object(mut message) = message else {
+                        return Some(message);
+                    };
+                    if let Some(Value::Array(content)) = message.get_mut("content") {
+                        let before = content.len();
+                        let mut block_index = 0;
+                        content.retain(|block| {
+                            let named = locations.contains(&(message_index, block_index));
+                            block_index += 1;
+                            !(named && is_thinking_value_block(block))
+                        });
+                        if content.is_empty() && before > 0 {
+                            return None;
+                        }
+                    }
+                    Some(Value::Object(message))
+                })
+                .collect();
+        }
+    }
+    Value::Object(body)
+}
+
 fn is_clear_thinking_edit(edit: &Value) -> bool {
     edit.get("type")
         .and_then(Value::as_str)
