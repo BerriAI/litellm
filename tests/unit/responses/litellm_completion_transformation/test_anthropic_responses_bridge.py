@@ -1728,8 +1728,13 @@ def test_responses_code_interpreter_naming_an_openai_container_answers_400_or_ru
     ["container_abc", ResponsesAPIRequestUtils.build_container_id("anthropic", None, "container_abc")],
     ids=["provider_id", "litellm_encoded_id"],
 )
+@pytest.mark.parametrize(
+    "code_tool",
+    [_CODE_INTERPRETER, {"type": CLAUDE_CODE_EXECUTION_TOOL_TYPE, "name": "code_execution"}],
+    ids=["code_interpreter", "claude_code_execution"],
+)
 def test_replaying_a_code_interpreter_call_runs_the_next_turn_in_its_claude_container(
-    respx_mock: respx.MockRouter, replayed_container_id: str
+    respx_mock: respx.MockRouter, replayed_container_id: str, code_tool: Mapping[str, object]
 ) -> None:
     route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
         return_value=_anthropic_message({"type": "text", "text": "hello-42"})
@@ -1737,7 +1742,7 @@ def test_replaying_a_code_interpreter_call_runs_the_next_turn_in_its_claude_cont
 
     litellm.responses(
         model=_MODEL,
-        tools=[_CODE_INTERPRETER],
+        tools=[code_tool],
         api_key="mock_api_key",
         input=[
             {"role": "user", "content": "Write hello-42 to /tmp/state.txt."},

@@ -1605,7 +1605,9 @@ def _claude_container_to_reuse(
         for tool in parts_of(tools)
         if message_field(tool, "type") == "code_interpreter"
     )
-    if not containers_named or not provider_builds_anthropic_request(model, custom_llm_provider):
+    if not (containers_named or runs_claude_code_execution(tools)) or not provider_builds_anthropic_request(
+        model, custom_llm_provider
+    ):
         return None
     claude_containers_named: Final = tuple(
         claude_container_named(container, drop_params) for container in containers_named
