@@ -131,7 +131,7 @@ class RouterHubMessagesChatConfig(AnthropicConfig):
         raw_reverse_map: Final = (
             litellm_params.get(ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY) if litellm_params is not None else None
         )
-        tool_name_reverse_map: Final[dict[str, str] | None] = (
+        tool_name_reverse_map: Final = (
             TypeAdapter(dict[str, str]).validate_python(raw_reverse_map)
             if isinstance(raw_reverse_map, Mapping)
             else None
