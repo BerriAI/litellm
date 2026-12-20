@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
@@ -11,11 +12,13 @@ from typing_extensions import assert_never
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.agent_endpoints import agent_history
-from litellm.proxy.agent_endpoints.agent_history import SaveKind, Version
+from litellm.proxy.agent_endpoints.agent_history import Revision, SaveKind, Version
 from litellm.proxy.agent_endpoints.agent_snapshot import (
     AgentSnapshot,
     HistoryKeyUnavailable,
     UnreadableRevision,
+    canonical_json_bytes,
+    same_configuration,
 )
 from litellm.proxy.agent_endpoints.change_refusal import Refused, stale
 from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
@@ -55,6 +58,7 @@ _LOCK_KEYS: Final = (
 )
 _LOCK_PERMISSION: Final = 'SELECT 1 FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id = $1 FOR UPDATE'
 _VERSION: Final[TypeAdapter[int]] = TypeAdapter(Version)
+_OBJECT: Final = TypeAdapter(dict[str, object])
 _STORED_JSON: Final[TypeAdapter[object]] = TypeAdapter(object)
 _STORED_JSON_COLUMNS: Final = frozenset(
     ("agent_card_params", "litellm_params", "static_headers", "kill_switch", "object_permission", "identity")
@@ -86,7 +90,17 @@ class Delete:
     agent_id: str
 
 
+@dataclass(frozen=True, slots=True)
+class Reviewed:
+    """A configuration someone approved against ``made_from``, or against no agent at all when that is None."""
+
+    agent_id: str
+    made_from: int | None
+    snapshot: AgentSnapshot = field(repr=False)
+
+
 AdminChange: TypeAlias = Create | Replace | Patch | Delete
+Record: TypeAlias = Callable[["PrismaTransaction", int], Awaitable[Revision | Refused]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,11 +268,13 @@ async def _record_previous(tx: PrismaTransaction, agent_id: str, version: int) -
     )
 
 
-async def _advance(tx: PrismaTransaction, change: Replace | Patch | Delete) -> int | Refused:
+async def _advance(tx: PrismaTransaction, change: Replace | Patch | Delete | Reviewed) -> int | Refused:
     state: Final = await tx.query_first(_STATE, change.agent_id)
     if state is None:
-        return Refused("not_found", "Agent not found.")
+        return stale(None) if isinstance(change, Reviewed) else Refused("not_found", "Agent not found.")
     version: Final = _VERSION.validate_python(state["version"])
+    if isinstance(change, Reviewed) and version != change.made_from:
+        return stale(version)
     # Other writers lock keys and permissions before the agent row, so this has to as well.
     if isinstance(change, Delete) and state["identity_managed"]:
         await tx.query_raw(_LOCK_KEYS, change.agent_id)
@@ -271,8 +287,39 @@ async def _advance(tx: PrismaTransaction, change: Replace | Patch | Delete) -> i
     try:
         await _record_previous(tx, change.agent_id, claimed - 1)
     except UnreadableRevision:
+        if isinstance(change, Reviewed):
+            raise
         verbose_proxy_logger.warning("History omits what agent %s was, because it cannot be read", change.agent_id)
     return claimed
+
+
+async def _write_reviewed(tx: PrismaTransaction, reviewed: Reviewed, actor: str) -> AgentResponse:
+    values: Final = _OBJECT.validate_json(canonical_json_bytes(reviewed.snapshot))
+    columns: Final = {
+        "agent_card_params": json.dumps(values["agent_card_params"] or {}),
+        "litellm_params": json.dumps(values["litellm_params"]),
+        "static_headers": json.dumps(values["static_headers"] or {}),
+        "extra_headers": reviewed.snapshot.extra_headers or (),
+        "updated_by": actor,
+    }
+    include: Final = {"object_permission": True, "identity": True}
+    row: Final = (
+        await tx.litellm_agentstable.create(
+            data={
+                **columns,
+                "agent_id": reviewed.agent_id,
+                "agent_name": reviewed.snapshot.agent_name,
+                "kill_switch": json.dumps(None),
+                "created_by": actor,
+            },
+            include=include,
+        )
+        if reviewed.made_from is None
+        else await tx.litellm_agentstable.update(where={"agent_id": reviewed.agent_id}, data=columns, include=include)
+    )
+    if row is None:
+        raise UnreadableRevision("The agent disappeared while its version was locked.")
+    return AgentResponse.model_validate(row.model_dump())
 
 
 async def _create(tx: PrismaTransaction, registry: AgentRegistry, change: Create, actor: str) -> Saved | Refused:
@@ -355,3 +402,25 @@ async def commit(client: PrismaClient, registry: AgentRegistry, change: AdminCha
             "save_conflict", "This agent changed again. Reload and retry.", current_version=outcome.current_version
         )
     return outcome
+
+
+async def deploy(
+    tx: PrismaTransaction, registry: AgentRegistry, reviewed: Reviewed, actor: str, record: Record
+) -> tuple[Saved, Revision] | Refused:
+    """Save exactly what was reviewed, in the caller's transaction, with ``record`` writing its history row."""
+    if reviewed.made_from is None and registry.has_configured_name(reviewed.snapshot.agent_name):
+        return Refused("name_conflict", "This agent name is already configured.")
+    version: Final = 1 if reviewed.made_from is None else await _advance(tx, reviewed)
+    if isinstance(version, Refused):
+        return version
+    row: Final = await _write_reviewed(tx, reviewed, actor)
+    if reviewed.made_from is None:
+        claimed: Final = await _claim_version(tx, reviewed.agent_id, 0)
+        if isinstance(claimed, Refused):
+            return claimed
+    if not same_configuration(_snapshot_of(row), reviewed.snapshot):
+        return Refused("review_required", "The saved configuration would differ. Submit it for review again.")
+    revision: Final = await record(tx, version)
+    if isinstance(revision, Refused):
+        return revision
+    return Saved(reviewed.agent_id, version, row), revision
