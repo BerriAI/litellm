@@ -502,7 +502,7 @@ class TestHiddenlayerGuardrail:
         assert result is not None
 
     @pytest.mark.asyncio
-    async def test_apply_guardrail_request_leaves_a_tool_result_pdf_out_of_the_v1_scan_text(
+    async def test_apply_guardrail_request_scans_a_tool_result_pdf_filename_without_its_bytes(
         self, monkeypatch: pytest.MonkeyPatch
     ):
         monkeypatch.setenv("HIDDENLAYER_API_BASE", "https://my.hiddenlayer")
@@ -539,7 +539,12 @@ class TestHiddenlayerGuardrail:
             )
 
         sent_content = mock_post.call_args.kwargs["json"]["input"]["messages"][0]["content"]
-        assert sent_content == str([{"type": "text", "text": "Read the attached invoice"}])
+        assert sent_content == str(
+            [
+                {"type": "text", "text": "Read the attached invoice"},
+                {"type": "file", "file": {"filename": "document.pdf"}},
+            ]
+        )
 
     @pytest.mark.asyncio
     async def test_apply_guardrail_redact_with_image_content(self, monkeypatch: pytest.MonkeyPatch):
