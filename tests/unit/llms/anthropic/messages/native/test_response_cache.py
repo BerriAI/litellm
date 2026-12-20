@@ -548,12 +548,12 @@ async def _await_cache_writes() -> None:
     await asyncio.wait_for(asyncio.gather(*tuple(_PENDING_CACHE_WRITES)), timeout=10)
 
 
-async def _bridged_messages_call(model_params: Mapping[str, object], cache_key: str) -> Mapping[str, object]:
+async def _bridged_messages_call(model_params: Mapping[str, object], cache_key: str | None) -> Mapping[str, object]:
     response: Final = await handler.anthropic_messages(
         **model_params,
         max_tokens=16,
         messages=[{"role": "user", "content": "which greek letter?"}],
-        cache_key=cache_key,
+        **({} if cache_key is None else {"cache_key": cache_key}),
     )
     await _await_cache_writes()
     return response
@@ -622,6 +622,7 @@ class _RecordsReads(InMemoryCache):
         return await super().async_get_cache(key, **kwargs)
 
 
+@pytest.mark.parametrize("sends_cache_key", [True, False], ids=["caller-cache-key", "no-cache-key"])
 @pytest.mark.parametrize("model_params, upstream_url, upstream_body", _BRIDGED_MODELS)
 @pytest.mark.asyncio
 async def test_a_cached_repeat_on_a_bridged_model_reads_the_cache_once(
@@ -631,6 +632,7 @@ async def test_a_cached_repeat_on_a_bridged_model_reads_the_cache_once(
     model_params: Mapping[str, object],
     upstream_url: str,
     upstream_body: Mapping[str, object],
+    sends_cache_key: bool,
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     backend: Final = _RecordsReads()
@@ -641,9 +643,10 @@ async def test_a_cached_repeat_on_a_bridged_model_reads_the_cache_once(
         return_value=httpx.Response(200, json=dict(upstream_body))
     )
 
-    fresh: Final = await _bridged_messages_call(model_params, caller_cache_key)
+    cache_key: Final = caller_cache_key if sends_cache_key else None
+    fresh: Final = await _bridged_messages_call(model_params, cache_key)
     reads_before_repeat: Final = len(backend.keys_read)
-    repeat: Final = await _bridged_messages_call(model_params, caller_cache_key)
+    repeat: Final = await _bridged_messages_call(model_params, cache_key)
 
     assert upstream.call_count == 1
     assert repeat["content"] == fresh["content"]

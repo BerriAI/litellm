@@ -286,10 +286,11 @@ def _with_one_cache_writer(kwargs: Mapping[str, object], bridged_call_type: str)
         )
     ):
         return kwargs
-    if not cache.is_semantic_cache():
+    if cache.is_semantic_cache():
+        return {**kwargs, "cache": {**(as_str_mapping(kwargs.get("cache")) or {}), "no-cache": True, "no-store": True}}
+    if messages_cache.request_kwargs.get("cache_key") is not None:
         messages_cache.leave_store_to_bridged_call(bridged_call_type)
-        return kwargs
-    return {**kwargs, "cache": {**(as_str_mapping(kwargs.get("cache")) or {}), "no-cache": True, "no-store": True}}
+    return kwargs
 
 
 async def _with_native_safeguard_results(
