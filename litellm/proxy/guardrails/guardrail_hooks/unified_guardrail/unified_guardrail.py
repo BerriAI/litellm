@@ -373,16 +373,35 @@ def _joined_notes(items: Sequence[object]) -> Mapping[object, str]:
     )
 
 
-def _note_before_kept_trailer(scanned: str, released: str, held: str) -> str | None:
-    paragraphs: Final = re.split(r"\n\n(?=\S)", released)
-    splits: Final = (
-        ("\n\n".join(paragraphs[:end]), "\n\n".join(paragraphs[end:])) for end in range(len(paragraphs) - 1, 0, -1)
+def _is_sent_closing(scanned: str, released: str, closing: str) -> bool:
+    return (
+        closing.startswith("\n")
+        and scanned.endswith(closing)
+        and released.endswith(closing)
+        and scanned.count(closing) == released.count(closing)
     )
+
+
+def _breaks_before_sent_trailer(scanned: str, released: str, held: str, closing_at: int) -> bool:
+    return (
+        scanned.startswith(released[:closing_at])
+        and released[closing_at:].lstrip("\n") not in held
+        and _is_sent_closing(scanned, released, released[closing_at:])
+    )
+
+
+def _closing_starts(line_break: re.Match[str]) -> tuple[int, ...]:
+    return (line_break.start(), line_break.start() + 1) if line_break.group() == "\n\n" else (line_break.start(),)
+
+
+def _note_before_kept_trailer(scanned: str, released: str, held: str) -> str | None:
+    line_breaks: Final = reversed(tuple(re.finditer(r"\n\n?(?=[ \t]*\S)", released)))
+    closing_starts: Final = itertools.chain.from_iterable(_closing_starts(line_break) for line_break in line_breaks)
     return next(
         (
-            scanned[len(body) + 2 : -len(trailer) - 2]
-            for body, trailer in splits
-            if trailer not in held and scanned.startswith(f"{body}\n\n") and scanned.endswith(f"\n\n{trailer}")
+            scanned[closing_at : len(scanned) - len(released) + closing_at].removeprefix("\n\n")
+            for closing_at in closing_starts
+            if _breaks_before_sent_trailer(scanned, released, held, closing_at)
         ),
         None,
     )
@@ -396,12 +415,20 @@ def _text_after_sent_words(scanned: str, released: str) -> str:
     return scanned[words[kept - 1].end() :].removeprefix("\n\n") if kept else scanned
 
 
+def _joiner_start(before_held: str, released: str) -> int:
+    sent_words: Final = released.rsplit(maxsplit=1)
+    sent_tail: Final = released[len(released.rstrip()) - len(sent_words[-1]) :] if sent_words else ""
+    tail_at: Final = before_held.rfind(sent_tail) if sent_tail else -1
+    if tail_at < 0 or re.search(r"\w", before_held[tail_at + len(sent_tail) :]):
+        return len(before_held.rstrip(" \t"))
+    return tail_at + len(sent_tail)
+
+
 def _held_note_onward(scanned: str, released: str, held_at: int, held_end: int) -> str:
-    start: Final = len(scanned[:held_at].rstrip(" \t"))
     after_held: Final = scanned[held_end:]
-    if after_held.startswith("\n\n") and released.endswith(after_held):
-        return scanned[start:held_end]
-    return scanned[start:]
+    sent_closing: Final = after_held if _is_sent_closing(scanned, released, after_held) else ""
+    start: Final = _joiner_start(scanned[:held_at], released)
+    return scanned[start : len(scanned) - len(sent_closing)].removeprefix("\n\n")
 
 
 def _unsent_note(scanned: str, released: str, held: str) -> str:

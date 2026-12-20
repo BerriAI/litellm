@@ -2598,8 +2598,21 @@ class _StatelessNoteJoiningGuardrail(_NewestMarkerGuardrail):
 
 
 class _TaggingNoteJoiningGuardrail(_NewestMarkerGuardrail):
+    def joiner(self) -> str:
+        return " "
+
     def rewrite(self, text: str) -> str:
-        return "[reviewed] " + " ".join(text.split("\n\n"))
+        return "[reviewed] " + self.joiner().join(text.split("\n\n"))
+
+
+class _TaggingNewlineJoiningGuardrail(_TaggingNoteJoiningGuardrail):
+    def joiner(self) -> str:
+        return "\n"
+
+
+class _TaggingBarJoiningGuardrail(_TaggingNoteJoiningGuardrail):
+    def joiner(self) -> str:
+        return " | "
 
 
 class _ClosingLineGuardrail(_NewestMarkerGuardrail):
@@ -2629,17 +2642,36 @@ class _FirstRepeatSofteningGuardrail(_NewestMarkerGuardrail):
 
 
 class _MaskingDisclaimerGuardrail(_NewestMarkerGuardrail):
+    def closing_break(self) -> str:
+        return "\n\n"
+
     def mask(self, text: str) -> str:
         return text.replace("BLOCKME", "[masked]")
 
     def rewrite(self, text: str) -> str:
-        body: Final = self.mask(text).replace("\n\n[AI-generated]", "").replace("[AI-generated]", "")
-        return f"{body}\n\n[AI-generated]"
+        closing: Final = f"{self.closing_break()}[AI-generated]"
+        body: Final = self.mask(text).replace(closing, "").replace("[AI-generated]", "")
+        return f"{body}{closing}"
+
+
+class _LineDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
+    def closing_break(self) -> str:
+        return "\n"
+
+
+class _IndentedDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
+    def closing_break(self) -> str:
+        return "\n\n    -- "
 
 
 class _ContextNameDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
     def mask(self, text: str) -> str:
-        return text.replace("Jordan", "[name]") if "phone" in text else text
+        return text.replace("Jordan", "[redacted name]") if "phone" in text else text
+
+
+class _ContextNameLineDisclaimerGuardrail(_ContextNameDisclaimerGuardrail):
+    def closing_break(self) -> str:
+        return "\n"
 
 
 class _ContextNameNoticeGuardrail(_ClosingLineGuardrail):
@@ -2659,6 +2691,23 @@ class _SofteningPunctuatingGuardrail(_FirstRepeatSofteningGuardrail):
     def rewrite(self, text: str) -> str:
         softened: Final = super().rewrite(text)
         return softened if softened.endswith(".") else f"{softened}."
+
+
+class _ClosingExclamationGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return f"{text.replace('!', '')}!"
+
+
+class _ContextNameAddedSentenceGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return text.replace("Jordan now.", "[redacted name] now. Please hold.") if "phone" in text else text
+
+
+class _ContextNameLinePerNoteGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        masked: Final = text.replace("Jordan", "[redacted name]") if "phone" in text else text
+        notes: Final = (note.removesuffix("\n(checked)") for note in masked.split("\n\n"))
+        return "\n\n".join(f"{note}\n(checked)" for note in notes)
 
 
 class _MarkerHttpErrorScanGuardrail(_ScanCountingGuardrail):
@@ -3339,6 +3388,61 @@ class TestStreamingScanDedup:
                 ("Fetching now.\n", None, "Still BLOCKME."),
                 "Fetching now.\n\n\nStill [masked].",
             ),
+            (
+                _LineDisclaimerGuardrail,
+                ("Fetching now.", None, "Still fetching."),
+                "Fetching now.\n[AI-generated]\n\nStill fetching.",
+            ),
+            (
+                _LineDisclaimerGuardrail,
+                ("Fetching now.\n", None, "Still BLOCKME."),
+                "Fetching now.\n\n[AI-generated]\n\nStill [masked].",
+            ),
+            (
+                _ContextNameLineDisclaimerGuardrail,
+                ("Calling Jordan.", None, "Found the phone."),
+                "Calling Jordan.\n[AI-generated]\n\nFound the phone.",
+            ),
+            (
+                _LineDisclaimerGuardrail,
+                ("Checking.\n\nOne moment.", None, "Grabbing.\n\nOne moment."),
+                "Checking.\n\nOne moment.\n[AI-generated]\n\nGrabbing.\n\nOne moment.",
+            ),
+            (
+                _IndentedDisclaimerGuardrail,
+                ("Fetching now.", None, "Still BLOCKME."),
+                "Fetching now.\n\n    -- [AI-generated]\n\nStill [masked].",
+            ),
+            (
+                _TaggingNewlineJoiningGuardrail,
+                ("Fetching.", None, "Still fetching.", "Almost done."),
+                "[reviewed] Fetching.\n\n\nStill fetching.\n\n\nAlmost done.",
+            ),
+            (
+                _TaggingBarJoiningGuardrail,
+                ("Fetching.", None, "Still fetching.", "Almost done."),
+                "[reviewed] Fetching.\n\n | Still fetching.\n\n | Almost done.",
+            ),
+            (
+                _JoiningDisclaimerGuardrail,
+                ("Fetching.", None, "Still\n\nfetching."),
+                "Fetching.\n\n[AI-generated]\n\n Still fetching.",
+            ),
+            (
+                _ClosingExclamationGuardrail,
+                ("Fetching now", None, "Still fetching"),
+                "Fetching now!\n\nStill fetching!",
+            ),
+            (
+                _ContextNameLinePerNoteGuardrail,
+                ("Calling Jordan.", None, "Found the phone."),
+                "Calling Jordan.\n(checked)\n\nFound the phone.\n(checked)",
+            ),
+            (
+                _ContextNameAddedSentenceGuardrail,
+                ("Calling Jordan now.", None, "Found the phone."),
+                "Calling Jordan now.\n\nFound the phone.",
+            ),
         ],
         ids=[
             "note-before-the-answer",
@@ -3366,6 +3470,17 @@ class TestStreamingScanDedup:
             "ending-added-to-the-new-note-sent-when-a-later-scan-changes-a-sent-note",
             "join-space-kept-before-the-new-note-when-the-closing-line-was-sent",
             "word-masked-in-a-later-note-after-one-ending-in-a-newline",
+            "closing-line-after-one-newline-sent-once",
+            "closing-line-after-one-newline-sent-once-after-a-note-ending-in-a-newline",
+            "closing-line-after-one-newline-sent-once-when-a-later-scan-changes-a-sent-note",
+            "closing-line-after-one-newline-kept-last-when-every-note-ends-the-same",
+            "indented-closing-paragraph-sent-once-before-a-masked-note",
+            "newline-join-kept-when-each-scan-tags-the-notes-again",
+            "bar-join-kept-when-each-scan-tags-the-notes-again",
+            "closing-line-sent-once-after-a-joined-note-with-its-own-paragraph-break",
+            "ending-on-the-same-line-sent-with-the-new-note",
+            "line-after-every-note-sent-with-the-new-note-when-a-later-scan-changes-a-sent-note",
+            "sentence-a-later-scan-adds-after-a-sent-note-not-sent",
         ],
     )
     async def test_chat_note_a_guardrail_rewrites_reaches_the_client_rewritten_while_the_answer_is_the_newest_text(

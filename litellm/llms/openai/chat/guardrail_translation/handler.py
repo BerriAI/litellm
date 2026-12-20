@@ -64,6 +64,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     message_speech_styles,
     openai_tool_name,
     plain_message,
+    provider_fields_commentary,
     role_out_of_guardrail_scope,
     scoped_structured_message_indices,
     stream_item_field,
@@ -1046,12 +1047,15 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             for choice in response.choices:
                 if isinstance(choice, litellm.StreamingChoices):
                     content = choice.delta.content
+                    payload = choice.delta
                 elif isinstance(choice, litellm.Choices):
                     content = choice.message.content
+                    payload = choice.message
                 else:
                     continue
 
-                if (commentary := message_commentary(choice_payload(choice))) is not None:
+                provider_specific_fields = stream_item_field(payload, "provider_specific_fields")
+                if (commentary := provider_fields_commentary(provider_specific_fields)) is not None:
                     commentary_key = (choice.index, _COMMENTARY_CONTENT_POSITION)
                     combined_texts[commentary_key] = "\n\n".join(
                         filter(None, (combined_texts.get(commentary_key), commentary))
@@ -1061,7 +1065,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                     refusal_key: tuple[int, int | None] = (choice.index, _REFUSAL_CONTENT_POSITION)
                     combined_texts[refusal_key] = combined_texts.get(refusal_key, "") + refusal
 
-                if (preamble := _choice_json_mode_preamble_text(choice)) is not None:
+                if (preamble := _json_mode_preamble_text(provider_specific_fields)) is not None:
                     preamble_key: tuple[int, int | None] = (choice.index, _JSON_MODE_PREAMBLE_TEXT_POSITION)
                     combined_texts[preamble_key] = combined_texts.get(preamble_key, "") + preamble
 
@@ -1479,14 +1483,14 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 else:
                     continue
 
-                commentary_key = (choice.index, _COMMENTARY_CONTENT_POSITION)
-                payload = choice_payload(choice)
-                if commentary_key in guardrail_map and message_commentary(payload) is not None:
-                    write_message_commentary(
-                        payload, "" if commentary_key in already_set else guardrail_map[commentary_key]
-                    )
-                    already_set[commentary_key] = True
                 if choice.index in renoted_choice_indices:
+                    commentary_key = (choice.index, _COMMENTARY_CONTENT_POSITION)
+                    payload = choice_payload(choice)
+                    if message_commentary(payload) is not None:
+                        write_message_commentary(
+                            payload, "" if commentary_key in already_set else guardrail_map[commentary_key]
+                        )
+                        already_set[commentary_key] = True
                     drop_commentary_annotations(payload)
 
                 refusal_key: tuple[int, int | None] = (choice.index, _REFUSAL_CONTENT_POSITION)
@@ -1755,10 +1759,14 @@ def _write_choice_refusal(choice: Choices | StreamingChoices, refusal: str) -> N
     setattr(choice_payload(choice), _REFUSAL_FIELD, refusal)
 
 
-def _choice_json_mode_preamble_text(choice: object) -> str | None:
-    fields: Final = as_str_mapping(stream_item_field(choice_payload(choice), "provider_specific_fields"))
+def _json_mode_preamble_text(provider_specific_fields: object) -> str | None:
+    fields: Final = as_str_mapping(provider_specific_fields)
     preamble: Final = fields.get(JSON_MODE_PREAMBLE_TEXT_KEY) if fields is not None else None
     return preamble if isinstance(preamble, str) and preamble else None
+
+
+def _choice_json_mode_preamble_text(choice: object) -> str | None:
+    return _json_mode_preamble_text(stream_item_field(choice_payload(choice), "provider_specific_fields"))
 
 
 def _refusal_and_preamble_texts(choice: Choices | StreamingChoices) -> Iterator[tuple[int, str]]:

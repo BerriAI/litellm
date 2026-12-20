@@ -268,10 +268,13 @@ def choice_payload(choice: object) -> object | None:
     return delta if delta is not None else stream_item_field(choice, "message")
 
 
-def message_commentary(message: object) -> str | None:
-    fields: Final = stream_item_field(message, "provider_specific_fields")
-    commentary: Final = stream_item_field(fields, "commentary")
+def provider_fields_commentary(provider_specific_fields: object) -> str | None:
+    commentary: Final = stream_item_field(provider_specific_fields, "commentary")
     return commentary if isinstance(commentary, str) and commentary else None
+
+
+def message_commentary(message: object) -> str | None:
+    return provider_fields_commentary(stream_item_field(message, "provider_specific_fields"))
 
 
 def content_is_commentary(chunk: object) -> bool:
