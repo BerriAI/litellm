@@ -22043,6 +22043,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/agents/{agent_id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rollback Agent */
+        post: operations["rollback_agent_v1_agents__agent_id__rollback_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/audio/speech": {
         parameters: {
             query?: never;
@@ -22179,6 +22196,75 @@ export interface paths {
          *     ```
          */
         post: operations["cancel_batch_v1_batches__batch_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Agent Changes */
+        get: operations["list_agent_changes_v1_change_requests_get"];
+        put?: never;
+        /** Propose Agent Change */
+        post: operations["propose_agent_change_v1_change_requests_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Agent Change */
+        get: operations["get_agent_change_v1_change_requests__id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests/{id}/decide": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Decide Agent Change */
+        post: operations["decide_agent_change_v1_change_requests__id__decide_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests/{id}/withdraw": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Withdraw Agent Change */
+        post: operations["withdraw_agent_change_v1_change_requests__id__withdraw_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -28493,6 +28579,107 @@ export interface components {
             protected?: string;
             /** Signature */
             signature?: string;
+        };
+        /** AgentChangeDetail */
+        AgentChangeDetail: {
+            /** Actions */
+            actions: ("deploy" | "reject" | "withdraw")[];
+            /** Config */
+            config: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /** Current Version */
+            current_version: number | null;
+            /** Decided At */
+            decided_at: string | null;
+            /** Decided By */
+            decided_by: string | null;
+            /** Diff */
+            diff: {
+                [key: string]: unknown;
+            } | null;
+            /** Id */
+            id: string;
+            /** Kind */
+            kind: ("proposal_create" | "proposal_edit") | ("baseline" | "admin_create" | "admin_edit" | "delete" | "rollback");
+            /** Made From */
+            made_from: number | null;
+            /** Note */
+            note: string | null;
+            /** Resource Id */
+            resource_id: string;
+            /**
+             * Resource Type
+             * @constant
+             */
+            resource_type: "agent";
+            /** Restored From */
+            restored_from: number | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "proposed" | "withdrawn" | "deployed" | "rejected";
+            /** Suggested Change */
+            suggested_change: {
+                [key: string]: unknown;
+            } | null;
+            /** Team Id */
+            team_id: string | null;
+            /** Version */
+            version: number | null;
+        };
+        /** AgentChangePage */
+        AgentChangePage: {
+            /** Items */
+            items: components["schemas"]["AgentChangeSummary"][];
+            /** Next Cursor */
+            next_cursor: string | null;
+        };
+        /** AgentChangeSummary */
+        AgentChangeSummary: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /** Decided At */
+            decided_at: string | null;
+            /** Decided By */
+            decided_by: string | null;
+            /** Id */
+            id: string;
+            /** Kind */
+            kind: ("proposal_create" | "proposal_edit") | ("baseline" | "admin_create" | "admin_edit" | "delete" | "rollback");
+            /** Made From */
+            made_from: number | null;
+            /** Resource Id */
+            resource_id: string;
+            /**
+             * Resource Type
+             * @constant
+             */
+            resource_type: "agent";
+            /** Restored From */
+            restored_from: number | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "proposed" | "withdrawn" | "deployed" | "rejected";
+            /** Team Id */
+            team_id: string | null;
+            /** Version */
+            version: number | null;
         };
         /** AgentConfig */
         AgentConfig: {
@@ -55529,6 +55716,11 @@ export interface components {
          * @description Response model for UI settings
          */
         UISettingsResponse: {
+            /**
+             * Enable Change Requests
+             * @default false
+             */
+            enable_change_requests: boolean;
             /** Field Schema */
             field_schema: {
                 [key: string]: unknown;
@@ -90813,6 +91005,46 @@ export interface operations {
             };
         };
     };
+    rollback_agent_v1_agents__agent_id__rollback_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Expected Version */
+                    expected_version: number;
+                    /** Version */
+                    version: number;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangeDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     audio_speech_v1_audio_speech_post: {
         parameters: {
             query?: never;
@@ -90987,6 +91219,186 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_agent_changes_v1_change_requests_get: {
+        parameters: {
+            query?: {
+                status?: string | null;
+                resource_id?: string | null;
+                limit?: string;
+                cursor?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangePage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    propose_agent_change_v1_change_requests_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Change */
+                    change: {
+                        [key: string]: unknown;
+                    };
+                    /** Made From */
+                    made_from?: number | null;
+                    /** Resource Id */
+                    resource_id?: string | null;
+                    /**
+                     * Resource Type
+                     * @constant
+                     */
+                    resource_type: "agent";
+                    /** Team Id */
+                    team_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangeDetail"];
+                };
+            };
+        };
+    };
+    get_agent_change_v1_change_requests__id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangeDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    decide_agent_change_v1_change_requests__id__decide_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Deploy */
+                    deploy: boolean;
+                    /** Note */
+                    note?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangeDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    withdraw_agent_change_v1_change_requests__id__withdraw_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangeDetail"];
                 };
             };
             /** @description Validation Error */
