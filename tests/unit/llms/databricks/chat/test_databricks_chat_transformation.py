@@ -4159,3 +4159,63 @@ def test_gemini_image_model_returns_generated_images_next_to_the_text(respx_mock
     assert message.images == expected_images
     assert "".join(delta.content or "" for delta in deltas) == "Here you go."
     assert [image for delta in deltas for image in getattr(delta, "images", None) or ()] == expected_images
+
+
+@pytest.mark.usefixtures("_databricks_httpx_transport")
+def test_completed_response_keeps_the_streamed_message_alongside_generated_images(respx_mock: respx.MockRouter) -> None:
+    deltas: Final = (
+        {"content": [{"type": "text", "text": "Here you go."}]},
+        {"content": [_generated_image_block("YXBwbGU=")]},
+        {"content": [_generated_image_block("cGVhcg==")]},
+    )
+    respx_mock.post(DATABRICKS_CHAT_COMPLETIONS_URL).respond(
+        content=_sse_stream(deltas, "stop"), headers={"content-type": "text/event-stream"}
+    )
+
+    events: Final = list(
+        litellm.responses(
+            model="databricks/databricks-gemini-3-1-flash-image",
+            input="Draw an apple and a pear.",
+            api_base=DATABRICKS_API_BASE,
+            api_key=DATABRICKS_API_KEY,
+            stream=True,
+        )
+    )
+
+    delta: Final = next(event for event in events if event.type == "response.output_text.delta")
+    output: Final = next(event.response.output for event in events if event.type == "response.completed")
+    assert [item.type for item in output] == ["message", "image_generation_call", "image_generation_call"]
+    assert output[delta.output_index].id == delta.item_id
+    assert output[delta.output_index].content[0].text == delta.delta == "Here you go."
+    assert [image.result for image in output[1:]] == ["YXBwbGU=", "cGVhcg=="]
+
+
+@pytest.mark.usefixtures("_databricks_httpx_transport")
+def test_non_streamed_response_keeps_the_message_alongside_generated_images(respx_mock: respx.MockRouter) -> None:
+    said: Final = {"type": "text", "text": "Here you go."}
+    completion: Final = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "databricks-gemini-3-1-flash-image",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": [said, _generated_image_block("YXBwbGU=")]},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+    }
+    respx_mock.post(DATABRICKS_CHAT_COMPLETIONS_URL).respond(json=completion)
+
+    response: Final = litellm.responses(
+        model="databricks/databricks-gemini-3-1-flash-image",
+        input="Draw an apple.",
+        api_base=DATABRICKS_API_BASE,
+        api_key=DATABRICKS_API_KEY,
+    )
+
+    message: Final = next(item for item in response.output if item.type == "message")
+    images: Final = [item.result for item in response.output if item.type == "image_generation_call"]
+    assert ([part.text for part in message.content], images) == (["Here you go."], ["YXBwbGU="])
