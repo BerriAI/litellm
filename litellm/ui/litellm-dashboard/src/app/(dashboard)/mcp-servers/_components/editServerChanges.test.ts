@@ -118,7 +118,10 @@ describe("changesToSend", () => {
 
   it("does not recreate a removed cost or lose an explicit logo clear on refresh", () => {
     const next = edited({ mcp_info: { ...SAVED.mcp_info, logo_url: undefined } });
-    const current = { mcp_info: { server_name: "Search", logo_url: "/new.png" } };
+    const current = {
+      opened: { mcp_info: SAVED.mcp_info },
+      latest: { mcp_info: { server_name: "Search", logo_url: "/logo.png" } },
+    };
     const sent = changesToSend(next, SAVED, EVERY_GROUP, current);
     expect(JSON.parse(JSON.stringify(sent))).toEqual({ server_id: "srv", mcp_info: { server_name: "Search" } });
     expect(changesToSend(next, SAVED, groups("metadata"), current)).toEqual({
@@ -126,6 +129,44 @@ describe("changesToSend", () => {
       mcp_info: { logo_url: null },
     });
     expect(changesToSend(SAVED, SAVED, EVERY_GROUP, current)).toBeNull();
+  });
+
+  it("ignores a cost conflict outside the metadata editor's permissions", () => {
+    const opened = { mcp_info: SAVED.mcp_info };
+    const latest = { mcp_info: { server_name: "Search", mcp_server_cost_info: { default_cost_per_query: 2 } } };
+    const next = edited({ mcp_info: { ...SAVED.mcp_info, description: "edited", mcp_server_cost_info: {} } });
+    expect(changesToSend(next, SAVED, groups("metadata"), { opened, latest })).toEqual({
+      server_id: "srv",
+      mcp_info: { description: "edited" },
+    });
+  });
+
+  it.each([0, null, 3])("stops a stale default cost edit of %s from replacing a refreshed tool rate", (rate) => {
+    const prices = (alpha: number, base: number | null) => ({
+      server_name: "Search",
+      mcp_server_cost_info: { default_cost_per_query: base, tool_name_to_cost_per_query: { alpha } },
+    });
+    const opened = { mcp_info: prices(4, 1) };
+    const latest = { mcp_info: prices(5, 1) };
+    const next = edited({ mcp_info: prices(4, rate) });
+    expect(changesToSend(next, edited(opened), EVERY_GROUP, { opened, latest })).toBe("conflict");
+    expect(changesToSend(next, edited(opened), EVERY_GROUP, { opened, latest: opened })).toMatchObject({
+      mcp_info: prices(4, rate),
+    });
+  });
+
+  it.each(["tool_name_to_description", "tool_name_to_display_name"])("protects refreshed keys in %s", (field) => {
+    const opened = { [field]: { a: "old" } };
+    const latest = { [field]: { a: "old", b: "new" } };
+    const next = edited({ [field]: null });
+    expect(changesToSend(next, edited(opened), EVERY_GROUP, { opened, latest })).toBe("conflict");
+  });
+
+  it("does not undo a fresh tool selection when the editor empties an older list", () => {
+    const opened = { allowed_tools: ["a"] };
+    const latest = { allowed_tools: ["a", "b"] };
+    const next = edited({ allowed_tools: [] });
+    expect(changesToSend(next, edited(opened), EVERY_GROUP, { opened, latest })).toBe("conflict");
   });
 
   it("sends a proxy admin's info whole, because theirs replaces what is stored", () => {

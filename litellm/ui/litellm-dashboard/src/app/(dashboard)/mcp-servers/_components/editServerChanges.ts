@@ -1,6 +1,6 @@
 import type { MCPServer } from "@/components/mcp_tools/types";
 
-import type { EditServerPayload } from "./editServerPayload";
+import type { EditServerPayload as Payload } from "./editServerPayload";
 import { groupOfField, groupOfInfo, type EditGroup } from "./mcpAccess";
 
 export interface EditServerChanges {
@@ -35,9 +35,9 @@ const CLEARED_BY_TRANSPORT: readonly string[] = [
 
 /** A payload leaves out a flag its sign-in type does not use, so the stored flags come from the server itself. */
 export const withStoredFlags = (
-  payload: EditServerPayload,
+  payload: Payload,
   stored: Pick<MCPServer, "delegate_auth_to_upstream" | "oauth_passthrough" | "dcr_bridge">,
-): EditServerPayload => ({
+): Payload => ({
   ...payload,
   delegate_auth_to_upstream: Boolean(stored.delegate_auth_to_upstream),
   oauth_passthrough: Boolean(stored.oauth_passthrough),
@@ -53,17 +53,16 @@ const pick = (source: Readonly<Record<string, unknown>>, keys: readonly string[]
   Object.fromEntries(keys.filter((key) => key in source).map((key) => [key, source[key]]));
 
 // The server merges a role's keys into the stored ones, but replaces the whole object for a proxy admin.
-const infoChanges = (
-  next: EditServerPayload,
-  saved: EditServerPayload,
-  editable: ReadonlySet<EditGroup>,
-  latest: MCPServer["mcp_info"],
-) => {
+type Refresh = { opened: Partial<MCPServer>; latest: Partial<MCPServer> };
+const infoChanges = (next: Payload, saved: Payload, editable: ReadonlySet<EditGroup>, refresh?: Refresh) => {
   const allowlistChanged = changedKeys(next, saved).includes("allowed_tools");
   // Without the flag, the server reads an empty allowlist as "every tool".
   const flag = allowlistChanged ? ["tool_allowlist_enforced"] : [];
   const changed = [...new Set([...changedKeys({ ...next.mcp_info }, { ...saved.mcp_info }), ...flag])];
   if (changed.length === 0) return {};
+  const latest = refresh ? refresh.latest.mcp_info : next.mcp_info;
+  const newer = refresh ? changedKeys({ ...latest }, { ...refresh.opened.mcp_info }) : [];
+  if (newer.some((key) => changed.includes(key) && editable.has(groupOfInfo(key)))) return null;
   const info: Readonly<Record<string, unknown>> = { ...next.mcp_info };
   if (editable.has("proxy_admin")) {
     const current = latest ?? { server_name: next.mcp_info.server_name };
@@ -74,11 +73,11 @@ const infoChanges = (
 };
 
 export const changesToSend = (
-  next: EditServerPayload,
-  saved: EditServerPayload,
+  next: Payload,
+  saved: Payload,
   editable: ReadonlySet<EditGroup>,
-  latest: Pick<MCPServer, "mcp_info"> = next,
-): EditServerChanges | null => {
+  refresh?: Refresh,
+): EditServerChanges | "conflict" | null => {
   const changed = changedKeys(next, saved).filter((key) => key !== "mcp_info" && editable.has(groupOfField(key)));
   // A role sees a shortened URL, so sending an unedited one back would cut the saved address.
   const companions = SENT_TOGETHER.filter(([field]) => changed.includes(field))
@@ -86,6 +85,9 @@ export const changesToSend = (
     .filter((key) => editable.has("proxy_admin") || (key !== "url" && editable.has(groupOfField(key))));
   const cleared = editable.has("proxy_admin") && changed.includes("transport") ? CLEARED_BY_TRANSPORT : [];
   const keys = [...new Set([...changed, ...companions, ...cleared])];
-  const fields = { ...pick(next, keys), ...infoChanges(next, saved, editable, latest.mcp_info) };
+  const info = infoChanges(next, saved, editable, refresh);
+  const newer = refresh ? changedKeys({ ...refresh.latest }, { ...refresh.opened }) : [];
+  if (info === null || newer.some((key) => keys.includes(key))) return "conflict";
+  const fields = { ...pick(next, keys), ...info };
   return Object.keys(fields).length > 0 ? { ...fields, server_id: next.server_id } : null;
 };

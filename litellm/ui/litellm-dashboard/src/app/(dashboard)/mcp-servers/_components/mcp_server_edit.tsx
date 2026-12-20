@@ -768,7 +768,11 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
       const retypesEnv = Boolean(values.env_json?.trim() || values.stdio_config?.trim());
       const stored = withStoredFlags(saved.payload, mcpServer);
       const before = retypesEnv ? { ...stored, env: undefined } : stored;
-      const payload = changesToSend(built.payload, before, editable, latest);
+      const payload = changesToSend(built.payload, before, editable, { opened: mcpServer, latest });
+      if (payload === "conflict") {
+        toast.error(t("mcpServers.serverEdit.toasts.conflict"));
+        return;
+      }
 
       const updated = payload === null ? mcpServer : await updateMCPServer(accessToken, payload);
 

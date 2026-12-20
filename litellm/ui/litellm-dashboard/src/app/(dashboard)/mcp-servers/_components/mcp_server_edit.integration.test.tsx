@@ -167,6 +167,19 @@ describe("MCPServerEdit saves only what was edited", () => {
     });
   });
 
+  it("keeps the draft open without a write if another admin changed the edited setting", async () => {
+    const error = vi.spyOn(toast, "error");
+    const { rerender } = render(editor(BASE));
+    fireEvent.change(screen.getByPlaceholderText("e.g. 60"), { target: { value: "7" } });
+    rerender(editor({ ...BASE, rpm: 9 }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+
+    await waitFor(() => expect(error).toHaveBeenCalledWith(expect.stringContaining("Reopen the server")));
+    expect(networking.updateMCPServer).not.toHaveBeenCalled();
+    expect(screen.getByDisplayValue("7")).toBeInTheDocument();
+    error.mockRestore();
+  });
+
   it("keeps a refetched cost when an admin edits the description", async () => {
     const initial = { server_name: "srv", mcp_server_cost_info: { default_cost_per_query: 1 } };
     const latest = { server_name: "srv", mcp_server_cost_info: { default_cost_per_query: 2 } };
