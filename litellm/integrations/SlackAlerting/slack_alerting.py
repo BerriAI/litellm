@@ -62,6 +62,7 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.secret_managers.main import get_secret_bool
 from litellm.types.integrations.slack_alerting import *
 from litellm.types.integrations.slack_alerting import (
+    AgentChangeEvent,
     AlertType,
     CallInfo,
     InvitationModel,
@@ -82,6 +83,7 @@ from .batching_handler import send_to_webhook, squash_payloads
 from .budget_delivery import BudgetDelivery, DeliveryOutcome, DestinationSender, RateLimited, RedisDeliveryLease
 from .budget_digest import BudgetDigestQueue
 from .budget_email import send_budget_reminder
+from .change_alerts import ChangeAlerts
 from .ms_teams import (
     MS_TEAMS_ALERT_HEADERS,
     MS_TEAMS_ALERTING_DESTINATION,
@@ -217,6 +219,7 @@ class SlackAlerting(CustomBatchLogger):
         super().__init__(**kwargs, flush_lock=self.flush_lock)
         self.log_queue: list[AlertQueueItem]  # mutable-ok: CustomBatchLogger owns and trims this queue
         self._budget_digests: Final = BudgetDigestQueue(self.internal_usage_cache, self._budget_chat_delivery["slack"])
+        self.change_alerts: Final = ChangeAlerts(self)
 
     def _ensure_periodic_flush_task(self) -> None:
         if self.periodic_started and (self._periodic_flush_task is None or not self._periodic_flush_task.done()):
@@ -1324,11 +1327,9 @@ Model Info:
         )
         return response.status_code == 200
 
-    async def send_webhook_alert(self, webhook_event: WebhookEvent) -> bool:
+    async def send_webhook_alert(self, webhook_event: WebhookEvent | AgentChangeEvent) -> bool:
         """
         Sends structured alert to webhook, if set.
-
-        Currently only implemented for budget alerts
 
         Returns -> True if sent, False if not.
 

@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event
 from typing import Final
 from uuid import uuid4
 
@@ -20,6 +21,7 @@ from tests.integration._support.client import (
     Scenario,
     eventually,
     gateway_from_environment,
+    held,
     list_value,
     object_value,
     string_value,
@@ -27,6 +29,7 @@ from tests.integration._support.client import (
 from tests.integration._support.database import write_rows
 from tests.integration._support.generation import LIFECYCLE_SETTINGS, bounded_http_requests
 from tests.integration._support.process import OwnedState, graceful_stop_seconds, owned_proxy
+from tests.integration._support.wire import Reply, Request, Wire, wire_server
 
 pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
 _ROOT: Final = "/v1/change_requests"
@@ -37,20 +40,41 @@ SELECT count(*) AS waiting FROM pg_stat_activity
 """
 
 
+@dataclass(frozen=True)
+class Receiver:
+    release: Event = field(default_factory=Event)
+    unavailable: Event = field(default_factory=Event)
+
+    def respond(self, request: Request) -> Reply:
+        if self.unavailable.is_set():
+            return Reply(status=503)
+        return Reply(chunks=(b"{}",), gate_before_first=self.release)
+
+
 @pytest.fixture(scope="module")
-def proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+def alerts() -> Iterator[tuple[Wire, Receiver]]:
+    receiver: Final = Receiver()
+    receiver.release.set()
+    with wire_server(receiver.respond) as server:
+        yield server, receiver
+
+
+@pytest.fixture(scope="module")
+def proxy(tmp_path_factory: pytest.TempPathFactory, alerts: tuple[Wire, Receiver]) -> Iterator[Gateway]:
     directory: Final = tmp_path_factory.mktemp("agent_changes")
     config: Final = directory / "config.yaml"
     source: Final = JSON_OBJECT.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
     settings: Final = object_value(source["general_settings"])
-    settings.update(enable_change_requests=True)
+    settings.update(enable_change_requests=True, alerting=["webhook"])
     source["agents"] = [
         {"agent_name": "configuration-only", "agent_card_params": {"url": "https://example.org", "name": "File agent"}}
     ]
     config.write_text(yaml.safe_dump({**source, "general_settings": settings}))
     with (
         gateway_from_environment() as shared,
-        owned_proxy(shared, directory, {}, config=config, workers=2, state=OwnedState.PRIVATE) as gateway,
+        owned_proxy(
+            shared, directory, {"WEBHOOK_URL": alerts[0].url}, config=config, workers=2, state=OwnedState.PRIVATE
+        ) as gateway,
     ):
         yield gateway
 
@@ -562,6 +586,51 @@ def test_bad_page_and_decision_note_identify_the_field_without_changing_the_prop
     assert decision.json()["detail"]["code"] == "invalid_note"
     assert review.proxy.request("GET", path, key=review.owner).json()["status"] == "proposed"
     assert review.live() == [{"version": 3, "description": "third", "rpm_limit": 500}]
+
+
+def test_only_committed_changes_notify_even_with_a_slow_or_unavailable_receiver(
+    review: Review, alerts: tuple[Wire, Receiver]
+) -> None:
+    server, receiver = alerts
+    events: Final[list[dict[str, JsonValue]]] = []
+
+    def read() -> list[dict[str, JsonValue]]:
+        for request in server.drain():
+            body = JSON_OBJECT.validate_json(request.body)
+            if body.get("proposal_id") in ids:
+                events.append(body)
+        return events
+
+    receiver.release.clear()
+    try:
+        first: Final = review.propose(review.owner, "first proposal")
+        ids: Final = [first.rsplit("/", 1)[1]]
+        eventually(read, lambda sent: len(sent) == 1)
+        assert review.live() == [{"version": 3, "description": "third", "rpm_limit": 500}]
+    finally:
+        receiver.release.set()
+    second: Final = review.propose(review.peer, "second proposal")
+    ids.append(second.rsplit("/", 1)[1])
+    eventually(read, lambda sent: len(sent) == 2)
+    assert review.deploy(first).status_code == 200
+    eventually(read, lambda sent: len(sent) == 3)
+    assert review.deploy(second).status_code == 409
+    assert review.deploy(first).status_code == 409
+    receiver.unavailable.set()
+    try:
+        rejected: Final = review.proxy.request(
+            "POST", second + "/decide", {"deploy": False, "note": review.marker}, key=review.admin
+        )
+        assert rejected.status_code == 200
+        held(read, lambda sent: len(sent) == 4, holding=0.5)
+    finally:
+        receiver.unavailable.clear()
+    assert events == [
+        {"event": "agent_change_proposed", "proposal_id": ids[0], "status": "proposed", "version": None},
+        {"event": "agent_change_proposed", "proposal_id": ids[1], "status": "proposed", "version": None},
+        {"event": "agent_change_decided", "proposal_id": ids[0], "status": "deployed", "version": 4},
+        {"event": "agent_change_decided", "proposal_id": ids[1], "status": "rejected", "version": None},
+    ]
 
 
 def test_any_order_of_edits_decisions_and_restores_keeps_one_unbroken_history(proxy: Gateway) -> None:
