@@ -21,7 +21,10 @@ from litellm.litellm_core_utils.model_param_helper import embeds_thought_signatu
 from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message, is_present_non_string
 from litellm.responses.additional_tools import HoistedAdditionalTools, hoist_additional_tools
 from litellm.responses.bridge_check import str_keyed_mapping
-from litellm.responses.litellm_completion_transformation.claude_hosted_tools import with_native_computer_calls
+from litellm.responses.litellm_completion_transformation.claude_hosted_tools import (
+    requests_openai_code_interpreter,
+    with_native_computer_calls,
+)
 from litellm.responses.litellm_completion_transformation.client_tool_search import bridge_client_tool_search
 from litellm.responses.litellm_completion_transformation.compaction_items import holds_compaction_summary
 from litellm.responses.litellm_completion_transformation.compaction_trigger import (
@@ -407,6 +410,7 @@ class LiteLLMCompletionTransformationHandler:
                 stored_turns=stored_turns,
                 input_replaces_history=holds_compaction_summary(with_compaction_items_as_params(request_input)),
                 request_input=request_input,
+                reuses_claude_container=requests_openai_code_interpreter(responses_api_request.get("tools")),
             )
             if previous_response_id
             else {

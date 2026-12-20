@@ -206,7 +206,6 @@ from .claude_hosted_tools import (
     latest_claude_container,
     openai_computer_call_for,
     requests_openai_computer_use,
-    runs_claude_code_execution,
 )
 from .client_tool_search import client_tool_search_chat_tool
 from .compaction_items import (
@@ -1605,9 +1604,7 @@ def _claude_container_to_reuse(
         for tool in parts_of(tools)
         if message_field(tool, "type") == "code_interpreter"
     )
-    if not (containers_named or runs_claude_code_execution(tools)) or not provider_builds_anthropic_request(
-        model, custom_llm_provider
-    ):
+    if not containers_named or not provider_builds_anthropic_request(model, custom_llm_provider):
         return None
     claude_containers_named: Final = tuple(
         claude_container_named(container, drop_params) for container in containers_named
@@ -2325,6 +2322,7 @@ class LiteLLMCompletionResponsesConfig:
         input_replaces_history: bool = False,
         stored_turns: StoredTurns | None = None,
         request_input: str | ResponseInputParam | None = None,
+        reuses_claude_container: bool = False,
     ) -> dict[str, object]:
         """
         Async hook to get the chain of previous input and output pairs and return a list of Chat Completion messages
@@ -2479,9 +2477,7 @@ class LiteLLMCompletionResponsesConfig:
         litellm_completion_request["messages"] = combined_messages
         history_container: Final = (
             latest_claude_container(session_history)
-            if builds_anthropic_request
-            and request_fields.get("container") is None
-            and runs_claude_code_execution(request_tools)
+            if builds_anthropic_request and request_fields.get("container") is None and reuses_claude_container
             else None
         )
         chain_session: Final = chat_completion_session.get("litellm_session_id")

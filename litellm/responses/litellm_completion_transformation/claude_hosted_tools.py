@@ -206,6 +206,10 @@ def requests_openai_computer_use(tools: object) -> bool:
     return any(message_field(tool, "type") == "computer_use_preview" for tool in parts_of(tools))
 
 
+def requests_openai_code_interpreter(tools: object) -> bool:
+    return any(message_field(tool, "type") == "code_interpreter" for tool in parts_of(tools))
+
+
 def claude_tool_calls_to_replay(builds_anthropic_request: bool, tools: object) -> frozenset[ClaudeHostedToolCall]:
     if not builds_anthropic_request:
         return frozenset()
@@ -213,7 +217,7 @@ def claude_tool_calls_to_replay(builds_anthropic_request: bool, tools: object) -
         frozenset({"computer_call"}) if _declares_claude_computer_tool(tools) else frozenset()
     )
     replayed_code_calls: Final[frozenset[ClaudeHostedToolCall]] = (
-        frozenset({"code_interpreter_call"}) if runs_claude_code_execution(tools) else frozenset()
+        frozenset({"code_interpreter_call"}) if _runs_claude_code_execution(tools) else frozenset()
     )
     return replayed_computer_calls | replayed_code_calls
 
@@ -286,7 +290,7 @@ def _tool_call_for_other_models(
     )
 
 
-def runs_claude_code_execution(tools: object) -> bool:
+def _runs_claude_code_execution(tools: object) -> bool:
     return any(
         isinstance(tool_type := message_field(tool, "type"), str) and tool_type.startswith("code_execution_")
         for tool in parts_of(tools)

@@ -81,6 +81,7 @@ async def test_async_response_api_handler_merges_trace_id_without_error():
         input_replaces_history: bool = False,
         stored_turns: StoredTurns | None = None,
         request_input: str | None = None,
+        reuses_claude_container: bool = False,
     ) -> dict[str, object]:
         litellm_completion_request["litellm_trace_id"] = "session-trace"
         return litellm_completion_request
@@ -409,6 +410,7 @@ async def _follow_up_request_after(
     custom_llm_provider: str,
     tools: Sequence[Mapping[str, object]] = (_ANTHROPIC_SEARCH_TOOL,),
     messages: Sequence[Mapping[str, object]] = ({"role": "user", "content": "And in Osaka?"},),
+    reuses_claude_container: bool = False,
 ) -> Mapping[str, object]:
     with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([spend_log])):
         return await LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
@@ -420,6 +422,7 @@ async def _follow_up_request_after(
                 **({"tools": [dict(tool) for tool in tools]} if tools else {}),
             },
             instructions=None,
+            reuses_claude_container=reuses_claude_container,
         )
 
 
@@ -1729,16 +1732,16 @@ def test_responses_code_interpreter_naming_an_openai_container_answers_400_or_ru
     ids=["provider_id", "litellm_encoded_id"],
 )
 @pytest.mark.parametrize(
-    "code_tool",
+    ("code_tool", "container"),
     [
-        _CODE_INTERPRETER,
-        {"type": CLAUDE_CODE_EXECUTION_TOOL_TYPE, "name": "code_execution"},
-        {"type": "code_execution_20250825", "name": "code_execution"},
+        (_CODE_INTERPRETER, "container_abc"),
+        ({"type": CLAUDE_CODE_EXECUTION_TOOL_TYPE, "name": "code_execution"}, None),
+        ({"type": "code_execution_20250825", "name": "code_execution"}, None),
     ],
     ids=["code_interpreter", "claude_code_execution", "older_claude_code_execution"],
 )
-def test_replaying_a_code_interpreter_call_runs_the_next_turn_in_its_claude_container(
-    respx_mock: respx.MockRouter, replayed_container_id: str, code_tool: Mapping[str, object]
+def test_replaying_a_claude_code_step_reuses_its_container_only_for_code_interpreter(
+    respx_mock: respx.MockRouter, replayed_container_id: str, code_tool: Mapping[str, object], container: str | None
 ) -> None:
     route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
         return_value=_anthropic_message({"type": "text", "text": "hello-42"})
@@ -1763,7 +1766,7 @@ def test_replaying_a_code_interpreter_call_runs_the_next_turn_in_its_claude_cont
     )
 
     sent: Final = json.loads(route.calls.last.request.content)
-    assert sent["container"] == "container_abc"
+    assert sent.get("container") == container
     assert "printf hello-42 > /tmp/state.txt" in json.dumps(sent["messages"])
     assert replayed_container_id not in json.dumps(sent["messages"])
 
@@ -2315,22 +2318,37 @@ async def test_previous_response_id_keeps_a_call_to_a_client_function_named_comp
 @pytest.mark.parametrize(
     ("tools", "container"),
     [
-        ((_CLAUDE_CODE_EXECUTION_TOOL,), _CODE_EXECUTION_CONTAINER["id"]),
-        (({"type": "code_execution_20250825", "name": "code_execution"},), _CODE_EXECUTION_CONTAINER["id"]),
-        ((), None),
+        ((_CODE_INTERPRETER,), _CODE_EXECUTION_CONTAINER["id"]),
+        ((_CLAUDE_CODE_EXECUTION_TOOL,), None),
+        (({"type": "code_execution_20250825", "name": "code_execution"},), None),
+        ((_LOOKUP_TOOL,), None),
     ],
-    ids=["code_execution", "older_code_execution", "no_code_execution"],
+    ids=["code_interpreter", "claude_code_execution", "older_claude_code_execution", "no_code_execution"],
 )
-async def test_previous_response_id_back_to_claude_runs_code_in_the_stored_container(
-    respx_mock: respx.MockRouter, tools: Sequence[Mapping[str, object]], container: str | None
+async def test_previous_response_id_back_to_claude_runs_code_in_the_stored_container_only_for_code_interpreter(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tools: Sequence[Mapping[str, object]],
+    container: str | None,
 ) -> None:
-    claude_turn: Final = _stored_claude_turn(respx_mock, [_COMPUTER_USE_PREVIEW, _CODE_INTERPRETER, _LOOKUP_TOOL])
-
-    request: Final = await _follow_up_request_after(
-        claude_turn, _MODEL, "anthropic", tools=tools, messages=_ANSWERS_AFTER_CLAUDE_TURN
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    claude_turn: Final = _stored_claude_turn(
+        respx_mock, [_CODE_INTERPRETER], (_CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER)
+    )
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_turn(False, _CODE_EXECUTION_ANSWER)
     )
 
-    assert request.get("container") == container
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([claude_turn])):
+        await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-search-turn",
+            input="Now print the file you wrote.",
+            tools=[dict(tool) for tool in tools],
+            api_key="mock_api_key",
+        )
+
+    assert json.loads(route.calls.last.request.content).get("container") == container
 
 
 @pytest.mark.asyncio
@@ -2343,7 +2361,12 @@ async def test_previous_response_id_back_to_claude_keeps_a_reply_that_only_ran_c
         (_CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CTRL_CLICK_MEMBER_CALL),
     )
     request: Final = await _follow_up_request_after(
-        claude_turn, _MODEL, "anthropic", tools=(_CLAUDE_CODE_EXECUTION_TOOL,), messages=_ANSWERS_AFTER_CLAUDE_TURN[1:]
+        claude_turn,
+        _MODEL,
+        "anthropic",
+        tools=(_CLAUDE_CODE_EXECUTION_TOOL,),
+        messages=_ANSWERS_AFTER_CLAUDE_TURN[1:],
+        reuses_claude_container=True,
     )
     route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_turn(False, _LOOKUP_USE))
 
