@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Inbox } from "lucide-react";
-import { parseAsStringLiteral, useQueryStates } from "nuqs";
+import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import { useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
@@ -10,9 +10,11 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { isProxyAdminRole } from "@/utils/roles";
 import { ChangeFilters, states } from "./ChangeFilters";
 import { ChangeList } from "./ChangeList";
+import { ChangeReview } from "./ChangeReview";
 
 const params = {
   changes: parseAsStringLiteral(["queue"] as const),
+  changeId: parseAsString,
   changeStatus: parseAsStringLiteral(states),
 };
 
@@ -27,17 +29,18 @@ export default function AgentChanges() {
 
 function Changes(props: Props) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
-  const [{ changes, changeStatus }, update] = useQueryStates(params);
+  const [{ changes, changeId, changeStatus }, update] = useQueryStates(params);
   const trigger = useRef<HTMLButtonElement | null>(null);
   const queryClient = useQueryClient();
   const title = props.admin ? t("queue") : t("mine");
   const status = changeStatus ?? (props.admin ? "proposed" : undefined);
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ["agentChanges"] });
+    void queryClient.invalidateQueries({ queryKey: ["agentChange"] });
   };
   function start(button: HTMLButtonElement) {
     trigger.current = button;
-    const selection = { changes: "queue", changeStatus: null } as const;
+    const selection = { changes: "queue", changeId: null, changeStatus: null } as const;
     void update(selection);
   }
   function close(value: boolean) {
@@ -57,8 +60,19 @@ function Changes(props: Props) {
             <DialogDescription>{t("queueHint")}</DialogDescription>
           </DialogHeader>
           <fieldset className="grid min-w-0 grid-cols-1 gap-4">
-            <ChangeFilters admin={props.admin} status={status} onChange={update} onRefresh={refresh} />
-            <ChangeList status={status} />
+            {changeId ? (
+              <>
+                <Button variant="link" className="w-fit" onClick={() => void update({ changeId: null })}>
+                  {t("back")}
+                </Button>
+                <ChangeReview key={changeId} id={changeId} />
+              </>
+            ) : (
+              <>
+                <ChangeFilters admin={props.admin} status={status} onChange={update} onRefresh={refresh} />
+                <ChangeList status={status} onSelect={(id) => void update({ changeId: id })} />
+              </>
+            )}
           </fieldset>
         </DialogContent>
       </Dialog>

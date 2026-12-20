@@ -16,7 +16,7 @@ function LoadFailed({ page }: { page: ReturnType<typeof useChanges> }) {
   );
 }
 
-export function ChangeList({ status }: { status?: ChangeSummary["status"] }) {
+export function ChangeList({ status, onSelect }: { status?: ChangeSummary["status"]; onSelect: (id: string) => void }) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const page = useChanges(status);
   const rows = page.data?.pages.flatMap((part) => part.items) ?? [];
@@ -26,7 +26,12 @@ export function ChangeList({ status }: { status?: ChangeSummary["status"] }) {
     <div className="grid min-w-0 gap-2">
       {!rows.length && <p role="status">{t("emptyQueue")}</p>}
       {rows.map((row) => (
-        <div key={row.id} className="grid min-w-0 gap-1 rounded-md border p-3 text-left break-all">
+        <button
+          type="button"
+          key={row.id}
+          className="grid min-w-0 gap-1 rounded-md border p-3 text-left break-all hover:bg-muted focus-visible:ring-2"
+          onClick={() => onSelect(row.id)}
+        >
           <span className="font-medium">
             {row.version == null ? t(`state.${row.status}`) : t("version", { version: row.version })} ·{" "}
             {t(`kind.${row.kind}`)}
@@ -38,7 +43,7 @@ export function ChangeList({ status }: { status?: ChangeSummary["status"] }) {
           <span className="text-xs text-muted-foreground">
             {t("author", { author: row.created_by, time: displayTimestamp(new Date(row.created_at)) })}
           </span>
-        </div>
+        </button>
       ))}
       {page.isError && <LoadFailed page={page} />}
       {page.hasNextPage && !page.isError && (
