@@ -28,13 +28,14 @@ interface AgentsPanelProps {
   accessToken: string | null;
   userRole?: string;
   teams?: Team[] | null;
+  actions?: React.ReactNode;
 }
 
 interface AgentsResponse {
   agents: Agent[];
 }
 
-const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams }) => {
+const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams, actions }) => {
   const term = useTerminology();
   const { t } = useTranslation();
   const [agentsList, setAgentsList] = useState<Agent[]>([]);
@@ -157,12 +158,15 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
         <AlertDescription>{t("agents.panel.authAlert.description")}</AlertDescription>
       </Alert>
 
-      {isAdmin && (
-        <div>
-          <Button onClick={handleAddAgent} disabled={!accessToken}>
-            <Plus />
-            {t("agents.panel.addAgent")}
-          </Button>
+      {(isAdmin || actions) && (
+        <div className="flex flex-wrap gap-2 empty:hidden">
+          {isAdmin && (
+            <Button onClick={handleAddAgent} disabled={!accessToken}>
+              <Plus />
+              {t("agents.panel.addAgent")}
+            </Button>
+          )}
+          {actions}
         </div>
       )}
 

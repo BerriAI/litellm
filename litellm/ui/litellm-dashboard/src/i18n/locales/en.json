@@ -591,6 +591,36 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "changes": {
+      "queue": "Change requests",
+      "mine": "My proposals",
+      "queueHint": "A different proxy admin must review each proposal before it goes live.",
+      "loading": "Loading changes…",
+      "loadFailed": "Could not load change requests. Refresh and try again.",
+      "emptyQueue": "No proposals match this filter.",
+      "retry": "Try again",
+      "reload": "Refresh",
+      "more": "Load more",
+      "all": "All statuses",
+      "status": "Status",
+      "state": {
+        "proposed": "Pending review",
+        "withdrawn": "Withdrawn",
+        "deployed": "Deployed",
+        "rejected": "Rejected"
+      },
+      "author": "Created by {{author}} on {{time}}",
+      "version": "Version {{version}}",
+      "kind": {
+        "proposal_create": "New agent proposed",
+        "proposal_edit": "Change proposed",
+        "baseline": "Saved before history",
+        "admin_create": "Created by an admin",
+        "admin_edit": "Edited by an admin",
+        "delete": "Deleted",
+        "rollback": "Restored"
+      }
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "None",
