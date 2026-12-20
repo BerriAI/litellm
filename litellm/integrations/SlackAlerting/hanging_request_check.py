@@ -30,6 +30,10 @@ else:
     SlackAlerting = Any
 
 
+def _trackable_request_id(value: object) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
 class AlertingHangingRequestCheck:
     """
     Class to safely handle checking hanging requests alerts
@@ -61,6 +65,10 @@ class AlertingHangingRequestCheck:
         if request_data is None:
             return
 
+        request_id: Final = _trackable_request_id(request_data.get("litellm_call_id"))
+        if request_id is None:
+            return
+
         model: Final = request_data.get("model", "")
         api_base: str | None = None
 
@@ -71,7 +79,7 @@ class AlertingHangingRequestCheck:
             )
 
         hanging_request_data: Final = HangingRequestData(
-            request_id=request_data.get("litellm_call_id", ""),
+            request_id=request_id,
             model=model,
             api_base=api_base,
             key_alias=(user_api_key_dict.key_alias if user_api_key_dict else None) or "",

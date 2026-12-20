@@ -8,6 +8,7 @@ from typing import Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import time_machine
 
 # Adds the grandparent directory to sys.path to allow importing project modules
 
@@ -16,6 +17,7 @@ from litellm.integrations.SlackAlerting.hanging_request_check import (
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import ProxyLogging
+from litellm.types.mcp import MCPPreCallRequestObject
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.integrations.slack_alerting import (
     MAX_OLDEST_HANGING_REQUESTS_TO_CHECK,
@@ -400,6 +402,27 @@ def alerting_proxy() -> Iterator[AlertingProxy]:
     clock: Final = ControlledClock(now=START)
     with patch("time.time", new=clock), patch("litellm.proxy.proxy_server.proxy_logging_obj", new=logger):
         yield AlertingProxy(logger=logger, clock=clock)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [{}, {"litellm_call_id": ""}, {"litellm_call_id": None}, {"litellm_call_id": " "}, {"litellm_call_id": 1}],
+    ids=["missing", "empty", "null", "blank", "non-string"],
+)
+async def test_unidentified_tool_call_does_not_alert_alongside_a_real_hang(
+    alerting_proxy: AlertingProxy, fields: dict[str, object]
+) -> None:
+    tool: Final = alerting_proxy.logger.convert_mcp_to_llm_format(
+        MCPPreCallRequestObject(tool_name="echo", arguments={"text": "ok"}), {}
+    )
+    with time_machine.travel(START, tick=False):
+        await alerting_proxy.checker.add_request_to_hanging_request_check({**tool, **fields})
+        await alerting_proxy.checker.add_request_to_hanging_request_check({"litellm_call_id": "0", "model": "pending"})
+
+    await alerting_proxy.tick_at(alerting_proxy.logger.slack_alerting_instance.alerting_threshold)
+
+    assert alerting_proxy.alerted_models() == ("pending",)
 
 
 @pytest.mark.asyncio
