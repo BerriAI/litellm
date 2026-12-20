@@ -2141,8 +2141,8 @@
   },
   "memory": {
     "settings": {
-      "beta": "记忆内容搜索（测试版）",
-      "enable": "如需搜索个人、团队和组织记忆，请在 litellm_settings 下将 memory_content_search_enabled 设为 true，然后重启网关。",
+      "beta": "记忆功能（测试版）",
+      "enable": "如需启用记忆内容搜索和智能体记忆，请在 litellm_settings 下将 beta_memory_features_enabled 设为 true，然后重启网关。如需语义搜索，还请设置 memory_embedding_model。",
       "feedback": "在 GitHub 上提供反馈",
       "title": "记忆设置",
       "demo": "MCP 客户端可以跨对话记住个人、团队和组织的知识。试着说“请记住，我喜欢简短的摘要。”然后在新对话中问“我喜欢什么样的摘要？”",

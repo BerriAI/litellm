@@ -69,7 +69,7 @@ async def memory_settings(auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_a
     if not _is_admin(auth):
         raise HTTPException(403, "Memory settings require a gateway administrator.")
     return MemorySettings(
-        enabled=litellm.memory_content_search_enabled,
+        enabled=litellm.beta_memory_features_enabled,
         embedding_model=litellm.memory_embedding_model,
         s3_vector_index=litellm.memory_s3_vector_index,
     )
@@ -462,7 +462,7 @@ async def get_memory(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """Get a single memory entry by key, scoped to the caller."""
-    if key.startswith("fact/") and litellm.memory_content_search_enabled and scoped.has_identity(user_api_key_dict):
+    if key.startswith("fact/") and litellm.beta_memory_features_enabled and scoped.has_identity(user_api_key_dict):
         store: Final = await scoped.store_for(user_api_key_dict)
         if fact := await store.get(key):
             return fact
@@ -602,7 +602,7 @@ async def delete_memory(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """Delete a memory entry by key, scoped to the caller."""
-    if key.startswith("fact/") and litellm.memory_content_search_enabled and scoped.has_identity(user_api_key_dict):
+    if key.startswith("fact/") and litellm.beta_memory_features_enabled and scoped.has_identity(user_api_key_dict):
         store: Final = await scoped.store_for(user_api_key_dict)
         if await store.get(key):
             return await store.delete(key)
