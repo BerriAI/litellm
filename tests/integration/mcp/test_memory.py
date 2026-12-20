@@ -37,7 +37,7 @@ def memory_gateway(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFa
         yaml.safe_dump(
             {
                 **config,
-                "litellm_settings": {**config["litellm_settings"], "memory_content_search_enabled": True},
+                "litellm_settings": {**config["litellm_settings"], "beta_memory_features_enabled": True},
                 "general_settings": {
                     **config["general_settings"],
                     "user_header_mappings": [
@@ -144,7 +144,7 @@ def signed_gateway(
                 {
                     **config,
                     "agents": [_CONFIG_AGENT],
-                    "litellm_settings": {**config["litellm_settings"], "memory_content_search_enabled": True},
+                    "litellm_settings": {**config["litellm_settings"], "beta_memory_features_enabled": True},
                     "general_settings": {
                         **config["general_settings"],
                         "enable_jwt_auth": True,
@@ -226,7 +226,7 @@ def test_agent_memory_is_shared_across_authorized_users_and_teams(
             == 403
         )
         forged: Final = {"content": "Mine", "scope": "agent", "scope_id": saved["scope_id"]}
-        for caller in (human, sibling):
+        for caller in (scenario.key(user_id=outsider), sibling):
             assert gateway.request("POST", "/v1/memory", forged, key=caller).status_code == 403
             assert gateway.request("GET", path, key=caller).status_code in (403, 404)
             assert gateway.request("PUT", path, {"content": "Changed"}, key=caller).status_code == 404
@@ -238,6 +238,72 @@ def test_agent_memory_is_shared_across_authorized_users_and_teams(
         revoked: Final = gateway.request("GET", path, key=reader)
         assert revoked.status_code in (401, 403, 404)
         assert gateway.request("DELETE", path, key=writer).status_code == 200
+
+
+def test_user_can_manage_granted_agent_memory_without_an_agent_claim(
+    signed_gateway: tuple[Gateway, rsa.RSAPrivateKey],
+) -> None:
+    gateway, private = signed_gateway
+    with gateway.scenario() as scenario:
+        agent: Final = _agent(gateway, scenario)
+        other: Final = _agent(gateway, scenario)
+        team: Final = scenario.team(object_permission={"agents": [agent]})
+        member: Final = scenario.member(team)
+        direct: Final = scenario.user(user_role="internal_user", object_permission={"agents": [agent]})
+
+        def login(user: str, team_id: str | None = None) -> str:
+            return jwt.encode(
+                {
+                    "iss": _USER_ISSUER,
+                    "aud": _AUDIENCE,
+                    "sub": user,
+                    **({"team": team_id} if team_id else {}),
+                    "exp": int(time.time()) + 300,
+                },
+                private,
+                algorithm="RS256",
+                headers={"kid": "memory"},
+            )
+
+        writer: Final = login(member, team)
+        reader: Final = login(direct)
+        scope: Final = {"scope": "agent", "scope_id": agent}
+        endpoint: Final = "/v1/memory"
+        payload: Final = {**scope, "content": "Release checklist"}
+        saved: Final = gateway.post(endpoint, payload, key=writer)
+        path: Final = f"/v1/memory/{saved['key']}"
+        assert saved["scope_id"] == agent
+        assert gateway.request("GET", endpoint, params={"query": "release"}, key=reader).json()["memories"] == []
+        assert (
+            gateway.request("GET", endpoint, params=scope, key=reader).json()["memories"][0]["value"]
+            == payload["content"]
+        )
+        assert gateway.request("POST", endpoint, {**payload, "scope_id": other}, key=writer).status_code == 403
+        tools: Final = McpCaller(gateway, reader, "mcp")
+        edit: Final = {**_TARGET, "id": saved["memory_id"], "content": "Release steps"}
+        assert tools.call("update_knowledge", edit).ok
+        assert gateway.request("GET", path, key=writer).json()["value"] == "Release steps"
+        gateway.post("/team/member_delete", {"team_id": team, "user_id": member})
+        for denied in (writer, login(scenario.user(user_role="internal_user"))):
+            assert gateway.request("GET", path, key=denied).status_code in (401, 403, 404)
+            assert gateway.request("POST", endpoint, payload, key=denied).status_code in (401, 403)
+            assert gateway.request("DELETE", path, key=denied).status_code in (401, 403, 404)
+        assert tools.call("delete_knowledge", {**_TARGET, "id": saved["memory_id"]}).ok
+        assert gateway.request("GET", path, key=reader).status_code in (403, 404)
+
+
+def test_virtual_key_requires_an_explicit_agent_grant_for_memory(memory_gateway: Gateway) -> None:
+    with memory_gateway.scenario() as scenario:
+        agent: Final = _agent(memory_gateway, scenario)
+        user: Final = scenario.user(user_role="internal_user")
+        granted: Final = scenario.key(user_id=user, object_permission={"agents": [agent]})
+        ungranted: Final = scenario.key(user_id=user)
+        body: Final = {"scope": "agent", "scope_id": agent, "content": "Release checklist"}
+        saved: Final = memory_gateway.post("/v1/memory", body, key=granted)
+        path: Final = f"/v1/memory/{saved['key']}"
+        assert memory_gateway.request("GET", path, key=granted).json()["value"] == body["content"]
+        assert memory_gateway.request("GET", path, key=ungranted).status_code in (403, 404)
+        assert memory_gateway.request("POST", "/v1/memory", body, key=ungranted).status_code == 403
 
 
 def test_autonomous_agents_have_their_own_memory_without_a_user(

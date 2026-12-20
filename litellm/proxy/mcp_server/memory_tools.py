@@ -26,7 +26,7 @@ class BuiltinMemoryServer(BuiltinToolServer):
 def configured_memory_server() -> BuiltinMemoryServer | None:
     from litellm.proxy import proxy_server
 
-    if not litellm.memory_content_search_enabled or proxy_server.prisma_client is None:
+    if not litellm.beta_memory_features_enabled or proxy_server.prisma_client is None:
         return None
     return BuiltinMemoryServer(
         server_id=MEMORY_ID,
@@ -89,7 +89,7 @@ async def memory_tools_for_caller(key: UserAPIKeyAuth | None, server: BuiltinMem
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
     from litellm.proxy.mcp_server.utils import match_known_tool_name
 
-    if not litellm.memory_content_search_enabled or (key is not None and not scoped.has_identity(key)):
+    if not litellm.beta_memory_features_enabled or (key is not None and not scoped.has_identity(key)):
         return ()
     allowed: Final = await MCPRequestHandler.get_allowed_tools_for_server(MEMORY_ID, key) if key else None
     return tuple(t for t in _TOOLS if allowed is None or match_known_tool_name(t.name, server, allowed) is not None)
@@ -99,7 +99,7 @@ async def memory_definitions(key: UserAPIKeyAuth | None, scoped_to: Sequence[str
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager as manager
     from litellm.proxy.mcp_server.utils import server_answers_to
 
-    if not litellm.memory_content_search_enabled or not key or not scoped.has_identity(key):
+    if not litellm.beta_memory_features_enabled or not key or not scoped.has_identity(key):
         return ()
     server: Final = manager.get_mcp_server_by_id(MEMORY_ID)
     if not isinstance(server, BuiltinMemoryServer):
@@ -141,7 +141,9 @@ async def dispatch_memory_tool(
 
     async def run(data: Mapping[str, object]) -> GatewayNativeToolRun:
         try:
-            store: Final = await scoped.store_for(key)
+            store: Final = await scoped.store_for(
+                key, include_agents=tool in ("update_knowledge", "delete_knowledge") or data.get("scope") == "agent"
+            )
             if tool == "search_knowledge":
                 page: Final = await store.search(scoped.SearchMemory.model_validate(data))
                 entries: Final = [

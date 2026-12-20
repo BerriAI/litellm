@@ -1,6 +1,5 @@
 """/v1/memory content operations shared by REST and the native MCP tools."""
 
-import hashlib
 import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
@@ -63,7 +62,7 @@ _SPACE_LIST: Final = TypeAdapter(tuple[MemorySpace, ...])
 # Check membership in the statement that reads or modifies the row, even for cached keys and JWTs.
 _SPACES: Final = """
 WITH caller AS (
-    SELECT $1::text AS user_id, $2::text AS agent_id, $3::text AS team_id, $4::text AS agent_space
+    SELECT $1::text AS user_id, $2::text AS agent_id, $3::text AS team_id
     WHERE $2::text IS NULL OR $5::boolean OR EXISTS (
         SELECT 1 FROM "LiteLLM_AgentsTable" WHERE agent_id=$2 AND enabled
     )
@@ -78,8 +77,14 @@ WITH caller AS (
     SELECT 'personal', user_id, 'Personal', true FROM caller JOIN "LiteLLM_UserTable" USING(user_id)
     WHERE agent_id IS NULL
     UNION ALL
-    SELECT 'agent', agent_space, 'Agent', true FROM caller
+    SELECT 'agent', agent_id, 'Agent', true FROM caller
     WHERE agent_id IS NOT NULL AND (team_id IS NULL OR EXISTS (SELECT 1 FROM teams))
+    UNION ALL
+    SELECT 'agent', g.key, coalesce(g.value, a.agent_name), true
+    FROM caller c CROSS JOIN jsonb_each_text($4::text::jsonb) g
+    LEFT JOIN "LiteLLM_AgentsTable" a ON a.agent_id=g.key AND a.enabled AND NOT a.identity_managed
+    WHERE c.agent_id IS NULL AND (g.value IS NOT NULL OR a.agent_id IS NOT NULL)
+      AND (c.team_id IS NULL OR EXISTS (SELECT 1 FROM teams WHERE team_id=c.team_id))
     UNION ALL
     SELECT 'team', team_id, coalesce(team_alias,team_id), admin FROM teams
     UNION ALL
@@ -175,11 +180,35 @@ def has_identity(auth: UserAPIKeyAuth) -> bool:
     return bool(auth.authenticated_user_id and auth.jwt_agent_id == auth.agent_id)
 
 
-async def store_for(auth: UserAPIKeyAuth) -> "MemoryStore":
+async def _agent_grants(auth: UserAPIKeyAuth) -> frozenset[str]:
+    from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
+        AgentRequestHandler,
+        RestrictedAgentAccess,
+        verified_human_agent_grants,
+    )
+
+    if auth.via_virtual_key:
+        from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+
+        fresh: Final = await MCPRequestHandler.refresh_catalog_authority(
+            auth.model_copy(update={"requires_fresh_policy": True})
+        )
+        if not fresh or fresh.catalog_key_agent_changed:
+            return frozenset()
+        if fresh.user_id != auth.authenticated_user_id or fresh.team_id != auth.team_id:
+            return frozenset()
+        access: Final = await AgentRequestHandler.resolve_agent_access(fresh, strict=True)
+        return access.agent_ids if isinstance(access, RestrictedAgentAccess) else frozenset()
+    if auth.jwt_claims and auth.token is None:
+        return await verified_human_agent_grants(auth.authenticated_user_id, auth.team_id)
+    return frozenset()
+
+
+async def store_for(auth: UserAPIKeyAuth, *, include_agents: bool = True) -> "MemoryStore":
     from litellm.proxy import proxy_server
     from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 
-    if not litellm.memory_content_search_enabled or not has_identity(auth):
+    if not litellm.beta_memory_features_enabled or not has_identity(auth):
         raise HTTPException(403, "Content search requires a gateway user or an authenticated agent.")
     if proxy_server.prisma_client is None:
         raise HTTPException(503, "Memory requires a database.")
@@ -193,6 +222,8 @@ async def store_for(auth: UserAPIKeyAuth) -> "MemoryStore":
             agent: Final = global_agent_registry.get_agent_by_id(auth.agent_id)
             if agent is None or not agent.enabled:
                 raise HTTPException(403, "Agent memory is unavailable.")
+    # A user selects an agent's notes without acting as that agent. Never widen an agent's own scope.
+    grants: Final[frozenset[str]] = await _agent_grants(auth) if include_agents and not auth.agent_id else frozenset()
     caller: Final = auth.model_copy(update={"user_id": auth.authenticated_user_id})
     model: Final = litellm.memory_embedding_model
     router: Final = proxy_server.llm_router
@@ -201,6 +232,7 @@ async def store_for(auth: UserAPIKeyAuth) -> "MemoryStore":
         user_id=auth.authenticated_user_id,
         agent_id=auth.agent_id,
         config_agent=configured,
+        grants=grants,
         team_id=auth.team_id,
         encode=router_embedder(router, model, caller, proxy_server.proxy_logging_obj) if model and router else None,
     )
@@ -212,14 +244,24 @@ class MemoryStore:
     user_id: str | None
     agent_id: str | None
     config_agent: bool
+    grants: frozenset[str]
     team_id: str | None
     encode: Embedder | None
 
     @property
     def _caller(self) -> tuple[str | bool | None, ...]:
-        # User and team grants determine access. All authorized callers share the agent's space.
-        space: Final = hashlib.sha256(json.dumps(self.agent_id).encode()).hexdigest() if self.agent_id else None
-        return self.user_id, self.agent_id, self.team_id, space, self.config_agent
+        from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+
+        # Config agents have no DB row. SQL checks the other grants against live agents.
+        granted: Final = {
+            agent_id: agent.agent_name
+            if global_agent_registry.is_config_agent(agent_id)
+            and (agent := global_agent_registry.get_agent_by_id(agent_id))
+            and agent.enabled
+            else None
+            for agent_id in self.grants
+        }
+        return self.user_id, self.agent_id, self.team_id, json.dumps(granted), self.config_agent
 
     async def spaces(self) -> tuple[MemorySpace, ...]:
         rows: Final = await self.db.query_raw(_SPACES + "SELECT * FROM spaces ORDER BY scope,name", *self._caller)
