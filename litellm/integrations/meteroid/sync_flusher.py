@@ -1,4 +1,4 @@
-"""Sends the events of synchronous SDK calls from a background thread, so a call never waits on Meteroid."""
+"""Sends the usage of synchronous SDK calls from a background thread, so a call never waits on Meteroid."""
 
 import threading
 from collections import deque
@@ -6,9 +6,9 @@ from collections.abc import Callable, Sequence
 from typing import Final, TypeAlias
 
 from litellm._logging import verbose_logger
-from litellm.types.integrations.meteroid import MeteroidEvent, MeteroidIngestFailure
+from litellm.types.integrations.meteroid import LoggedUsage, MeteroidIngestFailure
 
-Send: TypeAlias = Callable[[Sequence[MeteroidEvent]], MeteroidIngestFailure | None]
+Send: TypeAlias = Callable[[Sequence[LoggedUsage]], MeteroidIngestFailure | None]
 
 
 class SyncFlusher:
@@ -17,14 +17,14 @@ class SyncFlusher:
         self.batch_size: Final = batch_size
         self.flush_interval: Final = flush_interval
         self.max_queue_size: Final = max_queue_size
-        self.pending: Final[deque[MeteroidEvent]] = deque()  # mutable-ok: shared with the thread, under self.wake
+        self.pending: Final[deque[LoggedUsage]] = deque()  # mutable-ok: shared with the thread, under self.wake
         self.wake: Final = threading.Condition()
         self._stopped: bool = False
         self._thread: threading.Thread | None = None
 
-    def put(self, events: Sequence[MeteroidEvent]) -> None:
+    def put(self, calls: Sequence[LoggedUsage]) -> None:
         with self.wake:
-            self.pending.extend(events)
+            self.pending.extend(calls)
             self._drop_overflow()
             if len(self.pending) >= self.batch_size:
                 self.wake.notify()
@@ -38,9 +38,9 @@ class SyncFlusher:
             return
         for _ in range(overflow):
             self.pending.popleft()
-        verbose_logger.warning("Meteroid: queue over %s events, dropped the oldest unsent", self.max_queue_size)
+        verbose_logger.warning("Meteroid: queue over %s calls, dropped the oldest unsent", self.max_queue_size)
 
-    def _take(self) -> tuple[MeteroidEvent, ...]:
+    def _take(self) -> tuple[LoggedUsage, ...]:
         with self.wake:
             self.wake.wait_for(lambda: self._stopped or len(self.pending) >= self.batch_size, self.flush_interval)
             if self._stopped:
@@ -58,15 +58,15 @@ class SyncFlusher:
             if not self._stopped:
                 self.wake.wait(self.flush_interval)
 
-    def _sent(self, batch: tuple[MeteroidEvent, ...]) -> bool:
+    def _sent(self, batch: tuple[LoggedUsage, ...]) -> bool:
         """False when Meteroid could not take the batch now, which then goes back first in line."""
         failure: Final = self.send(batch)
         if failure is None:
             return True
         if not failure.retryable:
-            verbose_logger.error("Meteroid: dropping %s events, %s", len(batch), failure.detail)
+            verbose_logger.error("Meteroid: dropping %s calls, %s", len(batch), failure.detail)
             return True
-        verbose_logger.warning("Meteroid: %s, %s events kept for the next flush", failure.detail, len(batch))
+        verbose_logger.warning("Meteroid: %s, %s calls kept for the next flush", failure.detail, len(batch))
         with self.wake:
             self.pending.extendleft(reversed(batch))
             self._drop_overflow()
@@ -85,5 +85,5 @@ class SyncFlusher:
         for start in range(0, len(left), self.batch_size):
             failure = self.send(left[start : start + self.batch_size])
             if failure is not None:
-                verbose_logger.error("Meteroid: %s events lost at exit, %s", len(left) - start, failure.detail)
+                verbose_logger.error("Meteroid: %s calls lost at exit, %s", len(left) - start, failure.detail)
                 return

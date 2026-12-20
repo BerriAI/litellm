@@ -1,23 +1,28 @@
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 
 
 class DashboardField(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     type: str
     required: bool
 
 
 class DashboardCallbackConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     id: str
     displayName: str
     logo: str
     supports_key_team_logging: bool
-    dynamic_params: dict[str, DashboardField]
+    dynamic_params: Mapping[str, DashboardField]
 
 
 def _meteroid_config() -> DashboardCallbackConfig:
@@ -27,7 +32,7 @@ def _meteroid_config() -> DashboardCallbackConfig:
 
 
 def test_meteroid_appears_in_the_dashboard_callback_dropdown_with_only_the_key_required():
-    entry = _meteroid_config()
+    entry: Final = _meteroid_config()
 
     assert entry.displayName == "Meteroid"
     assert entry.dynamic_params["METEROID_API_KEY"].type == "password"
@@ -35,8 +40,10 @@ def test_meteroid_appears_in_the_dashboard_callback_dropdown_with_only_the_key_r
 
 
 def test_the_dropdown_logo_asset_exists():
-    repo_root = Path(litellm.__file__).parent.parent
-    asset = repo_root / "litellm" / "ui" / "litellm-dashboard" / "public" / "assets" / "logos" / _meteroid_config().logo
+    repo_root: Final = Path(litellm.__file__).parent.parent
+    asset: Final = (
+        repo_root / "litellm" / "ui" / "litellm-dashboard" / "public" / "assets" / "logos" / _meteroid_config().logo
+    )
 
     assert asset.is_file()
 

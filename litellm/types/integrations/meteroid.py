@@ -4,19 +4,18 @@ from datetime import datetime
 from typing import Final, Literal, TypeAlias
 
 from pydantic import ConfigDict, Field
-from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.types.integrations.custom_logger import StandardCustomLoggerInitParams
 
 DEFAULT_API_BASE: Final = "https://api.meteroid.com"
 DEFAULT_EVENT_CODE: Final = "llm_tokens"
-INGEST_PATH: Final = "/api/v2/events/ingest"
-MAX_EVENTS_PER_REQUEST: Final = 500
+# Meteroid's endpoint for LiteLLM's logging payloads: it splits each call into what it bills.
+INGEST_PATH: Final = "/api/v2/events/litellm"
+MAX_CALLS_PER_REQUEST: Final = 100
 INGEST_TIMEOUT_SECONDS: Final = 10.0
 SETTINGS_REFRESH_SECONDS: Final = 30.0
 RETRYABLE_INGEST_STATUS_CODES: Final = frozenset({401, 403, 408, 429})
 
-TokenClass: TypeAlias = Literal["input", "output", "cache_read", "cache_write", "reasoning"]
 CustomerSource: TypeAlias = Literal[
     "customer_org_alias",
     "customer_member_id",
@@ -40,7 +39,7 @@ class MeteroidInitParams(StandardCustomLoggerInitParams):
     api_base: str | None = None
     event_code: str | None = None
     customer_from: tuple[CustomerSource, ...] | None = None
-    batch_size: int | None = Field(default=None, ge=1, le=MAX_EVENTS_PER_REQUEST)
+    batch_size: int | None = Field(default=None, ge=1, le=MAX_CALLS_PER_REQUEST)
     flush_interval: float | None = Field(default=None, gt=0)
     access_check: str | None = None
     access_timeout: float | None = Field(default=None, gt=0)
@@ -78,12 +77,8 @@ class MeteroidSettings:
     access_cache_seconds: float = 1.0
 
 
-class MeteroidEvent(TypedDict):
-    event_id: ReadOnly[str]
-    code: ReadOnly[str]
-    customer: ReadOnly[str]
-    properties: ReadOnly[Mapping[str, str]]
-    timestamp: ReadOnly[NotRequired[str]]
+# The usage part of a call's ``StandardLoggingPayload``, as Meteroid's LiteLLM endpoint reads it.
+LoggedUsage: TypeAlias = Mapping[str, object]
 
 
 @dataclass(frozen=True, slots=True)

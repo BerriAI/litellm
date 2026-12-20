@@ -1,9 +1,9 @@
-"""Meteroid's REST API, as the callback calls it: event ingestion, and the wallet and entitlement checks."""
+"""Meteroid's REST API, as the callback calls it: usage ingestion, and the wallet and entitlement checks."""
 
 import asyncio
 import json
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import quote
@@ -20,20 +20,17 @@ from litellm.types.integrations.meteroid import (
     AccessVerdict,
     BalanceCheck,
     FeatureCheck,
-    MeteroidEvent,
+    LoggedUsage,
     MeteroidIngestFailure,
     MeteroidSettings,
 )
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
-# Meteroid takes events up to a day old as they are, older ones only with backfilling allowed.
-BACKFILL_AFTER: Final = timedelta(hours=23)
-
 
 class _Rejection(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
-    event_id: str | None = None
+    index: int | None = None
     message: str | None = None
 
 
@@ -66,30 +63,15 @@ class _EntitlementCheck(LiteLLMBaseModel):
 
 
 class MeteroidIngestError(Exception):
-    """A batch Meteroid could not take now. It is sent again later, with the same event ids."""
+    """A batch Meteroid could not take now. It is sent again later: Meteroid bills each call once."""
 
 
-def _is_old(event: MeteroidEvent, now: datetime) -> bool:
-    stamp: Final = event.get("timestamp")
-    if stamp is None:
-        return False
-    sent_at: Final = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
-    return now - sent_at > BACKFILL_AFTER
-
-
-def ingest_body(events: Sequence[MeteroidEvent], now: datetime) -> str:
-    return json.dumps(
-        {
-            "events": list(events),
-            "allow_partial_failures": True,
-            "allow_backfilling": any(_is_old(event, now) for event in events),
-        },
-        default=dict,
-    )
+def ingest_body(calls: Sequence[LoggedUsage]) -> str:
+    return json.dumps(list(calls), default=dict)
 
 
 def _ingest_outcome(response: httpx.Response) -> MeteroidIngestFailure | None:
-    """``None`` when Meteroid took the batch. Events it rejected one by one are logged, not retried."""
+    """``None`` when Meteroid took the batch. Calls it rejected one by one are logged with its reason, not retried."""
     status: Final = response.status_code
     if response.is_error:
         return MeteroidIngestFailure(
@@ -102,7 +84,7 @@ def _ingest_outcome(response: httpx.Response) -> MeteroidIngestFailure | None:
         verbose_logger.warning("Meteroid: ingest answer not understood, the batch counts as taken")
         return None
     for rejection in rejected:
-        verbose_logger.warning("Meteroid: rejected event %s, %s", rejection.event_id, rejection.message)
+        verbose_logger.warning("Meteroid: a call was not billed, %s", rejection.message)
     return None
 
 
@@ -130,27 +112,39 @@ class MeteroidClient:
         )
 
     @property
+    def ingest_headers(self) -> Mapping[str, str]:
+        """Where Meteroid reads each call's customer, and the code of the token events."""
+        settings: Final = self.settings
+        return MappingProxyType(
+            {
+                **self.headers,
+                "Meteroid-Customer-From": ",".join(settings.customer_sources),
+                "Meteroid-Event-Code": settings.event_code,
+            }
+        )
+
+    @property
     def ingest_url(self) -> str:
         return f"{self.settings.api_base.rstrip('/')}{INGEST_PATH}"
 
-    async def ingest(self, events: Sequence[MeteroidEvent]) -> MeteroidIngestFailure | None:
+    async def ingest(self, calls: Sequence[LoggedUsage]) -> MeteroidIngestFailure | None:
         try:
             response: Final = await self.http_client.client.post(
                 self.ingest_url,
-                content=ingest_body(events, datetime.now(timezone.utc)),
-                headers=self.headers,
+                content=ingest_body(calls),
+                headers=self.ingest_headers,
                 timeout=INGEST_TIMEOUT_SECONDS,
             )
         except httpx.HTTPError as error:
             return MeteroidIngestFailure(detail=f"ingest failed: {error!r}", retryable=True)
         return _ingest_outcome(response)
 
-    def ingest_sync(self, events: Sequence[MeteroidEvent]) -> MeteroidIngestFailure | None:
+    def ingest_sync(self, calls: Sequence[LoggedUsage]) -> MeteroidIngestFailure | None:
         try:
             response: Final = self.sync_http_client.client.post(
                 self.ingest_url,
-                content=ingest_body(events, datetime.now(timezone.utc)),
-                headers=self.headers,
+                content=ingest_body(calls),
+                headers=self.ingest_headers,
                 timeout=INGEST_TIMEOUT_SECONDS,
             )
         except httpx.HTTPError as error:

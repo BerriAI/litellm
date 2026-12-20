@@ -7,19 +7,12 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, ClassVar, Final
 
-from pydantic import ValidationError
-
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
 from litellm.integrations.meteroid.client import MeteroidClient, MeteroidIngestError
-from litellm.integrations.meteroid.events import (
-    LoggedCall,
-    customer_of,
-    events_for,
-    identities_before_call,
-)
 from litellm.integrations.meteroid.settings import configured_params, resolve_settings
 from litellm.integrations.meteroid.sync_flusher import SyncFlusher
+from litellm.integrations.meteroid.usage import customer_of, identities_before_call, usage_of
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.internal_call_metadata import logged_event_key
 from litellm.llms.custom_httpx.http_handler import (
@@ -33,7 +26,7 @@ from litellm.types.integrations.meteroid import (
     BalanceCheck,
     CustomerSource,
     FeatureCheck,
-    MeteroidEvent,
+    LoggedUsage,
     MeteroidInitParams,
     MeteroidSettings,
 )
@@ -141,7 +134,7 @@ class MeteroidLogger(CustomBatchLogger):
             batch_size=resolved.batch_size,
             flush_interval=resolved.flush_interval,
         )
-        self.log_queue: list[MeteroidEvent] = []  # mutable-ok: CustomBatchLogger drains it in place
+        self.log_queue: list[LoggedUsage] = []  # mutable-ok: CustomBatchLogger drains it in place
         self.sync_flusher: Final = SyncFlusher(
             self.client.ingest_sync, resolved.batch_size, resolved.flush_interval, self.max_queue_size
         )
@@ -182,53 +175,41 @@ class MeteroidLogger(CustomBatchLogger):
             return
         self._batch_flush_task = asyncio.get_running_loop().create_task(self.flush_queue(skip_if_flushing=True))
 
-    def _events_of(self, kwargs: Mapping[str, object]) -> tuple[MeteroidEvent, ...]:
-        payload: Final = kwargs.get("standard_logging_object")
-        if payload is None:
+    def _usage_of(self, kwargs: Mapping[str, object]) -> tuple[LoggedUsage, ...]:
+        """The call's usage to send, none for a call LiteLLM answered from its own cache: the provider charged
+        nothing. Meteroid names the customer, and says why when it bills nothing."""
+        payload: Final = as_str_mapping(kwargs.get("standard_logging_object"))
+        if payload is None or payload.get("cache_hit") is True:
             return ()
-        try:
-            call: Final = LoggedCall.model_validate(payload)
-        except ValidationError:
-            verbose_logger.exception("Meteroid: the call's logging payload was not understood, not billed")
-            return ()
-        kwargs_call_id: Final = kwargs.get("litellm_call_id")
-        call_id: Final = call.litellm_call_id or (kwargs_call_id if isinstance(kwargs_call_id, str) else None)
-        request_id: Final = call_id or call.id
-        if not request_id:
+        logged_id: Final = payload.get("litellm_call_id") or kwargs.get("litellm_call_id") or payload.get("id")
+        if not isinstance(logged_id, str) or not logged_id:
             verbose_logger.warning("Meteroid: a call without an id is not billed")
             return ()
-        events: Final = events_for(call, logged_event_key(kwargs, request_id), self.settings)
-        if not events:
-            verbose_logger.warning(
-                "Meteroid: call %s names no customer (looked at %s), not billed",
-                request_id,
-                ", ".join(self.settings.customer_sources),
-            )
-        return events
+        return (usage_of(payload, logged_event_key(kwargs, logged_id), self.settings.customer_sources),)
 
-    def _enqueue(self, events: Sequence[MeteroidEvent]) -> None:
-        self.log_queue.extend(events)
+    def _enqueue(self, calls: Sequence[LoggedUsage]) -> None:
+        self.log_queue.extend(calls)
         overflow: Final = len(self.log_queue) - self.max_queue_size
         if overflow <= 0:
             return
-        # The head of the queue is the batch being sent: drop the oldest events behind it.
+        # The head of the queue is the batch being sent: drop the oldest calls behind it.
         del self.log_queue[self._in_flight : self._in_flight + overflow]
-        verbose_logger.warning("Meteroid: queue over %s events, dropped the oldest unsent", self.max_queue_size)
+        verbose_logger.warning("Meteroid: queue over %s calls, dropped the oldest unsent", self.max_queue_size)
 
     async def async_log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
         try:
-            events: Final = self._events_of(kwargs)
-            if not events:
+            calls: Final = self._usage_of(kwargs)
+            if not calls:
                 return
             if not self._flush_task_is_alive():
                 self._periodic_flush_task = self._start_periodic_flush_task()
-            self._enqueue(events)
+            self._enqueue(calls)
             if len(self.log_queue) >= self.batch_size:
                 self._start_batch_flush_task()
         except Exception:  # noqa: BLE001  # logging must never break the request path
-            verbose_logger.exception("Meteroid: failed to queue a call's events")
+            verbose_logger.exception("Meteroid: failed to queue a call's usage")
 
     def log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
@@ -236,9 +217,9 @@ class MeteroidLogger(CustomBatchLogger):
         if not _is_sync_call(kwargs):
             return
         try:
-            self.sync_flusher.put(self._events_of(kwargs))
+            self.sync_flusher.put(self._usage_of(kwargs))
         except Exception:  # noqa: BLE001  # logging must never break the request path
-            verbose_logger.exception("Meteroid: failed to queue a call's events")
+            verbose_logger.exception("Meteroid: failed to queue a call's usage")
 
     async def flush_queue(self, skip_if_flushing: bool = False) -> None:
         if skip_if_flushing and self._flushing:
@@ -263,7 +244,7 @@ class MeteroidLogger(CustomBatchLogger):
                 del self.log_queue[:start]
                 self._in_flight = len(pending) - start
                 raise MeteroidIngestError(failure.detail)
-            verbose_logger.error("Meteroid: dropping %s events, %s", len(chunk), failure.detail)
+            verbose_logger.error("Meteroid: dropping %s calls, %s", len(chunk), failure.detail)
 
     def flush_at_exit(self) -> None:
         self.sync_flusher.drain()
@@ -271,7 +252,7 @@ class MeteroidLogger(CustomBatchLogger):
         for start in range(0, len(pending), self.batch_size):
             failure = self.client.ingest_sync(pending[start : start + self.batch_size])
             if failure is not None:
-                verbose_logger.error("Meteroid: %s events lost at exit, %s", len(pending) - start, failure.detail)
+                verbose_logger.error("Meteroid: %s calls lost at exit, %s", len(pending) - start, failure.detail)
                 return
         self.log_queue.clear()
 

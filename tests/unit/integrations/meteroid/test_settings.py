@@ -1,5 +1,6 @@
 import pytest
 import time_machine
+from typing import Final
 
 import litellm
 from litellm.integrations.meteroid import MeteroidLogger
@@ -12,7 +13,7 @@ def test_config_params_win_over_the_environment(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("METEROID_EVENT_CODE", "from_env")
     monkeypatch.setenv("METEROID_ACCESS_CHECK", "off")
 
-    settings = resolve_settings(
+    settings: Final = resolve_settings(
         MeteroidInitParams(api_key="mtr_from_config", event_code="from_config", access_check="balance", batch_size=7)
     )
 
@@ -30,7 +31,7 @@ def test_unset_params_fall_back_to_the_environment(monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("METEROID_CUSTOMER_FROM", "team_alias, nonsense ,user_id")
     monkeypatch.setenv("METEROID_ACCESS_FAIL_OPEN", "false")
 
-    settings = resolve_settings(MeteroidInitParams())
+    settings: Final = resolve_settings(MeteroidInitParams())
 
     assert settings.api_key == "mtr_from_env"
     assert settings.api_base == "https://meteroid.example"
@@ -57,7 +58,7 @@ def test_litellm_settings_meteroid_params_is_read_as_a_mapping(monkeypatch: pyte
 def test_an_api_key_edited_in_the_environment_applies_without_a_restart(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("METEROID_API_KEY", "mtr_before")
     with time_machine.travel(1795000000, tick=False) as clock:
-        logger = MeteroidLogger(params=MeteroidInitParams(), start_periodic_flush=False)
+        logger: Final = MeteroidLogger(params=MeteroidInitParams(), start_periodic_flush=False)
         monkeypatch.setenv("METEROID_API_KEY", "mtr_after")
         assert logger.settings.api_key == "mtr_before"
         clock.shift(31)
