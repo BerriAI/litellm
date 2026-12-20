@@ -81,6 +81,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
     _get_spend_logs_metadata,
     _is_configured_model_group,
     _is_non_secret_key_value,
+    _map_nested_error_strings,
     _masked_ip_text,
     _model_group_provider,
     _sanitize_request_body_for_spend_logs_payload,
@@ -204,9 +205,16 @@ def _scrub_raw_model_from_error_information(
     return cast(
         StandardLoggingPayloadErrorInformation,
         {
-            key: _scrub_raw_model_from_error_text(value, spellings)
-            if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str)
-            else value
+            key: (
+                _scrub_raw_model_from_error_text(value, spellings)
+                if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str)
+                else _map_nested_error_strings(
+                    _OBJECT_MAPPING.validate_python(value),
+                    lambda text: _scrub_raw_model_from_error_text(text, spellings),
+                )
+                if key == "provider_specific_fields" and isinstance(value, Mapping)
+                else value
+            )
             for key, value in error_information.items()
         },
     )
@@ -387,7 +395,7 @@ def _redacted_when_message_logging_is_off(
     if not should_redact_message_logging(model_call_details=model_call_details):
         return request_body
     redacted: Final = _convert_mapping_to_json_serializable(without_classifier_audit(request_body))
-    perform_redaction(model_call_details=redacted, result=None)
+    perform_redaction(model_call_details=redacted, result=None, call_type=kwargs.get("call_type"))
     return redacted
 
 

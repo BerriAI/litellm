@@ -48,6 +48,7 @@ def cost_calculator(
             custom_llm_provider=litellm.LlmProviders.AZURE_AI.value,
             model_info=_model_info,
             report_token_cost=report_token_cost,
+            infer_full_cache_split=True,
         )
         if token_based_cost is not None:
             return token_based_cost
