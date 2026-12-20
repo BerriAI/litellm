@@ -4429,6 +4429,19 @@ def _catalog_mode(model: str, custom_llm_provider: str | None) -> object:
     return None if row is None else row.get("mode")
 
 
+def _fallback_target_deployments(
+    registry: RouterRegistry, target: str, team_id: str | None
+) -> tuple[Mapping[str, object], ...]:
+    resolved: Final = registry.resolve(target, kind="alias") or target
+    routing_group: Final = registry.routing_group(resolved)
+    names: Final = (resolved,) if routing_group is None else tuple(routing_group.models)
+    return tuple(
+        itertools.chain.from_iterable(
+            registry.deployments(name, source="group", team_id=team_id) or () for name in names
+        )
+    )
+
+
 def _no_deployment_serves_ocr(deployments: Sequence[Mapping[str, object]] | None) -> bool:
     if not deployments:
         return False
@@ -6264,8 +6277,9 @@ class _Driver:
             return self._pick_raised(error, logged=False)
 
     async def allow_fallback(self, target: str) -> object:
-        """`_is_fallback_target_authorized`, an OCR call's skip of a group whose every deployment's
-        ``model_info.mode``, else its model's cost map mode, is another mode, then
+        """`_is_fallback_target_authorized`, an OCR call's skip of a group whose every deployment the
+        caller's team reaches through it, its alias or its routing group has a ``model_info.mode``,
+        else a cost map mode, of another kind, then
         `_is_fallback_target_within_budget`. A check that raises
         ends the chain outside any hop's ``try``, as a chain's own failure: the level raises what it
         would have (``async_function_with_fallbacks_common_utils`` catches it), and its note or an
@@ -6286,7 +6300,7 @@ class _Driver:
                 self._walk.targets().record_skip(target, FallbackSkipReason.NOT_AUTHORIZED)
                 return False
             if self._plan.handler in _OCR_HANDLERS and _no_deployment_serves_ocr(
-                self._core.registry().deployments(target, source="group", team_id=get_request_team_id(request))
+                _fallback_target_deployments(self._core.registry(), target, get_request_team_id(request))
             ):
                 self._walk.targets().record_skip(target, FallbackSkipReason.MODE_INCOMPATIBLE)
                 return False

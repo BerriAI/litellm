@@ -427,6 +427,41 @@ async def test_an_ocr_fallback_tries_the_callers_team_model_that_shares_a_chat_g
     assert host.deployments_called() == ["ocr", "team-ocr"]
 
 
+@pytest.mark.parametrize(
+    "routing",
+    [
+        {"model_group_alias": {"via-chat": "chat-fallback"}},
+        {
+            "routing_groups": [
+                {"group_name": "via-chat", "models": ["chat-fallback"], "routing_strategy": "simple-shuffle"}
+            ]
+        },
+    ],
+    ids=["alias", "routing-group"],
+)
+async def test_an_ocr_fallback_through_a_name_routing_to_a_chat_group_tries_the_callers_team_model_under_it(
+    make_core: MakeCore, host: EndpointHost, routing: dict[str, object]
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            *_ocr_model_list(),
+            deployment(
+                "team-t1-ocr",
+                "team-ocr",
+                model_info={"team_id": "T1", "team_public_model_name": "chat-fallback", "mode": "ocr"},
+            ),
+        ],
+        fallbacks=[{"document-ocr": ["via-chat"]}],
+        num_retries=0,
+        **routing,
+    )
+
+    await core.aocr(model="document-ocr", document={}, metadata={"user_api_key_team_id": "T1"})
+
+    assert host.deployments_called() == ["ocr", "team-ocr"]
+
+
 async def test_an_ocr_fallback_skips_an_alias_of_a_chat_group(make_core: MakeCore, host: EndpointHost):
     _fails(host, "ocr")
     core: Final = make_core(
