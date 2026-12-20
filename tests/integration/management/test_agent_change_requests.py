@@ -1,0 +1,157 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Final
+from uuid import uuid4
+
+import pytest
+import yaml
+from pydantic import JsonValue
+
+from tests.integration._support.client import (
+    JSON_OBJECT,
+    Gateway,
+    gateway_from_environment,
+    list_value,
+    object_value,
+    string_value,
+)
+from tests.integration._support.database import write_rows
+from tests.integration._support.process import OwnedState, graceful_stop_seconds, owned_proxy
+
+pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
+
+
+@pytest.fixture(scope="module")
+def proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    directory: Final = tmp_path_factory.mktemp("agent_changes")
+    config: Final = directory / "config.yaml"
+    source: Final = JSON_OBJECT.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
+    settings: Final = object_value(source["general_settings"])
+    settings.update(enable_change_requests=True)
+    source["agents"] = [
+        {"agent_name": "configuration-only", "agent_card_params": {"url": "https://example.org", "name": "File agent"}}
+    ]
+    config.write_text(yaml.safe_dump({**source, "general_settings": settings}))
+    with (
+        gateway_from_environment() as shared,
+        owned_proxy(shared, directory, {}, config=config, workers=2, state=OwnedState.PRIVATE) as gateway,
+    ):
+        yield gateway
+
+
+@dataclass(frozen=True)
+class Review:
+    proxy: Gateway
+    team: str
+    agent: str
+    owner: str = field(repr=False)
+    peer: str = field(repr=False)
+    admin: str = field(repr=False)
+    marker: str = field(repr=False)
+
+    def live(self) -> list[dict[str, JsonValue]]:
+        return self.proxy.rows(
+            """SELECT version, agent_card_params->>'description' AS description, rpm_limit
+               FROM "LiteLLM_AgentsTable" WHERE agent_id=%s""",
+            (self.agent,),
+        )
+
+
+@contextmanager
+def _reviewed_agent(proxy: Gateway) -> Iterator[Review]:
+    with proxy.scenario() as scenario:
+        team: Final = scenario.team()
+        owner: Final = scenario.key(user_id=scenario.member(team), team_id=team)
+        peer: Final = scenario.key(user_id=scenario.member(team), team_id=team)
+        admin: Final = scenario.key(user_id=scenario.user(user_role="proxy_admin"))
+        marker: Final = "test-protected-" + uuid4().hex[:10]
+        name: Final = "review-" + uuid4().hex
+        card: Final[dict[str, JsonValue]] = {
+            "name": name,
+            "description": "first",
+            "url": proxy.upstream_url + "/",
+            "version": "1.0",
+            "protocolVersion": "0.3",
+            "capabilities": {},
+            "skills": [],
+            "defaultInputModes": ["text"],
+            "defaultOutputModes": ["text"],
+        }
+        created: Final = proxy.post(
+            "/v1/agents",
+            {
+                "agent_name": name,
+                "agent_card_params": card,
+                "litellm_params": {"api_key": marker},
+                "static_headers": {"X-Test": marker},
+                "rpm_limit": 500,
+                "object_permission": {"agents": ["granted"], "mcp_tool_permissions": {"server": ["search"]}},
+            },
+        )
+        agent: Final = string_value(created["agent_id"])
+        for description in ("second", "third"):
+            saved = proxy.request(
+                "PATCH", f"/v1/agents/{agent}", {"agent_card_params": {**card, "description": description}}
+            )
+            assert saved.status_code == 200
+        case: Final = Review(proxy, team, agent, owner, peer, admin, marker)
+        assert case.live() == [{"version": 3, "description": "third", "rpm_limit": 500}]
+        yield case
+        deleted: Final = proxy.request("DELETE", f"/v1/agents/{agent}")
+        assert deleted.json() == {"message": f"Agent {agent} deleted successfully"}
+
+
+@pytest.fixture
+def review(proxy: Gateway) -> Iterator[Review]:
+    with _reviewed_agent(proxy) as case:
+        yield case
+
+
+def test_management_reads_return_the_config_and_version_together(review: Review) -> None:
+    path: Final = f"/v1/agents/{review.agent}"
+
+    def read(version: int, description: str) -> dict[str, JsonValue]:
+        detail: Final = review.proxy.request("GET", path, key=review.admin)
+        assert detail.status_code == 200, detail.status_code
+        row: Final = JSON_OBJECT.validate_json(detail.content)
+        card: Final = object_value(row["agent_card_params"])
+        assert (row["version"], card["description"]) == (version, description)
+        assert row["static_headers"] == {"X-Test": review.marker}
+        assert row["litellm_params"] == {"api_key": "REDACTED_BY_LITELM", "is_public": False}
+        permission: Final = object_value(row["object_permission"])
+        assert permission["agents"] == ["granted"]
+        assert permission["mcp_tool_permissions"] == {"server": ["search"]}
+        # The response has always carried these empty Prisma relations, and never the ignored column.
+        assert {"teams", "verification_tokens"} < permission.keys()
+        assert "mcp_auth_profiles" not in permission
+        listing: Final = review.proxy.request("GET", "/v1/agents", key=review.admin)
+        assert listing.status_code == 200, listing.status_code
+        agents: Final = tuple(map(object_value, list_value(listing.json())))
+        (listed,) = (agent for agent in agents if agent["agent_id"] == review.agent)
+        assert listed["version"] == version
+        assert listed["agent_card_params"] == card
+        assert listed["static_headers"] == row["static_headers"]
+        assert listed["litellm_params"] == row["litellm_params"]
+        assert listed["object_permission"] == permission
+        return card
+
+    initial: Final = read(3, "third")
+    response: Final = review.proxy.request("PATCH", path, {"agent_card_params": {**initial, "description": "updated"}})
+    assert response.status_code == 200, response.status_code
+    assert JSON_OBJECT.validate_json(response.content)["version"] == 4
+    read(4, "updated")
+
+
+def test_a_managed_agents_last_sign_in_keeps_its_time_zone(review: Review) -> None:
+    write_rows(
+        """INSERT INTO "LiteLLM_AgentIdentity" (agent_id, provider, issuer, tenant_id, client_id, revision,
+                                                last_authenticated_at)
+           VALUES (%s, 'microsoft_entra', 'https://issuer.example.com', %s, 'client', 'r', '2026-01-02 03:04:05.678')""",
+        (review.agent, review.team),
+        database_url=review.proxy.database_url,
+    )
+    detail: Final = review.proxy.request("GET", f"/v1/agents/{review.agent}", key=review.admin)
+    identity: Final = object_value(JSON_OBJECT.validate_json(detail.content)["identity"])
+    assert (identity["client_id"], identity["last_authenticated_at"]) == ("client", "2026-01-02T03:04:05.678000Z")

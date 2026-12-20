@@ -653,7 +653,11 @@ class AgentRegistry:
             # create a stable hash id for config item
             config_hash = self._create_agent_id(agent_config_item)
 
-            self.register_agent(agent_config=AgentResponse(agent_id=config_hash, **agent_config_item))
+            self.register_agent(
+                agent_config=AgentResponse.model_validate(
+                    {**agent_config_item, "agent_id": config_hash, "version": None}
+                )
+            )
 
     def load_agents_from_db_and_config(
         self,
