@@ -2140,12 +2140,28 @@
     }
   },
   "memory": {
+    "settings": {
+      "beta": "记忆功能（测试版）",
+      "enable": "如需启用记忆内容搜索和智能体记忆，请在 litellm_settings 下将 beta_memory_features_enabled 设为 true，然后重启网关。如需语义搜索，还请设置 memory_embedding_model。",
+      "feedback": "在 GitHub 上提供反馈",
+      "title": "记忆设置",
+      "demo": "MCP 客户端可以跨对话记住个人、团队和组织的知识。试着说“请记住，我喜欢简短的摘要。”然后在新对话中问“我喜欢什么样的摘要？”",
+      "facts": "内容和权限",
+      "search": "搜索",
+      "keyword": "关键词搜索",
+      "semantic": "关键词和语义搜索",
+      "model": "嵌入模型",
+      "vectors": "向量存储",
+      "default": "无需嵌入模型或 S3 存储桶。",
+      "guidance": "要启用语义搜索，请在 litellm_settings 中设置 memory_embedding_model。向量默认存储在 PostgreSQL 中。若要使用 S3，请将 memory_s3_vector_index 设为 bucket:index。更改后请重启网关。",
+      "incomplete": "S3 索引需要嵌入模型。当前仅使用关键词搜索。"
+    },
     "page": {
       "title": "记忆"
     },
     "view": {
       "title": "记忆",
-      "intro": "查看您的智能体在 <endpoint/> 下存储的内容。仅显示您的用户 / 团队可见的记忆（管理员可查看全部）。",
+      "intro": "管理 <endpoint/> 的键值条目。MCP 记忆单独管理，并遵循个人、团队和组织的权限。",
       "newMemory": "新建记忆",
       "toasts": {
         "created": "已创建 {{name}}",

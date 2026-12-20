@@ -2553,7 +2553,7 @@ class LiteLLMProxyRequestSetup:
             from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # proxy_server imports this module
 
             mapped: Final = proxy_config.mapped_user_id(header_value)
-            user_api_key_dict.user_id = mapped.user_id
+            user_api_key_dict.apply_user_attribution(mapped.user_id)
             user_api_key_dict.original_user_id = mapped.original_user_id  # rebind-ok: the caller reads this auth back
             return user_api_key_dict
         return user_api_key_dict

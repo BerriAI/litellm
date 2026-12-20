@@ -11528,6 +11528,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/memory/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Memory Settings */
+        get: operations["memory_settings_memory_settings_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/milvus/{endpoint}": {
         parameters: {
             query?: never;
@@ -36682,6 +36699,11 @@ export interface components {
              */
             type?: "message";
         };
+        /** EditMemory */
+        EditMemory: {
+            /** Content */
+            content: string;
+        };
         /** EffectiveCollection */
         EffectiveCollection: {
             /** Enabled */
@@ -43682,12 +43704,74 @@ export interface components {
             /** Key */
             key: string;
         };
+        /** MemoryFact */
+        MemoryFact: {
+            /** Can Edit */
+            can_edit: boolean;
+            /** Created At */
+            created_at?: string | null;
+            /** Created By */
+            created_by?: string | null;
+            /** Key */
+            key: string;
+            /** Memory Id */
+            memory_id: string;
+            /** Metadata */
+            metadata?: unknown | null;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "personal" | "team" | "org" | "agent";
+            /** Scope Id */
+            scope_id: string;
+            /** Team Id */
+            team_id?: string | null;
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
+            /** User Id */
+            user_id?: string | null;
+            /** Value */
+            value: string;
+        };
         /** MemoryListResponse */
         MemoryListResponse: {
             /** Memories */
             memories: components["schemas"]["LiteLLM_MemoryRow"][];
             /** Total */
             total: number;
+        };
+        /** MemorySearchResponse */
+        MemorySearchResponse: {
+            /** Memories */
+            memories: components["schemas"]["MemoryFact"][];
+            /** Spaces */
+            spaces: components["schemas"]["MemorySpace"][];
+            /** Total */
+            total: number;
+        };
+        /** MemorySettings */
+        MemorySettings: {
+            /** Embedding Model */
+            embedding_model: string | null;
+            /** Enabled */
+            enabled: boolean;
+            /** S3 Vector Index */
+            s3_vector_index: string | null;
+        };
+        /** MemorySpace */
+        MemorySpace: {
+            /** Name */
+            name: string;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "personal" | "team" | "org" | "agent";
+            /** Scope Id */
+            scope_id: string;
         };
         /** MemoryUpdateRequest */
         MemoryUpdateRequest: {
@@ -51270,6 +51354,15 @@ export interface components {
             values: {
                 [key: string]: unknown;
             };
+        };
+        /** SaveMemory */
+        SaveMemory: {
+            /** Content */
+            content: string;
+            /** Scope */
+            scope?: ("personal" | "team" | "org" | "agent") | null;
+            /** Scope Id */
+            scope_id?: string | null;
         };
         /**
          * ScheduledJobStaggerSettings
@@ -76723,6 +76816,26 @@ export interface operations {
             };
         };
     };
+    memory_settings_memory_settings_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemorySettings"];
+                };
+            };
+        };
+    };
     milvus_proxy_route_milvus__endpoint__get: {
         parameters: {
             query?: never;
@@ -94575,6 +94688,10 @@ export interface operations {
                 key_prefix?: string | null;
                 /** @description Match entries whose key starts with this value or whose memory_id equals it. Takes precedence over `key_prefix` and `key` when provided. */
                 search?: string | null;
+                /** @description Search memory content. An empty query lists recent memories. */
+                query?: string | null;
+                scope?: ("personal" | "team" | "org" | "agent") | null;
+                scope_id?: string | null;
                 page?: number;
                 page_size?: number;
             };
@@ -94590,7 +94707,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MemoryListResponse"];
+                    "application/json": components["schemas"]["MemorySearchResponse"] | components["schemas"]["MemoryListResponse"];
                 };
             };
             /** @description Validation Error */
@@ -94613,7 +94730,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["MemoryCreateRequest"];
+                "application/json": components["schemas"]["SaveMemory"] | components["schemas"]["MemoryCreateRequest"];
             };
         };
         responses: {
@@ -94623,7 +94740,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LiteLLM_MemoryRow"];
+                    "application/json": components["schemas"]["MemoryFact"] | components["schemas"]["LiteLLM_MemoryRow"];
                 };
             };
             /** @description Validation Error */
@@ -94654,7 +94771,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LiteLLM_MemoryRow"];
+                    "application/json": components["schemas"]["MemoryFact"] | components["schemas"]["LiteLLM_MemoryRow"];
                 };
             };
             /** @description Validation Error */
@@ -94679,7 +94796,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["MemoryUpdateRequest"];
+                "application/json": components["schemas"]["EditMemory"] | components["schemas"]["MemoryUpdateRequest"];
             };
         };
         responses: {
@@ -94689,7 +94806,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["LiteLLM_MemoryRow"];
+                    "application/json": components["schemas"]["MemoryFact"] | components["schemas"]["LiteLLM_MemoryRow"];
                 };
             };
             /** @description Validation Error */

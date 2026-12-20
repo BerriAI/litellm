@@ -5720,6 +5720,20 @@ def test_add_internal_user_from_user_mapping_sets_user_id_when_header_present():
     assert user_api_key_dict.user_id == "internal-user-123"
 
 
+@pytest.mark.parametrize("subject", [None, "authenticated-user"])
+def test_attribution_preserves_the_authenticated_memory_subject(subject: str | None) -> None:
+    from litellm.proxy.memory.scoped import has_identity
+
+    auth = UserAPIKeyAuth(user_id=subject)
+    settings = {"user_header_mappings": [{"header_name": "x-attribution", "litellm_user_role": "internal_user"}]}
+    for name in ("first", "second"):
+        LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(settings, auth, {"x-attribution": name})
+    caller = LiteLLMProxyRequestSetup.auth_for_request_metadata(auth)
+    assert caller.user_id == "second"
+    assert caller.authenticated_user_id == subject
+    assert has_identity(caller) == bool(subject)
+
+
 def test_add_internal_user_from_user_mapping_no_header_or_mapping_returns_unchanged():
     user_api_key_dict = UserAPIKeyAuth(api_key="test-key")
 
