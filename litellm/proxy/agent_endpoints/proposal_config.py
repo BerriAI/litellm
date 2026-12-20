@@ -168,10 +168,44 @@ def _merged(
     raise _Invalid(path)
 
 
+def _respelled(headers: object, live: FrozenJsonValue, path: str) -> object:
+    """``headers`` by the names the agent already uses, since HTTP ignores their case."""
+    given: Final = as_str_mapping(headers)
+    if given is None:
+        return headers
+    if len({name.lower() for name in given}) < len(given):
+        raise _Invalid(path)
+    known: Final = {name.lower(): name for name in live} if isinstance(live, Mapping) else {}
+    return {known.get(name.lower(), name): value for name, value in given.items()}
+
+
+def _with_known_headers(column: str, value: object, live: FrozenJsonValue) -> object:
+    if column == "static_headers":
+        return _respelled(value, live, column)
+    params: Final = as_str_mapping(value) if column == "litellm_params" else None
+    if params is None or "extra_headers" not in params:
+        return value
+    stored: Final = live.get("extra_headers") if isinstance(live, Mapping) else None
+    return {**params, "extra_headers": _respelled(params["extra_headers"], stored, "litellm_params.extra_headers")}
+
+
+def _in_stored_terms(change: Mapping[str, object], served_at: str) -> Mapping[str, object]:
+    """``change`` without the proxy's own address, which members read in place of the agent's."""
+    card: Final = as_str_mapping(change.get("agent_card_params"))
+    if card is None or card.get("url") != served_at:
+        return change
+    others: Final = {name: value for name, value in change.items() if name != "agent_card_params"}
+    rest: Final = {name: value for name, value in card.items() if name != "url"}
+    return {**others, "agent_card_params": rest} if rest else others
+
+
 def _proposed(change: Mapping[str, object], live: AgentSnapshot) -> AgentSnapshot:
     _check_change(change, live)
     current: Final = live.columns()
-    edits: Final = {name: _merged(change[name], current[name], name) for name in _EDITABLE & change.keys()}
+    edits: Final = {
+        name: _merged(_with_known_headers(name, change[name], current[name]), current[name], name)
+        for name in _EDITABLE & change.keys()
+    }
     try:
         candidate: Final = AgentSnapshot.from_mapping({**current, **edits}).normalized()
         # Not every Python number can be written as JSON, so a candidate counts only once it has been.
@@ -187,9 +221,11 @@ def _accepted(live: AgentSnapshot, candidate: AgentSnapshot) -> AgentSnapshot | 
     return check_destinations(live, candidate) or check_own_key(live, candidate) or candidate
 
 
-def edited(live: AgentSnapshot, change: Mapping[str, object]) -> AgentSnapshot | Refused:
+def edited(
+    live: AgentSnapshot, change: Mapping[str, object], *, agent_id: str, proxy_url: str
+) -> AgentSnapshot | Refused:
     """The agent as it would be after ``change``, or why its author may not propose that."""
     try:
-        return _accepted(live, _proposed(change, live))
+        return _accepted(live, _proposed(_in_stored_terms(change, f"{proxy_url}/a2a/{agent_id}"), live))
     except _Invalid as exc:
         return exc.refusal
