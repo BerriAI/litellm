@@ -158,6 +158,36 @@ def test_a_mistake_in_an_edit_is_named(
     assert _why(edited(live, change)) == refusal
 
 
+def test_header_names_ignore_case_as_http_does() -> None:
+    live: Final = agent(
+        static_headers={"Authorization": "a", "X-Old": "b"}, litellm_params={"extra_headers": {"X-Trace": "c"}}
+    )
+    stored: Final = _stored(
+        edited(
+            live,
+            {
+                "static_headers": {"authorization": "new", "x-old": None, "X-New": "d"},
+                "litellm_params": {"extra_headers": {"x-trace": "e"}},
+            },
+        )
+    )
+    assert stored["static_headers"] == {"Authorization": "new", "X-New": "d"}
+    assert stored["litellm_params"] == {"extra_headers": {"X-Trace": "e"}}
+    twice: Final = edited(live, {"static_headers": {"X-New": "1", "x-new": "2"}})
+    assert _why(twice) == ("invalid_field", "static_headers")
+
+
+def test_sending_back_the_proxys_address_keeps_the_one_it_stands_for() -> None:
+    live: Final = agent(agent_card_params=card("https://upstream.example.com/a"), static_headers={"X": "secret"})
+    served: Final = "https://proxy.example.com/a2a/agent-id"
+    stored: Final = _stored(edited(live, {"agent_card_params": {"url": served, "description": "New"}}))
+    assert stored["agent_card_params"] == card("https://upstream.example.com/a", description="New")
+    other: Final = _stored(edited(live, {"agent_card_params": {"url": served}, "litellm_params": {"timeout": 5}}))
+    assert other["agent_card_params"] == card("https://upstream.example.com/a")
+    assert other["litellm_params"] == {"timeout": 5}
+    assert _why(edited(live, {"agent_card_params": {"url": served}})) == ("invalid_field", "change")
+
+
 def test_a_list_is_replaced_as_it_was_sent() -> None:
     items: Final = [{"value": None, "nested": {"a": None}}, None]
     live: Final = agent(litellm_params={"extra_body": {"items": [{"value": 1}], "kept": 1}})

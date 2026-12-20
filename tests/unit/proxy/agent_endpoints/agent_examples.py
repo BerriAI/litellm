@@ -31,7 +31,7 @@ def agent(**columns: object) -> AgentSnapshot:
 
 
 def edited(live: AgentSnapshot, change: Mapping[str, object]) -> AgentSnapshot | Refused:
-    return proposal_config.edited(live, change)
+    return proposal_config.edited(live, change, agent_id="agent-id", proxy_url="https://proxy.example.com")
 
 
 def strings(value: FrozenJsonValue) -> Iterator[str]:
