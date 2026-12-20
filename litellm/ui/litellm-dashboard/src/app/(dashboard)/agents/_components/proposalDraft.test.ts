@@ -138,6 +138,16 @@ describe("proposal drafts", () => {
     expect(buildProposal({ ...named, model: "bedrock/agentcore/example" }, "team")).toHaveProperty("body");
   });
 
+  it("drops the skills a revised new agent no longer lists", () => {
+    const card = { name: "new agent", description: "", url: "https://catalog.example", skills: [{ id: "search" }] };
+    const suggested_change = { agent_name: "new agent", agent_card_params: card };
+    const earlier = { made_from: null, suggested_change } as unknown as ChangeDetail;
+    const draft = { ...proposalDraft(undefined, earlier), skills: "" };
+    expect(buildProposal(draft, "team", undefined, earlier)).toMatchObject({
+      body: { change: { agent_card_params: { ...card, skills: [] } } },
+    });
+  });
+
   it("keeps the existing skills when the field is left blank", () => {
     expect(buildProposal({ ...proposalDraft(agent), skills: " " }, "team", agent)).toEqual({ invalid: "empty" });
   });

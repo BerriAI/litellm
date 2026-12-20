@@ -35,7 +35,6 @@ export function proposalDraft(agent?: ManagedAgent, earlier?: ChangeDetail) {
 
 type Draft = ReturnType<typeof proposalDraft>;
 
-// The author's own edits, on top of what a newer version of the agent holds.
 export function rebasedDraft(draft: Draft, before?: ManagedAgent, now?: ManagedAgent, earlier?: ChangeDetail): Draft {
   const shown: Record<string, string> = proposalDraft(before, earlier);
   const edits = Object.entries(draft).filter(([key, value]) => value !== shown[key]);
@@ -71,6 +70,7 @@ function cardChanges(draft: Draft, original: Draft, creating: boolean, suggested
       defaultOutputModes: ["text"],
       skills: [],
       ...card,
+      ...(!draft.skills.trim() && { skills: [] }),
       name: draft.name,
     }),
     ...(descriptionChanged && { description: draft.description }),

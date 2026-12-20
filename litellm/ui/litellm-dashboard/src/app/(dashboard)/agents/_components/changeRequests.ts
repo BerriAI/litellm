@@ -26,7 +26,6 @@ const pageOptions = {
   getNextPageParam: (page: components["schemas"]["AgentChangePage"]) => page.next_cursor,
 };
 
-// Read apart from the page's table, which a health filter can shorten.
 export function useManagedAgents() {
   const { accessToken } = useAuthorized();
   return useQuery({

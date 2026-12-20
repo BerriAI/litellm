@@ -37,9 +37,12 @@ def _embedded_url(model: FrozenJsonValue) -> str | None:
     return model[model.partition("://")[0].rfind("/") + 1 :]
 
 
-def _leaves_aws(agent: AgentSnapshot | None) -> bool:
+def _model(agent: AgentSnapshot | None) -> FrozenJsonValue:
+    return ((agent.litellm_params if agent else None) or {}).get("model")
+
+
+def _leaves_aws(model: FrozenJsonValue) -> bool:
     """AgentCore puts the region in a model's ARN into its host name, where other text could name another host."""
-    model: Final = ((agent.litellm_params if agent else None) or {}).get("model")
     if not isinstance(model, str) or "agentcore/" not in model:
         return False
     region: Final = model.partition("agentcore/")[2].split(":")[3:4]
@@ -49,7 +52,7 @@ def _leaves_aws(agent: AgentSnapshot | None) -> bool:
 def destinations(snapshot: AgentSnapshot | None) -> Mapping[str, str]:
     """Every address a call to the agent can reach. The proxy never calls the interfaces a card lists.
 
-    The kill switch is left out: only an admin's own save can change it.
+    What only an admin's own save can change needs no entry: the kill switch, and any setting ``PARAMS`` does not list.
     """
     if snapshot is None:
         return MappingProxyType({})
@@ -63,6 +66,7 @@ def destinations(snapshot: AgentSnapshot | None) -> Mapping[str, str]:
         ("litellm_params.cp4d_host", params.get("cp4d_host")),
         ("litellm_params.aws_bedrock_runtime_endpoint", params.get("aws_bedrock_runtime_endpoint")),
         ("litellm_params.aws_sts_endpoint", params.get("aws_sts_endpoint")),
+        ("litellm_params.sagemaker_base_url", params.get("sagemaker_base_url")),
         ("litellm_params.workspace_url", params.get("workspace_url", base if uses_oauth else None)),
         (
             "litellm_params.databricks_oauth.workspace_url",
@@ -143,7 +147,7 @@ def _moved(live: AgentSnapshot | None, candidate: AgentSnapshot) -> Mapping[str,
 
 def check_destinations(live: AgentSnapshot | None, candidate: AgentSnapshot) -> Refused | None:
     """Refuse a new address the proxy must not call, or one that would receive credentials meant for another."""
-    if _leaves_aws(candidate) and not _leaves_aws(live):
+    if _leaves_aws(_model(candidate)) and _model(candidate) != _model(live):
         return Refused("invalid_field", "Destination not allowed.", "litellm_params.model")
     old, new = destinations(live), destinations(candidate)
     moved: Final = _moved(live, candidate)

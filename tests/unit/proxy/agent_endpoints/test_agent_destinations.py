@@ -89,9 +89,12 @@ def test_an_agentcore_model_cannot_name_a_host_outside_aws(region: str, allowed:
     assert check_destinations(None, runtime(region)) == refused
     assert check_destinations(runtime("eu-west-1"), runtime(region)) == refused
     assert check_destinations(runtime(region), runtime(region)) is None
+    already: Final = runtime("example.org/")
+    assert (check_destinations(already, runtime(region)) is None) is allowed
+    assert check_destinations(already, already) is None
 
 
-@pytest.mark.parametrize("field", ["aws_bedrock_runtime_endpoint", "aws_sts_endpoint"])
+@pytest.mark.parametrize("field", ["aws_bedrock_runtime_endpoint", "aws_sts_endpoint", "sagemaker_base_url"])
 def test_an_aws_address_is_held_to_the_same_rules(field: str) -> None:
     def calling(url: str) -> AgentSnapshot:
         params: Final = {"custom_llm_provider": "bedrock", "aws_secret_access_key": "stored", field: url}

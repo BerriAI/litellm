@@ -67,8 +67,8 @@ test("Agents enforces independent review when change requests are enabled", asyn
   browser,
 }, testInfo) => {
   test.slow();
-  await setReviews(request, true);
   try {
+    await setReviews(request, true);
     await reviewAnAgent(page, request, browser, testInfo);
   } finally {
     await setReviews(request, false);
