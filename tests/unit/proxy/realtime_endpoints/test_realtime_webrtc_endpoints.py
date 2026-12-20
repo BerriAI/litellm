@@ -648,22 +648,22 @@ async def test_transcription_sessions_rejects_disallowed_resolved_model(
     ],
 )
 async def test_transcription_sessions_without_a_resolvable_model_answer_400_instead_of_a_default_model(
-    proxy_app,
-    body,
-):
+    proxy_app: FastAPI,
+    body: dict[str, object],
+) -> None:
     proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
         user_id="test-user",
         models=["gpt-live-transcribe"],
     )
     try:
-        client = TestClient(proxy_app, raise_server_exceptions=False)
+        client: Final = TestClient(proxy_app, raise_server_exceptions=False)
         with (
             patch("litellm.proxy.proxy_server.route_request") as mock_route_request,
             patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_logging,
         ):
             mock_logging.post_call_failure_hook = AsyncMock()
 
-            response = client.post("/v1/realtime/transcription_sessions", json=body)
+            response: Final = client.post("/v1/realtime/transcription_sessions", json=body)
 
         assert response.status_code == 400, response.text
         assert response.json() == {
@@ -685,17 +685,17 @@ async def test_transcription_sessions_without_a_resolvable_model_answer_400_inst
 
 @pytest.mark.asyncio
 async def test_transcription_sessions_without_a_model_still_route_the_default_model_for_a_key_that_can_use_it(
-    proxy_app,
-    mock_route_request_transcription_sessions,
-    mock_add_litellm_data,
-    mock_pre_call_hook,
-):
+    proxy_app: FastAPI,
+    mock_route_request_transcription_sessions: Callable[..., Awaitable[object]],
+    mock_add_litellm_data: AddLitellmDataToRequest,
+    mock_pre_call_hook: PreCallHook,
+) -> None:
     proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
         user_id="test-user", models=["gpt-realtime-whisper"]
     )
     route: Final = AsyncMock(side_effect=mock_route_request_transcription_sessions)
     try:
-        client = TestClient(proxy_app)
+        client: Final = TestClient(proxy_app)
         with (
             patch("litellm.proxy.proxy_server.route_request", route),
             patch("litellm.proxy.proxy_server.add_litellm_data_to_request", side_effect=mock_add_litellm_data),
@@ -704,7 +704,7 @@ async def test_transcription_sessions_without_a_model_still_route_the_default_mo
             mock_logging.pre_call_hook = AsyncMock(side_effect=mock_pre_call_hook)
             mock_logging.post_call_failure_hook = AsyncMock()
 
-            response = client.post("/v1/realtime/transcription_sessions", json={"input_audio_format": "pcm16"})
+            response: Final = client.post("/v1/realtime/transcription_sessions", json={"input_audio_format": "pcm16"})
 
         assert response.status_code == 200, response.text
         route.assert_awaited_once()
