@@ -2,6 +2,8 @@
 
 PARITY pairs the streamed case with its plain twin where both bill the same row."""
 
+import json
+from collections.abc import Mapping
 from typing import Final, cast
 
 from integration.cost_calculation.cost_tracking_case import (
@@ -3513,16 +3515,6 @@ AZURE_GPT_6_LUNA_INPUT_TEXT: Final = CostTrackingTestCase(
                     "reasoning_tokens": 0,
                     "rejected_prediction_tokens": 0,
                 },
-                "latency_checkpoint": {
-                    "engine_tbt_ms": 4,
-                    "engine_ttft_ms": 131,
-                    "engine_ttlt_ms": 157,
-                    "pre_inference_ms": 55,
-                    "service_tbt_ms": 5,
-                    "service_ttft_ms": 1034,
-                    "service_ttlt_ms": 1058,
-                    "user_visible_ttft_ms": 979,
-                },
                 "prompt_tokens": 1840,
                 "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 0, "cached_tokens": 0},
                 "total_tokens": 2252,
@@ -3639,16 +3631,6 @@ AZURE_GPT_6_LUNA_STREAM: Final = CostTrackingTestCase(
                         "audio_tokens": 0,
                         "reasoning_tokens": 0,
                         "rejected_prediction_tokens": 0,
-                    },
-                    "latency_checkpoint": {
-                        "engine_tbt_ms": 4,
-                        "engine_ttft_ms": 131,
-                        "engine_ttlt_ms": 157,
-                        "pre_inference_ms": 55,
-                        "service_tbt_ms": 5,
-                        "service_ttft_ms": 1034,
-                        "service_ttlt_ms": 1058,
-                        "user_visible_ttft_ms": 979,
                     },
                     "prompt_tokens": 1840,
                     "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 0, "cached_tokens": 0},
@@ -4329,16 +4311,6 @@ AZURE_GPT_6_LUNA_REASONING: Final = CostTrackingTestCase(
                     "audio_tokens": 0,
                     "reasoning_tokens": 3480,
                     "rejected_prediction_tokens": 0,
-                },
-                "latency_checkpoint": {
-                    "engine_tbt_ms": 6,
-                    "engine_ttft_ms": 152,
-                    "engine_ttlt_ms": 305,
-                    "pre_inference_ms": 102,
-                    "service_tbt_ms": 9,
-                    "service_ttft_ms": 389,
-                    "service_ttlt_ms": 608,
-                    "user_visible_ttft_ms": 288,
                 },
                 "prompt_tokens": 1240,
                 "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 0, "cached_tokens": 0},
@@ -5114,16 +5086,6 @@ AZURE_GPT_6_LUNA_TOOL_CALL: Final = CostTrackingTestCase(
                     "reasoning_tokens": 0,
                     "rejected_prediction_tokens": 0,
                 },
-                "latency_checkpoint": {
-                    "engine_tbt_ms": 6,
-                    "engine_ttft_ms": 152,
-                    "engine_ttlt_ms": 305,
-                    "pre_inference_ms": 102,
-                    "service_tbt_ms": 9,
-                    "service_ttft_ms": 389,
-                    "service_ttlt_ms": 608,
-                    "user_visible_ttft_ms": 288,
-                },
                 "prompt_tokens": 1840,
                 "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 0, "cached_tokens": 0},
                 "total_tokens": 2252,
@@ -5284,16 +5246,6 @@ AZURE_GPT_6_LUNA_CACHE_READ: Final = AZURE_GPT_5_6_CACHE_READ.model_copy(
                         "audio_tokens": 0,
                         "reasoning_tokens": 0,
                         "rejected_prediction_tokens": 0,
-                    },
-                    "latency_checkpoint": {
-                        "engine_tbt_ms": 7,
-                        "engine_ttft_ms": 110,
-                        "engine_ttlt_ms": 706,
-                        "pre_inference_ms": 254,
-                        "service_tbt_ms": 7,
-                        "service_ttft_ms": 647,
-                        "service_ttlt_ms": 1238,
-                        "user_visible_ttft_ms": 393,
                     },
                     "prompt_tokens": 12928,
                     "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 0, "cached_tokens": 12288},
@@ -5650,16 +5602,6 @@ AZURE_GPT_6_LUNA_CACHE_WRITE_5M: Final = with_response_usage(
             "audio_tokens": 0,
             "reasoning_tokens": 0,
             "rejected_prediction_tokens": 0,
-        },
-        "latency_checkpoint": {
-            "engine_tbt_ms": 7,
-            "engine_ttft_ms": 143,
-            "engine_ttlt_ms": 309,
-            "pre_inference_ms": 132,
-            "service_tbt_ms": 8,
-            "service_ttft_ms": 566,
-            "service_ttlt_ms": 748,
-            "user_visible_ttft_ms": 434,
         },
         "prompt_tokens": 12928,
         "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 12288, "cached_tokens": 0},
@@ -6073,16 +6015,6 @@ AZURE_GPT_6_LUNA_SERVICE_TIER_FLEX: Final = CostTrackingTestCase(
                     "reasoning_tokens": 0,
                     "rejected_prediction_tokens": 0,
                 },
-                "latency_checkpoint": {
-                    "engine_tbt_ms": 5,
-                    "engine_ttft_ms": 80,
-                    "engine_ttlt_ms": 523,
-                    "pre_inference_ms": 78,
-                    "service_tbt_ms": 5,
-                    "service_ttft_ms": 375,
-                    "service_ttlt_ms": 815,
-                    "user_visible_ttft_ms": 297,
-                },
                 "prompt_tokens": 1840,
                 "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 0, "cached_tokens": 0},
                 "total_tokens": 2252,
@@ -6199,8 +6131,32 @@ def _azure_gpt_6_2_sol_case(base: CostTrackingTestCase, name: str, expected: Exa
     return _azure_case_from_gpt_6_1_sol(base, name, "azure/gpt-6.2-sol", "gpt-6.2-sol-2026-11-17", expected)
 
 
+def _without_latency_checkpoint(payload: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    usage: Final = payload.get("usage")
+    if not isinstance(usage, dict):
+        return dict(payload)
+    return {**payload, "usage": {key: value for key, value in usage.items() if key != "latency_checkpoint"}}
+
+
+def _frame_without_latency_checkpoint(frame: str) -> str:
+    prefix: Final = "data: "
+    if not frame.startswith(f"{prefix}{{"):
+        return frame
+    return f"{prefix}{json.dumps(_without_latency_checkpoint(json.loads(frame.removeprefix(prefix))))}"
+
+
 def _azure_gpt_6_1_terra_case(base: CostTrackingTestCase, name: str, expected: ExactExpected) -> CostTrackingTestCase:
-    return _azure_case_from_gpt_6_1_sol(base, name, "azure/gpt-6.1-terra", "gpt-6.1-terra-2026-10-26", expected)
+    case: Final = _azure_case_from_gpt_6_1_sol(base, name, "azure/gpt-6.1-terra", "gpt-6.1-terra-2026-10-26", expected)
+    response: Final = (
+        case.response.model_copy(
+            update={"frames": tuple(_frame_without_latency_checkpoint(frame) for frame in case.response.frames)}
+        )
+        if isinstance(case.response, SseResponse)
+        else cast(JsonResponse, case.response).model_copy(
+            update={"body": _without_latency_checkpoint(cast(JsonResponse, case.response).body)}
+        )
+    )
+    return case.model_copy(update={"response": response})
 
 
 AZURE_GPT_6_2_SOL_INPUT_TEXT: Final = _azure_gpt_6_2_sol_case(
