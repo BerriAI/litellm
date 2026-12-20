@@ -9,13 +9,14 @@ import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
 import { useInfiniteUsers } from "@/app/(dashboard)/hooks/users/useUsers";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
+import type { UseQueryResult } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UrlUpdateEvent } from "nuqs/adapters/testing";
 import { chooseSelectOption, renderWithProviders, testQueryClient } from "@/../tests/test-utils";
 import { toast } from "@/lib/toast";
 import { processActivityData } from "@/components/activity_metrics";
-import type { Organization } from "@/components/networking";
+import type { Organization, UserInfoV2Response } from "@/components/networking";
 import type { ModelActivityData } from "@/components/UsagePage/types";
 import * as networking from "@/components/networking";
 import { STACKED_USAGE_PALETTE } from "@/components/shared/charts";
@@ -918,12 +919,11 @@ describe("UsagePage", () => {
 
   describe("spend against the signed-in user's budget", () => {
     const spendCell = () => overview().getByRole("group", { name: "Spend" });
-    const setOwnBudget = () =>
-      mockUseCurrentUser.mockReturnValue({
-        data: { user_id: "user-123", max_budget: 50 },
-        isLoading: false,
-        error: null,
-      } as any);
+    const setCurrentUser = (data?: Partial<UserInfoV2Response>) =>
+      mockUseCurrentUser.mockReturnValue({ data, isLoading: false, error: null } as Partial<
+        UseQueryResult<UserInfoV2Response>
+      > as UseQueryResult<UserInfoV2Response>);
+    const setOwnBudget = () => setCurrentUser({ user_id: "user-123", max_budget: 50 });
 
     it("shows the budget beside the user's own spend in Your Usage", async () => {
       setOwnBudget();
@@ -941,6 +941,24 @@ describe("UsagePage", () => {
     it("says when the user has no budget in Your Usage", async () => {
       renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?view=my-usage" });
       await waitFor(() => expect(spendCell()).toHaveTextContent("No budget set"));
+    });
+
+    it("adds rollover credit to the budget", async () => {
+      setCurrentUser({ user_id: "user-123", max_budget: 50, effective_max_budget: 62.5 });
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?view=my-usage" });
+      await waitFor(() => expect(spendCell()).toHaveTextContent("of $62.50 budget"));
+    });
+
+    it("shows a zero budget as a real limit", async () => {
+      setCurrentUser({ user_id: "user-123", max_budget: 0 });
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?view=my-usage" });
+      await waitFor(() => expect(spendCell()).toHaveTextContent("of $0.00 budget"));
+    });
+
+    it("keeps the period hint until the signed-in user has loaded", async () => {
+      setCurrentUser(undefined);
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?view=my-usage" });
+      await waitFor(() => expect(spendCell()).toHaveTextContent("For the selected period"));
     });
 
     it.each(["", "?user=user-001"])(
