@@ -19,6 +19,7 @@ from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.host.facts import EndUserParams
     from litellm.proxy.utils import ProxyLogging
     from litellm.router import Router
 
@@ -105,11 +106,12 @@ def router_embedder(
             )
         )
         region: Final = user_api_key_dict.allowed_model_region
+        routing: Final[EndUserParams] = {} if region is None else {"allowed_model_region": region}
         response: Final = await router.aembedding(
             model=processed.model,
             input=list(processed.input),
             metadata=processed.metadata,
-            **({} if region is None else {"allowed_model_region": region}),
+            **routing,
         )
         return tuple(item.embedding for item in _EmbeddingData.model_validate(response.model_dump()).data)
 
