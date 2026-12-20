@@ -16,6 +16,7 @@ interface VendorSetupStepProps {
 const ACCEPTED_CALLBACK = new Map([
   ["slack", /^https:/],
   ["microsoft", /^(https:|http:\/\/localhost[:/])/],
+  ["google", /^(https:|http:\/\/(localhost|127\.0\.0\.1)[:/])/],
 ]);
 
 const SetupGuides: React.FC<Pick<VendorSetupStepProps, "presets">> = ({ presets }) => {

@@ -57,6 +57,7 @@ export const microsoftAppScript = (gatewayCallback: string, catalogNames: string
     'echo "Tenant ID: $TENANT"',
     'echo "Client ID: $APP"',
     'echo "Client secret: $SECRET"',
+    'echo "The client secret stops working in one year. Add a new one to the app in Azure before then"',
     'echo "Approve the permissions: https://login.microsoftonline.com/$TENANT/adminconsent?client_id=$APP"',
     ")",
   ].join("\n");

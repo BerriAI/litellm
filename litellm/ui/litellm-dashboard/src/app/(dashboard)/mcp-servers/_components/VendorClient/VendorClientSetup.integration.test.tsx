@@ -76,7 +76,7 @@ describe("VendorClientSetup", () => {
           name: "azure_devops",
           title: "Azure DevOps",
           url: "https://azure_devops.example/mcp",
-          oauth_client: { vendor: "microsoft", setup_url: "https://microsoft.example/setup" },
+          oauth_client: { vendor: "microsoft", setup_url: "https://microsoft.example/setup", scopes: ["devops.read"] },
         },
       ],
       categories: [],
@@ -178,7 +178,9 @@ describe("VendorClientSetup", () => {
     ["microsoft", "http://gateway.example.com/callback", 1],
     ["microsoft", "http://localhost:4000/callback", 0],
     ["microsoft", "https://gateway.example.com/callback", 0],
-    ["google", "http://gateway.example.com/callback", 0],
+    ["google", "http://gateway.example.com/callback", 1],
+    ["google", "http://127.0.0.1:4000/callback", 0],
+    ["salesforce", "http://gateway.example.com/callback", 0],
   ])("warns only when %s refuses %s", async (vendor, oauth_callback_url, warnings) => {
     vi.mocked(fetchDiscoverableMCPServers).mockResolvedValue({ servers: [], categories: [], oauth_callback_url });
     renderSetup(vendor);
@@ -195,6 +197,20 @@ describe("VendorClientSetup", () => {
     expect(updateMCPServer).not.toHaveBeenCalled();
   });
 
+  it("leaves the scopes a Microsoft server already has", async () => {
+    const credentials = { scopes: ["chosen.by.admin"] };
+    const listed = [server("azure_devops", { needs_oauth_client: "microsoft", credentials })];
+    vi.mocked(fetchMCPServers).mockResolvedValue(listed);
+    const { onClose } = renderSetup("microsoft");
+    await screen.findByRole("button", { name: "Copy script" });
+    fill("client-1", "<SECRET>");
+    fireEvent.change(screen.getByLabelText("Tenant ID"), { target: { value: "contoso.example" } });
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    const sent = { credentials: { client_id: "client-1", client_secret: "<SECRET>" } };
+    expect(updateMCPServer).toHaveBeenCalledExactlyOnceWith("tok", expect.objectContaining(sent));
+  });
+
   it("signs Microsoft users in through the admin's tenant", async () => {
     const { onClose } = renderSetup("microsoft");
     expect(await screen.findByRole("link", { name: "Open the setup guide" })).toHaveAttribute(
@@ -209,7 +225,7 @@ describe("VendorClientSetup", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalled());
     const saved = {
       server_id: "id-azure_devops",
-      credentials: { client_id: "client-1", client_secret: "<SECRET>" },
+      credentials: { client_id: "client-1", client_secret: "<SECRET>", scopes: ["devops.read"] },
       authorization_url: "https://login.microsoftonline.com/contoso.example/oauth2/v2.0/authorize",
       token_url: "https://login.microsoftonline.com/contoso.example/oauth2/v2.0/token",
     };

@@ -62,6 +62,8 @@ export const VendorClientDialog: React.FC<VendorClientDialogProps> = ({
   const presets = (catalog?.servers ?? []).filter(
     (preset) => preset.oauth_client?.vendor === vendor && urls.has(urlKey(preset.url)),
   );
+  const scopesFor = (server: MCPServer) =>
+    presets.find((preset) => urlKey(preset.url) === urlKey(server.url))?.oauth_client?.scopes;
   const callbackUrl = catalog?.oauth_callback_url;
 
   const attempted = failed.length > 0 ? failed : servers;
@@ -70,8 +72,8 @@ export const VendorClientDialog: React.FC<VendorClientDialogProps> = ({
     event.preventDefault();
     setIsSaving(true);
     const client = { client_id: clientId, client_secret: clientSecret };
-    const endpoints = needsTenant ? microsoftEndpoints(tenantId) : null;
-    const unsaved = await saveVendorClient(accessToken, attempted, client, endpoints);
+    const signIn = needsTenant ? { endpoints: microsoftEndpoints(tenantId), scopesFor } : null;
+    const unsaved = await saveVendorClient(accessToken, attempted, client, signIn);
     setFailed(unsaved);
     if (unsaved.length < attempted.length) setIsPartlySaved(true);
     await onSaved();

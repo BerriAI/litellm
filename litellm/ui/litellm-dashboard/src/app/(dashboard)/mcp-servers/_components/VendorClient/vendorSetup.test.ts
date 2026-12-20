@@ -73,6 +73,7 @@ describe("Microsoft script", () => {
       "Tenant ID: tenant-1",
       "Client ID: app-1",
       "Client secret: <SECRET>",
+      "The client secret stops working in one year. Add a new one to the app in Azure before then",
       "Approve the permissions: https://login.microsoftonline.com/tenant-1/adminconsent?client_id=app-1",
       "shell still open",
     ]);
