@@ -194,10 +194,18 @@ def test_identity_settings_edit_preserves_runtime_configuration_on_readback(
     }
     row: Final = _stored_agent_row(runtime)
     table: Final = _AgentPersistence(row)
+    from contextlib import asynccontextmanager
+
     database: Final = SimpleNamespace(
         litellm_agentstable=table,
         litellm_verificationtoken=SimpleNamespace(find_many=AsyncMock(return_value=[])),
     )
+
+    @asynccontextmanager
+    async def _tx():
+        yield database
+
+    database.tx = _tx
     monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=database, writer_db=database))
     monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", AgentRegistry())
 
