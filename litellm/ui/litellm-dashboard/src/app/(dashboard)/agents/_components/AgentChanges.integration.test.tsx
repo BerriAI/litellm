@@ -1,8 +1,9 @@
-import { screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Team } from "@/components/key_team_helpers/key_list";
 import { registerAuthTokenGetter, registerBaseUrlGetter } from "@/lib/http/runtime";
+import { registerControlPlaneProxy } from "@/lib/http/controlPlaneProxy";
 import { renderWithProviders, testQueryClient } from "../../../../../tests/test-utils";
 import AgentChanges from "./AgentChanges";
 import type { ChangeDetail, ManagedAgent } from "./changeRequests";
@@ -75,6 +76,7 @@ const row: ChangeDetail = {
 
 const root = "/v1/change_requests";
 const requested = vi.fn<(method: string, path: string, body: unknown) => Response>();
+const onDeployed = vi.fn();
 const initialServer = {
   enabled: true,
   agents: [agent] as ManagedAgent[] | null,
@@ -82,7 +84,8 @@ const initialServer = {
   ready: Promise.resolve(),
 };
 const server = { ...initialServer };
-const ui = <AgentChanges />;
+const asMember = () => Object.assign(session, { userId: "member", userRole: "Internal User" });
+const ui = <AgentChanges onDeployed={onDeployed} />;
 const detail = { searchParams: { changes: "queue", changeId: "p" } };
 
 function respond(value: Partial<ChangeDetail> = {}) {
@@ -123,6 +126,7 @@ afterEach(() => {
   registerBaseUrlGetter(() => "");
   vi.unstubAllGlobals();
   requested.mockReset();
+  onDeployed.mockReset();
   testQueryClient.clear();
 });
 
@@ -167,6 +171,80 @@ describe("agent change requests", () => {
     expect(screen.getByText("null")).toBeInTheDocument();
   });
 
+  it("opens a review without a live list, and blocks a stale decision until refreshed", async () => {
+    const user = userEvent.setup();
+    server.agents = null;
+    renderWithProviders(ui, detail);
+    expect(await screen.findByText("agent_card_params.description")).toBeInTheDocument();
+    expect(screen.getByText('"before"')).toBeInTheDocument();
+    expect(screen.getByText('"after"')).toBeInTheDocument();
+    expect(screen.getByText("litellm_params.api_key")).toBeInTheDocument();
+    expect(screen.getByText(/X-Project/)).toBeInTheDocument();
+    expect(screen.getAllByText(/^Header names/)).toHaveLength(1);
+    expect(screen.getByText(/\/new/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeDisabled();
+    requested.mockImplementationOnce(() =>
+      Response.json(
+        {
+          detail: { code: "stale_version", message: "Reload the agent.", current_version: 4 },
+        },
+        { status: 409 },
+      ),
+    );
+    await user.click(screen.getByRole("button", { name: "Deploy" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Current version: v4");
+    expect(screen.getByRole("button", { name: "Deploy" })).toBeDisabled();
+    expect(onDeployed).toHaveBeenCalledExactlyOnceWith("a");
+    respond({ current_version: 4, actions: ["reject"] });
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText(/This proposal cannot deploy/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Deploy" })).toBeDisabled();
+  });
+
+  it("keeps the reviewer's note when a decision nobody can confirm is refreshed", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(ui, detail);
+    fireEvent.change(await screen.findByLabelText(/Reviewer note/), { target: { value: "Please revise" } });
+    requested.mockImplementationOnce(() => new Response("<html>", { headers: { "content-type": "text/html" } }));
+    await user.click(screen.getByRole("button", { name: "Reject" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not confirm the result.");
+    expect(screen.getByRole("button", { name: "Reject" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Reject" })).toBeEnabled());
+    expect(screen.getByLabelText(/Reviewer note/)).toHaveValue("Please revise");
+    expect(onDeployed).not.toHaveBeenCalled();
+  });
+
+  it("closes the agent's open page as soon as a deployment may have landed, and again on refresh", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(ui, detail);
+    const deploy = await screen.findByRole("button", { name: "Deploy" });
+    requested.mockImplementationOnce(() => Response.json({}, { status: 502 }));
+    await user.click(deploy);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not confirm the result.");
+    expect(onDeployed).toHaveBeenCalledExactlyOnceWith("a");
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(onDeployed).toHaveBeenCalledTimes(2);
+  });
+
+  it("prevents self review even for a full admin and withdraws without a body", async () => {
+    const user = userEvent.setup();
+    respond({ actions: ["withdraw"] });
+    session.userId = "member";
+    renderWithProviders(ui, detail);
+    const withdraw = await screen.findByRole("button", { name: "Withdraw proposal" });
+    expect(screen.queryByRole("button", { name: "Deploy" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Reject" })).not.toBeInTheDocument();
+    requested.mockImplementationOnce(() => {
+      respond({ status: "withdrawn", actions: [] });
+      return Response.json({ ...row, status: "withdrawn", actions: [] });
+    });
+    await user.click(withdraw);
+    await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", `${root}/p/withdraw`, null));
+    expect(await screen.findByRole("heading", { name: /Withdrawn/ })).toBeInTheDocument();
+    expect(onDeployed).not.toHaveBeenCalled();
+  });
+
   it("distinguishes failure from empty, then follows the cursor without losing the filter", async () => {
     const user = userEvent.setup();
     requested
@@ -200,5 +278,29 @@ describe("agent change requests", () => {
     expect(await screen.findByText(/other · t/)).toBeInTheDocument();
     expect(requested).toHaveBeenLastCalledWith("GET", `${root}?status=proposed&cursor=next`, null);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("routes the request and rejection note through the selected dataplane", async () => {
+    const user = userEvent.setup();
+    const plane = {
+      prefix: window.location.origin + "/control",
+      dataplane: "east",
+      token: "test-token",
+      canRead: true,
+      canWrite: true,
+      expire: vi.fn(),
+    };
+    const restore = registerControlPlaneProxy(plane);
+    try {
+      renderWithProviders(ui, detail);
+      fireEvent.change(await screen.findByLabelText(/Reviewer note/), { target: { value: "Please revise" } });
+      await user.click(screen.getByRole("button", { name: "Reject" }));
+      const path = `/control/dataplanes/east/proxy${root}/p/decide`;
+      await waitFor(() =>
+        expect(requested).toHaveBeenCalledWith("POST", path, { deploy: false, note: "Please revise" }),
+      );
+    } finally {
+      restore();
+    }
   });
 });
