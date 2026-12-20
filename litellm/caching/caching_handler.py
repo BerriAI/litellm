@@ -290,6 +290,10 @@ def _cache_supports_call_type(call_type: str) -> bool:
     return any(name in litellm.cache.supported_call_types for name in covering_call_types)
 
 
+_MESSAGES_CALL_TYPES: Final = (CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value)
+_CHAT_CALL_TYPES: Final = (CallTypes.completion.value, CallTypes.acompletion.value)
+
+
 def _is_messages_entry(cached: Mapping[str, object]) -> bool:
     return (
         CACHED_STREAM_EVENTS_KEY in cached
@@ -298,14 +302,16 @@ def _is_messages_entry(cached: Mapping[str, object]) -> bool:
     )
 
 
-def _cached_entry_does_not_fit(call_type: str, kwargs: Mapping[str, object], cached_result: object) -> bool:
+def _cached_entry_does_not_fit(call_type: str, cached_result: object, *, serves_chat_call: bool) -> bool:
     cached: Final = as_str_mapping(cached_result)
     if cached is None:
         return False
-    if call_type in (CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value):
+    if call_type in _MESSAGES_CALL_TYPES:
         return not _is_messages_entry(cached)
-    if call_type in (CallTypes.completion.value, CallTypes.acompletion.value):
+    if call_type in _CHAT_CALL_TYPES:
         return _is_messages_entry(cached) or cached.get("object") == "response"
+    if call_type in (CallTypes.responses.value, CallTypes.aresponses.value):
+        return _is_messages_entry(cached) or (_is_chat_completion_cached_dict(cached) and not serves_chat_call)
     return _is_messages_entry(cached)
 
 
@@ -315,19 +321,15 @@ class _UnservedEntry:
     entry: object
 
 
-def _entry_the_calling_handler_left(request_kwargs: Mapping[str, object]) -> _UnservedEntry | None:
+def _calling_handler(request_kwargs: Mapping[str, object]) -> "LLMCachingHandler | None":
     calling_handler: Final[object] = getattr(request_kwargs.get("litellm_logging_obj"), "llm_caching_handler", None)
-    return calling_handler.unserved_entry if isinstance(calling_handler, LLMCachingHandler) else None
+    return calling_handler if isinstance(calling_handler, LLMCachingHandler) else None
 
 
 def _in_requested_stream_mode(call_type: str, kwargs: Mapping[str, object], cached_result: object) -> object:
     cached: Final = as_str_mapping(cached_result)
     streamed: Final = kwargs.get("stream") is True
-    if (
-        cached is None
-        or call_type not in (CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value)
-        or (CACHED_STREAM_EVENTS_KEY in cached) == streamed
-    ):
+    if cached is None or call_type not in _MESSAGES_CALL_TYPES or (CACHED_STREAM_EVENTS_KEY in cached) == streamed:
         return cached_result
     from litellm.llms.anthropic.messages.native.response_cache import (
         message_from_stream_entry,
@@ -574,7 +576,11 @@ class LLMCachingHandler:
         self.preset_cache_key: object = None
         self.bridged_call_stores_entry = False
         self.unserved_entry: _UnservedEntry | None = None
-        self.entry_from_calling_handler = _entry_the_calling_handler_left(request_kwargs)
+        calling_handler: Final = _calling_handler(request_kwargs)
+        self.entry_from_calling_handler = None if calling_handler is None else calling_handler.unserved_entry
+        calling_call_type: Final = None if calling_handler is None else str(calling_handler.original_function.__name__)
+        self.serves_messages_call = calling_call_type in _MESSAGES_CALL_TYPES
+        self.serves_chat_call = calling_call_type in _CHAT_CALL_TYPES
         self.original_function = original_function
         self.start_time = start_time
         if litellm.cache is not None and isinstance(litellm.cache.cache, RedisCache):
@@ -806,7 +812,9 @@ class LLMCachingHandler:
             if is_response_without_output(cached_result):
                 verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
                 return CachingHandlerResponse(cached_result=None)
-            if _cached_entry_does_not_fit(original_function.__name__, new_kwargs, cached_result):
+            if _cached_entry_does_not_fit(
+                original_function.__name__, cached_result, serves_chat_call=self.serves_chat_call
+            ):
                 verbose_logger.debug("LiteLLM Cache: cached entry does not fit this call, treating it as a miss")
                 return CachingHandlerResponse(cached_result=None)
             requested_mode_result: Final = _in_requested_stream_mode(
@@ -1323,36 +1331,38 @@ class LLMCachingHandler:
             request_cache_key: Final = _request_cache_key(request_kwargs)
             request_kwargs.pop("cache_key", None)
             self.preset_cache_key = request_cache_key or litellm.cache.get_cache_key(**request_kwargs)
-            cached_result = await self._read_entry_that_fits(call_type, new_kwargs, request_kwargs)
+            cached_result = await self._read_entry_that_fits(call_type, request_kwargs)
         if is_response_without_output(cached_result):
             verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
             self._forget_worker_copy()
             return None
-        if _cached_entry_does_not_fit(call_type, new_kwargs, cached_result):
+        if _cached_entry_does_not_fit(call_type, cached_result, serves_chat_call=self.serves_chat_call):
             verbose_logger.debug("LiteLLM Cache: cached entry does not fit this call, treating it as a miss")
             self._leave_unserved_entry(call_type, cached_result)
             return None
         return _in_requested_stream_mode(call_type, new_kwargs, cached_result)
 
-    async def _read_entry_that_fits(
-        self, call_type: str, kwargs: Mapping[str, object], request_kwargs: Mapping[str, object]
-    ) -> object:
+    async def _read_entry_that_fits(self, call_type: str, request_kwargs: Mapping[str, object]) -> object:
         handed_over: Final = self.entry_from_calling_handler
         worker_entry: Final = (
             handed_over.entry
             if handed_over is not None and handed_over.cache_key == self.preset_cache_key
             else await self._read_cache_entry(request_kwargs, self.dual_cache)
         )
-        if self.dual_cache is None or not _cached_entry_does_not_fit(call_type, kwargs, worker_entry):
+        if self.dual_cache is None or not _cached_entry_does_not_fit(
+            call_type, worker_entry, serves_chat_call=self.serves_chat_call
+        ):
             return worker_entry
         shared_entry: Final = await self._read_cache_entry(request_kwargs, None)
-        if shared_entry is None or _cached_entry_does_not_fit(call_type, kwargs, shared_entry):
+        if shared_entry is None or _cached_entry_does_not_fit(
+            call_type, shared_entry, serves_chat_call=self.serves_chat_call
+        ):
             return worker_entry
         self._forget_worker_copy()
         return shared_entry
 
     def _leave_unserved_entry(self, call_type: str, entry: object) -> None:
-        if call_type in (CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value):
+        if call_type in _MESSAGES_CALL_TYPES:
             self.unserved_entry = _UnservedEntry(cache_key=self.preset_cache_key, entry=entry)
             return
         self._forget_worker_copy()
@@ -1711,7 +1721,7 @@ class LLMCachingHandler:
         return (
             self.bridged_call_stores_entry
             and handed_over is not None
-            and not _cached_entry_does_not_fit(bridged_call_type, self.request_kwargs, handed_over.entry)
+            and not _cached_entry_does_not_fit(bridged_call_type, handed_over.entry, serves_chat_call=False)
         )
 
     _should_store_result_in_cache = should_store_result_in_cache

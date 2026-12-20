@@ -1311,3 +1311,176 @@ async def test_a_messages_reply_without_a_type_field_is_served_from_cache(
 
     assert cached["content"] == fresh["content"]
     assert upstream.call_count == 1
+
+
+def _responses_reply(status: str) -> Callable[[httpx.Request], httpx.Response]:
+    body: Final = {
+        **_RESPONSES_BODY,
+        "status": status,
+        "incomplete_details": {"reason": "max_output_tokens"} if status == "incomplete" else None,
+    }
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": {**body, "status": "in_progress", "output": []}},
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 1,
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "ALPHA",
+        },
+        {"type": f"response.{status}", "sequence_number": 2, "response": body},
+    )
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        if json.loads(request.content).get("stream") is not True:
+            return httpx.Response(200, json=body)
+        return httpx.Response(
+            200, content=b"".join(_sse(event) for event in events), headers={"content-type": "text/event-stream"}
+        )
+
+    return reply
+
+
+def _chat_reply_cut_at_max_tokens(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        content=_CHAT_STREAM_BODY.replace(b'"finish_reason": "stop"', b'"finish_reason": "length"'),
+        headers={"content-type": "text/event-stream"},
+    )
+
+
+async def _bridged_messages_reply(
+    model_params: Mapping[str, object], cache_key: str, *, stream: bool
+) -> tuple[str, str | None]:
+    if not stream:
+        message: Final = await _bridged_messages_call(model_params, cache_key)
+        return "".join(block["text"] for block in message["content"]), message["stop_reason"]
+    events: Final = b"".join(
+        await _collect(
+            await handler.anthropic_messages(
+                **model_params,
+                max_tokens=16,
+                messages=[{"role": "user", "content": "which greek letter?"}],
+                cache_key=cache_key,
+                stream=True,
+            )
+        )
+    )
+    await _await_cache_writes()
+    payloads: Final = _sse_payloads(events)
+    stop_reasons: Final = tuple(
+        payload["delta"].get("stop_reason") for payload in payloads if payload.get("type") == "message_delta"
+    )
+    return "".join(_text_deltas(payloads)), stop_reasons[-1] if stop_reasons else None
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "streamed"])
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_chat_entry_under_the_caller_cache_key_is_a_cache_miss_for_a_responses_bridged_messages_call(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, caller_cache_key: str, stream: bool
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post(url__regex=_VLLM_CHAT_URL).mock(return_value=httpx.Response(200, json=_CHAT_BODY))
+    provider: Final = respx_mock.post(url__regex=_RESPONSES_URL).mock(side_effect=_responses_reply("completed"))
+    await _cache_a_chat_completion_entry(caller_cache_key)
+    await _await_cache_writes()
+
+    text, _ = await _bridged_messages_reply(_OPENAI_MODEL, caller_cache_key, stream=stream)
+
+    assert text == "ALPHA"
+    assert provider.call_count == 1
+    assert (json.loads(provider.calls.last.request.content).get("stream") is True) is stream
+
+
+async def _responses_api_reply_kind(model_params: Mapping[str, object], cache_key: str, *, stream: bool) -> object:
+    response: Final = await litellm.aresponses(
+        **model_params, input="which greek letter?", cache_key=cache_key, stream=stream
+    )
+    if not stream:
+        return getattr(response, "object", None)
+    events: Final = [event async for event in response]
+    return getattr(events[-1], "type", None)
+
+
+@pytest.mark.parametrize(
+    "stream, reply_kind", [(False, "response"), (True, "response.completed")], ids=["json", "streamed"]
+)
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_direct_responses_call_treats_a_chat_entry_under_its_cache_key_as_a_miss(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, caller_cache_key: str, stream: bool, reply_kind: str
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post(url__regex=_VLLM_CHAT_URL).mock(return_value=httpx.Response(200, json=_CHAT_BODY))
+    provider: Final = respx_mock.post(url__regex=_RESPONSES_URL).mock(side_effect=_responses_reply("completed"))
+    await _cache_a_chat_completion_entry(caller_cache_key)
+    await _await_cache_writes()
+
+    assert await _responses_api_reply_kind(_OPENAI_MODEL, caller_cache_key, stream=stream) == reply_kind
+    assert provider.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "stream, reply_kind", [(False, "response"), (True, "response.completed")], ids=["json", "streamed"]
+)
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_responses_call_on_the_chat_completions_bridge_serves_its_chat_entry_as_a_responses_api_reply(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, caller_cache_key: str, stream: bool, reply_kind: str
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    provider: Final = respx_mock.post(url__regex=_VLLM_CHAT_URL).mock(
+        return_value=httpx.Response(200, json=_CHAT_BODY)
+    )
+    await _cache_a_chat_completion_entry(caller_cache_key)
+    await _await_cache_writes()
+
+    bridged_model: Final = {**_SELF_HOSTED_MODEL, "use_chat_completions_api": True}
+    assert await _responses_api_reply_kind(bridged_model, caller_cache_key, stream=stream) == reply_kind
+    assert provider.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "model_params, upstream_url, cut_short_reply",
+    [
+        pytest.param(_OPENAI_MODEL, _RESPONSES_URL, _responses_reply("incomplete"), id="responses-bridge"),
+        pytest.param(_SELF_HOSTED_MODEL, _VLLM_CHAT_URL, _chat_reply_cut_at_max_tokens, id="chat-bridge"),
+    ],
+)
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_keyed_streamed_reply_cut_at_max_tokens_on_a_bridged_model_is_served_from_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    cut_short_reply: Callable[[httpx.Request], httpx.Response],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    provider: Final = respx_mock.post(url__regex=upstream_url).mock(side_effect=cut_short_reply)
+
+    fresh: Final = await _bridged_messages_reply(model_params, caller_cache_key, stream=True)
+    repeat: Final = await _bridged_messages_reply(model_params, caller_cache_key, stream=True)
+
+    assert provider.call_count == 1
+    assert fresh[1] == "max_tokens"
+    assert repeat == fresh
+
+
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_direct_responses_stream_cut_at_max_tokens_is_not_served_from_cache(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, caller_cache_key: str
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    provider: Final = respx_mock.post(url__regex=_RESPONSES_URL).mock(side_effect=_responses_reply("incomplete"))
+
+    fresh: Final = await _responses_api_reply_kind(_OPENAI_MODEL, caller_cache_key, stream=True)
+    await _await_cache_writes()
+    repeat: Final = await _responses_api_reply_kind(_OPENAI_MODEL, caller_cache_key, stream=True)
+
+    assert (fresh, repeat) == ("response.incomplete", "response.incomplete")
+    assert provider.call_count == 2
