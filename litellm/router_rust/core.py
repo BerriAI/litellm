@@ -4406,7 +4406,7 @@ def _deployment_mode(deployment: Mapping[str, object]) -> str | None:
     return _known_mode(model_info.get("mode")) or next(
         (
             mode
-            for model in (model_info.get("base_model"), litellm_params.get("model"))
+            for model in (model_info.get("base_model"), litellm_params.get("base_model"), litellm_params.get("model"))
             if isinstance(model, str)
             and (mode := _known_mode(_catalog_mode(model, provider if isinstance(provider, str) else None)))
         ),

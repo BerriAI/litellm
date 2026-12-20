@@ -329,17 +329,19 @@ async def test_an_ocr_fallback_tries_a_group_whose_mode_says_ocr_in_any_case_or_
     assert host.deployments_called() == ["ocr", "spelled-ocr"]
 
 
+@pytest.mark.parametrize("base_model_under", ["model_info", "litellm_params"])
 async def test_an_ocr_fallback_skips_a_group_with_no_mode_whose_base_model_the_cost_map_lists_for_chat(
-    make_core: MakeCore, host: EndpointHost
+    make_core: MakeCore, host: EndpointHost, base_model_under: str
 ):
     _fails(host, "ocr")
+    base_model: Final = f"openai/{_cost_map_chat_model()}"
+    based_chat: Final = (
+        deployment("based-chat-fallback", "based-chat", model_info={"base_model": base_model})
+        if base_model_under == "model_info"
+        else deployment("based-chat-fallback", "based-chat", base_model=base_model)
+    )
     core: Final = make_core(
-        model_list=[
-            *_ocr_model_list(),
-            deployment(
-                "based-chat-fallback", "based-chat", model_info={"base_model": f"openai/{_cost_map_chat_model()}"}
-            ),
-        ],
+        model_list=[*_ocr_model_list(), based_chat],
         fallbacks=[{"document-ocr": ["based-chat-fallback", "ocr-fallback"]}],
         num_retries=0,
     )
