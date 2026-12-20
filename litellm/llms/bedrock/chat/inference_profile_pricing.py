@@ -17,7 +17,7 @@ from cachetools import LRUCache, TLRUCache
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from litellm._logging import verbose_logger
-from litellm.cost.shared.model_resolution import raw_cost_map_entry
+from litellm.cost.shared.model_resolution import bedrock_pricing_info, raw_cost_map_entry
 from litellm.litellm_core_utils.aws_partition import get_bedrock_host_region
 from litellm.litellm_core_utils.call_kwargs import optional_str
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, bedrock_bearer_token, sign_aws_request
@@ -329,7 +329,7 @@ def application_profile_pricing(
     models: InferenceProfileModels = INFERENCE_PROFILE_MODELS,
 ) -> ApplicationProfilePricing | None:
     match: Final = _APPLICATION_PROFILE_ARN.search(model)
-    if match is None:
+    if match is None or _priced_without_a_lookup(model, request_params.get("model_id")):
         return None
     return ApplicationProfilePricing(
         arn=match["arn"],
@@ -343,17 +343,25 @@ def application_profile_pricing(
     )
 
 
-def priced_by_profile_lookup(model: str) -> bool:
+def _priced_without_a_lookup(model: str, invoked_model_id: object) -> bool:
+    return (
+        invoked_model_id is not None
+        or bedrock_pricing_info(model, None, LlmProviders.BEDROCK.value, explicit_pricing=False) is not None
+    )
+
+
+def priced_by_profile_lookup(model: str, invoked_model_id: object) -> bool:
     return (
         BedrockModelInfo.get_bedrock_route(model) in ("invoke", "converse")
         and _APPLICATION_PROFILE_ARN.search(model) is not None
+        and not _priced_without_a_lookup(model, invoked_model_id)
     )
 
 
 def request_profile_pricing(
     model: str, provider: str | None, request: Mapping[str, object]
 ) -> ApplicationProfilePricing | None:
-    if provider != LlmProviders.BEDROCK.value or not priced_by_profile_lookup(model):
+    if provider != LlmProviders.BEDROCK.value or not priced_by_profile_lookup(model, request.get("model_id")):
         return None
     client: Final = request.get("client")
     return application_profile_pricing(

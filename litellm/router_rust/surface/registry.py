@@ -584,7 +584,7 @@ def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str 
     if profile_arn is None:
         return None
     params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
-    if not _bedrock_profile(params, model) or priced_by_profile_lookup(model):
+    if not _bedrock_profile(params, model) or priced_by_profile_lookup(model, params.get("model_id")):
         return None
     params_base_model: Final = params.get("base_model")
     base_model_field, billed_base_model = (

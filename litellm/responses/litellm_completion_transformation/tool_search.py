@@ -224,10 +224,11 @@ def provider_builds_anthropic_request(
 
 
 def route_runs_tool_search(model: str, custom_llm_provider: str | None, *, base_model: str | None = None) -> bool:
+    from litellm.llms.bedrock.common_utils import bedrock_capability_model
     from litellm.utils import supports_tool_search
 
     return supports_tool_search(
-        model=model, custom_llm_provider=custom_llm_provider
+        model=bedrock_capability_model(model, base_model), custom_llm_provider=custom_llm_provider
     ) and provider_builds_anthropic_request(model, custom_llm_provider, base_model=base_model)
 
 

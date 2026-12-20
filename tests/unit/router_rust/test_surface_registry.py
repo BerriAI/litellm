@@ -68,6 +68,17 @@ def test_loading_an_application_profile_arn_the_lookup_cannot_price_without_base
     assert PROFILE_ARN in warnings[0]
 
 
+def test_an_application_profile_arn_sent_to_an_unpriced_model_id_warns_once(caplog: pytest.LogCaptureFixture):
+    litellm_params: Final = {
+        "model": f"bedrock/converse/{PROFILE_ARN}",
+        "model_id": PROFILE_ARN.replace("a5md7k8bk571", "b6ne8l9cl682"),
+    }
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        Router(model_list=[_profile_deployment("claude-arn-model-id", litellm_params, None)])
+
+    assert len(_unpriced_warnings(caplog)) == 1
+
+
 @pytest.mark.parametrize(
     ("litellm_params", "model_info"),
     [

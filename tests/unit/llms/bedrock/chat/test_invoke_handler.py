@@ -3866,6 +3866,44 @@ def test_base_model_prices_an_application_profile_arn_without_a_lookup(
 
 @pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_price_registered_for_an_application_profile_arn_prices_it_without_a_lookup(
+    is_async: bool, respx_mock: respx.MockRouter
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    transport, lookups = _bedrock_with_control_plane(arn, _profile_runs(_foundation_model_arn("us-east-1")), respx_mock)
+    registered_rates: Final = {
+        field: litellm.model_cost["anthropic.claude-haiku-5-5"][field]
+        for field in ("input_cost_per_token", "output_cost_per_token")
+    }
+    litellm.register_model(
+        {f"bedrock/converse/{arn}": {**registered_rates, "litellm_provider": "bedrock", "mode": "chat"}}
+    )
+
+    cost: Final = _cost(_chat(f"bedrock/converse/{arn}"), transport, is_async)
+
+    assert cost == pytest.approx(_model_id_cost("bedrock/converse/{}", "anthropic.claude-haiku-5-5"))
+    assert lookups == []
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_model_id_target_prices_an_application_profile_arn_call_as_that_target_without_a_lookup(
+    is_async: bool, respx_mock: respx.MockRouter
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    transport, lookups = _bedrock_with_control_plane(
+        "anthropic.claude-haiku-5-5", _profile_runs(_foundation_model_arn("us-east-1")), respx_mock
+    )
+    request: Final = {**_chat(f"bedrock/converse/{arn}"), "model_id": "anthropic.claude-haiku-5-5"}
+
+    cost: Final = _cost(request, transport, is_async)
+
+    assert cost == pytest.approx(_model_id_cost("bedrock/converse/{}", "anthropic.claude-haiku-5-5"))
+    assert lookups == []
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 def test_a_profile_lookup_goes_to_the_configured_control_plane_endpoint(
     is_async: bool, respx_mock: respx.MockRouter
 ) -> None:

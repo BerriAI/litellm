@@ -2420,6 +2420,26 @@ class TestToolTransformation:
         assert [tool["function"]["name"] for tool in chat_tools[1:]] == ["get_weather", "finance__get_stock_price"]
         assert [tool["defer_loading"] for tool in chat_tools[1:]] == [True, True]
 
+    def test_server_tool_search_reaches_an_invoke_profile_arn_with_a_claude_base_model(self) -> None:
+        transform: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request
+        base_model: Final = "us.anthropic.claude-sonnet-5-5-v1:0"
+        model_id_form: Final = transform(
+            model=f"bedrock/invoke/{base_model}",
+            input="What is the weather in Paris right now?",
+            responses_api_request={"tools": _deferred_tools_with_server_tool_search()},
+            custom_llm_provider="bedrock",
+        )
+        profile_arn_form: Final = transform(
+            model=f"bedrock/invoke/{_ARN_DEPLOYMENT}",
+            input="What is the weather in Paris right now?",
+            responses_api_request={"tools": _deferred_tools_with_server_tool_search()},
+            custom_llm_provider="bedrock",
+            base_model=base_model,
+        )
+
+        assert profile_arn_form["tools"] == model_id_form["tools"]
+        assert profile_arn_form["tools"][0]["name"] == "tool_search_tool_regex"
+
     def test_server_tool_search_dropped_for_models_without_tool_search(self) -> None:
         model: Final = "openai/model-with-no-cost-map-entry"
         assert litellm.supports_tool_search(model) is False
