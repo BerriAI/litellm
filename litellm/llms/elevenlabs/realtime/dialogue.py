@@ -211,7 +211,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         self._flushed: Final = deque[int]()
         self._new_turn = False
         self._received_audio = False
-        self._aligned_characters = 0
+        self._characters_at_last_audio = 0
         self._billed_turn = False
         self._refusal: ElevenLabsException | None = None
         self._backend: ElevenLabsRealtimeBackend | None = None
@@ -250,7 +250,6 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
             ("apply_text_normalization", options.apply_text_normalization),
             ("seed", options.seed),
             ("enable_logging", str(options.enable_logging).lower() if options.enable_logging is not None else None),
-            ("sync_alignment", "true"),
         )
         query: Final = urlencode(tuple((key, value) for key, value in fields if value is not None))
         return f"{url}?{query}"
@@ -400,12 +399,11 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
 
     def _reject(self, error: ElevenLabsException) -> None:
         self._closing = True
+        self._unflushed_words = ""
         if self._received_audio:
-            self._characters = self._flushed[0] if self._flushed else self._unflushed_spoken()
-            self._unflushed_words = ""
+            self._characters = self._flushed[0] if self._flushed else self._characters_at_last_audio
             self._flushed.clear()
             return
-        self._unflushed_words = ""
         self._characters = 0
         self._flushed.clear()
         if not self._billed_turn and self._refusal is None:
@@ -507,17 +505,11 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
             "response": response,
         }
 
-    def _unflushed_spoken(self) -> int:
-        aligned_past_flushed: Final = self._aligned_characters - sum(self._flushed)
-        if aligned_past_flushed > 0:
-            return min(aligned_past_flushed, self._characters)
-        speaking: Final = (self._received_audio and not self._flushed) or _starts_generation(
+    def unbilled_response_on_session_close(self, model: str) -> OpenAIRealtimeDoneEvent | None:
+        speaking_unflushed: Final = (self._received_audio and not self._flushed) or _starts_generation(
             self._characters, self._unflushed_words
         )
-        return self._characters if speaking else 0
-
-    def unbilled_response_on_session_close(self, model: str) -> OpenAIRealtimeDoneEvent | None:
-        remaining: Final = sum(self._flushed) + self._unflushed_spoken()
+        remaining: Final = sum(self._flushed) + (self._characters if speaking_unflushed else 0)
         if self._refusal is not None or not remaining:
             return None
         self._flushed.clear()
@@ -563,7 +555,6 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         done: Final = self._done(characters, status)
         self._billed_turn = True
         self._received_audio = False
-        self._aligned_characters = 0
         started: Final = self._start_response()
         self._response_started = False
         self._response_id = f"resp_{uuid.uuid4().hex}"
@@ -582,7 +573,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
             return (self._session(model, "session.updated"),)
         if message.audio:
             self._received_audio = True
-            self._aligned_characters += len("".join(message.alignment.chars)) if message.alignment else 0
+            self._characters_at_last_audio = self._characters
             delta: Final[OpenAIRealtimeResponseDelta] = {
                 "type": "response.output_audio.delta",
                 "event_id": new_event_id(),

@@ -101,16 +101,10 @@ class ElevenLabsDialogueOptions(LiteLLMBaseModel):
     enable_logging: StrictBool | None = None
 
 
-class ElevenLabsDialogueAlignment(LiteLLMBaseModel):
-    model_config = ConfigDict(frozen=True)
-    chars: tuple[str, ...] = ()
-
-
 class ElevenLabsDialogueMessage(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     voices: tuple[str, ...] | None = None
     audio: str | None = None
-    alignment: ElevenLabsDialogueAlignment | None = None
     is_final_audio_for_turn: StrictBool = False
     is_final: StrictBool = False
     error: str | None = None
