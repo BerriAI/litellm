@@ -16,15 +16,43 @@ function LoadFailed({ page }: { page: ReturnType<typeof useChanges> }) {
   );
 }
 
-export function ChangeList({ status, onSelect }: { status?: ChangeSummary["status"]; onSelect: (id: string) => void }) {
+function headVersion(latest?: ChangeSummary) {
+  return latest?.kind === "delete" ? null : latest?.version ?? null;
+}
+
+export function ChangeList({
+  resourceId,
+  status,
+  onSelect,
+  detail,
+}: {
+  resourceId?: string;
+  status?: ChangeSummary["status"];
+  onSelect: (id: string) => void;
+  detail?: (head: number | null) => React.ReactNode;
+}) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
-  const page = useChanges(status);
+  const page = useChanges(resourceId, status, !detail || Boolean(resourceId));
   const rows = page.data?.pages.flatMap((part) => part.items) ?? [];
-  if (page.isError && !page.data) return <LoadFailed page={page} />;
+  if (detail && !resourceId) return detail(null);
+  if (page.isError && !page.data && !detail) return <LoadFailed page={page} />;
   if (page.isPending || (page.isFetching && !page.isFetchingNextPage)) return <p role="status">{t("loading")}</p>;
+  if (detail) {
+    return (
+      <>
+        {page.isError && <LoadFailed page={page} />}
+        {detail(headVersion(rows[0]))}
+      </>
+    );
+  }
   return (
     <div className="grid min-w-0 gap-2">
-      {!rows.length && <p role="status">{t("emptyQueue")}</p>}
+      {resourceId && (
+        <p className="break-all">
+          {t("agent")}: {resourceId}
+        </p>
+      )}
+      {!rows.length && <p role="status">{resourceId ? t("emptyHistory") : t("emptyQueue")}</p>}
       {rows.map((row) => (
         <button
           type="button"
