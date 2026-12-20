@@ -4796,7 +4796,7 @@ def test_folded_scans_stay_billable_on_a_failed_request_only_when_the_proxy_reco
     from litellm.types.utils import StandardLoggingGuardrailInformation
 
     def scan(recorded: bool, cost: float) -> StandardLoggingGuardrailInformation:
-        entry = StandardLoggingGuardrailInformation(
+        entry: Final = StandardLoggingGuardrailInformation(
             guardrail_name="scan",
             guardrail_status="success",
             guardrail_usage={"units": 1},
@@ -4805,12 +4805,13 @@ def test_folded_scans_stay_billable_on_a_failed_request_only_when_the_proxy_reco
         )
         return proxy_recorded(entry) if recorded else entry
 
-    earlier, later = scan(earlier_recorded, 0.01), scan(later_recorded, 0.02)
-    request_data = {"metadata": {"standard_logging_guardrail_information": [earlier, later]}}
+    earlier: Final = scan(earlier_recorded, 0.01)
+    later: Final = scan(later_recorded, 0.02)
+    request_data: Final = {"metadata": {"standard_logging_guardrail_information": [earlier, later]}}
 
-    folded = fold_guardrail_log_entries(request_data, earlier, later)
+    folded: Final = fold_guardrail_log_entries(request_data, earlier, later)
 
-    logged = request_data["metadata"]["standard_logging_guardrail_information"]
+    logged: Final = request_data["metadata"]["standard_logging_guardrail_information"]
     assert logged == [folded] and logged[0] is folded, logged
     assert folded["guardrail_cost"] == pytest.approx(0.03), folded
     assert guardrail_information_cost(proxy_recorded_entries(logged)) == pytest.approx(billed_on_failure), logged

@@ -4,6 +4,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Final
 
+import litellm
 import pytest
 import yaml
 from integration._support.client import Gateway, eventually
@@ -130,7 +131,12 @@ def _assert_a2a_calls_are_billed(
         key: Final = scenario.key()
         digest: Final = sha256(key.encode()).hexdigest()
         message: Final = (
-            {"kind": "message", "role": "user", "messageId": marker + "-in", "parts": [{"kind": "text", "text": "ping"}]}
+            {
+                "kind": "message",
+                "role": "user",
+                "messageId": marker + "-in",
+                "parts": [{"kind": "text", "text": "ping"}],
+            }
             if version == "0.3"
             else {"role": "ROLE_USER", "messageId": marker + "-in", "parts": [{"text": "ping"}]}
         )
@@ -149,9 +155,7 @@ def _assert_a2a_calls_are_billed(
                 **({"a2a-version": version} if version == "1.0" else {}),
             }
             if "stream" not in method.lower():
-                sent = gateway.client.post(
-                    path.format(agent=agent, name=marker), headers=headers, json=payload
-                )
+                sent = gateway.client.post(path.format(agent=agent, name=marker), headers=headers, json=payload)
                 assert sent.status_code == 200, sent.text
                 result: Final = sent.json()["result"]
                 parts: Final = result["parts"] if version == "0.3" else result["message"]["parts"]
@@ -275,7 +279,6 @@ def test_a2a_stream_bills_input_and_output_tokens_at_the_agent_per_token_prices(
     _assert_a2a_calls_are_billed(gateway, _PER_TOKEN, _PER_TOKEN_COST, (("message/stream", "/a2a/{agent}"),))
 
 
-_BEDROCK_PII_UNIT_PRICE: Final = 0.0001
 _STREAM_ENDINGS: Final[dict[str, dict[str, JsonValue]]] = {
     "completed": {
         "result": {
@@ -297,6 +300,9 @@ def test_a2a_stream_bills_every_bedrock_guardrail_scan_whether_the_stream_comple
     marker: Final = "a2ascan" + uuid.uuid4().hex[:12]
     chunks: Final = 3
     units_per_scan: Final = 2
+    unit_price: Final = litellm.model_cost["bedrock/guardrails"]["guardrail_cost_per_unit"][
+        "sensitiveInformationPolicyUnits"
+    ]
 
     def guardrail(request: Request) -> Reply:
         return Reply(
@@ -347,7 +353,7 @@ def test_a2a_stream_bills_every_bedrock_guardrail_scan_whether_the_stream_comple
                     "guardrailIdentifier": "synthetic" + marker,
                     "guardrailVersion": "DRAFT",
                     "aws_region_name": "us-east-1",
-                    "aws_access_key_id": "AKIASYNTHETICGUARDRAIL",
+                    "aws_access_key_id": "synthetic-access-key",
                     "aws_secret_access_key": "synthetic-secret",
                     "aws_bedrock_runtime_endpoint": policy.url,
                     "streaming_sampling_rate": 1,
@@ -387,7 +393,7 @@ def test_a2a_stream_bills_every_bedrock_guardrail_scan_whether_the_stream_comple
             assert ('"code": -32603' in text) == (ending == "upstream_error"), text
             assert len(policy.drain()) == chunks, "each streamed chunk is one Bedrock scan"
 
-            expected: Final = chunks * units_per_scan * _BEDROCK_PII_UNIT_PRICE
+            expected: Final = chunks * units_per_scan * unit_price
             logs: Final = eventually(
                 lambda: read_rows(
                     'SELECT spend, status FROM "LiteLLM_SpendLogs" WHERE api_key=%s',
