@@ -20164,6 +20164,8 @@ async def _maybe_record_login_oss_telemetry_consent(
         return
     if getattr(login_result, "password_reset_required", False):
         return
+    if not getattr(login_result, "is_env_admin", False):
+        return
     if getattr(login_result, "user_role", None) != LitellmUserRoles.PROXY_ADMIN:
         return
     if prisma_client is None:

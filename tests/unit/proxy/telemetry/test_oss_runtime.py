@@ -416,3 +416,59 @@ async def test_oss_runtime_sends_early_warmup_heartbeat_before_steady_interval()
     warmup_props: Final = heartbeats[1]["properties"]
     assert isinstance(warmup_props, dict)
     assert warmup_props["endpoint_volume_buckets"] == {"/responses": "1-100"}
+
+
+@pytest.mark.asyncio
+async def test_login_oss_telemetry_consent_requires_bootstrap_env_admin(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.proxy.auth.login_utils import LoginResult
+
+    class _FakePrisma:
+        writer_db: Final = _FakeConfigDatabase()
+
+    fake_prisma: Final = _FakePrisma()
+    runtime: Final = OssTelemetryRuntime()
+    client: Final = _capturing_client([])
+    try:
+        await runtime.start(
+            litellm_version="1.115.0",
+            is_enterprise=lambda: False,
+            db=lambda: fake_prisma.writer_db,
+            snapshot_provider=GatewayFeatureSnapshot,
+            http_client=lambda: client,
+            env={"LITELLM_OSS_TELEMETRY_ENDPOINT": "https://events.example.com/v1/events"},
+            interval_seconds=3600.0,
+        )
+        monkeypatch.setattr(proxy_server, "prisma_client", fake_prisma)
+        monkeypatch.setattr(proxy_server, "oss_telemetry_runtime", runtime)
+
+        invited_admin: Final = LoginResult(
+            user_id="invited-admin",
+            key="token",
+            user_email="admin@example.com",
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+            is_env_admin=False,
+        )
+        await proxy_server._maybe_record_login_oss_telemetry_consent(
+            {"username": "admin@example.com", "password": "pw", "oss_telemetry_opt_in": True},
+            invited_admin,
+        )
+        assert fake_prisma.writer_db.rows == {}
+
+        env_admin: Final = LoginResult(
+            user_id="default_user_id",
+            key="token",
+            user_email=None,
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+            is_env_admin=True,
+        )
+        await proxy_server._maybe_record_login_oss_telemetry_consent(
+            {"username": "admin", "password": "pw", "oss_telemetry_opt_in": True},
+            env_admin,
+        )
+        assert fake_prisma.writer_db.rows["oss_telemetry_consent"] == {"enabled": True}
+        assert runtime.active is True
+        await runtime.stop()
+    finally:
+        await client.aclose()

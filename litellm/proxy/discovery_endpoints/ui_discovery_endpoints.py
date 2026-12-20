@@ -40,6 +40,7 @@ async def get_ui_config(request: Request, response: Response) -> UiDiscoveryEndp
         response.headers.update({"Cache-Control": "no-store"})
     sso_configured: Final = iap_request or has_user_setup_sso()
 
+    from litellm.proxy.auth.login_utils import async_is_env_credential_login_enabled
     from litellm.proxy.proxy_server import oss_telemetry_runtime, prisma_client, proxy_config
 
     is_control_plane: Final = len(proxy_config.worker_registry) > 0
@@ -49,10 +50,14 @@ async def get_ui_config(request: Request, response: Response) -> UiDiscoveryEndp
         raw_gateway_base_url.strip().rstrip("/") or None if raw_gateway_base_url is not None else None
     )
 
-    oss_telemetry_consent_prompt: Final = await oss_telemetry_runtime.should_prompt_login_consent(
-        database=(  # pyright: ignore[reportArgumentType]  # PrismaWrapper forwards raw queries via __getattr__
-            prisma_client.writer_db if prisma_client is not None else None
-        ),
+    env_admin_login_enabled: Final = await async_is_env_credential_login_enabled(general_settings)
+    oss_telemetry_consent_prompt: Final = (
+        env_admin_login_enabled
+        and await oss_telemetry_runtime.should_prompt_login_consent(
+            database=(  # pyright: ignore[reportArgumentType]  # PrismaWrapper forwards raw queries via __getattr__
+                prisma_client.writer_db if prisma_client is not None else None
+            ),
+        )
     )
 
     return UiDiscoveryEndpoints(
