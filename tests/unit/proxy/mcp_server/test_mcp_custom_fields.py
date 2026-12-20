@@ -5,7 +5,8 @@ Tests that mcp_info can accept arbitrary custom fields in addition to predefined
 """
 
 import datetime
-from typing import Any, Dict
+from collections.abc import Callable
+from typing import Any, Dict, Final
 from unittest.mock import Mock, patch
 
 import pytest
@@ -230,9 +231,13 @@ class TestMCPCustomFields:
     )
     @pytest.mark.parametrize("mcp_info", [None, {"description": "Nested description"}])
     async def test_non_text_config_description_loads_and_lists_as_text(
-        self, config_only_mcp_manager_factory, raw_description, listed_description, mcp_info
-    ):
-        manager = config_only_mcp_manager_factory()
+        self,
+        config_only_mcp_manager_factory: Callable[[], MCPServerManager],
+        raw_description: object,
+        listed_description: str,
+        mcp_info: dict[str, str] | None,
+    ) -> None:
+        manager: Final = config_only_mcp_manager_factory()
 
         await manager.load_servers_from_config(
             {
@@ -245,8 +250,8 @@ class TestMCPCustomFields:
             }
         )
 
-        listed_servers = await manager.get_all_mcp_servers_unfiltered()
-        expected = mcp_info["description"] if mcp_info else listed_description
+        listed_servers: Final = await manager.get_all_mcp_servers_unfiltered()
+        expected: Final = mcp_info["description"] if mcp_info else listed_description
         assert [listed.description for listed in listed_servers] == [expected]
 
     async def test_mcp_info_description_takes_precedence(self, config_only_mcp_manager_factory):
