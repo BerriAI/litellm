@@ -407,17 +407,25 @@ def _without_note_separator(note: str, held: str) -> str:
     return joiner.removeprefix("\n\n") + note[len(joiner) :]
 
 
+def _whitespace_unlike_held(note: str, held: str) -> tuple[bool, bool]:
+    note_indent: Final = note[: len(note) - len(note.lstrip())]
+    held_indent: Final = held[: len(held) - len(held.lstrip())]
+    return note[len(note.rstrip()) :] != held[len(held.rstrip()) :], note_indent != held_indent
+
+
+def _note_before_gap(scanned: str, released: str, held: str, gap: re.Match[str]) -> str | None:
+    notes: Final = (
+        _without_note_separator(scanned[closing_at : len(scanned) - len(released) + closing_at], held)
+        for closing_at in range(gap.start(), gap.end())
+        if _breaks_before_sent_trailer(scanned, released, held, closing_at)
+    )
+    return min(notes, key=lambda note: _whitespace_unlike_held(note, held), default=None)
+
+
 def _note_before_kept_trailer(scanned: str, released: str, held: str) -> str | None:
     gaps: Final = reversed(tuple(re.finditer(r"\s+(?=\S)", released)))
-    closing_starts: Final = itertools.chain.from_iterable(range(gap.start(), gap.end()) for gap in gaps)
-    return next(
-        (
-            _without_note_separator(scanned[closing_at : len(scanned) - len(released) + closing_at], held)
-            for closing_at in closing_starts
-            if _breaks_before_sent_trailer(scanned, released, held, closing_at)
-        ),
-        None,
-    )
+    notes: Final = (_note_before_gap(scanned, released, held, gap) for gap in gaps)
+    return next((note for note in notes if note is not None), None)
 
 
 def _text_after_sent_words(scanned: str, released: str, held: str) -> str:

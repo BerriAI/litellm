@@ -2745,6 +2745,11 @@ class _TrimmingDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
         return "\n\n".join(paragraph.strip() for paragraph in text.split("\n\n"))
 
 
+class _HardBreakDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
+    def mask(self, text: str) -> str:
+        return re.sub(r"(?<=\S)\n(?!\n)", "  \n", text)
+
+
 class _ParagraphIndentingGuardrail(_NewestMarkerGuardrail):
     def rewrite(self, text: str) -> str:
         return text.replace("\n\n ", "\n\n").replace("\n\n", "\n\n ")
@@ -3558,6 +3563,41 @@ class TestStreamingScanDedup:
                 ("Fetching now.", None, "\n    - still"),
                 "Fetching now.\n\n[AI-generated]\n\n\n\n    - still",
             ),
+            (
+                _MaskingDisclaimerGuardrail,
+                ("Fetching now. ", None, "Still fetching. ", "Almost done. "),
+                "Fetching now. \n\n[AI-generated]\n\nStill fetching. \n\nAlmost done. ",
+            ),
+            (
+                _MaskingDisclaimerGuardrail,
+                ("Fetching now.\r\n", None, "Still fetching.\r\n", "Almost done.\r\n"),
+                "Fetching now.\r\n\n\n[AI-generated]\n\nStill fetching.\r\n\n\nAlmost done.\r\n",
+            ),
+            (
+                _InlineDisclaimerGuardrail,
+                ("Fetching now.\n", None, "Still fetching.\n", "Almost done.\n"),
+                "Fetching now.\n [AI-generated]\n\nStill fetching.\n\n\nAlmost done.\n",
+            ),
+            (
+                _RedactionNoticeGuardrail,
+                ("Fetching BLOCKME. ", None, "Still fetching. ", "Almost done. "),
+                "Fetching [masked]. \n\n[Some text was redacted.]\n\nStill fetching. \n\nAlmost done. ",
+            ),
+            (
+                _HardBreakDisclaimerGuardrail,
+                ("Fetching now.\n", None, "Still fetching.\n", "Almost done.\n"),
+                "Fetching now.  \n\n\n[AI-generated]\n\nStill fetching.  \n\n\nAlmost done.  \n",
+            ),
+            (
+                _NewlineJoiningDisclaimerGuardrail,
+                ("Fetching now.\r\n", None, "Still fetching.\r\n"),
+                "Fetching now.\r\n\n\n[AI-generated]\n\n\nStill fetching.\r\n",
+            ),
+            (
+                _TrimmingDisclaimerGuardrail,
+                (" Fetching now. ", None, " Still fetching. "),
+                "Fetching now.\n\n[AI-generated]\n\nStill fetching.",
+            ),
         ],
         ids=[
             "note-before-the-answer",
@@ -3610,6 +3650,13 @@ class TestStreamingScanDedup:
             "closing-after-a-space-sent-once-when-the-sent-note-is-masked",
             "indent-the-guardrail-adds-after-the-note-break-sent-without-an-extra-blank-line",
             "newline-a-note-starts-with-kept-after-the-newline-join-before-a-closing",
+            "space-each-note-ends-with-kept-before-a-closing-paragraph",
+            "crlf-each-note-ends-with-kept-before-a-closing-paragraph",
+            "newline-each-note-ends-with-kept-before-a-closing-after-a-space",
+            "space-each-note-ends-with-kept-before-a-redaction-notice",
+            "line-break-each-note-ends-with-kept-when-the-guardrail-adds-spaces-before-it-and-a-closing",
+            "crlf-a-note-ends-with-kept-whole-after-the-newline-join-before-a-closing",
+            "spaces-around-a-note-dropped-when-the-guardrail-trims-them-before-a-closing",
         ],
     )
     async def test_chat_note_a_guardrail_rewrites_reaches_the_client_rewritten_while_the_answer_is_the_newest_text(
