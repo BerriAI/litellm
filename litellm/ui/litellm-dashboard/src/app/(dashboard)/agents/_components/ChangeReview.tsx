@@ -1,13 +1,25 @@
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import { displayTimestamp } from "@/i18n/displayDate";
-import { ChangeValue } from "./ChangeFeedback";
-import { type ChangeDetail, useChangeDetail } from "./changeRequests";
+import { ChangeError, ChangeValue } from "./ChangeFeedback";
+import { type Action, type ActionFailure, type ChangeDetail, useChangeAction, useChangeDetail } from "./changeRequests";
 import { ReviewDiff, reviewDiff } from "./ReviewDiff";
 
-export function ChangeReview({ id }: { id: string }) {
+type ReviewProps = {
+  id: string;
+  admin: boolean;
+  onSuccess: (result: ChangeDetail) => void;
+  onRefresh: () => void;
+  onAgentChanged: (agentId: string) => void;
+  onBusy: (busy: boolean) => void;
+};
+
+export function ChangeReview(props: ReviewProps) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
-  const detail = useChangeDetail(id);
+  const detail = useChangeDetail(props.id);
+  const [note, setNote] = useState("");
   if (detail.isError) {
     return (
       <div role="alert">
@@ -19,7 +31,7 @@ export function ChangeReview({ id }: { id: string }) {
     );
   }
   if (detail.isFetching || !detail.data) return <p role="status">{t("loading")}</p>;
-  return <ReviewBody row={detail.data} />;
+  return <ReviewBody {...props} row={detail.data} note={note} setNote={setNote} />;
 }
 
 function ReviewSummary({ row }: { row: ChangeDetail }) {
@@ -46,22 +58,101 @@ function ReviewSummary({ row }: { row: ChangeDetail }) {
   );
 }
 
-function ReviewBody({ row }: { row: ChangeDetail }) {
+type Note = { note: string; setNote: (note: string) => void };
+type Controls = { row: ChangeDetail; blocked: boolean; send: (action: Action) => Promise<void> };
+
+function Decision({ row, blocked, send, canDeploy, note, setNote }: Controls & Note & { canDeploy: boolean }) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
+  const tooLong = Array.from(note).length > 2000;
+  function decide(deploy: boolean) {
+    const decision = { type: "decide", id: row.id, deploy, note } as const;
+    void send(decision);
+  }
+  return (
+    <>
+      <label className="grid gap-2">
+        {t("note")}
+        <Textarea value={note} disabled={blocked} onChange={(e) => setNote(e.target.value)} />
+      </label>
+      {tooLong && <p role="alert">{t("noteLength")}</p>}
+      <div className="flex flex-wrap justify-end gap-2">
+        <Button variant="outline" disabled={blocked || !note.trim() || tooLong} onClick={() => decide(false)}>
+          {t("reject")}
+        </Button>
+        <Button disabled={blocked || !canDeploy || tooLong} onClick={() => decide(true)}>
+          {t("deploy")}
+        </Button>
+      </div>
+    </>
+  );
+}
+
+function reviewState(row: ChangeDetail) {
+  return {
+    stale: row.status === "proposed" && row.made_from !== row.current_version,
+    canDecide: row.actions.includes("reject"),
+    canDeploy: row.actions.includes("deploy"),
+    canWithdraw: row.actions.includes("withdraw"),
+  };
+}
+
+// An answer can be lost after the agent has changed. Rejecting and withdrawing leave it as it was.
+function agentMayHaveChanged({ action, outdated, uncertain }: ActionFailure) {
+  const harmless = action.type === "withdraw" || (action.type === "decide" && !action.deploy);
+  return outdated || (uncertain && !harmless);
+}
+
+function ReviewBody({
+  row,
+  admin,
+  onSuccess,
+  onRefresh,
+  onAgentChanged,
+  onBusy,
+  note,
+  setNote,
+}: ReviewProps & Note & { row: ChangeDetail }) {
+  const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
+  const action = useChangeAction(onSuccess);
   const diff = reviewDiff.safeParse(row.diff);
-  const stale = row.status === "proposed" && row.made_from !== row.current_version;
+  const { stale, canDecide, canDeploy, canWithdraw } = reviewState(row);
+  const follow = (failure?: ActionFailure) => {
+    if (failure && agentMayHaveChanged(failure)) onAgentChanged(row.resource_id);
+  };
+  const send = async (request: Action) => {
+    onBusy(true);
+    try {
+      follow(await action.send(request));
+    } finally {
+      onBusy(false);
+    }
+  };
+  const refresh = () => {
+    follow(action.error);
+    onRefresh();
+    action.clearError();
+  };
+  const controls = { row, blocked: action.blocked, send };
   return (
     <div className="grid min-w-0 gap-4 break-words">
       <ReviewSummary row={row} />
       {stale && (
         <p role="alert">{row.current_version == null ? t("missing") : t("stale", { version: row.current_version })}</p>
       )}
-      {diff.success && <ReviewDiff diff={diff.data} />}
+      {admin && canWithdraw && <p>{t("selfReview")}</p>}
+      {diff.success ? <ReviewDiff diff={diff.data} /> : canDecide && <p role="alert">{t("noDiff")}</p>}
       {row.config && (
         <details open={!diff.success}>
           <summary className="cursor-pointer font-medium">{t("snapshot")}</summary>
           <ChangeValue value={row.config} />
         </details>
+      )}
+      {action.error && <ChangeError error={action.error} next={{ label: "reload", run: refresh }} />}
+      {canDecide && <Decision {...controls} {...{ note, setNote }} canDeploy={canDeploy && diff.success} />}
+      {canWithdraw && (
+        <Button variant="outline" disabled={action.blocked} onClick={() => void send({ type: "withdraw", id: row.id })}>
+          {t("withdraw")}
+        </Button>
       )}
     </div>
   );

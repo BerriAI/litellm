@@ -8,5 +8,12 @@ import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 export default function Agents() {
   const { accessToken, userRole } = useAuthorized();
   const { data: teams } = useTeams();
-  return <AgentsPanel accessToken={accessToken} userRole={userRole} teams={teams ?? null} actions={<AgentChanges />} />;
+  return (
+    <AgentsPanel
+      accessToken={accessToken}
+      userRole={userRole}
+      teams={teams ?? null}
+      actions={(onDeployed) => <AgentChanges onDeployed={onDeployed} />}
+    />
+  );
 }
