@@ -64,7 +64,7 @@ _SPACE_LIST: Final = TypeAdapter(tuple[MemorySpace, ...])
 _SPACES: Final = """
 WITH caller AS (
     SELECT $1::text AS user_id, $2::text AS agent_id, $3::text AS team_id, $4::text AS agent_space
-    WHERE $2::text IS NULL OR EXISTS (
+    WHERE $2::text IS NULL OR $5::boolean OR EXISTS (
         SELECT 1 FROM "LiteLLM_AgentsTable" WHERE agent_id=$2 AND enabled
     )
 ), teams AS (
@@ -105,29 +105,29 @@ _SEARCH: Final = (
     _VISIBLE
     + """
 , candidates AS NOT MATERIALIZED (
-    SELECT * FROM visible WHERE ($5::text IS NULL OR scope=$5) AND ($6::text IS NULL OR scope_id=$6)
+    SELECT * FROM visible WHERE ($6::text IS NULL OR scope=$6) AND ($7::text IS NULL OR scope_id=$7)
 ), words AS (
     SELECT memory_id, ts_rank_cd(to_tsvector('english',value),q) AS score
-    FROM candidates, plainto_tsquery('english',$7) q
-    WHERE $7<>'' AND to_tsvector('english',value) @@ q
+    FROM candidates, plainto_tsquery('english',$8) q
+    WHERE $8<>'' AND to_tsvector('english',value) @@ q
     ORDER BY score DESC, memory_id LIMIT 20
 ), nearest AS (
-    SELECT memory_id, (SELECT sum(x*y) FROM unnest(embedding,$8::text::float8[]) AS pair(x,y)) AS score
-    FROM candidates WHERE embedding_model=$9 AND cardinality(embedding)=cardinality($8::text::float8[])
+    SELECT memory_id, (SELECT sum(x*y) FROM unnest(embedding,$9::text::float8[]) AS pair(x,y)) AS score
+    FROM candidates WHERE embedding_model=$10 AND cardinality(embedding)=cardinality($9::text::float8[])
     UNION ALL
-    SELECT c.memory_id, -hit.value::float8 FROM jsonb_each_text($10::text::jsonb) hit JOIN candidates c ON c.vector_key=hit.key
+    SELECT c.memory_id, -hit.value::float8 FROM jsonb_each_text($11::text::jsonb) hit JOIN candidates c ON c.vector_key=hit.key
     ORDER BY score DESC, memory_id LIMIT 20
 ), ranks AS (
     SELECT memory_id, rank() OVER (ORDER BY score DESC) AS position FROM words
     UNION ALL SELECT memory_id, rank() OVER (ORDER BY score DESC) FROM nearest
-    UNION ALL SELECT memory_id, 1 FROM candidates WHERE $7=''
+    UNION ALL SELECT memory_id, 1 FROM candidates WHERE $8=''
 ), scores AS (
     SELECT memory_id, sum(1.0/(60+position)) AS score FROM ranks GROUP BY memory_id
 ), page AS (
     SELECT """
     + _FIELDS
     + """, score FROM candidates JOIN scores USING(memory_id)
-    ORDER BY score DESC, updated_at DESC, memory_id LIMIT $11 OFFSET $12
+    ORDER BY score DESC, updated_at DESC, memory_id LIMIT $12 OFFSET $13
 )
 SELECT page.*, totals.total, totals.spaces FROM (
     SELECT count(*) AS total,
@@ -144,16 +144,16 @@ _INSERT: Final = (
     _SPACES
     + """
 INSERT INTO "LiteLLM_MemoryTable" (memory_id, key, value, scope, scope_id, created_by, updated_by, updated_at, embedding_model, embedding, vector_key)
-SELECT $5, 'fact/' || $5, $6, scope, scope_id, coalesce($1,$2), coalesce($1,$2), NOW() AT TIME ZONE 'UTC', $9, $10::text::float8[], $11
-FROM spaces WHERE scope=$7 AND scope_id=$8 RETURNING NULL::text AS old_vector
+SELECT $6, 'fact/' || $6, $7, scope, scope_id, coalesce($1,$2), coalesce($1,$2), NOW() AT TIME ZONE 'UTC', $10, $11::text::float8[], $12
+FROM spaces WHERE scope=$8 AND scope_id=$9 RETURNING NULL::text AS old_vector
 """
 )
 _UPDATE: Final = (
     _VISIBLE
     + """
-UPDATE "LiteLLM_MemoryTable" m SET value=$6, updated_by=coalesce($1,$2), updated_at=NOW() AT TIME ZONE 'UTC',
-    embedding_model=$9, embedding=$10::text::float8[], vector_key=$11
-FROM visible v WHERE m.memory_id=v.memory_id AND v.memory_id=$5 AND v.scope=$7 AND v.scope_id=$8 AND v.can_edit
+UPDATE "LiteLLM_MemoryTable" m SET value=$7, updated_by=coalesce($1,$2), updated_at=NOW() AT TIME ZONE 'UTC',
+    embedding_model=$10, embedding=$11::text::float8[], vector_key=$12
+FROM visible v WHERE m.memory_id=v.memory_id AND v.memory_id=$6 AND v.scope=$8 AND v.scope_id=$9 AND v.can_edit
   AND m.vector_key IS NOT DISTINCT FROM v.vector_key
 RETURNING v.vector_key AS old_vector
 """
@@ -162,39 +162,47 @@ _DELETE: Final = (
     _VISIBLE
     + """
 DELETE FROM "LiteLLM_MemoryTable" m USING visible v
-WHERE m.memory_id=v.memory_id AND v.key=$5 AND v.can_edit RETURNING m.vector_key
+WHERE m.memory_id=v.memory_id AND v.key=$6 AND v.can_edit RETURNING m.vector_key
 """
 )
 
 
 def has_identity(auth: UserAPIKeyAuth) -> bool:
     if auth.agent_id is None:
-        return bool(auth.user_id)
+        return bool(auth.authenticated_user_id)
     if auth.managed_agent_policy is not None:
         return auth.managed_agent_policy.agent_id == auth.agent_id
-    return bool(auth.user_id and auth.jwt_agent_id == auth.agent_id)
+    return bool(auth.authenticated_user_id and auth.jwt_agent_id == auth.agent_id)
 
 
 async def store_for(auth: UserAPIKeyAuth) -> "MemoryStore":
     from litellm.proxy import proxy_server
+    from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 
     if not litellm.memory_content_search_enabled or not has_identity(auth):
         raise HTTPException(403, "Content search requires a gateway user or an authenticated agent.")
     if proxy_server.prisma_client is None:
         raise HTTPException(503, "Memory requires a database.")
+    configured: Final = bool(auth.jwt_agent_id and global_agent_registry.is_config_agent(auth.jwt_agent_id))
     if auth.agent_id and auth.managed_agent_policy is None:
         from litellm.proxy.agent_endpoints.auth.agent_permission_handler import verified_human_agent_grants
 
-        if auth.agent_id not in await verified_human_agent_grants(auth.user_id, auth.team_id):
+        if auth.agent_id not in await verified_human_agent_grants(auth.authenticated_user_id, auth.team_id):
             raise HTTPException(403, "The user does not have access to this agent.")
+        if configured:
+            agent: Final = global_agent_registry.get_agent_by_id(auth.agent_id)
+            if agent is None or not agent.enabled:
+                raise HTTPException(403, "Agent memory is unavailable.")
+    caller: Final = auth.model_copy(update={"user_id": auth.authenticated_user_id})
     model: Final = litellm.memory_embedding_model
     router: Final = proxy_server.llm_router
     return MemoryStore(
         db=proxy_server.prisma_client.writer_db,
-        user_id=auth.user_id,
+        user_id=auth.authenticated_user_id,
         agent_id=auth.agent_id,
+        config_agent=configured,
         team_id=auth.team_id,
-        encode=router_embedder(router, model, auth, proxy_server.proxy_logging_obj) if model and router else None,
+        encode=router_embedder(router, model, caller, proxy_server.proxy_logging_obj) if model and router else None,
     )
 
 
@@ -203,17 +211,18 @@ class MemoryStore:
     db: "PrismaWrapper"
     user_id: str | None
     agent_id: str | None
+    config_agent: bool
     team_id: str | None
     encode: Embedder | None
 
     @property
-    def _caller(self) -> tuple[str | None, ...]:
+    def _caller(self) -> tuple[str | bool | None, ...]:
         # A shared agent remembers across users of one team. Without a team, keep each user's runs separate.
         context: Final = ("team", self.team_id) if self.team_id else ("user", self.user_id)
         space: Final = (
             hashlib.sha256(json.dumps((self.agent_id, *context)).encode()).hexdigest() if self.agent_id else None
         )
-        return self.user_id, self.agent_id, self.team_id, space
+        return self.user_id, self.agent_id, self.team_id, space, self.config_agent
 
     async def spaces(self) -> tuple[MemorySpace, ...]:
         rows: Final = await self.db.query_raw(_SPACES + "SELECT * FROM spaces ORDER BY scope,name", *self._caller)
@@ -224,7 +233,7 @@ class MemoryStore:
             return None
         async with db_span("find_unique", "LiteLLM_MemoryTable"):
             row: Final = await self.db.query_first(
-                _VISIBLE + "SELECT " + _FIELDS + " FROM visible WHERE key=$5", *self._caller, key
+                _VISIBLE + "SELECT " + _FIELDS + " FROM visible WHERE key=$6", *self._caller, key
             )
         return MemoryFact.model_validate(row) if row else None
 

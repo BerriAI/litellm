@@ -153,6 +153,18 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     _catalog_key_permission: LiteLLM_ObjectPermissionTable | None = PrivateAttr(default=None)
     _catalog_key_agent_changed: bool = PrivateAttr(default=False)
 
+    # An absent user on a service key must stay absent, even after repeated header mappings.
+    _user_before_attribution: tuple[str | None] | None = PrivateAttr(default=None)
+
+    def apply_user_attribution(self, user_id: str) -> None:
+        if self._user_before_attribution is None:
+            self._user_before_attribution = (self.user_id,)
+        self.user_id = user_id
+
+    @property
+    def authenticated_user_id(self) -> str | None:
+        return self._user_before_attribution[0] if self._user_before_attribution is not None else self.user_id
+
     def attach_catalog_key(self, key: "UserAPIKeyAuth") -> None:
         self.object_permission_id = key.object_permission_id
         self.object_permission = key.object_permission

@@ -21,6 +21,10 @@ _TENANT: Final = str(uuid.uuid4())
 _ISSUER: Final = f"https://login.microsoftonline.com/{_TENANT}/v2.0"
 _AUDIENCE: Final = "api://memory-gateway"
 _USER_ISSUER: Final = "https://idp.example.com"
+_CONFIG_AGENT: Final = {
+    "agent_name": "memory-support",
+    "agent_card_params": {"name": "Support", "url": "https://example.com/support"},
+}
 _TARGET: Final = {"litellm_tool_target": "litellm_memory"}
 
 
@@ -31,7 +35,16 @@ def memory_gateway(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFa
     path: Final = directory / "memory.yaml"
     path.write_text(
         yaml.safe_dump(
-            {**config, "litellm_settings": {**config["litellm_settings"], "memory_content_search_enabled": True}}
+            {
+                **config,
+                "litellm_settings": {**config["litellm_settings"], "memory_content_search_enabled": True},
+                "general_settings": {
+                    **config["general_settings"],
+                    "user_header_mappings": [
+                        {"header_name": "x-test-attribution", "litellm_user_role": "internal_user"}
+                    ],
+                },
+            }
         )
     )
     with owned_proxy(session_gateway, directory, {}, config=path) as candidate:
@@ -130,6 +143,7 @@ def signed_gateway(
             yaml.safe_dump(
                 {
                     **config,
+                    "agents": [_CONFIG_AGENT],
                     "litellm_settings": {**config["litellm_settings"], "memory_content_search_enabled": True},
                     "general_settings": {
                         **config["general_settings"],
@@ -156,7 +170,8 @@ def test_agent_memory_is_shared_only_within_the_same_team_and_agent(
     gateway, private = signed_gateway
     with gateway.scenario() as scenario:
         release: Final = _agent(gateway, scenario)
-        support: Final = _agent(gateway, scenario)
+        agents: Final = gateway.request("GET", "/v1/agents").json()
+        support: Final = next(a["agent_id"] for a in agents if a["agent_name"] == _CONFIG_AGENT["agent_name"])
         engineering: Final = scenario.team(object_permission={"agents": [release, support]})
         sales: Final = scenario.team(object_permission={"agents": [release]})
         author: Final = scenario.member(engineering)
@@ -197,6 +212,9 @@ def test_agent_memory_is_shared_only_within_the_same_team_and_agent(
         assert shared.ok
         assert read(reader) == {"Release checklist", "Friday release"}
         assert read(sibling) == {"Friday release"}
+        note: Final = gateway.post("/v1/memory", {"content": "Release FAQ"}, key=sibling)
+        assert note["scope"] == "agent"
+        assert read(sibling) == {"Friday release", "Release FAQ"}
         assert read(other_team) == set()
         assert read(human) == {"Personal release notes", "Friday release"}
         assert (
@@ -258,6 +276,7 @@ def test_autonomous_agents_have_their_own_memory_without_a_user(
 
         writer: Final = agent_tools()
         other: Final = agent_tools()
+        assert any(name.endswith("save_knowledge") for name in writer.list_tools().tools)
         saved: Final = writer.call("save_knowledge", {**_TARGET, "content": "Monday release"})
         assert saved.ok and saved.text
         found: Final = writer.call("search_knowledge", {**_TARGET, "query": "release"})
@@ -269,6 +288,26 @@ def test_autonomous_agents_have_their_own_memory_without_a_user(
         delete: Final = {**_TARGET, "id": json.loads(saved.text)["id"]}
         assert not other.call("delete_knowledge", delete).ok
         assert writer.call("delete_knowledge", delete).ok
+
+
+def test_mcp_attribution_header_cannot_change_the_memory_owner(memory_gateway: Gateway) -> None:
+    with memory_gateway.scenario() as scenario:
+        owner: Final = scenario.user()
+        other: Final = scenario.user()
+        owner_key: Final = scenario.key(user_id=owner)
+        other_key: Final = scenario.key(user_id=other)
+        saved: Final = memory_gateway.post("/v1/memory", {"content": "Private reminder"}, key=owner_key)
+        caller: Final = McpCaller(memory_gateway, other_key, "rest", headers={"x-test-attribution": owner})
+        page: Final = caller.call("search_knowledge", _TARGET, MEMORY_SERVER_ID)
+        assert page.ok and page.text
+        assert json.loads(page.text)["entries"] == []
+        target: Final = {**_TARGET, "id": saved["memory_id"]}
+        assert not caller.call("update_knowledge", {**target, "content": "Changed"}, MEMORY_SERVER_ID).ok
+        assert not caller.call("delete_knowledge", target, MEMORY_SERVER_ID).ok
+        created: Final = caller.call("save_knowledge", {**_TARGET, "content": "New reminder"}, MEMORY_SERVER_ID)
+        assert created.ok and created.text
+        result: Final = memory_gateway.request("GET", "/v1/memory", params={"query": "reminder"}, key=other_key)
+        assert [fact["value"] for fact in result.json()["memories"]] == ["New reminder"]
 
 
 def test_virtual_key_attribution_cannot_act_as_an_agent(memory_gateway: Gateway) -> None:
