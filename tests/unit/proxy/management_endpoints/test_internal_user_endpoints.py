@@ -2803,6 +2803,26 @@ async def test_user_update_rejects_a_blocked_ai_tool_no_user_agent_can_name(
 
 
 @pytest.mark.asyncio
+async def test_user_update_keeps_a_malformed_blocked_ai_tools_stored_before_the_upgrade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
+
+    table: Final = _user_table_database(
+        monkeypatch, LiteLLM_UserTable(user_id="user-spruce", metadata={"region": "us", "blocked_ai_tools": "copilot"})
+    )
+
+    await _update_single_user_helper(
+        user_request=UpdateUserRequest(
+            user_id="user-spruce", metadata={"region": "eu", "blocked_ai_tools": "copilot"}
+        ),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert table.row("user-spruce").metadata == {"region": "eu", "blocked_ai_tools": "copilot"}
+
+
+@pytest.mark.asyncio
 async def test_user_update_error_names_the_bad_entry_and_the_known_ids(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.common_utils.ai_tool_identity import KNOWN_AI_TOOL_IDS
     from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper

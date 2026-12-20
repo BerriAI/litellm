@@ -454,6 +454,18 @@ def test_apply_patch_ops_rejects_blocked_ai_tools_no_user_agent_can_name(value: 
     assert "blocked_ai_tools" in str(exc_info.value.detail)
 
 
+def test_apply_patch_ops_deactivates_a_user_whose_stored_blocked_ai_tools_is_malformed() -> None:
+    patch_ops: Final = SCIMPatchOp(Operations=[SCIMPatchOperation(op="replace", path="active", value=False)])
+
+    update_data, _ = _apply_patch_ops(
+        existing_user=_user_with_metadata({"blocked_ai_tools": "copilot"}), patch_ops=patch_ops
+    )
+
+    metadata: Final = update_data["metadata"]
+    assert isinstance(metadata, dict)
+    assert (metadata["scim_active"], metadata["blocked_ai_tools"]) == (False, "copilot")
+
+
 def test_apply_patch_ops_replace_entitlements_without_value_member_is_stored_as_sent():
     patch_ops = SCIMPatchOp(
         Operations=[

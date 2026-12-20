@@ -150,15 +150,22 @@ def _blocked_ai_tools_error(value: object) -> str | None:
     )
 
 
-def validate_blocked_ai_tools(requested: Sequence[str] | None, metadata: object) -> None:
-    fields: Final = as_str_mapping(metadata)
+def validate_blocked_ai_tools(
+    requested: Sequence[str] | None, metadata: object, stored_metadata: object = None
+) -> None:
+    sent: Final = _metadata_block(metadata)
     errors: Final = (
         _blocked_ai_tools_error(requested),
-        _blocked_ai_tools_error(fields.get(BLOCKED_AI_TOOLS_METADATA_KEY) if fields is not None else None),
+        None if sent == _metadata_block(stored_metadata) else _blocked_ai_tools_error(sent),
     )
     error: Final = next((message for message in errors if message is not None), None)
     if error is not None:
         raise HTTPException(status_code=400, detail={"error": error})
+
+
+def _metadata_block(metadata: object) -> object:
+    fields: Final = as_str_mapping(metadata)
+    return fields.get(BLOCKED_AI_TOOLS_METADATA_KEY) if fields is not None else None
 
 
 def configured_default_internal_user_params() -> Mapping[str, object]:

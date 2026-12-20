@@ -1853,8 +1853,6 @@ async def _update_single_user_helper(
         data=user_request,
         user_api_key_dict=user_api_key_dict,
     )
-    validate_blocked_ai_tools(user_request.blocked_ai_tools, attribute_or_none(user_request, "metadata"))
-
     data_json: Final[dict[str, object]] = user_request.model_dump(exclude_unset=True, exclude={"blocked_ai_tools"})
     requested_values: Final = _update_internal_user_params(data_json=data_json, data=user_request)
     await _hash_password_in_dict(
@@ -1869,6 +1867,11 @@ async def _update_single_user_helper(
         existing_user_row = await _user_table(prisma_client).find_first(where={"user_id": user_request.user_id})
     elif user_request.user_email:
         existing_user_row = await _user_table(prisma_client).find_first(where={"user_email": user_request.user_email})
+    validate_blocked_ai_tools(
+        user_request.blocked_ai_tools,
+        attribute_or_none(user_request, "metadata"),
+        attribute_or_none(existing_user_row, "metadata"),
+    )
 
     non_default_values = {
         **requested_values,

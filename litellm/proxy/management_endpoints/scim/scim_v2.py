@@ -2692,7 +2692,7 @@ def _apply_patch_ops(
         if enterprise_updates
         else {**metadata, "scim_metadata": scim_metadata}
     )
-    validate_blocked_ai_tools(None, final_metadata)
+    validate_blocked_ai_tools(None, final_metadata, stored_metadata)
     update_data["metadata"] = final_metadata
     return update_data, final_teams
 

@@ -19463,6 +19463,24 @@ async def test_admin_update_team_keeps_blocked_ai_tools_unless_the_request_names
 
 
 @pytest.mark.asyncio
+async def test_update_team_keeps_a_malformed_blocked_ai_tools_stored_before_the_upgrade(
+    disable_audit_logging_for_mocked_team,
+) -> None:
+    with ExitStack() as stack:
+        prisma = _wire_update_team(stack, {"region": "us", "blocked_ai_tools": "copilot"})
+        await update_team(
+            data=UpdateTeamRequest(team_id="test_team_id", metadata={"region": "eu", "blocked_ai_tools": "copilot"}),
+            http_request=_update_request_stub(),
+            user_api_key_dict=_PROXY_ADMIN_CALLER,
+        )
+
+    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"]["metadata"] == {
+        "region": "eu",
+        "blocked_ai_tools": "copilot",
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "data",
     [

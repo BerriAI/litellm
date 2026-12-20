@@ -2899,7 +2899,7 @@ async def update_team(
         enforce_blocked_ai_tools_change_admin(
             user_api_key_dict, "team", requested_metadata, data.blocked_ai_tools, _existing_team_metadata
         )
-        validate_blocked_ai_tools(data.blocked_ai_tools, requested_metadata)
+        validate_blocked_ai_tools(data.blocked_ai_tools, requested_metadata, _existing_team_metadata)
         validate_required_customer_headers_metadata(
             _TEAM_METADATA_ADAPTER.validate_python(getattr(data, "metadata", None) or {})
         )
