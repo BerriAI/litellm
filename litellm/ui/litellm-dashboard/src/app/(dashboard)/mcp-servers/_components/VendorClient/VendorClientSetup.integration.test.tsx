@@ -211,6 +211,24 @@ describe("VendorClientSetup", () => {
     expect(updateMCPServer).toHaveBeenCalledExactlyOnceWith("tok", expect.objectContaining(sent));
   });
 
+  it("saves a Microsoft client only once its scopes have loaded", async () => {
+    vi.mocked(fetchDiscoverableMCPServers)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockRejectedValueOnce(new Error("offline"));
+    const { onClose } = renderSetup("microsoft");
+    fill("client-1", "<SECRET>");
+    fireEvent.change(screen.getByLabelText("Tenant ID"), { target: { value: "contoso.example" } });
+    await waitFor(() => expect(fetchDiscoverableMCPServers).toHaveBeenCalledOnce());
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("Not saved for: azure_devops. Save again to retry.")).toBeInTheDocument();
+    expect(updateMCPServer).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    const credentials = { client_id: "client-1", client_secret: "<SECRET>", scopes: ["devops.read"] };
+    expect(updateMCPServer).toHaveBeenCalledExactlyOnceWith("tok", expect.objectContaining({ credentials }));
+  });
+
   it("signs Microsoft users in through the admin's tenant", async () => {
     const { onClose } = renderSetup("microsoft");
     expect(await screen.findByRole("link", { name: "Open the setup guide" })).toHaveAttribute(

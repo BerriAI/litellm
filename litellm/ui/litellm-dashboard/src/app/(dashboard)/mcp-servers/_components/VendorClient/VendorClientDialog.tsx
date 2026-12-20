@@ -49,7 +49,7 @@ export const VendorClientDialog: React.FC<VendorClientDialogProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   const [failed, setFailed] = useState<MCPServer[]>([]);
   const [isPartlySaved, setIsPartlySaved] = useState(false);
-  const { data: catalog } = useQuery<DiscoverMCPServersResponse>({
+  const { data: catalog, refetch: loadCatalog } = useQuery<DiscoverMCPServersResponse>({
     queryKey: ["discoverableMCPServers"],
     queryFn: () => fetchDiscoverableMCPServers(accessToken),
   });
@@ -59,11 +59,9 @@ export const VendorClientDialog: React.FC<VendorClientDialogProps> = ({
   const isComplete = required.every((value) => value.trim() !== "");
   const vendorName = mcpVendorNames[vendor] ?? vendor;
   const urls = new Set(servers.map((server) => urlKey(server.url)));
-  const presets = (catalog?.servers ?? []).filter(
-    (preset) => preset.oauth_client?.vendor === vendor && urls.has(urlKey(preset.url)),
-  );
-  const scopesFor = (server: MCPServer) =>
-    presets.find((preset) => urlKey(preset.url) === urlKey(server.url))?.oauth_client?.scopes;
+  const presetsIn = (loaded: DiscoverMCPServersResponse | undefined) =>
+    (loaded?.servers ?? []).filter((preset) => preset.oauth_client?.vendor === vendor && urls.has(urlKey(preset.url)));
+  const presets = presetsIn(catalog);
   const callbackUrl = catalog?.oauth_callback_url;
 
   const attempted = failed.length > 0 ? failed : servers;
@@ -71,6 +69,14 @@ export const VendorClientDialog: React.FC<VendorClientDialogProps> = ({
   const handleSave = async (event: React.FormEvent) => {
     event.preventDefault();
     setIsSaving(true);
+    const loaded = catalog ?? (needsTenant ? (await loadCatalog()).data : undefined);
+    if (needsTenant && !loaded) {
+      setFailed(attempted);
+      setIsSaving(false);
+      return;
+    }
+    const scopesFor = (server: MCPServer) =>
+      presetsIn(loaded).find((preset) => urlKey(preset.url) === urlKey(server.url))?.oauth_client?.scopes;
     const client = { client_id: clientId, client_secret: clientSecret };
     const signIn = needsTenant ? { endpoints: microsoftEndpoints(tenantId), scopesFor } : null;
     const unsaved = await saveVendorClient(accessToken, attempted, client, signIn);
