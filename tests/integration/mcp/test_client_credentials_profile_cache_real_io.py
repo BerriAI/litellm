@@ -2,6 +2,7 @@ from functools import partial
 from pathlib import Path
 from secrets import token_urlsafe
 from typing import Final
+from urllib.parse import urlsplit
 
 import httpx2
 import pytest
@@ -9,6 +10,7 @@ from integration._support.oauth_server import oauth_server
 from integration._support.redis_process import owned_redis
 from integration._support.wire import Reply, Request, Wire, wire_server
 
+import litellm
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_cache import RedisCache
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
@@ -44,6 +46,7 @@ async def test_resolved_profiles_share_their_own_token_and_retry_only_the_reject
 ) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", token_urlsafe())
     with oauth_server() as issuer, owned_redis(tmp_path) as redis:
+        monkeypatch.setattr(litellm, "user_url_allowed_hosts", [urlsplit(issuer.issuer).netloc])
 
         def respond(request: Request) -> Reply:
             token: Final = request.headers["authorization"].removeprefix("Bearer ")

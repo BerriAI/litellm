@@ -31,6 +31,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     clientside_credential_keys,
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     is_clientside_credential,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    uses_claude_subscription,
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
@@ -864,6 +865,17 @@ def update_kwargs_with_deployment(
 
     from litellm.llms.github_copilot.app_auth import app_config
     from litellm.llms.github_copilot.per_user_auth import github_copilot_per_user_credential_name
+
+    if (
+        "litellm_credential_name" in kwargs
+        and kwargs["litellm_credential_name"] != credential_name
+        and uses_claude_subscription(deployment_params)
+    ):
+        raise litellm_exceptions.BadRequestError(
+            message="litellm_credential_name cannot be overridden on a Claude subscription deployment",
+            model=str(deployment_model_name),
+            llm_provider="anthropic",
+        )
 
     if (
         app_config(deployment_params) is not None

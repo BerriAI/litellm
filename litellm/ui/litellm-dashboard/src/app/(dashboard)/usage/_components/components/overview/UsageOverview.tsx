@@ -91,7 +91,6 @@ export default function UsageOverview({
         />
         {topAgents}
       </div>
-      {subscriptionCosts}
       <div
         className={
           topTeams
@@ -119,6 +118,7 @@ export default function UsageOverview({
         {providerBreakdown}
         {gatewayByEndpoint}
       </div>
+      {subscriptionCosts}
     </div>
   );
 }
