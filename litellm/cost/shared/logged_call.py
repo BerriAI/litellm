@@ -24,6 +24,7 @@ class LoggedCall:
     model_info_api_key: object
     model_call_details: Mapping[str, object] | None
     breakdown_total: float | None
+    prices_set_by_request: bool
     elapsed_ms: Callable[[], float]
     unreadable: Mapping[str, AttributeError]
 
@@ -98,6 +99,7 @@ def logged_call(litellm_logging_obj: LitellmLoggingObject | None) -> LoggedCall 
         model_info_api_key=getattr(litellm_logging_obj, "model_info_api_key", None),
         model_call_details=getattr(litellm_logging_obj, "model_call_details", None),
         breakdown_total=_readable_breakdown_total(litellm_logging_obj),
+        prices_set_by_request=getattr(litellm_logging_obj, "prices_set_by_request", False) is True,
         elapsed_ms=partial(_elapsed_ms, litellm_logging_obj),
         unreadable=_unreadable(litellm_logging_obj),
     )

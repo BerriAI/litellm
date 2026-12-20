@@ -510,10 +510,6 @@ def model_info_with_rates(model_info: Mapping[str, object], rates: Mapping[str, 
     return cast(ModelInfo, {**model_info, **rates})  # cast-ok: the rates override same-named ModelInfo fields
 
 
-def _logged_model_info(metadata: object) -> object:
-    return cast("Mapping[object, object]", metadata).get("model_info")  # cast-ok: read as logged, raises without get
-
-
 def deployment_model_info(
     call: LoggedCall | None,
     custom_pricing: bool | None,
@@ -533,8 +529,8 @@ def deployment_model_info(
         (
             cast(ModelInfo, model_info)  # cast-ok: the deployment row the router logged, read as it stands
             for metadata_key in ("metadata", "litellm_metadata")
-            if (metadata := litellm_params.get(metadata_key))
-            and (model_info := _logged_model_info(metadata)) is not None
+            if isinstance(metadata := litellm_params.get(metadata_key), Mapping)
+            and (model_info := metadata.get("model_info")) is not None
         ),
         None,
     )

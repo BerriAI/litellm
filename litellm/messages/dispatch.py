@@ -265,7 +265,11 @@ def _subscription_credentials(request: Mapping[str, object]) -> Mapping[str, obj
     from litellm.llms.claude_subscription import subscription_token, subscription_url, validate_anthropic_auth_type
     from litellm.utils import with_named_credential
 
-    params: Final = with_named_credential(request) if request.get("litellm_credential_name") else request
+    try:
+        params: Final = with_named_credential(request) if request.get("litellm_credential_name") else request
+    except BadRequestError:
+        # An unavailable named credential is left for the logged call to refuse, so the failure is recorded
+        return request
     mode: Final = params.get("anthropic_auth_type")
     if mode is None:
         return request
