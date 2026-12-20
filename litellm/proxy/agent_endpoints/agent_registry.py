@@ -460,6 +460,9 @@ def _resolved_agent_param_value(
     return _MISSING_AGENT_PARAM
 
 
+_RATE_LIMITS: Final = ("tpm_limit", "rpm_limit", "session_tpm_limit", "session_rpm_limit")
+
+
 def _patched_access_group_ids(agent: PatchAgentRequest) -> Mapping[str, object]:
     if "access_group_ids" not in agent:
         return MappingProxyType({})
@@ -860,14 +863,23 @@ class AgentRegistry:
         agent: PatchAgentRequest,
         prisma_client: PrismaClient,
         updated_by: str,
+        validate: Callable[[AgentResponse], None] | None = None,
     ) -> AgentResponse:
         async with prisma_client.db.tx() as tx:
-            written, bindings = await self.patch_agent_in_transaction(agent_id, agent, tx, updated_by)
+            written, bindings = await self.patch_agent_in_transaction(
+                agent_id, agent, tx, updated_by, validate=validate
+            )
         await Saved(agent_id, written, bindings).publish(prisma_client, self)
         return written
 
     async def patch_agent_in_transaction(
-        self, agent_id: str, agent: PatchAgentRequest, tx: "PrismaTransaction", updated_by: str
+        self,
+        agent_id: str,
+        agent: PatchAgentRequest,
+        tx: "PrismaTransaction",
+        updated_by: str,
+        *,
+        validate: Callable[[AgentResponse], None] | None = None,
     ) -> tuple[AgentResponse, BindingKeys]:
         database: Final = TransactionDatabase(tx)
         existing_record: Final = await tx.litellm_agentstable.find_unique(
@@ -875,6 +887,9 @@ class AgentRegistry:
         )
         if existing_record is None:
             raise Exception(f"Agent with ID {agent_id} not found")
+        previous: Final = AgentResponse.model_validate(existing_record.model_dump())
+        if validate:
+            validate(previous)
         try:
             existing_agent: Final[Mapping[str, object]] = dict(existing_record)
 
@@ -882,6 +897,7 @@ class AgentRegistry:
             update_data: Final[dict[str, object]] = {
                 **_patched_access_group_ids(agent),
                 **_patched_kill_switch(agent, existing_agent.get("kill_switch")),
+                **{name: agent.get(name) for name in _RATE_LIMITS if name in agent},
             }
             if augment_agent.get("agent_name"):
                 update_data["agent_name"] = augment_agent.get("agent_name")
@@ -896,14 +912,6 @@ class AgentRegistry:
             if augment_agent.get("agent_card_params"):
                 update_data["agent_card_params"] = safe_dumps(augment_agent.get("agent_card_params"))
 
-            for rate_field in (
-                "tpm_limit",
-                "rpm_limit",
-                "session_tpm_limit",
-                "session_rpm_limit",
-            ):
-                if rate_field in agent:
-                    update_data[rate_field] = agent.get(rate_field)
             if "static_headers" in agent:
                 headers_value: Final = agent.get("static_headers")
                 update_data["static_headers"] = safe_dumps(dict(headers_value) if headers_value is not None else {})
@@ -914,7 +922,6 @@ class AgentRegistry:
             if permission_write is not None:
                 update_data["object_permission"] = permission_write
             # Patch agent in DB
-            previous: Final = AgentResponse.model_validate(existing_record.model_dump())
             patched_agent: Final = await tx.litellm_agentstable.update(
                 where={"agent_id": agent_id},
                 data={
@@ -943,14 +950,23 @@ class AgentRegistry:
         agent: AgentConfig,
         prisma_client: PrismaClient,
         updated_by: str,
+        validate: Callable[[AgentResponse], None] | None = None,
     ) -> AgentResponse:
         async with prisma_client.db.tx() as tx:
-            written, bindings = await self.update_agent_in_transaction(agent_id, agent, tx, updated_by)
+            written, bindings = await self.update_agent_in_transaction(
+                agent_id, agent, tx, updated_by, validate=validate
+            )
         await Saved(agent_id, written, bindings).publish(prisma_client, self)
         return written
 
     async def update_agent_in_transaction(
-        self, agent_id: str, agent: AgentConfig, tx: "PrismaTransaction", updated_by: str
+        self,
+        agent_id: str,
+        agent: AgentConfig,
+        tx: "PrismaTransaction",
+        updated_by: str,
+        *,
+        validate: Callable[[AgentResponse], None] | None = None,
     ) -> tuple[AgentResponse, BindingKeys]:
         if "agent_card_params" not in agent:
             return await self.patch_agent_in_transaction(
@@ -958,6 +974,7 @@ class AgentRegistry:
                 agent=PatchAgentRequest(**agent),
                 tx=tx,
                 updated_by=updated_by,
+                validate=validate,
             )
         # A PUT fully replaces litellm_params from the request body, so the
         # existing row is read up front to restore any sensitive key the
@@ -967,6 +984,9 @@ class AgentRegistry:
         existing_row: Final = await tx.litellm_agentstable.find_unique(
             where={"agent_id": agent_id}, include={"identity": True}
         )
+        previous: Final = AgentResponse.model_validate(existing_row.model_dump()) if existing_row else None
+        if validate and previous is not None:
+            validate(previous)
         try:
             agent_name: Final = agent.get("agent_name")
             existing_litellm_params: Final = parse_agent_litellm_params(
@@ -1024,7 +1044,6 @@ class AgentRegistry:
             if permission_write is not None:
                 update_data["object_permission"] = permission_write
 
-            previous: Final = AgentResponse.model_validate(existing_row.model_dump()) if existing_row else None
             # Update agent in DB
             updated_agent: Final = await tx.litellm_agentstable.update(
                 where={"agent_id": agent_id},
