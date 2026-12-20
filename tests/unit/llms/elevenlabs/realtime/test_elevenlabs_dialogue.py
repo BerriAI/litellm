@@ -347,7 +347,7 @@ async def test_unflushed_text_is_billed_on_disconnect_once_elevenlabs_speaks_or_
         _events(queued, logger, '{"audio":"AQI="}')
         await _send(queued, queued_backend, _append("Typed next"))
 
-    long_text: Final = ("Our long story begins in a small harbor ", "town where the boats leave at dawn. ")
+    long_text: Final = ("Our long story begins in a small ", "harbor town where the boats leave at dawn. ")
     buffered: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
     buffered_backend: Final = await buffered.open_backend("wss://example.test", {})
     async with buffered_backend:
@@ -373,31 +373,72 @@ async def test_unflushed_text_is_billed_on_disconnect_once_elevenlabs_speaks_or_
     assert first_only["response"]["usage"]["input_characters"] == len("First")
 
 
-async def test_an_elevenlabs_error_mid_turn_bills_unflushed_text_only_up_to_the_last_audio(logger: Logging) -> None:
+@pytest.mark.parametrize("tail", ("And so it is, and so it was. ", "Supercalifragilisticexpialidocious, extraordinarily. "))
+@pytest.mark.parametrize("end", ("hang-up", "error", "flush-then-error", "flush-then-hang-up"))
+async def test_a_cut_off_turn_bills_unflushed_text_only_through_where_elevenlabs_started_generating(
+    end: str, tail: str, logger: Logging
+) -> None:
     spoken: Final = "The tide keeps rolling in. The gulls keep circling the pier. "
-    unspoken: Final = "The boats come home at dusk. "
-
-    async def cut_off(end: str) -> int:
-        config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
-        backend: Final = await config.open_backend("wss://example.test", {})
-        async with backend:
-            await _send(config, backend, _append("Hello there. "))
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
+    backend: Final = await config.open_backend("wss://example.test", {})
+    async with backend:
+        await _send(config, backend, _append("Hello there. "))
+        await _send(config, backend, '{"type":"response.create"}')
+        _events(config, logger, '{"audio":"AQI=","is_final_audio_for_turn":true}')
+        await _send(config, backend, _append(spoken))
+        _events(config, logger, '{"audio":"AQI="}')
+        await _send(config, backend, _append(tail))
+        _events(config, logger, '{"audio":"AQI="}')
+        if end.startswith("flush"):
             await _send(config, backend, '{"type":"response.create"}')
-            _events(config, logger, '{"audio":"AQI=","is_final_audio_for_turn":true}')
-            await _send(config, backend, _append("The tide keeps rolling in. "))
-            _events(config, logger, '{"audio":"AQI="}')
-            await _send(config, backend, _append("The gulls keep circling the pier. "))
-            _events(config, logger, '{"audio":"AQI="}')
-            await _send(config, backend, _append(unspoken))
-            if end == "error":
-                events: Final = _events(config, logger, '{"error":"something_went_wrong","code":1011}')
-                return next(e for e in events if e["type"] == "response.done")["response"]["usage"]["input_characters"]
-        closed: Final = config.unbilled_response_on_session_close(MODEL)
-        assert closed is not None
-        return closed["response"]["usage"]["input_characters"]
+        if end.endswith("error"):
+            events: Final = _events(config, logger, '{"error":"something_went_wrong","code":1011}')
+            done: Final = next(e for e in events if e["type"] == "response.done")
+            assert done["response"]["usage"]["input_characters"] == len(spoken)
+            return
+    closed: Final = config.unbilled_response_on_session_close(MODEL)
+    assert closed is not None
+    flushed_in_full: Final = end == "flush-then-hang-up"
+    assert closed["response"]["usage"]["input_characters"] == len(spoken + tail if flushed_in_full else spoken)
 
-    assert await cut_off("error") == len(spoken)
-    assert await cut_off("hang-up") == len(spoken + unspoken)
+
+async def test_an_elevenlabs_error_bills_only_text_sent_before_the_last_audio(logger: Logging) -> None:
+    first: Final = "The tide keeps rolling in. The gulls keep circling the pier. "
+    later: Final = "Meanwhile the evening ferry crossed the bay carrying travelers back to the island. "
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
+    backend: Final = await config.open_backend("wss://example.test", {})
+    async with backend:
+        await _send(config, backend, _append(first))
+        _events(config, logger, '{"audio":"AQI="}')
+        await _send(config, backend, _append(later))
+        await _send(config, backend, '{"type":"response.create"}')
+        events: Final = _events(config, logger, '{"error":"something_went_wrong","code":1011}')
+    done: Final = next(e for e in events if e["type"] == "response.done")
+    assert done["response"]["usage"]["input_characters"] == len(first)
+
+
+async def test_elevenlabs_closing_the_socket_after_audio_bills_only_what_it_was_generating_at_the_last_audio(
+    logger: Logging,
+) -> None:
+    class ClosingUpstream(FakeUpstream):
+        async def recv(self, decode: bool | None = None) -> str | bytes:
+            raise ConnectionClosedError(rcvd=Close(1011, ""), sent=None)
+
+    first: Final = "The tide keeps rolling in. The gulls keep circling the pier. "
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(ClosingUpstream()))
+    backend: Final = await config.open_backend("wss://example.test", {})
+    async with backend:
+        await _send(config, backend, _append(first))
+        _events(config, logger, '{"audio":"AQI="}')
+        await _send(
+            config, backend, _append("Meanwhile the evening ferry crossed the bay carrying travelers back to the island. ")
+        )
+        assert "voices" in json.loads(await backend.recv())
+        with pytest.raises(ConnectionClosedError):
+            await backend.recv()
+    closed: Final = config.unbilled_response_on_session_close(MODEL)
+    assert closed is not None
+    assert closed["response"]["usage"]["input_characters"] == len(first)
 
 
 async def test_a_failed_write_does_not_count_as_synthesized_text() -> None:

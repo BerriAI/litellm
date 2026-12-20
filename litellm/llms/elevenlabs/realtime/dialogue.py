@@ -207,11 +207,12 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         self._response_id = f"resp_{uuid.uuid4().hex}"
         self._response_started = False
         self._characters = 0
-        self._unflushed_words = ""
+        self._generating_through = 0
+        self._words_since_generation = ""
         self._flushed: Final = deque[int]()
         self._new_turn = False
         self._received_audio = False
-        self._characters_at_last_audio = 0
+        self._generated_at_last_audio = 0
         self._billed_turn = False
         self._refusal: ElevenLabsException | None = None
         self._backend: ElevenLabsRealtimeBackend | None = None
@@ -399,12 +400,14 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
 
     def _reject(self, error: ElevenLabsException) -> None:
         self._closing = True
-        self._unflushed_words = ""
+        self._words_since_generation = ""
         if self._received_audio:
-            self._characters = self._flushed[0] if self._flushed else self._characters_at_last_audio
+            self._characters = self._generated_at_last_audio
+            self._generating_through = self._characters
             self._flushed.clear()
             return
         self._characters = 0
+        self._generating_through = 0
         self._flushed.clear()
         if not self._billed_turn and self._refusal is None:
             self._refusal = error
@@ -426,7 +429,8 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
             if self._characters:
                 self._flushed.append(self._characters)
                 self._characters = 0
-                self._unflushed_words = ""
+                self._generating_through = 0
+                self._words_since_generation = ""
             return
         inputs: Final = json_object(message).get("inputs")
         if isinstance(inputs, list):
@@ -435,7 +439,13 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
                 text for part in inputs if isinstance(part, dict) and isinstance(text := part.get("text"), str)
             )
             self._characters += len(typed)
-            self._unflushed_words = _word_outline(self._unflushed_words + typed)
+            self._words_since_generation = _word_outline(self._words_since_generation + typed)
+            if _starts_generation(self._characters - self._generating_through, self._words_since_generation):
+                self._start_generation()
+
+    def _start_generation(self) -> None:
+        self._generating_through = self._characters
+        self._words_since_generation = ""
 
     def session_refusal(self) -> Exception | None:
         return self._refusal
@@ -506,15 +516,13 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         }
 
     def unbilled_response_on_session_close(self, model: str) -> OpenAIRealtimeDoneEvent | None:
-        speaking_unflushed: Final = (self._received_audio and not self._flushed) or _starts_generation(
-            self._characters, self._unflushed_words
-        )
-        remaining: Final = sum(self._flushed) + (self._characters if speaking_unflushed else 0)
+        remaining: Final = sum(self._flushed) + self._generating_through
         if self._refusal is not None or not remaining:
             return None
         self._flushed.clear()
         self._characters = 0
-        self._unflushed_words = ""
+        self._generating_through = 0
+        self._words_since_generation = ""
         return self._done(remaining, "incomplete")
 
     def _finish_turn(
@@ -526,7 +534,8 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         characters: Final = sum(self._flushed) + self._characters if drain else self._flushed.popleft()
         if drain:
             self._characters = 0
-            self._unflushed_words = ""
+            self._generating_through = 0
+            self._words_since_generation = ""
             self._flushed.clear()
         audio_done: Final[OpenAIRealtimeResponseAudioDone] = {
             "type": "response.output_audio.done",
@@ -573,7 +582,9 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
             return (self._session(model, "session.updated"),)
         if message.audio:
             self._received_audio = True
-            self._characters_at_last_audio = self._characters
+            if not self._flushed and not self._generating_through:
+                self._start_generation()
+            self._generated_at_last_audio = self._flushed[0] if self._flushed else self._generating_through
             delta: Final[OpenAIRealtimeResponseDelta] = {
                 "type": "response.output_audio.delta",
                 "event_id": new_event_id(),
