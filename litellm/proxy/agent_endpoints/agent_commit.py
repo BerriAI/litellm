@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar
 
@@ -307,6 +307,12 @@ async def _save(
             assert_never(change)
 
 
+def _versioned(saved: Saved) -> Saved:
+    if not isinstance(saved.row, AgentResponse):
+        return saved
+    return replace(saved, row=saved.row.model_copy(update={"version": saved.version}))
+
+
 async def commit(client: PrismaClient, registry: AgentRegistry, change: AdminChange, actor: str) -> Saved | Refused:
     """Make an administrator's change, record the version it produced, and publish it to every cache."""
 
@@ -329,7 +335,7 @@ async def commit(client: PrismaClient, registry: AgentRegistry, change: AdminCha
     outcome: Final = await transaction(client, save) if raced else first
     if isinstance(outcome, Saved):
         await outcome.publish(client, registry)
-        return outcome
+        return _versioned(outcome)
     if raced and outcome.code == "stale_version":
         return Refused(
             "save_conflict", "This agent changed again. Reload and retry.", current_version=outcome.current_version

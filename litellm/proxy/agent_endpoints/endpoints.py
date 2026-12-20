@@ -12,6 +12,7 @@ import asyncio
 import os
 import uuid
 from collections.abc import Mapping, Sequence
+from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Final, NamedTuple, TypedDict
 
@@ -36,6 +37,7 @@ from litellm.proxy.a2a.agent_card import (
     normalize_protocol_version,
     point_agent_card_at_proxy,
 )
+from litellm.proxy.agent_endpoints.agent_commit import is_outage, with_decoded_json
 from litellm.proxy.agent_endpoints.agent_registry import (
     AgentIdWhere,
     AgentRegistry,
@@ -56,6 +58,7 @@ from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
     UnrestrictedAgentAccess,
     accessible_agents,
 )
+from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
 from litellm.proxy.agent_endpoints.identity import reject_legacy_identity
 from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore
 from litellm.proxy.agent_endpoints.kill_switch import (
@@ -74,6 +77,7 @@ from litellm.proxy.management_endpoints.common_daily_activity import get_daily_a
 from litellm.proxy.mcp_server.ui_session_utils import is_ui_session_credential
 from litellm.proxy.utils import PrismaClient, get_custom_url
 from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories.verification_token_repository import VerificationTokenRepository
 from litellm.types.agents import (
     AgentCard,
     AgentConfig,
@@ -144,23 +148,107 @@ def _build_merged_agent_card(
 router: Final = APIRouter()
 
 
-async def _attach_keys_to_agents(agents: Sequence[AgentResponse], prisma_client) -> None:
+def _agent_ids_with_aliases(agents: Sequence[AgentResponse]) -> tuple[str, ...]:
+    from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+
+    return tuple(chain.from_iterable(global_agent_registry.ids_for_agent(agent.agent_id) for agent in agents))
+
+
+def _with_public_flag(agent: AgentResponse) -> AgentResponse:
+    """A copy that says whether the agent is public, which a configured agent can be too."""
+    ids: Final = AGENT_REGISTRY.ids_for_agent(agent.agent_id)
+    is_public: Final = litellm.public_agent_groups is not None and not ids.isdisjoint(litellm.public_agent_groups)
+    params: Final = {**(agent.litellm_params or {}), "is_public": is_public}
+    return agent.model_copy(update={"litellm_params": params}, deep=True)
+
+
+def _managed_agent(row: Mapping[str, object]) -> AgentResponse | None:
+    from prisma.models import LiteLLM_ObjectPermissionTable
+
+    # Prisma's own model keeps the response shape that the A2A registry serves. It decodes JSON columns from text.
+    try:
+        decoded: Final = with_decoded_json(row)
+        stored: Final = decoded["object_permission"]
+        permission: Final = LiteLLM_ObjectPermissionTable.model_validate(stored).model_dump() if stored else None
+        return AgentResponse.model_validate({**decoded, "object_permission": permission})
+    except ValidationError:
+        verbose_proxy_logger.warning("Agent %s has a row that cannot be read", row["agent_id"])
+        return None
+
+
+_AGENT_ROWS: Final = """SELECT a.agent_id, a.version, a.agent_name, a.litellm_params, a.agent_card_params,
+                  a.static_headers, a.extra_headers, a.kill_switch, a.agent_access_groups, a.access_group_ids,
+                  a.object_permission_id, a.spend, a.identity_managed, a.enabled, a.execution_mode,
+                  a.tpm_limit, a.rpm_limit, a.session_tpm_limit, a.session_rpm_limit,
+                  a.created_at, a.created_by, a.updated_at, a.updated_by,
+                  to_jsonb(p) || jsonb_build_object(
+                    'mcp_tool_permissions', p.mcp_tool_permissions::text) AS object_permission,
+                  to_jsonb(i) || jsonb_build_object(
+                    'last_authenticated_at', i.last_authenticated_at AT TIME ZONE 'UTC') AS identity
+             FROM "LiteLLM_AgentsTable" a
+             LEFT JOIN "LiteLLM_ObjectPermissionTable" p ON p.object_permission_id=a.object_permission_id
+             LEFT JOIN "LiteLLM_AgentIdentity" i ON i.agent_id=a.agent_id
+            WHERE a.agent_id=ANY($1::text[])"""
+
+
+def _by_id(rows: Sequence[Mapping[str, object]]) -> Mapping[str, AgentResponse | None]:
+    return {str(row["agent_id"]): _managed_agent(row) for row in rows}
+
+
+async def _management_agents(client: PrismaClient, agent_ids: tuple[str, ...]) -> Mapping[str, AgentResponse | None]:
+    """Each agent the database has, with None for one that may exist but could not be read."""
+    # An editor sends the version back with their change, so a replica that lags behind would make it stale.
+    try:
+        return _by_id(await client.writer_db.query_raw(_AGENT_ROWS, list(agent_ids)))
+    except Exception as exc:
+        if client.db is client.writer_db or not is_outage(exc):
+            raise
+        # A replica may not have an agent yet, so one it lacks is not known to be deleted.
+        replica: Final = _by_id(await client.db.query_raw(_AGENT_ROWS, list(agent_ids)))
+        return {**dict.fromkeys(agent_ids), **replica}
+
+
+async def _current_agents(
+    visible: Sequence[AgentResponse], prisma_client: PrismaClient | None
+) -> tuple[AgentResponse, ...]:
+    """``visible`` as the database has it now, without agents deleted since this worker last looked."""
+    if prisma_client is None or not visible:
+        return tuple(map(_with_public_flag, visible))
+    stored: Final = await _management_agents(prisma_client, _agent_ids_with_aliases(visible))
+    agents: Final = tuple(
+        _with_public_flag(stored.get(cached.agent_id) or cached)
+        for cached in visible
+        if cached.agent_id in stored or cached.agent_name not in AGENT_REGISTRY.db_agent_names
+    )
+    for agent in agents:
+        matched_spends = tuple(
+            alias.spend or 0
+            for alias in map(stored.get, AGENT_REGISTRY.ids_for_agent(agent.agent_id))
+            if alias is not None
+        )
+        if matched_spends:
+            agent.spend = sum(matched_spends)
+    await _attach_keys_to_agents(agents, prisma_client)
+    return agents
+
+
+async def _attach_keys_to_agents(agents: Sequence[AgentResponse], prisma_client: PrismaClient) -> None:
     """Attach each agent's virtual keys, derived from the key table's agent_id
     foreign key. Mirrors how spend is joined into the agent response so the UI
     never has to cross-reference a full key dump client-side. Only non-secret
     fields are exposed (alias, masked key_name, hashed token)."""
     from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 
-    agent_ids: Final = tuple(
-        alias_id for agent in agents for alias_id in global_agent_registry.ids_for_agent(agent.agent_id)
-    )
+    agent_ids: Final = _agent_ids_with_aliases(agents)
     if not agent_ids:
         return
-    key_rows: Final = await prisma_client.db.litellm_verificationtoken.find_many(
+    key_rows: Final = await VerificationTokenRepository(prisma_client).table.find_many(
         where={"agent_id": {"in": agent_ids}},
     )
     keys_by_agent: Final[dict[str, list[AgentKeySummary]]] = {}
     for row in key_rows:
+        if row.agent_id is None:
+            continue
         keys_by_agent.setdefault(row.agent_id, []).append(
             AgentKeySummary(
                 token=row.token,
@@ -463,42 +551,17 @@ async def get_agents(
     """
     await check_feature_access_for_user(user_api_key_dict, "agents")
 
-    from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+    from litellm.proxy.proxy_server import prisma_client
 
     try:
-        returned_agents: Sequence[AgentResponse] = await accessible_agents(user_api_key_dict)
-
-        # Fetch current spend from DB for all returned agents
-        from litellm.proxy.proxy_server import prisma_client
-
-        if prisma_client is not None:
-            agent_ids: Final = tuple(
-                alias_id
-                for agent in returned_agents
-                for alias_id in global_agent_registry.ids_for_agent(agent.agent_id)
-            )
-            if agent_ids:
-                db_agents: Final = await agents_table(prisma_client).find_many(
-                    where={"agent_id": {"in": agent_ids}},
-                )
-                spend_map: Final = {a.agent_id: a.spend for a in db_agents}
-                for agent in returned_agents:
-                    matched_spends = tuple(
-                        spend_map[alias_id]
-                        for alias_id in global_agent_registry.ids_for_agent(agent.agent_id)
-                        if alias_id in spend_map
-                    )
-                    if matched_spends:
-                        agent.spend = sum(matched_spends)
-                await _attach_keys_to_agents(returned_agents, prisma_client)
-
-        # add is_public field to each agent - we do it this way, to allow setting config agents as public
-        for agent in returned_agents:
-            if agent.litellm_params is None:
-                agent.litellm_params = {}
-            agent.litellm_params["is_public"] = litellm.public_agent_groups is not None and not (
-                global_agent_registry.ids_for_agent(agent.agent_id).isdisjoint(litellm.public_agent_groups)
-            )
+        listing_auth: Final = (
+            user_api_key_dict.model_copy(update=MappingProxyType({"requires_fresh_policy": True}))
+            if is_ui_session_credential(user_api_key_dict) and change_requests_enabled()
+            else user_api_key_dict
+        )
+        returned_agents: Sequence[AgentResponse] = await _current_agents(
+            await accessible_agents(listing_auth), prisma_client
+        )
 
         if health_check:
             agents_with_url: Final = [agent for agent in returned_agents if (agent.agent_card_params or {}).get("url")]
@@ -821,28 +884,11 @@ async def get_agent_by_id(
         raise HTTPException(status_code=500, detail="Prisma client not initialized")
 
     try:
-        agent = AGENT_REGISTRY.get_agent_by_id(agent_id=agent_id)
-        if agent is None:
-            agent_row: Final = await agents_table(prisma_client).find_unique(
-                where={"agent_id": agent_id},
-                include={"object_permission": True, "identity": True},
-            )
-            if agent_row is not None:
-                agent_dict: Final = agent_row.model_dump()
-                if agent_row.object_permission is not None:
-                    try:
-                        agent_dict["object_permission"] = agent_row.object_permission.model_dump()
-                    except Exception:
-                        agent_dict["object_permission"] = agent_row.object_permission.dict()
-                agent = AgentResponse(**agent_dict)
-        else:
-            # Agent found in memory — refresh spend from DB
-            db_row: Final = await agents_table(prisma_client).find_unique(where={"agent_id": agent_id})
-            if db_row is not None:
-                agent.spend = db_row.spend
-
-        if agent is None:
+        stored: Final = await _management_agents(prisma_client, (agent_id,))
+        found: Final = stored.get(agent_id) or AGENT_REGISTRY.get_agent_by_id(agent_id=agent_id)
+        if found is None or (agent_id not in stored and found.agent_name in AGENT_REGISTRY.db_agent_names):
             raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found")
+        agent = _with_public_flag(found)
 
         await _attach_keys_to_agents([agent], prisma_client)
 
