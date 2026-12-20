@@ -283,13 +283,24 @@ def test_bad_key_on_the_long_version_model_is_refused_before_any_route(gateway: 
     control_marker: Final = uuid.uuid4().hex
     with wire_server(respond) as wire, gateway.scenario() as scenario:
         short_model: Final = _deployment(scenario, wire)
-        model: Final = _deployment(scenario, wire, model=f"bedrock/{LONG_VERSION_GPT}")
-        short_refusal: Final = timed(lambda: _chat(gateway, short_model, uuid.uuid4().hex, key=BAD_KEY))
-        assert short_refusal.value.status_code == 401, short_refusal.value.text
-        long_refusal: Final = timed(lambda: _chat(gateway, model, marker, key=BAD_KEY))
-        refused: Final = long_refusal.value
-        assert refused.status_code == 401, refused.text
-        assert_within_factor_of_control(long_refusal.seconds, control=short_refusal.seconds, factor=10)
+        long_models: Final = [
+            _deployment(scenario, wire, model=f"bedrock/openai.gpt-{digit * 30000}") for digit in "123"
+        ]
+        model: Final = long_models[0]
+        short_refusals: Final = [
+            timed(lambda: _chat(gateway, short_model, uuid.uuid4().hex, key=BAD_KEY)) for _ in long_models
+        ]
+        assert [refusal.value.status_code for refusal in short_refusals] == [401, 401, 401]
+        long_refusals: Final = [
+            timed(lambda name=name: _chat(gateway, name, marker, key=BAD_KEY)) for name in long_models
+        ]
+        assert [refusal.value.status_code for refusal in long_refusals] == [401, 401, 401]
+        refused: Final = long_refusals[0].value
+        assert_within_factor_of_control(
+            min(refusal.seconds for refusal in long_refusals),
+            control=min(refusal.seconds for refusal in short_refusals),
+            factor=10,
+        )
         assert "Authentication Error" in _error_message(refused), refused.text
         control: Final = _chat(gateway, model, control_marker)
         control_id: Final = string_value(_payload(control)["id"])
