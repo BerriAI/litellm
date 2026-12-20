@@ -668,7 +668,8 @@ class TestLoggingWorker:
             worker.enqueue(record_loop())
 
         async def settle_other_tasks() -> None:
-            await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}), return_exceptions=True)
+            others: Final = asyncio.all_tasks() - {asyncio.current_task()}
+            await asyncio.wait_for(asyncio.gather(*others, return_exceptions=True), timeout=5)
 
         async def flush_and_stop() -> None:
             await worker.flush()
@@ -681,7 +682,7 @@ class TestLoggingWorker:
             first_loop.run_until_complete(log_and_flush())
             second_loop.run_until_complete(log_without_starting_a_worker())
             gc.collect()
-            first_loop.run_until_complete(asyncio.wait_for(settle_other_tasks(), timeout=5))
+            first_loop.run_until_complete(settle_other_tasks())
             second_loop.run_until_complete(asyncio.wait_for(flush_and_stop(), timeout=5))
         finally:
             first_loop.close()
@@ -709,14 +710,15 @@ class TestLoggingWorker:
             worker._ensure_queue()
 
         async def settle_other_tasks() -> None:
-            await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}), return_exceptions=True)
+            others: Final = asyncio.all_tasks() - {asyncio.current_task()}
+            await asyncio.wait_for(asyncio.gather(*others, return_exceptions=True), timeout=5)
 
         first_loop: Final = asyncio.new_event_loop()
         second_loop: Final = asyncio.new_event_loop()
         try:
             first_loop.run_until_complete(stop_before_the_queue_is_cleared())
             second_loop.run_until_complete(log_on_another_loop())
-            first_loop.run_until_complete(asyncio.wait_for(settle_other_tasks(), timeout=5))
+            first_loop.run_until_complete(settle_other_tasks())
         finally:
             first_loop.close()
             second_loop.close()
