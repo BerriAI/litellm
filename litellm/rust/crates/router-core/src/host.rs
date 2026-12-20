@@ -139,6 +139,7 @@ pub struct RouterRequest {
     pub fallbacks: Option<Option<Fallbacks>>,
     pub context_window_fallbacks: Option<Option<Fallbacks>>,
     pub content_policy_fallbacks: Option<Option<Fallbacks>>,
+    pub provider_prefixed: BTreeMap<String, String>,
     /// A per-request `max_fallbacks`, which replaces the router's.
     pub max_fallbacks: Option<u32>,
     /// A per-request `cooldown_time`: the call's own params carry it, so it cools a failed
