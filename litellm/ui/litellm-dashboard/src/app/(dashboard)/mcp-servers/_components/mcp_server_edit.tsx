@@ -776,13 +776,17 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
       const remote = changedKeys({ ...(retry?.source ?? mcpServer) }, { ...latest }).filter((k) => k !== "status");
       const older = retry && Date.parse(latest.updated_at) < Date.parse(retry.server.updated_at);
       const current = retry && (!remote.length || older) ? retry.server : latest;
-      const refresh = { opened: retry?.expected ?? mcpServer, latest: current };
-      const payload = changesToSend(built.payload, retry?.form ?? before, editable, refresh);
-      const reauthorize = identity(current) !== identity(refresh.opened);
+      const opened = retry?.expected ?? mcpServer;
+      const delta = (latest: MCPServer) =>
+        changesToSend(built.payload, retry?.form ?? before, editable, { opened, latest });
+      const payload = delta(current);
+      const reauthorize = identity(current) !== identity(opened);
       const conflict = t("mcpServers.serverEdit.toasts.conflict");
       if (payload === "conflict" || (oauthTokenResponse?.access_token && reauthorize)) return toast.error(conflict);
-      const expected = { ...refresh.opened, ...payload };
-      if (payload?.mcp_info) expected.mcp_info = built.payload.mcp_info;
+      const local = current === opened ? payload : delta(opened);
+      const expected = { ...opened, ...(local !== "conflict" && local) };
+      if (expected.tool_name_to_display_name === null) expected.tool_name_to_display_name = {};
+      if (expected.tool_name_to_description === null) expected.tool_name_to_description = {};
       const updated = payload === null ? current : await updateMCPServer(accessToken, payload);
 
       // Persist the token staged via "Authorize & Fetch" (mirrors the create flow's
@@ -816,7 +820,8 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
             setToken(mcpServer.server_id, browserHeldToken, userID);
           }
         } catch (error: unknown) {
-          if (payload !== null) setRetry({ form: built.payload, server: updated, source: latest, expected });
+          const attempt = { form: built.payload, server: updated, source: latest, expected };
+          if (payload !== null) setRetry(attempt);
           const message = error instanceof Error ? error.message : "";
           toast.fromError(
             message

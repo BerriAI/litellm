@@ -99,6 +99,9 @@ vi.mock("./mcp_tool_configuration", () => ({
       >
         Set tool overrides
       </button>
+      <button type="button" onClick={() => onToolNameToDescriptionChange({})}>
+        Clear tool descriptions
+      </button>
       <button
         type="button"
         onClick={() => {
@@ -1569,6 +1572,52 @@ describe("MCPServerEdit (OAuth token persistence on save)", () => {
     expect(networking.storeMCPOAuthUserCredential).toHaveBeenCalledTimes(2);
     const update = vi.mocked(networking.updateMCPServer).mock.calls[1][1];
     expect(update).toMatchObject({ allowed_tools: [], mcp_info: { tool_allowlist_enforced: true } });
+    expect(update).not.toHaveProperty("rpm");
+  });
+
+  it("preserves an absent enforcement flag after a description save and permits disabling all tools on retry", async () => {
+    mockOauth.tokenResponse = { access_token: "obo-tok", expires_in: 3600, token_type: "Bearer" };
+    const info = { server_name: "OAuthServer" };
+    const server = { ...interactiveOAuthServer, rpm: 10, allowed_tools: [], mcp_info: info };
+    const saved = { ...server, description: "new text", mcp_info: { ...info, description: "new text" } };
+    vi.mocked(networking.updateMCPServer)
+      .mockResolvedValueOnce(saved)
+      .mockResolvedValueOnce({ ...saved, mcp_info: { ...saved.mcp_info, tool_allowlist_enforced: true } });
+    vi.mocked(networking.storeMCPOAuthUserCredential).mockRejectedValueOnce(new Error("write failed"));
+    const props = { accessToken: "access-token", userID: "user-1", onCancel: vi.fn(), onSuccess: vi.fn() };
+    render(<MCPServerEdit {...props} mcpServer={server} availableAccessGroups={[]} />);
+    fireEvent.change(screen.getByDisplayValue(server.description), { target: { value: "new text" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(expect.stringContaining("write failed")));
+    fireEvent.click(screen.getByRole("button", { name: "Disable all tools" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(props.onSuccess).toHaveBeenCalledTimes(1));
+    expect(networking.storeMCPOAuthUserCredential).toHaveBeenCalledTimes(2);
+    const update = vi.mocked(networking.updateMCPServer).mock.calls[1][1];
+    expect(update).toMatchObject({ allowed_tools: [], mcp_info: { tool_allowlist_enforced: true } });
+    expect(update).not.toHaveProperty("description");
+  });
+
+  it("allows restoring an override after the proxy normalizes a cleared map", async () => {
+    mockOauth.tokenResponse = { access_token: "obo-tok", expires_in: 3600, token_type: "Bearer" };
+    const server = { ...interactiveOAuthServer, tool_name_to_description: { read_user: "previous" } };
+    const saved = { ...server, tool_name_to_description: {} };
+    vi.mocked(networking.updateMCPServer)
+      .mockResolvedValueOnce(saved)
+      .mockResolvedValueOnce({ ...saved, tool_name_to_description: { read_user: "Reads users" } });
+    vi.mocked(networking.storeMCPOAuthUserCredential).mockRejectedValueOnce(new Error("write failed"));
+    const props = { accessToken: "access-token", userID: "user-1", onCancel: vi.fn(), onSuccess: vi.fn() };
+    render(<MCPServerEdit {...props} mcpServer={server} availableAccessGroups={[]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Clear tool descriptions" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(expect.stringContaining("write failed")));
+    fireEvent.click(screen.getByRole("button", { name: "Set tool overrides" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(props.onSuccess).toHaveBeenCalledTimes(1));
+    expect(networking.storeMCPOAuthUserCredential).toHaveBeenCalledTimes(2);
+    const update = vi.mocked(networking.updateMCPServer).mock.calls[1][1];
+    expect(vi.mocked(networking.updateMCPServer).mock.calls[0][1].tool_name_to_description).toBeNull();
+    expect(update.tool_name_to_description).toEqual({ read_user: "Reads users" });
     expect(update).not.toHaveProperty("rpm");
   });
 
