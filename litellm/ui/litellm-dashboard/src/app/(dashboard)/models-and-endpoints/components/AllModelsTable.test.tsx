@@ -349,14 +349,25 @@ describe("AllModelsTable", () => {
     );
     expect(screen.getByRole("cell", { name: "IN$0.000075/s" })).toBeInTheDocument();
 
+    const withZeroOutputRate = {
+      input_cost: "0.00",
+      output_cost: "0.00",
+      input_cost_per_second: 0.0001,
+      output_cost_per_second: 0,
+    };
+    rerender(<AllModelsTable {...baseProps} data={[makeModel(withZeroOutputRate)]} />);
+    expect(screen.getByRole("cell", { name: "IN$0.0001/sOUT$0.00/s" })).toBeInTheDocument();
+  });
+
+  it("renders only the output per-second rate when it is the one billed", () => {
     const pricedBothWays = {
       input_cost: "0.00",
       output_cost: "0.00",
       input_cost_per_second: 0.0001,
-      output_cost_per_second: 0.4,
+      output_cost_per_second: 0.0001,
     };
-    rerender(<AllModelsTable {...baseProps} data={[makeModel(pricedBothWays)]} />);
-    expect(screen.getByRole("cell", { name: "IN$0.0001/sOUT$0.40/s" })).toBeInTheDocument();
+    render(<AllModelsTable {...baseProps} data={[makeModel(pricedBothWays)]} />);
+    expect(screen.getByRole("cell", { name: "OUT$0.0001/s" })).toBeInTheDocument();
   });
 
   it("collapses extra access groups behind a +N more badge", async () => {

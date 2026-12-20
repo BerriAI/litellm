@@ -3,6 +3,7 @@
 import "@testing-library/jest-dom/vitest";
 import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
 import {
+  billedInputPerSecond,
   copyToClipboard,
   formatNumberWithCommas,
   formatPerSecondCost,
@@ -172,6 +173,22 @@ describe("dataUtils", () => {
     it("should round a larger rate to six decimals", () => {
       expect(formatPerSecondCost(0.141942857)).toBe("$0.141943/s");
       expect(formatPerSecondCost(0)).toBe("$0.00/s");
+    });
+  });
+
+  describe("billedInputPerSecond", () => {
+    it("should return the input rate when no output rate above zero is billed in its place", () => {
+      expect(billedInputPerSecond(0.000075, undefined)).toBe(0.000075);
+      expect(billedInputPerSecond(0.00003083, 0)).toBe(0.00003083);
+    });
+
+    it("should return null when a positive output rate is billed in its place", () => {
+      expect(billedInputPerSecond(0.0001, 0.0001)).toBeNull();
+      expect(billedInputPerSecond(0, 0.0000277778)).toBeNull();
+    });
+
+    it("should return null when the model has no input rate", () => {
+      expect(billedInputPerSecond(undefined, undefined)).toBeNull();
     });
   });
 

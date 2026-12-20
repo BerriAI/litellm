@@ -2,7 +2,7 @@ import { useTranslation } from "react-i18next";
 
 import { ModelData, ModelInfo } from "@/components/model_dashboard/types";
 import { Badge } from "@/components/ui/badge";
-import { formatPerSecondCost } from "@/utils/dataUtils";
+import { billedInputPerSecond, formatPerSecondCost } from "@/utils/dataUtils";
 
 type PricingFields = Pick<
   ModelData,
@@ -27,8 +27,8 @@ function PricingSource({ overrides }: { overrides: string[] | undefined }) {
 
 export function ModelPricingSummary({ model }: { model: PricingFields }) {
   const { t } = useTranslation();
-  const inputPerSecond = model.input_cost_per_second;
   const perSecond = model.output_cost_per_second;
+  const inputPerSecond = billedInputPerSecond(model.input_cost_per_second, perSecond);
   const hasPerSecond = inputPerSecond != null || perSecond != null;
   const showInput = model.input_cost != null && (!hasPerSecond || Number(model.input_cost) > 0);
   const showOutput = model.output_cost != null && (!hasPerSecond || Number(model.output_cost) > 0);

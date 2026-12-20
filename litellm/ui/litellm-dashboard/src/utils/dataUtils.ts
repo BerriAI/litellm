@@ -62,6 +62,9 @@ export const getSpendString = (value: number | null | undefined, decimals: numbe
   return `$${formatNumberWithCommas(value, decimals, false, false)}`;
 };
 
+export const billedInputPerSecond = (inputPerSecond?: number | null, outputPerSecond?: number | null): number | null =>
+  (outputPerSecond ?? 0) > 0 ? null : inputPerSecond ?? null;
+
 const PER_SECOND_SIGNIFICANT_DIGITS = 4;
 const PER_SECOND_MIN_PRECISION = 6;
 

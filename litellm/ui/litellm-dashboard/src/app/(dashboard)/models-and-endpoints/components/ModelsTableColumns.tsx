@@ -15,7 +15,7 @@ import { Button } from "@/components/ui/button";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Switch } from "@/components/ui/switch";
 import { getDisplayModelName } from "@/components/view_model/model_name_display";
-import { copyToClipboard, formatPerSecondCost } from "@/utils/dataUtils";
+import { copyToClipboard, billedInputPerSecond, formatPerSecondCost } from "@/utils/dataUtils";
 import i18n from "@/i18n/i18n";
 
 export const MODEL_ID_COLUMN_ID = "model_info_id";
@@ -254,12 +254,8 @@ function CostRow({ label, value }: { label: string; value: string }) {
 
 function CostsCell({ model }: { model: ModelData }) {
   const { t } = useTranslation();
-  const {
-    input_cost: inputCost,
-    output_cost: outputCost,
-    input_cost_per_second: inputPerSecond,
-    output_cost_per_second: outputPerSecond,
-  } = model;
+  const { input_cost: inputCost, output_cost: outputCost, output_cost_per_second: outputPerSecond } = model;
+  const inputPerSecond = billedInputPerSecond(model.input_cost_per_second, outputPerSecond);
   const hasPerSecond = inputPerSecond != null || outputPerSecond != null;
   const showInput = inputCost != null && (!hasPerSecond || Number(inputCost) > 0);
   const showOutput = outputCost != null && (!hasPerSecond || Number(outputCost) > 0);
