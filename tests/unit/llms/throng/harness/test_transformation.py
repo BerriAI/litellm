@@ -8,6 +8,7 @@ from litellm import Harness, agent_capabilities, sandbox
 from litellm.harness.context import SessionContext
 from litellm.harness.endpoint import ModelEndpoint
 from litellm.harness.errors import CapabilityUnsupported
+from litellm.harness.sandbox.local import filtered_environ
 from litellm.harness.types import Text
 from litellm.llms.base_llm.harness.transformation import HarnessTurnError
 from litellm.llms.throng.harness.transformation import ThrongHarnessConfig
@@ -48,8 +49,6 @@ def test_routing_and_stdin(ctx: SessionContext):
     prompt = "--yes\n$(echo unsafe)"
     request = config.transform_turn_request(ctx, setup, "/private", prompt, None)
     assert request.stdin == prompt
-    assert setup.env["XDG_CONFIG_HOME"] == "/private/config"
-    assert setup.env["XDG_DATA_HOME"] == "/private/share"
     assert prompt not in " ".join(request.argv)
     assert ctx.endpoint.token not in " ".join(request.argv)
     assert request.argv[-2:] == ("-p", "-")
@@ -57,6 +56,25 @@ def test_routing_and_stdin(ctx: SessionContext):
     assert "--resume" not in request.argv
     followup = config.transform_turn_request(ctx, setup, "/private", prompt, "session-1")
     assert followup.argv[followup.argv.index("--resume") + 1] == "session-1"
+
+
+def test_preserves_host_home_for_secret_file_protection(ctx: SessionContext):
+    config = ThrongHarnessConfig()
+    setup = config.transform_session_setup(ctx, "/private")
+    request = config.transform_turn_request(ctx, setup, "/private", "Plan", None)
+    host_home = {
+        "HOME": "/host/home",
+        "XDG_CONFIG_HOME": "/host/config",
+        "XDG_DATA_HOME": "/host/share",
+    }
+    child_env = filtered_environ(
+        {**host_home, "THRONG_CONFIG": "/host/throng.toml", "THRONG_HOME": "/host/throng"},
+        request.env,
+    )
+
+    assert {key: child_env[key] for key in host_home} == host_home
+    assert child_env["THRONG_CONFIG"] == "/private/config.toml"
+    assert child_env["THRONG_HOME"] == "/private/data"
 
 
 def test_only_completed_result_is_emitted(ctx: SessionContext):
