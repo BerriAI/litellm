@@ -669,9 +669,9 @@ async def test_transcription_sessions_without_a_resolvable_model_answer_400_inst
         assert response.json() == {
             "error": {
                 "message": (
-                    "model is required. Set model, input_audio_transcription.model, or "
-                    "audio.input.transcription.model. The request named no model and this API key "
-                    "cannot use the default 'gpt-realtime-whisper'."
+                    "model is required. Set model, input_audio_transcription.model, or audio.input.transcription.model "
+                    "at the top level of the request body. No model was read from this request, and the default "
+                    "'gpt-realtime-whisper' is not available to this API key or its team."
                 ),
                 "type": "invalid_request_error",
                 "param": "model",
