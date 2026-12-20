@@ -257,18 +257,6 @@ def _positionals_as_keywords(
     return (), {**legacy.bind_partial(*args).arguments, **kwargs}
 
 
-def _with_available_credential(
-    request: Mapping[str, object], with_named_credential: Callable[[Mapping[str, object]], Mapping[str, object]]
-) -> Mapping[str, object]:
-    """A named credential that is unavailable is left for the logged call to refuse, so the failure is recorded."""
-    if not request.get("litellm_credential_name"):
-        return request
-    try:
-        return with_named_credential(request)
-    except BadRequestError:
-        return request
-
-
 def _subscription_credentials(request: Mapping[str, object]) -> Mapping[str, object]:
     if not request.get("litellm_credential_name") and request.get("anthropic_auth_type") is None:
         return request
@@ -277,7 +265,11 @@ def _subscription_credentials(request: Mapping[str, object]) -> Mapping[str, obj
     from litellm.llms.claude_subscription import subscription_token, subscription_url, validate_anthropic_auth_type
     from litellm.utils import with_named_credential
 
-    params: Final = _with_available_credential(request, with_named_credential)
+    try:
+        params: Final = with_named_credential(request) if request.get("litellm_credential_name") else request
+    except BadRequestError:
+        # An unavailable named credential is left for the logged call to refuse, so the failure is recorded
+        return request
     mode: Final = params.get("anthropic_auth_type")
     if mode is None:
         return request

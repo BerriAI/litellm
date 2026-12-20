@@ -682,9 +682,10 @@ class _FailureRecorder(CustomLogger):
 
 
 @pytest.mark.usefixtures("saved_subscriptions")
+@pytest.mark.parametrize("auth_type", [{}, {"anthropic_auth_type": "claude_subscription"}])
 @pytest.mark.asyncio
 async def test_native_messages_reports_an_unavailable_saved_credential_to_failure_callbacks(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, auth_type: dict[str, str]
 ) -> None:
     recorder: Final = _FailureRecorder()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
@@ -693,11 +694,14 @@ async def test_native_messages_reports_an_unavailable_saved_credential_to_failur
             model=f"anthropic/{MODEL}",
             litellm_credential_name="unavailable",
             max_tokens=16,
+            **auth_type,
             messages=[{"role": "user", "content": "ping"}],
         )
     assert not transport.calls
     await asyncio.wait_for(recorder.failed.wait(), timeout=10)
-    assert recorder.call_types == ["anthropic_messages"], "the refused /v1/messages call never reached failure callbacks"
+    assert recorder.call_types == ["anthropic_messages"], (
+        "the refused /v1/messages call never reached failure callbacks"
+    )
 
 
 @pytest.mark.usefixtures("saved_subscriptions")
