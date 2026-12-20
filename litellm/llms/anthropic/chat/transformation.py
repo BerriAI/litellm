@@ -554,10 +554,11 @@ _TOOL_TYPE_PREFIXES_ANTHROPIC_EXPRESSES: Final = (
 
 
 _ANTHROPIC_COMPUTER_TOOL_TYPE: Final = re.compile(r"computer_\d{8}")
+_OPENAI_WEB_SEARCH_TOOL_TYPE: Final = re.compile(r"web_search(?:_preview)?(?:_\d{4}_\d{2}_\d{2})?")
 
 
 def _anthropic_expresses_tool_type(tool_type: str) -> bool:
-    return (
+    return _OPENAI_WEB_SEARCH_TOOL_TYPE.fullmatch(tool_type) is None and (
         tool_type in _TOOL_TYPES_ANTHROPIC_EXPRESSES
         or tool_type.startswith(_TOOL_TYPE_PREFIXES_ANTHROPIC_EXPRESSES)
         or _ANTHROPIC_COMPUTER_TOOL_TYPE.fullmatch(tool_type) is not None

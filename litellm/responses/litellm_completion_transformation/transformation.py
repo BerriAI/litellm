@@ -198,6 +198,7 @@ from .claude_hosted_tools import (
     claude_code_execution_step_code,
     claude_code_step_message,
     claude_computer_member_call_message,
+    claude_container_named,
     claude_tool_calls_to_replay,
     claude_tools_for_openai_hosted_tools,
     first_unrunnable_computer_call,
@@ -1590,16 +1591,25 @@ def _code_execution_call_awaiting_result(tool_call: object) -> OutputCodeInterpr
     )
 
 
+def _computer_use_tool_type(model: str, base_model: object) -> str | None:
+    return AnthropicModelInfo.computer_use_tool_type(model) or (
+        AnthropicModelInfo.computer_use_tool_type(base_model) if isinstance(base_model, str) else None
+    )
+
+
 def _claude_container_to_reuse(
-    tools: object, input_items: object, model: str, custom_llm_provider: str | None
+    tools: object, input_items: object, model: str, custom_llm_provider: str | None, drop_params: bool
 ) -> str | None:
     containers_named: Final = tuple(
         message_field(tool, "container")
         for tool in parts_of(tools)
         if message_field(tool, "type") == "code_interpreter"
     )
-    if not containers_named:
+    if not containers_named or not provider_builds_anthropic_request(model, custom_llm_provider):
         return None
+    claude_containers_named: Final = tuple(
+        claude_container_named(container, drop_params) for container in containers_named
+    )
     replayed_container_ids: Final = tuple(
         message_field(item, "container_id")
         for item in parts_of(input_items)
@@ -1609,14 +1619,12 @@ def _claude_container_to_reuse(
     container_id: Final = next(
         (
             container
-            for container in (*containers_named, *reversed(replayed_container_ids))
+            for container in (*claude_containers_named, *reversed(replayed_container_ids))
             if isinstance(container, str) and container
         ),
         None,
     )
-    if container_id is None or not provider_builds_anthropic_request(model, custom_llm_provider):
-        return None
-    return ResponsesAPIRequestUtils.decode_container_id_to_original(container_id)
+    return None if container_id is None else ResponsesAPIRequestUtils.decode_container_id_to_original(container_id)
 
 
 def _code_execution_calls_awaiting_result(
@@ -1833,7 +1841,7 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _with_claude_equivalents_of_hosted_tools(
-        tools: ResponseTools, model: str, custom_llm_provider: str | None, drop_params: object
+        tools: ResponseTools, model: str, custom_llm_provider: str | None, drop_params: object, base_model: object
     ) -> ResponseTools:
         if not any(tool.get("type") in _OPENAI_HOSTED_TOOL_TYPES_CLAUDE_RUNS for tool in tools or ()):
             return tools
@@ -1842,7 +1850,7 @@ class LiteLLMCompletionResponsesConfig:
         return claude_tools_for_openai_hosted_tools(
             tools or (),
             drops_unsupported_params(drop_params),
-            AnthropicModelInfo.computer_use_tool_type(model) if requests_openai_computer_use(tools) else None,
+            _computer_use_tool_type(model, base_model) if requests_openai_computer_use(tools) else None,
         )
 
     @staticmethod
@@ -1960,6 +1968,7 @@ class LiteLLMCompletionResponsesConfig:
         """
         Transform a Responses API request into a Chat Completion request
         """
+        request_kwargs: Final = _STR_KEY_DICT_ADAPTER.validate_python({**kwargs, "drop_params": drop_params})
         request_tools: Final = LiteLLMCompletionResponsesConfig._with_claude_equivalents_of_hosted_tools(
             LiteLLMCompletionResponsesConfig._without_unsupported_tool_search(
                 LiteLLMCompletionResponsesConfig._without_malformed_tool_flags_when_dropping_params(
@@ -1971,6 +1980,7 @@ class LiteLLMCompletionResponsesConfig:
             model=model,
             custom_llm_provider=custom_llm_provider,
             drop_params=drop_params,
+            base_model=_routed_base_model(request_kwargs),
         )
         (
             converted_tools,
@@ -1999,7 +2009,6 @@ class LiteLLMCompletionResponsesConfig:
             api_base=kwargs.get("api_base"),
         )
 
-        request_kwargs: Final = _STR_KEY_DICT_ADAPTER.validate_python({**kwargs, "drop_params": drop_params})
         context_management: Final = responses_api_request.get("context_management")
         keeps_item_marks: Final = _target_keeps_item_marks(
             model,
@@ -2110,7 +2119,11 @@ class LiteLLMCompletionResponsesConfig:
             "reasoning_summary": reasoning.summary,
             "context_management": context_management,
             "container": _claude_container_to_reuse(
-                responses_api_request.get("tools"), request_input, model, custom_llm_provider
+                responses_api_request.get("tools"),
+                request_input,
+                model,
+                custom_llm_provider,
+                drops_unsupported_params(request_kwargs.get("drop_params")),
             ),
             # litellm specific params
             "custom_llm_provider": custom_llm_provider,

@@ -7800,7 +7800,7 @@ def test_eager_input_streaming_not_set_on_computer_use_tool():
 @pytest.mark.parametrize(
     "tool",
     [
-        {"type": "web_search"},
+        {"type": "web_search_20250305"},
         {"type": "bash_20250124"},
         {"type": "computer_20251124", "function": {"name": "computer"}},
         {"type": "computer_20251124", "function": {"name": "computer", "parameters": {"display_width_px": 1024}}},
@@ -11712,6 +11712,8 @@ def test_plain_tool_calls_beside_a_toolset_replay_without_a_toolset_name(respx_m
         {"type": "code_interpreter", "container": {"type": "auto"}},
         {"type": "file_search", "vector_store_ids": ["vs_1"]},
         {"type": "image_generation"},
+        {"type": "web_search"},
+        {"type": "web_search_preview"},
     ],
     ids=lambda tool: tool["type"],
 )

@@ -346,6 +346,9 @@ def _heredoc_delimiter(text: str) -> str:
     return next(delimiter for delimiter in (f"EOF{'_' * n}" for n in itertools.count()) if delimiter not in lines)
 
 
+CLAUDE_CODE_EXECUTION_STDERR_MARK: Final = "STDERR: "
+
+
 def build_code_interpreter_log_outputs(
     content: object,
 ) -> list[OutputCodeInterpreterCallLog] | None:
@@ -370,7 +373,7 @@ def _claude_code_execution_logs(content: object) -> str:
         case _ClaudeFileEditError(error_code=error_code, error_message=error_message):
             return f"Error: {error_code}: {error_message}" if error_message else f"Error: {error_code}"
         case _ClaudeShellResult(stdout=stdout, stderr=stderr):
-            return f"{stdout or ''}{f'STDERR: {stderr}' if stderr else ''}"
+            return f"{stdout or ''}{f'{CLAUDE_CODE_EXECUTION_STDERR_MARK}{stderr}' if stderr else ''}"
 
 
 class CustomToolCallOutputItem(BaseLiteLLMOpenAIResponseObject):

@@ -1524,6 +1524,29 @@ def test_responses_computer_use_preview_runs_the_native_computer_tool_on_a_claud
     )
 
 
+@pytest.mark.parametrize("base_model_from", ["model_info", "base_model"])
+def test_responses_computer_use_preview_on_a_custom_named_deployment_follows_its_base_model(
+    respx_mock: respx.MockRouter, base_model_from: str
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message(_NATIVE_CTRL_CLICK_CALL)
+    )
+
+    litellm.responses(
+        model="anthropic/team-computer-agent",
+        input="Click the search box while holding ctrl.",
+        tools=[_COMPUTER_USE_PREVIEW],
+        api_key="mock_api_key",
+        **(
+            {"model_info": {"base_model": _NATIVE_COMPUTER_MODEL}}
+            if base_model_from == "model_info"
+            else {"base_model": _NATIVE_COMPUTER_MODEL}
+        ),
+    )
+
+    _assert_sends_the_native_computer_tool_the_cost_map_names(route)
+
+
 def test_streamed_native_computer_tool_use_is_one_computer_call_item(respx_mock: respx.MockRouter) -> None:
     route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
         return_value=_anthropic_tool_use_stream(_NATIVE_CTRL_CLICK_CALL)
@@ -1668,6 +1691,36 @@ def test_responses_code_interpreter_with_a_container_id_runs_in_that_claude_cont
     )
 
     assert json.loads(route.calls.last.request.content)["container"] == "container_abc"
+
+
+@pytest.mark.parametrize(
+    "openai_container_id",
+    ["cntr_6b2725openai", ResponsesAPIRequestUtils.build_container_id("openai", None, "cntr_6b2725openai")],
+    ids=["provider_id", "litellm_encoded_id"],
+)
+def test_responses_code_interpreter_naming_an_openai_container_answers_400_or_runs_in_a_new_claude_container(
+    respx_mock: respx.MockRouter, openai_container_id: str
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "ok"})
+    )
+    request: Final = {
+        "model": _MODEL,
+        "input": "List the files in your container.",
+        "tools": [{"type": "code_interpreter", "container": openai_container_id}],
+        "api_key": "mock_api_key",
+    }
+
+    with pytest.raises(litellm.BadRequestError) as rejected:
+        litellm.responses(**request)
+
+    assert rejected.value.status_code == 400
+    assert "OpenAI container" in str(rejected.value)
+    assert route.call_count == 0
+
+    litellm.responses(**request, drop_params=True)
+
+    assert "container" not in json.loads(route.calls.last.request.content)
 
 
 @pytest.mark.parametrize(
@@ -2520,6 +2573,51 @@ def test_a_client_resending_every_output_item_sends_claude_its_own_code_step_blo
     assert turn_2_sent[1]["content"][0] == _CODE_EXECUTION_USE
     assert turn_3_sent[1] == turn_2_sent[1]
     assert turn_3_sent[3]["content"][0] == _CODE_EXECUTION_RESULT
+
+
+def test_a_resent_claude_code_step_reaches_claude_with_its_stdout_and_stderr_apart(
+    respx_mock: respx.MockRouter,
+) -> None:
+    failed_result: Final = {
+        "type": "bash_code_execution_tool_result",
+        "tool_use_id": "srvtoolu_run",
+        "content": {
+            "type": "bash_code_execution_result",
+            "stdout": "partial\n",
+            "stderr": "ZeroDivisionError: division by zero\n",
+            "return_code": 1,
+            "content": [],
+        },
+    }
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            _anthropic_message(_CODE_EXECUTION_USE, failed_result, {"type": "text", "text": "It failed."}),
+            _anthropic_message({"type": "text", "text": "It divided by zero."}),
+        ]
+    )
+    asked: Final = {"role": "user", "content": "Run the script."}
+
+    first: Final = litellm.responses(model=_MODEL, input=[asked], tools=[_CODE_INTERPRETER], api_key="mock_api_key")
+    litellm.responses(
+        model=_MODEL,
+        input=[
+            asked,
+            *(item.model_dump(exclude_none=True) for item in first.output),
+            {"role": "user", "content": "Why did it fail?"},
+        ],
+        tools=[_CODE_INTERPRETER],
+        api_key="mock_api_key",
+    )
+
+    sent_messages: Final = json.loads(route.calls[1].request.content)["messages"]
+    sent_blocks: Final = tuple(
+        chain.from_iterable(message["content"] for message in sent_messages if isinstance(message["content"], list))
+    )
+    assert [
+        (block["content"]["stdout"], block["content"]["stderr"])
+        for block in sent_blocks
+        if block["type"] == "bash_code_execution_tool_result"
+    ] == [("partial\n", "ZeroDivisionError: division by zero\n")]
 
 
 def test_a_code_interpreter_call_claude_never_ran_reaches_it_as_text(respx_mock: respx.MockRouter) -> None:

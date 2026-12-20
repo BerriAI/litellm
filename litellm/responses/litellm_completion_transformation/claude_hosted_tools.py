@@ -24,6 +24,7 @@ from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.responses.litellm_completion_transformation.custom_tools import serialize_tool_call_arguments
+from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
@@ -32,7 +33,11 @@ from litellm.types.llms.openai import (
     ChatCompletionToolCallChunk,
     ChatCompletionToolCallFunctionChunk,
 )
-from litellm.types.responses.main import OutputCodeInterpreterCall, claude_code_execution_code
+from litellm.types.responses.main import (
+    CLAUDE_CODE_EXECUTION_STDERR_MARK,
+    OutputCodeInterpreterCall,
+    claude_code_execution_code,
+)
 from litellm.types.utils import ChatCompletionMessageCustomToolCall, ChatCompletionMessageToolCall, Message
 
 CLAUDE_COMPUTER_TOOLSET_TYPE: Final = "computer_toolset_20260801"
@@ -52,6 +57,7 @@ SCROLL_PIXELS_PER_WHEEL_CLICK: Final = 100
 REPLAYED_WAIT_SECONDS: Final = 1
 
 _COMPUTER_CALL_ITEM_ID_PREFIX: Final = "cu_"
+OPENAI_CONTAINER_ID_PREFIX: Final = "cntr_"
 _DROP_PARAMS_HINT: Final = "set `litellm.drop_params=True` or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
 _CLICK_BUTTON_BY_MEMBER: Final[Mapping[str, Literal["left", "right", "wheel"]]] = MappingProxyType(
     {"left_click": "left", "right_click": "right", "middle_click": "wheel"}
@@ -153,6 +159,26 @@ def _claude_code_execution_tool(settings_claude_lacks: tuple[str, ...], drop_par
             named_settings,
         )
     return {"type": CLAUDE_CODE_EXECUTION_TOOL_TYPE, "name": "code_execution"}
+
+
+def claude_container_named(container: object, drop_params: bool) -> str | None:
+    if not isinstance(container, str) or not container:
+        return None
+    if not ResponsesAPIRequestUtils.decode_container_id_to_original(container).startswith(OPENAI_CONTAINER_ID_PREFIX):
+        return container
+    if not drop_params:
+        raise UnsupportedParamsError(
+            message=(
+                "The `code_interpreter` tool names an OpenAI container, and Claude cannot run code in it. "
+                f"To drop it and run in a new Claude container, {_DROP_PARAMS_HINT}"
+            ),
+            status_code=400,
+        )
+    verbose_logger.warning(
+        "Dropping the `code_interpreter` tool's OpenAI container (drop_params=True) because Claude cannot run code "
+        "in it."
+    )
+    return None
 
 
 def _container_settings_claude_lacks(container: object) -> tuple[str, ...]:
@@ -299,6 +325,9 @@ def claude_code_step_message(item: Mapping[str, object]) -> ChatCompletionRespon
         return None
     if not step.id.startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX):
         return None
+    stdout, _, stderr = "".join(output.logs for output in step.outputs or ()).partition(
+        CLAUDE_CODE_EXECUTION_STDERR_MARK
+    )
     server_tool_calls: Final = (
         [
             ChatCompletionAssistantToolCall(
@@ -319,8 +348,8 @@ def claude_code_step_message(item: Mapping[str, object]) -> ChatCompletionRespon
                 "tool_use_id": step.id,
                 "content": {
                     "type": "bash_code_execution_result",
-                    "stdout": "".join(output.logs for output in step.outputs or ()),
-                    "stderr": "",
+                    "stdout": stdout,
+                    "stderr": stderr,
                     "return_code": 0,
                     "content": [],
                 },
