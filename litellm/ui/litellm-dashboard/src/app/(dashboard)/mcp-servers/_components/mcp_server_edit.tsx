@@ -6,6 +6,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { SimpleTooltip } from "@/components/ui/tooltip";
 import { Info, TriangleAlert } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/shared/Alert";
+import { ApiError } from "@/lib/http/client";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { PasswordInput } from "@/components/shared/PasswordInput";
 import { Button } from "@/components/ui/button";
@@ -56,7 +57,6 @@ import { validateMCPServerUrl, validateMCPServerName, normalizeToolOverrideMap }
 import { AUTH_TYPES_REQUIRING_AUTH_VALUE } from "./createServerPayload";
 import { EditServerFormValues, buildEditServerPayload, editPayloadErrorMessage } from "./editServerPayload";
 import { changedKeys, changesToSend, withStoredFlags, type SavedEdit } from "./editServerChanges";
-import { EVERY_GROUP, type EditGroup } from "./mcpAccess";
 import { DUPLICATE_IDENTIFIER_MESSAGE_KEY, findDuplicateMcpServer, mcpSubmitErrorReason } from "./duplicateServerCheck";
 import { toast } from "@/lib/toast";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
@@ -95,7 +95,6 @@ import { codeSamples } from "@/i18n/untranslated/codeSamples";
 
 interface MCPServerEditProps {
   mcpServer: MCPServer;
-  editable?: ReadonlySet<EditGroup>;
   accessToken: string | null;
   userID?: string | null;
   onCancel: () => void;
@@ -116,7 +115,6 @@ const identity = (row: MCPServer) => {
 
 const ServerEditForm: React.FC<MCPServerEditProps> = ({
   mcpServer: latest,
-  editable = EVERY_GROUP,
   accessToken,
   userID,
   onCancel,
@@ -708,8 +706,23 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
     onCancel();
   };
 
+  const unconfirmed = React.useRef(false);
+  const pendingSave = React.useRef(false);
+  const [saving, setSaving] = useState(false);
   const submitForm = async () => {
-    if (isOAuthPending || logoPending) return;
+    if (isOAuthPending || logoPending || pendingSave.current) return;
+    if (unconfirmed.current) return toast.error(t("mcpServers.serverEdit.toasts.unconfirmed"));
+    pendingSave.current = true;
+    setSaving(true);
+    try {
+      await validateAndSave();
+    } finally {
+      pendingSave.current = false;
+      setSaving(false);
+    }
+  };
+
+  const validateAndSave = async () => {
     const isSameSession = captureProxySession();
     const isValid = await form.trigger(mountedPaths(registry) as string[]);
     if (!isValid) {
@@ -748,6 +761,7 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
       toast.fromError(t(DUPLICATE_IDENTIFIER_MESSAGE_KEY));
       return;
     }
+    let updating = false;
     try {
       const uiState = {
         dcrClient: dcrClientRef.current,
@@ -777,17 +791,21 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
       const older = retry && Date.parse(latest.updated_at) < Date.parse(retry.server.updated_at);
       const current = retry && (!remote.length || older) ? retry.server : latest;
       const opened = retry?.expected ?? mcpServer;
-      const delta = (latest: MCPServer) =>
-        changesToSend(built.payload, retry?.form ?? before, editable, { opened, latest });
+      const delta = (latest: MCPServer) => changesToSend(built.payload, retry?.form ?? before, { opened, latest });
       const payload = delta(current);
       const reauthorize = identity(current) !== identity(opened);
       const conflict = t("mcpServers.serverEdit.toasts.conflict");
       if (payload === "conflict" || (oauthTokenResponse?.access_token && reauthorize)) return toast.error(conflict);
       const local = current === opened ? payload : delta(opened);
       const expected = { ...opened, ...(local !== "conflict" && local) };
+      if (local && local !== "conflict" && "alias" in local) {
+        expected.alias = (expected.alias || expected.server_name)?.replaceAll(" ", "_");
+      }
       if (expected.tool_name_to_display_name === null) expected.tool_name_to_display_name = {};
       if (expected.tool_name_to_description === null) expected.tool_name_to_description = {};
+      updating = payload !== null;
       const updated = payload === null ? current : await updateMCPServer(accessToken, payload);
+      updating = false;
 
       // Persist the token staged via "Authorize & Fetch" (mirrors the create flow's
       // commit-on-submit): OBO writes the per-user token to the DB; legacy passthrough and the
@@ -837,6 +855,13 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
       setAppMayNotMatchUpstream(false);
       onSuccess(updated);
     } catch (error: any) {
+      if (
+        updating &&
+        !(error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408)
+      ) {
+        unconfirmed.current = true;
+        return toast.error(t("mcpServers.serverEdit.toasts.unconfirmed"));
+      }
       const reason = mcpSubmitErrorReason(error);
       toast.fromError(
         reason
@@ -847,7 +872,7 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
   };
 
   return (
-    <Tabs defaultValue="server">
+    <Tabs defaultValue="server" inert={saving} aria-busy={saving}>
       <TabsList variant="line" className="grid h-auto w-full grid-cols-2 rounded-none border-b p-0">
         <TabsTrigger value="server" className="rounded-none py-2">
           {t("mcpServers.serverEdit.tabs.server")}
@@ -1377,7 +1402,7 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
                   <Button variant="outline" onClick={handleCancel}>
                     {t("mcpServers.serverEdit.actions.cancel")}
                   </Button>
-                  <Button type="submit" disabled={isOAuthPending || logoPending}>
+                  <Button type="submit" disabled={saving || isOAuthPending || logoPending}>
                     {t("mcpServers.serverEdit.actions.save")}
                   </Button>
                 </div>
@@ -1394,7 +1419,7 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
               <Button variant="outline" onClick={handleCancel}>
                 {t("mcpServers.serverEdit.actions.cancel")}
               </Button>
-              <Button onClick={() => void submitForm()} disabled={isOAuthPending || logoPending}>
+              <Button onClick={() => void submitForm()} disabled={saving || isOAuthPending || logoPending}>
                 {t("mcpServers.serverEdit.actions.save")}
               </Button>
             </div>

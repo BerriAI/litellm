@@ -9,7 +9,6 @@ import MCPServerEdit from "./mcp_server_edit";
 import * as networking from "@/components/networking";
 import { MCPServer } from "@/components/mcp_tools/types";
 import { toast } from "@/lib/toast";
-import type { EditGroup } from "./mcpAccess";
 
 vi.mock("@/components/networking", () => ({
   updateMCPServer: vi.fn(),
@@ -69,10 +68,9 @@ const CREDS = {
   upstream_resource: "api://up",
 };
 
-const editor = (server: MCPServer, editable?: ReadonlySet<EditGroup>) => (
+const editor = (server: MCPServer) => (
   <MCPServerEdit
     mcpServer={server}
-    editable={editable}
     accessToken="access-token"
     userID="user-1"
     onCancel={vi.fn()}
@@ -81,7 +79,7 @@ const editor = (server: MCPServer, editable?: ReadonlySet<EditGroup>) => (
   />
 );
 
-const renderEditor = (server: MCPServer = BASE, editable?: ReadonlySet<EditGroup>) => render(editor(server, editable));
+const renderEditor = (server: MCPServer = BASE) => render(editor(server));
 
 const CASES: readonly (readonly [string, MCPServer])[] = [
   ["no authentication", BASE],
