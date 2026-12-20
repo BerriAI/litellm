@@ -158,16 +158,19 @@ def _configured_deployment_id(deployment: Mapping[str, object]) -> str | None:
     return deployment_id if isinstance(deployment_id, str) else None
 
 
-def _with_string_mode(seed: Mapping[str, Any]) -> Mapping[str, Any]:
-    mode: Final = seed.get("mode")
-    if mode is None or isinstance(mode, str):
-        return seed
+def _string_mode_override(seed: Mapping[str, object]) -> Mapping[str, str | None]:
+    configured: Final = seed.get("mode")
+    if configured is None or isinstance(configured, str):
+        return {}
     key: Final = seed.get("key")
-    catalog_entry: Final = (
-        as_str_mapping(GetModelCostMap.loaded_model_cost_map().get(key)) if isinstance(key, str) else None
-    )
-    catalog_mode: Final = catalog_entry.get("mode") if catalog_entry is not None else None
-    return {**seed, "mode": catalog_mode if isinstance(catalog_mode, str) else None}
+    if not isinstance(key, str):
+        return {"mode": None}
+    try:
+        resolved: Final = as_str_mapping(litellm.get_model_info(key))
+    except Exception:  # noqa: BLE001  # an unmapped model has no mode
+        return {"mode": None}
+    mode: Final = resolved.get("mode") if resolved is not None else None
+    return {"mode": mode if isinstance(mode, str) else None}
 
 
 def _widest_limit(model_infos: Sequence[Mapping[str, object]], field: str) -> int | None:
@@ -455,8 +458,10 @@ class HostModelInfo:
                 }
             case "group_seed":
                 entry: Final[object] = wire.from_wire(step["info"])
-                seed: Final = _with_string_mode(cast(dict[str, Any], entry))  # cast-ok: the first deployment's entry
-                group.info = ModelGroupInfo(**seed)  # rebind-ok: the merge's state, built from the first deployment
+                seed: Final = cast(dict[str, Any], entry)  # cast-ok: the first deployment's entry
+                group.info = ModelGroupInfo(  # rebind-ok: the merge's state, built from the first deployment
+                    **{**seed, **_string_mode_override(seed)}
+                )
                 return group.info.model_dump(mode="json", include=set(_GROUP_COMPARED_FIELDS))
             case "reasoning_intersect":
                 current: Final = cast("Sequence[str] | None", step["current"])  # cast-ok: plain JSON efforts

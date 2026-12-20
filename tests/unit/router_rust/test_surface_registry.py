@@ -544,10 +544,27 @@ def test_an_in_place_edit_of_a_deployments_rpm_reaches_the_cached_group_info() -
 
 
 @pytest.mark.parametrize("mode", [["chat"], {"a": 1}, 5, []], ids=["list", "dict", "int", "empty-list"])
-@pytest.mark.parametrize("model", ["openai/text-embedding-3-small", "openai/a-model-the-cost-map-lacks"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "openai/text-embedding-3-small",
+        "openai/a-model-the-cost-map-lacks",
+        "openai/ft:gpt-3.5-turbo:an-org::a-job",
+        "openai/an-embedding-model-register-model-adds",
+    ],
+)
 def test_a_deployment_whose_mode_is_not_a_string_reports_the_group_mode_of_one_without_a_mode(
     model: str, mode: object
 ) -> None:
+    litellm.register_model(
+        {
+            "openai/an-embedding-model-register-model-adds": {
+                "mode": "embedding",
+                "litellm_provider": "openai",
+                "input_cost_per_token": 0.000001,
+            }
+        }
+    )
     router: Final = Router(
         model_list=[
             {"model_name": "no-mode", "litellm_params": {"model": model, "api_key": "unused"}},
