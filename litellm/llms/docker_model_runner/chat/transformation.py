@@ -7,6 +7,8 @@ Docker Model Runner API Reference: https://docs.docker.com/ai/model-runner/api-r
 from collections.abc import Coroutine, Mapping
 from typing import Final, Literal, overload
 
+from pydantic import TypeAdapter
+
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     handle_messages_with_content_list_to_str_conversion,
 )
@@ -14,6 +16,9 @@ from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 
 from ...openai.chat.gpt_transformation import OpenAIGPTConfig
+
+_MESSAGE_OBJECT: Final = TypeAdapter(dict[str, object])
+_CONTENT_BLOCKS: Final = TypeAdapter(list[dict[str, object]])
 
 
 class DockerModelRunnerChatConfig(OpenAIGPTConfig):
@@ -28,21 +33,21 @@ class DockerModelRunnerChatConfig(OpenAIGPTConfig):
     @overload
     def _transform_messages(
         self,
-        messages: list[AllMessageValues],  # mutable-ok: signature dictated by OpenAIGPTConfig
+        messages: list[AllMessageValues],
         model: str,
         is_async: Literal[False] = False,
     ) -> list[AllMessageValues]: ...
 
     @staticmethod
     def _has_multimodal_content(message: AllMessageValues) -> bool:
-        message_content: Final = message.get("content")
+        message_data: Final = _MESSAGE_OBJECT.validate_python(message)
+        message_content: Final = message_data.get("content")
         if not message_content or not isinstance(message_content, list):
             return False
-        for c in message_content:
-            block_type = c.get("type")
-            if block_type is not None and block_type != "text":
+        for block in _CONTENT_BLOCKS.validate_python(message_content):
+            if (block_type := block.get("type")) is not None and block_type != "text":
                 return True
-            if block_type is None and isinstance(c, dict) and "text" not in c:
+            if block_type is None and "text" not in block:
                 return True
         return False
 
@@ -52,13 +57,9 @@ class DockerModelRunnerChatConfig(OpenAIGPTConfig):
         model: str,
         is_async: bool = False,
     ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:
-        text_only_messages: Final = [  # mutable-ok: API request payload
-            m for m in messages if not self._has_multimodal_content(m)
-        ]
+        text_only_messages: Final = [m for m in messages if not self._has_multimodal_content(m)]
         converted: Final = iter(handle_messages_with_content_list_to_str_conversion(text_only_messages))
-        transformed: Final = [  # mutable-ok: API request payload
-            m if self._has_multimodal_content(m) else next(converted) for m in messages
-        ]
+        transformed: Final = [m if self._has_multimodal_content(m) else next(converted) for m in messages]
 
         if is_async:
             return super()._transform_messages(messages=transformed, model=model, is_async=True)
@@ -87,19 +88,19 @@ class DockerModelRunnerChatConfig(OpenAIGPTConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: Mapping[str, object],
         model: str,
         messages: list[AllMessageValues],  # mutable-ok: signature dictated by OpenAIGPTConfig
-        optional_params: dict[str, object],
-        litellm_params: dict[str, object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
-        default_headers: Final = {  # mutable-ok: API request payload
+    ) -> dict[str, object]:  # mutable-ok: signature dictated by OpenAIGPTConfig
+        default_headers: Final = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key or 'dummy-key'}",
         }
-        return {**default_headers, **headers}  # mutable-ok: API request payload
+        return {**default_headers, **headers}
 
     def get_complete_url(
         self,

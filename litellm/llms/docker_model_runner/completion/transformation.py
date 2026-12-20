@@ -5,6 +5,7 @@ Docker Model Runner's `/engines/v1/completions` endpoint.
 Docker Model Runner API Reference: https://docs.docker.com/ai/model-runner/api-reference/
 """
 
+from collections.abc import Mapping
 from typing import Final
 
 from litellm.llms.openai.completion.transformation import OpenAITextCompletionConfig
@@ -16,39 +17,37 @@ from litellm.types.llms.openai import AllMessageValues, OpenAITextCompletionUser
 
 
 class DockerModelRunnerCompletionConfig(OpenAITextCompletionConfig):
-    def _get_openai_compatible_provider_info(self, api_base: str | None, api_key: str | None) -> tuple:
-        api_base = (  # rebind-ok: normalize the argument locally, mirrors hosted_vllm
+    def _get_openai_compatible_provider_info(
+        self, api_base: str | None, api_key: str | None
+    ) -> tuple[str | None, str | None]:
+        resolved_api_base: Final = (
             api_base or get_secret_str("DOCKER_MODEL_RUNNER_API_BASE") or "http://localhost:12434/engines/v1"
         )
         dynamic_api_key: Final = api_key or get_secret_str("DOCKER_MODEL_RUNNER_API_KEY") or "dummy-key"
-        return api_base, dynamic_api_key
+        return resolved_api_base, dynamic_api_key
 
     def get_complete_url(
         self,
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,  # mutable-ok: signature dictated by OpenAITextCompletionConfig
-        litellm_params: dict,  # mutable-ok: signature dictated by OpenAITextCompletionConfig
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
-        if not api_base:
-            api_base = (  # rebind-ok: normalize the argument locally, mirrors hosted_vllm
-                "http://localhost:12434/engines/v1"
-            )
-
-        return f"{api_base.rstrip('/')}/completions"
+        base_url: Final = api_base or "http://localhost:12434/engines/v1"
+        return f"{base_url.rstrip('/')}/completions"
 
     def transform_text_completion_request(
         self,
         model: str,
         messages: list[AllMessageValues]  # mutable-ok: signature dictated by OpenAITextCompletionConfig
         | list[OpenAITextCompletionUserMessage],
-        optional_params: dict,  # mutable-ok: signature dictated by OpenAITextCompletionConfig
-        headers: dict,  # mutable-ok: signature dictated by OpenAITextCompletionConfig
-    ) -> dict:  # mutable-ok: signature dictated by OpenAITextCompletionConfig
+        optional_params: dict[str, object],  # mutable-ok: signature dictated by OpenAITextCompletionConfig
+        headers: dict[str, object],  # mutable-ok: signature dictated by OpenAITextCompletionConfig
+    ) -> dict[str, object]:  # mutable-ok: provider transform contract returns a request payload
         prompt: Final = _transform_prompt(messages)
-        return {  # mutable-ok: API request payload
+        return {
             "model": model,
             "prompt": prompt,
             **optional_params,

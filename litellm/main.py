@@ -2144,7 +2144,7 @@ _PROVIDERS_LOGGING_FAILED_CALLS: Final = frozenset(
     {"deepseek", "together_ai", "heroku", "ragflow", "scaledown", "xai", "fireworks_ai", "gigachat", "databricks"}
 )
 _PROVIDERS_LOGGING_RESPONSES: Final = frozenset(
-    {"cometapi", "minimax", "hosted_vllm", "nadir", "edenai", "fal_ai", "openrouter"}
+    {"cometapi", "minimax", "hosted_vllm", "docker_model_runner", "nadir", "edenai", "fal_ai", "openrouter"}
 )
 
 
@@ -2209,45 +2209,8 @@ def _complete_with_provider_config(ctx: CompletionDispatchContext) -> _Completio
 
 
 def _complete_docker_model_runner(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
     api_base: Final = ctx.api_base or litellm.api_base or get_secret_str("DOCKER_MODEL_RUNNER_API_BASE")
-    api_key: Final = ctx.api_key
-    client: Final = ctx.client
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    provider_config: Final = ctx.provider_config
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    response: Final = base_llm_http_handler.completion(
-        model=model,
-        messages=messages,
-        api_base=api_base,
-        custom_llm_provider=custom_llm_provider,
-        model_response=model_response,
-        encoding=_get_encoding(),
-        logging_obj=logging,
-        optional_params=optional_params,
-        timeout=cast(float | httpx.Timeout, timeout),  # cast-ok: ctx.timeout keeps the pre-resolution union
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        acompletion=acompletion,
-        stream=stream,
-        api_key=api_key,
-        headers=headers,
-        client=client,
-        provider_config=provider_config,
-    )
-    logging.post_call(input=messages, api_key=api_key, original_response=response)
-
-    return response
+    return _complete_with_provider_config(replace(ctx, api_base=api_base))
 
 
 def _complete_ovhcloud(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
@@ -6336,29 +6299,14 @@ def embedding(
                 client=client,
                 aembedding=aembedding,
             )
-        elif custom_llm_provider == "hosted_vllm":
-            api_base = api_base or litellm.api_base or get_secret_str("HOSTED_VLLM_API_BASE")
+        elif custom_llm_provider in ("hosted_vllm", "docker_model_runner"):
+            provider_env_prefix: Final = custom_llm_provider.upper()
+            api_base = api_base or litellm.api_base or get_secret_str(f"{provider_env_prefix}_API_BASE")
 
             # set API KEY
             if api_key is None:
-                api_key = litellm.api_key or get_secret_str("HOSTED_VLLM_API_KEY")
+                api_key = litellm.api_key or get_secret_str(f"{provider_env_prefix}_API_KEY")
 
-            response = base_llm_http_handler.embedding(
-                model=model,
-                input=input,
-                custom_llm_provider=custom_llm_provider,
-                api_base=api_base,
-                api_key=api_key,
-                logging_obj=logging,
-                timeout=timeout,
-                model_response=EmbeddingResponse(),
-                optional_params=optional_params,
-                client=client,
-                aembedding=aembedding,
-                litellm_params=litellm_params_dict,
-                headers=headers or {},
-            )
-        elif custom_llm_provider == "docker_model_runner":
             response = base_llm_http_handler.embedding(
                 model=model,
                 input=input,

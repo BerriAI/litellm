@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from typing import Final
 
 import httpx
+from pydantic import TypeAdapter
 
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -28,6 +29,12 @@ from litellm.types.rerank import (
     RerankTokens,
 )
 
+_RESPONSE_OBJECT: Final[TypeAdapter[dict[str, object]]] = TypeAdapter(dict[str, object])
+_RESPONSE_ITEMS: Final[TypeAdapter[list[dict[str, object]]]] = TypeAdapter(list[dict[str, object]])
+_INTEGER: Final[TypeAdapter[int]] = TypeAdapter(int)
+_OPTIONAL_INTEGER: Final[TypeAdapter[int | None]] = TypeAdapter(int | None)
+_FLOAT: Final[TypeAdapter[float]] = TypeAdapter(float)
+
 
 class DockerModelRunnerRerankError(BaseLLMException):
     pass
@@ -36,8 +43,8 @@ class DockerModelRunnerRerankError(BaseLLMException):
 class DockerModelRunnerRerankConfig(BaseRerankConfig):
     def get_supported_cohere_rerank_params(
         self, model: str
-    ) -> list:  # mutable-ok: signature dictated by BaseRerankConfig
-        return [  # mutable-ok: supported-params list, mirrors hosted_vllm
+    ) -> list[str]:  # mutable-ok: signature dictated by BaseRerankConfig
+        return [
             "query",
             "documents",
             "top_n",
@@ -47,11 +54,11 @@ class DockerModelRunnerRerankConfig(BaseRerankConfig):
 
     def map_cohere_rerank_params(
         self,
-        non_default_params: dict | None,  # mutable-ok: signature dictated by BaseRerankConfig
+        non_default_params: Mapping[str, object] | None,
         model: str,
         drop_params: bool,
         query: str,
-        documents: list[str | dict],  # mutable-ok: signature dictated by BaseRerankConfig
+        documents: list[str | dict[str, object]],  # mutable-ok: signature dictated by BaseRerankConfig
         custom_llm_provider: str | None = None,
         top_n: int | None = None,
         rank_fields: list[str] | None = None,  # mutable-ok: signature dictated by BaseRerankConfig
@@ -59,7 +66,7 @@ class DockerModelRunnerRerankConfig(BaseRerankConfig):
         max_chunks_per_doc: int | None = None,
         max_tokens_per_doc: int | None = None,
         instruction: str | None = None,
-    ) -> dict:  # mutable-ok: signature dictated by BaseRerankConfig
+    ) -> dict[str, object]:  # mutable-ok: provider transform contract
         if max_chunks_per_doc is not None:
             raise ValueError("Docker Model Runner does not support max_chunks_per_doc")
 
@@ -70,79 +77,54 @@ class DockerModelRunnerRerankConfig(BaseRerankConfig):
             rank_fields=rank_fields,
             return_documents=return_documents,
         )
-
-        return dict(mapped_params)  # mutable-ok: API request payload
+        return dict(mapped_params)
 
     def validate_environment(
         self,
-        headers: dict,  # mutable-ok: signature dictated by BaseRerankConfig
+        headers: Mapping[str, object],
         model: str,
         api_key: str | None = None,
-        optional_params: dict | None = None,  # mutable-ok: signature dictated by BaseRerankConfig
+        optional_params: Mapping[str, object] | None = None,
         litellm_params: Mapping[str, object] | None = None,
-    ) -> dict:  # mutable-ok: signature dictated by BaseRerankConfig
-        if api_key is None:
-            api_key = (  # rebind-ok: normalize the argument locally, mirrors hosted_vllm
-                get_secret_str("DOCKER_MODEL_RUNNER_API_KEY") or "dummy-key"
-            )
-
-        default_headers: Final = {  # mutable-ok: API request payload
+    ) -> dict[str, object]:  # mutable-ok: provider transform contract
+        resolved_api_key: Final = api_key if api_key is not None else get_secret_str("DOCKER_MODEL_RUNNER_API_KEY")
+        default_headers: Final[dict[str, object]] = {  # mutable-ok: API request headers
             "Content-Type": "application/json",
             "accept": "application/json",
         }
-
-        if api_key and api_key != "dummy-key":
-            default_headers["Authorization"] = f"Bearer {api_key}"
-
+        if resolved_api_key and resolved_api_key != "dummy-key":
+            default_headers["Authorization"] = f"Bearer {resolved_api_key}"
         if "Authorization" in headers:
             default_headers["Authorization"] = headers["Authorization"]
-
-        return {**default_headers, **headers}  # mutable-ok: API request payload
+        return {**default_headers, **headers}
 
     def get_complete_url(
         self,
         api_base: str | None,
         model: str,
-        optional_params: dict | None = None,  # mutable-ok: signature dictated by BaseRerankConfig
+        optional_params: Mapping[str, object] | None = None,
     ) -> str:
-        if api_base is None:
-            api_base = (  # rebind-ok: normalize the argument locally, mirrors hosted_vllm
-                get_secret_str("DOCKER_MODEL_RUNNER_API_BASE") or "http://localhost:12434"
-            )
-
-        api_base = api_base.rstrip("/")  # rebind-ok: normalize the argument locally, mirrors hosted_vllm
-
-        # DMR serves rerank at /rerank or /engines/rerank; a /v1 suffix would be
-        # parsed as a backend name and rejected with "backend not found"
-        api_base = api_base.removesuffix("/v1")  # rebind-ok: normalize the argument locally, mirrors hosted_vllm
-
-        if api_base.endswith("/rerank"):
-            return api_base
-
-        return f"{api_base}/rerank"
+        base_url: Final = (
+            (api_base or get_secret_str("DOCKER_MODEL_RUNNER_API_BASE") or "http://localhost:12434")
+            .rstrip("/")
+            .removesuffix("/v1")
+        )
+        return base_url if base_url.endswith("/rerank") else f"{base_url}/rerank"
 
     def transform_rerank_request(
         self,
         model: str,
-        optional_rerank_params: dict,  # mutable-ok: signature dictated by BaseRerankConfig
-        headers: dict,  # mutable-ok: signature dictated by BaseRerankConfig
-        litellm_params: dict | None = None,  # mutable-ok: signature dictated by BaseRerankConfig
-    ) -> dict:  # mutable-ok: signature dictated by BaseRerankConfig
+        optional_rerank_params: dict[str, object],  # mutable-ok: signature dictated by BaseRerankConfig
+        headers: Mapping[str, object],
+        litellm_params: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:  # mutable-ok: provider transform contract
         if "query" not in optional_rerank_params:
             raise ValueError("query is required for Docker Model Runner rerank")
         if "documents" not in optional_rerank_params:
             raise ValueError("documents is required for Docker Model Runner rerank")
 
-        rerank_request: Final = RerankRequest(
-            model=model,
-            query=optional_rerank_params["query"],
-            documents=optional_rerank_params["documents"],
-            top_n=optional_rerank_params.get("top_n"),
-            rank_fields=optional_rerank_params.get("rank_fields"),
-            return_documents=optional_rerank_params.get("return_documents"),
-        )
-
-        return rerank_request.model_dump(exclude_none=True)
+        rerank_request: Final = RerankRequest.model_validate({"model": model, **optional_rerank_params})
+        return _RESPONSE_OBJECT.validate_python(rerank_request.model_dump(exclude_none=True))
 
     def transform_rerank_response(
         self,
@@ -151,52 +133,52 @@ class DockerModelRunnerRerankConfig(BaseRerankConfig):
         model_response: RerankResponse,
         logging_obj: LiteLLMLoggingObj,
         api_key: str | None = None,
-        request_data: dict | None = None,  # mutable-ok: signature dictated by BaseRerankConfig
-        optional_params: dict | None = None,  # mutable-ok: signature dictated by BaseRerankConfig
-        litellm_params: dict | None = None,  # mutable-ok: signature dictated by BaseRerankConfig
+        request_data: Mapping[str, object] | None = None,
+        optional_params: Mapping[str, object] | None = None,
+        litellm_params: Mapping[str, object] | None = None,
     ) -> RerankResponse:
         try:
-            raw_response_json: Final = raw_response.json()
+            raw_response_json: Final = _RESPONSE_OBJECT.validate_python(raw_response.json())
         except Exception as e:
             raise ValueError(
                 f"Error parsing response: {raw_response.text}, status_code={raw_response.status_code}"
             ) from e
-
         return self._transform_response(raw_response_json)
 
-    def _transform_response(self, response: dict) -> RerankResponse:  # mutable-ok: API response payload
-        usage_data: Final = response.get("usage", {})  # mutable-ok: API response payload
-        _billed_units: Final = RerankBilledUnits(total_tokens=usage_data.get("total_tokens", 0))
-        _tokens: Final = RerankTokens(input_tokens=usage_data.get("total_tokens", 0))
+    def _transform_response(self, response: Mapping[str, object]) -> RerankResponse:
+        usage_data: Final = _RESPONSE_OBJECT.validate_python(response.get("usage", {}))
+        total_tokens: Final = _OPTIONAL_INTEGER.validate_python(usage_data.get("total_tokens", 0))
+        _billed_units: Final = RerankBilledUnits(total_tokens=total_tokens)
+        _tokens: Final = RerankTokens(input_tokens=total_tokens)
         rerank_meta: Final = RerankResponseMeta(billed_units=_billed_units, tokens=_tokens)
 
-        _results: Final = response.get("results")
-        if _results is None:
+        raw_results: Final = response.get("results")
+        if raw_results is None:
             raise ValueError(f"No results found in the response={response}")
+        results: Final = _RESPONSE_ITEMS.validate_python(raw_results)
 
-        def _build_result(result: dict) -> RerankResponseResult:  # mutable-ok: API response payload
+        def _build_result(result: Mapping[str, object]) -> RerankResponseResult:
             if "index" not in result or "relevance_score" not in result:
                 raise ValueError(f"Missing required fields in the result={result}")
 
             document_data: Final = result.get("document")
-            document = None  # rebind-ok: pre-init so the no-document branch has it defined
-            if document_data:
-                document = RerankResponseDocument(text=str(document_data.get("text", "")))  # rebind-ok: see pre-init
-
-            rerank_result: Final = RerankResponseResult(
-                index=int(result["index"]),
-                relevance_score=float(result["relevance_score"]),
+            document: Final = (
+                RerankResponseDocument(text=str(_RESPONSE_OBJECT.validate_python(document_data).get("text", "")))
+                if document_data
+                else None
             )
-
-            if document:
+            rerank_result: Final = RerankResponseResult(
+                index=_INTEGER.validate_python(result["index"]),
+                relevance_score=_FLOAT.validate_python(result["relevance_score"]),
+            )
+            if document is not None:
                 rerank_result["document"] = document
-
             return rerank_result
 
-        rerank_results: Final = [_build_result(result) for result in _results]  # mutable-ok: API response payload
-
+        rerank_results: Final = [_build_result(result) for result in results]
+        response_id: Final = response.get("id")
         return RerankResponse(
-            id=response.get("id") or str(uuid.uuid4()),
+            id=str(response_id) if response_id else str(uuid.uuid4()),
             results=rerank_results,
             meta=rerank_meta,
         )
@@ -205,7 +187,7 @@ class DockerModelRunnerRerankConfig(BaseRerankConfig):
         self,
         error_message: str,
         status_code: int,
-        headers: dict | httpx.Headers,  # mutable-ok: signature dictated by BaseRerankConfig
+        headers: dict[str, object] | httpx.Headers,  # mutable-ok: signature dictated by BaseRerankConfig
     ) -> BaseLLMException:
         return DockerModelRunnerRerankError(
             message=error_message,
