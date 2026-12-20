@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { changesToSend } from "./editServerChanges";
+import { changesToSend, withStoredFlags } from "./editServerChanges";
 import type { EditServerPayload } from "./editServerPayload";
 import { EVERY_GROUP, type EditGroup } from "./mcpAccess";
 
@@ -27,6 +27,20 @@ describe("changesToSend", () => {
 
   it("sends the edited setting and the server it belongs to", () => {
     expect(changesToSend(edited({ rpm: 60 }), SAVED, EVERY_GROUP)).toEqual({ server_id: "srv", rpm: 60 });
+  });
+
+  it("clears a stored flag the sign-in type no longer uses, so it cannot come back with a later one", () => {
+    const built = edited({ rpm: 60, delegate_auth_to_upstream: false, oauth_passthrough: false });
+    const before = withStoredFlags({ ...built, rpm: 10 } as EditServerPayload, { delegate_auth_to_upstream: true });
+    const expected = { server_id: "srv", rpm: 60, delegate_auth_to_upstream: false };
+    expect(changesToSend(built, before, EVERY_GROUP)).toEqual(expected);
+  });
+
+  it("leaves the sign-in type out of a bridge change, so a stale tab cannot restore an old one", () => {
+    expect(changesToSend(edited({ dcr_bridge: true }), SAVED, EVERY_GROUP)).toEqual({
+      server_id: "srv",
+      dcr_bridge: true,
+    });
   });
 
   it("sends a setting cleared to null", () => {

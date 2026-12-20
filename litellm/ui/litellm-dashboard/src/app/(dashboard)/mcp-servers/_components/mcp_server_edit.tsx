@@ -55,7 +55,7 @@ import EnvVarsSection from "./EnvVarsSection";
 import { validateMCPServerUrl, validateMCPServerName, normalizeToolOverrideMap } from "./utils";
 import { AUTH_TYPES_REQUIRING_AUTH_VALUE } from "./createServerPayload";
 import { EditServerFormValues, buildEditServerPayload, editPayloadErrorMessage } from "./editServerPayload";
-import { changesToSend } from "./editServerChanges";
+import { changesToSend, withStoredFlags } from "./editServerChanges";
 import { EVERY_GROUP, type EditGroup } from "./mcpAccess";
 import { DUPLICATE_IDENTIFIER_MESSAGE_KEY, findDuplicateMcpServer, mcpSubmitErrorReason } from "./duplicateServerCheck";
 import { toast } from "@/lib/toast";
@@ -766,7 +766,8 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
       }
       // The saved environment is never shown, so typing one is an edit even when it is empty.
       const retypesEnv = Boolean(values.env_json?.trim() || values.stdio_config?.trim());
-      const before = retypesEnv ? { ...saved.payload, env: undefined } : saved.payload;
+      const stored = withStoredFlags(saved.payload, mcpServer);
+      const before = retypesEnv ? { ...stored, env: undefined } : stored;
       const payload = changesToSend(built.payload, before, editable);
 
       const updated = payload === null ? mcpServer : await updateMCPServer(accessToken, payload);

@@ -1,3 +1,5 @@
+import type { MCPServer } from "@/components/mcp_tools/types";
+
 import type { EditServerPayload } from "./editServerPayload";
 import { groupOfField, groupOfInfo, type EditGroup } from "./mcpAccess";
 
@@ -14,7 +16,6 @@ const SENT_TOGETHER: readonly (readonly [string, readonly string[]])[] = [
   ["transport", ["url", "spec_path", "command", "args"]],
   ["command", ["transport", "args"]],
   ["args", ["transport", "command"]],
-  ["dcr_bridge", ["auth_type"]],
 ];
 
 // The form clears these for a transport without sign-in, which a comparison of two payloads cannot see.
@@ -31,6 +32,17 @@ const CLEARED_BY_TRANSPORT: readonly string[] = [
   "subject_token_type",
   "token_exchange_profile",
 ];
+
+/** A payload leaves out a flag its sign-in type does not use, so the stored flags come from the server itself. */
+export const withStoredFlags = (
+  payload: EditServerPayload,
+  stored: Pick<MCPServer, "delegate_auth_to_upstream" | "oauth_passthrough" | "dcr_bridge">,
+): EditServerPayload => ({
+  ...payload,
+  delegate_auth_to_upstream: Boolean(stored.delegate_auth_to_upstream),
+  oauth_passthrough: Boolean(stored.oauth_passthrough),
+  dcr_bridge: Boolean(stored.dcr_bridge),
+});
 
 const changedKeys = (next: Readonly<Record<string, unknown>>, saved: Readonly<Record<string, unknown>>) =>
   [...new Set([...Object.keys(next), ...Object.keys(saved)])].filter(
