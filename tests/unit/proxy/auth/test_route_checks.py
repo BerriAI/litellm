@@ -4805,7 +4805,7 @@ def test_auto_router_session_read_grant_rejects_other_methods_paths_and_scopes(
     assert error.value.status_code == 403
 
 
-@pytest.mark.parametrize("route", ["/key/generate", "/key/update"])
+@pytest.mark.parametrize("route", ["/key/generate", "/key/update", "/key/delete"])
 def test_team_service_account_key_allowed_key_management_routes(route):
     """A service account key (user_id=None, team_id set, metadata.service_account_id)
     can reach key-management routes; team scoping is enforced in the handlers."""
@@ -4829,9 +4829,9 @@ def test_team_service_account_key_allowed_key_management_routes(route):
     assert result is None
 
 
-@pytest.mark.parametrize("route", ["/team/new", "/spend/logs/ui", "/key/delete", "/key/regenerate"])
-def test_team_service_account_key_rejected_outside_generate_and_update(route):
-    """The service account carve-out covers only /key/generate and /key/update; other
+@pytest.mark.parametrize("route", ["/team/new", "/spend/logs/ui", "/key/regenerate"])
+def test_team_service_account_key_rejected_outside_generate_update_and_delete(route):
+    """The service account carve-out covers only /key/generate, /key/update, and /key/delete; other
     key-management routes lack team scoping for a userless caller and stay denied."""
     valid_token = UserAPIKeyAuth(
         api_key="sk",

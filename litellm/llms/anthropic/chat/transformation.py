@@ -46,6 +46,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
     subscript,
 )
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     defs_unpacked,
     invalid_type_message,
@@ -3849,6 +3850,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             tool_name_reverse_map=tool_name_reverse_map,
             response_format_schema=response_format_schema,
         )
+        if litellm_params.get("anthropic_auth_type") == "claude_subscription":
+            set_hidden_param(model_response, "custom_llm_provider", "anthropic")
+            set_hidden_param(model_response, "anthropic_auth_type", "claude_subscription")
         return model_response
 
     @staticmethod
