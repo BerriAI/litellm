@@ -506,7 +506,6 @@ def test_eval_routes_reach_sdk_paths_with_bare_api_base(gateway: Gateway, spelli
 @pytest.mark.parametrize("spelling", ("model-param", "x-litellm-model"))
 @pytest.mark.parametrize("suffix", ("/v1", "/v1/"), ids=("v1", "v1-trailing-slash"))
 def test_eval_routes_reach_sdk_paths_with_v1_api_base(gateway: Gateway, suffix: str, spelling: str) -> None:
-    pytest.skip("BUG: an api_base ending in /v1 sends every eval request to /v1/v1/evals")
     _assert_eval_sdk_paths(gateway, suffix, spelling, _EVAL_ROUTES_WITHOUT_KNOWN_BUGS)
 
 
@@ -519,8 +518,7 @@ def test_every_eval_route_reaches_sdk_path_and_relays_upstream_body(
         "BUG: evals.runs.cancel returns only {id, object, status} "
         "instead of relaying the full upstream eval run (the route's response_model=CancelRunResponse strips it), "
         "evals.update returns 500, create and run create drop metadata, runs.list drops status, "
-        "run create and retrieve overwrite the run's model with the routing alias, "
-        "and an api_base ending in /v1 sends every eval request to /v1/v1/evals"
+        "run create and retrieve overwrite the run's model with the routing alias"
     )
     _assert_eval_sdk_paths(gateway, suffix, spelling, _EVERY_EVAL_ROUTE)
 

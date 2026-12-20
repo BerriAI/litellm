@@ -90,6 +90,15 @@ def test_get_complete_url_without_eval_id(config: OpenAIEvalsConfig):
     assert url == "https://api.openai.com/v1/evals"
 
 
+@pytest.mark.parametrize("api_base", ["https://api.openai.com/v1", "https://api.openai.com/v1/"])
+def test_get_complete_url_does_not_repeat_v1(config: OpenAIEvalsConfig, api_base: str):
+    url = config.get_complete_url(
+        api_base=api_base,
+        endpoint="evals",
+    )
+    assert url == "https://api.openai.com/v1/evals"
+
+
 def test_transform_create_eval_request(config: OpenAIEvalsConfig):
     """Test transformation of create eval request"""
     create_request = {
@@ -384,6 +393,17 @@ def test_transform_list_runs_request(config: OpenAIEvalsConfig):
 
     assert url == "https://api.openai.com/v1/evals/eval_123/runs"
     assert query_params == {"limit": 5, "after": "evalrun_1", "order": "asc"}
+
+
+def test_transform_list_runs_request_does_not_repeat_v1(config: OpenAIEvalsConfig):
+    url, _ = config.transform_list_runs_request(
+        eval_id="eval_123",
+        list_params={},
+        litellm_params=GenericLiteLLMParams(api_base="https://api.openai.com/v1"),
+        headers={},
+    )
+
+    assert url == "https://api.openai.com/v1/evals/eval_123/runs"
 
 
 def test_transform_list_runs_response(config: OpenAIEvalsConfig):
