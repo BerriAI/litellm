@@ -579,6 +579,7 @@ class LiteLLMRoutes(enum.Enum):
     agent_change_routes = (
         "/v1/change_requests",
         "/v1/change_requests/{id}",
+        "/v1/change_requests/{id}/decide",
         "/v1/change_requests/{id}/withdraw",
     )
 

@@ -1,10 +1,13 @@
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 from uuid import uuid4
 
+import httpx
+import psycopg
 import pytest
 import yaml
 from pydantic import JsonValue
@@ -13,6 +16,7 @@ from tests.integration._support.client import (
     JSON_OBJECT,
     Gateway,
     Scenario,
+    eventually,
     gateway_from_environment,
     list_value,
     object_value,
@@ -23,6 +27,11 @@ from tests.integration._support.process import OwnedState, graceful_stop_seconds
 
 pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
 _ROOT: Final = "/v1/change_requests"
+_WAITING: Final = """
+SELECT count(*) AS waiting FROM pg_stat_activity
+ WHERE datname=current_database() AND wait_event_type='Lock'
+   AND query LIKE %s AND cardinality(pg_blocking_pids(pid)) > 0
+"""
 
 
 @pytest.fixture(scope="module")
@@ -72,11 +81,21 @@ class Review:
         assert body["actions"] == ["withdraw"]
         return f"{_ROOT}/{string_value(body['id'])}"
 
+    def deploy(self, path: str) -> httpx.Response:
+        return self.proxy.request("POST", f"{path}/decide", {"deploy": True}, key=self.admin)
+
     def live(self) -> list[dict[str, JsonValue]]:
         return self.proxy.rows(
             """SELECT version, agent_card_params->>'description' AS description, rpm_limit
                FROM "LiteLLM_AgentsTable" WHERE agent_id=%s""",
             (self.agent,),
+        )
+
+    def wait_for_lock(self, table: str) -> None:
+        eventually(
+            lambda: self.proxy.rows(_WAITING, (f'%"{table}"%',)),
+            lambda rows: rows == [{"waiting": 1}],
+            seconds=2,
         )
 
 
@@ -169,6 +188,26 @@ def test_a_create_may_send_null_for_the_agent_it_does_not_have_yet(review: Revie
     assert (blank.status_code, blank.json()["detail"]["message"]) == (400, "Select an agent.")
 
 
+def test_deployment_cannot_replace_a_configured_agent(review: Review) -> None:
+    name: Final = "configuration-only"
+    listing: Final = review.proxy.request("GET", "/v1/agents", key=review.admin)
+    assert listing.status_code == 200
+    assert name in [object_value(agent)["agent_name"] for agent in list_value(listing.json())]
+    response: Final = review.proxy.request(
+        "POST",
+        _ROOT,
+        {"resource_type": "agent", "team_id": review.team, "change": {"agent_name": name}},
+        key=review.owner,
+    )
+    assert response.status_code == 201
+    path: Final = _ROOT + "/" + string_value(JSON_OBJECT.validate_json(response.content)["id"])
+    result: Final = review.deploy(path)
+    assert result.status_code == 409
+    assert result.json()["detail"]["code"] == "name_conflict"
+    assert review.proxy.request("GET", path, key=review.admin).json()["status"] == "proposed"
+    assert review.proxy.rows('SELECT agent_id FROM "LiteLLM_AgentsTable" WHERE agent_name=%s', (name,)) == []
+
+
 def test_management_reads_return_the_config_and_version_together(review: Review) -> None:
     path: Final = f"/v1/agents/{review.agent}"
 
@@ -217,6 +256,22 @@ def test_a_managed_agents_last_sign_in_keeps_its_time_zone(review: Review) -> No
     assert (identity["client_id"], identity["last_authenticated_at"]) == ("client", "2026-01-02T03:04:05.678000Z")
 
 
+def test_a_withdrawal_during_deployment_preparation_wins_without_a_live_write(review: Review) -> None:
+    proxy: Final = review.proxy
+    proposal: Final = review.propose(review.owner, "not deployed")
+    assert proxy.database_url
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with psycopg.connect(proxy.database_url) as lock:
+            lock.execute('SELECT 1 FROM "LiteLLM_TeamTable" WHERE team_id=%s FOR UPDATE', (review.team,))
+            decision: Final = pool.submit(review.deploy, proposal)
+            review.wait_for_lock("LiteLLM_TeamTable")
+            result: Final = proxy.request("POST", f"{proposal}/withdraw", key=review.owner)
+            assert result.status_code == 200 and result.json()["status"] == "withdrawn"
+        response: Final = decision.result(timeout=10)
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "already_decided"
+    assert review.live() == [{"version": 3, "description": "third", "rpm_limit": 500}]
+
+
 def _viewer(scenario: Scenario) -> str:
     return scenario.key(user_id=scenario.user(user_role="proxy_admin_viewer"))
 
@@ -255,6 +310,91 @@ def test_only_the_author_can_withdraw_a_proposal_and_only_once(review: Review) -
     assert withdraw(review.owner) == (200, "withdrawn")
     assert withdraw(review.owner) == (409, "already_decided")
     assert review.live() == [{"version": 3, "description": "third", "rpm_limit": 500}]
+
+
+def test_only_an_admin_decides_and_a_rejection_tells_the_author_why(review: Review) -> None:
+    proxy: Final = review.proxy
+    path: Final = review.propose(review.owner, "rewrite")
+    with proxy.scenario() as scenario:
+        for stranger in (review.peer, _viewer(scenario)):
+            denied = proxy.request("POST", f"{path}/decide", {"deploy": True}, key=stranger)
+            assert (denied.status_code, denied.json()) == (404, {"detail": "Not Found"})
+    own: Final = proxy.request("POST", f"{path}/decide", {"deploy": True}, key=review.owner)
+    assert (own.status_code, own.json()["detail"]["code"]) == (403, "wrong_actor")
+    rejected: Final = proxy.post(f"{path}/decide", {"deploy": False, "note": "Revise the title"}, key=review.admin)
+    assert rejected["status"] == "rejected"
+    seen: Final = JSON_OBJECT.validate_json(proxy.request("GET", path, key=review.owner).content)
+    assert seen["note"] == "Revise the title"
+    assert seen["suggested_change"] == {"agent_card_params": {"description": "rewrite"}}
+    assert proxy.request("POST", f"{path}/withdraw", {}, key=review.owner).status_code == 409
+    assert review.live() == [{"version": 3, "description": "third", "rpm_limit": 500}]
+
+
+@pytest.mark.parametrize("damage", ("proposal", "live agent"))
+@pytest.mark.parametrize("action", ("reject", "withdraw"))
+def test_a_proposal_that_can_no_longer_be_read_can_still_be_closed(review: Review, action: str, damage: str) -> None:
+    path: Final = review.propose(review.owner, "rewrite")
+    table, column, key, damaged = (
+        ("LiteLLM_AgentRevision", "config", "id", "v1:acr-gcm:unreadable")
+        if damage == "proposal"
+        else ("LiteLLM_AgentsTable", "litellm_params", "agent_id", "[1]")
+    )
+    write_rows(
+        f'UPDATE "{table}" SET {column}=%s WHERE {key}=%s',
+        (damaged, path.rpartition("/")[2] if damage == "proposal" else review.agent),
+        database_url=review.proxy.database_url,
+    )
+    shown: Final = JSON_OBJECT.validate_json(review.proxy.request("GET", path, key=review.admin).content)
+    assert (shown["status"], shown["diff"], shown["actions"]) == ("proposed", None, ["reject"])
+    assert review.deploy(path).json()["detail"]["code"] == "unreadable_version"
+    closed: Final = (
+        review.proxy.request("POST", f"{path}/decide", {"deploy": False, "note": "Unreadable"}, key=review.admin)
+        if action == "reject"
+        else review.proxy.request("POST", f"{path}/withdraw", {}, key=review.owner)
+    )
+    assert closed.status_code == 200, closed.text
+    assert closed.json()["status"] == {"reject": "rejected", "withdraw": "withdrawn"}[action]
+    assert review.marker not in closed.text
+
+
+def test_a_team_can_use_the_agent_it_created_as_soon_as_it_deploys(review: Review) -> None:
+    proxy: Final = review.proxy
+    granted: Final = proxy.request(
+        "POST", "/team/update", {"team_id": review.team, "object_permission": {"agents": [review.agent]}}
+    )
+    assert granted.status_code == 200, granted.text
+
+    def visible(_: int) -> tuple[str, frozenset[str]]:
+        """What one worker lists. Both requests share a connection, so the same worker answers them."""
+        with httpx.Client(base_url=proxy.client.base_url, timeout=proxy.client.timeout) as connection:
+            worker: Final = connection.get("/health/integration-database").headers["x-integration-worker-pid"]
+            listing: Final = connection.get("/v1/agents", headers={"Authorization": f"Bearer {review.owner}"})
+        assert listing.status_code == 200, listing.text
+        return worker, frozenset(string_value(object_value(item)["agent_id"]) for item in list_value(listing.json()))
+
+    def lists() -> frozenset[tuple[str, frozenset[str]]]:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            return frozenset(pool.map(visible, range(16)))
+
+    def every_worker_lists(*agents: str) -> Callable[[frozenset[tuple[str, frozenset[str]]]], bool]:
+        return lambda seen: len(seen) == proxy.workers and {found for _, found in seen} == {frozenset(agents)}
+
+    # Every worker has to hold the team's old permission in memory before the deployment.
+    eventually(lists, every_worker_lists(review.agent), seconds=20)
+    proposed: Final = proxy.request(
+        "POST",
+        _ROOT,
+        {"resource_type": "agent", "team_id": review.team, "change": {"agent_name": f"granted-{uuid4().hex}"}},
+        key=review.owner,
+    )
+    assert proposed.status_code == 201, proposed.text
+    body: Final = JSON_OBJECT.validate_json(proposed.content)
+    created: Final = string_value(body["resource_id"])
+    assert review.deploy(f"{_ROOT}/{string_value(body['id'])}").status_code == 200
+    try:
+        eventually(lists, every_worker_lists(review.agent, created), seconds=20)
+    finally:
+        assert proxy.request("DELETE", f"/v1/agents/{created}").status_code == 200
 
 
 @pytest.mark.parametrize(
