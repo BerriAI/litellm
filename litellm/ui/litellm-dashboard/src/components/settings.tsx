@@ -420,7 +420,11 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
         : [...activeAlerts, alertName],
     );
   };
-  const slackAlertTypes = Object.keys(alerts_to_UI_NAME) as (keyof typeof alerts_to_UI_NAME)[];
+  const slack = alerts.find((alert) => alert.name === "slack");
+  const slackAlertTypes = (Object.keys(alerts_to_UI_NAME) as (keyof typeof alerts_to_UI_NAME)[]).filter((key) => {
+    const configured = slack?.active_alerts?.includes(key) || key in (slack?.alerts_to_webhook ?? {});
+    return !key.startsWith("agent_change_") || slack?.enable_change_requests || configured;
+  });
 
   useEffect(() => {
     const fetchCallbacks = async () => {

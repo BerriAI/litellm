@@ -17,4 +17,6 @@ export const alerts_to_UI_NAME = {
   performance_alerts: "loggingAndAlerts.alertTypes.labels.performanceAlerts",
   service_alerts: "loggingAndAlerts.alertTypes.labels.serviceAlerts",
   spend_alerts: "loggingAndAlerts.alertTypes.labels.spendAlerts",
+  agent_change_proposed: "loggingAndAlerts.alertTypes.labels.agentChangeProposed",
+  agent_change_decided: "loggingAndAlerts.alertTypes.labels.agentChangeDecided",
 } satisfies Partial<Record<AlertType, ParseKeys>>;

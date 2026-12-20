@@ -123,6 +123,21 @@ describe("Settings", () => {
         },
       }),
     );
+    const saved = vi.mocked(setCallbacksCall).mock.calls.at(-1)?.[1].general_settings;
+    expect(saved?.alert_to_webhook_url).not.toHaveProperty("agent_change_proposed");
+    expect(saved?.alert_to_webhook_url).not.toHaveProperty("agent_change_decided");
+  });
+
+  it("offers change alerts when enabled even with a custom selection", async () => {
+    mockGetCallbacksCall.mockResolvedValue({
+      callbacks: [],
+      available_callbacks: {},
+      alerts: [{ name: "slack", variables: {}, active_alerts: [], enable_change_requests: true }],
+    });
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    expect(await screen.findByText("Agent change proposed")).toBeInTheDocument();
+    expect(screen.getByText("Agent change decided")).toBeInTheDocument();
   });
 
   it("opens callback creation from inside the Logging Callbacks tab only", async () => {

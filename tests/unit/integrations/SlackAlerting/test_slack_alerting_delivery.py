@@ -2,16 +2,16 @@ import asyncio
 import datetime
 from collections.abc import Sequence
 from typing import Final, Literal, TypedDict
-
-from typing_extensions import ReadOnly
+from uuid import UUID
 
 import httpx
 import pytest
 import respx
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import TypeAdapter
+from typing_extensions import ReadOnly
 
 import litellm
-import litellm.proxy.proxy_server as proxy_server
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.langfuse.langfuse import LangFuseLogger, installed_langfuse_version
@@ -20,13 +20,14 @@ from litellm.integrations.langfuse.langfuse_sdk import (
     build_langfuse_tracing,
     resolve_trace_id,
 )
+from litellm.integrations.SlackAlerting.change_alerts import ChangeAlerts
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.integrations.SlackAlerting.utils import add_langfuse_trace_id_to_alert
 from litellm.litellm_core_utils import litellm_logging
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.proxy import proxy_server
 from litellm.proxy.utils import ProxyLogging
-from litellm.types.integrations.slack_alerting import AlertType
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from litellm.types.integrations.slack_alerting import AgentChangeEvent, AlertType
 
 _WEBHOOK: Final = "https://hooks.slack.example/services/delivery"
 _LANGFUSE_HOST: Final = "https://langfuse.alerts.example"
@@ -63,6 +64,146 @@ def _webhook(respx_mock: respx.MockRouter) -> respx.Route:
 
 def _posted_texts(route: respx.Route) -> tuple[str, ...]:
     return tuple(_PAYLOAD.validate_json(call.request.content)["text"] for call in route.calls)
+
+
+@pytest.mark.asyncio
+async def test_digest_preserves_distinct_proposals_in_the_same_interval(respx_mock: respx.MockRouter) -> None:
+    first, second = UUID(int=1), UUID(int=2)
+    delivered: Final = asyncio.Event()
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        if str(second) in _PAYLOAD.validate_json(request.content)["text"]:
+            delivered.set()
+        return httpx.Response(200)
+
+    route: Final = respx_mock.post(_WEBHOOK).mock(side_effect=receive)
+    sender: Final = SlackAlerting(
+        alerting=["slack"], alert_type_config={"agent_change_proposed": {"digest": True, "digest_interval": 0}}
+    )
+    for proposal in (first, second, second):
+        sender.change_alerts.enqueue(
+            AgentChangeEvent(
+                event=AlertType.agent_change_proposed, proposal_id=proposal, status="proposed", version=None
+            )
+        )
+    sender.flush_interval = 0
+    worker: Final = asyncio.create_task(sender.periodic_flush())
+    try:
+        await asyncio.wait_for(delivered.wait(), 5)
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+    # A digest shows only the first message it merged, so both names appear only when each kept its own digest.
+    text: Final = "\n".join(_posted_texts(route))
+    assert str(first) in text and str(second) in text
+
+
+@pytest.mark.asyncio
+async def test_alert_burst_drops_overflow_and_keeps_working_after_failed_delivery(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("WEBHOOK_URL", _WEBHOOK)
+    drained: Final = asyncio.Event()
+    received: Final[list[int]] = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        number: Final = AgentChangeEvent.model_validate_json(request.content).proposal_id.int
+        received.append(number)
+        if number == 0:
+            return httpx.Response(503)
+        if number == 255:
+            drained.set()
+        return httpx.Response(200)
+
+    respx_mock.post(_WEBHOOK).mock(side_effect=receive)
+    sender: Final = SlackAlerting(alerting=["webhook"])
+    for number in range(260):
+        sender.change_alerts.enqueue(
+            AgentChangeEvent(
+                event=AlertType.agent_change_proposed, proposal_id=UUID(int=number), status="proposed", version=None
+            ),
+        )
+    assert not received
+    await asyncio.wait_for(drained.wait(), 10)
+    assert received == list(range(256))
+
+
+@pytest.mark.asyncio
+async def test_a_receiver_that_never_answers_only_costs_its_own_alert(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("WEBHOOK_URL", _WEBHOOK)
+    answered: Final = asyncio.Event()
+    received: Final[list[int]] = []
+
+    async def receive(request: httpx.Request) -> httpx.Response:
+        number: Final = AgentChangeEvent.model_validate_json(request.content).proposal_id.int
+        received.append(number)
+        if number == 1:
+            await asyncio.Event().wait()
+        answered.set()
+        return httpx.Response(200)
+
+    respx_mock.post(_WEBHOOK).mock(side_effect=receive)
+    sender: Final = SlackAlerting(alerting=["webhook"])
+    changes: Final = ChangeAlerts(sender, answer_seconds=0.2)
+
+    def enqueue(number: int) -> None:
+        changes.enqueue(
+            AgentChangeEvent(
+                event=AlertType.agent_change_proposed, proposal_id=UUID(int=number), status="proposed", version=None
+            )
+        )
+
+    enqueue(1)
+    enqueue(2)
+    await asyncio.wait_for(answered.wait(), 15)
+    answered.clear()
+    sender.alerting = []
+    enqueue(3)
+    sender.alerting = ["webhook"]
+    enqueue(4)
+    await asyncio.wait_for(answered.wait(), 15)
+    assert received == [1, 2, 4]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_slack_holds_up_no_webhook_and_still_gets_every_message(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    webhook: Final = "https://receiver.example/changes"
+    monkeypatch.setenv("WEBHOOK_URL", webhook)
+    proposals: Final = (UUID(int=1), UUID(int=2))
+    slack_answers: Final = asyncio.Event()
+    both_received: Final = asyncio.Event()
+    both_posted: Final = asyncio.Event()
+
+    async def slack(request: httpx.Request) -> httpx.Response:
+        await slack_answers.wait()
+        if str(proposals[1]) in _PAYLOAD.validate_json(request.content)["text"]:
+            both_posted.set()
+        return httpx.Response(200)
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        if AgentChangeEvent.model_validate_json(request.content).proposal_id == proposals[1]:
+            both_received.set()
+        return httpx.Response(200)
+
+    chat: Final = respx_mock.post(_WEBHOOK).mock(side_effect=slack)
+    respx_mock.post(webhook).mock(side_effect=receive)
+    sender: Final = SlackAlerting(alerting=["slack", "webhook"], batch_size=1)
+    changes: Final = ChangeAlerts(sender, answer_seconds=0.2)
+    for proposal in proposals:
+        changes.enqueue(
+            AgentChangeEvent(
+                event=AlertType.agent_change_proposed, proposal_id=proposal, status="proposed", version=None
+            )
+        )
+    await asyncio.wait_for(both_received.wait(), 5)
+    slack_answers.set()
+    await asyncio.wait_for(both_posted.wait(), 5)
+    posted: Final = "\n".join(_posted_texts(chat))
+    assert [posted.count(str(proposal)) for proposal in proposals] == [1, 1]
 
 
 @pytest.mark.asyncio

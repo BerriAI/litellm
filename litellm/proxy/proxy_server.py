@@ -22587,8 +22587,16 @@ async def get_config(
             )
             _slack_env_vars: Final = _apply_alerting_env_role_gate(_slack_values, is_full_admin)
 
-            _alerting_types: Final = proxy_logging_obj.slack_alerting_instance.alert_types
-            _all_alert_types: Final = proxy_logging_obj.slack_alerting_instance._all_possible_alert_types()
+            from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+            from litellm.types.integrations.slack_alerting import DEFAULT_ALERT_TYPES, AlertType
+
+            change_alerts: Final = change_requests_enabled()
+            configured: Final = proxy_logging_obj.slack_alerting_instance.alert_types
+            _alerting_types: Final = (
+                [a for a in configured if a not in (AlertType.agent_change_proposed, AlertType.agent_change_decided)]
+                if configured is DEFAULT_ALERT_TYPES and not change_alerts
+                else configured
+            )
             _alerts_to_webhook: Final = _apply_webhook_role_gate(
                 proxy_logging_obj.slack_alerting_instance.alert_to_webhook_url, is_full_admin
             )
@@ -22597,6 +22605,7 @@ async def get_config(
                     "name": "slack",
                     "variables": _slack_env_vars,
                     "active_alerts": _alerting_types,
+                    **({"enable_change_requests": True} if change_alerts else {}),
                     "alerts_to_webhook": _alerts_to_webhook,
                 }
             )

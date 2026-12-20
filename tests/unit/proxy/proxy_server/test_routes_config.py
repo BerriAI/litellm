@@ -1350,6 +1350,31 @@ def test_get_config_callbacks_happy(client, auth_as, mock_prisma, monkeypatch):
     }
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("custom", [False, True])
+def test_slack_defaults_follow_change_requests_without_rewriting_custom_alerts(
+    client, auth_as, mock_prisma, monkeypatch, enabled: bool, custom: bool
+) -> None:
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.types.integrations.slack_alerting import DEFAULT_ALERT_TYPES, AlertType
+
+    settings: Final = {"alerting": ["slack"], "enable_change_requests": enabled}
+    monkeypatch.setattr(ps, "general_settings", settings)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    monkeypatch.setattr(ps.proxy_config, "get_config", AsyncMock(return_value={"general_settings": settings}))
+    selected: Final = [AlertType.llm_exceptions, AlertType.agent_change_proposed] if custom else DEFAULT_ALERT_TYPES
+    monkeypatch.setattr(ps.proxy_logging_obj.slack_alerting_instance, "alert_types", selected)
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response: Final = client.get("/get/config/callbacks")
+    assert response.status_code == 200
+    slack: Final = response.json()["alerts"][0]
+    assert slack.get("enable_change_requests", False) is enabled
+    assert ("agent_change_proposed" in slack["active_alerts"]) is (enabled or custom)
+    assert ("agent_change_decided" in slack["active_alerts"]) is (enabled and not custom)
+    assert "llm_exceptions" in slack["active_alerts"]
+
+
 def test_get_config_callbacks_internal_error(client, auth_as, mock_prisma, monkeypatch):
     """If proxy_config.get_config() raises, the handler wraps the failure in
     a ProxyException → non-2xx response with an error body."""
