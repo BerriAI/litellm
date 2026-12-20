@@ -13172,6 +13172,32 @@ async def test_speech_openai_returns_binary_audio(
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])
+async def test_speech_keeps_an_explicit_zero_num_retries(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "num_retries", 0)
+    route: Final = respx_mock.post("https://api.openai.com/v1/audio/speech").mock(
+        side_effect=[httpx.Response(500), httpx.Response(200, content=b"ID3-fake-mp3")]
+    )
+
+    speech_kwargs: Final = {
+        "model": "openai/tts-1",
+        "input": SPEECH_INPUT,
+        "voice": "alloy",
+        "api_key": "fake-key",
+        "timeout": 60,
+    }
+    with pytest.raises(litellm.InternalServerError):
+        if sync_mode:
+            litellm.speech(**speech_kwargs)
+        else:
+            await litellm.aspeech(**speech_kwargs)
+
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
 async def test_speech_sends_only_the_client_headers_the_proxy_forwarded_to_an_openai_compatible_backend(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
 ):

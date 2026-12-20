@@ -8159,7 +8159,7 @@ def speech(
         else timeout_or_default
     )
     if max_retries is None:
-        max_retries = litellm.num_retries or openai.DEFAULT_MAX_RETRIES
+        max_retries = litellm.num_retries if litellm.num_retries is not None else openai.DEFAULT_MAX_RETRIES
     litellm_params_dict: Final = get_litellm_params(
         metadata=metadata,
         api_key=api_key or dynamic_api_key,
