@@ -541,3 +541,29 @@ def test_an_in_place_edit_of_a_deployments_rpm_reaches_the_cached_group_info() -
         assert after.rpm == 2
     finally:
         router.retire()
+
+
+@pytest.mark.parametrize("mode", [["chat"], {"a": 1}, 5, []], ids=["list", "dict", "int", "empty-list"])
+@pytest.mark.parametrize("model", ["openai/text-embedding-3-small", "openai/a-model-the-cost-map-lacks"])
+def test_a_deployment_whose_mode_is_not_a_string_reports_the_group_mode_of_one_without_a_mode(
+    model: str, mode: object
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "no-mode", "litellm_params": {"model": model, "api_key": "unused"}},
+            {
+                "model_name": "odd-mode",
+                "litellm_params": {"model": model, "api_key": "unused"},
+                "model_info": {"mode": mode},
+            },
+        ]
+    )
+    try:
+        registry: Final = router.registry()
+        no_mode: Final = registry.group("no-mode")
+        odd_mode: Final = registry.group("odd-mode")
+        assert no_mode is not None
+        assert odd_mode is not None
+        assert odd_mode.mode == no_mode.mode, f"mode {mode!r} on {model} changed the group's mode"
+    finally:
+        router.retire()
