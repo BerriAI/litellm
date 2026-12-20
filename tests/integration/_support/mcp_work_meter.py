@@ -155,6 +155,9 @@ def metered_gateway(shared: Gateway, peer: McpPeer, directory: Path) -> Iterator
             "REDIS_HOST": cache.host,
             "REDIS_PORT": str(cache.port),
             "PRISMA_HEALTH_WATCHDOG_ENABLED": "false",
+            # Nothing cached may expire between two tries, however slow the machine is.
+            "DEFAULT_IN_MEMORY_TTL": "600",
+            "DEFAULT_MANAGEMENT_OBJECT_IN_MEMORY_CACHE_TTL": "600",
         }
         with (
             owned_proxy(shared, directory, environment, config=config) as gateway,
