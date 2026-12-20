@@ -56,6 +56,7 @@ _CLAIM: Final = (
 _LOCK_KEYS: Final = (
     'SELECT 1 FROM "LiteLLM_VerificationToken" WHERE agent_id = $1 ORDER BY token COLLATE "C" FOR UPDATE'
 )
+_TAKE_TURN: Final = "SELECT pg_advisory_xact_lock(hashtext($1))"
 _LOCK_PERMISSION: Final = 'SELECT 1 FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id = $1 FOR UPDATE'
 _VERSION: Final[TypeAdapter[int]] = TypeAdapter(Version)
 _OBJECT: Final = TypeAdapter(dict[str, object])
@@ -390,10 +391,15 @@ async def commit(client: PrismaClient, registry: AgentRegistry, change: AdminCha
             )
         return saved
 
+    async def save_in_turn(tx: PrismaTransaction) -> Saved | Refused:
+        # Saves that lost together would otherwise retry together, and make each other lose again.
+        await tx.execute_raw(_TAKE_TURN, change.agent_id)
+        return await save(tx)
+
     first: Final = await transaction(client, save)
     # An administrator's save applies to a newer version just as well, so losing one race is not a conflict.
     raced: Final = isinstance(first, Refused) and first.code == "stale_version"
-    outcome: Final = await transaction(client, save) if raced else first
+    outcome: Final = await transaction(client, save_in_turn) if raced else first
     if isinstance(outcome, Saved):
         await outcome.publish(client, registry)
         return _versioned(outcome)
