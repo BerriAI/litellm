@@ -595,10 +595,15 @@
       "queue": "Change requests",
       "mine": "My proposals",
       "history": "Version history",
+      "propose": "Propose a change",
       "queueHint": "A different proxy admin must review each proposal before it goes live.",
       "historyHint": "Choose an agent or enter its ID to see past versions, including deleted agents.",
+      "submitHint": "Only the fields you change go to review. The live agent stays as it is until approval.",
       "loading": "Loading changes…",
       "loadFailed": "Could not load change requests. Refresh and try again.",
+      "teamsFailed": "Could not verify your teams.",
+      "noTeams": "Join an active team before proposing changes.",
+      "selectTeam": "Select your team",
       "emptyQueue": "No proposals match this filter.",
       "emptyHistory": "No saved versions for this agent.",
       "retry": "Try again",
@@ -660,7 +665,23 @@
         "admin_edit": "Edited by an admin",
         "delete": "Deleted",
         "rollback": "Restored"
-      }
+      },
+      "fields": {
+        "name": "Agent name",
+        "description": "Description",
+        "url": "New upstream URL",
+        "model": "Model",
+        "cost": "Cost per query",
+        "skills": "Skills (JSON array)",
+        "options": "Additional LiteLLM options (JSON object)",
+        "headers": "Static header changes (JSON object)",
+        "forward": "Forwarded header names (JSON array)"
+      },
+      "advanced": "Skills, options, and headers",
+      "advancedHint": "Leave fields blank to keep existing values. Objects update by key. Arrays replace the entire list.",
+      "emptyChange": "Change at least one field to submit.",
+      "invalid": "Check the value for {{field}}.",
+      "submit": "Submit for review"
     },
     "killSwitchConfig": {
       "authTypes": {
