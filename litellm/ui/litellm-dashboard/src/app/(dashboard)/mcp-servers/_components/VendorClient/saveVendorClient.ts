@@ -6,11 +6,17 @@ export interface VendorClient {
   client_secret: string;
 }
 
+export interface VendorEndpoints {
+  authorization_url: string;
+  token_url: string;
+}
+
 /** Reads the list again first, so a client someone else saved meanwhile is kept. Returns the servers still without one. */
 export const saveVendorClient = async (
   accessToken: string,
   servers: MCPServer[],
   client: VendorClient,
+  endpoints: VendorEndpoints | null = null,
 ): Promise<MCPServer[]> => {
   const credentials = { client_id: client.client_id.trim(), client_secret: client.client_secret.trim() };
   const vendorById = new Map(servers.map((server) => [server.server_id, server.needs_oauth_client]));
@@ -24,7 +30,7 @@ export const saveVendorClient = async (
     return servers;
   }
   const outcomes = await Promise.allSettled(
-    missing.map((server) => updateMCPServer(accessToken, { server_id: server.server_id, credentials })),
+    missing.map((server) => updateMCPServer(accessToken, { server_id: server.server_id, credentials, ...endpoints })),
   );
   return missing.filter((_, index) => outcomes[index].status === "rejected");
 };

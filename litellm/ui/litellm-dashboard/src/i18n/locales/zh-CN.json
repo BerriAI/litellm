@@ -15252,13 +15252,28 @@
     "vendorClient": {
       "title": "添加 {{vendor}} 客户端 ID",
       "appliesTo": "用于：{{servers}}",
+      "callbackUrl": "回调 URL",
+      "copyCallback": "复制回调 URL",
+      "setupGuide": "打开设置指南",
+      "setupGuideFor": "打开 {{servers}} 的设置指南",
+      "scopes": "需要允许的权限范围：{{scopes}}",
       "clientId": "客户端 ID",
       "clientSecret": "客户端密钥",
       "cancel": "取消",
       "save": "保存",
       "saving": "正在保存...",
       "saved": "{{vendor}} 客户端 ID 已保存",
-      "saveFailed": "以下服务器未保存：{{servers}}。再次保存即可重试。"
+      "saveFailed": "以下服务器未保存：{{servers}}。再次保存即可重试。",
+      "slack": {
+        "description": "打开已填好应用信息的 Slack 页面。创建应用后，将客户端 ID 和密钥粘贴到这里。",
+        "create": "创建 Slack 应用",
+        "httpsNeeded": "Slack 只接受 HTTPS 回调 URL。请先将 PROXY_BASE_URL 设置为用户访问的 HTTPS URL。"
+      },
+      "microsoft": {
+        "description": "以租户管理员身份在 Azure Cloud Shell（Bash）中运行。脚本会创建一个应用，并输出租户 ID、客户端 ID 和密钥供您粘贴到这里。然后打开脚本输出的链接以批准权限。批准后打开的页面可能提示缺少 code，可以忽略。",
+        "tenantId": "租户 ID",
+        "copy": "复制脚本"
+      }
     }
   },
   "mcpTools": {
