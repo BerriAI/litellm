@@ -251,6 +251,7 @@ from litellm.utils import (
     HuggingFaceTokenizerKind,
     acredential_updates,
     cost_map_omits_token_price,
+    model_cost_registration_batch,
     native_structured_output_support,
     with_named_credential,
 )
@@ -1096,6 +1097,10 @@ from litellm.proxy.spend_tracking.budget_reservation import (
     release_cancelled_budget_reservation,
     release_unbound_budget_reservation,
 )
+from litellm.proxy.spend_tracking.experimental_cost_features import (
+    prompt_cache_alerts_flag_enabled,
+    spend_reconciliation_flag_enabled,
+)
 from litellm.proxy.spend_tracking.rust_spend_counters import charge_spend_counters
 from litellm.proxy.spend_tracking.spend_capture_rate import (
     run_scheduled_spend_capture_rate_check,
@@ -1806,8 +1811,8 @@ async def register_prompt_cache_alerts(
     prisma: PrismaClient | None,
     resources: AsyncExitStack,
 ) -> None:
-    """Needs a database and a shared salt. On when the saved switch is on, or when nothing is saved and
-    `general_settings.prompt_cache_alerts` is true. Each worker rereads the switch every minute, and the logger
+    """Needs a database, a shared salt and the experimental cost features flag. On when the saved switch is on, or
+    when nothing is saved and `general_settings.prompt_cache_alerts` is true. Each worker rereads the switch every minute, and the logger
     reads the shared Redis at each callback and leaves the callback lists when the lifespan ends.
     """
     if prisma is None:
@@ -1825,6 +1830,8 @@ async def register_prompt_cache_alerts(
     config: Final = ConfigRepository(prisma, use_writer=True)
 
     async def enabled() -> bool:
+        if not prompt_cache_alerts_flag_enabled():
+            return False
         saved: Final = await config.prompt_cache_alerts_enabled()
         return settings.get("prompt_cache_alerts") is True if saved is None else saved
 
@@ -8016,35 +8023,36 @@ class ProxyConfig:
 
         added_models = 0
         ## ADD MODEL LOGIC
-        for m in db_models:
-            _litellm_params = m.litellm_params
-            if isinstance(_litellm_params, dict):
-                # decrypt values
-                for k, v in _litellm_params.items():
-                    _litellm_params[k] = self._resolve_db_litellm_param(key=k, value=v)
-                _litellm_params = LiteLLM_Params.model_validate(_litellm_params)
+        with model_cost_registration_batch():
+            for m in db_models:
+                _litellm_params = m.litellm_params
+                if isinstance(_litellm_params, dict):
+                    # decrypt values
+                    for k, v in _litellm_params.items():
+                        _litellm_params[k] = self._resolve_db_litellm_param(key=k, value=v)
+                    _litellm_params = LiteLLM_Params.model_validate(_litellm_params)
 
-            else:
-                verbose_proxy_logger.error(
-                    "Invalid model added to proxy db. Invalid litellm params. litellm_params=%s", _litellm_params
-                )
-                continue  # skip to next model
-            _model_info = self.get_model_info_with_id(model=m, db_model=True)  ## 👈 FLAG = True for db_models
+                else:
+                    verbose_proxy_logger.error(
+                        "Invalid model added to proxy db. Invalid litellm params. litellm_params=%s", _litellm_params
+                    )
+                    continue  # skip to next model
+                _model_info = self.get_model_info_with_id(model=m, db_model=True)  ## 👈 FLAG = True for db_models
 
-            added = llm_router.apply(
-                ChangeSet(
-                    upsert=[
-                        Deployment(
-                            model_name=m.model_name,
-                            litellm_params=_litellm_params,
-                            model_info=_model_info,
-                        )
-                    ]
-                )
-            ).upserted[0]
+                added = llm_router.apply(
+                    ChangeSet(
+                        upsert=[
+                            Deployment(
+                                model_name=m.model_name,
+                                litellm_params=_litellm_params,
+                                model_info=_model_info,
+                            )
+                        ]
+                    )
+                ).upserted[0]
 
-            if added is not None:
-                added_models += 1
+                if added is not None:
+                    added_models += 1
         return added_models
 
     def add_deployments_and_refresh_model_info(self, db_models: Sequence[_ProxyModelRow]) -> int:
@@ -12393,7 +12401,8 @@ class ProxyStartupEvent:
         prisma_client: PrismaClient,
         read_general_settings: Callable[[], Mapping[str, object]],
     ) -> None:
-        """The job always runs and re-reads ``spend_capture_rate_check`` each run; an absent setting clears the gauge."""
+        """The job always runs and re-reads ``spend_capture_rate_check`` each run; an absent setting, or the
+        experimental cost features flag being off, clears the gauge."""
         cls._spend_capture_rate_check_settings(read_general_settings())
 
         async def alert(message: str) -> None:
@@ -12412,7 +12421,7 @@ class ProxyStartupEvent:
 
         async def check() -> None:
             settings: Final = cls._spend_capture_rate_check_settings(read_general_settings())
-            if settings is None:
+            if settings is None or not spend_reconciliation_flag_enabled():
                 providers: Final[tuple[SpendCaptureProvider, ...]] = get_args(SpendCaptureProvider)
                 for provider in providers:
                     publish(provider, None)

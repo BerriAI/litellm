@@ -1403,6 +1403,54 @@ export interface paths {
         patch: operations["share_artifact_artifact__artifact_id__patch"];
         trace?: never;
     };
+    "/artifact/{artifact_id}/comments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Artifact Comments
+         * @description List threads with their messages in posting order for a signed-in reader.
+         */
+        get: operations["list_artifact_comments_artifact__artifact_id__comments_get"];
+        put?: never;
+        /**
+         * Add Artifact Comment
+         * @description Comment on the document or a Markdown passage, or reply to an existing thread.
+         */
+        post: operations["add_artifact_comment_artifact__artifact_id__comments_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/artifact/{artifact_id}/comments/{comment_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Artifact Comment
+         * @description Delete your comment while keeping replies. Artifact editors may also remove other readers' comments.
+         */
+        delete: operations["delete_artifact_comment_artifact__artifact_id__comments__comment_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Resolve Artifact Comment
+         * @description Resolve or reopen a thread as a signed-in reader.
+         */
+        patch: operations["resolve_artifact_comment_artifact__artifact_id__comments__comment_id__patch"];
+        trace?: never;
+    };
     "/assemblyai/{endpoint}": {
         parameters: {
             query?: never;
@@ -18576,9 +18624,9 @@ export interface paths {
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
          *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
          *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
-         *     body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
-         *     the file part holding its image in `part`. Requests that break
+         *     TypeSafe and Bivia models also take images in `assets`, each one referenced by its key in `state`. A
+         *     `multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,
+         *     and each asset names the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
          *     too, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.
          *
@@ -23206,30 +23254,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/mcp/connectors": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Hosted Connector Catalog
-         * @description List the connectors, pending submissions and setup permissions for the signed-in hosted app user.
-         */
-        get: operations["hosted_connector_catalog_v1_mcp_connectors_get"];
-        put?: never;
-        /**
-         * Setup Hosted Connector
-         * @description Submit a new connector for approval or configure a personal or shared connector as an administrator.
-         */
-        post: operations["setup_hosted_connector_v1_mcp_connectors_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/v1/mcp/discover": {
         parameters: {
             query?: never;
@@ -25036,9 +25060,9 @@ export interface paths {
          *     Question types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with
          *     `confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,
          *     `legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).
-         *     TypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`
-         *     body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names
-         *     the file part holding its image in `part`. Requests that break
+         *     TypeSafe and Bivia models also take images in `assets`, each one referenced by its key in `state`. A
+         *     `multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,
+         *     and each asset names the file part holding its image in `part`. Requests that break
          *     these rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format
          *     too, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.
          *
@@ -29874,6 +29898,14 @@ export interface components {
             updated_at: string | null;
             visibility: components["schemas"]["ArtifactVisibility"];
         };
+        /** ArtifactCommentInput */
+        ArtifactCommentInput: {
+            anchor?: components["schemas"]["CommentAnchor"] | null;
+            /** Body */
+            body: string;
+            /** Parent Id */
+            parent_id?: string | null;
+        };
         /** ArtifactDomains */
         ArtifactDomains: {
             /**
@@ -29916,12 +29948,33 @@ export interface components {
             recommend_object_storage: boolean;
             viewer_policy?: components["schemas"]["ArtifactDomains"] | null;
         };
+        /** ArtifactMessage */
+        ArtifactMessage: {
+            /** Author */
+            author: string | null;
+            /** Body */
+            body: string | null;
+            /** Can Delete */
+            can_delete: boolean;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Message Id */
+            message_id: string;
+        };
         /** ArtifactRecipient */
         ArtifactRecipient: {
             /** User Email */
             user_email: string | null;
             /** User Id */
             user_id: string;
+        };
+        /** ArtifactResolution */
+        ArtifactResolution: {
+            /** Resolved */
+            resolved: boolean;
         };
         /** ArtifactSharingUpdate */
         ArtifactSharingUpdate: {
@@ -29943,6 +29996,21 @@ export interface components {
              * @enum {string}
              */
             format: "html" | "markdown";
+        };
+        /** ArtifactThread */
+        ArtifactThread: {
+            anchor: components["schemas"]["CommentAnchor"] | null;
+            /** Messages */
+            messages: components["schemas"]["ArtifactMessage"][];
+            /** Resolved */
+            resolved: boolean;
+            /** Thread Id */
+            thread_id: string;
+        };
+        /** ArtifactThreads */
+        ArtifactThreads: {
+            /** Threads */
+            threads: components["schemas"]["ArtifactThread"][];
         };
         /**
          * ArtifactVisibility
@@ -33590,6 +33658,17 @@ export interface components {
             type: "auto";
         } & {
             [key: string]: unknown;
+        };
+        /** CommentAnchor */
+        CommentAnchor: {
+            /** Content Hash */
+            content_hash: string;
+            /** End */
+            end: number;
+            /** Quote */
+            quote: string;
+            /** Start */
+            start: number;
         };
         /**
          * ComparisonFilter
@@ -38153,97 +38232,6 @@ export interface components {
              */
             vault_token?: string | null;
         };
-        /** HostedConnector */
-        HostedConnector: {
-            /** Description */
-            description: string | null;
-            /** Id */
-            id: string;
-            /** Name */
-            name: string;
-            /**
-             * State
-             * @enum {string}
-             */
-            state: "connected" | "connect" | "external" | "unavailable";
-            /** Transport */
-            transport: string;
-        };
-        /** HostedConnectorCatalog */
-        HostedConnectorCatalog: {
-            /**
-             * Action
-             * @enum {string}
-             */
-            action: "configure" | "request" | "none";
-            /** Mcps */
-            mcps: components["schemas"]["HostedConnector"][];
-            /** Pending */
-            pending: string[];
-            /** Teams */
-            teams: components["schemas"]["HostedConnectorTeam"][];
-        };
-        /** HostedConnectorReceipt */
-        HostedConnectorReceipt: {
-            /** Id */
-            id: string;
-            /**
-             * Status
-             * @enum {string}
-             */
-            status: "created" | "pending" | "sharing_failed";
-        };
-        /** HostedConnectorSetup */
-        HostedConnectorSetup: {
-            /**
-             * Action
-             * @enum {string}
-             */
-            action: "configure" | "request";
-            /**
-             * Audience
-             * @default personal
-             * @enum {string}
-             */
-            audience: "personal" | "teams" | "organization";
-            /**
-             * Provider
-             * @enum {string}
-             */
-            provider: "pylon" | "linear";
-            /**
-             * Read Only
-             * @default true
-             */
-            read_only: boolean;
-            /**
-             * Region
-             * @default us
-             * @enum {string}
-             */
-            region: "us" | "eu";
-            /**
-             * Request Id
-             * @description Use a fresh UUID for each shared account and reuse it for retries.
-             */
-            request_id?: string;
-            /**
-             * Teams
-             * @default []
-             */
-            teams: string[];
-            /** Token */
-            token?: string | null;
-        };
-        /** HostedConnectorTeam */
-        HostedConnectorTeam: {
-            /** Id */
-            id: string;
-            /** In Organization */
-            in_organization: boolean;
-            /** Name */
-            name: string;
-        };
         /** Hyperparameters */
         Hyperparameters: {
             /** Batch Size */
@@ -40218,6 +40206,8 @@ export interface components {
             annotation_cost_per_page?: number | null;
             /** Annotation Cost Per Page Batches */
             annotation_cost_per_page_batches?: number | null;
+            /** Anthropic Auth Type */
+            anthropic_auth_type?: ("api_key" | "claude_subscription") | null;
             /** Anthropic Disable Workload Identity Federation */
             anthropic_disable_workload_identity_federation?: boolean | null;
             /** Anthropic Federation Rule Id */
@@ -52826,10 +52816,8 @@ export interface components {
             azure_cost_service_names: string[];
             /**
              * Bedrock Cost Explorer Services
-             * @description AWS Cost Explorer SERVICE names summed as the Bedrock bill. Models sold through AWS Marketplace are billed under their own service name, so list each one LiteLLM calls
-             * @default [
-             *       "Amazon Bedrock"
-             *     ]
+             * @description Limit the Bedrock bill to these AWS Cost Explorer SERVICE names; empty sums every Bedrock service: Amazon Bedrock, Amazon Bedrock Service, and each '<model> (Amazon Bedrock Edition)' service that a third-party model is billed under
+             * @default []
              */
             bedrock_cost_explorer_services: string[];
             /**
@@ -58394,6 +58382,8 @@ export interface components {
             annotation_cost_per_page?: number | null;
             /** Annotation Cost Per Page Batches */
             annotation_cost_per_page_batches?: number | null;
+            /** Anthropic Auth Type */
+            anthropic_auth_type?: ("api_key" | "claude_subscription") | null;
             /** Anthropic Disable Workload Identity Federation */
             anthropic_disable_workload_identity_federation?: boolean | null;
             /** Anthropic Federation Rule Id */
@@ -61171,6 +61161,146 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Artifact"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_artifact_comments_artifact__artifact_id__comments_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtifactThreads"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_artifact_comment_artifact__artifact_id__comments_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArtifactCommentInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_artifact_comment_artifact__artifact_id__comments__comment_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+                comment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resolve_artifact_comment_artifact__artifact_id__comments__comment_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+                comment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArtifactResolution"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: boolean;
+                    };
                 };
             };
             /** @description Validation Error */
@@ -86124,7 +86254,7 @@ export interface operations {
                 "application/json": {
                     /**
                      * Assets
-                     * @description TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                     * @description TypeSafe and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
                      */
                     assets?: {
                         [key: string]: {
@@ -86305,7 +86435,7 @@ export interface operations {
                     request: {
                         /**
                          * Assets
-                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         * @description TypeSafe and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
                          */
                         assets?: {
                             [key: string]: {
@@ -93282,59 +93412,6 @@ export interface operations {
             };
         };
     };
-    hosted_connector_catalog_v1_mcp_connectors_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HostedConnectorCatalog"];
-                };
-            };
-        };
-    };
-    setup_hosted_connector_v1_mcp_connectors_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["HostedConnectorSetup"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HostedConnectorReceipt"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     discover_mcp_servers_v1_mcp_discover_get: {
         parameters: {
             query?: {
@@ -95790,7 +95867,7 @@ export interface operations {
                 "application/json": {
                     /**
                      * Assets
-                     * @description TypeSafe only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
+                     * @description TypeSafe and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs
                      */
                     assets?: {
                         [key: string]: {
@@ -95971,7 +96048,7 @@ export interface operations {
                     request: {
                         /**
                          * Assets
-                         * @description TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
+                         * @description TypeSafe and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs
                          */
                         assets?: {
                             [key: string]: {

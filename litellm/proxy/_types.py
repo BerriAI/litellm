@@ -46,7 +46,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     validate_langfuse_span_scope_value,
     validate_no_callback_env_reference,
 )
-from litellm.litellm_core_utils.routing_common_utils import carries_fallback_failure
+from litellm.litellm_core_utils.routing_common_utils import extract_fallback_failure_detail
 from litellm.models.budget import BudgetLimitList, BudgetLimits, BudgetRolloverCap
 from litellm.proxy.auth.access_group_rules import AccessGroupRule, _validate_rules
 from litellm.proxy.common_utils.budget_alerts import OrganizationBudgetMetadata
@@ -691,6 +691,7 @@ class LiteLLMRoutes(enum.Enum):
     team_service_account_key_routes = (
         KeyManagementRoutes.KEY_GENERATE.value,
         KeyManagementRoutes.KEY_UPDATE.value,
+        KeyManagementRoutes.KEY_DELETE.value,
     )
 
     management_routes = (
@@ -943,6 +944,8 @@ class LiteLLMRoutes(enum.Enum):
         # sharing or deleting needs the owner or a proxy admin.
         "/artifact/list",
         "/artifact/{artifact_id}",
+        "/artifact/{artifact_id}/comments",
+        "/artifact/{artifact_id}/comments/{comment_id}",
         "/lens",
         "/lens/{path:path}",
         "/telemetry/ui_events",
@@ -2272,6 +2275,8 @@ class AddTeamCallback(LiteLLMPydanticObjectBase):
             if key not in CALLBACK_VAR_NAMES:
                 raise ValueError(f"Invalid callback variable: {key}. Must be one of {set(CALLBACK_VAR_NAMES)}")
             if key in OTEL_DESTINATION_VARS and not isinstance(value, str):
+                raise ValueError(f"{key} must be a string, got {type(value).__name__}")
+            if key == "arize_project_name" and value is not None and not isinstance(value, str):
                 raise ValueError(f"{key} must be a string, got {type(value).__name__}")
             if value is None and not is_stored_entry:
                 continue
@@ -4328,12 +4333,21 @@ class ManagementEndpointLoggingPayload(LiteLLMPydanticObjectBase):
     end_time: datetime | None = None
 
 
+# Litellm router.py returns "No healthy deployment available" when there are no deployments available
+# Should map to 429 errors https://github.com/BerriAI/litellm/issues/2487
+_NO_DEPLOYMENT_MESSAGES: Final = ("No healthy deployment available", "No deployments available")
+_RATE_LIMIT_ERROR_PREFIX: Final = "litellm.RateLimitError: "
+
+
+def _is_router_no_deployment_error(detail: str) -> bool:
+    return detail.removeprefix(_RATE_LIMIT_ERROR_PREFIX).startswith(_NO_DEPLOYMENT_MESSAGES)
+
+
 def proxy_exception_status_code(message: str, code: str) -> str:
-    if carries_fallback_failure(message):
-        return code
-    # Litellm router.py returns "No healthy deployment available" when there are no deployments available
-    # Should map to 429 errors https://github.com/BerriAI/litellm/issues/2487
-    if "No healthy deployment available" in message or "No deployments available" in message:
+    fallback_failure: Final = extract_fallback_failure_detail(message)
+    if fallback_failure is not None:
+        return "429" if _is_router_no_deployment_error(fallback_failure) else code
+    if any(no_deployment in message for no_deployment in _NO_DEPLOYMENT_MESSAGES):
         return "429"
     if RouterErrors.no_deployments_with_tag_routing.value in message:
         return "401"
