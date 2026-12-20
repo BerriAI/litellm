@@ -286,6 +286,12 @@ async def _answers_without_reading_the_body(_: Scope, __: Receive, send: Send) -
     await send({"type": "http.response.body", "body": b"{}"})
 
 
+async def _streams_to_done_then_ends(_: Scope, __: Receive, send: Send) -> None:
+    await send({"type": "http.response.start", "status": 200, "headers": []})
+    await send({"type": "http.response.body", "body": b"data: [DONE]\n\n", "more_body": True})
+    await send({"type": "http.response.body", "body": b""})
+
+
 async def _listens_for_a_disconnect_after_the_whole_response(_: Scope, receive: Receive, send: Send) -> None:
     await receive()
     await send({"type": "http.response.start", "status": 200, "headers": []})
@@ -330,6 +336,16 @@ async def test_a_client_that_hangs_up_before_a_response_sent_at_once_is_logged_a
     await middleware(dict(_STREAM_SCOPE), _hangs_up_after_the_request(), _discard)
 
     assert [line["status"] for line in lines.lines] == [499]
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_hangs_up_after_the_last_stream_chunk_keeps_the_sent_status():
+    logger, lines = _access_logger()
+    middleware = AccessLogMiddleware(_streams_to_done_then_ends, logger=logger, trusted_proxy_cidrs=lambda: ())
+
+    await middleware(dict(_STREAM_SCOPE), _hangs_up_after_the_request(), _discard)
+
+    assert [line["status"] for line in lines.lines] == [200]
 
 
 @pytest.mark.asyncio

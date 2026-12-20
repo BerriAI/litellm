@@ -65,11 +65,6 @@ def _message_fields(message: _MessageFields) -> _MessageFields:
     return message
 
 
-def _is_last_body(message: Message) -> bool:
-    fields: Final = _message_fields(message)
-    return fields.get("type", "") == "http.response.body" and not fields.get("more_body", False)
-
-
 def _header(headers: Headers, name: bytes) -> str | None:
     return next((value.decode("latin-1") for key, value in headers if key.lower() == name), None)
 
@@ -126,13 +121,23 @@ def _error_type(status: int, failure: BaseException | None) -> str | None:
 
 
 class _ObservedResponse:
-    __slots__ = ("call_id", "client_left_ns", "complete", "status")
+    __slots__ = ("body_started", "call_id", "client_left_ns", "complete", "status")
 
     def __init__(self) -> None:
         self.status: int | None = None
         self.call_id: str | None = None
+        self.body_started: bool = False
         self.complete: bool = False
         self.client_left_ns: int | None = None
+
+    def sends_whole_body(self, message: Message) -> bool:
+        fields: Final = _message_fields(message)
+        return (
+            not self.body_started
+            and self.client_left_ns is None
+            and fields.get("type", "") == "http.response.body"
+            and not fields.get("more_body", False)
+        )
 
     def observe(self, message: Message) -> None:
         fields: Final = _message_fields(message)
@@ -141,8 +146,9 @@ class _ObservedResponse:
             self.status = fields.get("status", 0)
             self.call_id = _header(fields.get("headers", ()), _CALL_ID_HEADER)
             return
-        if _is_last_body(message):
-            self.complete = True
+        if message_type == "http.response.body":
+            self.body_started = True
+            self.complete = not fields.get("more_body", False)
             return
         if self.status is None and message_type in _WEBSOCKET_HANDSHAKE_STATUS:
             self.status = _WEBSOCKET_HANDSHAKE_STATUS[message_type]
@@ -184,8 +190,8 @@ class AccessLogMiddleware:
 
     The query string is never logged, since it can carry credentials. ``error_type`` follows the OpenTelemetry
     HTTP server convention: the class of an exception that escaped the app, else the status code of a 5xx. A client
-    that hangs up before the whole response was sent is logged as 499, with the duration up to when the proxy saw it
-    leave. The request path and the caller's identity go into the message percent-encoded, so plain-text logs carry
+    the proxy sees hang up before the whole response was sent is logged as 499, with the duration up to that moment.
+    The request path and the caller's identity go into the message percent-encoded, so plain-text logs carry
     who called and no value can parse as JSON fields or forge another pair. A WebSocket connection is logged when it
     closes, as the GET handshake that opened it, with 101 once accepted and 403 when closed before that.
     """
@@ -222,7 +228,7 @@ class AccessLogMiddleware:
             return message
 
         async def observing_send(message: Message) -> None:
-            if response.client_left_ns is None and _is_last_body(message):
+            if response.sends_whole_body(message):
                 await _read_waiting_messages(observing_receive)
             response.observe(message)
             await send(message)
