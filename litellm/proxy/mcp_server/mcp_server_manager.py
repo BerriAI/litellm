@@ -142,6 +142,14 @@ from litellm.proxy.mcp_server.legacy_callbacks import (
 )
 from litellm.proxy.mcp_server.lens import BuiltinLensServer, configured_lens_server
 from litellm.proxy.mcp_server.mcp_debug import describe_upstream_http_failure, record_auth_resolution
+from litellm.proxy.mcp_server.memory_tools import (
+    MEMORY_ID,
+    MEMORY_NAMES,
+    BuiltinMemoryServer,
+    configured_memory_server,
+    dispatch_memory_tool,
+    memory_tools_for_caller,
+)
 from litellm.proxy.mcp_server.oauth2_token_cache import (
     MCPPerUserTokenCache,
     mcp_per_user_token_cache,
@@ -266,6 +274,7 @@ from litellm.types.mcp import (
 )
 from litellm.types.mcp_server.mcp_server_manager import (
     MAX_TOOLS_LIST_CACHE_TTL_SECONDS,
+    BuiltinToolServer,
     MCPInfo,
     MCPOAuthMetadata,
     MCPServer,
@@ -2928,29 +2937,34 @@ class MCPServerManager:
             self.catalog.invalidate_snapshot()
 
     def live_registry(self) -> Mapping[str, MCPServer]:
-        return self.with_artifacts_fallback(self.with_lens_fallback(self.config_mcp_servers | self.registry))
+        servers: Final = self.with_artifacts_fallback(self.with_lens_fallback(self.config_mcp_servers | self.registry))
+        return self._with_native_server(servers, configured_memory_server())
 
     def with_artifacts_fallback(self, servers: Mapping[str, MCPServer]) -> Mapping[str, MCPServer]:
-        artifacts: Final = configured_artifacts_server()
-        if artifacts is None or artifacts.server_id in servers or artifacts.name in servers:
+        return self._with_native_server(servers, configured_artifacts_server())
+
+    def _with_native_server(
+        self, servers: Mapping[str, MCPServer], native: MCPServer | None
+    ) -> Mapping[str, MCPServer]:
+        if native is None or native.server_id in servers or native.name in servers:
             return servers
         if any(
-            server.name in (artifacts.name, artifacts.server_id)
-            or server_answers_to(server, artifacts.name)
-            or server_answers_to(server, artifacts.server_id)
+            server.name in (native.name, native.server_id)
+            or server_answers_to(server, native.name)
+            or server_answers_to(server, native.server_id)
             for server in servers.values()
         ):
             return servers
-        prefix_taken: Final = artifacts.short_prefix and any(
-            server.short_prefix == artifacts.short_prefix for server in servers.values()
+        prefix_taken: Final = native.short_prefix and any(
+            server.short_prefix == native.short_prefix for server in servers.values()
         )
         prefix: Final = (
-            self._unique_short_prefix(artifacts, servers)
-            if prefix_taken or not artifacts.short_prefix
-            else artifacts.short_prefix
+            self._unique_short_prefix(native, servers)
+            if prefix_taken or not native.short_prefix
+            else native.short_prefix
         )
         candidate: Final = (
-            artifacts.model_copy(update={"short_prefix": prefix}) if prefix != artifacts.short_prefix else artifacts
+            native.model_copy(update={"short_prefix": prefix}) if prefix != native.short_prefix else native
         )
         return {**servers, candidate.server_id: candidate}
 
@@ -3280,6 +3294,7 @@ class MCPServerManager:
                 auth_type=auth_type,
                 authentication_token=server_config.get("authentication_token", server_config.get("auth_value", None)),
                 mcp_info=mcp_info,
+                description=server_config.get("description"),
                 extra_headers=server_config.get("extra_headers", None),
                 allowed_tools=server_config.get("allowed_tools", None),
                 disallowed_tools=server_config.get("disallowed_tools", None),
@@ -3578,8 +3593,9 @@ class MCPServerManager:
         )
 
     def server_exposes_tool(self, server: MCPServer, tool_name: str) -> bool:
-        if isinstance(server, BuiltinArtifactsServer):
-            return any(match_known_tool_name(bare, server, (tool_name,)) is not None for bare in ARTIFACT_TOOL_NAMES)
+        if isinstance(server, BuiltinToolServer):
+            names: Final = MEMORY_NAMES if isinstance(server, BuiltinMemoryServer) else ARTIFACT_TOOL_NAMES
+            return any(match_known_tool_name(bare, server, (tool_name,)) is not None for bare in names)
         owned: Final = self.owned_mapping_values(server)
         mapped_owners: Final = (
             self.tool_name_to_mcp_server_name_mapping.get(spelling)
@@ -3887,6 +3903,7 @@ class MCPServerManager:
             auth_type=auth_type,
             authentication_token=auth_value,
             mcp_info=strip_admin_oauth_url_trust(mcp_info),
+            description=mcp_server.description,
             extra_headers=getattr(mcp_server, "extra_headers", None),
             static_headers=static_headers_dict,
             env_vars=env_vars_list,
@@ -4228,7 +4245,7 @@ class MCPServerManager:
         skipped_sign_in: Final = user_api_key_auth is None or isinstance(user_api_key_auth, MCPUnsignedCaller)
         return not skipped_sign_in or has_upstream_auth_boundary(server)
 
-    def _filter_builtin_artifacts_for_caller(
+    def _filter_native_tools_for_caller(
         self,
         server_ids: Sequence[str],
         user_api_key_auth: UserAPIKeyAuth | None,
@@ -4237,8 +4254,9 @@ class MCPServerManager:
             return tuple(
                 server_id
                 for server_id in server_ids
-                if server_id != ARTIFACTS_MCP_ID
-                or not isinstance(self.get_mcp_server_by_id(server_id), BuiltinArtifactsServer)
+                if server_id not in (ARTIFACTS_MCP_ID, MEMORY_ID)
+                or (server_id == MEMORY_ID and managed_agent_policy(user_api_key_auth) is not None)
+                or not isinstance(self.get_mcp_server_by_id(server_id), BuiltinToolServer)
             )
         return tuple(server_ids)
 
@@ -4262,7 +4280,7 @@ class MCPServerManager:
             access=access,
             general_settings=general_settings,
         )
-        return list(self._filter_builtin_artifacts_for_caller(allowed, user_api_key_auth))
+        return list(self._filter_native_tools_for_caller(allowed, user_api_key_auth))
 
     async def _get_allowed_mcp_servers_unfiltered(
         self,
@@ -5045,10 +5063,16 @@ class MCPServerManager:
         server: MCPServer,
         user_api_key_auth: UserAPIKeyAuth | None,
         params: PaginatedRequestParams | None,
+        add_prefix: bool,
     ) -> ListToolsResult | None:
-        if isinstance(server, BuiltinArtifactsServer):
+        if isinstance(server, BuiltinToolServer):
             if params is not None and params.cursor is not None:
                 raise RuntimeError("Upstream catalog is unavailable")
+            if isinstance(server, BuiltinMemoryServer):
+                memory_tools: Final = await memory_tools_for_caller(user_api_key_auth, server)
+                return ListToolsResult(
+                    tools=self._create_prefixed_tools(memory_tools, server, add_prefix, register_bare_names=False)
+                )
             tools: Final = await builtin_artifact_tools_for_caller(user_api_key_auth)
             self._register_tool_spellings(tools, server, register_bare_names=False)
             return ListToolsResult(tools=list(tools))
@@ -5080,7 +5104,7 @@ class MCPServerManager:
             global_mcp_tool_registry,
         )
 
-        local_page: Final = await self._local_tools_page(server, user_api_key_auth, params)
+        local_page: Final = await self._local_tools_page(server, user_api_key_auth, params, add_prefix)
         if local_page is not None:
             return local_page
 
@@ -5125,7 +5149,7 @@ class MCPServerManager:
             if user_api_key_auth is not None and not server.spec_path:
                 from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
                     get_mcp_jwt_signer,
-                    inject_mcp_jwt_headers_for_upstream,
+                    inject_mcp_jwt_headers_for_listing,
                 )
                 from litellm.proxy.mcp_server.upstream import checks_forwarded_token
 
@@ -5145,11 +5169,11 @@ class MCPServerManager:
                     and not _server_key_occupies_authorization(server)
                     and not checks_forwarded_token(server)
                 ):
-                    extra_headers = await inject_mcp_jwt_headers_for_upstream(
-                        user_api_key_dict=user_api_key_auth,
+                    extra_headers = await inject_mcp_jwt_headers_for_listing(
+                        await MCPRequestHandler.guardrail_auths_for_listing(user_api_key_auth, server),
                         extra_headers=extra_headers,
                         raw_headers=raw_headers,
-                        for_list_tools=True,
+                        server_guardrails=server.guardrails or (),
                     )
 
             stdio_env: Final = self.build_stdio_env(server, raw_headers)
@@ -5332,7 +5356,7 @@ class MCPServerManager:
         fetch: Callable[[], Awaitable[_UpstreamToolListing]],
         use_cache: bool,
     ) -> _UpstreamToolListing:
-        if isinstance(server, (BuiltinLensServer, BuiltinArtifactsServer)):
+        if isinstance(server, (BuiltinLensServer, BuiltinToolServer)):
             return await fetch()
         if not use_cache or (params is not None and params.cursor is not None):
             return await fetch()
@@ -5545,7 +5569,7 @@ class MCPServerManager:
     ) -> "CatalogListResult":
         from mcp.types import ListPromptsResult, ListResourcesResult, ListResourceTemplatesResult
 
-        if isinstance(server, BuiltinArtifactsServer) or self._skip_blocked_stdio_listing(server, "catalog"):
+        if isinstance(server, BuiltinToolServer) or self._skip_blocked_stdio_listing(server, "catalog"):
             if request.params is not None and request.params.cursor is not None:
                 raise RuntimeError("Upstream catalog is unavailable")
             match request:
@@ -5607,7 +5631,7 @@ class MCPServerManager:
         raw_headers: dict[str, str] | None = None,
         client_ip: str | None = None,
     ) -> list[Prompt]:
-        if isinstance(server, BuiltinArtifactsServer) or self._skip_blocked_stdio_listing(server, "prompt"):
+        if isinstance(server, BuiltinToolServer) or self._skip_blocked_stdio_listing(server, "prompt"):
             return []
         try:
             headers: Final = (
@@ -5689,7 +5713,7 @@ class MCPServerManager:
         *,
         for_owner_lookup: bool = False,
     ) -> tuple[Resource, ...] | ResourceListingFailed:
-        if isinstance(server, BuiltinArtifactsServer) or self._skip_blocked_stdio_listing(server, "resource"):
+        if isinstance(server, BuiltinToolServer) or self._skip_blocked_stdio_listing(server, "resource"):
             return ()
         auth_header: Final = dict(mcp_auth_header) if isinstance(mcp_auth_header, Mapping) else mcp_auth_header
         try:
@@ -5748,7 +5772,7 @@ class MCPServerManager:
         raw_headers: dict[str, str] | None = None,
         client_ip: str | None = None,
     ) -> list[ResourceTemplate]:
-        if isinstance(server, BuiltinArtifactsServer) or self._skip_blocked_stdio_listing(server, "resource template"):
+        if isinstance(server, BuiltinToolServer) or self._skip_blocked_stdio_listing(server, "resource template"):
             return []
         try:
             headers: Final = (
@@ -7251,7 +7275,7 @@ class MCPServerManager:
             ),
             None,
         )
-        if isinstance(mcp_server, (BuiltinLensServer, BuiltinArtifactsServer)):
+        if isinstance(mcp_server, (BuiltinLensServer, BuiltinToolServer)):
             return None
         if (
             not has_active_mcp_request_context()
@@ -7726,7 +7750,7 @@ class MCPServerManager:
                 candidate.alias,
                 candidate.server_name,
                 candidate.name,
-                candidate.server_id if isinstance(candidate, BuiltinArtifactsServer) else None,
+                candidate.server_id if isinstance(candidate, BuiltinToolServer) else None,
             ):
                 if identifier and normalize_server_name(identifier) == (normalized_server_name):
                     return True
@@ -7906,7 +7930,7 @@ class MCPServerManager:
             raise e
 
     @staticmethod
-    def _builtin_artifacts_scope(
+    def _native_tool_scope(
         server_name: str,
         raw_headers: Mapping[str, str] | None,
     ) -> tuple[str, ...] | None:
@@ -7918,8 +7942,9 @@ class MCPServerManager:
                         return parsed
         return (server_name,) if server_name else None
 
-    async def _call_builtin_artifacts_tool(
+    async def _call_native_tool(
         self,
+        server: BuiltinToolServer,
         server_name: str,
         name: str,
         arguments: _ToolArguments | None,
@@ -7930,18 +7955,19 @@ class MCPServerManager:
     ) -> CallToolResult:
         from mcp.types import TextContent
 
-        result: Final = await dispatch_artifact_tool(
+        dispatch: Final = dispatch_memory_tool if isinstance(server, BuiltinMemoryServer) else dispatch_artifact_tool
+        result: Final = await dispatch(
             name,
             arguments,
             user_api_key_auth,
-            scoped_to=self._builtin_artifacts_scope(server_name, raw_headers),
+            scoped_to=self._native_tool_scope(server_name, raw_headers),
             raw_headers=raw_headers,
             client_ip=client_ip,
         )
         if result is not None:
             return result
         return CallToolResult(
-            content=[TextContent(type="text", text=f"Unknown artifact tool: {name}")],
+            content=[TextContent(type="text", text=f"Unknown {server.name} tool: {name}")],
             is_error=True,
         )
 
@@ -7994,8 +8020,9 @@ class MCPServerManager:
         mcp_server: Final = await resolve_usable_server(
             self._resolve_mcp_server_for_tool_call(server_name, name), user_api_key_auth, preflight_token=False
         )
-        if isinstance(mcp_server, BuiltinArtifactsServer):
-            return await self._call_builtin_artifacts_tool(
+        if isinstance(mcp_server, BuiltinToolServer):
+            return await self._call_native_tool(
+                mcp_server,
                 server_name,
                 name,
                 arguments,
@@ -8178,7 +8205,7 @@ class MCPServerManager:
         """
         for server in self.get_registry().values():
             if (
-                isinstance(server, (BuiltinLensServer, BuiltinArtifactsServer))
+                isinstance(server, (BuiltinLensServer, BuiltinToolServer))
                 or self.oauth_discovery_slot(server.server_id) is not None
             ):
                 continue
@@ -8544,7 +8571,7 @@ class MCPServerManager:
             )
 
         status: Literal["healthy", "reachable", "unhealthy", "unknown"] = (
-            "healthy" if isinstance(server, BuiltinArtifactsServer) else "unknown"
+            "healthy" if isinstance(server, BuiltinToolServer) else "unknown"
         )
         health_check_error = None
 
@@ -8554,7 +8581,7 @@ class MCPServerManager:
             and server.auth_type not in (MCPAuth.none, MCPAuth.aws_sigv4)
             and not server.authentication_token
         )
-        if isinstance(server, BuiltinArtifactsServer):
+        if isinstance(server, BuiltinToolServer):
             pass
         elif needs_caller or missing_credentials or self._references_per_user_env_var(server):
             status, health_check_error = await _mcp_server_reachability(server, timeout=MCP_HEALTH_CHECK_TIMEOUT)
@@ -8603,7 +8630,7 @@ class MCPServerManager:
             server_id=server.server_id,
             server_name=server.server_name,
             alias=server.alias,
-            description=(server.mcp_info.get("description") if server.mcp_info else None),
+            description=(server.mcp_info or {}).get("description") or server.description,
             url=server.url,
             transport=server.transport,
             auth_type=server.auth_type,
@@ -8718,7 +8745,7 @@ class MCPServerManager:
             is_config=self.is_config_declared_server(server.server_id) and server.server_id not in self.registry,
             server_name=server.server_name,
             alias=server.alias,
-            description=(server.mcp_info.get("description") if server.mcp_info else None),
+            description=(server.mcp_info or {}).get("description") or server.description,
             url=server.url,
             spec_path=server.spec_path,
             transport=server.transport,

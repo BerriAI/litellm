@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
     subscript,
 )
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     defs_unpacked,
     invalid_type_message,
@@ -851,6 +852,13 @@ SERVICE_TIER_PROVIDERS: Final = FIRST_PARTY_ANTHROPIC_API_PROVIDERS | {"azure_ai
 OPENAI_TO_ANTHROPIC_SERVICE_TIER: Final = MappingProxyType(
     {"auto": "auto", "default": "standard_only", "standard_only": "standard_only"}
 )
+
+ANTHROPIC_TO_OPENAI_SERVICE_TIER: Final = MappingProxyType({"standard_only": "default"})
+
+
+def openai_service_tier(anthropic_tier: str) -> str:
+    return ANTHROPIC_TO_OPENAI_SERVICE_TIER.get(anthropic_tier, anthropic_tier)
+
 
 DROP_UNSUPPORTED_SERVICE_TIER_WARNING: Final = (
     "Dropping unsupported `service_tier` for model=%s (drop_params=True). "
@@ -3564,9 +3572,20 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             for result in _RESPONSE_BLOCKS.validate_python(web_search_results)
             if isinstance((tool_use_id := result.get("tool_use_id")), str)
         }
+        tool_uses: Final = tuple(filter(None, map(_hosted_web_tool_use, blocks)))
+        tool_use_ids: Final = frozenset(call_id for call_id, _, _ in tool_uses)
         return [
-            _hosted_web_call(call_id, tool_name, tool_input, results_by_call.get((call_id, f"{tool_name}_tool_result")))
-            for call_id, tool_name, tool_input in filter(None, map(_hosted_web_tool_use, blocks))
+            *(
+                _hosted_web_call(call_id, str(result_type).removesuffix("_tool_result"), {}, result)
+                for (call_id, result_type), result in results_by_call.items()
+                if call_id not in tool_use_ids
+            ),
+            *(
+                _hosted_web_call(
+                    call_id, tool_name, tool_input, results_by_call.get((call_id, f"{tool_name}_tool_result"))
+                )
+                for call_id, tool_name, tool_input in tool_uses
+            ),
         ]
 
     def _build_provider_specific_fields(
@@ -3842,6 +3861,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             response_format_schema=response_format_schema,
             bill_provider_reported_cost=bills_provider_reported_cost(litellm_params),
         )
+        if litellm_params.get("anthropic_auth_type") == "claude_subscription":
+            set_hidden_param(model_response, "custom_llm_provider", "anthropic")
+            set_hidden_param(model_response, "anthropic_auth_type", "claude_subscription")
         return model_response
 
     @staticmethod

@@ -41,6 +41,8 @@ ARTIFACT_TOOL_NAMES: Final = frozenset(
         "litellm_delete_artifact",
         "litellm_find_artifacts",
         "litellm_share_artifact",
+        "litellm_list_artifact_comments",
+        "litellm_resolve_artifact_comments",
     }
 )
 

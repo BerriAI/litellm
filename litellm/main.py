@@ -263,6 +263,7 @@ from litellm.utils import (
     get_standard_openai_params,
     is_explicitly_disabled_factory,
     mock_completion_streaming_obj,
+    mock_stream_tool_calls_chunk,
     pre_process_non_default_params,
     read_config_args,
     should_run_mock_completion,
@@ -1537,11 +1538,25 @@ def mock_completion(
         if stream is True:
             model_response = ModelResponseStream()
             count_prompt_tokens: Final = admitted_prompt_token_counter(prompt_tokens)
+            tool_calls_chunk: Final = (
+                mock_stream_tool_calls_chunk(
+                    model_response,
+                    cast("Sequence[Mapping[str, object]]", mock_tool_calls),  # cast-ok: mock_tool_calls is a bare list
+                    n,
+                )
+                if mock_tool_calls
+                else None
+            )
             # don't try to access stream object,
             if kwargs.get("acompletion", False) is True:
                 return CustomStreamWrapper(
                     completion_stream=async_mock_completion_streaming_obj(
-                        model_response, mock_response=mock_response, model=model, n=n, prompt_tokens=prompt_tokens
+                        model_response,
+                        mock_response=mock_response,
+                        model=model,
+                        n=n,
+                        prompt_tokens=prompt_tokens,
+                        tool_calls_chunk=tool_calls_chunk,
                     ),
                     model=model,
                     custom_llm_provider="openai",
@@ -1551,7 +1566,12 @@ def mock_completion(
                 )
             return CustomStreamWrapper(
                 completion_stream=mock_completion_streaming_obj(
-                    model_response, mock_response=mock_response, model=model, n=n, prompt_tokens=prompt_tokens
+                    model_response,
+                    mock_response=mock_response,
+                    model=model,
+                    n=n,
+                    prompt_tokens=prompt_tokens,
+                    tool_calls_chunk=tool_calls_chunk,
                 ),
                 model=model,
                 custom_llm_provider="openai",
@@ -2826,6 +2846,12 @@ def _complete_replicate(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
 
 
 def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    from litellm.llms.claude_subscription import ClaudeCodeSubscriptionClient, subscription_url
+
+    subscription: Final = ctx.litellm_params.get("anthropic_auth_type") == "claude_subscription"
+    if subscription and isinstance(ctx.client, ClaudeCodeSubscriptionClient):
+        return ctx.client.completion(ctx)
+
     acompletion: Final = ctx.acompletion
     api_base = ctx.api_base
     api_key = ctx.api_key
@@ -2842,17 +2868,25 @@ def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
     optional_params: Final = ctx.optional_params
     timeout: Final = ctx.timeout
 
-    api_key = api_key or litellm.anthropic_key or litellm.api_key or os.environ.get("ANTHROPIC_API_KEY")
+    api_key = (
+        ctx.api_key
+        if subscription
+        else api_key or litellm.anthropic_key or litellm.api_key or os.environ.get("ANTHROPIC_API_KEY")
+    )
     custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
     # call /messages
     # default route for all anthropic models
     api_base = cast(
         str | None,
-        api_base
-        or litellm.api_base
-        or get_secret("ANTHROPIC_API_BASE")
-        or get_secret("ANTHROPIC_BASE_URL")
-        or "https://api.anthropic.com/v1/messages",
+        subscription_url(ctx.api_base, model)
+        if subscription
+        else (
+            api_base
+            or litellm.api_base
+            or get_secret("ANTHROPIC_API_BASE")
+            or get_secret("ANTHROPIC_BASE_URL")
+            or "https://api.anthropic.com/v1/messages"
+        ),
     )
 
     # Check if we should disable automatic URL suffix appending
@@ -3862,6 +3896,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
                 api_key=api_key,
                 logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
                 client=client,
+                provider_config=AmazonConverseConfig(),
             )
 
         response = call_with_unresolved_arn_thinking_hint(
@@ -5031,6 +5066,10 @@ def completion(
             litellm_params=supplemental_params.params,
             azure_chat_has_explicit_entra=has_explicit_azure_entra_credentials(supplemental_params.params),
         )
+        if kwargs.get("anthropic_auth_type") is not None:
+            from litellm.llms.claude_subscription import validate_anthropic_auth_type
+
+            validate_anthropic_auth_type(kwargs["anthropic_auth_type"], model, custom_llm_provider)
         _record_agentic_loop_params(
             logging_obj=logging,
             requested_model=requested_model,
@@ -5435,6 +5474,7 @@ def completion(
                         *OAUTH_TOKEN_EXCHANGE_KWARGS_KEYS,
                         *provider_oauth_litellm_params,
                         *AGENTIC_LOOP_CONTROL_KWARGS_KEYS,
+                        "anthropic_auth_type",
                         "github_copilot_auth_type",
                         "litellm_credential_name",
                         "github_copilot_host",
@@ -5673,7 +5713,12 @@ def completion(
             top_p=top_p,
             unnarrowed_optional_params=chat_optional_params,
         )
-        route: Final = _completion_route(model, custom_llm_provider, kwargs.get("text_completion") is True)
+        route: Final = (
+            _complete_anthropic
+            if custom_llm_provider == "anthropic"
+            and _dispatch_ctx.litellm_params.get("anthropic_auth_type") == "claude_subscription"
+            else _completion_route(model, custom_llm_provider, kwargs.get("text_completion") is True)
+        )
         if route is None:
             raise LiteLLMUnknownProvider(model=model, custom_llm_provider=custom_llm_provider)
         response: Final = cast(  # cast-ok: every route answers with a response, a stream, or a coroutine of either

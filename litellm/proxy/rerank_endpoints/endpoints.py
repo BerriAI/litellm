@@ -158,6 +158,8 @@ async def rerank(
                 message=getattr(e, "message", error_msg),
                 type=openai_error_type(e, error_status_code(e, 500)),
                 param=openai_error_param(e),
-                headers=litellm_call_id_headers(litellm_call_id),
+                headers=under_caller_headers(
+                    relayable_raised_headers(e), litellm_call_id_headers(litellm_call_id) or {}
+                ),
                 code=error_status_code(e, 500),
             )
