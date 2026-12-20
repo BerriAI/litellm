@@ -10,6 +10,7 @@ from hypothesis import strategies as st
 
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.proxy.agent_endpoints.agent_fields import PARAMS
+from litellm.proxy.agent_endpoints.agent_review import displayed
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, canonical_json_bytes, same_configuration
 from litellm.proxy.agent_endpoints.change_refusal import Refused
 from litellm.proxy.agent_endpoints.proposal_config import MAX_CONFIG_BYTES, created
@@ -271,6 +272,28 @@ def test_a_list_is_replaced_as_it_was_sent() -> None:
     live: Final = agent(litellm_params={"extra_body": {"items": [{"value": 1}], "kept": 1}})
     stored: Final = _stored(edited(live, {"litellm_params": {"extra_body": {"items": items}}}))
     assert stored["litellm_params"] == {"extra_body": {"items": items, "kept": 1}}
+
+
+def test_a_marker_keeps_the_value_it_stands_for_and_nothing_else() -> None:
+    live: Final = agent(
+        litellm_params={"model": "m", "api_key": "k", "extra_body": {"nested": {"token": "t"}, "list": ["a", "b"]}},
+        static_headers={"X": "h"},
+    )
+    shown: Final = json.loads(canonical_json_bytes(displayed(live)))
+    assert shown["litellm_params"] == {
+        "model": "m",
+        "api_key": MARKER,
+        "extra_body": {"nested": {"token": MARKER}, "list": MARKER},
+    }
+    kept: Final = edited(live, {name: shown[name] for name in ("litellm_params", "static_headers")})
+    assert isinstance(kept, AgentSnapshot) and same_configuration(kept, live)
+    for change in (
+        {"static_headers": {"X-Missing": MARKER}},
+        {"litellm_params": {"api_base": f"https://a.example.com/?{MARKER}"}},
+        {"litellm_params": {"client_secret": MARKER}},
+    ):
+        assert _why(edited(live, change))[0] == "invalid_field"
+    assert _why(_with_params(api_key=MARKER)) == ("invalid_field", "litellm_params.api_key")
 
 
 @given(st.dictionaries(st.sampled_from(("a", "b", "c")), st.integers() | st.text(alphabet="xyz"), max_size=3))
