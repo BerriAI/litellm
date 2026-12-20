@@ -115,15 +115,15 @@ from litellm.utils import (
 )
 
 
-@with_config(ConfigDict(extra="allow", strict=True))
+@with_config(ConfigDict(extra="allow"))
 class _PresidioAnonymizeItem(TypedDict, total=False):
     entity_type: ReadOnly[str | None]
 
 
-@with_config(ConfigDict(extra="allow", strict=True))
+@with_config(ConfigDict(extra="allow"))
 class _PresidioAnonymizeResponse(TypedDict):
     text: ReadOnly[str]
-    items: ReadOnly[NotRequired[list[_PresidioAnonymizeItem]]]
+    items: ReadOnly[NotRequired[Sequence[_PresidioAnonymizeItem] | None]]
 
 
 _PRESIDIO_ANONYMIZE_ADAPTER: Final[TypeAdapter[_PresidioAnonymizeResponse | None]] = TypeAdapter(
@@ -1305,7 +1305,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         # already-anonymized text directly.  The old code incorrectly
         # applied anonymizer item positions (which reference the
         # *output* text) to the *original* text, causing offset errors.
-        for item in redacted_text.get("items", []):
+        for item in redacted_text.get("items") or []:
             entity_type = item.get("entity_type", None)
             if entity_type is not None:
                 masked_entity_count[entity_type] = masked_entity_count.get(entity_type, 0) + 1

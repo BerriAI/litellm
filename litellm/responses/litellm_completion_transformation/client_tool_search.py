@@ -222,13 +222,36 @@ def _is_deferred(tool: object) -> bool:
     return spec is not None and spec.defer_loading is True
 
 
-def _without_deferred(tool: ALL_RESPONSES_API_TOOL_PARAMS) -> ALL_RESPONSES_API_TOOL_PARAMS | None:
+def _forced_tool_names(tool_choice: object) -> frozenset[str]:
+    choice_map: Final = as_str_mapping(tool_choice)
+    if choice_map is None:
+        return frozenset()
+    name: Final = choice_map.get("name")
+    if isinstance(name, str) and name:
+        return frozenset((name,))
+    nested_map: Final = as_str_mapping(choice_map.get("function"))
+    if nested_map is not None:
+        nested_name: Final = nested_map.get("name")
+        if isinstance(nested_name, str) and nested_name:
+            return frozenset((nested_name,))
+    return frozenset()
+
+
+def _without_deferred(
+    tool: ALL_RESPONSES_API_TOOL_PARAMS, forced_names: frozenset[str] = frozenset()
+) -> ALL_RESPONSES_API_TOOL_PARAMS | None:
     spec: Final = _tool_spec(tool)
     if spec is None:
         return tool
     if spec.type != "namespace":
-        return None if spec.defer_loading is True else tool
-    eager_members: Final = tuple(member for member in spec.tools if not _is_deferred(member))
+        return None if spec.defer_loading is True and spec.name not in forced_names else tool
+    eager_members: Final = tuple(
+        member
+        for member in spec.tools
+        if not _is_deferred(member)
+        or str(member.get("name") or "") in forced_names
+        or chat_member_name(spec.name, str(member.get("name") or "")) in forced_names
+    )
     if len(eager_members) == len(spec.tools):
         return tool
     if not eager_members:
@@ -280,6 +303,7 @@ def bridge_client_tool_search(
     input: str | ResponseInputParam,
     tools: Sequence[ALL_RESPONSES_API_TOOL_PARAMS] | None,
     loaded_earlier: Sequence[Mapping[str, object]] = (),
+    tool_choice: object = None,
 ) -> ClientToolSearchBridge:
     existing: Final = tuple(tools or ())
     searches_on_client: Final = has_client_tool_search(existing)
@@ -287,8 +311,9 @@ def bridge_client_tool_search(
     search_items: Final = tuple(parsed for item in items if (parsed := _client_tool_search_item(item)) is not None)
     if not searches_on_client and not search_items:
         return ClientToolSearchBridge(input=input, tools=existing, bridged=False)
+    forced_names: Final = _forced_tool_names(tool_choice)
     eager: Final = (
-        tuple(kept for tool in existing if (kept := _without_deferred(tool)) is not None)
+        tuple(kept for tool in existing if (kept := _without_deferred(tool, forced_names)) is not None)
         if searches_on_client
         else existing
     )

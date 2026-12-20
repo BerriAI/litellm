@@ -9,6 +9,7 @@ from pydantic import StrictBool, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import LiteLLM_TeamTable, UserAPIKeyAuth
 from litellm.proxy.policy_engine.pipeline_executor import PipelineExecutor
 from litellm.proxy.utils import premium_user_check
@@ -30,6 +31,23 @@ def can_modify_guardrails(team_obj: LiteLLM_TeamTable | None) -> bool:
             return False
 
     return True
+
+
+_OBJECTS: Final = TypeAdapter(tuple[object, ...])
+
+
+def _list_guardrail_names(entry: object) -> tuple[str, ...]:
+    if isinstance(entry, str):
+        return (entry,)
+    entry_map: Final = as_str_mapping(entry)
+    if entry_map is not None:
+        return tuple(entry_map)
+    return ()
+
+
+def _callbacks_for_guardrail_name(name: str) -> Sequence[str]:
+    mapped: Final = litellm.guardrail_name_config_map.get(name)
+    return mapped.callbacks if mapped is not None else (name,)
 
 
 async def should_proceed_based_on_metadata(data: Mapping[str, object], guardrail_name: str) -> bool:
@@ -72,6 +90,15 @@ async def should_proceed_based_on_metadata(data: Mapping[str, object], guardrail
 
                 # Do no proceeed if - "metadata": { "guardrails": { "lakera_prompt_injection": false } }
                 return False
+
+            if isinstance(request_guardrails, list):
+                entries: Final = _OBJECTS.validate_python(request_guardrails)
+                selected_names: Final = tuple(chain.from_iterable(_list_guardrail_names(entry) for entry in entries))
+                selected_callbacks: Final = tuple(
+                    chain.from_iterable(_callbacks_for_guardrail_name(name) for name in selected_names)
+                )
+                verbose_proxy_logger.debug("requested_callback_names %s", selected_callbacks)
+                return guardrail_name in selected_callbacks
 
     return True
 

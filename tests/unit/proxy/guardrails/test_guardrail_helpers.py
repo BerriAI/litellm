@@ -9,7 +9,7 @@ from fastapi import HTTPException
 import litellm
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
+from litellm.proxy.guardrails.guardrail_helpers import should_proceed_based_on_metadata, validate_guardrail_names
 
 DB_ROWS: Final = MappingProxyType({"valid": "active", "also-valid": "active", "submitted": "pending_review"})
 
@@ -422,3 +422,35 @@ async def test_strict_guardrails_validate_the_selected_fallback(
                 assert result.choices[0].message.content == expected
     finally:
         REQUEST_AUTH.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("metadata_guardrails", "callback_name", "expected"),
+    (
+        (["selected_guardrail"], "lakera_prompt_injection", False),
+        ([{"selected_guardrail": {"extra_body": {"k": "v"}}}], "lakera_prompt_injection", False),
+        (["mapped_guardrail"], "lakera_prompt_injection", True),
+        ([{"mapped_guardrail": {"extra_body": {"k": "v"}}}], "lakera_prompt_injection", True),
+        (["lakera_prompt_injection"], "lakera_prompt_injection", True),
+    ),
+    ids=("unselected_str", "unselected_dict", "selected_mapped_str", "selected_mapped_dict", "selected_direct"),
+)
+async def test_should_proceed_based_on_metadata_handles_list_guardrails(
+    monkeypatch: pytest.MonkeyPatch,
+    metadata_guardrails: list[object],
+    callback_name: str,
+    expected: bool,
+) -> None:
+    from litellm.types.guardrails import GuardrailItem
+
+    monkeypatch.setattr(
+        litellm,
+        "guardrail_name_config_map",
+        {"mapped_guardrail": GuardrailItem(guardrail_name="mapped_guardrail", callbacks=["lakera_prompt_injection"])},
+    )
+    allowed: Final = await should_proceed_based_on_metadata(
+        {"metadata": {"guardrails": metadata_guardrails}},
+        callback_name,
+    )
+    assert allowed is expected

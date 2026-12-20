@@ -52,9 +52,11 @@ from litellm.proxy.auth.auth_checks import (
     can_agent_call_model,
     can_key_call_resolved_model,
     can_user_call_model,
+    get_team_object,
     get_user_object,
     key_model_aliases_for_auth_check,
     model_matches_any_wildcard_pattern_in_list,
+    personal_key_team_model_access_applies,
     team_model_aliases_for_auth_check,
 )
 from litellm.proxy.auth.auth_exception_handler import (
@@ -1252,12 +1254,42 @@ def _granted_names(user_api_key_dict: UserAPIKeyAuth) -> frozenset[str]:
     return frozenset(name for name in grants if isinstance(name, str))
 
 
+async def _personal_key_team_models(user_api_key_dict: UserAPIKeyAuth, team_id: str) -> frozenset[str]:
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    try:
+        team: Final = await get_team_object(
+            team_id=team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            parent_otel_span=user_api_key_dict.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+            check_db_only=False,
+        )
+    except Exception as exc:  # noqa: BLE001  # an unloadable team grants nothing
+        verbose_proxy_logger.debug("Skipping team %s while resolving health model grants: %s", team_id, exc)
+        return frozenset()
+    return frozenset(name for name in _OBJECTS.validate_python(team.models) if isinstance(name, str))
+
+
+async def _personal_key_team_model_grants(
+    user_api_key_dict: UserAPIKeyAuth, owner: LiteLLM_UserTable | None
+) -> frozenset[str]:
+    if not personal_key_team_model_access_applies(user_api_key_dict) or owner is None or not owner.teams:
+        return frozenset()
+    per_team: Final[Sequence[frozenset[str]]] = [
+        await _personal_key_team_models(user_api_key_dict, tid) for tid in dict.fromkeys(owner.teams)
+    ]
+    return frozenset[str]().union(*per_team)
+
+
 async def _names_any_limit_grants(user_api_key_dict: UserAPIKeyAuth, owner: LiteLLM_UserTable | None) -> frozenset[str]:
     owner_grants: Final = _ModelGrants.model_validate(owner).models if owner is not None else ()
     return (
         _granted_names(user_api_key_dict)
         | frozenset(name for name in owner_grants if isinstance(name, str))
         | await agent_model_grants(user_api_key_dict)
+        | await _personal_key_team_model_grants(user_api_key_dict, owner)
     )
 
 

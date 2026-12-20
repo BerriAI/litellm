@@ -7794,3 +7794,14 @@ async def test_logging_hook_masks_pii_in_speech_metadata_style_but_keeps_the_spe
         )
 
     assert logged["messages"] == _SPEECH_STYLE_MASKED_MESSAGES
+
+
+def test_presidio_anonymize_response_accepts_null_items_and_extra_fields() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.presidio import _PRESIDIO_ANONYMIZE_ADAPTER
+
+    validated: Final = _PRESIDIO_ANONYMIZE_ADAPTER.validate_python({"text": "masked", "items": None, "extra": 1})
+    assert validated is not None
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True)
+    counts: Final[dict[str, int]] = {}
+    assert guardrail._finalize_presidio_anonymize_simple(validated, counts) == "masked"
+    assert counts == {}

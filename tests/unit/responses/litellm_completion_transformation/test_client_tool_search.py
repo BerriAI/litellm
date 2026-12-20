@@ -109,3 +109,16 @@ def test_a_loaded_tool_that_was_never_deferred_stays_undeferred() -> None:
     bridged: Final = bridge_client_tool_search([_SEARCH_CALL, _search_output(loaded_lint)], [_CODEX_TOOL_SEARCH])
 
     assert bridged.tools == (_CODEX_TOOL_SEARCH, loaded_lint)
+
+
+def test_forced_tool_choice_target_is_kept_when_deferred() -> None:
+    deferred: Final = {**_SHELL, "name": "deploy", "defer_loading": True}
+    other_deferred: Final = {**_SHELL, "name": "rollback", "defer_loading": True}
+
+    bridged: Final = bridge_client_tool_search(
+        "hi",
+        [_CODEX_TOOL_SEARCH, _SHELL, deferred, other_deferred],
+        tool_choice={"type": "function", "name": "deploy"},
+    )
+
+    assert bridged.tools == (_CODEX_TOOL_SEARCH, _SHELL, deferred)

@@ -12337,3 +12337,43 @@ async def test_microsoft_sso_readiness_login_and_callback_read_secret_from_secre
             assert fallback_readiness.status_code == 200, fallback_readiness.text
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_cli_sso_key_generate_on_dbless_disabled_ui_rejects_bad_key_and_hides_setup_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.constants import LITELLM_CLI_SOURCE_IDENTIFIER
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints.ui_sso import _get_cli_sso_flow_cache_key, google_login
+
+    cache: Final = DualCache()
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/sso/key/generate",
+            "query_string": b"",
+            "headers": [],
+            "scheme": "http",
+            "server": ("localhost", 4000),
+        }
+    )
+    monkeypatch.setenv("DISABLE_ADMIN_UI", "true")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setattr(proxy_server, "cli_sso_session_cache", cache)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+
+    with pytest.raises(HTTPException) as bad_key_exc:
+        await google_login(request=request, source=LITELLM_CLI_SOURCE_IDENTIFIER, key="unknown-key")
+    assert bad_key_exc.value.status_code == 400
+
+    valid_login_id: Final = "cli-validkey123456"
+    cache.set_cache(
+        key=_get_cli_sso_flow_cache_key(valid_login_id),
+        value={"status": "pending", "poll_secret_hash": "test-hash"},
+    )
+    response: Final = await google_login(request=request, source=LITELLM_CLI_SOURCE_IDENTIFIER, key=valid_login_id)
+    body: Final = response.body.decode("utf-8") if isinstance(response.body, bytes) else str(response.body)
+    assert "Admin UI Disabled" in body
+    assert "Environment Setup" not in body

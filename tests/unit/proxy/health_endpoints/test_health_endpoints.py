@@ -6430,3 +6430,76 @@ async def test_unsaved_chatgpt_account_probe_requires_proxy_admin(
                 await call
             assert error.value.code == "403"
             assert len(upstream.calls) == 0
+
+
+@pytest.mark.asyncio
+async def test_health_reaches_wildcard_deployment_via_personal_key_team_access(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_TeamTableCachedObj, Member
+    from litellm.proxy.auth.auth_checks import NO_TEAM_MEMBERSHIP_SENTINEL
+    from litellm.redis.stores.auth_cache import AuthObject
+    from litellm.proxy.common_utils.model_listing_utils import CallerAliases
+    from litellm.proxy.health_endpoints._health_endpoints import _deployments_key_may_reach
+
+    deployments: Final = [
+        {
+            "model_name": "openai/*",
+            "litellm_params": {"model": "openai/*", "api_key": "test-key"},
+            "model_info": {"id": "dep-openai-wildcard"},
+        },
+        {
+            "model_name": "anthropic/*",
+            "litellm_params": {"model": "anthropic/*", "api_key": "test-key"},
+            "model_info": {"id": "dep-anthropic-wildcard"},
+        },
+    ]
+    router: Final = Router(model_list=deployments)
+    owner: Final = LiteLLM_UserTable(user_id="user-personal", teams=["team-alpha"], models=[])
+    team: Final = LiteLLM_TeamTableCachedObj(
+        team_id="team-alpha",
+        models=["openai/gpt-4o"],
+        members_with_roles=[Member(user_id="user-personal", role="user")],
+    )
+    key: Final = UserAPIKeyAuth(
+        api_key="sk-personal",
+        user_id="user-personal",
+        team_id=None,
+        models=[],
+        team_models=[],
+        user_role=LitellmUserRoles.INTERNAL_USER,
+    )
+    cache: Final = DualCache()
+    await cache.async_set_cache(
+        key=AuthObject.team_membership_reservation(user_id="user-personal", team_id="team-alpha"),
+        value=NO_TEAM_MEMBERSHIP_SENTINEL,
+    )
+
+    monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", True)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    with (
+        patch(
+            "litellm.proxy.health_endpoints._health_endpoints.get_team_object",
+            new=AsyncMock(return_value=team),
+        ),
+        patch(
+            "litellm.proxy.auth.auth_checks.get_team_object",
+            new=AsyncMock(return_value=team),
+        ),
+        patch(
+            "litellm.proxy.auth.auth_checks.get_user_object",
+            new=AsyncMock(return_value=owner),
+        ),
+    ):
+        reachable: Final = await _deployments_key_may_reach(
+            deployments,
+            CallerAliases(None, None, None),
+            key,
+            owner,
+            router,
+        )
+
+    assert "dep-openai-wildcard" in reachable.model_ids
+    assert "dep-anthropic-wildcard" not in reachable.model_ids

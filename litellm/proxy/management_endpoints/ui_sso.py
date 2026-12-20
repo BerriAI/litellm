@@ -1308,10 +1308,16 @@ async def google_login(
     if admin_ui_is_disabled and not is_cli_sso_login:
         return admin_ui_disabled()
 
+    early_cli_flow: Final[Mapping[str, object] | None] = (
+        _get_cli_sso_flow_or_raise(login_id=key, cache=cli_sso_session_cache)
+        if is_cli_sso_login and admin_ui_is_disabled
+        else None
+    )
+
     ####### Detect DB + MASTER KEY in .env #######
     missing_env_vars: Final = show_missing_vars_in_env()
     if missing_env_vars is not None:
-        return missing_env_vars
+        return admin_ui_disabled() if admin_ui_is_disabled else missing_env_vars
 
     allow_iap_login: Final = not is_cli_sso_login and user_custom_ui_sso_sign_in_handler is None
     if (
@@ -1328,7 +1334,11 @@ async def google_login(
     )
 
     cli_flow: Final[Mapping[str, object] | None] = (
-        _get_cli_sso_flow_or_raise(login_id=key, cache=cli_sso_session_cache) if is_cli_sso_login else None
+        early_cli_flow
+        if early_cli_flow is not None
+        else _get_cli_sso_flow_or_raise(login_id=key, cache=cli_sso_session_cache)
+        if is_cli_sso_login
+        else None
     )
     prefill_user_code: Final = (
         user_code if _cli_sso_verification_uri_complete_enabled() and _is_valid_cli_sso_user_code(user_code) else None
