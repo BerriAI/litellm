@@ -25448,7 +25448,14 @@ async def _team_admin_generates_member_key(
     find_owner: AsyncMock,
     generate_key: AsyncMock,
     editable_fields: tuple[str, ...] = ("create_member_keys",),
+    member_id: str = "member-1",
+    team_table: LiteLLM_TeamTableCachedObj = _MEMBER_KEY_TEAM,
+    affix_rules: Sequence[Mapping[str, str]] = (),
 ) -> GenerateKeyResponse:
+    from litellm.proxy import proxy_server
+
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": list(affix_rules)}})
     prisma_client: Final = MagicMock()
     prisma_client.writer_db.litellm_usertable.find_unique = find_owner
     with (
@@ -25456,6 +25463,7 @@ async def _team_admin_generates_member_key(
         patch("litellm.proxy.proxy_server.llm_router", None),
         patch("litellm.proxy.proxy_server.premium_user", False),
         patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
+        patch("litellm.proxy.proxy_server.proxy_config", loaded),
         patch(
             "litellm.proxy.proxy_server.general_settings",
             {"team_admin_editable_team_fields": list(editable_fields)},
@@ -25466,10 +25474,10 @@ async def _team_admin_generates_member_key(
         ),
     ):
         return await _common_key_generation_helper(
-            data=GenerateKeyRequest(user_id="member-1", team_id="team-1"),
+            data=GenerateKeyRequest(user_id=member_id, team_id="team-1"),
             user_api_key_dict=UserAPIKeyAuth(user_id="team-admin-1", user_role=LitellmUserRoles.INTERNAL_USER),
             litellm_changed_by=None,
-            team_table=_MEMBER_KEY_TEAM,
+            team_table=team_table,
         )
 
 
@@ -25520,6 +25528,72 @@ async def test_team_admin_cannot_create_a_key_owned_by_a_proxy_admin_teammate():
 
     assert exc.value.status_code == 403
     generate_key.assert_not_awaited()
+
+
+_AFFIXED_MEMBER_TEAM: Final = LiteLLM_TeamTableCachedObj(
+    team_id="team-1",
+    members_with_roles=[Member(user_id="team-admin-1", role="admin"), Member(user_id="adm1_example", role="user")],
+)
+
+
+def _stored_roles(roles: Mapping[str, str]) -> AsyncMock:
+    return AsyncMock(
+        side_effect=lambda where: MagicMock(user_role=roles[where["user_id"]]) if where["user_id"] in roles else None
+    )
+
+
+@pytest.mark.asyncio
+async def test_team_admin_cannot_create_a_member_key_for_an_affixed_id_that_runs_as_a_proxy_admin():
+    generate_key: Final = AsyncMock()
+    roles: Final = {
+        "adm1_example": LitellmUserRoles.INTERNAL_USER.value,
+        "adm1": LitellmUserRoles.PROXY_ADMIN.value,
+    }
+
+    with pytest.raises(HTTPException) as exc:
+        await _team_admin_generates_member_key(
+            _stored_roles(roles),
+            generate_key,
+            member_id="adm1_example",
+            team_table=_AFFIXED_MEMBER_TEAM,
+            affix_rules=({"suffix": "_example"},),
+        )
+
+    assert exc.value.status_code == 403
+    assert LitellmUserRoles.PROXY_ADMIN.value in str(exc.value.detail)
+    generate_key.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("affix_rules", "roles"),
+    [
+        (
+            ({"suffix": "_example"},),
+            {"adm1_example": LitellmUserRoles.INTERNAL_USER.value, "adm1": LitellmUserRoles.INTERNAL_USER.value},
+        ),
+        (({"suffix": "_example"},), {"adm1_example": LitellmUserRoles.INTERNAL_USER.value}),
+        (
+            (),
+            {"adm1_example": LitellmUserRoles.INTERNAL_USER.value, "adm1": LitellmUserRoles.PROXY_ADMIN.value},
+        ),
+    ],
+    ids=["runs_as_an_internal_user", "runs_as_an_id_with_no_row", "rule_unset"],
+)
+async def test_team_admin_creates_a_member_key_for_an_affixed_id_that_runs_as_no_proxy_admin(
+    affix_rules: tuple[Mapping[str, str], ...], roles: Mapping[str, str]
+) -> None:
+    generate_key: Final = AsyncMock(return_value={"key": "sk-member", "user_id": "adm1_example", "team_id": "team-1"})
+
+    await _team_admin_generates_member_key(
+        _stored_roles(roles),
+        generate_key,
+        member_id="adm1_example",
+        team_table=_AFFIXED_MEMBER_TEAM,
+        affix_rules=affix_rules,
+    )
+
+    assert generate_key.await_args.kwargs["user_id"] == "adm1_example"
 
 
 @pytest.mark.asyncio

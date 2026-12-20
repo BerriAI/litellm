@@ -46,6 +46,7 @@ from litellm.proxy.mcp_server.idp_token_exchange import (
 )
 from litellm.proxy.mcp_server.oauth_utils import proxy_base_url_from_env
 from litellm.types.proxy.agent_identity import AgentIdentityFailure, AgentStamp
+from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 
 if TYPE_CHECKING:
     from litellm.proxy.proxy_server import MappedUserId
@@ -317,7 +318,10 @@ def proxy_user_lookup(get_user: GetUser) -> LookupUser:
 
 def proxy_deactivated_lookup(get_user: GetUser) -> LookupDeactivated:
     async def lookup_deactivated(user_id: str) -> bool:
-        user: Final = await get_user(user_id=user_id, user_email=None, sso_user_id=user_id)
+        try:
+            user: Final = await get_user(user_id=user_id, user_email=None, sso_user_id=user_id)
+        except UserNotFoundError:
+            return False
         return user is not None and deactivated(user)
 
     return lookup_deactivated

@@ -179,6 +179,7 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (  # n
 )
 from litellm.proxy.management_endpoints.router_weights import validate_router_settings_weights
 from litellm.proxy.management_endpoints.team_admin_field_permissions import (
+    TEAM_ADMIN_MEMBER_KEY_OWNER_ROLES,
     TEAM_ADMIN_MEMBER_KEY_TYPE,
     team_admin_key_edit_verdict,
     team_admin_key_request_or_raise,
@@ -302,6 +303,8 @@ if TYPE_CHECKING:
     import prisma
     from prisma import Prisma
     from prisma import models as prisma_models
+
+    from litellm.proxy.proxy_server import MappedUserId
 
 _RepositoryModelT = TypeVar("_RepositoryModelT", bound=BaseModel)
 
@@ -1774,6 +1777,19 @@ async def _stored_user_role(prisma_client: PrismaClient | None, user_id: str | N
     return user_row.user_role if user_row is not None else None
 
 
+async def _member_key_owner_role(
+    prisma_client: PrismaClient | None,
+    user_id: str | None,
+    mapped_user_id: Callable[[str], "MappedUserId"],
+) -> str | None:
+    stored_role: Final = await _stored_user_role(prisma_client, user_id)
+    if user_id is None or stored_role not in TEAM_ADMIN_MEMBER_KEY_OWNER_ROLES:
+        return stored_role
+    runs_as: Final = mapped_user_id(user_id).user_id
+    runs_as_role: Final = None if runs_as == user_id else await _stored_user_role(prisma_client, runs_as)
+    return stored_role if runs_as_role is None else runs_as_role
+
+
 def validated_customer_key_metadata(
     metadata: object,
     existing_metadata: object,
@@ -1822,7 +1838,7 @@ async def _common_key_generation_helper(
                 general_settings,
                 key_type=data.key_type,
                 owner_role=(
-                    await _stored_user_role(prisma_client, data.user_id)
+                    await _member_key_owner_role(prisma_client, data.user_id, proxy_server.proxy_config.mapped_user_id)
                     if team_admin_may_create_member_keys(general_settings)
                     else None
                 ),

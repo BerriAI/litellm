@@ -40,6 +40,7 @@ from litellm.proxy.mcp_server.id_jag_grant import (
     select_team,
     subject_resolver,
 )
+from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 
 ISSUER = "https://idp.example.com"
 GATEWAY = "https://gateway.example.com"
@@ -600,7 +601,9 @@ async def test_the_deactivated_lookup_reports_only_a_row_scim_deactivated(
     row: LiteLLM_UserTable | None, expected: bool
 ):
     async def get_user(*, user_id, user_email, sso_user_id):
-        return row if user_id == sso_user_id == "a1_example" else None
+        if row is None or user_id != sso_user_id:
+            raise UserNotFoundError(user_id=user_id)
+        return row
 
     assert await proxy_deactivated_lookup(get_user)("a1_example") is expected
 

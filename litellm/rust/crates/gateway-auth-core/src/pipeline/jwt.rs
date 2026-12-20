@@ -3,7 +3,7 @@ use litellm_config::{LitellmRole, RbacRole, UnregisteredJwtClientBehavior as Beh
 use serde_json::{Map, Value};
 
 use crate::{
-    Affiliation, AuthHost, Error, Holder, JwtDenial, Named, Rows, Token,
+    Affiliation, AgentIdentityFailure, AuthHost, Error, Holder, JwtDenial, Named, Rows, Token,
     authn::jwt::{
         self, Claims, JwtRequest, JwtSettings, KeyOrigin, MappedJwt,
         mapping::{self, Mapping, Pending, Resolved},
@@ -152,20 +152,27 @@ fn original_user_id<R: Rows>(
 
 async fn refuse_deactivated_original<H: AuthHost>(
     host: &H,
+    caller: &Caller<H::Rows>,
     original_user_id: Option<&str>,
 ) -> Result<(), Error> {
     let Some(original_user_id) = original_user_id else {
         return Ok(());
     };
-    if Error::absent_unless_declined(host.find_key_owner(original_user_id).await)?
+    if !Error::absent_unless_declined(host.find_key_owner(original_user_id).await)?
         .is_some_and(|row| row.deactivated)
     {
-        return Err(JwtDenial::UserDeactivated {
-            user_id: Some(original_user_id.to_owned()),
-        }
-        .into());
+        return Ok(());
     }
-    Ok(())
+    Err(match caller.agent {
+        Some(_) => JwtDenial::AgentIdentity(AgentIdentityFailure {
+            policy_unavailable: false,
+            message: "The delegated person has been deactivated".to_owned(),
+        }),
+        None => JwtDenial::UserDeactivated {
+            user_id: Some(original_user_id.to_owned()),
+        },
+    }
+    .into())
 }
 
 /// `JWTAuthManager.authorize_jwt` after `authenticate_jwt`: the caller and what it may call, then
@@ -258,7 +265,7 @@ async fn admin<H: AuthHost>(
     )
     .await?;
     let original_user_id = original_user_id(&caller, claims, settings, user_id.as_deref());
-    refuse_deactivated_original(host, original_user_id.as_deref()).await?;
+    refuse_deactivated_original(host, &caller, original_user_id.as_deref()).await?;
     let user = user::admin_user(
         host,
         claims,
@@ -346,6 +353,7 @@ async fn resolve_jwt_principal<H: AuthHost>(
     let upsert = provisioned.is_some_and(|provisioning| provisioning.user_id_upsert);
     refuse_deactivated_original(
         host,
+        &caller,
         original_user_id(&caller, claims, settings, user_id.as_deref()).as_deref(),
     )
     .await?;
@@ -1488,7 +1496,11 @@ mod tests {
     #[case::active(&[], Ok((Some("a1".to_owned()), Some("a1_example".to_owned()))))]
     #[case::scim_deactivated(
         &["a1_example"],
-        Err(JwtDenial::UserDeactivated { user_id: Some("a1_example".to_owned()) }.into())
+        Err(JwtDenial::AgentIdentity(AgentIdentityFailure {
+            policy_unavailable: false,
+            message: "The delegated person has been deactivated".to_owned(),
+        })
+        .into())
     )]
     #[tokio::test]
     async fn a_delegated_agent_acting_for_a_suffixed_login_is_refused_and_logged_as_that_login(
