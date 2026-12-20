@@ -2392,8 +2392,8 @@
   },
   "memory": {
     "settings": {
-      "beta": "Memory content search (beta)",
-      "enable": "To search personal, team, and organization memories, set beta_memory_features_enabled to true under litellm_settings and restart the gateway.",
+      "beta": "Beta memory features",
+      "enable": "To enable memory content search and agent memory, set beta_memory_features_enabled to true under litellm_settings and restart the gateway. For semantic search, also set memory_embedding_model.",
       "feedback": "Share feedback on GitHub",
       "title": "Memory settings",
       "demo": "MCP clients can remember personal, team and organization facts across conversations. Try asking “Remember that I prefer brief summaries.” Then open a new chat and ask “What kind of summaries do I prefer?”",

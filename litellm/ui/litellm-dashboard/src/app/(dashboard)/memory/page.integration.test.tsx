@@ -40,7 +40,8 @@ describe("Memory page access by role", () => {
       return Response.json(path.endsWith("/memory/settings") ? { enabled: false } : { memories: [], total: 0 });
     });
     renderAs("Admin");
-    expect(await screen.findByText(/beta_memory_features_enabled/)).toBeInTheDocument();
+    expect(await screen.findByText(/beta_memory_features_enabled/)).toHaveTextContent(/agent memory/i);
+    expect(screen.getByText(/For semantic search/)).toHaveTextContent("memory_embedding_model");
     expect(screen.getByRole("link", { name: "Share feedback on GitHub" })).toHaveAttribute(
       "href",
       expect.stringContaining("/discussions/"),

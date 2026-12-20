@@ -141,9 +141,7 @@ async def dispatch_memory_tool(
 
     async def run(data: Mapping[str, object]) -> GatewayNativeToolRun:
         try:
-            store: Final = await scoped.store_for(
-                key, include_agents=tool in ("update_knowledge", "delete_knowledge") or data.get("scope") == "agent"
-            )
+            store: Final = await scoped.store_for(key)
             if tool == "search_knowledge":
                 page: Final = await store.search(scoped.SearchMemory.model_validate(data))
                 entries: Final = [

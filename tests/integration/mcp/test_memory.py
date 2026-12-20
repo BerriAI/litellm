@@ -1,7 +1,9 @@
 import json
+import os
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Final
 
@@ -9,13 +11,20 @@ import jwt
 import pytest
 import yaml
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import HTTPException
 from integration._support.client import Gateway, Scenario, string_value
 from integration._support.mcp import McpCaller
+from integration._support.prisma_clients import connected_proxy_prisma
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue
 
+import litellm
+from litellm.proxy import proxy_server
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.mcp_server.memory_tools import MEMORY_ID as MEMORY_SERVER_ID
+from litellm.proxy.memory import scoped
+from litellm.repositories.database import Database
 
 _TENANT: Final = str(uuid.uuid4())
 _ISSUER: Final = f"https://login.microsoftonline.com/{_TENANT}/v2.0"
@@ -304,6 +313,38 @@ def test_virtual_key_requires_an_explicit_agent_grant_for_memory(memory_gateway:
         assert memory_gateway.request("GET", path, key=granted).json()["value"] == body["content"]
         assert memory_gateway.request("GET", path, key=ungranted).status_code in (403, 404)
         assert memory_gateway.request("POST", "/v1/memory", body, key=ungranted).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_agent_grant_revoked_during_embedding_blocks_the_write(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url: Final = gateway.database_url or os.environ["DATABASE_URL"]
+    with gateway.scenario() as scenario:
+        agent: Final = _agent(gateway, scenario)
+        user: Final = scenario.user(user_role="internal_user", object_permission={"agents": [agent]})
+        auth: Final = UserAPIKeyAuth(user_id=user, jwt_claims={"sub": user})
+        async with connected_proxy_prisma(url) as client:
+            database: Final = await Database.open(client, url, None, writer_connections=2, reader_connections=0)
+            try:
+                monkeypatch.setattr(proxy_server, "prisma_client", client)
+                monkeypatch.setattr(litellm, "beta_memory_features_enabled", True)
+                store: Final = await scoped.store_for(auth)
+
+                async def revoke(texts: Sequence[str]) -> tuple[tuple[float, ...], ...]:
+                    await client.writer_db.execute_raw(
+                        'UPDATE "LiteLLM_UserTable" SET object_permission_id=NULL WHERE user_id=$1', user
+                    )
+                    return ((1.0,),)
+
+                request: Final = scoped.SaveMemory(scope="agent", scope_id=agent, content="Release checklist")
+                identity: Final = str(uuid.uuid4())
+                with pytest.raises(HTTPException) as denied:
+                    await replace(store, encode=revoke).save(request, identity)
+                assert denied.value.status_code == 409
+                assert gateway.rows('SELECT memory_id FROM "LiteLLM_MemoryTable" WHERE memory_id=%s', (identity,)) == []
+            finally:
+                await database.aclose()
 
 
 def test_autonomous_agents_have_their_own_memory_without_a_user(

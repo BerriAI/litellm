@@ -322,7 +322,7 @@ async def create_memory(
 ):
     """Create a new memory entry for the caller (or, for admins, any scope)."""
     if isinstance(body, scoped.SaveMemory):
-        store: Final = await scoped.store_for(user_api_key_dict, include_agents=body.scope == "agent")
+        store: Final = await scoped.store_for(user_api_key_dict)
         return await store.save(body, str(uuid.uuid4()))
     _require_legacy_access(request)
     prisma_client: Final = _require_prisma()
@@ -396,7 +396,7 @@ async def list_memory(
     if query is not None or scope is not None or scope_id is not None:
         if search is not None or key is not None or key_prefix is not None:
             raise HTTPException(400, "Use query for content search or search for key lookup.")
-        store: Final = await scoped.store_for(user_api_key_dict, include_agents=scope == "agent")
+        store: Final = await scoped.store_for(user_api_key_dict)
         return await store.search(
             scoped.SearchMemory(query=query or "", scope=scope, scope_id=scope_id, page=page, page_size=page_size),
         )
