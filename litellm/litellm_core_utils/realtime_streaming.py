@@ -1955,6 +1955,10 @@ class RealTimeStreaming:
             self.provider_config is None or self.provider_config.has_assistant_turn()
         )
 
+    @property
+    def _ends_sessions_with_normal_close(self) -> bool:
+        return self.provider_config is not None and self.provider_config.ends_sessions_with_normal_close()
+
     def _should_disable_vad_auto_response(self) -> bool:
         """Transcription and translation sessions have no assistant turn to gate and reject realtime session updates."""
         return (
@@ -2470,7 +2474,7 @@ class RealTimeStreaming:
         try:
             await self._relay_backend_messages()
         except websockets.exceptions.ConnectionClosed as e:
-            if isinstance(e, websockets.exceptions.ConnectionClosedOK):
+            if isinstance(e, websockets.exceptions.ConnectionClosedOK) and self._ends_sessions_with_normal_close:
                 verbose_logger.debug("Realtime backend closed normally - %s", e)
             elif self._listens_only:
                 verbose_logger.warning("The provider closed the connection the proxy listens to a call on - %s", e)

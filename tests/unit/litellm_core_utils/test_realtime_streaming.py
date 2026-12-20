@@ -214,17 +214,24 @@ async def test_backend_to_client_send_text_receives_str_not_bytes():
 
 
 @pytest.mark.asyncio
-async def test_normal_provider_websocket_close_is_not_logged_as_an_error(caplog: pytest.LogCaptureFixture):
+@pytest.mark.parametrize(
+    ("provider_config", "logged_as_error"),
+    [(None, True), (ElevenLabsDialogueConfig(), False)],
+    ids=["provider_without_normal_session_close", "elevenlabs_dialogue"],
+)
+async def test_normal_provider_websocket_close_is_logged_as_an_error_only_for_providers_that_never_close_normally(
+    caplog: pytest.LogCaptureFixture, provider_config: BaseRealtimeConfig | None, logged_as_error: bool
+):
     client_ws = MagicMock()
     client_ws.send_text = AsyncMock()
     backend_ws = MagicMock()
     backend_ws.recv = AsyncMock(side_effect=ConnectionClosedOK(Close(1000, ""), None))
-    streaming = RealTimeStreaming(client_ws, backend_ws, _mock_logging())
+    streaming = RealTimeStreaming(client_ws, backend_ws, _mock_logging(), provider_config=provider_config)
 
     with caplog.at_level(logging.ERROR, logger=verbose_logger.name):
         await streaming.backend_to_client_send_messages()
 
-    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert bool([record for record in caplog.records if record.levelno >= logging.ERROR]) is logged_as_error
 
 
 @pytest.mark.asyncio

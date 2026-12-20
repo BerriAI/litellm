@@ -353,6 +353,9 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
     def has_assistant_turn(self) -> bool:
         return False
 
+    def ends_sessions_with_normal_close(self) -> bool:
+        return True
+
     def transform_realtime_request(
         self, message: str, model: str, session_configuration_request: str | None = None
     ) -> tuple[str, ...]:
