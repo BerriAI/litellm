@@ -20611,7 +20611,7 @@
         "unknownDate": "日期未知"
       },
       "costs": {
-        "perSecondTooltip": "每百万 Token 成本，/s 表示每秒输出成本",
+        "perSecondTooltip": "每百万 Token 成本，/s 表示每秒输入或输出成本",
         "tooltip": "每百万 Token 成本",
         "input": "输入",
         "output": "输出"

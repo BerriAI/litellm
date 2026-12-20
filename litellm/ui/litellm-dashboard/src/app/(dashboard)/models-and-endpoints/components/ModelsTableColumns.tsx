@@ -254,8 +254,13 @@ function CostRow({ label, value }: { label: string; value: string }) {
 
 function CostsCell({ model }: { model: ModelData }) {
   const { t } = useTranslation();
-  const { input_cost: inputCost, output_cost: outputCost, output_cost_per_second: perSecond } = model;
-  const hasPerSecond = perSecond != null;
+  const {
+    input_cost: inputCost,
+    output_cost: outputCost,
+    input_cost_per_second: inputPerSecond,
+    output_cost_per_second: outputPerSecond,
+  } = model;
+  const hasPerSecond = inputPerSecond != null || outputPerSecond != null;
   const showInput = inputCost != null && (!hasPerSecond || Number(inputCost) > 0);
   const showOutput = outputCost != null && (!hasPerSecond || Number(outputCost) > 0);
 
@@ -278,10 +283,16 @@ function CostsCell({ model }: { model: ModelData }) {
           {showOutput && (
             <CostRow label={t("modelsAndEndpoints.modelsTableColumns.costs.output")} value={`$${outputCost}`} />
           )}
-          {hasPerSecond && (
+          {inputPerSecond != null && (
+            <CostRow
+              label={t("modelsAndEndpoints.modelsTableColumns.costs.input")}
+              value={formatPerSecondCost(inputPerSecond)}
+            />
+          )}
+          {outputPerSecond != null && (
             <CostRow
               label={t("modelsAndEndpoints.modelsTableColumns.costs.output")}
-              value={formatPerSecondCost(perSecond)}
+              value={formatPerSecondCost(outputPerSecond)}
             />
           )}
         </div>

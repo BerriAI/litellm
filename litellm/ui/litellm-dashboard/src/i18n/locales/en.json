@@ -21022,7 +21022,7 @@
         "unknownDate": "Unknown date"
       },
       "costs": {
-        "perSecondTooltip": "Cost per 1M tokens; /s is cost per second of output",
+        "perSecondTooltip": "Cost per 1M tokens; /s is cost per second of input or output",
         "tooltip": "Cost per 1M tokens",
         "input": "IN",
         "output": "OUT"

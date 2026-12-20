@@ -340,6 +340,31 @@ describe("AllModelsTable", () => {
     expect(screen.queryByText("$0.00")).not.toBeInTheDocument();
   });
 
+  it("renders the input per-second rate for an audio model priced only per second of input", () => {
+    const { rerender } = render(
+      <AllModelsTable
+        {...baseProps}
+        data={[makeModel({ input_cost: null, output_cost: null, input_cost_per_second: 0.000075 })]}
+      />,
+    );
+    expect(screen.getByRole("cell", { name: "IN$0.000075/s" })).toBeInTheDocument();
+
+    rerender(
+      <AllModelsTable
+        {...baseProps}
+        data={[
+          makeModel({
+            input_cost: "0.00",
+            output_cost: "0.00",
+            input_cost_per_second: 0.0001,
+            output_cost_per_second: 0.4,
+          }),
+        ]}
+      />,
+    );
+    expect(screen.getByRole("cell", { name: "IN$0.0001/sOUT$0.40/s" })).toBeInTheDocument();
+  });
+
   it("collapses extra access groups behind a +N more badge", async () => {
     const user = userEvent.setup();
     render(
