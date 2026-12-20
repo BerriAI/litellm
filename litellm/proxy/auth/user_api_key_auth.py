@@ -131,6 +131,7 @@ from litellm.proxy.auth.auth_utils import (
     get_request_route,
     get_request_route_template,
     google_native_path_model,
+    is_builtin_gemini_upload,
     is_invalid_virtual_key_error,
     is_request_body_safe,
     iter_request_fallback_targets,
@@ -186,7 +187,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     dispatched_url_model,
     get_tags_from_request_body,
     is_form_served_from_parsed_body,
-    is_gemini_upload_route,
     is_opaque_pass_through_request,
     populate_request_with_path_params,
     read_raw_json_body,
@@ -2041,9 +2041,9 @@ async def _read_request_body_deferring_parse_failure(
     must run (resolving identity onto the request's trace) before the 400 goes
     out; the caller re-raises the returned exception once identity is seeded.
     """
-    if is_opaque_pass_through_request(
-        route=get_request_route(request=request),
-        content_type=safe_get_request_headers(request=request).get("content-type", ""),
+    route: Final = get_request_route(request=request)
+    if is_builtin_gemini_upload(route, request) or is_opaque_pass_through_request(
+        route=route, content_type=safe_get_request_headers(request=request).get("content-type", "")
     ):
         safe_set_request_parsed_body(request=request, parsed_body={})
         return {}, None
@@ -2051,7 +2051,7 @@ async def _read_request_body_deferring_parse_failure(
         parsed_body: Final = await read_request_body(request=request)
     except ProxyException as parse_exception:
         return {}, parse_exception
-    if get_request_route(request) == _PERSISTENT_CHAT_TURN_ROUTE:
+    if route == _PERSISTENT_CHAT_TURN_ROUTE:
         chat_body: Final = _CHAT_AUTH_REQUEST_BODY.validate_python(parsed_body)
         auth_body: Final = {key: value for key, value in chat_body.items() if key != "messages"}
         safe_set_request_parsed_body(request, auth_body)
@@ -3563,8 +3563,8 @@ async def _apply_key_end_user_default_budget_to_token(
         valid_token.end_user_model_rpm_limit = default_budget.model_rpm_limit  # rebind-ok: in-place like siblings
 
 
-def _reservation_reads_raw_body(route: str) -> bool:
-    return route != _PERSISTENT_CHAT_TURN_ROUTE and not is_gemini_upload_route(route)
+def _reservation_reads_raw_body(route: str, request: Request | None) -> bool:
+    return route != _PERSISTENT_CHAT_TURN_ROUTE and not is_builtin_gemini_upload(route, request)
 
 
 async def _reserve_budget_after_common_checks(
@@ -3608,7 +3608,7 @@ async def _reserve_budget_after_common_checks(
                 general_settings.get("fail_closed_budget_enforcement") is True
                 or user_api_key_auth_obj.billing_agent_policy is not None
             ),
-            raw_body=await read_raw_json_body(request=request) if _reservation_reads_raw_body(route) else None,
+            raw_body=await read_raw_json_body(request=request) if _reservation_reads_raw_body(route, request) else None,
             path_params=reservation_path_params,
             request=request,
         )

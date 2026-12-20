@@ -31,6 +31,7 @@ from litellm.constants import (
     ADMIN_ONLY_BATCH_LIMIT_METADATA_KEYS,
     AUTHENTICATION_FAILURE_MARKER,
     EMPTY_MAPPING,
+    GEMINI_UPLOAD_PASS_THROUGH_ROUTE_PREFIX,
     INVALID_VIRTUAL_KEY_ERROR_MARKER,
     MINIMUM_CUSTOM_KEY_LENGTH,
     MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY,
@@ -59,7 +60,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     ResolvedModelTarget,
     dispatched_url_model,
     extract_nested_form_metadata,
-    is_gemini_upload_route,
     read_request_path_params,
     resolve_inference_model,
     safe_get_request_parsed_body,
@@ -1463,7 +1463,7 @@ async def pre_db_read_auth_checks(
     from litellm.proxy.proxy_server import general_settings, llm_router
 
     # Check 1. request size
-    await check_if_request_size_is_safe(request=request, read_body=not is_gemini_upload_route(route))
+    await check_if_request_size_is_safe(request=request, read_body=not is_builtin_gemini_upload(route, request))
 
     # Check 2. Request body is safe
     defer_model_checks: Final = (
@@ -3119,6 +3119,14 @@ def request_dispatched_to_pass_through_endpoint(request: Request | None) -> bool
     # True, and this keeps a spec'd Mock request (whose attribute access yields truthy
     # child mocks) from being misread as a pass-through dispatch.
     return getattr(endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
+
+
+def is_builtin_gemini_upload(route: str, request: Request | None) -> bool:
+    """The built-in Gemini upload handler reads the file body itself, so a caller hanging up mid-upload gets its
+    quiet 499. A configured pass-through under the same prefix parses its body like any other configured route."""
+    return route.startswith(f"{GEMINI_UPLOAD_PASS_THROUGH_ROUTE_PREFIX}/") and not (
+        request_dispatched_to_pass_through_endpoint(request)
+    )
 
 
 def request_dispatched_to_provider_pass_through(request: Request) -> bool:

@@ -35,7 +35,6 @@ from litellm.constants import (
     AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX,
     CLIENT_REQUESTED_MODEL_SCOPE_KEY,
     CURSOR_CLI_PASS_THROUGH_ROUTE_PREFIX,
-    GEMINI_UPLOAD_PASS_THROUGH_ROUTE_PREFIX,
     LITELLM_CLIENT_DISCONNECT_DETAIL,
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB,
@@ -862,21 +861,9 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
 _read_request_body: Final = read_request_body
 
 
-def is_gemini_upload_route(route: str) -> bool:
-    """A Gemini upload's body is a file, and the upload handler reads it itself so a caller hanging up mid-upload
-    gets its quiet 499."""
-    return route.startswith(f"{GEMINI_UPLOAD_PASS_THROUGH_ROUTE_PREFIX}/")
-
-
 def is_opaque_pass_through_request(route: str, content_type: str) -> bool:
     """Identify bodies auth must preserve byte for byte for the upstream service."""
-    if route.startswith(
-        (
-            f"{OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX}/",
-            f"{CURSOR_CLI_PASS_THROUGH_ROUTE_PREFIX}/",
-            f"{GEMINI_UPLOAD_PASS_THROUGH_ROUTE_PREFIX}/",
-        )
-    ):
+    if route.startswith((f"{OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX}/", f"{CURSOR_CLI_PASS_THROUGH_ROUTE_PREFIX}/")):
         return True
     media_type: Final = _normalize_media_type(content_type)
     return route.startswith(f"{AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX}/") and (

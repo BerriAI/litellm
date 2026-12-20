@@ -125,7 +125,12 @@ from litellm.proxy.auth.auth_checks import (
     key_model_aliases_for_auth_check,
     team_model_aliases_for_auth_check,
 )
-from litellm.proxy.auth.auth_utils import deployment_clientside_auth_params, get_request_route, is_request_body_safe
+from litellm.proxy.auth.auth_utils import (
+    deployment_clientside_auth_params,
+    get_request_route,
+    is_builtin_gemini_upload,
+    is_request_body_safe,
+)
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy module exports
     _get_bearer_token,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -154,7 +159,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     get_form_data,
     get_request_body,
     is_json_content_type,
-    is_opaque_pass_through_request,
     json_object_from_bytes,
     multipart_form_text_fields,
     read_raw_request_body,
@@ -934,9 +938,7 @@ async def gemini_proxy_route(
     updated_url: Final = base_url.copy_with(
         path=HttpPassThroughEndpointHelpers.join_base_and_endpoint_path(base_url, encoded_endpoint)
     )
-    is_upload: Final = is_opaque_pass_through_request(
-        get_request_route(request), request.headers.get("content-type", "")
-    )
+    is_upload: Final = is_builtin_gemini_upload(get_request_route(request), request)
     file_list_guard: Final = await _enforce_gemini_passthrough_file_ownership(
         request, updated_url.path, user_api_key_dict
     )
