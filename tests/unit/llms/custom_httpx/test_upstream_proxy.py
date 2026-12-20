@@ -287,9 +287,9 @@ def test_aws_sdk_surface_refuses_a_call_made_under_an_active_proxy() -> None:
 
 
 def test_aws_sdk_surface_without_an_active_proxy_is_a_no_op() -> None:
-    reject_upstream_proxy_for_aws_sdk("Bedrock realtime")
     with upstream_proxy_scope(None, lambda: False):
         reject_upstream_proxy_for_aws_sdk("Bedrock realtime")
+        assert current_upstream_proxy() is None
 
 
 @pytest.mark.parametrize(

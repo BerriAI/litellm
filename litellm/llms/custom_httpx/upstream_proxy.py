@@ -157,6 +157,12 @@ def reject_upstream_proxy_for_aws_sdk(surface: str) -> None:
         )
 
 
+def aiohttp_transport_in_use(caller_client: object) -> bool:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    return caller_client is None and AsyncHTTPHandler.should_use_aiohttp_transport()
+
+
 def current_upstream_proxy() -> str | None:
     return _UPSTREAM_PROXY.get()
 

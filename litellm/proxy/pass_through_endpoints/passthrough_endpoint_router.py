@@ -241,7 +241,7 @@ class PassthroughEndpointRouter:
         )
         if deployment_region != region_name:
             return None
-        if litellm_params.get("upstream_proxy") is not None:
+        if "upstream_proxy" in litellm_params and litellm_params["upstream_proxy"] is not None:
             raise HTTPException(
                 status_code=500,
                 detail=(

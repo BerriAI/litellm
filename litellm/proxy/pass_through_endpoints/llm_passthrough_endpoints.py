@@ -484,11 +484,17 @@ def get_passthrough_router_request_metadata(
     if request is not None:
         LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(request, request_data)
     metadata: Final = _METADATA_ADAPTER.validate_python(request_data["litellm_metadata"])
+    spend_logs_metadata: Final = (
+        LiteLLMProxyRequestSetup.get_spend_logs_metadata_from_request_headers(request.headers)
+        if request is not None
+        else None
+    )
     ai_tool_tags: Final[object] = getattr(getattr(request, "state", None), "litellm_ai_tool_budget_tags", ())
     verified_tags: Final = _STR_TUPLE_ADAPTER.validate_python(ai_tool_tags if isinstance(ai_tool_tags, tuple) else ())
     existing_tags: Final = metadata.get("tags")
     return {
         **metadata,
+        **({"spend_logs_metadata": spend_logs_metadata} if spend_logs_metadata is not None else {}),
         **(
             {
                 "tags": [
@@ -946,27 +952,37 @@ async def vllm_proxy_route(
                 team_id=user_api_key_dict.team_id,
             ),
         )
-        result: Final = cast(
-            httpx.Response,
-            await llm_router.allm_passthrough_route(
-                model=request_body.get("model"),
-                method=request.method,
-                endpoint=endpoint,
-                request_query_params=request.query_params,
-                request_headers=await passthrough_request_headers(
-                    request, BasePassthroughUtils.client_header_text(safe_get_request_headers(request))
+        try:
+            result: Final = cast(
+                httpx.Response,
+                await llm_router.allm_passthrough_route(
+                    model=request_body.get("model"),
+                    method=request.method,
+                    endpoint=endpoint,
+                    request_query_params=request.query_params,
+                    request_headers=await passthrough_request_headers(
+                        request, BasePassthroughUtils.client_header_text(safe_get_request_headers(request))
+                    ),
+                    stream=is_streaming_request,
+                    content=None,
+                    data=None,
+                    files=None,
+                    json=(relay.body if is_json_request else None),
+                    params=None,
+                    headers=None,
+                    cookies=None,
+                    litellm_metadata=get_passthrough_router_request_metadata(user_api_key_dict, request),
                 ),
-                stream=is_streaming_request,
-                content=None,
-                data=None,
-                files=None,
-                json=(relay.body if is_json_request else None),
-                params=None,
-                headers=None,
-                cookies=None,
-                litellm_metadata=get_passthrough_router_request_metadata(user_api_key_dict, request),
-            ),
-        )
+            )
+        except httpx.HTTPStatusError as upstream_error:
+            if not is_provider_error(upstream_error):
+                raise
+            verbose_proxy_logger.warning(
+                "vLLM pass-through relayed status %s from the deployment for %s",
+                upstream_error.response.status_code,
+                endpoint,
+            )
+            return await _relay_upstream_response(upstream_error.response)
 
         if is_streaming_request:
             upstream_bytes: Final = _relay_response_bytes(result)
