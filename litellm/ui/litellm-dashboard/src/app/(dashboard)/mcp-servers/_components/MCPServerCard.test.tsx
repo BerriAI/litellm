@@ -174,23 +174,34 @@ describe("MCPServerCard stdio availability", () => {
 });
 
 describe("MCPServerCard missing vendor client", () => {
-  const renderNeeding = (overrides: Partial<MCPServer>) => {
+  const renderNeeding = (overrides: Partial<MCPServer>, onAddOAuthClient?: (vendor: string) => void) => {
+    const onClick = vi.fn();
     const server = { ...baseServer, ...overrides } as MCPServer;
-    render(<MCPServerCard server={server} onClick={vi.fn()} />);
+    render(<MCPServerCard server={server} onClick={onClick} onAddOAuthClient={onAddOAuthClient} />);
+    return onClick;
   };
 
-  it("points to config.yaml for a server the dashboard cannot edit", () => {
-    renderNeeding({ needs_oauth_client: "github", is_config: true });
-    expect(screen.getByText("Set client_id for this server in config.yaml")).toBeInTheDocument();
+  it("opens the vendor's setup without opening the server", async () => {
+    const onAdd = vi.fn();
+    const onClick = renderNeeding({ needs_oauth_client: "github" }, onAdd);
+    await userEvent.click(screen.getByRole("button", { name: "Add client ID" }));
+    expect(onAdd).toHaveBeenCalledExactlyOnceWith("github");
+    expect(onClick).not.toHaveBeenCalled();
   });
 
-  it("says so when an admin still has to add one", () => {
+  it("points to config.yaml for a server the dashboard cannot edit", () => {
+    renderNeeding({ needs_oauth_client: "github", is_config: true }, vi.fn());
+    expect(screen.getByText("Set client_id for this server in config.yaml")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add client ID" })).not.toBeInTheDocument();
+  });
+
+  it("offers no button where this admin cannot save one", () => {
     renderNeeding({ needs_oauth_client: "github" });
-    expect(screen.getByText("Client ID needed")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add client ID" })).not.toBeInTheDocument();
   });
 
   it("says nothing when the server can sign users in", () => {
-    renderNeeding({ needs_oauth_client: null });
+    renderNeeding({ needs_oauth_client: null }, vi.fn());
     expect(screen.queryByText("Client ID needed")).not.toBeInTheDocument();
   });
 });
