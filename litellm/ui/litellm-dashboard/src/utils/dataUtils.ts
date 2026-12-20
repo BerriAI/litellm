@@ -62,8 +62,18 @@ export const getSpendString = (value: number | null | undefined, decimals: numbe
   return `$${formatNumberWithCommas(value, decimals, false, false)}`;
 };
 
+const PER_SECOND_SIGNIFICANT_DIGITS = 4;
+const PER_SECOND_MIN_PRECISION = 6;
+
+const perSecondPrecision = (cost: number): number => {
+  const leadingZeros = Math.ceil(-Math.log10(Math.abs(cost))) - 1;
+  return Number.isFinite(leadingZeros)
+    ? Math.max(PER_SECOND_MIN_PRECISION, leadingZeros + PER_SECOND_SIGNIFICANT_DIGITS)
+    : PER_SECOND_MIN_PRECISION;
+};
+
 export const formatPerSecondCost = (cost: number): string =>
-  `$${cost.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 12 })}/s`;
+  `$${cost.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: perSecondPrecision(cost) })}/s`;
 
 export const copyToClipboard = async (
   text: string | null | undefined,

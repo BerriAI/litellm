@@ -161,8 +161,17 @@ describe("dataUtils", () => {
     it("should show sub-cent rates without rounding them to zero", () => {
       expect(formatPerSecondCost(0.015)).toBe("$0.015/s");
       expect(formatPerSecondCost(0.000025)).toBe("$0.000025/s");
+    });
+
+    it("should keep four significant digits of a rate too small for six decimals", () => {
       expect(formatPerSecondCost(0.0000075)).toBe("$0.0000075/s");
       expect(formatPerSecondCost(0.000003378)).toBe("$0.000003378/s");
+      expect(formatPerSecondCost(0.0000277778)).toBe("$0.00002778/s");
+    });
+
+    it("should round a larger rate to six decimals", () => {
+      expect(formatPerSecondCost(0.141942857)).toBe("$0.141943/s");
+      expect(formatPerSecondCost(0)).toBe("$0.00/s");
     });
   });
 
