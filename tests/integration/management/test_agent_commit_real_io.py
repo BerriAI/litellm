@@ -1,0 +1,88 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Iterator
+from typing import TYPE_CHECKING, Final
+
+import psycopg
+import pytest
+
+from litellm.proxy.agent_endpoints.agent_commit import is_outage, transaction
+from litellm.proxy.agent_endpoints.change_refusal import Refused
+from tests.integration._support.agent_database import migrated_database
+from tests.integration._support.prisma_clients import connected_proxy_prisma
+
+if TYPE_CHECKING:
+    from litellm.proxy.db.prisma_client import PrismaTransaction
+
+
+@pytest.fixture(scope="module")
+def _migrated_database() -> Iterator[str]:
+    with migrated_database() as url:
+        yield url
+
+
+@pytest.fixture
+def agent_database(_migrated_database: str, monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setenv("DATABASE_URL", _migrated_database)
+    monkeypatch.delenv("DIRECT_URL", raising=False)
+    return _migrated_database
+
+
+@pytest.mark.asyncio
+async def test_a_returned_refusal_after_mutation_rolls_back_on_the_primary(agent_database: str) -> None:
+    refusal: Final = Refused("team_changed", "Team grant changed.")
+
+    async def refuse(tx: PrismaTransaction) -> Refused:
+        inserted: Final = await tx.execute_raw(
+            'INSERT INTO "LiteLLM_RetiredAgent" (original_agent_id) VALUES ($1)', "refused"
+        )
+        assert inserted == 1
+        return refusal
+
+    async with connected_proxy_prisma(agent_database) as client:
+        assert await transaction(client, refuse) == refusal
+    with psycopg.connect(agent_database) as observer:
+        assert (
+            observer.execute(
+                'SELECT original_agent_id FROM "LiteLLM_RetiredAgent" WHERE original_agent_id=%s', ("refused",)
+            ).fetchall()
+            == []
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_successful_change_is_kept_and_returned(agent_database: str) -> None:
+    async def retire(tx: PrismaTransaction) -> int:
+        return await tx.execute_raw('INSERT INTO "LiteLLM_RetiredAgent" (original_agent_id) VALUES ($1)', "kept")
+
+    async with connected_proxy_prisma(agent_database) as client:
+        assert await transaction(client, retire) == 1
+    with psycopg.connect(agent_database) as db:
+        kept: Final = 'SELECT original_agent_id FROM "LiteLLM_RetiredAgent" WHERE original_agent_id=%s'
+        assert db.execute(kept, ("kept",)).fetchall() == [("kept",)]
+
+
+@pytest.mark.asyncio
+async def test_a_full_connection_pool_is_an_outage_and_not_a_bug(
+    agent_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one_connection: Final = f"{agent_database}{'&' if '?' in agent_database else '?'}connection_limit=1&pool_timeout=1"
+    monkeypatch.setenv("DATABASE_URL", one_connection)
+
+    async with connected_proxy_prisma(one_connection) as client:
+
+        async def nothing(tx: PrismaTransaction) -> None:
+            return None
+
+        async def while_the_only_connection_is_taken(tx: PrismaTransaction) -> tuple[object, ...]:
+            read: Final = client.writer_db.query_raw("SELECT 1")
+            return await transaction(client, nothing), *await asyncio.gather(read, return_exceptions=True)
+
+        answer: Final = await transaction(client, while_the_only_connection_is_taken)
+    assert isinstance(answer, tuple)
+    write, read_error = answer
+    assert write == Refused("store_unavailable", "The database is unavailable. Try again.")
+    assert isinstance(read_error, Exception)
+    assert "connection pool" in str(read_error)
+    assert is_outage(read_error)
