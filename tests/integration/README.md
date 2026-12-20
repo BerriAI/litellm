@@ -40,6 +40,8 @@ Translation tests in `translation/` compare exact provider requests and LiteLLM 
 
 Fixtures must contain synthetic data only. Keep private incident records and source documents out of code, fixtures, logs and PR descriptions
 
+`mcp/test_mcp_work.py` counts statements with `pg_stat_statements`, so PostgreSQL has to start with `shared_preload_libraries = pg_stat_statements`, `pg_stat_statements.track = all` and `pg_stat_statements.max = 20000`, as `test-integration.yml` sets them. It compares each request with the costs recorded in `COSTS`. A change that adds or saves a read updates the number there
+
 Database cases own their temporary schemas, roles, constraints and proxy processes. They prove reader-versus-writer execution with PostgreSQL lock observations, exercise real transaction wait limits and verify rollback after a reached database failure
 
 Accounting cases compare persisted input and output cost components against literal rates, including zero and default prices. Cache state models assert actual upstream calls, response identity and every persisted charge. Generated accounting tests have a 180-second test limit to accommodate the asynchronous spend writer
