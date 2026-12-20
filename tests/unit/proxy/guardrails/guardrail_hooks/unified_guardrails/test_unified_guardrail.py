@@ -2710,6 +2710,51 @@ class _ContextNameLinePerNoteGuardrail(_NewestMarkerGuardrail):
         return "\n\n".join(f"{note}\n(checked)" for note in notes)
 
 
+class _InlineDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
+    def closing_break(self) -> str:
+        return " "
+
+
+class _CrlfDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
+    def closing_break(self) -> str:
+        return "\r\n"
+
+
+class _TaggingLineDisclaimerGuardrail(_LineDisclaimerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return f"[reviewed] {super().rewrite(text)}"
+
+
+class _ReviewedSentenceGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return f"{text.replace(' This note was reviewed.', '')} This note was reviewed."
+
+
+class _NewlineJoiningGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return "\n".join(text.split("\n\n"))
+
+
+class _TaggingJoiningDisclaimerGuardrail(_JoiningDisclaimerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return f"[reviewed] {super().rewrite(text)}"
+
+
+class _TrimmingDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
+    def mask(self, text: str) -> str:
+        return "\n\n".join(paragraph.strip() for paragraph in text.split("\n\n"))
+
+
+class _ParagraphIndentingGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return text.replace("\n\n ", "\n\n").replace("\n\n", "\n\n ")
+
+
+class _NewlineJoiningDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
+    def mask(self, text: str) -> str:
+        return "\n".join(text.replace("\n\n[AI-generated]", "").split("\n\n"))
+
+
 class _MarkerHttpErrorScanGuardrail(_ScanCountingGuardrail):
     """Scan-counting guardrail that raises an HTTPException for any scan whose text contains BLOCKME"""
 
@@ -3443,6 +3488,76 @@ class TestStreamingScanDedup:
                 ("Calling Jordan now.", None, "Found the phone."),
                 "Calling Jordan now.\n\nFound the phone.",
             ),
+            (
+                _InlineDisclaimerGuardrail,
+                ("Fetching now.", None, "Still BLOCKME."),
+                "Fetching now. [AI-generated]\n\nStill [masked].",
+            ),
+            (
+                _CrlfDisclaimerGuardrail,
+                ("Fetching now.", None, "Still fetching."),
+                "Fetching now.\r\n[AI-generated]\n\nStill fetching.",
+            ),
+            (
+                _ReviewedSentenceGuardrail,
+                ("Fetching now.", None, "Still fetching."),
+                "Fetching now. This note was reviewed.\n\nStill fetching.",
+            ),
+            (
+                _InlineDisclaimerGuardrail,
+                ("Checking.\n\nOne moment.", None, "Grabbing.\n\nOne moment."),
+                "Checking.\n\nOne moment. [AI-generated]\n\nGrabbing.\n\nOne moment.",
+            ),
+            (
+                _InlineDisclaimerGuardrail,
+                ("Checking.\nOne moment.", None, "Grabbing.\nOne moment."),
+                "Checking.\nOne moment. [AI-generated]\n\nGrabbing.\nOne moment.",
+            ),
+            (
+                _InlineDisclaimerGuardrail,
+                ("Checking.\n\n", None, "\n\nStill BLOCKME."),
+                "Checking.\n\n [AI-generated]\n\n\n\nStill [masked].",
+            ),
+            (
+                _TaggingLineDisclaimerGuardrail,
+                ("Fetching now.", None, "\n\nStill fetching."),
+                "[reviewed] Fetching now.\n[AI-generated]\n\n\n\nStill fetching.",
+            ),
+            (
+                _NewlineJoiningGuardrail,
+                ("Fetching now.", None, "\n    - still\n    - fetching"),
+                "Fetching now.\n\n\n\n    - still\n    - fetching",
+            ),
+            (
+                _TaggingNewlineJoiningGuardrail,
+                ("Fetching.", None, "\n    - still"),
+                "[reviewed] Fetching.\n\n\n\n    - still",
+            ),
+            (
+                _TaggingJoiningDisclaimerGuardrail,
+                ("Fetching now.", None, "Fetching now."),
+                "[reviewed] Fetching now.\n\n[AI-generated]\n\n Fetching now.",
+            ),
+            (
+                _TrimmingDisclaimerGuardrail,
+                ("Fetching now.", None, " Still fetching."),
+                "Fetching now.\n\n[AI-generated]\n\nStill fetching.",
+            ),
+            (
+                _InlineDisclaimerGuardrail,
+                ("Calling BLOCKME.", None, "Still BLOCKME."),
+                "Calling [masked]. [AI-generated]\n\nStill [masked].",
+            ),
+            (
+                _ParagraphIndentingGuardrail,
+                ("Fetching now.", None, "Still fetching."),
+                "Fetching now.\n\n Still fetching.",
+            ),
+            (
+                _NewlineJoiningDisclaimerGuardrail,
+                ("Fetching now.", None, "\n    - still"),
+                "Fetching now.\n\n[AI-generated]\n\n\n\n    - still",
+            ),
         ],
         ids=[
             "note-before-the-answer",
@@ -3481,6 +3596,20 @@ class TestStreamingScanDedup:
             "ending-on-the-same-line-sent-with-the-new-note",
             "line-after-every-note-sent-with-the-new-note-when-a-later-scan-changes-a-sent-note",
             "sentence-a-later-scan-adds-after-a-sent-note-not-sent",
+            "closing-after-a-space-sent-once",
+            "closing-after-a-crlf-line-break-sent-once",
+            "closing-sentence-sent-once",
+            "closing-after-a-space-sent-once-when-every-note-ends-with-the-same-paragraph",
+            "closing-after-a-space-sent-once-when-every-note-ends-with-the-same-line",
+            "line-breaks-a-note-starts-with-kept-when-the-closing-moves-past-it",
+            "line-breaks-a-note-starts-with-kept-when-each-scan-tags-the-notes-again",
+            "newline-a-note-starts-with-kept-after-the-newline-join",
+            "newline-a-note-starts-with-kept-after-the-newline-join-when-each-scan-tags-the-notes-again",
+            "repeated-note-sent-alone-when-each-scan-tags-and-joins-the-notes-before-a-closing",
+            "space-a-note-starts-with-dropped-when-the-guardrail-trims-it-before-a-closing",
+            "closing-after-a-space-sent-once-when-the-sent-note-is-masked",
+            "indent-the-guardrail-adds-after-the-note-break-sent-without-an-extra-blank-line",
+            "newline-a-note-starts-with-kept-after-the-newline-join-before-a-closing",
         ],
     )
     async def test_chat_note_a_guardrail_rewrites_reaches_the_client_rewritten_while_the_answer_is_the_newest_text(
