@@ -34204,6 +34204,12 @@ export interface components {
              */
             disable_spend_logs: boolean;
             /**
+             * Enable Change Requests
+             * @description Enable agent change request proposal, review, and rollback endpoints. Off by default.
+             * @default false
+             */
+            enable_change_requests: boolean;
+            /**
              * Enable Claude Code Gateway
              * @description serve the Claude Code gateway protocol (https://code.claude.com/docs/en/claude-apps-gateway) under /claude_code_gateway: OAuth device-flow sign-in reusing proxy SSO, plus managed settings and OTLP telemetry ingestion. Off by default
              */
