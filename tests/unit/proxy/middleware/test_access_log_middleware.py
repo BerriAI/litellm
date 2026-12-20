@@ -13,6 +13,7 @@ from httpx import ASGITransport, AsyncClient
 from opentelemetry.sdk.trace import TracerProvider
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.testclient import TestClient
+from starlette.types import Message, Receive, Scope, Send
 from starlette.websockets import WebSocketDisconnect
 
 from litellm._logging import JsonFormatter
@@ -246,6 +247,68 @@ async def test_a_request_cancelled_before_any_response_is_logged_as_499_and_the_
             await client.get("/cancelled")
 
     assert [(line["status"], line["error_type"]) for line in lines.lines] == [(499, "CancelledError")]
+
+
+_STREAM_SCOPE = {
+    "type": "http",
+    "method": "POST",
+    "path": "/v1/chat/completions",
+    "headers": [],
+    "query_string": b"",
+    "client": ("198.51.100.4", 50000),
+}
+
+
+def _hangs_up_after_the_request() -> Receive:
+    messages = iter(({"type": "http.request", "body": b"{}", "more_body": False}, {"type": "http.disconnect"}))
+
+    async def receive() -> Message:
+        return next(messages)
+
+    return receive
+
+
+async def _discard(_: Message) -> None:
+    return None
+
+
+async def _streams_on_after_the_client_left(_: Scope, receive: Receive, send: Send) -> None:
+    await receive()
+    await send({"type": "http.response.start", "status": 200, "headers": []})
+    await send({"type": "http.response.body", "body": b"data: 1\n\n", "more_body": True})
+    await receive()
+    await asyncio.sleep(0.3)
+    await send({"type": "http.response.body", "body": b"data: [DONE]\n\n"})
+
+
+async def _listens_for_a_disconnect_after_the_whole_response(_: Scope, receive: Receive, send: Send) -> None:
+    await receive()
+    await send({"type": "http.response.start", "status": 200, "headers": []})
+    await send({"type": "http.response.body", "body": b"{}"})
+    await receive()
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_hangs_up_mid_stream_is_logged_as_499_with_the_time_until_it_left():
+    logger, lines = _access_logger()
+    middleware = AccessLogMiddleware(_streams_on_after_the_client_left, logger=logger, trusted_proxy_cidrs=lambda: ())
+
+    await middleware(dict(_STREAM_SCOPE), _hangs_up_after_the_request(), _discard)
+
+    assert [line["status"] for line in lines.lines] == [499]
+    assert lines.lines[0]["duration_ms"] < 300
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_seen_after_the_whole_response_was_sent_keeps_the_sent_status():
+    logger, lines = _access_logger()
+    middleware = AccessLogMiddleware(
+        _listens_for_a_disconnect_after_the_whole_response, logger=logger, trusted_proxy_cidrs=lambda: ()
+    )
+
+    await middleware(dict(_STREAM_SCOPE), _hangs_up_after_the_request(), _discard)
+
+    assert [line["status"] for line in lines.lines] == [200]
 
 
 @pytest.mark.asyncio

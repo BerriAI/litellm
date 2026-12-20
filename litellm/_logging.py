@@ -27,8 +27,9 @@ import litellm
 from litellm._logging_facilities import (
     ACCESS_LOGGER_NAME,
     DATABASE_LOGGER_NAME,
+    LiteLLMStreamHandler,
     facility_of,
-    show_database_records_as_proxy,
+    hold_to_proxy_filters,
 )
 from litellm.constants import (
     CREDENTIAL_FIELD_NAME_FRAGMENTS,
@@ -737,7 +738,7 @@ def _plain_log_format(stdout: TextIO | None, stderr: TextIO | None) -> str:
     return _COLOR_LOG_FORMAT if _terminal_colors(stdout, stderr) else _PLAIN_LOG_FORMAT
 
 
-class LevelRoutingStreamHandler(logging.StreamHandler):
+class LevelRoutingStreamHandler(LiteLLMStreamHandler):
     """Writes records below WARNING and caller-error warnings to stdout, others to stderr.
 
     Collectors that derive severity from the stream report every stderr line as an error.
@@ -1145,7 +1146,7 @@ verbose_router_logger.addFilter(_diagnostic_filter)
 verbose_proxy_logger.addFilter(_diagnostic_filter)
 verbose_proxy_stdout_logger.addFilter(_diagnostic_filter)
 verbose_db_logger.addFilter(_diagnostic_filter)
-show_database_records_as_proxy(verbose_db_logger, shown=True)
+hold_to_proxy_filters(verbose_db_logger, shown_as_proxy=True)
 verbose_access_logger.addFilter(_diagnostic_filter)
 verbose_logger.addFilter(_diagnostic_filter)
 

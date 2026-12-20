@@ -29,6 +29,7 @@ import uvicorn
 import yaml
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
+from gunicorn.app.base import BaseApplication as GunicornApplication
 from gunicorn.config import Config as GunicornConfig
 from pydantic import SecretStr, TypeAdapter
 from uvicorn.config import LOOP_FACTORIES
@@ -4677,6 +4678,97 @@ def test_a_worker_process_applies_the_cli_logging_settings_before_the_server_log
         configure_logging_facilities(None)
 
     assert [record.getMessage() for record in handler.buffer] == ["worker crashed"]
+
+
+def _server_level_environ(level: str) -> dict[str, str]:
+    from litellm.proxy.proxy_cli import WORKER_LOGGING_SETTINGS_ENV
+
+    env: Final = {k: v for k, v in os.environ.items() if k != "LITELLM_LOG"}
+    return {**env, WORKER_LOGGING_SETTINGS_ENV: json.dumps({"facilities": {"server": level}})}
+
+
+@pytest.fixture
+def server_logger_state() -> Iterator[None]:
+    names: Final = ("uvicorn.error", "uvicorn.access", "uvicorn.asgi", "hypercorn.error")
+    saved: Final = {name: (logging.getLogger(name).level, list(logging.getLogger(name).handlers)) for name in names}
+    yield
+    for name, (level, handlers) in saved.items():
+        logging.getLogger(name).setLevel(level)
+        logging.getLogger(name).handlers = handlers
+
+
+@pytest.mark.parametrize(
+    ("server_level", "logger_name", "shown_level"),
+    [("DEBUG", "uvicorn.error", logging.DEBUG), ("ERROR", "uvicorn.access", logging.INFO)],
+)
+def test_uvicorn_sets_up_its_loggers_for_a_debug_server_level_and_keeps_its_access_line_for_any_other(
+    server_logger_state: None, server_level: str, logger_name: str, shown_level: int
+) -> None:
+    with patch.dict(os.environ, _server_level_environ(server_level), clear=True):
+        args: Final = ProxyInitializationHelpers.get_default_unvicorn_init_args("127.0.0.1", 4000)
+    for name in ("uvicorn.error", "uvicorn.access"):
+        logging.getLogger(name).setLevel(logging.INFO)
+    uvicorn.Config(**{**args, "log_config": None})
+
+    assert logging.getLogger(logger_name).isEnabledFor(shown_level)
+
+
+def test_hypercorn_sets_up_its_error_logger_for_a_debug_server_level(server_logger_state: None) -> None:
+    from hypercorn.logging import Logger
+
+    with (
+        patch.dict(os.environ, _server_level_environ("DEBUG"), clear=True),
+        patch("asyncio.run"),
+        patch("hypercorn.asyncio.serve") as serve,
+    ):
+        ProxyInitializationHelpers.init_hypercorn_server(MagicMock(), "127.0.0.1", 4000, None, None)
+    Logger(serve.call_args.args[1])
+
+    assert logging.getLogger("hypercorn.error").isEnabledFor(logging.DEBUG)
+
+
+def test_granian_sets_up_its_logger_for_a_debug_server_level() -> None:
+    granian = pytest.importorskip("granian")
+    from granian.log import log_levels_map
+
+    served: Final[list[object]] = []
+
+    def serve(server: object) -> None:
+        served.append(server)
+
+    with (
+        patch.dict(os.environ, _server_level_environ("DEBUG"), clear=True),
+        patch.object(granian.Granian, "serve", serve),
+    ):
+        ProxyInitializationHelpers.init_granian_server("127.0.0.1", 4000, 2, None, None, None, None)
+
+    assert [log_levels_map[server.log_level] for server in served] == [logging.DEBUG]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="gunicorn server path skips Windows")
+def test_gunicorn_sets_up_its_error_logger_for_a_debug_server_level() -> None:
+    captured: Final[dict[str, str]] = {}
+
+    def capture_run(self: GunicornApplication) -> None:
+        captured["loglevel"] = self.cfg.loglevel
+
+    with (
+        patch.dict(os.environ, _server_level_environ("DEBUG"), clear=True),
+        patch("gunicorn.app.base.BaseApplication.run", capture_run),
+        patch(  # test-quality-ok: option tests must not start a thread or change the pytest worker's child ownership
+            "litellm.proxy.proxy_cli.start_query_engine_reaper"
+        ),
+    ):
+        ProxyInitializationHelpers.run_gunicorn_server(
+            host="127.0.0.1",
+            port=4010,
+            app=MagicMock(),
+            num_workers=2,
+            ssl_certfile_path=None,
+            ssl_keyfile_path=None,
+        )
+
+    assert captured == {"loglevel": "debug"}
 
 
 COUNTING_SECRET_MANAGER_MODULE: Final = """

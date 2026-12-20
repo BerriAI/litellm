@@ -106,6 +106,17 @@ def resolve_facility_levels(settings: LoggingSettings) -> Mapping[LogFacility, i
     return MappingProxyType({facility: level for facility, level in resolved if level is not None})
 
 
+class LiteLLMStreamHandler(logging.StreamHandler):
+    """A handler LiteLLM attaches to its own loggers. A facility level lowers only these, since the level of an
+    operator's own handler, from ``--log_config`` say, is the operator's to choose."""
+
+
+def server_logs_debug(settings: LoggingSettings) -> bool:
+    """Every server sets its own loggers to INFO when it starts unless its own log level option says otherwise, so a
+    DEBUG server level has to reach that option too."""
+    return _facility_level(LogFacility.SERVER, settings) == logging.DEBUG
+
+
 def _handlers_reached(logger: logging.Logger) -> Iterator[logging.Handler]:
     yield from logger.handlers
     if logger.propagate and logger.parent is not None:
@@ -147,14 +158,15 @@ def _set_handler_floor(handler: logging.Handler, lowest: int | None, levels: Map
 
 def _handlers_with_level(
     loggers: tuple[tuple[logging.Logger, int | None], ...],
-) -> Iterator[tuple[logging.Handler, int | None]]:
+) -> Iterator[tuple[LiteLLMStreamHandler, int | None]]:
     for logger, level in loggers:
         for handler in _handlers_reached(logger):
-            yield handler, level
+            if isinstance(handler, LiteLLMStreamHandler):
+                yield handler, level
 
 
 def _lowest_configured_level(
-    handler: logging.Handler, reached: tuple[tuple[logging.Handler, int | None], ...]
+    handler: LiteLLMStreamHandler, reached: tuple[tuple[LiteLLMStreamHandler, int | None], ...]
 ) -> int | None:
     return min((level for other, level in reached if other is handler and level is not None), default=None)
 
@@ -179,10 +191,10 @@ def _hold_server_level(logger: logging.Logger, level: int | None) -> None:
 def apply_facility_levels(
     levels: Mapping[LogFacility, int], get_logger: Callable[[str], logging.Logger] = logging.getLogger
 ) -> None:
-    """Set each configured facility's loggers to its level. A handler they reach that would drop those records is
-    lowered, but keeps its own level for every logger outside the configured facilities, and gets it back once no
-    configured facility needs it lower. Server loggers also drop records under the server level, since each server
-    sets its own loggers' levels again when it starts."""
+    """Set each configured facility's loggers to its level. A LiteLLM handler they reach that would drop those
+    records is lowered, but keeps its own level for every logger outside the configured facilities, and gets it back
+    once no configured facility needs it lower. Server loggers also drop records under the server level, since each
+    server sets its own loggers' levels again when it starts."""
     loggers: Final = tuple((get_logger(name), levels.get(facility)) for name, facility in _facility_loggers())
     for logger, level in loggers:
         if level is not None:
@@ -194,35 +206,39 @@ def apply_facility_levels(
         _set_handler_floor(handler, _lowest_configured_level(handler, reached), levels)
 
 
-class _ShownAs(logging.Filter):
-    def __init__(self, logger: logging.Logger, shown_as: logging.Logger) -> None:
+class _ProxyFilters(logging.Filter):
+    def __init__(self, logger: logging.Logger, proxy: logging.Logger, *, shown_as_proxy: bool) -> None:
         super().__init__()
         self.logger: Final = logger
-        self.shown_as: Final = shown_as
+        self.proxy: Final = proxy
+        self.shown_as_proxy: Final = shown_as_proxy
 
     def filter(self, record: logging.LogRecord) -> bool | logging.LogRecord:
-        record.name = self.shown_as.name  # rebind-ok: the Filter interface mutates the record
-        if self.shown_as.disabled:
-            return False
-        shown_as_only: Final = logging.Filterer()
-        for record_filter in self.shown_as.filters:
+        if self.shown_as_proxy:
+            record.name = self.proxy.name  # rebind-ok: the Filter interface mutates the record
+            if self.proxy.disabled:
+                return False
+        proxy_only: Final = logging.Filterer()
+        for record_filter in self.proxy.filters:
             if record_filter not in self.logger.filters:
-                shown_as_only.addFilter(record_filter)
-        return shown_as_only.filter(record)
+                proxy_only.addFilter(record_filter)
+        return proxy_only.filter(record)
 
 
-def show_database_records_as_proxy(database_logger: logging.Logger, *, shown: bool) -> None:
-    """Database records keep the proxy logger's name, ``disabled`` flag, and filters, as before the database
-    facility existed, until ``logging_settings`` gives that facility a level."""
-    installed: Final = next((f for f in database_logger.filters if isinstance(f, _ShownAs)), None)
+def hold_to_proxy_filters(logger: logging.Logger, *, shown_as_proxy: bool) -> None:
+    """Run the proxy logger's filters on a child facility's records too, since Python runs a logger's filters only
+    on records logged to that logger. Database records also keep the proxy logger's name and ``disabled`` flag, as
+    before the database facility existed, until ``logging_settings`` gives that facility a level."""
+    installed: Final = next((f for f in logger.filters if isinstance(f, _ProxyFilters)), None)
     if installed is not None:
-        database_logger.removeFilter(installed)
-    if shown:
-        database_logger.addFilter(_ShownAs(database_logger, database_logger.manager.getLogger(PROXY_LOGGER_NAME)))
+        logger.removeFilter(installed)
+    proxy: Final = logger.manager.getLogger(PROXY_LOGGER_NAME)
+    logger.addFilter(_ProxyFilters(logger, proxy, shown_as_proxy=shown_as_proxy))
 
 
 def database_facility_configured(get_logger: Callable[[str], logging.Logger] = logging.getLogger) -> bool:
-    return not any(isinstance(f, _ShownAs) for f in get_logger(DATABASE_LOGGER_NAME).filters)
+    filters: Final = get_logger(DATABASE_LOGGER_NAME).filters
+    return not any(isinstance(f, _ProxyFilters) and f.shown_as_proxy for f in filters)
 
 
 ACCESS_LOG_OFF: Final = logging.CRITICAL + 1
@@ -240,7 +256,8 @@ def configure_logging_facilities(
     settings: Final = LoggingSettings.model_validate(raw_settings if raw_settings is not None else {})
     levels: Final = resolve_facility_levels(settings)
     apply_facility_levels(levels, get_logger)
-    show_database_records_as_proxy(get_logger(DATABASE_LOGGER_NAME), shown=LogFacility.DATABASE not in levels)
+    hold_to_proxy_filters(get_logger(DATABASE_LOGGER_NAME), shown_as_proxy=LogFacility.DATABASE not in levels)
+    hold_to_proxy_filters(get_logger(ACCESS_LOGGER_NAME), shown_as_proxy=False)
     if LogFacility.ACCESS in levels:
         get_logger(SERVER_ACCESS_LOGGER_NAME).disabled = True
     else:

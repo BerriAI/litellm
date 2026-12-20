@@ -52,6 +52,9 @@ class _MessageFields(Protocol):
     @overload
     def get(self, key: Literal["headers"], default: Headers, /) -> Headers: ...
 
+    @overload
+    def get(self, key: Literal["more_body"], default: bool, /) -> bool: ...
+
 
 def _scope_fields(scope: _ScopeFields) -> _ScopeFields:
     return scope
@@ -101,6 +104,8 @@ def _route_template(route: object) -> str | None:
 
 
 def _status_of(response: "_ObservedResponse", failure: BaseException | None) -> int:
+    if response.client_left_ns is not None:
+        return _CLIENT_CLOSED_REQUEST
     if response.status is not None:
         return response.status
     if isinstance(failure, asyncio.CancelledError):
@@ -115,11 +120,13 @@ def _error_type(status: int, failure: BaseException | None) -> str | None:
 
 
 class _ObservedResponse:
-    __slots__ = ("call_id", "status")
+    __slots__ = ("call_id", "client_left_ns", "complete", "status")
 
     def __init__(self) -> None:
         self.status: int | None = None
         self.call_id: str | None = None
+        self.complete: bool = False
+        self.client_left_ns: int | None = None
 
     def observe(self, message: Message) -> None:
         fields: Final = _message_fields(message)
@@ -128,8 +135,17 @@ class _ObservedResponse:
             self.status = fields.get("status", 0)
             self.call_id = _header(fields.get("headers", ()), _CALL_ID_HEADER)
             return
+        if message_type == "http.response.body" and not fields.get("more_body", False):
+            self.complete = True
+            return
         if self.status is None and message_type in _WEBSOCKET_HANDSHAKE_STATUS:
             self.status = _WEBSOCKET_HANDSHAKE_STATUS[message_type]
+
+    def observe_received(self, message: Message) -> None:
+        if self.complete or self.client_left_ns is not None:
+            return
+        if _message_fields(message).get("type", "") == "http.disconnect":
+            self.client_left_ns = time.perf_counter_ns()
 
 
 async def _run_app(app: ASGIApp, scope: Scope, receive: Receive, send: Send) -> BaseException | None:
@@ -144,7 +160,8 @@ class AccessLogMiddleware:
     """Pure ASGI middleware that writes one INFO record per HTTP request or WebSocket connection on the access facility.
 
     The query string is never logged, since it can carry credentials. ``error_type`` follows the OpenTelemetry
-    HTTP server convention: the class of an exception that escaped the app, else the status code of a 5xx.
+    HTTP server convention: the class of an exception that escaped the app, else the status code of a 5xx. A client
+    that hangs up before the whole response was sent is logged as 499, with the duration up to when it left.
     The request path and the caller's identity go into the message percent-encoded, so plain-text logs carry who
     called and no value can parse as JSON fields or forge another pair. A WebSocket connection is logged when it
     closes, as the GET handshake that opened it, with 101 once accepted and 403 when closed before that.
@@ -176,6 +193,11 @@ class AccessLogMiddleware:
 
         response: Final = _ObservedResponse()
 
+        async def observing_receive() -> Message:
+            message: Final = await receive()
+            response.observe_received(message)
+            return message
+
         async def observing_send(message: Message) -> None:
             response.observe(message)
             await send(message)
@@ -183,8 +205,9 @@ class AccessLogMiddleware:
         started_ns: Final = time.perf_counter_ns()
         auth_slot: Final = RequestAuthSlot()
         with capture_request_auth(auth_slot):
-            failure: Final = await _run_app(self.app, scope, receive, observing_send)
-        duration_ms: Final = round((time.perf_counter_ns() - started_ns) / 1_000_000, 3)
+            failure: Final = await _run_app(self.app, scope, observing_receive, observing_send)
+        ended_ns: Final = response.client_left_ns if response.client_left_ns is not None else time.perf_counter_ns()
+        duration_ms: Final = round((ended_ns - started_ns) / 1_000_000, 3)
 
         try:
             self._write(scope, response, failure, auth_slot.auth, duration_ms)

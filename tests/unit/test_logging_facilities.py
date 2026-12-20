@@ -5,12 +5,13 @@ import pytest
 from pydantic import ValidationError
 
 from litellm._logging_facilities import (
+    LiteLLMStreamHandler,
     LogFacility,
     LoggingSettings,
     apply_facility_levels,
     configure_logging_facilities,
+    hold_to_proxy_filters,
     resolve_facility_levels,
-    show_database_records_as_proxy,
 )
 
 
@@ -60,13 +61,27 @@ def test_logging_settings_rejects_unknown_facilities_levels_and_keys(raw: Mappin
         LoggingSettings.model_validate(raw)
 
 
-class _Collect(logging.Handler):
+def _line(record: logging.LogRecord) -> str:
+    return f"{record.name}:{record.levelname}:{record.getMessage()}"
+
+
+class _Collect(LiteLLMStreamHandler):
+    def __init__(self, level: int) -> None:
+        super().__init__()
+        self.setLevel(level)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(_line(record))
+
+
+class _OperatorHandler(logging.Handler):
     def __init__(self, level: int) -> None:
         super().__init__(level)
         self.messages: list[str] = []
 
     def emit(self, record: logging.LogRecord) -> None:
-        self.messages.append(f"{record.name}:{record.levelname}:{record.getMessage()}")
+        self.messages.append(_line(record))
 
 
 def _isolated_loggers(handler_level: int = logging.WARNING) -> tuple[logging.Manager, _Collect]:
@@ -173,6 +188,19 @@ def test_turning_on_the_access_log_keeps_every_other_logger_at_the_shared_handle
     assert handler.messages == ["LiteLLM Proxy:ERROR:proxy error", "LiteLLM Proxy.access:INFO:access line"]
 
 
+def test_a_facility_level_leaves_an_operators_own_handler_at_the_operators_level():
+    manager, handler = _isolated_loggers()
+    operator_handler = _OperatorHandler(logging.ERROR)
+    manager.getLogger("LiteLLM Proxy").addHandler(operator_handler)
+
+    configure_logging_facilities({"facilities": {"database": "DEBUG"}}, get_logger=manager.getLogger)
+    manager.getLogger("LiteLLM Proxy.database").debug("db debug")
+    manager.getLogger("LiteLLM Proxy.database").error("db error")
+
+    assert operator_handler.messages == ["LiteLLM Proxy.database:ERROR:db error"]
+    assert handler.messages == ["LiteLLM Proxy.database:DEBUG:db debug", "LiteLLM Proxy.database:ERROR:db error"]
+
+
 def test_a_reload_without_a_lowered_facility_gives_the_shared_handler_its_own_level_back():
     manager, handler = _isolated_loggers(handler_level=logging.ERROR)
 
@@ -214,7 +242,7 @@ class _DropsARecordSeenTwice(logging.Filter):
         return not seen_before
 
 
-def test_database_records_follow_the_proxy_loggers_filters_and_disabled_flag_until_the_database_has_a_level():
+def test_database_records_follow_the_proxy_loggers_filters_and_its_disabled_flag_until_the_database_has_a_level():
     manager, handler = _isolated_loggers()
     proxy = manager.getLogger("LiteLLM Proxy")
     database = manager.getLogger("LiteLLM Proxy.database")
@@ -222,20 +250,33 @@ def test_database_records_follow_the_proxy_loggers_filters_and_disabled_flag_unt
     proxy.addFilter(shared_filter)
     database.addFilter(shared_filter)
     proxy.addFilter(lambda record: "pool" not in record.getMessage())
-    show_database_records_as_proxy(database, shown=True)
+    hold_to_proxy_filters(database, shown_as_proxy=True)
 
     database.warning("pool exhausted")
     database.warning("connection refused")
     proxy.disabled = True
     database.warning("while the proxy logger is disabled")
-    proxy.disabled = False
-    show_database_records_as_proxy(database, shown=False)
+    hold_to_proxy_filters(database, shown_as_proxy=False)
     database.warning("pool exhausted once the database has a level")
+    database.warning("while the proxy logger is disabled once the database has a level")
+    proxy.disabled = False
 
     assert handler.messages == [
         "LiteLLM Proxy:WARNING:connection refused",
-        "LiteLLM Proxy.database:WARNING:pool exhausted once the database has a level",
+        "LiteLLM Proxy.database:WARNING:while the proxy logger is disabled once the database has a level",
     ]
+
+
+def test_the_proxy_loggers_filters_hold_for_access_and_database_lines_once_both_have_a_level():
+    manager, handler = _isolated_loggers()
+    manager.getLogger("LiteLLM Proxy").addFilter(lambda record: "SECRET" not in record.getMessage())
+
+    configure_logging_facilities({"facilities": {"access": "INFO", "database": "INFO"}}, get_logger=manager.getLogger)
+    for name in ("LiteLLM Proxy.access", "LiteLLM Proxy.database"):
+        manager.getLogger(name).info("SECRET line")
+        manager.getLogger(name).info("line")
+
+    assert handler.messages == ["LiteLLM Proxy.access:INFO:line", "LiteLLM Proxy.database:INFO:line"]
 
 
 @pytest.mark.parametrize("server_logger", ["uvicorn.error", "hypercorn.error", "_granian", "gunicorn.error"])
