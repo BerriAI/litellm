@@ -278,7 +278,7 @@ async def test_a_mid_stream_fallback_after_a_packed_token_id_chunk_gives_each_ch
         ),
     )
     host.answer("openai/b", two_choice_answer())
-    stream = await open_stream(build(make_core), n=2)
+    stream: Final = await open_stream(build(make_core), n=2)
 
     served: Final = [chunk async for chunk in stream]  # pyright: ignore[reportGeneralTypeIssues]  # an async stream
     choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in served))
@@ -297,9 +297,9 @@ async def test_a_mid_stream_error_after_a_packed_choice_finishes_raises_instead_
         ),
     )
     host.answer("openai/b", two_choice_answer())
-    stream = await open_stream(build(make_core), n=2)
+    stream: Final = await open_stream(build(make_core), n=2)
 
-    received: list[object] = []
+    received: Final[list[object]] = []
     with pytest.raises(litellm.RateLimitError, match="cut after a finish"):
         await drain_into(stream, received)
     choices: Final = tuple(chain.from_iterable(getattr(chunk, "choices") for chunk in received))
