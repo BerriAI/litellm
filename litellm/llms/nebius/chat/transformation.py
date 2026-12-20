@@ -9,30 +9,41 @@ from types import MappingProxyType
 from typing import Final
 
 import litellm
-from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts
-from litellm.litellm_core_utils.reasoning_effort_strength import nearest_declared_reasoning_effort
+from litellm.litellm_core_utils.reasoning_effort_capability import (
+    configured_reasoning_effort_rounding,
+    declared_reasoning_efforts_for_map_key,
+)
+from litellm.litellm_core_utils.reasoning_effort_strength import (
+    DEFAULT_REASONING_EFFORT,
+    ReasoningEffortRounding,
+    nearest_declared_reasoning_effort,
+)
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import get_secret_str
-from litellm.utils import catalog_with_runtime_registrations, supports_reasoning
+from litellm.utils import catalog_with_runtime_registrations
+
+_NO_PARAM: Final[Mapping[str, object]] = MappingProxyType({})
 
 
 def _accepts_reasoning_effort(model: str) -> bool:
-    if f"nebius/{model}" not in catalog_with_runtime_registrations():
-        return True
-    return supports_reasoning(model=model, custom_llm_provider="nebius")
+    """Reads the catalog row itself, never a deployment's model_info, which the router copies onto the shared map key
+    and would otherwise refuse reasoning_effort on every sibling deployment of the model"""
+    row: Final = catalog_with_runtime_registrations().get(f"nebius/{model}")
+    return row is None or row.get("supports_reasoning") is True
 
 
-def _reasoning_effort_param(effort: object, model: str, drop_params: bool) -> Mapping[str, object]:
-    """Rounds onto the levels the shipped catalog row declares, never a deployment's model_info, which the router
-    copies onto the shared map key and would otherwise change what sibling deployments send"""
-    entry: Final = GetModelCostMap.loaded_model_cost_map().get(f"nebius/{model}")
-    declared: Final = declared_reasoning_efforts(entry) if entry is not None else None
+def _reasoning_effort_param(
+    effort: object, model: str, drop_params: bool, rounding: ReasoningEffortRounding
+) -> Mapping[str, object]:
+    """Rounds onto the levels the catalog row declares, for the same sibling reason as _accepts_reasoning_effort"""
+    if effort == DEFAULT_REASONING_EFFORT:
+        return _NO_PARAM
+    declared: Final = declared_reasoning_efforts_for_map_key(f"nebius/{model}")
     if declared is None or not isinstance(effort, str):
         return MappingProxyType({"reasoning_effort": effort})
-    accepted: Final = nearest_declared_reasoning_effort(effort, declared)
+    accepted: Final = nearest_declared_reasoning_effort(effort, declared, rounding)
     if accepted not in declared and drop_params:
-        return MappingProxyType({})
+        return _NO_PARAM
     return MappingProxyType({"reasoning_effort": accepted})
 
 
@@ -67,17 +78,19 @@ class NebiusConfig(OpenAIGPTConfig):
         optional_params: dict[str, object],
         model: str,
         drop_params: bool,
+        reasoning_effort_rounding: ReasoningEffortRounding | None = None,
     ) -> dict[str, object]:
         """
         map max_completion_tokens param to max_tokens
         """
         supported_openai_params: Final = self.get_supported_openai_params(model=model)
+        rounding: Final = reasoning_effort_rounding or configured_reasoning_effort_rounding()
         for param, value in non_default_params.items():
             if param == "max_completion_tokens":
                 optional_params["max_tokens"] = value
             elif param == "reasoning_effort" and param in supported_openai_params:
                 optional_params.update(
-                    _reasoning_effort_param(value, model, drop_params or litellm.drop_params is True)
+                    _reasoning_effort_param(value, model, drop_params or litellm.drop_params is True, rounding)
                 )
             elif param in supported_openai_params:
                 optional_params[param] = value

@@ -402,7 +402,10 @@ def _get_llm_provider(
                     elif endpoint == "https://api.featherless.ai/v1":
                         custom_llm_provider = "featherless_ai"
                         dynamic_api_key = get_secret_str("FEATHERLESS_AI_API_KEY")
-                    elif endpoint in ("api.tokenfactory.nebius.com/v1", "api.studio.nebius.ai/v1"):
+                    elif endpoint in (
+                        "api.tokenfactory.nebius.com/v1",
+                        "api.studio.nebius.ai/v1",
+                    ) and _is_default_https_origin(api_base):
                         custom_llm_provider = "nebius"  # rebind-ok: endpoint inference, like every branch
                         dynamic_api_key = litellm.NebiusConfig.get_api_key()
                     elif endpoint == litellm.NscaleConfig.API_BASE_URL:
