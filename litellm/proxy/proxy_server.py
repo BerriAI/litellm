@@ -2593,8 +2593,9 @@ class _OpenAPIInputs:
 
 def _openapi_inputs() -> _OpenAPIInputs:
     from litellm.proxy._lazy_features import loaded_lazy_modules
+    from litellm.proxy.agent_endpoints.change_request_flag import documented_routes
 
-    return _OpenAPIInputs(routes=tuple(app.routes), loaded_lazy_modules=loaded_lazy_modules(app))
+    return _OpenAPIInputs(routes=documented_routes(app.routes), loaded_lazy_modules=loaded_lazy_modules(app))
 
 
 def _build_openapi_schema(inputs: _OpenAPIInputs) -> OpenAPISchema:
@@ -5716,10 +5717,20 @@ def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
             )
 
 
+def _sync_change_requests_openapi_cache(settings: Mapping[str, object]) -> None:
+    from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+
+    current_change_requests: Final = change_requests_enabled(settings)
+    if current_change_requests != getattr(app.state, "_change_requests_enabled", False):
+        app.openapi_schema = None
+        app.state._change_requests_enabled = current_change_requests
+
+
 def _bind_general_settings_store(settings: SettingsStore) -> None:
     global general_settings, disable_spend_logs
     general_settings = settings  # pyright: ignore[reportAssignmentType]  # legacy global accepts mappings
     disable_spend_logs = coerce_bool(settings.get("disable_spend_logs")) is True
+    _sync_change_requests_openapi_cache(settings)
 
 
 def current_general_settings() -> Mapping[str, object]:
@@ -6150,6 +6161,8 @@ class ProxyConfig:
         store: Final = self._settings_stores.get(cast(Section, section_name))
         if store is not None:
             store.apply_db_row(cast(DbRow, section_name), wrote_section)
+            if section_name == "general_settings":
+                _sync_change_requests_openapi_cache(store)
         await invalidate_config_param(section_name)
 
     def reject_config_owned_deletes(self, *, section_name: str, keys: tuple[str, ...]) -> None:
@@ -8667,6 +8680,7 @@ class ProxyConfig:
             else _EMPTY_SETTINGS_MAPPING
         )
         self._settings_stores["general_settings"].apply_db_row("general_settings", general_settings_value)
+        _sync_change_requests_openapi_cache(self._settings_stores["general_settings"])
 
         response: _ConfigParamValueRow | None
         for section, response in zip(sections, responses):
@@ -21446,6 +21460,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "disable_auto_add_proxy_admin_to_teams": "Boolean",
         "apply_user_budget_to_team_keys": "Boolean",
         "agent_access_default_deny": "Boolean",
+        "enable_change_requests": "Boolean",
         "user_api_key_cache_max_size": "Integer",
         "transcribe_media_buckets": "List",
     }
@@ -23271,10 +23286,11 @@ async def get_routes():
     """
     Get a list of available routes in the FastAPI application.
     """
+    from litellm.proxy.agent_endpoints.change_request_flag import documented_routes
     from litellm.proxy.common_utils.get_routes import GetRoutes
 
     routes: Final = []
-    for route in app.routes:
+    for route in documented_routes(app.routes):
         endpoint_route = attribute_or_none(route, "endpoint")
         if endpoint_route is not None:
             routes.extend(
