@@ -207,6 +207,7 @@ from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages_async,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
+from litellm.litellm_core_utils.per_call_pricing import without_request_price_mark
 from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
@@ -1421,6 +1422,7 @@ class Logging(LiteLLMLoggingBaseClass):
     custom_cost_per_token: CostPerToken | None = None
     custom_cost_per_second: float | None = None
     custom_model_info: ModelInfo | None = None
+    prices_set_by_request: bool = False
     price_region: str | None = None
     a2a_agent_billing: A2AAgentBilling | None = None
     a2a_agent_cost_per_query: object = None
@@ -3477,6 +3479,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     custom_cost_per_token=self.custom_cost_per_token if custom_pricing else None,
                     custom_cost_per_second=self.custom_cost_per_second if custom_pricing else None,
                     requested_model_info_override=self.custom_model_info if custom_pricing else None,
+                    request_set_prices=self.prices_set_by_request,
                     router_model_id=router_model_id if isinstance(router_model_id, str) else None,
                     call_type=str(self.call_type),
                 )
@@ -3720,9 +3723,11 @@ class Logging(LiteLLMLoggingBaseClass):
             additional_headers=additional_headers_of(result),
         )
 
-    def set_per_call_pricing(self, custom_model_info: ModelInfo | None) -> None:
-        """Price this call from its own full price entry instead of ``litellm.model_cost``."""
+    def set_per_call_pricing(self, custom_model_info: ModelInfo | None, prices_set_by_request: bool) -> None:
+        """Price this call from its own full price entry instead of ``litellm.model_cost``. A route that applies request
+        prices also says whether the request sent any, since that price beats the provider's total."""
         self.custom_model_info = custom_model_info
+        self.prices_set_by_request = prices_set_by_request
 
     def set_price_region(self, region: str | None) -> None:
         self.price_region = region
@@ -5310,8 +5315,8 @@ class Logging(LiteLLMLoggingBaseClass):
             self._restore_correlation_context()
 
     def _litellm_metadata_flag_is_set(self, key: str) -> bool:
-        litellm_metadata: Final = (self.litellm_params or {}).get("litellm_metadata") or {}
-        return litellm_metadata.get(key, False) is True
+        litellm_metadata: Final = (self.litellm_params or {}).get("litellm_metadata")
+        return isinstance(litellm_metadata, Mapping) and litellm_metadata.get(key, False) is True
 
     def _attribute_batch_without_a_model(self, batch_models: Sequence[str]) -> None:
         if self.get_deployment_model_for_cost() or not batch_models:
@@ -10513,7 +10518,7 @@ def scrub_sensitive_keys_in_metadata(litellm_params: dict | None):
             litellm_params["_langfuse_masking_function"] = masking_fn
         litellm_params["metadata"] = metadata
 
-    return litellm_params
+    return dict(without_request_price_mark(litellm_params))
 
 
 @lru_cache(maxsize=16)
