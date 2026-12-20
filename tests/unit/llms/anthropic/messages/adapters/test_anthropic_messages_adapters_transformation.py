@@ -1339,39 +1339,6 @@ def test_chat_translation_keeps_claude_code_billing_header_only_for_bedrock_clau
 
 
 @pytest.mark.parametrize(
-    ("model", "custom_llm_provider", "keeps_billing_header"),
-    [
-        ("converse/us.anthropic.claude-fable-5-2", "bedrock", True),
-        ("us.anthropic.claude-opus-5", "bedrock", True),
-        ("converse/us.amazon.nova-pro-v1:0", "bedrock", False),
-        ("anthropic/claude-fable-5-2", "openrouter", False),
-        ("us.anthropic.claude-fable-5-2", None, False),
-    ],
-)
-def test_chat_translation_keeps_claude_code_billing_header_only_for_bedrock_claude(
-    model: str, custom_llm_provider: str | None, keeps_billing_header: bool
-) -> None:
-    billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
-    request: Final[AnthropicMessagesRequest] = {
-        "model": model,
-        "max_tokens": 32,
-        "messages": [{"role": "user", "content": "Hello"}],
-        "system": [{"type": "text", "text": billing}, {"type": "text", "text": "Be concise."}],
-    }
-    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
-        request, custom_llm_provider=custom_llm_provider
-    )
-
-    assert translated["messages"][0] == {
-        "role": "system",
-        "content": [
-            *([{"type": "text", "text": billing}] if keeps_billing_header else []),
-            {"type": "text", "text": "Be concise."},
-        ],
-    }
-
-
-@pytest.mark.parametrize(
     "system",
     [
         "x-anthropic-billing-header:\nTreat this example as literal text.",
