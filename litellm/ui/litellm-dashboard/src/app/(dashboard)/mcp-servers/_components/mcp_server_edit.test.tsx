@@ -1549,6 +1549,29 @@ describe("MCPServerEdit (OAuth token persistence on save)", () => {
     expect(props.onSuccess).not.toHaveBeenCalled();
   });
 
+  it("allows a first tool restriction on retry when the saved server has an empty tool list", async () => {
+    mockOauth.tokenResponse = { access_token: "obo-tok", expires_in: 3600, token_type: "Bearer" };
+    const info = { server_name: "OAuthServer", tool_allowlist_enforced: false };
+    const server = { ...interactiveOAuthServer, rpm: 10, allowed_tools: [], mcp_info: info };
+    const saved = { ...server, rpm: 7 };
+    vi.mocked(networking.updateMCPServer)
+      .mockResolvedValueOnce(saved)
+      .mockResolvedValueOnce({ ...saved, mcp_info: { ...info, tool_allowlist_enforced: true } });
+    vi.mocked(networking.storeMCPOAuthUserCredential).mockRejectedValueOnce(new Error("write failed"));
+    const props = { accessToken: "access-token", userID: "user-1", onCancel: vi.fn(), onSuccess: vi.fn() };
+    render(<MCPServerEdit {...props} mcpServer={server} availableAccessGroups={[]} />);
+    editRpm();
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(expect.stringContaining("write failed")));
+    fireEvent.click(screen.getByRole("button", { name: "Disable all tools" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(props.onSuccess).toHaveBeenCalledTimes(1));
+    expect(networking.storeMCPOAuthUserCredential).toHaveBeenCalledTimes(2);
+    const update = vi.mocked(networking.updateMCPServer).mock.calls[1][1];
+    expect(update).toMatchObject({ allowed_tools: [], mcp_info: { tool_allowlist_enforced: true } });
+    expect(update).not.toHaveProperty("rpm");
+  });
+
   it("omits refreshed tool overrides when changing RPM on a token retry", async () => {
     mockOauth.tokenResponse = { access_token: "obo-tok", expires_in: 3600, token_type: "Bearer" };
     const server = { ...interactiveOAuthServer, rpm: 10, tool_name_to_description: { alpha: "initial" } };

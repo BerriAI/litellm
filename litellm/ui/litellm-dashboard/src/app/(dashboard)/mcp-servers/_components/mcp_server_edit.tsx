@@ -776,13 +776,13 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
       const remote = changedKeys({ ...(retry?.source ?? mcpServer) }, { ...latest }).filter((k) => k !== "status");
       const older = retry && Date.parse(latest.updated_at) < Date.parse(retry.server.updated_at);
       const current = retry && (!remote.length || older) ? retry.server : latest;
-      const refresh = { opened: retry?.form ?? mcpServer, latest: current };
+      const refresh = { opened: retry?.expected ?? mcpServer, latest: current };
       const payload = changesToSend(built.payload, retry?.form ?? before, editable, refresh);
-      const reauthorize = identity(current) !== identity(retry?.expected ?? mcpServer);
+      const reauthorize = identity(current) !== identity(refresh.opened);
       const conflict = t("mcpServers.serverEdit.toasts.conflict");
       if (payload === "conflict" || (oauthTokenResponse?.access_token && reauthorize)) return toast.error(conflict);
-      const expected = { ...(retry?.expected ?? mcpServer), ...payload };
-
+      const expected = { ...refresh.opened, ...payload };
+      if (payload?.mcp_info) expected.mcp_info = built.payload.mcp_info;
       const updated = payload === null ? current : await updateMCPServer(accessToken, payload);
 
       // Persist the token staged via "Authorize & Fetch" (mirrors the create flow's
