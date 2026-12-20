@@ -2474,13 +2474,11 @@ def is_anthropic_thinking_binding_mismatch_error(error_text: str) -> bool:
     return "bound to a different conversation" in error_text.lower()
 
 
-def anthropic_request_errors_on_thinking_binding_mismatch(request_body: object) -> bool:
-    """``thinking.block_binding.prefix_mismatch_behavior: error`` is the caller asking
-    for the 400, so a retry that strips thinking must not override it."""
-    body: Final = validated_object_mapping(request_body)
-    thinking: Final = validated_object_mapping(body.get("thinking")) if body is not None else None
-    binding: Final = validated_object_mapping(thinking.get("block_binding")) if thinking is not None else None
-    return binding is not None and binding.get("prefix_mismatch_behavior") == "error"
+def is_anthropic_thinking_strip_error(error_text: str) -> bool:
+    """A binding mismatch goes back to the caller, since a strip mints thinking against a history it never sends."""
+    return is_anthropic_invalid_thinking_block_error(error_text) and not is_anthropic_thinking_binding_mismatch_error(
+        error_text
+    )
 
 
 _CLAUDE_STRICT_TOOLS_REJECTION: Final = re.compile(
