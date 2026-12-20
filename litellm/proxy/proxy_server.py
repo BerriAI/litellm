@@ -235,6 +235,7 @@ from litellm.types.utils import (
     Choices,
     CountContextManagement,
     LlmProviders,
+    LlmProvidersSet,
     Message,
     ModelResponse,
     ModelResponseStream,
@@ -11153,14 +11154,44 @@ def _pricing_override_stamps(model_info: Mapping[str, object], litellm_params: _
     return MappingProxyType({**own_pricing, PRICING_OVERRIDES_KEY: pricing_override_fields(model_info, own_pricing)})
 
 
+def _unprefixed_model_provider(
+    model_to_lookup: object,
+    *,
+    custom_llm_provider: object = None,
+    litellm_model: object = None,
+) -> str | None:
+    if not isinstance(model_to_lookup, str) or not model_to_lookup:
+        return None
+    if "/" in model_to_lookup and model_to_lookup.partition("/")[0] in LlmProvidersSet:
+        return None
+    if isinstance(custom_llm_provider, str) and custom_llm_provider:
+        return custom_llm_provider
+    if isinstance(litellm_model, str) and "/" in litellm_model:
+        prefix: Final = litellm_model.partition("/")[0]
+        if prefix in LlmProvidersSet:
+            return prefix
+    return None
+
+
 def get_litellm_model_info(model: dict = {}) -> Mapping[str, object]:
     model_info: Final = model.get("model_info", {})
     priced_base_model: Final = base_model_for_pricing(model_info.get("base_model"))
-    model_to_lookup = model.get("litellm_params", {}).get("model", None)
+    litellm_params: Final = model.get("litellm_params", {})
+    raw_model: Final = litellm_params.get("model", None)
+    model_to_lookup = raw_model
     try:
         if "azure" in model_to_lookup or priced_base_model:
             model_to_lookup = priced_base_model
-        litellm_model_info: Final = litellm.get_model_info(model_to_lookup)
+        custom_llm_provider: Final = _unprefixed_model_provider(
+            model_to_lookup,
+            custom_llm_provider=litellm_params.get("custom_llm_provider"),
+            litellm_model=raw_model,
+        )
+        litellm_model_info: Final = (
+            litellm.get_model_info(model_to_lookup, custom_llm_provider=custom_llm_provider)
+            if custom_llm_provider is not None
+            else litellm.get_model_info(model_to_lookup)
+        )
         return litellm_model_info
     except Exception:
         # this should not block returning on /model/info

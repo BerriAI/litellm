@@ -69,7 +69,7 @@ from litellm.types.router import (
     LiteLLM_Params,
     ModelGroupInfo,
 )
-from litellm.types.utils import COST_MAP_LOOKUP_KEY, ModelInfo, echoed_cost_map_fields
+from litellm.types.utils import COST_MAP_LOOKUP_KEY, LlmProvidersSet, ModelInfo, echoed_cost_map_fields
 from litellm.types.utils import ModelInfo as ModelMapInfo
 from litellm.utils import get_utc_datetime, is_generalized_model_info
 
@@ -156,6 +156,77 @@ def _configured_model_info(deployment: Mapping[str, object]) -> Mapping[str, obj
 def _configured_deployment_id(deployment: Mapping[str, object]) -> str | None:
     deployment_id: Final = _configured_model_info(deployment).get("id")
     return deployment_id if isinstance(deployment_id, str) else None
+
+
+def _provider_prefix(model_name: object) -> str | None:
+    if isinstance(model_name, str) and "/" in model_name:
+        prefix: Final = model_name.partition("/")[0]
+        if prefix in LlmProvidersSet:
+            return prefix
+    return None
+
+
+def _deployment_provider(
+    deployment: Mapping[str, object] | None,
+    model_name: object = None,
+) -> str | None:
+    params: Final = as_str_mapping(deployment.get("litellm_params")) if isinstance(deployment, Mapping) else None
+    if params is not None:
+        explicit: Final = params.get("custom_llm_provider")
+        if isinstance(explicit, str) and explicit:
+            return explicit
+        from_params: Final = _provider_prefix(params.get("model"))
+        if from_params is not None:
+            return from_params
+    return _provider_prefix(model_name)
+
+
+def _deployment_pricing_key(deployment: Mapping[str, object]) -> str | None:
+    model_info: Final = as_str_mapping(deployment.get("model_info"))
+    litellm_params: Final = as_str_mapping(deployment.get("litellm_params"))
+    base_model: Final = (model_info.get("base_model") if model_info is not None else None) or (
+        litellm_params.get("base_model") if litellm_params is not None else None
+    )
+    if isinstance(base_model, str) and base_model:
+        return base_model
+    raw_model: Final = litellm_params.get("model") if litellm_params is not None else None
+    return raw_model if isinstance(raw_model, str) and raw_model else None
+
+
+def _qualify_listing_cost_map_keys(
+    deployments: Sequence[Mapping[str, object]],
+    model_cost: Mapping[str, object],
+) -> tuple[str, ...]:
+    keys: Final[list[str]] = []  # mutable-ok: deduplicated in deployment order
+    for deployment in deployments:
+        key: Final = _deployment_pricing_key(deployment)
+        if key is None:
+            continue
+        provider: Final = _deployment_provider(deployment)
+        qualified: Final = (
+            f"{provider}/{key}"
+            if provider is not None and _provider_prefix(key) is None and bool(model_cost.get(f"{provider}/{key}"))
+            else key
+        )
+        if qualified not in keys:
+            keys.append(qualified)
+    return tuple(keys)
+
+
+def _exact_lookup_provider(
+    model: str,
+    custom_llm_provider: str | None,
+    *,
+    explicit_provider: bool,
+) -> str | None:
+    if custom_llm_provider is None or "/" in model:
+        return None
+    if explicit_provider:
+        return custom_llm_provider
+    entry: Final = as_str_mapping(litellm.model_cost.get(model))
+    if entry is not None and entry.get("litellm_provider") == custom_llm_provider:
+        return None
+    return custom_llm_provider
 
 
 def _mode_of_a_deployment_without_one(key: object) -> Mapping[str, str | None]:
@@ -604,16 +675,32 @@ class HostModelInfo:
             else litellm_params.model
         )
 
+        explicit_provider: Final = (
+            litellm_params.custom_llm_provider
+            if isinstance(litellm_params.custom_llm_provider, str) and litellm_params.custom_llm_provider
+            else None
+        )
+        route_provider: str | None = explicit_provider  # rebind-ok: filled by the provider lookup
+
         def answer(step: Mapping[str, object]) -> object:
+            nonlocal route_provider
             if step["lookup"] == "provider":
                 _model, custom_llm_provider, _, _ = self._host.invoke("get_llm_provider")(
                     model=litellm_params.model,
                     litellm_params=litellm_params,
                 )
+                if route_provider is None and isinstance(custom_llm_provider, str) and custom_llm_provider:
+                    route_provider = custom_llm_provider
                 return [_model, custom_llm_provider]
             if step["lookup"] == "user_model_info":
                 return read_user_model_info()
-            return self._answer_model_info_lookup(step, wire, routed_model)
+            return self._answer_model_info_lookup(
+                step,
+                wire,
+                routed_model,
+                custom_llm_provider=route_provider,
+                explicit_provider=explicit_provider is not None,
+            )
 
         query: Final = {
             "deployment_id": wire.to_wire((deployment.get("model_info") or {}).get("id")),
@@ -643,8 +730,17 @@ class HostModelInfo:
         router-core merges it (``router-core/src/model_info.rs``); this answers its lookups.
         """
         wire: Final = _Wire()
+        custom_llm_provider: Final = _deployment_provider(self._core_get_model_info(model_id), model_name)
         call: Final = self._core_handle().deployment_model_info(model_id, wire.to_wire(model_name))
-        done: Final = _drive_model_info(call, partial(self._answer_model_info_lookup, wire=wire, model=model_name))
+        done: Final = _drive_model_info(
+            call,
+            partial(
+                self._answer_model_info_lookup,
+                wire=wire,
+                model=model_name,
+                custom_llm_provider=custom_llm_provider,
+            ),
+        )
         return wire.from_wire(done["info"])  # pyright: ignore[reportReturnType]  # the merged map, as the core builds it
 
     def _routed_wildcard_model(self, deployment_id: object, team_id: object, received_model_name: str) -> str | None:
@@ -659,11 +755,25 @@ class HostModelInfo:
             None,
         )
 
-    def _answer_model_info_lookup(self, step: Mapping[str, object], wire: "_Wire", model: str | None = None) -> object:
+    def _answer_model_info_lookup(
+        self,
+        step: Mapping[str, object],
+        wire: "_Wire",
+        model: str | None = None,
+        custom_llm_provider: str | None = None,
+        *,
+        explicit_provider: bool = False,
+    ) -> object:
         """One cost-map lookup of a model-info merge, answered from this process."""
         match step["lookup"]:
             case "model_info":
-                return self._model_info_row(wire.from_wire(step["model"]), wire, step)
+                return self._model_info_row(
+                    wire.from_wire(step["model"]),
+                    wire,
+                    step,
+                    custom_llm_provider=custom_llm_provider,
+                    explicit_provider=explicit_provider,
+                )
             case "cost_entry":
                 key: Final = str(step["key"])
                 model_cost: Final = litellm.model_cost if step["process"] else self._host.dynamic().model_cost
@@ -679,13 +789,34 @@ class HostModelInfo:
             case other:
                 raise ValueError(f"router-core asked an unknown model-info lookup {other!r}")
 
-    def _model_info_row(self, model: object, wire: "_Wire", step: Mapping[str, object]) -> object:
+    def _model_info_row(
+        self,
+        model: object,
+        wire: "_Wire",
+        step: Mapping[str, object],
+        custom_llm_provider: str | None = None,
+        *,
+        explicit_provider: bool = False,
+    ) -> object:
         """``get_model_info(model=...)`` as a lookup answers it: the row, ``{"failed": True}`` when a
         tolerated lookup raises, and for an exact lookup whether a generalization rule made it."""
         # The base model's own window is read through the process host, as the Python router reads it.
         host: Final = python_host if step["exact"] else self._host
+        provider: Final = (
+            _exact_lookup_provider(model, custom_llm_provider, explicit_provider=explicit_provider)
+            if step["exact"] and isinstance(model, str)
+            else (
+                custom_llm_provider
+                if custom_llm_provider is not None and isinstance(model, str) and _provider_prefix(model) is None
+                else None
+            )
+        )
         try:
-            row: Final = host.invoke("get_model_info")(model=model)
+            row: Final = (
+                host.invoke("get_model_info")(model=model, custom_llm_provider=provider)
+                if provider is not None
+                else host.invoke("get_model_info")(model=model)
+            )
         except Exception:  # noqa: BLE001  # get_model_info raises ModelNotMappedError or a bare Exception for an unmapped model
             if step["tolerate"]:
                 return {"failed": True}
@@ -761,8 +892,10 @@ class HostModelInfo:
         call: Final = self._core_handle().model_listing_info([wire.to_wire(deployment) for deployment in deployments])
         done: Final = _drive_model_info(call, partial(self._answer_model_info_lookup, wire=wire))
         listing: Final = as_str_mapping(done["value"]) or {}
+        cost_map_keys: Final = _qualify_listing_cost_map_keys(deployments, self._host.dynamic().model_cost)
         return DeploymentModelListingInfo(
-            cost_map_keys=tuple(cast(list[str], listing["cost_map_keys"])),  # cast-ok: router-core's key list
+            cost_map_keys=cost_map_keys
+            or tuple(cast(list[str], listing["cost_map_keys"])),  # cast-ok: router-core's key list
             max_input_tokens=cast("int | None", listing["max_input_tokens"]),  # cast-ok: router-core's limit
             max_output_tokens=cast("int | None", listing["max_output_tokens"]),  # cast-ok: router-core's limit
         )

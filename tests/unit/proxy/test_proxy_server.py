@@ -3606,6 +3606,7 @@ async def test_update_config_success_callback_normalization(monkeypatch):
                 "model_info": {"base_model": "gpt-4.1-mini"},
             },
             "expected": "gpt-4.1-mini",
+            "expected_provider": "azure",
         },
         {
             "model": {
@@ -3621,6 +3622,7 @@ async def test_update_config_success_callback_normalization(monkeypatch):
                 "model_info": {"base_model": "gpt-4.1-mini"},
             },
             "expected": "gpt-4.1-mini",
+            "expected_provider": "openai",
         },
         {
             "model": {
@@ -3637,6 +3639,30 @@ async def test_update_config_success_callback_normalization(monkeypatch):
                 "model_info": {"base_model": "gemini-2.5-flash-001"},
             },
             "expected": "gemini-2.5-flash-001",
+            "expected_provider": "gemini",
+        },
+        {
+            "model": {
+                "model_name": "github_copilot/claude-opus-5.5",
+                "litellm_params": {
+                    "model": "github_copilot/claude-opus-5.5",
+                    "custom_llm_provider": "github_copilot",
+                },
+                "model_info": {"base_model": "claude-opus-5.5"},
+            },
+            "expected": "claude-opus-5.5",
+            "expected_provider": "github_copilot",
+        },
+        {
+            "model": {
+                "model_name": "github_copilot/claude-opus-5.5",
+                "litellm_params": {
+                    "model": "claude-opus-5.5",
+                    "custom_llm_provider": "github_copilot",
+                },
+            },
+            "expected": "claude-opus-5.5",
+            "expected_provider": "github_copilot",
         },
     ],
 )
@@ -3651,7 +3677,13 @@ def test_get_litellm_model_info(data):
         new=get_info_mock,
     ):
         get_litellm_model_info(model=model)
-        get_info_mock.assert_called_once_with(data["expected"])
+        if "expected_provider" in data:
+            get_info_mock.assert_called_once_with(
+                data["expected"],
+                custom_llm_provider=data["expected_provider"],
+            )
+        else:
+            get_info_mock.assert_called_once_with(data["expected"])
 
 
 def test_live_session_accept_failure_releases_reservations(
