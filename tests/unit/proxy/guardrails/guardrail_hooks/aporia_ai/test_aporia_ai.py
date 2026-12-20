@@ -107,15 +107,20 @@ async def test_guardrail_reads_its_key_and_base_from_the_environment(
     assert route.calls.last.request.headers["X-APORIA-API-KEY"] == "env-key"
 
 
-def test_guardrail_prefers_the_documented_env_name_over_the_legacy_one(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.asyncio
+async def test_guardrail_prefers_the_documented_env_names_over_the_legacy_ones(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
     monkeypatch.setenv("APORIA_API_KEY", "documented-key")
-    monkeypatch.setenv("APORIO_API_KEY", "legacy-key")
     monkeypatch.setenv("APORIA_API_BASE", _API_BASE)
-    monkeypatch.delenv("APORIO_API_BASE", raising=False)
+    monkeypatch.setenv("APORIO_API_KEY", "legacy-key")
+    monkeypatch.setenv("APORIO_API_BASE", "https://legacy.example.test/project-1")
+    route = respx_mock.post(f"{_API_BASE}/validate").respond(json={"action": "passthrough"})
 
     guardrail = AporiaGuardrail(guardrail_name="aporia-guard", event_hook="during_call", default_on=True)
+    await guardrail.make_aporia_api_request(request_data={}, new_messages=[_USER_MESSAGE])
 
-    assert guardrail.aporia_api_key == "documented-key"
+    assert route.calls.last.request.headers["X-APORIA-API-KEY"] == "documented-key"
 
 
 def test_guardrail_without_a_key_names_the_documented_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
