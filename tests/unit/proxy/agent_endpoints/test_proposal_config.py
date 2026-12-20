@@ -1,4 +1,5 @@
 import json
+from collections.abc import Mapping
 from functools import reduce
 from importlib.resources import files
 from typing import Final
@@ -11,7 +12,7 @@ from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.proxy.agent_endpoints.agent_fields import PARAMS
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, canonical_json_bytes, same_configuration
 from litellm.proxy.agent_endpoints.change_refusal import Refused
-from litellm.proxy.agent_endpoints.proposal_config import MAX_CONFIG_BYTES
+from litellm.proxy.agent_endpoints.proposal_config import MAX_CONFIG_BYTES, created
 from tests.unit.proxy.agent_endpoints.agent_examples import agent, card, edited
 
 MARKER: Final = REDACTED_BY_LITELM_STRING
@@ -37,6 +38,10 @@ ADMIN_ONLY: Final = (
 )
 
 
+def _create(change: Mapping[str, object]) -> AgentSnapshot | Refused:
+    return created(change, agent_id="new-id", proxy_url="https://proxy.example.com")
+
+
 def _with_params(**params: object) -> AgentSnapshot | Refused:
     return edited(agent(), {"litellm_params": params})
 
@@ -51,9 +56,82 @@ def _stored(result: AgentSnapshot | Refused) -> dict[str, object]:
     return json.loads(canonical_json_bytes(result))
 
 
+def test_a_new_agent_serves_the_proxys_address_and_keeps_its_own_for_calls() -> None:
+    stored: Final = _stored(
+        _create(
+            {
+                "agent_name": "a",
+                "agent_card_params": card(supportedInterfaces=[{"url": "http://127.0.0.1/ignored"}]),
+                "litellm_params": {"api_key": "k", "cost_per_query": 0.5, "guardrails": []},
+                "static_headers": {"X-Static": "v"},
+                "extra_headers": ["X-Tenant"],
+            }
+        )
+    )
+    served: Final = stored["agent_card_params"]
+    assert isinstance(served, dict)
+    assert served["url"] == "https://a.example.com/v1"
+    assert [interface["url"] for interface in served["supportedInterfaces"]] == ["https://proxy.example.com/a2a/new-id"]
+    assert stored["litellm_params"] == {"api_key": "k", "cost_per_query": 0.5, "guardrails": []}
+    assert (stored["static_headers"], stored["extra_headers"]) == ({"X-Static": "v"}, ["X-Tenant"])
+
+
 @pytest.mark.parametrize("field", ADMIN_ONLY)
 def test_settings_that_belong_to_administrators_cannot_be_proposed(field: str) -> None:
     assert _why(edited(agent(), {field: "x"})) == ("forbidden_field", field)
+
+
+@pytest.mark.parametrize(
+    ("change", "refusal"),
+    [
+        ({}, ("invalid_field", "change")),
+        ({"litellm_params": {"model": "m"}}, ("invalid_field", "agent_name")),
+        ({"agent_name": "   "}, ("invalid_field", "agent_name")),
+        ({"agent_name": "os.environ/SECRET"}, ("invalid_field", "agent_name")),
+        ({"agent_name": "a", "tpm_limit": 1}, ("forbidden_field", "tpm_limit")),
+        ({"agent_name": "a", "bogus": 1}, ("invalid_field", "bogus")),
+        ({"agent_name": "a", "litellm_params": {"bogus": 1}}, ("invalid_field", "litellm_params.bogus")),
+        ({"agent_name": "a", "litellm_params": {"is_public": True}}, ("forbidden_field", "litellm_params.is_public")),
+        # Google's credential formats can name a file or an address for the proxy to read.
+        (
+            {"agent_name": "a", "litellm_params": {"vertex_credentials": "{}"}},
+            ("invalid_field", "litellm_params.vertex_credentials"),
+        ),
+        (
+            {"agent_name": "a", "litellm_params": {"databricks_oauth": {"bogus": "1"}}},
+            ("invalid_field", "litellm_params.databricks_oauth.bogus"),
+        ),
+        ({"agent_name": "a", "agent_card_params": {}}, ("invalid_field", "agent_card_params")),
+        ({"agent_name": "a", "agent_card_params": {"name": "n"}}, ("invalid_field", "agent_card_params")),
+        ({"agent_name": "a", "agent_card_params": card(bogus=1)}, ("invalid_field", "agent_card_params.bogus")),
+        (
+            {"agent_name": "a", "agent_card_params": card(capabilities={"bogus": 1})},
+            ("invalid_field", "agent_card_params.capabilities"),
+        ),
+        (
+            {"agent_name": "a", "agent_card_params": card(protocolVersion="9.9")},
+            ("invalid_field", "agent_card_params.protocolVersion"),
+        ),
+        (
+            {"agent_name": "a", "agent_card_params": card(supportedInterfaces="no")},
+            ("invalid_field", "agent_card_params.supportedInterfaces"),
+        ),
+        (
+            {
+                "agent_name": "a",
+                "agent_card_params": {
+                    **{name: value for name, value in card().items() if name != "url"},
+                    "supportedInterfaces": [{"url": "https://a.example.com/v1"}],
+                },
+            },
+            ("invalid_field", "agent_card_params"),
+        ),
+        ({"agent_name": "a", "static_headers": {"X": 1}}, ("invalid_field", "static_headers")),
+        ({"agent_name": "a", "extra_headers": ["  "]}, ("invalid_field", "extra_headers")),
+    ],
+)
+def test_a_mistake_in_a_new_agent_is_named(change: dict[str, object], refusal: tuple[str, str]) -> None:
+    assert _why(_create(change)) == refusal
 
 
 @pytest.mark.parametrize(
@@ -283,11 +361,29 @@ def test_an_agent_can_move_when_its_credentials_do_not_follow(live: AgentSnapsho
 
 
 NEEDS_KEY: Final = ("invalid_field", "litellm_params.api_key")
+OAUTH: Final = {"client_id": "i", "client_secret": "s"}
+ENTRA: Final = {"tenant_id": "t", "client_id": "i", "client_secret": "s"}
+AGENTCORE: Final = "agentcore/arn:aws:bedrock-agentcore:us-west-2:888602223428:runtime/agent"
 
 
 @pytest.mark.parametrize(
     ("live", "params", "url", "refused"),
     [
+        (None, {"custom_llm_provider": "langgraph"}, A, True),
+        (None, {"custom_llm_provider": "langgraph", "client_secret": "s"}, A, True),
+        (None, {"custom_llm_provider": "langgraph", "api_key": "own"}, A, False),
+        (None, {"custom_llm_provider": "pydantic_ai_agents"}, A, False),
+        (None, {"custom_llm_provider": "databricks", "client_secret": "s"}, A, True),
+        (None, {"custom_llm_provider": "databricks", "client_id": "i", "client_secret": "s"}, A, True),
+        (None, {"custom_llm_provider": "databricks_agent", "client_secret": "s"}, A, True),
+        (None, {"custom_llm_provider": "databricks_agent", "client_id": "i", "client_secret": "s"}, A, False),
+        (None, {"custom_llm_provider": "databricks_agent", "databricks_oauth": OAUTH}, A, False),
+        (None, {"custom_llm_provider": "bedrock", "model": AGENTCORE}, A, False),
+        (None, {"custom_llm_provider": "bedrock", "model": AGENTCORE, "api_base": B}, A, True),
+        (None, {"custom_llm_provider": "bedrock", "model": "nova"}, A, True),
+        (None, {"custom_llm_provider": "azure_ai", "model": "azure_ai/agents/a", **ENTRA}, A, True),
+        (None, ENTRA, A, False),
+        (None, {"model": "m"}, A, False),
         ({"custom_llm_provider": "langgraph"}, {"timeout": 5}, A, False),
         ({"custom_llm_provider": "langgraph"}, {}, "https://a.example.com/v2", False),
         ({"custom_llm_provider": "langgraph"}, {}, B, True),
@@ -298,10 +394,14 @@ NEEDS_KEY: Final = ("invalid_field", "litellm_params.api_key")
     ],
 )
 def test_the_proxys_own_provider_key_never_goes_somewhere_a_member_chose(
-    live: dict[str, object], params: dict[str, object], url: str, refused: bool
+    live: dict[str, object] | None, params: dict[str, object], url: str, refused: bool
 ) -> None:
-    result: Final = edited(
-        agent(agent_card_params=card(A), litellm_params=live),
-        {"agent_card_params": {"url": url}, "litellm_params": params},
+    result: Final = (
+        _create({"agent_name": "a", "agent_card_params": card(url), "litellm_params": params})
+        if live is None
+        else edited(
+            agent(agent_card_params=card(A), litellm_params=live),
+            {"agent_card_params": {"url": url}, "litellm_params": params},
+        )
     )
     assert _why(result) == NEEDS_KEY if refused else isinstance(result, AgentSnapshot)
