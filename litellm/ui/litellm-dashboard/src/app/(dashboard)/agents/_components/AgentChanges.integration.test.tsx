@@ -303,4 +303,44 @@ describe("agent change requests", () => {
       restore();
     }
   });
+
+  it("shows an agent's saved versions and opens one of them", async () => {
+    const user = userEvent.setup();
+    const first = {
+      ...row,
+      id: "first",
+      status: "deployed",
+      kind: "admin_create",
+      version: 1,
+      actions: [],
+      diff: null,
+    };
+    const items = [{ ...first, id: "second", kind: "admin_edit", version: 2 }, first];
+    requested.mockImplementation((_, path) =>
+      Response.json(
+        path.includes("?") ? { items, next_cursor: null } : { ...first, config: { agent_name: "Original" } },
+      ),
+    );
+    renderWithProviders(ui);
+    await user.click(await screen.findByRole("button", { name: "Version history" }));
+    fireEvent.change(await screen.findByLabelText("Agent ID"), { target: { value: " a " } });
+    await user.click(screen.getByRole("button", { name: "View versions" }));
+    expect(await screen.findByRole("button", { name: /Version 2 · Edited by an admin/ })).toBeInTheDocument();
+    expect(requested).toHaveBeenLastCalledWith("GET", `${root}?status=deployed&resource_id=a`, null);
+    await user.click(screen.getByRole("button", { name: /Version 1 · Created by an admin/ }));
+    expect(await screen.findByRole("heading", { name: /Original · Deployed/ })).toBeInTheDocument();
+  });
+
+  it("offers the agents again once a refresh can list them", async () => {
+    const user = userEvent.setup();
+    server.agents = null;
+    const { container } = renderWithProviders(ui, { searchParams: { changes: "history" } });
+    await screen.findByLabelText("Agent ID");
+    await waitFor(() => expect(testQueryClient.isFetching()).toBe(0));
+    server.agents = [agent];
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() =>
+      expect(container.ownerDocument.querySelector("#history-agents option")).toHaveValue(agent.agent_id),
+    );
+  });
 });

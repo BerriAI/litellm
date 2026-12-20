@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { Inbox } from "lucide-react";
+import { History, Inbox } from "lucide-react";
 import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -15,8 +15,9 @@ import { ChangeReview } from "./ChangeReview";
 import type { ChangeDetail } from "./changeRequests";
 
 const params = {
-  changes: parseAsStringLiteral(["queue"] as const),
+  changes: parseAsStringLiteral(["queue", "history"] as const),
   changeId: parseAsString,
+  historyAgent: parseAsString,
   changeStatus: parseAsStringLiteral(states),
 };
 
@@ -31,19 +32,27 @@ export default function AgentChanges({ onDeployed }: Pick<Props, "onDeployed">) 
 
 function Changes(props: Props) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
-  const [{ changes, changeId, changeStatus }, update] = useQueryStates(params);
+  const [{ changes, changeId, changeStatus, historyAgent }, update] = useQueryStates(params);
   const [busy, setBusy] = useState(false);
   const trigger = useRef<HTMLButtonElement | null>(null);
   const queryClient = useQueryClient();
   const title = props.admin ? t("queue") : t("mine");
+  const history = props.admin && changes === "history";
   const status = changeStatus ?? (props.admin ? "proposed" : undefined);
+  const open = changes === "queue" || history;
+  const headings = {
+    history: [t("history"), t("historyHint")],
+    queue: [title, t("queueHint")],
+  };
+  const [heading, hint] = headings[changes ?? "queue"];
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ["agentChanges"] });
     void queryClient.invalidateQueries({ queryKey: ["agentChange"] });
+    void queryClient.invalidateQueries({ queryKey: ["agentChangeTargets"] });
   };
-  function start(button: HTMLButtonElement) {
+  function start(button: HTMLButtonElement, view: "queue" | "history") {
     trigger.current = button;
-    const selection = { changes: "queue", changeId: null, changeStatus: null } as const;
+    const selection = { changes: view, changeId: null, changeStatus: null, historyAgent: null };
     void update(selection);
   }
   function close(value: boolean) {
@@ -54,45 +63,72 @@ function Changes(props: Props) {
     toast.success(t(`state.${row.status}`));
     if (row.status === "deployed") props.onDeployed(row.resource_id);
     refresh();
-    void update({ changeId: row.id, changeStatus: row.status });
+    void update({
+      changes: history ? "history" : "queue",
+      changeId: row.id,
+      changeStatus: history ? null : row.status,
+    });
   }
   return (
     <>
-      <Button variant="outline" onClick={(e) => start(e.currentTarget)}>
+      <Button variant="outline" onClick={(e) => start(e.currentTarget, "queue")}>
         <Inbox />
         {title}
       </Button>
-      <Dialog open={changes === "queue"} onOpenChange={close}>
+      {props.admin && (
+        <Button variant="outline" onClick={(e) => start(e.currentTarget, "history")}>
+          <History />
+          {t("history")}
+        </Button>
+      )}
+      <Dialog open={open} onOpenChange={close}>
         <DialogContent
           className="max-h-[90dvh] grid-cols-1 overflow-auto p-4 sm:max-w-2xl sm:p-6"
           finalFocus={trigger}
           showCloseButton={!busy}
         >
           <DialogHeader className="min-w-0 pr-6">
-            <DialogTitle>{title}</DialogTitle>
-            <DialogDescription>{t("queueHint")}</DialogDescription>
+            <DialogTitle>{heading}</DialogTitle>
+            <DialogDescription>{hint}</DialogDescription>
           </DialogHeader>
           <fieldset className="grid min-w-0 grid-cols-1 gap-4" disabled={busy}>
             {changeId ? (
-              <>
-                <Button variant="link" className="w-fit" onClick={() => void update({ changeId: null })}>
-                  {t("back")}
-                </Button>
-                <ChangeReview
-                  key={changeId}
-                  id={changeId}
-                  admin={props.admin}
-                  onBusy={setBusy}
-                  onSuccess={complete}
-                  onRefresh={refresh}
-                  onAgentChanged={props.onDeployed}
-                />
-              </>
+              <Button variant="link" className="w-fit" onClick={() => void update({ changeId: null })}>
+                {t("back")}
+              </Button>
             ) : (
-              <>
-                <ChangeFilters admin={props.admin} status={status} onChange={update} onRefresh={refresh} />
-                <ChangeList status={status} onSelect={(id) => void update({ changeId: id })} />
-              </>
+              <ChangeFilters
+                history={history}
+                historyAgent={historyAgent}
+                admin={props.admin}
+                status={status}
+                onChange={update}
+                onRefresh={refresh}
+              />
+            )}
+            {(!history || historyAgent) && (
+              <ChangeList
+                resourceId={history ? historyAgent ?? undefined : undefined}
+                status={history ? "deployed" : status}
+                onSelect={(id) => void update({ changeId: id })}
+                detail={
+                  changeId
+                    ? (head) => (
+                        <ChangeReview
+                          key={changeId}
+                          id={changeId}
+                          admin={props.admin}
+                          historyHead={history ? head : undefined}
+                          historyAgent={history ? historyAgent : null}
+                          onBusy={setBusy}
+                          onSuccess={complete}
+                          onRefresh={refresh}
+                          onAgentChanged={props.onDeployed}
+                        />
+                      )
+                    : undefined
+                }
+              />
             )}
           </fieldset>
         </DialogContent>

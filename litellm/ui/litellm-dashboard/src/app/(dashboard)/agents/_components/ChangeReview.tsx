@@ -10,6 +10,8 @@ import { ReviewDiff, reviewDiff } from "./ReviewDiff";
 type ReviewProps = {
   id: string;
   admin: boolean;
+  historyHead?: number | null;
+  historyAgent: string | null;
   onSuccess: (result: ChangeDetail) => void;
   onRefresh: () => void;
   onAgentChanged: (agentId: string) => void;
@@ -31,6 +33,9 @@ export function ChangeReview(props: ReviewProps) {
     );
   }
   if (detail.isFetching || !detail.data) return <p role="status">{t("loading")}</p>;
+  if (props.historyAgent && (detail.data.resource_id !== props.historyAgent || detail.data.status !== "deployed")) {
+    return <p role="alert">{t("loadFailed")}</p>;
+  }
   return <ReviewBody {...props} row={detail.data} note={note} setNote={setNote} />;
 }
 
@@ -52,6 +57,7 @@ function ReviewSummary({ row }: { row: ChangeDetail }) {
       )}
       {row.made_from !== null && <p>{t("base", { version: row.made_from })}</p>}
       {row.version !== null && <p>{t("version", { version: row.version })}</p>}
+      {row.restored_from !== null && <p>{t("restored", { version: row.restored_from })}</p>}
       {row.decided_by && <p>{t("decisionBy", { actor: row.decided_by })}</p>}
       {row.note && <blockquote className="border-l-2 pl-3 whitespace-pre-wrap">{row.note}</blockquote>}
     </div>
@@ -105,6 +111,7 @@ function agentMayHaveChanged({ action, outdated, uncertain }: ActionFailure) {
 function ReviewBody({
   row,
   admin,
+  historyHead,
   onSuccess,
   onRefresh,
   onAgentChanged,
@@ -142,7 +149,7 @@ function ReviewBody({
       {admin && canWithdraw && <p>{t("selfReview")}</p>}
       {diff.success ? <ReviewDiff diff={diff.data} /> : canDecide && <p role="alert">{t("noDiff")}</p>}
       {row.config && (
-        <details open={!diff.success}>
+        <details open={historyHead !== undefined || !diff.success}>
           <summary className="cursor-pointer font-medium">{t("snapshot")}</summary>
           <ChangeValue value={row.config} />
         </details>

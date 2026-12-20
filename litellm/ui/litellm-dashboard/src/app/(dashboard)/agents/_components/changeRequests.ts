@@ -1,7 +1,9 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
+import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import type { Agent } from "@/components/agents/types";
+import { getAgentsList } from "@/components/networking";
 import { backgroundFetchClient as client } from "@/lib/http/api";
 import { ApiError } from "@/lib/http/client";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
@@ -11,6 +13,9 @@ export type ChangeDetail = components["schemas"]["AgentChangeDetail"];
 export type ChangeSummary = components["schemas"]["AgentChangeSummary"];
 
 export type ManagedAgent = Agent & { version: number };
+export function managed(agent: Agent): agent is ManagedAgent {
+  return agent.version != null && Number.isInteger(agent.version) && agent.version >= 0;
+}
 
 const readOptions = { retry: false, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
 const pageOptions = {
@@ -19,13 +24,22 @@ const pageOptions = {
   getNextPageParam: (page: components["schemas"]["AgentChangePage"]) => page.next_cursor,
 };
 
-export function useChanges(status?: ChangeSummary["status"]) {
-  const options = { ...pageOptions, queryKey: ["agentChanges", status] };
+export function useManagedAgents() {
+  const { accessToken } = useAuthorized();
+  return useQuery({
+    ...readOptions,
+    queryKey: ["agentChangeTargets"],
+    queryFn: async () => (await getAgentsList(accessToken ?? "", false)).agents.filter(managed),
+  });
+}
+
+export function useChanges(resourceId?: string, status?: ChangeSummary["status"], enabled = true) {
+  const options = { ...pageOptions, enabled, queryKey: ["agentChanges", resourceId, status] };
   return useInfiniteQuery({
     ...options,
     queryFn: async ({ pageParam, signal }) => {
       const { data } = await client.GET("/v1/change_requests", {
-        params: { query: { status, cursor: pageParam } },
+        params: { query: { status: resourceId ? "deployed" : status, resource_id: resourceId, cursor: pageParam } },
         signal,
       });
       if (!data) throw new Error("Missing change request page");
