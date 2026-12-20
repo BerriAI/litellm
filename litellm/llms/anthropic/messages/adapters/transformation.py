@@ -44,6 +44,7 @@ from litellm.llms.anthropic.messages.utils import (
 )
 from litellm.llms.bedrock.common_utils import (
     bedrock_capability_model,
+    get_bedrock_base_model,
     is_bedrock_application_inference_profile_arn,
     strip_bedrock_routing_prefix,
 )
@@ -275,6 +276,22 @@ ToolResultContent: TypeAlias = str | list[ToolMessageContentPart]
 class _CarriesUsage(Protocol):
     @property
     def usage(self) -> Usage: ...
+
+
+def target_keeps_claude_code_billing_header(model: str | None, custom_llm_provider: str | None) -> bool:
+    return (
+        custom_llm_provider == "bedrock"
+        and model is not None
+        and get_bedrock_base_model(model).startswith("anthropic.claude")
+    )
+
+
+def _system_sent_to_target(
+    system: object, model: str, custom_llm_provider: str | None, *, only_claude_code_fields: bool = False
+) -> str | Sequence[object] | None:
+    if not target_keeps_claude_code_billing_header(model, custom_llm_provider):
+        return system_without_claude_code_billing_header(system, only_claude_code_fields=only_claude_code_fields)
+    return system if isinstance(system, str) else as_object_list(system)
 
 
 def target_supports_mid_conversation_system(model: str | None, custom_llm_provider: str | None) -> bool:
@@ -1132,12 +1149,16 @@ class LiteLLMAnthropicMessagesAdapter:
         self,
         new_messages: list[AllMessageValues],
         anthropic_message_request: AnthropicMessagesRequest,
+        custom_llm_provider: str | None,
     ) -> None:
         """Add system message to messages list if present in request."""
         if "system" not in anthropic_message_request:
             return
-        system_content: Final = system_without_claude_code_billing_header(
-            anthropic_message_request["system"], only_claude_code_fields=self.only_claude_code_billing_fields
+        system_content: Final = _system_sent_to_target(
+            anthropic_message_request["system"],
+            anthropic_message_request["model"],
+            custom_llm_provider,
+            only_claude_code_fields=self.only_claude_code_billing_fields,
         )
         if not system_content:
             return
@@ -1754,7 +1775,7 @@ class LiteLLMAnthropicMessagesAdapter:
             ),
         )
         ## ADD SYSTEM MESSAGE TO MESSAGES
-        self._add_system_message_to_messages(new_messages, anthropic_message_request)
+        self._add_system_message_to_messages(new_messages, anthropic_message_request, custom_llm_provider)
         new_kwargs["messages"] = new_messages
         ## CONVERT STOP_SEQUENCES
         self._translate_stop_sequences_to_openai(

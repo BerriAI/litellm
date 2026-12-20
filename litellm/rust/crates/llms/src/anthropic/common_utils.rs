@@ -692,11 +692,16 @@ pub fn filter_billing_headers_from_system(
 pub fn strip_billing_metadata_from_system(
     system: Recognized<SystemPrompt>,
 ) -> Option<Recognized<SystemPrompt>> {
-    filter_billing_headers_from_system(system).filter(|kept| match kept {
-        Recognized::Known(SystemPrompt::Text(text)) => !text.is_empty(),
-        Recognized::Unrecognized(Value::Object(fields)) => !fields.is_empty(),
-        _ => true,
-    })
+    filter_billing_headers_from_system(system).and_then(non_empty_system)
+}
+
+/// The system prompt Python pops instead of sending: an empty string or an empty object.
+pub fn non_empty_system(system: Recognized<SystemPrompt>) -> Option<Recognized<SystemPrompt>> {
+    match &system {
+        Recognized::Known(SystemPrompt::Text(text)) if text.is_empty() => None,
+        Recognized::Unrecognized(Value::Object(fields)) if fields.is_empty() => None,
+        _ => Some(system),
+    }
 }
 
 /// Blocks carrying another provider's encrypted reasoning go, and a message left with no blocks

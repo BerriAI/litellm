@@ -107,9 +107,6 @@ class VertexAIAnthropicConfig(AnthropicConfig):
     def inlines_remote_media(self, media: RemoteMedia) -> bool:
         return inline_remote_image_urls(media)
 
-    def should_strip_billing_metadata(self) -> bool:
-        return True
-
     def _add_context_management_beta_headers(self, beta_set: set[str], context_management: dict) -> None:
         """
         Add context_management beta headers to the beta_set.
