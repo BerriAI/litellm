@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import Final, Literal, Protocol, TypeAlias, overload
 from urllib.parse import quote
 
+import anyio
 from opentelemetry import trace
 from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -62,6 +63,11 @@ def _scope_fields(scope: _ScopeFields) -> _ScopeFields:
 
 def _message_fields(message: _MessageFields) -> _MessageFields:
     return message
+
+
+def _is_last_body(message: Message) -> bool:
+    fields: Final = _message_fields(message)
+    return fields.get("type", "") == "http.response.body" and not fields.get("more_body", False)
 
 
 def _header(headers: Headers, name: bytes) -> str | None:
@@ -135,7 +141,7 @@ class _ObservedResponse:
             self.status = fields.get("status", 0)
             self.call_id = _header(fields.get("headers", ()), _CALL_ID_HEADER)
             return
-        if message_type == "http.response.body" and not fields.get("more_body", False):
+        if _is_last_body(message):
             self.complete = True
             return
         if self.status is None and message_type in _WEBSOCKET_HANDSHAKE_STATUS:
@@ -146,6 +152,23 @@ class _ObservedResponse:
             return
         if _message_fields(message).get("type", "") == "http.disconnect":
             self.client_left_ns = time.perf_counter_ns()
+
+
+async def _waiting_message(receive: Receive) -> Message | None:
+    with anyio.CancelScope() as only_if_waiting:
+        only_if_waiting.cancel()
+        return await receive()
+    return None
+
+
+def _is_request_body(message: Message | None) -> bool:
+    return message is not None and _message_fields(message).get("type", "") == "http.request"
+
+
+async def _read_waiting_messages(receive: Receive) -> None:
+    """A body the app never read sits ahead of a disconnect in some servers' queues, so read past it."""
+    while _is_request_body(await _waiting_message(receive)):
+        pass
 
 
 async def _run_app(app: ASGIApp, scope: Scope, receive: Receive, send: Send) -> BaseException | None:
@@ -161,9 +184,9 @@ class AccessLogMiddleware:
 
     The query string is never logged, since it can carry credentials. ``error_type`` follows the OpenTelemetry
     HTTP server convention: the class of an exception that escaped the app, else the status code of a 5xx. A client
-    that hangs up before the whole response was sent is logged as 499, with the duration up to when it left.
-    The request path and the caller's identity go into the message percent-encoded, so plain-text logs carry who
-    called and no value can parse as JSON fields or forge another pair. A WebSocket connection is logged when it
+    that hangs up before the whole response was sent is logged as 499, with the duration up to when the proxy saw it
+    leave. The request path and the caller's identity go into the message percent-encoded, so plain-text logs carry
+    who called and no value can parse as JSON fields or forge another pair. A WebSocket connection is logged when it
     closes, as the GET handshake that opened it, with 101 once accepted and 403 when closed before that.
     """
 
@@ -199,6 +222,8 @@ class AccessLogMiddleware:
             return message
 
         async def observing_send(message: Message) -> None:
+            if response.client_left_ns is None and _is_last_body(message):
+                await _read_waiting_messages(observing_receive)
             response.observe(message)
             await send(message)
 
