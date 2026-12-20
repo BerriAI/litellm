@@ -128,6 +128,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_utils import (
     get_model_from_request,
     get_request_route,
+    is_builtin_gemini_upload,
     pass_through_auth_enabled,
     request_dispatched_to_pass_through_endpoint,
 )
@@ -562,7 +563,10 @@ def _clear_pass_through_request_state(state: object) -> None:
 
 
 def _is_provider_payload(request: Request) -> bool:
-    return is_opaque_pass_through_request(get_request_route(request), request.headers.get("content-type", ""))
+    route: Final = get_request_route(request)
+    return is_builtin_gemini_upload(route, request) or is_opaque_pass_through_request(
+        route, request.headers.get("content-type", "")
+    )
 
 
 class HttpPassThroughEndpointHelpers(BasePassthroughUtils):

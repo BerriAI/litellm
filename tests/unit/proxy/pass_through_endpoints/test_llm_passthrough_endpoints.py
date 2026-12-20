@@ -692,7 +692,13 @@ async def test_gemini_raw_media_upload_reaches_google_byte_for_byte(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chunk",
+    [_TWO_LINE_JSONL, b"%PDF-1.7\n\xe2\xe3\xcf\xd3\n", b'[{"a": 1}]'],
+    ids=["jsonl", "binary", "json-array"],
+)
 async def test_gemini_resumable_upload_chunk_reaches_google_raw_with_the_proxy_key(
+    chunk: bytes,
     respx_mock: "respx.MockRouter",
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -715,7 +721,7 @@ async def test_gemini_resumable_upload_chunk_reaches_google_raw_with_the_proxy_k
     response: Final = await _call_gemini_pass_through(
         "POST",
         "upload/v1beta/files",
-        body=_TWO_LINE_JSONL,
+        body=chunk,
         query_string=f"key={_CALLER_KEY}&upload_id=u1&upload_protocol=resumable".encode(),
         headers=chunk_headers,
     )
@@ -724,7 +730,7 @@ async def test_gemini_resumable_upload_chunk_reaches_google_raw_with_the_proxy_k
     assert response.headers["x-goog-upload-status"] == "final"
     assert json.loads(response.body) == created_file
     outbound: Final = upstream.calls[0].request
-    assert outbound.content == _TWO_LINE_JSONL
+    assert outbound.content == chunk
     assert {name: outbound.headers.get(name) for name in _sent_header_values(chunk_headers)} == _sent_header_values(
         chunk_headers
     )
