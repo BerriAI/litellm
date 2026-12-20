@@ -1706,6 +1706,14 @@ class LLMCachingHandler:
     def leave_store_to_bridged_call(self, bridged_call_type: str) -> None:
         self.bridged_call_stores_entry = _cache_supports_call_type(bridged_call_type)
 
+    def holds_entry_for_bridged_call(self, bridged_call_type: str) -> bool:
+        handed_over: Final = self.unserved_entry
+        return (
+            self.bridged_call_stores_entry
+            and handed_over is not None
+            and not _cached_entry_does_not_fit(bridged_call_type, self.request_kwargs, handed_over.entry)
+        )
+
     _should_store_result_in_cache = should_store_result_in_cache
 
     def wrap_streaming_result_for_cache(

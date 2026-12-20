@@ -48,11 +48,13 @@ class FakeAnthropicMessagesStreamIterator:
         self,
         response: AnthropicMessagesResponse,
         message_delta_fields: Mapping[str, object] | None = None,
+        hidden_params: Mapping[str, object] | None = None,
     ):
         self.response = response
         self.message_delta_fields = message_delta_fields
         self.chunks = self._create_streaming_chunks()
         self.current_index = 0
+        self._hidden_params: dict[str, object] = dict(hidden_params or {})  # mutable-ok: the proxy tags it
 
     def _create_content_block_chunks(self, block_dict: Mapping[str, object], index: int) -> list[bytes]:
         """Build SSE chunks for a single content block."""

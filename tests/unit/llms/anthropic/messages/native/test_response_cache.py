@@ -690,6 +690,37 @@ async def test_a_streamed_cache_hit_on_a_bridged_model_reports_the_hit_and_its_c
     assert hidden_params.get("cache_key") == caller_cache_key
 
 
+@pytest.mark.parametrize("model_params, upstream_url, upstream_body", _BRIDGED_MODELS)
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_streamed_cache_hit_on_a_bridged_model_replays_the_cached_text_in_one_delta(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    reply: Final = "alpha beta gamma delta"
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=json.loads(json.dumps(upstream_body).replace("ALPHA", reply)))
+    )
+
+    await _bridged_messages_call(model_params, caller_cache_key)
+    stream: Final = await handler.anthropic_messages(
+        **model_params,
+        max_tokens=16,
+        messages=[{"role": "user", "content": "which greek letter?"}],
+        cache_key=caller_cache_key,
+        stream=True,
+    )
+    events: Final = b"".join(await _collect(stream))
+
+    assert upstream.call_count == 1
+    assert _text_deltas(_sse_payloads(events)) == (reply,)
+
+
 class _WritesLandOnTheNextRead(InMemoryCache):
     def __init__(self) -> None:
         super().__init__()
@@ -797,6 +828,37 @@ _EMBEDDING_BODY: Final = {
 }
 
 
+def _qdrant_semantic_cache(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, search_results: List[Dict[str, Any]]
+) -> respx.Route:
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-key")
+    respx_mock.get(f"{_QDRANT_COLLECTION}/exists").mock(
+        return_value=httpx.Response(200, json={"result": {"exists": True}})
+    )
+    respx_mock.get(_QDRANT_COLLECTION).mock(return_value=httpx.Response(200, json={"result": {}}))
+    respx_mock.put(url__regex=rf"{_QDRANT_COLLECTION}/index").mock(return_value=httpx.Response(200, json={"result": {}}))
+    respx_mock.post(url__regex=rf"{_QDRANT_COLLECTION}/points/search").mock(
+        return_value=httpx.Response(200, json={"result": search_results})
+    )
+    respx_mock.post(url__regex=r"https://api\.openai\.com/v1/embeddings").mock(
+        return_value=httpx.Response(200, json=_EMBEDDING_BODY)
+    )
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(
+            type=LiteLLMCacheType.QDRANT_SEMANTIC,
+            qdrant_api_base=_QDRANT_URL,
+            qdrant_collection_name="messages-cache",
+            similarity_threshold=0.9,
+            qdrant_semantic_cache_embedding_model="openai/text-embedding-3-small",
+        ),
+    )
+    return respx_mock.put(url__regex=rf"{_QDRANT_COLLECTION}/points(\?.*)?$").mock(
+        return_value=httpx.Response(200, json={"result": {}})
+    )
+
+
 @pytest.mark.parametrize("model_params, upstream_url, upstream_body", _BRIDGED_MODELS)
 @pytest.mark.respx(assert_all_called=False)
 @pytest.mark.asyncio
@@ -809,33 +871,8 @@ async def test_on_a_semantic_cache_a_bridged_messages_call_stores_only_the_anthr
     upstream_body: Mapping[str, object],
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setenv("OPENAI_API_KEY", "fake-key")
-    respx_mock.get(f"{_QDRANT_COLLECTION}/exists").mock(
-        return_value=httpx.Response(200, json={"result": {"exists": True}})
-    )
-    respx_mock.get(_QDRANT_COLLECTION).mock(return_value=httpx.Response(200, json={"result": {}}))
-    respx_mock.put(url__regex=rf"{_QDRANT_COLLECTION}/index").mock(return_value=httpx.Response(200, json={"result": {}}))
-    respx_mock.post(url__regex=rf"{_QDRANT_COLLECTION}/points/search").mock(
-        return_value=httpx.Response(200, json={"result": []})
-    )
-    stored_points: Final = respx_mock.put(url__regex=rf"{_QDRANT_COLLECTION}/points(\?.*)?$").mock(
-        return_value=httpx.Response(200, json={"result": {}})
-    )
-    respx_mock.post(url__regex=r"https://api\.openai\.com/v1/embeddings").mock(
-        return_value=httpx.Response(200, json=_EMBEDDING_BODY)
-    )
+    stored_points: Final = _qdrant_semantic_cache(monkeypatch, respx_mock, search_results=[])
     respx_mock.post(url__regex=upstream_url).mock(return_value=httpx.Response(200, json=dict(upstream_body)))
-    monkeypatch.setattr(
-        litellm,
-        "cache",
-        Cache(
-            type=LiteLLMCacheType.QDRANT_SEMANTIC,
-            qdrant_api_base=_QDRANT_URL,
-            qdrant_collection_name="messages-cache",
-            similarity_threshold=0.9,
-            qdrant_semantic_cache_embedding_model="openai/text-embedding-3-small",
-        ),
-    )
 
     response: Final = await _bridged_messages_call(model_params, caller_cache_key)
 
@@ -887,6 +924,68 @@ async def test_another_endpoints_entry_under_the_caller_cache_key_is_served_as_a
     assert response["type"] == "message"
     assert response["content"][0]["text"] == "ALPHA"
     assert upstream.call_count == 1
+
+
+_CHAT_STREAM_BODY: Final = (
+    b'data: {"id": "chatcmpl-2", "object": "chat.completion.chunk", "created": 1, "model": "my-model", '
+    b'"choices": [{"index": 0, "delta": {"role": "assistant", "content": "BETA"}, "finish_reason": null}]}\n\n'
+    b'data: {"id": "chatcmpl-2", "object": "chat.completion.chunk", "created": 1, "model": "my-model", '
+    b'"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}\n\n'
+    b"data: [DONE]\n\n"
+)
+
+
+async def _streamed_chat_bridge_text(cache_key: str) -> str:
+    stream: Final = await handler.anthropic_messages(
+        **_SELF_HOSTED_MODEL,
+        max_tokens=16,
+        messages=[{"role": "user", "content": "which greek letter?"}],
+        cache_key=cache_key,
+        stream=True,
+    )
+    return "".join(_text_deltas(_sse_payloads(b"".join(await _collect(stream)))))
+
+
+def _streams_from_the_provider(respx_mock: respx.MockRouter) -> respx.Route:
+    return respx_mock.post(url__regex=_VLLM_CHAT_URL).mock(
+        return_value=httpx.Response(200, content=_CHAT_STREAM_BODY, headers={"content-type": "text/event-stream"})
+    )
+
+
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_streamed_call_whose_cache_key_holds_an_entry_its_bridge_cannot_serve_streams_from_the_provider(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, caller_cache_key: str
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post(url__regex=_RESPONSES_URL).mock(return_value=httpx.Response(200, json=_RESPONSES_BODY))
+    provider: Final = _streams_from_the_provider(respx_mock)
+    await _cache_a_responses_api_entry(caller_cache_key)
+    await _await_cache_writes()
+
+    text: Final = await _streamed_chat_bridge_text(caller_cache_key)
+
+    assert text == "BETA"
+    assert json.loads(provider.calls.last.request.content)["stream"] is True
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_on_a_semantic_cache_a_streamed_call_near_a_chat_entry_streams_from_the_provider(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, caller_cache_key: str
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    near_chat_entry: Final = {
+        "score": 0.99,
+        "payload": {"litellm_cache_key": caller_cache_key, "text": "which greek letter?", "response": json.dumps(_CHAT_BODY)},
+    }
+    _qdrant_semantic_cache(monkeypatch, respx_mock, search_results=[near_chat_entry])
+    provider: Final = _streams_from_the_provider(respx_mock)
+
+    text: Final = await _streamed_chat_bridge_text(caller_cache_key)
+
+    assert text == "BETA"
+    assert json.loads(provider.calls.last.request.content)["stream"] is True
 
 
 async def _responses_call(cache_key: str) -> object:
