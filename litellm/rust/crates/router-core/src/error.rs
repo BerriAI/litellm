@@ -567,9 +567,11 @@ impl AttemptError {
     /// over it, a follow-up whose earlier turns cannot be found stays unanswerable, a request
     /// invalid as sent stays invalid, a queue rejection ends the request, and an image request the
     /// provider answered without an image is not sent again, since the provider bills each answer.
-    /// Its fallbacks still run, except a queue rejection's and those of a request invalid as sent.
+    /// A guardrail block ends retries and fallbacks even without an HTTP status. Queue rejections
+    /// and requests invalid as sent also skip fallbacks.
     pub fn ends_retries(&self) -> bool {
-        self.agentic_followup
+        self.kind == FailureKind::GuardrailIntervention
+            || self.agentic_followup
             || self.is_a("RequestOverDeploymentTpmError")
             || self.is_a("UnresolvablePreviousResponseError")
             || self.is_a("ImageRefusalError")
