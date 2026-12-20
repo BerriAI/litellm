@@ -159,6 +159,23 @@ async def test_an_error_frame_before_content_falls_back_and_drops_the_primarys_h
     assert host.deployments_called() == ["a", "b"]
 
 
+async def test_consecutive_stream_errors_advance_to_the_next_untried_fallback(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", server_error())
+    host.answer("openai/b", anthropic_stream(MESSAGE_START, error_frame()))
+    host.answer("openai/c", anthropic_stream(MESSAGE_START, error_frame()))
+    host.answer("openai/d", anthropic_stream(MESSAGE_START, text_delta("D"), MESSAGE_STOP))
+    core: Final = make_core(
+        model_list=[deployment(name, name) for name in ("a", "b", "c", "d")],
+        fallbacks=[{"a": ["b", "c", "d"]}],
+        num_retries=0,
+    )
+    frames: Final = await collect_bytes(await open_stream(core))
+    assert host.deployments_called() == ["a", "b", "c", "d"]
+    assert frames == [MESSAGE_START, text_delta("D"), MESSAGE_STOP]
+
+
 async def test_an_error_frame_before_content_with_nothing_to_take_over_is_forwarded_verbatim(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
