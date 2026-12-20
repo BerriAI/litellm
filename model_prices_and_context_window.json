@@ -133526,8 +133526,10 @@
         "mode": "chat",
         "output_cost_per_token": 9.7e-07,
         "source": "https://app.clod.io/models",
+        "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "supports_tool_choice": true,
         "supports_vision": true
     },
     "clod/nemotron-3p5-super-vl": {
@@ -133551,8 +133553,10 @@
         "mode": "chat",
         "output_cost_per_token": 2.5e-07,
         "source": "https://app.clod.io/models",
+        "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "supports_tool_choice": true,
         "supports_vision": true
     },
     "clod/trinity-mini": {
@@ -133563,8 +133567,10 @@
         "mode": "chat",
         "output_cost_per_token": 1.5e-07,
         "source": "https://app.clod.io/models",
+        "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "supports_tool_choice": true,
         "supports_vision": false
     },
     "lyceum/qwen/qwen3-embedding-8b": {
