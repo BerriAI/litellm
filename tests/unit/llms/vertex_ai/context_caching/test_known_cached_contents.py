@@ -873,7 +873,7 @@ async def test_rejected_cache_rebuild_restores_classifier_input_and_model_info_a
     assert logging_obj.model_info_api_key == "original-api-key"
 
 
-def _prompt_cache_breakpoint_messages() -> list:
+def _prompt_cache_breakpoint_messages() -> list[dict[str, object]]:
     text: Final = "shared cacheable prefix " * _PREFIX_REPEATS
     return [
         {"role": "system", "content": [{"type": "text", "text": text, "prompt_cache_breakpoint": {"mode": "explicit"}}]},

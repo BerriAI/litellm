@@ -6,7 +6,7 @@ import logging
 import queue
 import traceback
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from typing import Final, Literal, cast
@@ -1829,7 +1829,7 @@ _MALFORMED_BREAKPOINTS: Final = (
 
 
 @pytest.fixture
-def forget_known_cached_contents():
+def forget_known_cached_contents() -> Iterator[None]:
     known_cached_contents.clear()
     yield
     known_cached_contents.clear()
@@ -1879,7 +1879,9 @@ async def _complete_with(
         await litellm.acompletion(**request)
 
 
-async def _sent_bodies(sync_mode: bool, messages: list[dict[str, object]], **params: object) -> dict[str, dict]:
+async def _sent_bodies(
+    sync_mode: bool, messages: list[dict[str, object]], **params: object
+) -> dict[str, dict[str, object]]:
     client: Final = _fake_gemini(HTTPHandler if sync_mode else AsyncHTTPHandler)
     await _complete_with(client, sync_mode, messages, **params)
     return {
@@ -1898,8 +1900,8 @@ async def _sent_bodies(sync_mode: bool, messages: list[dict[str, object]], **par
 )
 @pytest.mark.asyncio
 async def test_a_prompt_cache_breakpoint_part_is_moved_into_a_gemini_cache_for_the_marker_ttl(
-    sync_mode, breakpoint_ttl, gemini_ttl
-):
+    sync_mode: bool, breakpoint_ttl: dict[str, str], gemini_ttl: str
+) -> None:
     sent: Final = await _sent_bodies(
         sync_mode, _reference_messages(prompt_cache_breakpoint={"mode": "explicit", **breakpoint_ttl})
     )
@@ -1913,7 +1915,9 @@ async def test_a_prompt_cache_breakpoint_part_is_moved_into_a_gemini_cache_for_t
 @pytest.mark.usefixtures("forget_known_cached_contents")
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.asyncio
-async def test_a_prompt_cache_breakpoint_part_creates_the_same_cache_as_the_equivalent_cache_control(sync_mode):
+async def test_a_prompt_cache_breakpoint_part_creates_the_same_cache_as_the_equivalent_cache_control(
+    sync_mode: bool,
+) -> None:
     marked: Final = await _sent_bodies(
         sync_mode, _reference_messages(prompt_cache_breakpoint={"mode": "explicit", "ttl": "12h"})
     )
@@ -1927,7 +1931,7 @@ async def test_a_prompt_cache_breakpoint_part_creates_the_same_cache_as_the_equi
 
 @pytest.mark.usefixtures("forget_known_cached_contents")
 @pytest.mark.asyncio
-async def test_cache_control_on_a_prompt_cache_breakpoint_part_keeps_its_own_ttl():
+async def test_cache_control_on_a_prompt_cache_breakpoint_part_keeps_its_own_ttl() -> None:
     sent: Final = await _sent_bodies(
         True,
         _reference_messages(
@@ -1943,7 +1947,9 @@ async def test_cache_control_on_a_prompt_cache_breakpoint_part_keeps_its_own_ttl
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.parametrize("marker", _MALFORMED_BREAKPOINTS)
 @pytest.mark.asyncio
-async def test_a_malformed_prompt_cache_breakpoint_is_a_400_before_anything_reaches_gemini(sync_mode, marker):
+async def test_a_malformed_prompt_cache_breakpoint_is_a_400_before_anything_reaches_gemini(
+    sync_mode: bool, marker: object
+) -> None:
     client: Final = _fake_gemini(HTTPHandler if sync_mode else AsyncHTTPHandler)
 
     with pytest.raises(litellm.UnsupportedParamsError) as error:
@@ -1959,7 +1965,9 @@ async def test_a_malformed_prompt_cache_breakpoint_is_a_400_before_anything_reac
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.parametrize("marker", _MALFORMED_BREAKPOINTS)
 @pytest.mark.asyncio
-async def test_drop_params_sends_a_malformed_prompt_cache_breakpoint_part_uncached(sync_mode, marker):
+async def test_drop_params_sends_a_malformed_prompt_cache_breakpoint_part_uncached(
+    sync_mode: bool, marker: object
+) -> None:
     sent: Final = await _sent_bodies(sync_mode, _reference_messages(prompt_cache_breakpoint=marker), drop_params=True)
 
     assert list(sent) == ["generate"]
@@ -1970,7 +1978,9 @@ async def test_drop_params_sends_a_malformed_prompt_cache_breakpoint_part_uncach
 @pytest.mark.usefixtures("forget_known_cached_contents")
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.asyncio
-async def test_global_drop_params_sends_a_malformed_prompt_cache_breakpoint_part_uncached(sync_mode, monkeypatch):
+async def test_global_drop_params_sends_a_malformed_prompt_cache_breakpoint_part_uncached(
+    sync_mode: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(litellm, "drop_params", True)
 
     sent: Final = await _sent_bodies(sync_mode, _reference_messages(prompt_cache_breakpoint={"mode": "implicit"}))
@@ -2006,7 +2016,9 @@ def _conversation_marked_on_a_later_turn(**marks: object) -> list[dict[str, obje
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.parametrize("marks", _CACHE_MARKS)
 @pytest.mark.asyncio
-async def test_a_mark_on_a_later_turn_caches_the_turns_before_it_and_keeps_the_conversation_order(sync_mode, marks):
+async def test_a_mark_on_a_later_turn_caches_the_turns_before_it_and_keeps_the_conversation_order(
+    sync_mode: bool, marks: dict[str, object]
+) -> None:
     sent: Final = await _sent_bodies(sync_mode, _conversation_marked_on_a_later_turn(**marks))
 
     assert _sent_texts(sent["cache"]) + _sent_texts(sent["generate"]) == (
@@ -2025,10 +2037,14 @@ class _LoggedInputRecorder(CustomLogger):
         self.async_inputs: Final[asyncio.Queue[object]] = asyncio.Queue()
         self.sync_inputs: Final[queue.Queue[object]] = queue.Queue()
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
         await self.async_inputs.put(kwargs["input"])
 
-    def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
         self.sync_inputs.put(kwargs["input"])
 
 
@@ -2036,7 +2052,9 @@ class _LoggedInputRecorder(CustomLogger):
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.parametrize("marks", [{}, *_CACHE_MARKS])
 @pytest.mark.asyncio
-async def test_success_callbacks_log_the_system_message_gemini_was_sent(sync_mode, marks, monkeypatch):
+async def test_success_callbacks_log_the_system_message_gemini_was_sent(
+    sync_mode: bool, marks: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
     recorder: Final = _LoggedInputRecorder()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
     messages: Final = _reference_messages(**marks)
@@ -2054,7 +2072,7 @@ async def test_success_callbacks_log_the_system_message_gemini_was_sent(sync_mod
 @pytest.mark.usefixtures("forget_known_cached_contents")
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.asyncio
-async def test_the_cache_lives_as_long_as_the_longest_marked_ttl(sync_mode):
+async def test_the_cache_lives_as_long_as_the_longest_marked_ttl(sync_mode: bool) -> None:
     sent: Final = await _sent_bodies(
         sync_mode,
         [
@@ -2099,8 +2117,8 @@ _MEDIA_PARTS: Final = (
 @pytest.mark.parametrize("media_part, media_base64", _MEDIA_PARTS)
 @pytest.mark.asyncio
 async def test_a_mark_on_an_image_or_file_part_caches_the_turn_that_carries_it(
-    sync_mode, marks, media_part, media_base64
-):
+    sync_mode: bool, marks: dict[str, object], media_part: dict[str, object], media_base64: str
+) -> None:
     question: Final = "Which section mentions watchlists?"
     sent: Final = await _sent_bodies(
         sync_mode,
@@ -2121,8 +2139,8 @@ async def test_a_mark_on_an_image_or_file_part_caches_the_turn_that_carries_it(
 @pytest.mark.parametrize("marks", _CACHE_MARKS)
 @pytest.mark.asyncio
 async def test_an_async_call_downloads_a_remote_image_for_the_cache_without_blocking_the_event_loop(
-    async_only_image_fetch, marks
-):
+    async_only_image_fetch: AsyncOnlyImageFetch, marks: dict[str, object]
+) -> None:
     image_url: Final = f"http://img.example/{uuid.uuid4()}.png"
     sent: Final = await _sent_bodies(
         False,
@@ -2174,8 +2192,8 @@ def _conversation_marked_on_the_newest_turn(**marks: object) -> list[dict[str, o
 )
 @pytest.mark.asyncio
 async def test_a_prompt_cache_breakpoint_sends_the_same_requests_as_the_equivalent_cache_control(
-    sync_mode, conversation
-):
+    sync_mode: bool, conversation: Callable[..., list[dict[str, object]]]
+) -> None:
     marked: Final = await _sent_bodies(sync_mode, conversation(prompt_cache_breakpoint={"mode": "explicit"}))
     known_cached_contents.clear()
     controlled: Final = await _sent_bodies(sync_mode, conversation(cache_control={"type": "ephemeral", "ttl": "30m"}))
@@ -2188,7 +2206,7 @@ _MODEL_WITHOUT_PROMPT_CACHING: Final = "gemini/gemma-without-prompt-caching"
 
 
 @pytest.fixture
-def mapped_model_without_prompt_caching(monkeypatch: pytest.MonkeyPatch):
+def mapped_model_without_prompt_caching(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setitem(
         litellm.model_cost,
         _MODEL_WITHOUT_PROMPT_CACHING,
@@ -2218,7 +2236,9 @@ def mapped_model_without_prompt_caching(monkeypatch: pytest.MonkeyPatch):
     ],
 )
 @pytest.mark.asyncio
-async def test_a_marker_makes_a_cache_only_when_the_model_supports_prompt_caching(sync_mode, model, model_info, cached):
+async def test_a_marker_makes_a_cache_only_when_the_model_supports_prompt_caching(
+    sync_mode: bool, model: str, model_info: dict[str, bool] | None, cached: bool
+) -> None:
     sent: Final = await _sent_bodies(
         sync_mode,
         _reference_messages(prompt_cache_breakpoint={"mode": "explicit"}),
@@ -2233,7 +2253,7 @@ async def test_a_marker_makes_a_cache_only_when_the_model_supports_prompt_cachin
 
 @pytest.mark.usefixtures("forget_known_cached_contents", "mapped_model_without_prompt_caching")
 @pytest.mark.asyncio
-async def test_a_malformed_marker_is_still_a_400_on_a_model_without_prompt_caching():
+async def test_a_malformed_marker_is_still_a_400_on_a_model_without_prompt_caching() -> None:
     client: Final = _fake_gemini(HTTPHandler)
 
     with pytest.raises(litellm.UnsupportedParamsError) as error:
