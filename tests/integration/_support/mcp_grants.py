@@ -46,6 +46,30 @@ def delete_agent(gateway: Gateway, identity: str) -> None:
     assert response.status_code == 200, response.text
 
 
+def create_agent(scenario: Scenario, name: str, object_permission: Mapping[str, object]) -> str:
+    agent: Final = scenario.gateway.post(
+        "/v1/agents",
+        {
+            "agent_name": name,
+            "agent_card_params": {
+                "protocolVersion": "0.3.0",
+                "name": "integration",
+                "description": "integration agent",
+                "url": "http://127.0.0.1:1/agent",
+                "version": "1",
+                "capabilities": {},
+                "defaultInputModes": ["text"],
+                "defaultOutputModes": ["text"],
+                "skills": [],
+            },
+            "object_permission": object_permission,
+        },
+    )
+    identity: Final = string_value(agent["agent_id"])
+    scenario.cleanups.callback(delete_agent, scenario.gateway, identity)
+    return identity
+
+
 def delete_toolset(gateway: Gateway, identity: str) -> None:
     response: Final = gateway.request("DELETE", f"/v1/mcp/toolset/{identity}")
     assert response.status_code in (200, 202, 204), response.text
@@ -111,26 +135,7 @@ def grant(
             scenario.cleanups.callback(delete_end_user, gateway, end_user)
             return Caller(scenario.key(object_permission=_mcp_permission(ceiling)), {"x-litellm-end-user-id": end_user})
         case "agent":
-            agent: Final = gateway.post(
-                "/v1/agents",
-                {
-                    "agent_name": f"integration-{uuid.uuid4().hex[:10]}",
-                    "agent_card_params": {
-                        "protocolVersion": "0.3.0",
-                        "name": "integration",
-                        "description": "integration agent",
-                        "url": "http://127.0.0.1:1/agent",
-                        "version": "1",
-                        "capabilities": {},
-                        "defaultInputModes": ["text"],
-                        "defaultOutputModes": ["text"],
-                        "skills": [],
-                    },
-                    "object_permission": _mcp_permission(granted),
-                },
-            )
-            agent_id: Final = string_value(agent["agent_id"])
-            scenario.cleanups.callback(delete_agent, gateway, agent_id)
+            agent_id: Final = create_agent(scenario, f"integration-{uuid.uuid4().hex[:10]}", _mcp_permission(granted))
             return Caller(scenario.key(agent_id=agent_id, object_permission=_mcp_permission(ceiling)), {})
         case "access_group":
             assert access_group is not None
