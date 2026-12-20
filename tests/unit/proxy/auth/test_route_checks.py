@@ -5660,6 +5660,7 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
         "/v1/change_requests/abc-123",
         "/v1/change_requests/abc-123/decide",
         "/v1/change_requests/abc-123/withdraw",
+        "/v1/agents/abc-123/rollback",
     ],
 )
 @pytest.mark.parametrize(

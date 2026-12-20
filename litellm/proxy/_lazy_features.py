@@ -742,6 +742,7 @@ def _make_warmup_router(app: "FastAPI", features: tuple[LazyFeature, ...] = LAZY
     from fastapi.openapi.utils import get_openapi
 
     from litellm.litellm_core_utils.core_helpers import as_str_mapping
+    from litellm.proxy.agent_endpoints.change_request_flag import documented_routes
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
     router: Final = APIRouter()
@@ -760,7 +761,7 @@ def _make_warmup_router(app: "FastAPI", features: tuple[LazyFeature, ...] = LAZY
 
         await _force_load(app, feat, features)
 
-        feat_routes: Final = [r for r in app.routes if feat.matches(getattr(r, "path", ""))]
+        feat_routes: Final = [r for r in documented_routes(app.routes) if feat.matches(getattr(r, "path", ""))]
         full: Final[Mapping[str, object]] = MappingProxyType(
             get_openapi(title=app.title, version=app.version, routes=feat_routes)
         )

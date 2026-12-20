@@ -577,6 +577,7 @@ class LiteLLMRoutes(enum.Enum):
 
     # Proposals to change an agent, and their review. The handlers decide who may do what.
     agent_change_routes = (
+        "/v1/agents/{agent_id}/rollback",
         "/v1/change_requests",
         "/v1/change_requests/{id}",
         "/v1/change_requests/{id}/decide",

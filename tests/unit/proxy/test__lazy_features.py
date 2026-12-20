@@ -25,6 +25,23 @@ FLAG: Final = "LITELLM_DISABLE_LAZY_ROUTES"
 WARMUP_PATH: Final = "/lazy/warm/{name}"
 
 
+def test_lazy_agent_snapshot_does_not_duplicate_eager_change_request_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy._lazy_openapi_snapshot import generate_snapshot
+    from litellm.proxy.agent_endpoints.change_request_routes import router
+
+    app: Final = FastAPI()
+    app.include_router(router)
+    monkeypatch.setattr("litellm.proxy.proxy_server.app", app)
+    monkeypatch.setattr(
+        "litellm.proxy._lazy_features.LAZY_FEATURES", tuple(f for f in LAZY_FEATURES if f.name == "agents")
+    )
+    fragment: Final = generate_snapshot().fragments["agents"]
+    assert "/v1/agents/{agent_id}" in fragment["paths"]
+    assert "/v1/agents/{agent_id}/rollback" not in fragment["paths"]
+    assert "AgentChangeDetail" not in fragment["components"]["schemas"]
+    assert "/v1/agents/{agent_id}/rollback" in app.openapi()["paths"]
+
+
 def test_cimd_metadata_is_available_before_any_oauth_request(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(FLAG, "false")
     monkeypatch.setenv("PROXY_BASE_URL", "https://gateway.example.com")
@@ -436,6 +453,24 @@ def test_without_the_flag_the_warmup_route_registers_a_feature_and_returns_its_p
         assert body.paths["/alpha/list"]["get"].tags == ("alpha",)
         assert loaded_lazy_modules(app) == {features[0].module_path}
         assert "/alpha/list" in _paths(app) and "/beta/list" not in _paths(app)
+
+
+@pytest.mark.parametrize("enabled", (False, True))
+def test_agent_warmup_respects_change_request_visibility(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
+    from litellm.proxy.agent_endpoints.change_request_routes import router
+
+    monkeypatch.delenv(FLAG, raising=False)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings_view", lambda: {"enable_change_requests": enabled})
+    app: Final = FastAPI()
+    app.include_router(router)
+    attach_lazy_features(app)
+    with TestClient(app) as client:
+        response: Final = client.post("/lazy/warm/agents")
+        assert response.status_code == 200, response.text
+        body: Final = response.json()
+        assert "/v1/agents/{agent_id}" in body["paths"]
+        assert ("/v1/agents/{agent_id}/rollback" in body["paths"]) is enabled
+        assert ("AgentChangeDetail" in body["components"]["schemas"]) is enabled
 
 
 def test_root_authorization_server_metadata_is_the_gateways_not_the_byok_connector_document(

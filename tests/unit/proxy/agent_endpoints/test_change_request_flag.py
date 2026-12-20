@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterator, Mapping
 from typing import Final
 
@@ -201,6 +202,18 @@ def test_gated_route_off_does_not_leak_405_or_307(monkeypatch: pytest.MonkeyPatc
     assert rollback_wrong_method.json() == {"detail": "Not Found"}
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_the_served_schema_lists_change_requests_only_while_they_exist(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_change_requests": enabled})
+    schema: Final = json.dumps(proxy_server._build_openapi_schema(proxy_server._openapi_inputs()))
+    documented: Final = {name: name in schema for name in ("/v1/change_requests", "/rollback", "AgentChangeDetail")}
+    assert documented == dict.fromkeys(documented, enabled)
+
+
 def test_bind_general_settings_store_invalidates_openapi_cache_on_flag_flip() -> None:
     from litellm.proxy import proxy_server
 
@@ -222,3 +235,18 @@ def test_bind_general_settings_store_invalidates_openapi_cache_on_flag_flip() ->
         proxy_server.general_settings = previous_store
         proxy_server.app.openapi_schema = previous_schema
         proxy_server.app.state._change_requests_enabled = previous_flag
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.asyncio
+async def test_the_route_listing_only_names_routes_that_exist(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.agent_endpoints.change_request_routes import router
+
+    listed_app: Final = FastAPI()
+    listed_app.include_router(router)
+    monkeypatch.setattr(proxy_server, "app", listed_app)
+    monkeypatch.setitem(proxy_server.general_settings, "enable_change_requests", enabled)
+    listed: Final = {route["path"] for route in (await proxy_server.get_routes())["routes"]}
+    assert "/openapi.json" in listed
+    assert ("/v1/agents/{agent_id}/rollback" in listed, "/v1/change_requests" in listed) == (enabled, enabled)

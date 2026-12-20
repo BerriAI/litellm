@@ -15,6 +15,7 @@ from litellm.proxy.common_utils.http_parsing_utils import is_form_content_type
 DECISION_ROUTES: Final = (
     "/v1/change_requests/{id}/decide",
     "/v1/change_requests/{id}/withdraw",
+    "/v1/agents/{agent_id}/rollback",
 )
 _FLAG: Final = TypeAdapter(bool)
 
