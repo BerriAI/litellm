@@ -1505,6 +1505,43 @@ describe("MCPServerEdit (OAuth token persistence on save)", () => {
     expect(mockSetToken).not.toHaveBeenCalled();
   });
 
+  it("does not store a staged token when the server response has a different upstream", async () => {
+    mockOauth.tokenResponse = { access_token: "obo-tok", expires_in: 3600, token_type: "Bearer" };
+    const server = { ...interactiveOAuthServer, rpm: 10 };
+    const moved = { ...server, url: "https://moved.example.com/mcp", rpm: 7 };
+    vi.mocked(networking.updateMCPServer).mockResolvedValueOnce(moved);
+    const props = { accessToken: "access-token", userID: "user-1", onCancel: vi.fn(), onSuccess: vi.fn() };
+    render(<MCPServerEdit {...props} mcpServer={server} availableAccessGroups={[]} />);
+    editRpm();
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(expect.stringContaining("Reopen the server")));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledTimes(2));
+    expect(networking.updateMCPServer).toHaveBeenCalledTimes(1);
+    expect(networking.storeMCPOAuthUserCredential).not.toHaveBeenCalled();
+    expect(props.onSuccess).not.toHaveBeenCalled();
+  });
+
+  it("requires reopening instead of retrying a staged token for a different upstream", async () => {
+    mockOauth.tokenResponse = { access_token: "obo-tok", expires_in: 3600, token_type: "Bearer" };
+    const server = { ...interactiveOAuthServer, rpm: 10 };
+    const moved = { ...server, url: "https://moved.example.com/mcp", rpm: 7 };
+    vi.mocked(networking.updateMCPServer).mockResolvedValueOnce({ ...server, rpm: 7 });
+    vi.mocked(networking.storeMCPOAuthUserCredential).mockRejectedValueOnce(new Error("write failed"));
+    const props = { accessToken: "access-token", userID: "user-1", onCancel: vi.fn(), onSuccess: vi.fn() };
+    const editor = (row: typeof server) => <MCPServerEdit {...props} mcpServer={row} availableAccessGroups={[]} />;
+    const { rerender } = render(editor(server));
+    editRpm();
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(expect.stringContaining("write failed")));
+    rerender(editor(moved));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("Reopen the server")));
+    expect(networking.updateMCPServer).toHaveBeenCalledTimes(1);
+    expect(networking.storeMCPOAuthUserCredential).toHaveBeenCalledTimes(1);
+    expect(props.onSuccess).not.toHaveBeenCalled();
+  });
+
   it("omits refreshed tool overrides when changing RPM on a token retry", async () => {
     mockOauth.tokenResponse = { access_token: "obo-tok", expires_in: 3600, token_type: "Bearer" };
     const server = { ...interactiveOAuthServer, rpm: 10, tool_name_to_description: { alpha: "initial" } };

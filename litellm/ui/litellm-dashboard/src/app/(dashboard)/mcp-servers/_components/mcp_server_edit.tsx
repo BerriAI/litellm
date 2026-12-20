@@ -761,23 +761,19 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
         return;
       }
       const saved = buildEditServerPayload(savedMountedValues(registry, initialValues), savedUiState);
-      if (saved.kind !== "ok") {
-        toast.fromError(editPayloadErrorMessage(saved, t));
-        return;
-      }
+      if (saved.kind !== "ok") return toast.fromError(editPayloadErrorMessage(saved, t));
       // The saved environment is never shown, so typing one is an edit even when it is empty.
       const retypesEnv = Boolean(values.env_json?.trim() || values.stdio_config?.trim());
       const stored = withStoredFlags(saved.payload, mcpServer);
       const before = retypesEnv ? { ...stored, env: undefined } : stored;
-      const fresh = retry && changedKeys({ ...retry.source }, { ...latest }).some((key) => key !== "status");
-      const refresh = { opened: retry?.form ?? mcpServer, latest: retry && !fresh ? retry.server : latest };
+      const remote = changedKeys({ ...(retry?.source ?? mcpServer) }, { ...latest }).filter((k) => k !== "status");
+      const refresh = { opened: retry?.form ?? mcpServer, latest: retry && !remote.length ? retry.server : latest };
       const payload = changesToSend(built.payload, retry?.form ?? before, editable, refresh);
-      if (payload === "conflict") {
-        toast.error(t("mcpServers.serverEdit.toasts.conflict"));
-        return;
-      }
+      const reauthorize = remote.some((key) => !["description", "rpm", "tool_name_to_description"].includes(key));
+      const conflict = t("mcpServers.serverEdit.toasts.conflict");
+      if (payload === "conflict" || (oauthTokenResponse?.access_token && reauthorize)) return toast.error(conflict);
 
-      const updated = payload === null ? mcpServer : await updateMCPServer(accessToken, payload);
+      const updated = payload === null ? refresh.latest : await updateMCPServer(accessToken, payload);
 
       // Persist the token staged via "Authorize & Fetch" (mirrors the create flow's
       // commit-on-submit): OBO writes the per-user token to the DB; legacy passthrough and the
@@ -791,6 +787,7 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
           delegate_auth_to_upstream: Boolean(values.delegate_auth_to_upstream ?? mcpServer.delegate_auth_to_upstream),
         });
         try {
+          if (updated?.url && updated.url !== (values.url ?? mcpServer.url)) throw new Error(conflict);
           if (oauthMode === "authorization_code") {
             const scope = oauthTokenResponse.scope;
             const oauthCredentialPayload = {
