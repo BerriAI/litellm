@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import CopyButton from "@/components/shared/CopyButton";
 import type { DiscoverableMCPServer } from "@/components/mcp_tools/types";
 import { buttonVariants } from "@/components/ui/button";
+import { mcpVendorNames } from "@/i18n/untranslated/productNames";
 import { microsoftAppScript } from "./microsoft";
 import { slackAppUrl } from "./slack";
 
@@ -11,6 +12,11 @@ interface VendorSetupStepProps {
   callbackUrl: string;
   presets: DiscoverableMCPServer[];
 }
+
+const ACCEPTED_CALLBACK = new Map([
+  ["slack", /^https:/],
+  ["microsoft", /^(https:|http:\/\/localhost[:/])/],
+]);
 
 const SetupGuides: React.FC<Pick<VendorSetupStepProps, "presets">> = ({ presets }) => {
   const { t } = useTranslation();
@@ -44,9 +50,6 @@ const VendorStep: React.FC<VendorSetupStepProps> = ({ vendor, callbackUrl, prese
         <a className={buttonVariants()} href={slackAppUrl(callbackUrl, scopes)} target="_blank" rel="noreferrer">
           {t("mcpServers.vendorClient.slack.create")}
         </a>
-        {!callbackUrl.startsWith("https://") && (
-          <p className="text-xs text-warning">{t("mcpServers.vendorClient.slack.httpsNeeded")}</p>
-        )}
       </div>
     );
   }
@@ -73,9 +76,18 @@ const VendorStep: React.FC<VendorSetupStepProps> = ({ vendor, callbackUrl, prese
   );
 };
 
-export const VendorSetupStep: React.FC<VendorSetupStepProps> = (props) => (
-  <>
-    <VendorStep {...props} />
-    <SetupGuides presets={props.presets} />
-  </>
-);
+export const VendorSetupStep: React.FC<VendorSetupStepProps> = (props) => {
+  const { t } = useTranslation();
+  const { vendor, callbackUrl, presets } = props;
+  return (
+    <>
+      <VendorStep {...props} />
+      {ACCEPTED_CALLBACK.get(vendor)?.test(callbackUrl) === false && (
+        <p className="text-xs text-warning">
+          {t("mcpServers.vendorClient.httpsNeeded", { vendor: mcpVendorNames[vendor] ?? vendor })}
+        </p>
+      )}
+      <SetupGuides presets={presets} />
+    </>
+  );
+};

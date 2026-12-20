@@ -33,8 +33,8 @@ export const microsoftEndpoints = (tenantId: string): VendorEndpoints => {
 /** Permissions are approved by link, because Azure Cloud Shell refuses `az ad app permission admin-consent`. */
 export const microsoftAppScript = (gatewayCallback: string, catalogNames: string[]): string => {
   const grants = catalogNames
-    .flatMap((name) => RESOURCES[name] ?? [])
-    .flatMap(({ appId, permissions }) => permissions.map((permission) => `grant ${appId} ${permission}`));
+    .filter((name) => name in RESOURCES)
+    .map((name) => `grant ${name} ${RESOURCES[name].appId} ${RESOURCES[name].permissions.join(" ")}`);
   return [
     "(",
     "set -euo pipefail",
@@ -42,10 +42,15 @@ export const microsoftAppScript = (gatewayCallback: string, catalogNames: string
     `APP=$(az ad app create --display-name "LiteLLM MCP $(date +%s)" --sign-in-audience AzureADMyOrg --web-redirect-uris ${shellQuoted(gatewayCallback)} --query appId -o tsv)`,
     'az ad sp create --id "$APP" -o none',
     "grant() {",
-    '  az ad sp show --id "$1" -o none 2>/dev/null || az ad sp create --id "$1" -o none',
-    `  ID=$(az ad sp show --id "$1" --query "oauth2PermissionScopes[?value=='$2'].id" -o tsv)`,
-    '  [ -n "$ID" ] || { echo "Permission $2 was not found on $1" >&2; exit 1; }',
-    '  az ad app permission add --id "$APP" --api "$1" --api-permissions "$ID=Scope" -o none',
+    '  NAME="$1"; API="$2"; shift 2',
+    '  az ad sp show --id "$API" -o none 2>/dev/null || az ad sp create --id "$API" -o none || {',
+    '    echo "Skipped $NAME: this tenant does not have the service, so users cannot sign in to it"; return 0',
+    "  }",
+    '  for PERMISSION in "$@"; do',
+    `    ID=$(az ad sp show --id "$API" --query "oauth2PermissionScopes[?value=='$PERMISSION'].id" -o tsv)`,
+    '    [ -n "$ID" ] || { echo "Permission $PERMISSION was not found for $NAME" >&2; exit 1; }',
+    '    az ad app permission add --id "$APP" --api "$API" --api-permissions "$ID=Scope" -o none',
+    "  done",
     "}",
     ...grants,
     'SECRET=$(az ad app credential reset --id "$APP" --display-name litellm --query password -o tsv)',

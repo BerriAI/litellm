@@ -23,6 +23,7 @@ describe("Slack link", () => {
 
 const FAKE_AZ = `#!/bin/bash
 echo "$*" >> "$AZ_LOG"
+[[ "$*" == "ad sp "*"--id $AZ_REFUSED -o none" ]] && exit 1
 case "$*" in
   "ad app create"*) echo app-1 ;;
   *oauth2PermissionScopes*) [[ "$*" =~ value==\\'([^\\']+)\\' && "\${BASH_REMATCH[1]}" != "$AZ_MISSING" ]] && echo "id-\${BASH_REMATCH[1]}" ;;
@@ -33,13 +34,19 @@ esac
 exit 0
 `;
 
-const runScript = (script: string, missingPermission = "") => {
+const runScript = (script: string, tenant: { missingPermission?: string; missingApp?: string } = {}) => {
   const bin = mkdtempSync(join(tmpdir(), "fake-az-"));
   const log = join(bin, "calls.log");
   writeFileSync(join(bin, "az"), FAKE_AZ, { mode: 0o755 });
   const { stdout } = spawnSync("bash", ["-c", `${script}\necho "shell still open"`], {
     encoding: "utf8",
-    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, AZ_LOG: log, AZ_MISSING: missingPermission },
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      AZ_LOG: log,
+      AZ_MISSING: tenant.missingPermission ?? "",
+      AZ_REFUSED: tenant.missingApp ?? "none",
+    },
   });
   return { printed: stdout.trim().split("\n"), calls: readFileSync(log, "utf8").trim().split("\n") };
 };
@@ -72,9 +79,23 @@ describe("Microsoft script", () => {
   });
 
   it("stops before making a secret when a permission is missing, and leaves the admin's shell open", () => {
-    const { printed, calls } = runScript(microsoftAppScript(CALLBACK, ["microsoft_admin"]), "MCP.Server.Access");
+    const { printed, calls } = runScript(microsoftAppScript(CALLBACK, ["microsoft_admin"]), {
+      missingPermission: "MCP.Server.Access",
+    });
     expect(printed).toEqual(["shell still open"]);
     expect(calls.join()).not.toContain("credential reset");
+  });
+
+  it("names a service the tenant does not have and still sets up the others", () => {
+    const script = microsoftAppScript(CALLBACK, ["microsoft_work_iq", "microsoft_admin"]);
+    const { printed, calls } = runScript(script, { missingApp: "fdcc1f02-fc51-4226-8753-f668596af7f7" });
+    expect(printed[0]).toBe(
+      "Skipped microsoft_work_iq: this tenant does not have the service, so users cannot sign in to it",
+    );
+    expect(printed).toContain("Client secret: <SECRET>");
+    const granted = calls.filter((call) => call.startsWith("ad app permission add"));
+    expect(granted).toHaveLength(5);
+    expect(granted.join()).not.toContain("fdcc1f02");
   });
 
   it("passes the callback as one value whatever it contains", () => {

@@ -15563,6 +15563,7 @@
       "setupGuide": "Open the setup guide",
       "setupGuideFor": "Open the setup guide for {{servers}}",
       "scopes": "Scopes to allow on it: {{scopes}}",
+      "httpsNeeded": "{{vendor}} accepts only an HTTPS callback URL. Set PROXY_BASE_URL to the HTTPS URL your users open first.",
       "clientId": "Client ID",
       "clientSecret": "Client secret",
       "cancel": "Cancel",
@@ -15572,12 +15573,12 @@
       "saveFailed": "Not saved for: {{servers}}. Save again to retry.",
       "slack": {
         "description": "Opens Slack with the app already filled in. Create it, then paste its client ID and secret here.",
-        "create": "Create Slack app",
-        "httpsNeeded": "Slack accepts only an HTTPS callback URL. Set PROXY_BASE_URL to the HTTPS URL your users open first."
+        "create": "Create Slack app"
       },
       "microsoft": {
         "description": "Run this in Azure Cloud Shell (Bash) as a tenant administrator. It creates one app and prints the tenant ID, client ID, and secret to paste here. Then open the link it prints to approve the permissions. The page you land on may say a code is missing, which you can ignore.",
         "tenantId": "Tenant ID",
+        "tenantFormat": "Only the ID or domain, such as contoso.onmicrosoft.com",
         "copy": "Copy script"
       }
     }

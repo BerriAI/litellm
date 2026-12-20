@@ -172,6 +172,29 @@ describe("VendorClientSetup", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
   });
 
+  it.each([
+    ["slack", "http://localhost:4000/callback", 1],
+    ["slack", "https://gateway.example.com/callback", 0],
+    ["microsoft", "http://gateway.example.com/callback", 1],
+    ["microsoft", "http://localhost:4000/callback", 0],
+    ["microsoft", "https://gateway.example.com/callback", 0],
+    ["google", "http://gateway.example.com/callback", 0],
+  ])("warns only when %s refuses %s", async (vendor, oauth_callback_url, warnings) => {
+    vi.mocked(fetchDiscoverableMCPServers).mockResolvedValue({ servers: [], categories: [], oauth_callback_url });
+    renderSetup(vendor);
+    expect(await screen.findByText(oauth_callback_url)).toBeInTheDocument();
+    expect(screen.queryAllByText(/accepts only an HTTPS callback URL/)).toHaveLength(warnings);
+  });
+
+  it("does not save a tenant ID that has its label pasted with it", async () => {
+    renderSetup("microsoft");
+    fill("client-1", "<SECRET>");
+    fireEvent.change(screen.getByLabelText("Tenant ID"), { target: { value: "Tenant ID: contoso.example" } });
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(screen.getByLabelText("Tenant ID")).toBeInvalid();
+    expect(updateMCPServer).not.toHaveBeenCalled();
+  });
+
   it("signs Microsoft users in through the admin's tenant", async () => {
     const { onClose } = renderSetup("microsoft");
     expect(await screen.findByRole("link", { name: "Open the setup guide" })).toHaveAttribute(

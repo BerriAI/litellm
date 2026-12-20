@@ -31,6 +31,8 @@ const urlKey = (url: string | null | undefined) => {
   return `${origin}${pathname.replace(/\/+$/, "")}${search}`;
 };
 
+const TENANT_ID_PATTERN = "\\s*[\\w.\\-]+\\s*";
+
 const titles = (servers: MCPServer[]) => servers.map((server) => serverTitle(server)).join(", ");
 
 export const VendorClientDialog: React.FC<VendorClientDialogProps> = ({
@@ -108,6 +110,8 @@ export const VendorClientDialog: React.FC<VendorClientDialogProps> = ({
                 <Input
                   id="vendor-tenant-id"
                   autoComplete="off"
+                  pattern={TENANT_ID_PATTERN}
+                  title={t("mcpServers.vendorClient.microsoft.tenantFormat")}
                   value={tenantId}
                   onChange={(event) => setTenantId(event.target.value)}
                 />

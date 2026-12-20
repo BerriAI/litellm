@@ -15257,6 +15257,7 @@
       "setupGuide": "打开设置指南",
       "setupGuideFor": "打开 {{servers}} 的设置指南",
       "scopes": "需要允许的权限范围：{{scopes}}",
+      "httpsNeeded": "{{vendor}} 只接受 HTTPS 回调 URL。请先将 PROXY_BASE_URL 设置为用户访问的 HTTPS URL。",
       "clientId": "客户端 ID",
       "clientSecret": "客户端密钥",
       "cancel": "取消",
@@ -15266,12 +15267,12 @@
       "saveFailed": "以下服务器未保存：{{servers}}。再次保存即可重试。",
       "slack": {
         "description": "打开已填好应用信息的 Slack 页面。创建应用后，将客户端 ID 和密钥粘贴到这里。",
-        "create": "创建 Slack 应用",
-        "httpsNeeded": "Slack 只接受 HTTPS 回调 URL。请先将 PROXY_BASE_URL 设置为用户访问的 HTTPS URL。"
+        "create": "创建 Slack 应用"
       },
       "microsoft": {
         "description": "以租户管理员身份在 Azure Cloud Shell（Bash）中运行。脚本会创建一个应用，并输出租户 ID、客户端 ID 和密钥供您粘贴到这里。然后打开脚本输出的链接以批准权限。批准后打开的页面可能提示缺少 code，可以忽略。",
         "tenantId": "租户 ID",
+        "tenantFormat": "仅填写 ID 或域名，例如 contoso.onmicrosoft.com",
         "copy": "复制脚本"
       }
     }
