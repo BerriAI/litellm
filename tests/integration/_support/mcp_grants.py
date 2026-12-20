@@ -46,7 +46,7 @@ def delete_agent(gateway: Gateway, identity: str) -> None:
     assert response.status_code == 200, response.text
 
 
-def create_agent(scenario: Scenario, name: str, object_permission: Mapping[str, object]) -> str:
+def create_agent(scenario: Scenario, name: str, object_permission: Mapping[str, object], **fields: object) -> str:
     agent: Final = scenario.gateway.post(
         "/v1/agents",
         {
@@ -63,6 +63,7 @@ def create_agent(scenario: Scenario, name: str, object_permission: Mapping[str, 
                 "skills": [],
             },
             "object_permission": object_permission,
+            **fields,
         },
     )
     identity: Final = string_value(agent["agent_id"])
