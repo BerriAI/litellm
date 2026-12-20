@@ -513,7 +513,7 @@ def rerank(
                 logging_obj=litellm_logging_obj,
                 _is_async=_is_async,
                 timeout=optional_params.timeout,
-                api_base=dynamic_api_base or optional_params.api_base or litellm.api_base,
+                api_base=dynamic_api_base or optional_params.api_base,
                 extra_headers={
                     **(headers or litellm.headers or {}),
                     **unpackable_mapping(kwargs.get("extra_headers") or {}),

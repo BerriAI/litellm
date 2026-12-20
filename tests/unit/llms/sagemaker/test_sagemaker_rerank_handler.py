@@ -187,6 +187,144 @@ def test_caller_headers_reach_the_endpoint_and_api_base_replaces_the_regional_ur
     assert _verified_sigv4_scope(request) == "eu-west-1/sagemaker"
 
 
+def _batched_documents() -> tuple[str, ...]:
+    return tuple(f"Filler passage number {index}." for index in range(70))
+
+
+_RELEVANT_SCORES: Final = {5: 0.91, 40: 0.95, 65: 0.83}
+
+
+def _scoring_endpoint(captured: list[httpx.Request], documents: tuple[str, ...]) -> Callable[[httpx.Request], httpx.Response]:
+    scores_by_text: Final = {text: _RELEVANT_SCORES.get(index, 0.01) for index, text in enumerate(documents)}
+
+    def score(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        texts: Final = json.loads(request.content)["texts"]
+        ranked: Final = sorted(enumerate(texts), key=lambda pair: scores_by_text[pair[1]], reverse=True)
+        return httpx.Response(200, json=[{"index": index, "score": scores_by_text[text]} for index, text in ranked])
+
+    return score
+
+
+def _expected_batched_results(documents: tuple[str, ...]) -> list[dict[str, object]]:
+    return [
+        {"index": 40, "relevance_score": 0.95, "document": {"text": documents[40]}},
+        {"index": 5, "relevance_score": 0.91, "document": {"text": documents[5]}},
+        {"index": 65, "relevance_score": 0.83, "document": {"text": documents[65]}},
+    ]
+
+
+def test_more_documents_than_tei_takes_per_call_are_sent_in_signed_batches_of_32_and_ranked_together() -> None:
+    documents: Final = _batched_documents()
+    captured: Final[list[httpx.Request]] = []
+
+    response: Final = litellm.rerank(
+        model="sagemaker/bge-reranker",
+        query=_QUERY,
+        documents=list(documents),
+        top_n=3,
+        return_documents=True,
+        aws_region_name="eu-west-1",
+        aws_access_key_id=_ACCESS_KEY,
+        aws_secret_access_key=_SECRET_KEY,
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_scoring_endpoint(captured, documents)))),
+    )
+
+    assert [json.loads(request.content) for request in captured] == [
+        {"query": _QUERY, "texts": list(documents[0:32])},
+        {"query": _QUERY, "texts": list(documents[32:64])},
+        {"query": _QUERY, "texts": list(documents[64:70])},
+    ]
+    assert [_verified_sigv4_scope(request) for request in captured] == ["eu-west-1/sagemaker"] * 3
+    assert response.results == _expected_batched_results(documents)
+
+
+@pytest.mark.asyncio
+async def test_async_rerank_sends_every_batch_and_ranks_them_together() -> None:
+    documents: Final = _batched_documents()
+    captured: Final[list[httpx.Request]] = []
+    async_client: Final = httpx.AsyncClient(transport=httpx.MockTransport(_scoring_endpoint(captured, documents)))
+
+    response: Final = await litellm.arerank(
+        model="sagemaker/bge-reranker",
+        query=_QUERY,
+        documents=list(documents),
+        top_n=3,
+        return_documents=True,
+        aws_region_name="eu-west-1",
+        aws_access_key_id=_ACCESS_KEY,
+        aws_secret_access_key=_SECRET_KEY,
+        client=AsyncHTTPHandler(client=async_client),
+    )
+    await async_client.aclose()
+
+    assert sorted(len(json.loads(request.content)["texts"]) for request in captured) == [6, 32, 32]
+    assert all(_verified_sigv4_scope(request) == "eu-west-1/sagemaker" for request in captured)
+    assert response.results == _expected_batched_results(documents)
+
+
+def test_sagemaker_base_url_replaces_the_regional_url() -> None:
+    captured: Final[list[httpx.Request]] = []
+    private_url: Final = "https://vpce-0abc.runtime.sagemaker.eu-west-1.vpce.amazonaws.com/endpoints/bge-reranker/invocations"
+
+    litellm.rerank(
+        model="sagemaker/bge-reranker",
+        query=_QUERY,
+        documents=_DOCUMENTS,
+        sagemaker_base_url=private_url,
+        aws_region_name="eu-west-1",
+        aws_access_key_id=_ACCESS_KEY,
+        aws_secret_access_key=_SECRET_KEY,
+        client=HTTPHandler(client=httpx.Client(transport=_endpoint(captured, _tei_reply))),
+    )
+
+    (request,) = captured
+    assert str(request.url) == private_url
+    assert _verified_sigv4_scope(request) == "eu-west-1/sagemaker"
+
+
+def test_the_global_litellm_api_base_does_not_receive_signed_sagemaker_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "api_base", "https://another-provider.example.com/v1")
+    captured: Final[list[httpx.Request]] = []
+
+    litellm.rerank(
+        model="sagemaker/bge-reranker",
+        query=_QUERY,
+        documents=_DOCUMENTS,
+        aws_region_name="eu-west-1",
+        aws_access_key_id=_ACCESS_KEY,
+        aws_secret_access_key=_SECRET_KEY,
+        client=HTTPHandler(client=httpx.Client(transport=_endpoint(captured, _tei_reply))),
+    )
+
+    (request,) = captured
+    assert str(request.url) == _EU_WEST_1_INVOCATIONS
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [{"error": "Model is overloaded"}, [{"index": 0}], [{"index": -1, "score": 0.5}], [{"index": 3, "score": 0.5}]],
+)
+def test_a_reply_that_is_not_a_tei_rerank_list_answers_502_bad_gateway(reply: object) -> None:
+    with pytest.raises(litellm.BadGatewayError) as raised:
+        litellm.rerank(
+            model="sagemaker/bge-reranker",
+            query=_QUERY,
+            documents=_DOCUMENTS,
+            aws_region_name="eu-west-1",
+            aws_access_key_id=_ACCESS_KEY,
+            aws_secret_access_key=_SECRET_KEY,
+            client=HTTPHandler(
+                client=httpx.Client(transport=_endpoint([], lambda: httpx.Response(200, json=reply)))
+            ),
+        )
+
+    assert raised.value.status_code == 502
+    assert "did not return a TEI rerank list" in str(raised.value)
+
+
 @pytest.mark.parametrize(
     ("status_code", "exception_class"),
     [(400, litellm.BadRequestError), (429, litellm.RateLimitError)],

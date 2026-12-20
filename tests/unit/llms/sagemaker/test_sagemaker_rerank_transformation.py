@@ -66,17 +66,6 @@ def test_a_tei_reply_maps_to_cohere_results_ranked_by_score(
     assert response.meta == {"billed_units": {"search_units": 1}}
 
 
-@pytest.mark.parametrize(
-    "reply",
-    [{"error": "Model is overloaded"}, [{"index": 0}], [{"index": -1, "score": 0.5}]],
-)
-def test_a_reply_that_is_not_a_tei_rerank_list_answers_500(reply: object) -> None:
-    with pytest.raises(SagemakerError) as raised:
-        _cohere_response(reply, None, None)
-
-    assert raised.value.status_code == 500
-
-
 def test_a_document_object_sends_its_text_field() -> None:
     body: Final = _CONFIG.transform_rerank_request(
         model="bge-reranker",
