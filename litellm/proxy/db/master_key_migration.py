@@ -1,5 +1,5 @@
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Final, Literal
@@ -8,6 +8,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.proxy.agent_endpoints.agent_snapshot import is_sealed, opens, resealed
 from litellm.proxy.auth.master_key_boot_check import (
     MIGRATE_FROM_MASTER_KEY_ENV_VAR,
     MIGRATE_FROM_SALT_KEY_ENV_VAR,
@@ -33,6 +34,7 @@ class _SecretColumn:
     only_rows_with_marked_ciphertexts: bool = False
     legacy_mcp_format: Literal["credential", "secret_map"] | None = None
     in_lock_order: bool = False
+    read_in_pages: bool = False
 
 
 _AUTH_PROFILE_COLUMN: Final = _SecretColumn(
@@ -63,10 +65,12 @@ _SECRET_COLUMNS: Final = (
     _SecretColumn("LiteLLM_UserTable", "user_id", "metadata", only_rows_with_marked_ciphertexts=True),
     _SecretColumn("LiteLLM_DeletedTeamTable", "id", "metadata", only_rows_with_marked_ciphertexts=True),
     _SecretColumn("LiteLLM_DeletedVerificationToken", "id", "metadata", only_rows_with_marked_ciphertexts=True),
+    _SecretColumn("LiteLLM_AgentRevision", "id", "config", is_json=False, read_in_pages=True),
 )
 
 _STORED_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _PRIMARY_KEY: Final = TypeAdapter(str)
+_PAGE_ROWS: Final = 100
 _CIPHERTEXT: Final = TypeAdapter(str)
 _MCP_SECRET_MAP: Final = TypeAdapter(dict[str, str])
 
@@ -93,19 +97,18 @@ def replace_ciphertexts(value: JsonValue, replacement_for: ReplaceCiphertext, de
 
 async def count_values_encrypted_with(database: SupportsRawQueries, signing_key: str) -> int:
     def keep(value: str) -> str | None:
+        if is_sealed(value):
+            return value if opens(value, signing_key) else None
         return None if decrypt_if_encrypted_with(value, signing_key) is None else value
 
-    return sum(
-        [
-            sum(
-                _replace_column_ciphertexts(
-                    secret_column, _STORED_VALUE.validate_python(row[secret_column.column]), keep
-                )[1]
-                for row in await _rows_of(database, secret_column)
-            )
-            for secret_column in await _secret_columns_in(database)
-        ]
-    )
+    return sum([await _count_in(database, column, keep) for column in await _secret_columns_in(database)])
+
+
+async def _count_in(database: SupportsRawQueries, column: _SecretColumn, matching: ReplaceCiphertext) -> int:
+    found = 0  # rebind-ok: running total, so that only one page of rows is held at a time
+    async for row in _rows_of(database, column):
+        found += _replace_column_ciphertexts(column, _STORED_VALUE.validate_python(row[column.column]), matching)[1]
+    return found
 
 
 async def count_values_encrypted_with_or_none(
@@ -119,6 +122,8 @@ async def count_values_encrypted_with_or_none(
 
 def _reencrypting(from_key: str, to_key: str) -> ReplaceCiphertext:
     def reencrypted(value: str) -> str | None:
+        if is_sealed(value):
+            return resealed(value, from_key=from_key, to_key=to_key)
         if from_key == to_key and value.startswith(V2_GCM_PREFIX):
             return None
         plaintext: Final = decrypt_if_encrypted_with(value, from_key)
@@ -138,7 +143,7 @@ async def reencrypt_stored_values(
     reencrypted: Final = _reencrypting(from_key, to_key)
     migrated = 0  # rebind-ok: count successful writes while stopping on the first conflict during rotation
     for secret_column in await _secret_columns_in(database):
-        for row in await _rows_of(database, secret_column):
+        async for row in _rows_of(database, secret_column):
             count = await _reencrypt_row(
                 database, secret_column, row, reencrypted, to_key if upgrade_legacy_mcp else None
             )
@@ -156,8 +161,10 @@ async def stored_auth_profile_sets(database: SupportsRawQueries) -> tuple[JsonVa
     if not await _has_auth_profile_column(database):
         return ()
     return tuple(
-        _STORED_VALUE.validate_python(row[_AUTH_PROFILE_COLUMN.column])
-        for row in await _rows_of(database, _AUTH_PROFILE_COLUMN)
+        [
+            _STORED_VALUE.validate_python(row[_AUTH_PROFILE_COLUMN.column])
+            async for row in _rows_of(database, _AUTH_PROFILE_COLUMN)
+        ]
     )
 
 
@@ -176,7 +183,7 @@ async def reencrypt_auth_profile_secrets(
     counts: Final = tuple(
         [
             await _reencrypt_row(database, _AUTH_PROFILE_COLUMN, row, reencrypted, None)
-            for row in await _rows_of(database, _AUTH_PROFILE_COLUMN)
+            async for row in _rows_of(database, _AUTH_PROFILE_COLUMN)
         ]
     )
     return ProfileRotation(
@@ -197,19 +204,27 @@ async def _secret_columns_in(database: SupportsRawQueries) -> tuple[_SecretColum
     )
 
 
-async def _rows_of(database: SupportsRawQueries, secret_column: _SecretColumn) -> tuple[Mapping[str, object], ...]:
+async def _rows_of(database: SupportsRawQueries, secret_column: _SecretColumn) -> AsyncIterator[Mapping[str, object]]:
     marked_only: Final = (
         f" AND \"{secret_column.column}\"::text LIKE '%{CALLBACK_VAR_ENCRYPTED_PREFIX}%'"
         if secret_column.only_rows_with_marked_ciphertexts
         else ""
     )
     lock_order: Final = f' ORDER BY "{secret_column.primary_key}" COLLATE "C"' if secret_column.in_lock_order else ""
-    return tuple(
-        await database.query_raw(
-            f'SELECT "{secret_column.primary_key}", "{secret_column.column}" FROM "{secret_column.table}" '
-            f'WHERE "{secret_column.column}" IS NOT NULL{marked_only}{lock_order}'
-        )
+    select: Final = (
+        f'SELECT "{secret_column.primary_key}", "{secret_column.column}" FROM "{secret_column.table}" '
+        f'WHERE "{secret_column.column}" IS NOT NULL{marked_only}{lock_order}'
     )
+    if not secret_column.read_in_pages:
+        for row in await database.query_raw(select):
+            yield row
+        return
+    key: Final = f'"{secret_column.primary_key}"'
+    last = ""  # rebind-ok: the position each page starts after
+    while page := await database.query_raw(f"{select} AND {key} > $1 ORDER BY {key} LIMIT {_PAGE_ROWS}", last):
+        for row in page:
+            yield row
+        last = _PRIMARY_KEY.validate_python(page[-1][secret_column.primary_key])
 
 
 async def _reencrypt_row(
@@ -401,10 +416,12 @@ class SaltKeyStoredInDatabaseError(Exception):
 
 async def _database_stores_salt_key(database: SupportsRawQueries) -> bool:
     return any(
-        row[_CONFIG_COLUMN.primary_key] == "environment_variables"
-        and isinstance(stored := _STORED_VALUE.validate_python(row[_CONFIG_COLUMN.column]), dict)
-        and any(name.upper() == SALT_KEY_ENV_VAR and value is not None for name, value in stored.items())
-        for row in await _rows_of(database, _CONFIG_COLUMN)
+        [
+            row[_CONFIG_COLUMN.primary_key] == "environment_variables"
+            and isinstance(stored := _STORED_VALUE.validate_python(row[_CONFIG_COLUMN.column]), dict)
+            and any(name.upper() == SALT_KEY_ENV_VAR and value is not None for name, value in stored.items())
+            async for row in _rows_of(database, _CONFIG_COLUMN)
+        ]
     )
 
 

@@ -11,6 +11,7 @@ from pydantic import JsonValue, TypeAdapter
 
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.proxy import proxy_server
+from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, seal, unseal
 from litellm.proxy.auth.master_key_boot_check import (
     MIGRATE_FROM_MASTER_KEY_ENV_VAR,
     MIGRATE_FROM_SALT_KEY_ENV_VAR,
@@ -29,13 +30,13 @@ from litellm.proxy.db.master_key_migration import (
     Migrated,
     MigrationFailed,
     NothingToMigrate,
+    ProfileRotation,
     SaltKeyStoredInDatabaseError,
     count_values_encrypted_with,
     describe_outcome,
     migrate_from_previous_master_key,
     migrate_from_salt_key_if_requested,
     migrate_if_requested,
-    ProfileRotation,
     reencrypt_auth_profile_secrets,
     reencrypt_stored_values,
     replace_ciphertexts,
@@ -75,10 +76,12 @@ class _FakeDatabase:
                 if secret_column.table not in self.tables_missing_from_the_schema
             ]
         select = re.fullmatch(
-            r'SELECT "(\w+)", "(\w+)" FROM "(\w+)" WHERE "\2" IS NOT NULL(.*?)( ORDER BY "\1" COLLATE "C")?', query
+            r'SELECT "(\w+)", "(\w+)" FROM "(\w+)" WHERE "\2" IS NOT NULL(.*?)(?: AND "\1" > (\$1))?'
+            r'( ORDER BY "\1"(?: COLLATE "C")?)?(?: LIMIT (\d+))?',
+            query,
         )
         assert select is not None, query
-        primary_key, column, table, row_filter, ordered = select.groups()
+        primary_key, column, table, row_filter, after, ordered, limit = select.groups()
         assert row_filter in ("", f" AND \"{column}\"::text LIKE '%litellm_enc::%'")
         assert table not in self.tables_missing_from_the_schema, f'relation "{table}" does not exist'
         rows = [
@@ -86,7 +89,8 @@ class _FakeDatabase:
             for row in self.tables.get(table, [])
             if row.get(column) is not None and (not row_filter or "litellm_enc::" in json.dumps(row[column]))
         ]
-        return sorted(rows, key=lambda row: str(row[primary_key])) if ordered else rows
+        in_order: Final = sorted(rows, key=lambda row: str(row[primary_key])) if ordered else rows
+        return [row for row in in_order if not after or str(row[primary_key]) > str(args[0])][: int(limit or len(rows))]
 
     async def execute_raw(self, query: str, *args: object) -> int:
         update = re.fullmatch(r'UPDATE "(\w+)" SET "(\w+)" = \$1(::jsonb|) WHERE "(\w+)" = \$2 AND "\2" = \$3\3', query)
@@ -860,7 +864,9 @@ async def test_previous_salt_key_left_set_after_the_migration_writes_nothing_and
 
 @pytest.mark.asyncio
 async def test_values_edited_during_the_salt_key_migration_are_reported_as_still_on_the_previous_key() -> None:
-    tables: Final[Tables] = {"LiteLLM_MCPUserCredentials": [{"id": "cred-row-1", "credential_b64": _encrypted("byok-secret")}]}
+    tables: Final[Tables] = {
+        "LiteLLM_MCPUserCredentials": [{"id": "cred-row-1", "credential_b64": _encrypted("byok-secret")}]
+    }
     stored_before: Final = json.dumps(tables)
 
     class _EveryWriteLosesToAConcurrentEdit(_FakeDatabase):
@@ -1149,3 +1155,41 @@ async def test_aes_migration_locks_the_profile_rows_in_server_id_order(monkeypat
     await reencrypt_auth_profile_secrets(database, from_key=PREVIOUS_KEY, to_key=PREVIOUS_KEY)
 
     assert [server_id for _, _, server_id in database.writes] == ["Alpha", "build", "tickets"]
+
+
+def _history(count: int) -> Tables:
+    return {
+        "LiteLLM_AgentRevision": [
+            *(
+                {"id": f"rev-{number:03}", "config": seal(AgentSnapshot(f"agent-{number}"), signing_key=PREVIOUS_KEY)}
+                for number in range(count)
+            ),
+            {"id": "deletion", "config": None},
+            {"id": "corrupt", "config": "v1:acr-gcm:corrupt"},
+            {"id": "unrelated", "config": seal(AgentSnapshot("unrelated"), signing_key=UNRELATED_KEY)},
+        ]
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [0, 1, 100, 101, 250])
+async def test_every_agent_version_moves_to_the_new_key_however_long_its_history(count: int) -> None:
+    tables: Final = _history(count)
+    others: Final = [dict(row) for row in tables["LiteLLM_AgentRevision"][count:]]
+    database: Final = _FakeDatabase(tables)
+    assert await count_values_encrypted_with(database, PREVIOUS_KEY) == count
+    assert await reencrypt_stored_values(database, from_key=PREVIOUS_KEY, to_key=NEW_KEY) == count
+    assert await count_values_encrypted_with(database, PREVIOUS_KEY) == 0
+    moved: Final = tables["LiteLLM_AgentRevision"][:count]
+    assert [unseal(str(row["config"]), signing_key=NEW_KEY).agent_name for row in moved] == [
+        f"agent-{number}" for number in range(count)
+    ]
+    assert tables["LiteLLM_AgentRevision"][count:] == others
+    assert await reencrypt_stored_values(database, from_key=PREVIOUS_KEY, to_key=NEW_KEY) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_version_already_in_the_active_format_is_not_rewritten() -> None:
+    database: Final = _FakeDatabase(_history(3))
+    assert await reencrypt_stored_values(database, from_key=PREVIOUS_KEY, to_key=PREVIOUS_KEY) == 0
+    assert database.writes == []
