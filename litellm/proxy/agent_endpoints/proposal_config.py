@@ -25,6 +25,8 @@ class _Kind(Protocol):
 
 
 _Name: TypeAlias = Annotated[str, StringConstraints(pattern=r"\S")]
+# Providers put these into a host name, where a separator would name another host.
+_AddressPart: TypeAlias = Annotated[str, StringConstraints(pattern=r"^[^/\\?#@\s]*$")]
 MAX_CONFIG_BYTES: Final = 262_144
 _MAX_DEPTH: Final = 64
 _EDITABLE: Final = frozenset(("agent_card_params", "litellm_params", "static_headers", "extra_headers"))
@@ -47,8 +49,7 @@ _INTERFACES: Final = TypeAdapter(list[dict[str, object]])
 _HEADERS: Final = TypeAdapter(dict[str, StrictStr | None])
 _NAMES: Final = TypeAdapter(list[_Name])
 _TEXT: Final[_Kind] = TypeAdapter(str)
-# Providers put these into a host name, where a separator would name another host.
-_ADDRESS_PART: Final[_Kind] = TypeAdapter(Annotated[str, StringConstraints(pattern=r"^[^/\\?#@\s]*$")])
+_ADDRESS_PART: Final[TypeAdapter[str]] = TypeAdapter(_AddressPart)
 _NAME: Final[TypeAdapter[str]] = TypeAdapter(_Name)
 _AMOUNT: Final[TypeAdapter[float]] = TypeAdapter(Annotated[float, Field(ge=0, allow_inf_nan=False)])
 _COUNT: Final[TypeAdapter[int]] = TypeAdapter(Annotated[int, Field(ge=0)])
