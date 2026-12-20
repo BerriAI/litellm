@@ -12,12 +12,13 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { FieldGroup } from "@/components/ui/field";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
-import { changePasswordCall, getProxyBaseUrl, getUiPageUrl } from "@/components/networking";
+import { changePasswordCall, getServingProxyBaseUrl, getUiPageUrl } from "@/components/networking";
 import { extractProxyErrorMessage } from "@/lib/http/client";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { toast } from "@/lib/toast";
-import { revokeSessionAndClearClientState } from "@/app/(dashboard)/hooks/useLogout";
+import { revokeCurrentSessionAndClearClientState } from "@/app/(dashboard)/hooks/useLogout";
 import { buildLoginUrlWithReturn, getLoginUrl, getReturnUrlFromParams, isValidReturnUrl } from "@/utils/returnUrlUtils";
+import { getWorkerSelectionForLogout } from "@/utils/workerSessions";
 import i18n from "@/i18n/i18n";
 
 const changePasswordSchema = z
@@ -33,8 +34,9 @@ const changePasswordSchema = z
 
 type ChangePasswordValues = z.infer<typeof changePasswordSchema>;
 
-function signInAgainUrl(): string {
-  const loginUrl = getLoginUrl(getProxyBaseUrl());
+function signInAgainUrl(workerId: string | null): string {
+  const baseLoginUrl = getLoginUrl(getServingProxyBaseUrl());
+  const loginUrl = workerId ? `${baseLoginUrl}?worker=${encodeURIComponent(workerId)}` : baseLoginUrl;
   const returnUrl = getReturnUrlFromParams();
   return returnUrl && isValidReturnUrl(returnUrl) ? buildLoginUrlWithReturn(loginUrl, returnUrl) : loginUrl;
 }
@@ -65,9 +67,10 @@ export function ChangePasswordForm() {
       // until the expiry reaper gets to it. No state update may follow: a
       // re-render without the token cookie makes the sign-in guard redirect
       // first, with this page as the return.
+      const { id: workerId, url: workerUrl } = getWorkerSelectionForLogout();
       toast.success(t("changePassword.form.toasts.updatedSignIn"));
-      await revokeSessionAndClearClientState(accessToken);
-      window.location.replace(getUiPageUrl(signInAgainUrl()));
+      await revokeCurrentSessionAndClearClientState(accessToken);
+      window.location.replace(getUiPageUrl(signInAgainUrl(workerUrl ? workerId : null)));
       return;
     }
     toast.success(t("changePassword.form.toasts.updated"));

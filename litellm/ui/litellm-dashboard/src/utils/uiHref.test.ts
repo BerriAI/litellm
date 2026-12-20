@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setServerRootPath } from "@/lib/serverRootPath";
-import { routeSegmentForPathname, uiHref } from "./uiHref";
+import { navigateToUiDocument, routeSegmentForPathname, uiHref } from "./uiHref";
 
 afterEach(() => {
   setServerRootPath("/");
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
 });
 
 describe("uiHref", () => {
@@ -24,6 +25,37 @@ describe("uiHref", () => {
   it("stays root-relative under next dev, which serves the app at /", () => {
     vi.stubEnv("NODE_ENV", "development");
     expect(uiHref("logs")).toBe("/logs");
+  });
+});
+
+describe("navigateToUiDocument", () => {
+  it("reloads when the worker login URL only differs by a fragment", () => {
+    const pathname = "/team-x/ui/login/";
+    const search = "?worker=primary";
+    const href = pathname + search;
+    const assign = vi.fn();
+    const reload = vi.fn();
+    const origin = "https://ui.example.com";
+    vi.stubGlobal("window", { location: { origin, href: `${origin}${href}#help`, pathname, search, assign, reload } });
+
+    navigateToUiDocument(href);
+
+    expect(reload).toHaveBeenCalledOnce();
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it("navigates when the query changes, even if the path matches", () => {
+    const pathname = "/ui/login/";
+    const search = "?worker=primary";
+    const assign = vi.fn();
+    const reload = vi.fn();
+    vi.stubGlobal("window", { location: { origin: "https://ui.example.com", pathname, search, assign, reload } });
+
+    const target = `${pathname}?worker=backup`;
+    navigateToUiDocument(target);
+
+    expect(assign).toHaveBeenCalledExactlyOnceWith(target);
+    expect(reload).not.toHaveBeenCalled();
   });
 });
 

@@ -11,6 +11,8 @@ import { proxyFetch } from "./controlPlaneProxy";
  * header name, the logout side effect) is injected through createApiClient.
  */
 
+import { assertRequestAllowed } from "./runtime";
+
 export type HttpMethod = "GET" | "POST" | "PUT" | "DELETE" | "PATCH";
 
 export type QueryValue = string | number | boolean | null | undefined;
@@ -71,14 +73,11 @@ const deriveDetailMessage = (detail: any): string | undefined => {
 };
 
 export const deriveErrorMessage = (errorData: any): string => {
+  const errorStr = errorData?.error?.message || (typeof errorData?.error === "string" ? errorData.error : undefined);
+  if (errorStr) return errorStr;
+  if (errorData?.message) return errorData.message;
   const detailStr = deriveDetailMessage(errorData?.detail);
-  return (
-    (errorData?.error &&
-      (errorData.error.message || (typeof errorData.error === "string" ? errorData.error : undefined))) ||
-    errorData?.message ||
-    detailStr ||
-    JSON.stringify(errorData)
-  );
+  return detailStr || JSON.stringify(errorData);
 };
 
 /**
@@ -122,6 +121,7 @@ export interface ApiClientConfig {
   onError?: (message: string) => void | Promise<void>;
   /** Injectable fetch implementation; defaults to the global. */
   fetchImpl?: typeof fetch;
+  skipWorkerRouteGuard?: boolean;
 }
 
 export interface ApiClient {
@@ -151,8 +151,7 @@ const appendQuery = (url: string, query: QueryParams | undefined): string => {
 };
 
 export function createApiClient(config: ApiClientConfig): ApiClient {
-  const { getBaseUrl, getAuthHeaderName, onError, fetchImpl } = config;
-  const doFetch: typeof fetch = (input, init) => (fetchImpl ?? proxyFetch)(input, init);
+  const { getBaseUrl, getAuthHeaderName, onError, fetchImpl, skipWorkerRouteGuard } = config;
 
   async function fetchChecked(method: HttpMethod, path: string, options: RequestOptions = {}): Promise<Response> {
     const { accessToken, body, rawBody, query, headers: extraHeaders, signal, credentials, redirect } = options;
@@ -178,7 +177,8 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
       init.body = JSON.stringify(body);
     }
 
-    const response = await doFetch(url, init);
+    if (!skipWorkerRouteGuard) assertRequestAllowed();
+    const response = await (fetchImpl ?? (skipWorkerRouteGuard ? globalThis.fetch : proxyFetch))(url, init);
 
     if (!response.ok) {
       const raw = await response.text();
