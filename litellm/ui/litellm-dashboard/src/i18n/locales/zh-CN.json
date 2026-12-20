@@ -430,6 +430,10 @@
       "reject": "拒绝",
       "deploy": "部署",
       "withdraw": "撤回提案",
+      "restoreHint": "在 v{{expected}} 后将 v{{source}} 恢复为新版本。保留当前的凭据、请求头、访问权限、限额和运行时设置。",
+      "restore": "恢复版本",
+      "confirmRestore": "确认恢复",
+      "cancel": "取消",
       "kind": {
         "proposal_create": "提议新建智能体",
         "proposal_edit": "提议变更",
