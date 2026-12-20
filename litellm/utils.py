@@ -5091,6 +5091,20 @@ def catalog_with_runtime_registrations() -> Mapping[str, Mapping[str, object]]:
     return _RegisteredCatalog(model_cost_inputs)
 
 
+def provider_base_model_key(base: object, model: object, custom: object) -> str | None:
+    from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider
+
+    if not isinstance(base, str) or not base or "/" in base:
+        return None
+    provider: Final = declared_provider(
+        model if isinstance(model, str) else None, custom if isinstance(custom, str) else None
+    )
+    if not provider:
+        return None
+    key: Final = f"{provider}/{base}"
+    return key if key in catalog_with_runtime_registrations() else None
+
+
 def runtime_model_cost_registrations(
     model: str, custom_llm_provider: str
 ) -> tuple[tuple[str, Mapping[str, object]], ...]:

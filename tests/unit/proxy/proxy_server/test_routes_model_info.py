@@ -2612,3 +2612,54 @@ def test_v2_model_info_access_group_paginates_over_the_filtered_set(client, auth
     assert _model_names(payload) == ["openai/*"]
     assert payload["total_count"] == 2
     assert payload["total_pages"] == 2
+
+
+@pytest.mark.parametrize(
+    ("route", "provider", "base", "expected"),
+    (
+        ("openai/catalog-test", "openai", "catalog-test", 4096),
+        ("catalog-test", "openai", "catalog-test", 4096),
+        ("openai/catalog-test", None, "catalog-test", 4096),
+        ("openai/catalog-test", "", "catalog-test", 4096),
+        ("openai/catalog-test", "openai", "anthropic/catalog-test", 8192),
+        ("openai/catalog-test", "openai", "other-test", 8192),
+        ("openai/catalog-test", None, None, 4096),
+        ("openai/catalog-test", None, "", 4096),
+        ("catalog-test", None, "catalog-test", 8192),
+        ("anthropic/catalog-test", "openai", "catalog-test", 4096),
+    ),
+)
+def test_bare_base_model_uses_the_deployment_catalog(
+    route: str, provider: str | None, base: str | None, expected: int
+) -> None:
+    from litellm.proxy.utils import create_model_info_response
+
+    direct: Final = {
+        "litellm_provider": "anthropic",
+        "mode": "chat",
+        "max_input_tokens": 8192,
+        "max_output_tokens": 512,
+        "input_cost_per_token": 0.002,
+        "output_cost_per_token": 0.003,
+    }
+    litellm.register_model(
+        model_cost={
+            "catalog-test": direct,
+            "other-test": direct,
+            "anthropic/catalog-test": direct,
+            "openai/catalog-test": {**direct, "litellm_provider": "openai", "max_input_tokens": 4096},
+        }
+    )
+    deployment: Final = {
+        "model_name": "catalog-route",
+        "litellm_params": {"model": route, "custom_llm_provider": provider},
+        "model_info": {"id": "catalog-deployment", "base_model": base},
+    }
+    router: Final = litellm.Router(model_list=[deployment])
+    info: Final = proxy_server.get_litellm_model_info(deployment)
+    group: Final = proxy_server.get_model_group_info(router, ["catalog-route"], None)[0]
+    listing: Final = create_model_info_response("catalog-route", "openai", llm_router=router)
+    assert (info.get("max_input_tokens"), group.max_input_tokens, listing.get("max_input_tokens")) == (expected,) * 3
+    if route == "openai/catalog-test" and base == "catalog-test":
+        routed: Final = router.registry().router_model_info(None, "catalog-route", id="catalog-deployment")
+        assert routed["max_input_tokens"] == expected

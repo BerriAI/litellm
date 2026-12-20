@@ -71,7 +71,7 @@ from litellm.types.router import (
 )
 from litellm.types.utils import COST_MAP_LOOKUP_KEY, ModelInfo, echoed_cost_map_fields
 from litellm.types.utils import ModelInfo as ModelMapInfo
-from litellm.utils import get_utc_datetime, is_generalized_model_info
+from litellm.utils import get_utc_datetime, is_generalized_model_info, provider_base_model_key
 
 if TYPE_CHECKING:
     from litellm.router_rust.surface.registry import GroupCounters
@@ -151,6 +151,21 @@ def _without_unpriced_bedrock_base_model(entry: object) -> object:
 
 def _configured_model_info(deployment: Mapping[str, object]) -> Mapping[str, object]:
     return _MODEL_INFO_ADAPTER.validate_python(deployment.get("model_info") or {})
+
+
+def _deployment_base_key(deployment: Mapping[str, object]) -> str | None:
+    info: Final = as_str_mapping(deployment.get("model_info"))
+    if not info or not info.get("base_model"):
+        return None
+    params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    return provider_base_model_key(info["base_model"], params.get("model"), params.get("custom_llm_provider"))
+
+
+def _listing_deployment(deployment: Mapping[str, object]) -> Mapping[str, object]:
+    key: Final = _deployment_base_key(deployment)
+    if key is None:
+        return deployment
+    return {**deployment, "model_info": {**_configured_model_info(deployment), "base_model": key}}
 
 
 def _configured_deployment_id(deployment: Mapping[str, object]) -> str | None:
@@ -613,6 +628,12 @@ class HostModelInfo:
                 return [_model, custom_llm_provider]
             if step["lookup"] == "user_model_info":
                 return read_user_model_info()
+            if step["lookup"] == "model_info" and step["exact"]:
+                key: Final = provider_base_model_key(
+                    model_info_base_model, litellm_params.model, litellm_params.custom_llm_provider
+                )
+                if key:
+                    return self._model_info_row(key, wire, step)
             return self._answer_model_info_lookup(step, wire, routed_model)
 
         query: Final = {
@@ -644,7 +665,14 @@ class HostModelInfo:
         """
         wire: Final = _Wire()
         call: Final = self._core_handle().deployment_model_info(model_id, wire.to_wire(model_name))
-        done: Final = _drive_model_info(call, partial(self._answer_model_info_lookup, wire=wire, model=model_name))
+        deployment: Final = self._core_get_model_info(model_id)
+        answer: Final = partial(
+            self._answer_model_info_lookup,
+            wire=wire,
+            model=model_name,
+            base_key=_deployment_base_key(deployment) if deployment else None,
+        )
+        done: Final = _drive_model_info(call, answer)
         return wire.from_wire(done["info"])  # pyright: ignore[reportReturnType]  # the merged map, as the core builds it
 
     def _routed_wildcard_model(self, deployment_id: object, team_id: object, received_model_name: str) -> str | None:
@@ -659,11 +687,20 @@ class HostModelInfo:
             None,
         )
 
-    def _answer_model_info_lookup(self, step: Mapping[str, object], wire: "_Wire", model: str | None = None) -> object:
+    def _answer_model_info_lookup(
+        self,
+        step: Mapping[str, object],
+        wire: "_Wire",
+        model: str | None = None,
+        base_key: str | None = None,
+    ) -> object:
         """One cost-map lookup of a model-info merge, answered from this process."""
         match step["lookup"]:
             case "model_info":
-                return self._model_info_row(wire.from_wire(step["model"]), wire, step)
+                lookup: Final = wire.from_wire(step["model"])
+                if base_key and lookup == base_key.partition("/")[2]:
+                    return self._model_info_row(base_key, wire, step)
+                return self._model_info_row(lookup, wire, step)
             case "cost_entry":
                 key: Final = str(step["key"])
                 model_cost: Final = litellm.model_cost if step["process"] else self._host.dynamic().model_cost
@@ -758,7 +795,9 @@ class HostModelInfo:
         if not deployments:
             return self._core_get_wildcard_listing_info(model_name, team_id)
         wire: Final = _Wire()
-        call: Final = self._core_handle().model_listing_info([wire.to_wire(deployment) for deployment in deployments])
+        call: Final = self._core_handle().model_listing_info(
+            [wire.to_wire(_listing_deployment(deployment)) for deployment in deployments]
+        )
         done: Final = _drive_model_info(call, partial(self._answer_model_info_lookup, wire=wire))
         listing: Final = as_str_mapping(done["value"]) or {}
         return DeploymentModelListingInfo(

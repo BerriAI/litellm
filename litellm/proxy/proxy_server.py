@@ -253,6 +253,7 @@ from litellm.utils import (
     cost_map_omits_token_price,
     model_cost_registration_batch,
     native_structured_output_support,
+    provider_base_model_key,
     with_named_credential,
 )
 
@@ -11153,15 +11154,16 @@ def _pricing_override_stamps(model_info: Mapping[str, object], litellm_params: _
     return MappingProxyType({**own_pricing, PRICING_OVERRIDES_KEY: pricing_override_fields(model_info, own_pricing)})
 
 
-def get_litellm_model_info(model: dict = {}) -> Mapping[str, object]:
-    model_info: Final = model.get("model_info", {})
-    priced_base_model: Final = base_model_for_pricing(model_info.get("base_model"))
-    model_to_lookup = model.get("litellm_params", {}).get("model", None)
+def get_litellm_model_info(model: Mapping[str, object] = _EMPTY_MAPPING) -> Mapping[str, object]:
+    model_info: Final = as_str_mapping(model.get("model_info")) or _EMPTY_MAPPING
+    base: Final = base_model_for_pricing(model_info.get("base_model"))
+    params: Final = as_str_mapping(model.get("litellm_params")) or _EMPTY_MAPPING
+    route: Final = params.get("model")
+    if not isinstance(route, str) or ("azure" in route and not base):
+        return {}
+    key: Final = provider_base_model_key(base, route, params.get("custom_llm_provider"))
     try:
-        if "azure" in model_to_lookup or priced_base_model:
-            model_to_lookup = priced_base_model
-        litellm_model_info: Final = litellm.get_model_info(model_to_lookup)
-        return litellm_model_info
+        return litellm.get_model_info(key or base or route)
     except Exception:
         # this should not block returning on /model/info
         # if litellm does not have info on the model it should return {}
