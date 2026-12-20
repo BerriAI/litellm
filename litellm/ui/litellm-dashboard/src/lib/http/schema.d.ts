@@ -39668,6 +39668,11 @@ export interface components {
             mcp_info?: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * Needs Oauth Client
+             * @description The vendor whose OAuth client an admin still has to add before users can sign in. Admins only.
+             */
+            needs_oauth_client?: string | null;
             /** Oauth2 Flow */
             oauth2_flow?: ("client_credentials" | "authorization_code") | null;
             oauth_identity_binding?: components["schemas"]["MCPOAuthIdentityBinding"] | null;

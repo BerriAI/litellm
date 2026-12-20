@@ -42310,6 +42310,18 @@
               ],
               "title": "Mcp Info"
             },
+            "needs_oauth_client": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The vendor whose OAuth client an admin still has to add before users can sign in. Admins only.",
+              "title": "Needs Oauth Client"
+            },
             "oauth2_flow": {
               "anyOf": [
                 {
@@ -46209,6 +46221,18 @@
                 }
               ],
               "title": "Mcp Info"
+            },
+            "needs_oauth_client": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The vendor whose OAuth client an admin still has to add before users can sign in. Admins only.",
+              "title": "Needs Oauth Client"
             },
             "oauth2_flow": {
               "anyOf": [

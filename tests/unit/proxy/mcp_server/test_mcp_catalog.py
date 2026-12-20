@@ -5,14 +5,32 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 import litellm
-from litellm.proxy.mcp_server.mcp_catalog import load_mcp_catalog, mcp_url_key
+from litellm.proxy.mcp_server.mcp_catalog import load_mcp_catalog, mcp_url_key, missing_client_vendor
 from litellm.proxy.mcp_server.oauth_utils import build_upstream_authorize_url
+from litellm.types.mcp import MCPAuth
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
+GITHUB_URL: Final = "https://api.githubcopilot.com/mcp/"
 LOGO_PREFIX: Final = "/ui/assets/logos/"
 LOGO_DIRECTORY: Final = Path(litellm.__file__).parent / "ui/litellm-dashboard/public/assets/logos"
 HOSTED: Final = tuple(
     preset for preset in load_mcp_catalog()["servers"] if preset.get("url") and not preset.get("self_hosted")
 )
+
+
+def _server(**overrides: object) -> MCPServer:
+    return MCPServer.model_validate(
+        {
+            "server_id": "id-1",
+            "name": "github",
+            "server_name": "github",
+            "url": GITHUB_URL,
+            "transport": "http",
+            "auth_type": MCPAuth.oauth2,
+            "oauth2_flow": "authorization_code",
+            **overrides,
+        }
+    )
 
 
 def test_every_hosted_preset_can_be_installed_by_name() -> None:
@@ -65,3 +83,34 @@ def test_url_key_ignores_only_spelling(left: str, right: str, same: bool) -> Non
 @pytest.mark.parametrize("url", [None, "", "https://[broken", "https://mcp.notion.com:port/mcp"])
 def test_an_unusable_url_has_no_key(url: str | None) -> None:
     assert mcp_url_key(url) is None
+
+
+@pytest.mark.parametrize(
+    ("overrides", "vendor"),
+    [
+        ({}, "github"),
+        ({"url": "https://API.githubcopilot.com/mcp"}, "github"),
+        ({"client_id": "customer-app"}, None),
+        ({"url": "https://mcp.notion.com/mcp"}, None),
+        ({"url": "https://github.internal.example/mcp"}, None),
+        ({"url": "https://[broken"}, None),
+        ({"url": None}, None),
+        ({"auth_type": MCPAuth.bearer_token, "oauth2_flow": None}, None),
+        ({"oauth2_flow": "client_credentials"}, None),
+        ({"delegate_auth_to_upstream": True}, None),
+        ({"configured_authorization_url": "https://broker.example/authorize"}, None),
+        ({"configured_token_url": "https://broker.example/token"}, None),
+        ({"configured_registration_url": "https://broker.example/register"}, None),
+        ({"registration_url": "https://github.com/partners-only/register"}, "github"),
+        ({"issuer": "https://broker.example", "issuer_is_anchored": True}, None),
+        ({"issuer": "https://github.com/login/oauth"}, "github"),
+    ],
+)
+def test_a_client_is_missing_only_when_the_gateway_has_no_way_to_sign_users_in(
+    overrides: dict[str, object], vendor: str | None
+) -> None:
+    assert missing_client_vendor(_server(**overrides)) == vendor
+
+
+def test_a_row_outside_the_registry_has_no_missing_client() -> None:
+    assert missing_client_vendor(None) is None

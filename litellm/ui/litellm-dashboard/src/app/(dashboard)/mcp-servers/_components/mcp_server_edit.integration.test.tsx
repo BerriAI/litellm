@@ -182,7 +182,7 @@ const CASES: readonly Case[] = [
         token_endpoint_auth_method: "client_secret_basic",
         upstream_resource: "api://up",
       },
-      issuer: "https://idp",
+      issuer: undefined,
       oauth2_flow: "authorization_code",
       oauth_flow_type: "interactive",
       registration_url: undefined,

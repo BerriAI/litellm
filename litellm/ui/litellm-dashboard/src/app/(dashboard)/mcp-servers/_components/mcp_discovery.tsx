@@ -327,6 +327,11 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
                             onCheckedChange={(checked) => setSelected(toggled(selected, [server.name], checked))}
                           />
                           <ServerLabel server={server} />
+                          {server.oauth_client && (
+                            <span className="ml-2 shrink-0 text-xs text-muted-foreground">
+                              {t("mcpServers.discovery.needsClient")}
+                            </span>
+                          )}
                         </label>
                         <Button
                           variant="link"

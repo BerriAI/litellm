@@ -399,6 +399,30 @@ it.each([
   expect(result.payload.credentials?.dcr_issuer).toBe(useDcr ? "https://new.example" : undefined);
 });
 
+describe("the issuer on an oauth2 server", () => {
+  const saved = { url: "https://mcp.example.com", auth_type: AUTH_TYPE.OAUTH2, issuer: "https://idp.example.com" };
+  const sentIssuer = (edited: EditServerFormValues) => {
+    const ui: EditServerUiState = { ...baseUi, mcpServer: { ...baseUi.mcpServer, ...saved } };
+    const result = buildEditServerPayload({ transport: "http", ...saved, ...edited }, ui);
+    if (result.kind !== "ok") throw new Error("Expected valid MCP server payload");
+    return result.payload.issuer;
+  };
+
+  it.each([{ description: "new" }, { url: "https://moved.example.com" }])(
+    "is left out of the edit %j, since the gateway may have discovered it",
+    (edited) => {
+      expect(sentIssuer(edited)).toBeUndefined();
+    },
+  );
+
+  it.each([
+    [{ issuer: "https://other.example.com" }, "https://other.example.com"],
+    [{ issuer: "" }, ""],
+  ])("is sent with the edit %j", (edited, issuer) => {
+    expect(sentIssuer(edited)).toBe(issuer);
+  });
+});
+
 it.each([AUTH_TYPE.OAUTH_DELEGATE, AUTH_TYPE.TRUE_PASSTHROUGH])(
   "keeps the endpoints typed for %s when the server was saved as oauth2",
   (authType) => {

@@ -367,8 +367,13 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
   };
   const credentialsEntry = resolveCredentialsEntry(credentialsEntryInput);
 
+  // The server list also returns an issuer the gateway discovered, and sending that back saves it as the admin's own.
+  const keepsIssuer =
+    Boolean(mcpServer.issuer) && (["issuer", "auth_type"] as const).every((key) => restValues[key] === mcpServer[key]);
+
   const payload: EditServerPayload = {
     ...restValues,
+    ...(keepsIssuer ? { issuer: undefined } : {}),
     ...stdio.fields,
     // Remove UI-only fields
     stdio_config: undefined,
