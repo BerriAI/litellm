@@ -90,7 +90,6 @@ def _voice_id(voice: str) -> str:
 @dataclass(frozen=True, slots=True)
 class _Waiting:
     words: int = 0
-    first_word_at: int = 0
     last_word_at: int = 0
     end: int = 0
 
@@ -102,7 +101,6 @@ class _Waiting:
         typed_words: Final = len(trimmed.split(None, _GENERATION_MIN_WORDS))
         return _Waiting(
             words=min(self.words + typed_words - (1 if continues_last_word else 0), _GENERATION_MIN_WORDS),
-            first_word_at=self.first_word_at if self.words else at + len(typed) - len(typed.lstrip()),
             last_word_at=(
                 self.last_word_at
                 if continues_last_word and typed_words == 1
@@ -111,11 +109,11 @@ class _Waiting:
             end=at + len(trimmed),
         )
 
-    def starts_generation(self) -> bool:
-        return self.words >= _GENERATION_MIN_WORDS and self.end - self.first_word_at >= _GENERATION_MIN_CHARACTERS
+    def starts_generation(self, characters: int) -> bool:
+        return self.words >= _GENERATION_MIN_WORDS and characters >= _GENERATION_MIN_CHARACTERS
 
     def held_back(self) -> "_Waiting":
-        return _Waiting(words=1, first_word_at=self.last_word_at, last_word_at=self.last_word_at, end=self.end)
+        return _Waiting(words=1, last_word_at=self.last_word_at, end=self.end)
 
 
 def _registration(voice: str) -> str:
@@ -462,7 +460,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
             )
             self._waiting = self._waiting.after(typed, self._characters)
             self._characters += len(typed)
-            if self._waiting.starts_generation():
+            if self._waiting.starts_generation(self._characters - self._generating_through):
                 self._generating_through = self._waiting.last_word_at
                 self._waiting = self._waiting.held_back()
 
