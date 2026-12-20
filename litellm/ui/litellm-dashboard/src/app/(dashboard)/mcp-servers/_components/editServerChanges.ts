@@ -53,13 +53,22 @@ const pick = (source: Readonly<Record<string, unknown>>, keys: readonly string[]
   Object.fromEntries(keys.filter((key) => key in source).map((key) => [key, source[key]]));
 
 // The server merges a role's keys into the stored ones, but replaces the whole object for a proxy admin.
-const infoChanges = (next: EditServerPayload, saved: EditServerPayload, editable: ReadonlySet<EditGroup>) => {
+const infoChanges = (
+  next: EditServerPayload,
+  saved: EditServerPayload,
+  editable: ReadonlySet<EditGroup>,
+  latest: MCPServer["mcp_info"],
+) => {
   const allowlistChanged = changedKeys(next, saved).includes("allowed_tools");
   // Without the flag, the server reads an empty allowlist as "every tool".
   const flag = allowlistChanged ? ["tool_allowlist_enforced"] : [];
   const changed = [...new Set([...changedKeys({ ...next.mcp_info }, { ...saved.mcp_info }), ...flag])];
-  if (editable.has("proxy_admin")) return changed.length > 0 ? { mcp_info: next.mcp_info } : {};
+  if (changed.length === 0) return {};
   const info: Readonly<Record<string, unknown>> = { ...next.mcp_info };
+  if (editable.has("proxy_admin")) {
+    const current = latest ?? { server_name: next.mcp_info.server_name };
+    return { mcp_info: { ...current, ...pick(info, changed) } };
+  }
   const sent = changed.filter((key) => editable.has(groupOfInfo(key))).map((key) => [key, info[key] ?? null]);
   return sent.length > 0 ? { mcp_info: Object.fromEntries(sent) } : {};
 };
@@ -68,6 +77,7 @@ export const changesToSend = (
   next: EditServerPayload,
   saved: EditServerPayload,
   editable: ReadonlySet<EditGroup>,
+  latest: Pick<MCPServer, "mcp_info"> = next,
 ): EditServerChanges | null => {
   const changed = changedKeys(next, saved).filter((key) => key !== "mcp_info" && editable.has(groupOfField(key)));
   // A role sees a shortened URL, so sending an unedited one back would cut the saved address.
@@ -76,6 +86,6 @@ export const changesToSend = (
     .filter((key) => editable.has("proxy_admin") || (key !== "url" && editable.has(groupOfField(key))));
   const cleared = editable.has("proxy_admin") && changed.includes("transport") ? CLEARED_BY_TRANSPORT : [];
   const keys = [...new Set([...changed, ...companions, ...cleared])];
-  const fields = { ...pick(next, keys), ...infoChanges(next, saved, editable) };
+  const fields = { ...pick(next, keys), ...infoChanges(next, saved, editable, latest.mcp_info) };
   return Object.keys(fields).length > 0 ? { ...fields, server_id: next.server_id } : null;
 };

@@ -116,6 +116,18 @@ describe("changesToSend", () => {
     expect(changesToSend(next, SAVED, groups("metadata"))).toEqual({ server_id: "srv", mcp_info: { logo_url: null } });
   });
 
+  it("does not recreate a removed cost or lose an explicit logo clear on refresh", () => {
+    const next = edited({ mcp_info: { ...SAVED.mcp_info, logo_url: undefined } });
+    const current = { mcp_info: { server_name: "Search", logo_url: "/new.png" } };
+    const sent = changesToSend(next, SAVED, EVERY_GROUP, current);
+    expect(JSON.parse(JSON.stringify(sent))).toEqual({ server_id: "srv", mcp_info: { server_name: "Search" } });
+    expect(changesToSend(next, SAVED, groups("metadata"), current)).toEqual({
+      server_id: "srv",
+      mcp_info: { logo_url: null },
+    });
+    expect(changesToSend(SAVED, SAVED, EVERY_GROUP, current)).toBeNull();
+  });
+
   it("sends a proxy admin's info whole, because theirs replaces what is stored", () => {
     const mcp_info = { ...SAVED.mcp_info, logo_url: "/new.png" };
     expect(changesToSend(edited({ mcp_info }), SAVED, EVERY_GROUP)).toEqual({ server_id: "srv", mcp_info });

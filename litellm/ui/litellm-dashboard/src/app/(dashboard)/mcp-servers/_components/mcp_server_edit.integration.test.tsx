@@ -167,6 +167,23 @@ describe("MCPServerEdit saves only what was edited", () => {
     });
   });
 
+  it("keeps a refetched cost when an admin edits the description", async () => {
+    const initial = { server_name: "srv", mcp_server_cost_info: { default_cost_per_query: 1 } };
+    const latest = { server_name: "srv", mcp_server_cost_info: { default_cost_per_query: 2 } };
+    vi.mocked(networking.updateMCPServer).mockResolvedValue(BASE as never);
+    const { rerender } = render(editor({ ...BASE, mcp_info: initial }));
+    fireEvent.change(screen.getByDisplayValue("a server"), { target: { value: "edited" } });
+    rerender(editor({ ...BASE, mcp_info: latest }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+
+    await waitFor(() => expect(networking.updateMCPServer).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.updateMCPServer).mock.calls[0][1]).toEqual({
+      server_id: "srv_1",
+      description: "edited",
+      mcp_info: { ...latest, description: "edited" },
+    });
+  });
+
   it("leaves another person's change alone when the server is refetched behind an open form", async () => {
     vi.mocked(networking.updateMCPServer).mockResolvedValue(BASE as never);
     const { rerender } = render(editor(BASE));
