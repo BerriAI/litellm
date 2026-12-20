@@ -70,7 +70,7 @@ class Setting:
         return "; ".join((f"servers {sorted(self.servers)}", *tools))
 
 
-def _servers(mix: Mapping[Level, Setting]) -> frozenset[str]:
+def reached_servers(mix: Mapping[Level, Setting]) -> frozenset[str]:
     servers, _ = reachable_servers(
         ServerGrants(
             key=mix["key"].named,
@@ -85,7 +85,7 @@ def _servers(mix: Mapping[Level, Setting]) -> frozenset[str]:
     return servers
 
 
-def _tools(mix: Mapping[Level, Setting], server: str) -> Tools:
+def allowed_tools(mix: Mapping[Level, Setting], server: str) -> Tools:
     def limit(level: Level) -> Tools:
         return level_tools(ToolSources(direct=mix[level].tools.get(server)))
 
@@ -114,28 +114,15 @@ def answers(values: Mapping[Level, tuple[Setting, ...]]) -> Answers:
     """Per (server, tool), every answer some mix of ``values`` gives. A request reads a level's servers and its tools
     in two steps, so the two lists may come from different mixes."""
     mixes: Final = tuple(dict(zip(values, mix, strict=True)) for mix in product(*values.values()))
-    served: Final = tuple(_servers(mix) for mix in mixes)
+    served: Final = tuple(reached_servers(mix) for mix in mixes)
 
     def either(server: str, tool: str) -> frozenset[bool]:
-        limits: Final = tuple(_tools(mix, server) for mix in mixes)
+        limits: Final = tuple(allowed_tools(mix, server) for mix in mixes)
         reached: Final = {server in servers for servers in served}
         allowed: Final = {limit is None or tool in limit for limit in limits}
         return frozenset(one and other for one, other in product(reached, allowed))
 
     return MappingProxyType({pair: either(*pair) for pair in PAIRS})
-
-
-def notices(mix: Mapping[Level, Setting], level: Level, part: Literal["servers", "tools"]) -> bool:
-    """Whether some answer for ``mix`` would change if the gateway ignored the servers, or the tools, of one level."""
-    served: Final = _servers({**mix, level: Setting()} if part == "servers" else mix)
-    limits: Final = {**mix, level: Setting(mix[level].named)} if part == "tools" else mix
-
-    def allowed(server: str, tool: str) -> bool:
-        limit: Final = _tools(limits, server)
-        return server in served and (limit is None or tool in limit)
-
-    right: Final = answers({name: (setting,) for name, setting in mix.items()})
-    return any(right[pair] != {allowed(*pair)} for pair in PAIRS)
 
 
 def _tool_lists(setting: Setting) -> dict[str, JsonValue]:  # mutable-ok: a JsonValue object is a dict
