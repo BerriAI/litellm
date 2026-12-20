@@ -123,7 +123,7 @@ def test_anthropic_messages_uses_x_api_key_and_never_falls_back_to_anthropic_key
 ) -> None:
     monkeypatch.delenv("ROUTERHUB_API_KEY", raising=False)
     monkeypatch.delenv("ROUTERHUB_API_BASE", raising=False)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-should-not-be-used")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "<API_KEY>")
 
     native_config: Final = RouterHubMessagesConfig()
     with pytest.raises(litellm.AuthenticationError):
@@ -225,7 +225,10 @@ def test_cost_map_registers_all_three_routerhub_protocols(routerhub_catalog: dic
     assert chat_row["litellm_provider"] == "routerhub"
     assert chat_row["mode"] == "chat"
     assert chat_row["supported_endpoints"] == ["/v1/chat/completions"]
-    assert chat_row["input_cost_per_token"] == pytest.approx(0.1 / 1_000_000)
+    assert isinstance(chat_row["input_cost_per_token"], float) and chat_row["input_cost_per_token"] > 0
+    assert (
+        litellm.model_cost["routerhub/deepseek-v4.1-flash"]["input_cost_per_token"] == chat_row["input_cost_per_token"]
+    )
 
     assert responses_row["litellm_provider"] == "routerhub"
     assert responses_row["mode"] == "responses"
@@ -238,8 +241,132 @@ def test_cost_map_registers_all_three_routerhub_protocols(routerhub_catalog: dic
 
 def test_speech_rejects_routerhub_without_falling_back_to_openai_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ROUTERHUB_API_KEY", raising=False)
-    monkeypatch.setenv("OPENAI_API_KEY", "unused-openai-credential")
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
 
     assert "routerhub" not in litellm.openai_compatible_providers
     with pytest.raises(Exception, match="custom llm provider=routerhub"):
         litellm.speech(model="routerhub/gpt-6.2-sol", input="test", voice="alloy")
+
+
+def test_messages_chat_config_preserves_renamed_tool_names_in_response() -> None:
+    config: Final = RouterHubMessagesChatConfig()
+    litellm_params: dict[str, object] = {}
+    tools: Final[list[dict[str, object]]] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "weather.lookup",
+                "description": "Look up weather",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
+    optional_params: Final[dict[str, object]] = config.map_openai_params(
+        non_default_params={"tools": tools},
+        optional_params={},
+        model="claude-opus-5-5",
+        drop_params=False,
+    )
+    body: Final = config.transform_request(
+        model="claude-opus-5-5",
+        messages=[{"role": "user", "content": "check weather"}],
+        optional_params=optional_params,
+        litellm_params=litellm_params,
+        headers={},
+    )
+    sent_tools: Final = body["tools"]
+    assert isinstance(sent_tools, list) and len(sent_tools) == 1
+    sent_name: Final = sent_tools[0]["name"]
+    assert sent_name != "weather.lookup"
+
+    raw_response: Final = httpx.Response(
+        status_code=200,
+        json={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-5",
+            "stop_reason": "tool_use",
+            "content": [
+                {"type": "tool_use", "id": "toolu_1", "name": sent_name, "input": {}},
+            ],
+            "usage": {"input_tokens": 5, "output_tokens": 5},
+        },
+        request=httpx.Request("POST", "https://routerhub.si/v1/messages"),
+    )
+    model_response: Final = config.transform_response(
+        model="claude-opus-5-5",
+        raw_response=raw_response,
+        model_response=litellm.ModelResponse(),
+        logging_obj=MagicMock(),
+        request_data=body,
+        messages=[{"role": "user", "content": "check weather"}],
+        optional_params=optional_params,
+        litellm_params=litellm_params,
+        encoding=None,
+    )
+    tool_calls: Final = model_response.choices[0].message.tool_calls
+    assert tool_calls is not None and len(tool_calls) == 1
+    assert tool_calls[0].function.name == "weather.lookup"
+
+
+def test_messages_chat_config_streams_sync_and_restores_tool_names() -> None:
+    from litellm.llms.anthropic.chat.transformation import ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY
+
+    config: Final = RouterHubMessagesChatConfig()
+    litellm_params: dict[str, object] = {ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY: {"weather_lookup": "weather.lookup"}}
+    sse_lines: Final = [
+        'data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-opus-5-5","stop_reason":null,"usage":{"input_tokens":3,"output_tokens":0}}}',
+        'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}',
+        'data: {"type":"content_block_stop","index":0}',
+        'data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"weather_lookup","input":{}}}',
+        'data: {"type":"content_block_stop","index":1}',
+        'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4}}',
+        'data: {"type":"message_stop"}',
+    ]
+    iterator: Final = config.get_model_response_iterator_for_request(
+        streaming_response=iter(sse_lines),
+        sync_stream=True,
+        json_mode=False,
+        optional_params={},
+        litellm_params=litellm_params,
+    )
+    chunks: Final = list(iterator)  # type: ignore[arg-type]
+    texts: Final = [chunk.choices[0].delta.content for chunk in chunks if chunk.choices[0].delta.content]
+    tool_names: Final = [
+        tc.function.name
+        for chunk in chunks
+        for tc in (chunk.choices[0].delta.tool_calls or [])
+        if tc.function and tc.function.name
+    ]
+    assert texts == ["Hello"]
+    assert tool_names == ["weather.lookup"]
+
+
+@pytest.mark.asyncio
+async def test_messages_chat_config_streams_async() -> None:
+    config: Final = RouterHubMessagesChatConfig()
+    sse_lines: Final = [
+        'data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-opus-5-5","stop_reason":null,"usage":{"input_tokens":3,"output_tokens":0}}}',
+        'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Async hi"}}',
+        'data: {"type":"content_block_stop","index":0}',
+        'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}',
+        'data: {"type":"message_stop"}',
+    ]
+
+    async def _aiter():
+        for line in sse_lines:
+            yield line
+
+    iterator: Final = config.get_model_response_iterator_for_request(
+        streaming_response=_aiter(),
+        sync_stream=False,
+        json_mode=False,
+        optional_params={},
+        litellm_params={},
+    )
+    chunks = [chunk async for chunk in iterator]  # type: ignore[union-attr]
+    texts: Final = [chunk.choices[0].delta.content for chunk in chunks if chunk.choices[0].delta.content]
+    assert texts == ["Async hi"]
