@@ -315,6 +315,24 @@ async def test_non_string_header_is_a_bad_request_refused_before_the_provider_ca
 
 
 @pytest.mark.asyncio
+async def test_missing_named_credential_logs_a_failure_for_its_deployment(server: RecordingServer) -> None:
+    recorder: Final = RecordingLogger()
+
+    with rebound(litellm, "credential_list", []), rebound(litellm, "callbacks", [recorder]):
+        with pytest.raises(litellm.BadRequestError, match="The named Anthropic credential is unavailable") as raised:
+            await call(
+                server, litellm_credential_name="deleted-credential", metadata={"model_info": {"id": "deployment-1"}}
+            )
+        failures: Final = await recorder.wait_for_async("async_log_failure_event")
+
+    assert not server.requests
+    assert len(failures) == 1
+    logged: Final = _OBJECT.validate_python(failures[0].kwargs)
+    assert logged["exception"] is raised.value
+    assert _OBJECT.validate_python(logged["standard_logging_object"])["model_id"] == "deployment-1"
+
+
+@pytest.mark.asyncio
 async def test_pre_call_deployment_hook_can_delete_keywords(server: RecordingServer) -> None:
     class DropKeywords(CustomLogger):
         async def async_pre_call_deployment_hook(
