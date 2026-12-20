@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Comments } from "./Comments";
 import ArtifactPage from "./page";
 import { artifactFrameDocument } from "@/app/(dashboard)/artifacts/utils";
+import { toast } from "@/lib/toast";
 import { renderWithProviders, testQueryClient } from "../../../tests/test-utils";
 
 const { session, link, redirectToLoginMock, clearTokenCookiesMock } = vi.hoisted(() => ({
@@ -360,7 +361,7 @@ describe("Artifact viewer page", () => {
     expect(localStorage.getItem("artifact-comments-tip-dismissed")).toBe("1");
   });
 
-  it.each([201, 409])("keeps the new selection and clears text only on success (POST %i)", async (status) => {
+  it.each([201, 409])("keeps the new selection and shows why a comment failed (POST %i)", async (status) => {
     const user = userEvent.setup();
     const article = document.createElement("article");
     article.textContent = "First Second";
@@ -383,11 +384,13 @@ describe("Artifact viewer page", () => {
     expect(screen.getByRole("textbox")).toBeDisabled();
     rerender(panel("6-12"));
     expect(screen.getByRole("textbox")).toHaveValue("First question");
-    const result = status === 201 ? { comment_id: "first" } : { detail: "Select a current passage" };
+    const reason = "Select a passage in the current document";
+    const result = status === 201 ? { comment_id: "first" } : { detail: reason };
     pending.resolve(new Response(JSON.stringify(result), { status }));
     await waitFor(() => expect(screen.getByRole("textbox")).toBeEnabled());
     expect(screen.getByRole("button", { name: "Second" })).toBeVisible();
     expect(screen.getByRole("textbox")).toHaveValue(status === 201 ? "" : "First question");
+    if (status === 409) expect(toast.error).toHaveBeenCalledWith(reason);
   });
 
   it("shows the selected passage and its replies, then moves the discussion to Resolved", async () => {

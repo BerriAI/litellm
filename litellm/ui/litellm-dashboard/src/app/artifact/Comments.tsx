@@ -252,7 +252,10 @@ export function Comments({
         setDeleting(undefined);
       } else setDraft((current) => (current === change ? { body: "" } : { ...current, body: "" }));
     },
-    onError: () => void query.refetch(),
+    onError: (error) => {
+      toast.error(error.message);
+      void query.refetch();
+    },
   });
 
   if (previous !== discussion) {
