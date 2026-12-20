@@ -40,6 +40,7 @@ from litellm.cost.shared.candidates import (
 )
 from litellm.cost.shared.constants import (
     CALL_TYPES_WITH_DEDICATED_PRICING,
+    SPEECH_CALL_TYPES,
 )
 from litellm.cost.shared.cost_request import CostRequest, ResolvedCandidate
 from litellm.cost.shared.model_resolution import (
@@ -168,6 +169,14 @@ def _response_carries_usage(completion_response: object) -> bool:
     )
 
 
+def _sets_a_speech_price(row: ModelInfo) -> bool:
+    """Whether ``row`` sets a price speech is billed by. Speech is never billed per second."""
+    return any(
+        row.get(key) is not None
+        for key in ("input_cost_per_character", "input_cost_per_token", "output_cost_per_token")
+    )
+
+
 def _cost_request(
     *,
     completion_response: object | None,
@@ -258,7 +267,7 @@ def _cost_request(
         explicit_pricing,
     )
     request_pricing_provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else None
-    deployment_model_info: Final = (
+    deployment_row: Final = (
         foreign_deployment_model_info(
             router_model_id,
             custom_pricing,
@@ -266,6 +275,11 @@ def _cost_request(
         )
         if requested_model_info_override is None and call_type not in CALL_TYPES_WITH_DEDICATED_PRICING
         else None
+    )
+    deployment_model_info: Final = (
+        None
+        if deployment_row is not None and call_type in SPEECH_CALL_TYPES and not _sets_a_speech_price(deployment_row)
+        else deployment_row
     )
     model_info_override: Final = requested_model_info_override or deployment_model_info
     raw_candidates: Final = (
