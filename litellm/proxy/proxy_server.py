@@ -23333,6 +23333,8 @@ async def get_routes():
 #     return {"token": token}
 
 
+from litellm.proxy.agent_endpoints.change_request_routes import router as change_request_router
+
 include_router(app, router, RouteCategory.INFERENCE)
 include_router(
     app, chat_router, RouteCategory.INFERENCE, prefix=CHAT_PREFIX, dependencies=[Depends(require_new_chat_ui)]
@@ -23358,6 +23360,7 @@ include_router(app, pass_through_router, RouteCategory.DATAPLANE_LOCAL)
 include_router(app, health_router, RouteCategory.HEALTH_PROBE)
 include_router(app, deployment_warning_router, RouteCategory.HEALTH_PROBE)
 include_router(app, key_management_router, RouteCategory.MANAGEMENT)
+include_router(app, change_request_router, RouteCategory.MANAGEMENT)
 include_router(app, internal_user_router, RouteCategory.MANAGEMENT)
 include_router(app, daily_activity_router, RouteCategory.MANAGEMENT)
 include_router(app, password_management_router, RouteCategory.MANAGEMENT)
