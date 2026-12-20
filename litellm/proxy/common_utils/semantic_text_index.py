@@ -91,7 +91,7 @@ def embedding_spend_metadata(user_api_key_dict: UserAPIKeyAuth) -> dict[str, obj
 def router_embedder(
     router: Router, embedding_model: str, user_api_key_dict: UserAPIKeyAuth, proxy_logging_obj: ProxyLogging
 ) -> Embedder:
-    """Embeds through the router after the same key rate-limit, budget and guardrail pre-call hooks /embeddings runs."""
+    """Run embedding pre-call hooks and route within the caller's allowed region."""
 
     async def embed(texts: Sequence[str]) -> Sequence[Vector]:
         request: Final = {
@@ -104,10 +104,12 @@ def router_embedder(
                 user_api_key_dict=user_api_key_dict, data=request, call_type="aembedding"
             )
         )
+        region: Final = user_api_key_dict.allowed_model_region
         response: Final = await router.aembedding(
             model=processed.model,
             input=list(processed.input),
             metadata=processed.metadata,
+            **({} if region is None else {"allowed_model_region": region}),
         )
         return tuple(item.embedding for item in _EmbeddingData.model_validate(response.model_dump()).data)
 

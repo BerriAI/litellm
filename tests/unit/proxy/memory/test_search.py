@@ -1,11 +1,33 @@
 import json
 from typing import Final
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
 
 import litellm
-from litellm.proxy.memory.search import MemoryVectors, s3, space_tag
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.semantic_text_index import router_embedder
+from litellm.proxy.memory.search import MemoryVectors, embed, s3, space_tag
+from litellm.types.router import AllowedModelRegion
+
+
+@pytest.mark.parametrize("region", ("eu", "us", None))
+@pytest.mark.asyncio
+async def test_memory_embeddings_use_the_callers_region_after_hooks(region: AllowedModelRegion | None) -> None:
+    caller: Final = UserAPIKeyAuth(allowed_model_region=region)
+    hooks: Final = MagicMock()
+    hooks.pre_call_hook = AsyncMock(return_value={"model": "embed", "input": ["note"], "metadata": {}})
+    router: Final = MagicMock()
+    router.aembedding = AsyncMock(return_value=MagicMock())
+    router.aembedding.return_value.model_dump.return_value = {"data": [{"embedding": [1.0]}]}
+
+    assert await embed("note", router_embedder(router, "embed", caller, hooks)) == (1.0,)
+    sent: Final = router.aembedding.await_args.kwargs
+    if region is None:
+        assert "allowed_model_region" not in sent
+    else:
+        assert sent["allowed_model_region"] == region
 
 
 @pytest.mark.asyncio
