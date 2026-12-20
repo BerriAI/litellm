@@ -23,6 +23,10 @@ if TYPE_CHECKING:
     from litellm.router_rust.invoke.endpoints import EndpointCore, Plan
     from litellm.router_utils.client_initalization_utils import MaxParallelRequestsLimit
 
+# The slot limit is per-deployment state, not cached data, so it must not expire while calls
+# hold it. An expired entry rebuilds a fresh counter and admits a second full cap.
+_LIMIT_TTL_SECONDS: Final = 10 * 365 * 24 * 60 * 60
+
 # The attempt helpers that run inside `_deployment_slot` (`_acompletion` holds the same slot
 # itself). Sync helpers, rerank, moderation and the search helper hold none.
 _SLOTTED_KINDS: Final = frozenset(
@@ -73,7 +77,7 @@ def _slot_counter(
     limit: Final = MaxParallelRequestsLimit(
         max_parallel_requests=calculated, model_id=str(model_id), model_group=model_group
     )
-    cache.set_cache(key=key, value=limit, local_only=True)  # pyright: ignore[reportUnknownMemberType]  # the routing cache
+    cache.set_cache(key=key, value=limit, local_only=True, ttl=_LIMIT_TTL_SECONDS)  # pyright: ignore[reportUnknownMemberType]  # the routing cache
     return limit
 
 
