@@ -4394,6 +4394,17 @@ _GENERIC_API_KINDS: Final = frozenset(("generic", "search"))
 _OCR_HANDLERS: Final = frozenset(("aocr", "ocr"))
 
 
+def _may_serve_ocr(deployment: Mapping[str, object]) -> bool:
+    mode: Final = (as_str_mapping(deployment.get("model_info")) or {}).get("mode")
+    return not isinstance(mode, str) or not mode.strip() or mode == "ocr"
+
+
+def _no_deployment_serves_ocr(deployments: Sequence[Mapping[str, object]] | None) -> bool:
+    if not deployments:
+        return False
+    return not any(_may_serve_ocr(deployment) for deployment in deployments)
+
+
 class _NotSynchronous(TypeError):
     """A sync attempt's host endpoint returned an awaitable: a host bug, never an attempt failure."""
 
@@ -6223,8 +6234,8 @@ class _Driver:
             return self._pick_raised(error, logged=False)
 
     async def allow_fallback(self, target: str) -> object:
-        """`_is_fallback_target_authorized`, an OCR call's skip of a group configured for another mode, then
-        `_is_fallback_target_within_budget`. A check that raises
+        """`_is_fallback_target_authorized`, an OCR call's skip of a group whose every deployment is
+        configured for another mode, then `_is_fallback_target_within_budget`. A check that raises
         ends the chain outside any hop's ``try``, as a chain's own failure: the level raises what it
         would have (``async_function_with_fallbacks_common_utils`` catches it), and its note or an
         order path reads the error as the next level's."""
@@ -6243,9 +6254,8 @@ class _Driver:
             ):
                 self._walk.targets().record_skip(target, FallbackSkipReason.NOT_AUTHORIZED)
                 return False
-            if self._plan.handler in _OCR_HANDLERS and self._core.registry().group(target, field="mode") not in (
-                None,
-                "ocr",
+            if self._plan.handler in _OCR_HANDLERS and _no_deployment_serves_ocr(
+                self._core.registry().deployments(target, source="named")
             ):
                 self._walk.targets().record_skip(target, FallbackSkipReason.MODE_INCOMPATIBLE)
                 return False

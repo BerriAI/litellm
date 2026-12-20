@@ -255,6 +255,25 @@ async def test_an_ocr_fallback_skips_a_group_configured_for_another_mode(make_co
     assert host.deployments_called() == ["ocr", "unset", "ocr2"]
 
 
+async def test_an_ocr_fallback_still_tries_a_group_listing_a_chat_deployment_before_an_ocr_one(
+    make_core: MakeCore, host: EndpointHost
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            deployment("document-ocr", "ocr", model_info={"mode": "ocr"}),
+            deployment("mixed-fallback", "mixed-chat", model_info={"mode": "chat"}),
+            deployment("mixed-fallback", "mixed-ocr", model_info={"mode": "ocr"}),
+        ],
+        fallbacks=[{"document-ocr": ["mixed-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() in (["ocr", "mixed-chat"], ["ocr", "mixed-ocr"])
+
+
 async def test_an_ocr_call_with_no_ocr_capable_fallback_says_why_the_fallback_was_skipped(
     make_core: MakeCore, host: EndpointHost
 ):
