@@ -382,20 +382,32 @@ def _is_sent_closing(scanned: str, released: str, closing: str) -> bool:
     )
 
 
-def _opens_with_held_ending(trailer: str, held: str) -> bool:
-    trailer_words: Final = trailer.split()
-    held_words: Final = held.split()
-    return any(
-        trailer_words[:size] == held_words[-size:] for size in range(1, min(len(trailer_words), len(held_words)) + 1)
+def _matched_after(pattern: Sequence[str], borders: Sequence[int], matched: int, word: str) -> int:
+    shorter: Final = itertools.accumulate(
+        itertools.repeat(None), lambda length, _: borders[length - 1], initial=matched
     )
+    candidates: Final = itertools.chain(itertools.takewhile(lambda length: length > 0, shorter), (0,))
+    return next((length + 1 for length in candidates if length < len(pattern) and pattern[length] == word), 0)
 
 
-def _breaks_before_sent_trailer(scanned: str, released: str, held: str, closing_at: int) -> bool:
-    return (
-        _is_sent_closing(scanned, released, released[closing_at:])
-        and scanned.startswith(released[:closing_at])
-        and not _opens_with_held_ending(released[closing_at:], held)
+def _border_lengths(pattern: Sequence[str]) -> tuple[int, ...]:
+    borders: Final[list[int]] = [0]  # mutable-ok: each border reads the earlier ones while the table grows
+    for word in pattern[1:]:
+        borders.append(_matched_after(pattern, borders, borders[-1], word))
+    return tuple(borders)
+
+
+def _trailers_open_with_held_ending(released: str, held: str) -> Iterator[bool]:
+    pattern: Final = tuple(reversed(held.split()))
+    borders: Final = _border_lengths(pattern)
+    matched: Final = itertools.accumulate(
+        reversed(released.split()), lambda length, word: _matched_after(pattern, borders, length, word), initial=0
     )
+    return (length > 0 for length in itertools.islice(matched, 1, None))
+
+
+def _breaks_before_sent_trailer(scanned: str, released: str, closing_at: int) -> bool:
+    return _is_sent_closing(scanned, released, released[closing_at:]) and scanned.startswith(released[:closing_at])
 
 
 def _without_note_separator(note: str, held: str) -> str:
@@ -425,23 +437,39 @@ def _cuts_matching_held_whitespace(note: str, held: str) -> frozenset[int]:
     return frozenset((held_ending - note_ending, note_indent - held_indent - 2, note_indent - held_indent))
 
 
-def _note_before_gap(scanned: str, released: str, held: str, gap: re.Match[str]) -> str | None:
-    first: Final = next(
-        (at for at in range(gap.start(), gap.end()) if _breaks_before_sent_trailer(scanned, released, held, at)),
-        None,
-    )
+def _note_before_gap(scanned: str, released: str, held: str, gap: re.Match[str], cuts_kept_around: range) -> str | None:
+    tried: Final = range(max(gap.start(), cuts_kept_around.start), min(gap.end(), cuts_kept_around.stop))
+    first: Final = next((at for at in tried if _breaks_before_sent_trailer(scanned, released, at)), None)
     if first is None:
         return None
     shifts: Final = _cuts_matching_held_whitespace(scanned[first : len(scanned) - len(released) + first], held)
     later_cuts: Final = sorted(first + shift for shift in shifts if 0 < shift < gap.end() - first)
-    cuts: Final = (first, *(cut for cut in later_cuts if _breaks_before_sent_trailer(scanned, released, held, cut)))
+    cuts: Final = (first, *(cut for cut in later_cuts if _breaks_before_sent_trailer(scanned, released, cut)))
     notes: Final = (_note_at_cut(scanned, released, held, cut) for cut in cuts)
     return min(notes, key=lambda note: _whitespace_unlike_held(note, held))
 
 
+def _shared_prefix_length(left: str, right: str) -> int:
+    return next((at for at, (one, other) in enumerate(zip(left, right)) if one != other), min(len(left), len(right)))
+
+
 def _note_before_kept_trailer(scanned: str, released: str, held: str) -> str | None:
-    gaps: Final = reversed(tuple(re.finditer(r"\s+(?=\S)", released)))
-    notes: Final = (_note_before_gap(scanned, released, held, gap) for gap in gaps)
+    cuts_kept_around: Final = range(
+        len(released) - _shared_prefix_length(scanned[::-1], released[::-1]),
+        _shared_prefix_length(scanned, released) + 1,
+    )
+    if not cuts_kept_around:
+        return None
+    gaps: Final = itertools.takewhile(
+        lambda gap: gap.end() > cuts_kept_around.start,
+        reversed(tuple(re.finditer(r"\s+", released[: len(released.rstrip())]))),
+    )
+    kept_gaps: Final = (
+        gap
+        for gap, opens_with_held in zip(gaps, _trailers_open_with_held_ending(released, held))
+        if not opens_with_held
+    )
+    notes: Final = (_note_before_gap(scanned, released, held, gap, cuts_kept_around) for gap in kept_gaps)
     return next((note for note in notes if note is not None), None)
 
 

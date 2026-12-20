@@ -3619,6 +3619,28 @@ class TestStreamingScanDedup:
                 "Fetching now." + " " * 100_000 + "\n\n[AI-generated]\n\nStill fetching." + " " * 100_000,
                 marks=pytest.mark.timeout(10),
             ),
+            pytest.param(
+                _FirstRepeatSofteningGuardrail,
+                ("Fetching now." + "\n" * 100_000, None, "Still fetching."),
+                "Fetching now." + "\n" * 100_000 + "\n\nStill fetching.",
+                marks=pytest.mark.timeout(10),
+            ),
+            pytest.param(
+                _ClosingLineGuardrail,
+                ("Fetching " * 3_000 + "[AI-generated]", None, "Fetching " * 3_000 + "[AI-generated]"),
+                "Fetching " * 3_000 + "[AI-generated]\n\n[AI-generated]\n\n" + "Fetching " * 3_000 + "[AI-generated]",
+                marks=pytest.mark.timeout(10),
+            ),
+            (
+                _NewestMarkerTaggingGuardrail,
+                ("Retrying.", None, "Timed out. Retrying.", "Timed out. Retrying."),
+                "[reviewed] Retrying.\n\nTimed out. Retrying.\n\nTimed out. Retrying.",
+            ),
+            (
+                _StatelessNoteJoiningGuardrail,
+                ("Fetching now.\r\n", None, "Still fetching.\r\n"),
+                "Fetching now.\r\n\n\nStill fetching.\r\n",
+            ),
         ],
         ids=[
             "note-before-the-answer",
@@ -3682,6 +3704,10 @@ class TestStreamingScanDedup:
             "line-break-a-note-starts-with-sent-once-when-the-guardrail-trims-notes-before-a-closing",
             "fewest-closing-line-breaks-sent-with-a-trimmed-note-that-ends-in-a-blank-line",
             "long-space-run-each-note-ends-with-kept-before-a-closing-without-stalling",
+            "long-line-break-run-a-note-ends-with-kept-without-stalling-when-the-guardrail-changes-an-earlier-note",
+            "repeated-words-each-note-ends-with-kept-without-stalling-when-notes-end-in-the-closing-text",
+            "note-repeated-after-one-it-ends-with-when-each-scan-tags-the-notes-again",
+            "crlf-each-note-ends-with-kept-when-each-scan-joins-the-notes-again",
         ],
     )
     async def test_chat_note_a_guardrail_rewrites_reaches_the_client_rewritten_while_the_answer_is_the_newest_text(
