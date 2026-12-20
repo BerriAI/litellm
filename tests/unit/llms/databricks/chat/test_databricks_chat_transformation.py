@@ -3777,6 +3777,6 @@ def test_non_streamed_response_keeps_the_message_alongside_generated_images(resp
         api_key=DATABRICKS_API_KEY,
     )
 
-    texts: Final = [part.text for item in response.output if item.type == "message" for part in item.content]
+    message: Final = next(item for item in response.output if item.type == "message")
     images: Final = [item.result for item in response.output if item.type == "image_generation_call"]
-    assert (texts, images) == (["Here you go."], ["YXBwbGU="])
+    assert ([part.text for part in message.content], images) == (["Here you go."], ["YXBwbGU="])
