@@ -164,6 +164,18 @@ def test_azure_audio_snapshot_capabilities_match_declared_modalities(model: str,
     assert (litellm.supports_audio_input(model), litellm.supports_audio_output(model)) == expected
 
 
+@pytest.mark.parametrize("region", ("", "us/", "eu/", "apac/"))
+@pytest.mark.parametrize("modality", ("audio", "video"))
+def test_azure_gpt_6_3_astra_media_input_matches_declared_modalities(
+    region: str, modality: str, local_model_cost_map: None, prices: CostMap
+) -> None:
+    model: Final = f"azure/{region}gpt-6.3-astra"
+    input_modalities: Final = prices[model]["supported_modalities"]
+    assert isinstance(input_modalities, list)
+    supports_input: Final = {"audio": litellm.supports_audio_input, "video": litellm.supports_video_input}[modality]
+    assert supports_input(model) == (modality in input_modalities), (model, modality, input_modalities)
+
+
 @pytest.mark.parametrize("model", ("gpt-realtime-2.1", "gpt-realtime-2.1-mini"))
 def test_openai_realtime_vision_matches_declared_input_modalities(model: str, prices: CostMap) -> None:
     entry: Final = prices[model]
