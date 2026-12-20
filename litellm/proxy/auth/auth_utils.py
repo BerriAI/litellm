@@ -3123,9 +3123,17 @@ def request_dispatched_to_pass_through_endpoint(request: Request | None) -> bool
 
 def is_builtin_gemini_upload(route: str, request: Request | None) -> bool:
     """The built-in Gemini upload handler reads the file body itself, so a caller hanging up mid-upload gets its
-    quiet 499. A configured pass-through under the same prefix parses its body like any other configured route."""
-    return route.startswith(f"{GEMINI_UPLOAD_PASS_THROUGH_ROUTE_PREFIX}/") and not (
+    quiet 499. A configured pass-through under the same prefix parses its body like any other configured route, even
+    when the built-in route serves it."""
+    if not route.startswith(f"{GEMINI_UPLOAD_PASS_THROUGH_ROUTE_PREFIX}/"):
+        return False
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass_through_endpoints imports the auth stack
+        InitPassThroughEndpointHelpers,
+    )
+
+    return not (
         request_dispatched_to_pass_through_endpoint(request)
+        or InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=route) is not None
     )
 
 

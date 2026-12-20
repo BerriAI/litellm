@@ -738,6 +738,54 @@ async def test_gemini_resumable_upload_chunk_reaches_google_raw_with_the_proxy_k
     assert outbound.url.params.get_list("upload_id") == ["u1"]
 
 
+@pytest.fixture
+def configured_route_under_the_gemini_upload_prefix() -> Iterator[None]:
+    from fastapi import FastAPI
+
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        InitPassThroughEndpointHelpers,
+        _registered_pass_through_routes,
+    )
+
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    InitPassThroughEndpointHelpers.add_exact_path_route(
+        app=FastAPI(),
+        path="/gemini/upload/cfg",
+        target="http://upstream.test/api",
+        custom_headers=None,
+        forward_headers=None,
+        merge_query_params=None,
+        dependencies=None,
+        cost_per_request=None,
+        endpoint_id="operator-gemini-upload",
+    )
+    try:
+        yield
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+
+@pytest.mark.asyncio
+async def test_gemini_route_serving_a_configured_route_under_the_upload_prefix_forwards_its_json_body(
+    configured_route_under_the_gemini_upload_prefix: None,
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    upstream: Final = respx_mock.post(url__startswith="http://upstream.test/api").mock(
+        return_value=httpx.Response(200, json={"ok": True})
+    )
+
+    response: Final = await _call_gemini_pass_through("POST", "upload/cfg", body=b'{"q": 1}')
+
+    assert response.status_code == 200
+    outbound: Final = upstream.calls[0].request
+    assert outbound.headers.get("content-type") == "application/json"
+    assert json.loads(outbound.content) == {"q": 1}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "endpoint",
