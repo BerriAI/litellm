@@ -1,6 +1,7 @@
 """An agent acting for a user and a team lists and calls only the tools that the agent, the user, and the team may all
 use, whether the agent signs in with a LiteLLM key or with its own Entra token."""
 
+import os
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack
@@ -126,6 +127,10 @@ def world(tmp_path_factory: pytest.TempPathFactory, session_gateway: Gateway) ->
 
 def _credential(world: World, sign_in: Literal["key", "entra token"], tools: frozenset[str]) -> str:
     if sign_in == "entra token":
+        assert os.environ.get("LITELLM_LICENSE"), (
+            "signing in with a JWT is enterprise-only: this case needs LITELLM_LICENSE (CI forwards it); without it "
+            "every tool is refused and the failure reads as a regression instead of a missing license"
+        )
         return entra_agent_token(world.scenario, world.signer, world.permission(tools))
     agent: Final = create_agent(world.scenario, f"integration-{uuid.uuid4().hex[:10]}", world.permission(tools))
     return world.scenario.key(agent_id=agent, object_permission=world.permission(EVERY_TOOL))
