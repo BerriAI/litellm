@@ -413,13 +413,30 @@ def _whitespace_unlike_held(note: str, held: str) -> tuple[bool, bool]:
     return note[len(note.rstrip()) :] != held[len(held.rstrip()) :], note_indent != held_indent
 
 
+def _note_at_cut(scanned: str, released: str, held: str, closing_at: int) -> str:
+    return _without_note_separator(scanned[closing_at : len(scanned) - len(released) + closing_at], held)
+
+
+def _cuts_matching_held_whitespace(note: str, held: str) -> frozenset[int]:
+    note_indent: Final = len(note) - len(note.lstrip())
+    held_indent: Final = len(held) - len(held.lstrip())
+    held_ending: Final = len(held) - len(held.rstrip())
+    note_ending: Final = len(note) - len(note.rstrip())
+    return frozenset((held_ending - note_ending, note_indent - held_indent - 2, note_indent - held_indent))
+
+
 def _note_before_gap(scanned: str, released: str, held: str, gap: re.Match[str]) -> str | None:
-    notes: Final = (
-        _without_note_separator(scanned[closing_at : len(scanned) - len(released) + closing_at], held)
-        for closing_at in range(gap.start(), gap.end())
-        if _breaks_before_sent_trailer(scanned, released, held, closing_at)
+    first: Final = next(
+        (at for at in range(gap.start(), gap.end()) if _breaks_before_sent_trailer(scanned, released, held, at)),
+        None,
     )
-    return min(notes, key=lambda note: _whitespace_unlike_held(note, held), default=None)
+    if first is None:
+        return None
+    shifts: Final = _cuts_matching_held_whitespace(scanned[first : len(scanned) - len(released) + first], held)
+    later_cuts: Final = sorted(first + shift for shift in shifts if 0 < shift < gap.end() - first)
+    cuts: Final = (first, *(cut for cut in later_cuts if _breaks_before_sent_trailer(scanned, released, held, cut)))
+    notes: Final = (_note_at_cut(scanned, released, held, cut) for cut in cuts)
+    return min(notes, key=lambda note: _whitespace_unlike_held(note, held))
 
 
 def _note_before_kept_trailer(scanned: str, released: str, held: str) -> str | None:

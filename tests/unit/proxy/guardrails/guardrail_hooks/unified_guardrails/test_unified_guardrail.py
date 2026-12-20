@@ -3598,6 +3598,27 @@ class TestStreamingScanDedup:
                 (" Fetching now. ", None, " Still fetching. "),
                 "Fetching now.\n\n[AI-generated]\n\nStill fetching.",
             ),
+            (
+                _JoiningDisclaimerGuardrail,
+                ("Fetching now.", None, "Almost done.\n\n"),
+                "Fetching now.\n\n[AI-generated]\n\n Almost done. ",
+            ),
+            (
+                _TrimmingDisclaimerGuardrail,
+                ("Fetching now.", None, "\nStill fetching. \n"),
+                "Fetching now.\n\n[AI-generated]\n\n\nStill fetching.\n",
+            ),
+            (
+                _TrimmingDisclaimerGuardrail,
+                ("Fetching now.\n\n", None, "\nStill fetching.\n\n "),
+                "Fetching now.\n\n\n\n[AI-generated]\n\n\nStill fetching.\n",
+            ),
+            pytest.param(
+                _MaskingDisclaimerGuardrail,
+                ("Fetching now." + " " * 100_000, None, "Still fetching." + " " * 100_000),
+                "Fetching now." + " " * 100_000 + "\n\n[AI-generated]\n\nStill fetching." + " " * 100_000,
+                marks=pytest.mark.timeout(10),
+            ),
         ],
         ids=[
             "note-before-the-answer",
@@ -3657,6 +3678,10 @@ class TestStreamingScanDedup:
             "line-break-each-note-ends-with-kept-when-the-guardrail-adds-spaces-before-it-and-a-closing",
             "crlf-a-note-ends-with-kept-whole-after-the-newline-join-before-a-closing",
             "spaces-around-a-note-dropped-when-the-guardrail-trims-them-before-a-closing",
+            "blank-line-a-note-ends-with-sent-as-the-space-join-the-guardrail-wrote-before-a-closing",
+            "line-break-a-note-starts-with-sent-once-when-the-guardrail-trims-notes-before-a-closing",
+            "fewest-closing-line-breaks-sent-with-a-trimmed-note-that-ends-in-a-blank-line",
+            "long-space-run-each-note-ends-with-kept-before-a-closing-without-stalling",
         ],
     )
     async def test_chat_note_a_guardrail_rewrites_reaches_the_client_rewritten_while_the_answer_is_the_newest_text(
