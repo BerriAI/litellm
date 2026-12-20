@@ -75,6 +75,32 @@ def test_get_llm_provider_crusoe():
     assert provider == "crusoe"
 
 
+def test_paxiom_json_provider_routing():
+    from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+    from litellm.llms.openai_like.dynamic_config import create_config_class
+    from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+
+    provider_cfg = JSONProviderRegistry.get("paxiom")
+    assert provider_cfg is not None
+    config = create_config_class(provider_cfg)()
+
+    with mock.patch.dict(
+        os.environ,
+        {
+            "PAXIOM_API_KEY": "test-paxiom-token",
+            "PAXIOM_API_BASE": "https://custom.paxiom.example/v1",
+        },
+        clear=True,
+    ):
+        api_base, api_key = config.get_openai_compatible_provider_info(None, None)
+        assert api_base == "https://custom.paxiom.example/v1"
+        assert api_key == "test-paxiom-token"
+
+    model, custom_llm_provider, _, _ = get_llm_provider("paxiom/monad-1")
+    assert custom_llm_provider == "paxiom"
+    assert model == "monad-1"
+
+
 @pytest.fixture(autouse=True)
 def _vcr_outcome_gate(request, vcr):
     install_live_call_probe(request, vcr)
