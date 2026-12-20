@@ -924,7 +924,19 @@ async def create_realtime_transcription_session(
         with _invalid_request_body_answers_400():
             req: Final = RealtimeTranscriptionSessionRequest.model_validate(body)
 
-        model: Final[str] = req.resolved_model() or "gpt-realtime-whisper"
+        session_body: Final = _dict_or_none(body.get("session"))
+        session_candidates: Final = (
+            _transcription_model_candidates_from_session(session_body) if session_body is not None else []
+        )
+        resolved_model: Final = req.resolved_model() or (session_candidates[0] if session_candidates else None)
+        if not resolved_model:
+            raise ProxyException(
+                message="model is required: set model or input_audio_transcription.model",
+                type="invalid_request_error",
+                param="model",
+                code=400,
+            )
+        model: Final[str] = resolved_model
         await can_key_call_resolved_model(
             model=model,
             valid_token=user_api_key_dict,
@@ -934,6 +946,9 @@ async def create_realtime_transcription_session(
 
         transcription_session: Final = {k: v for k, v in body.items() if k != "model"}
         _set_transcription_model_on_session(session=transcription_session, model=model, create_if_missing=True)
+        nested_session: Final = transcription_session.get("session")
+        if isinstance(nested_session, dict):
+            _set_transcription_model_on_session(session=nested_session, model=model)
         data = {"model": model, "transcription_session": transcription_session}
 
         data = await add_litellm_data_to_request(

@@ -66,12 +66,12 @@ async def test_azure_sdp_exchange_targets_the_ga_v1_surface_with_the_ephemeral_k
 @pytest.mark.parametrize(
     ("api_base", "url"),
     (
-        ("https://gw.example.com/azure/v1", "https://gw.example.com/azure/v1/openai/realtime/transcription_sessions"),
-        ("https://my.openai.azure.com/openai", "https://my.openai.azure.com/openai/realtime/transcription_sessions"),
-        ("https://my.openai.azure.com/openai/v1", "https://my.openai.azure.com/openai/realtime/transcription_sessions"),
+        ("https://gw.example.com/azure/v1", "https://gw.example.com/azure/openai/v1/realtime/transcription_sessions"),
+        ("https://my.openai.azure.com/openai", "https://my.openai.azure.com/openai/v1/realtime/transcription_sessions"),
+        ("https://my.openai.azure.com/openai/v1", "https://my.openai.azure.com/openai/v1/realtime/transcription_sessions"),
     ),
 )
-async def test_azure_transcription_session_strips_only_a_trailing_openai_path(api_base: str, url: str) -> None:
+async def test_azure_transcription_session_targets_the_ga_v1_surface(api_base: str, url: str) -> None:
     azure: Final = _AzureThatRecordsTheRequest()
     await litellm.acreate_realtime_transcription_session(
         model="azure/gpt-realtime-whisper-deployment",
@@ -81,7 +81,7 @@ async def test_azure_transcription_session_strips_only_a_trailing_openai_path(ap
         client=azure.client(),
     )
     (request,) = azure.requests
-    assert str(request.url) == f"{url}?api-version={_DATED_PREVIEW_API_VERSION}"
+    assert str(request.url) == url
 
 
 @pytest.mark.asyncio

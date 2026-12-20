@@ -640,6 +640,59 @@ async def test_transcription_sessions_rejects_disallowed_resolved_model(
 
 
 @pytest.mark.asyncio
+async def test_transcription_sessions_routes_on_session_nested_model(proxy_app):
+    proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="test-user",
+        models=["gpt-4o-realtime-preview"],
+    )
+    try:
+        client = TestClient(proxy_app, raise_server_exceptions=False)
+        with (
+            patch("litellm.proxy.proxy_server.route_request") as mock_route_request,
+            patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_logging,
+        ):
+            mock_logging.post_call_failure_hook = AsyncMock()
+            response = client.post(
+                "/v1/realtime/transcription_sessions",
+                headers={"Authorization": "Bearer <redacted>"},
+                json={
+                    "session": {
+                        "type": "transcription",
+                        "audio": {"input": {"transcription": {"model": "gpt-live-transcribe"}}},
+                    }
+                },
+            )
+        assert response.status_code == 403
+        assert "gpt-live-transcribe" in response.text
+        mock_route_request.assert_not_called()
+    finally:
+        proxy_app.dependency_overrides.pop(user_api_key_auth, None)
+
+
+@pytest.mark.asyncio
+async def test_transcription_sessions_without_a_model_answers_400(proxy_app):
+    proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="test-user")
+    try:
+        client = TestClient(proxy_app, raise_server_exceptions=False)
+        with (
+            patch("litellm.proxy.proxy_server.route_request") as mock_route_request,
+            patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_logging,
+        ):
+            mock_logging.post_call_failure_hook = AsyncMock()
+            response = client.post(
+                "/v1/realtime/transcription_sessions",
+                headers={"Authorization": "Bearer <redacted>"},
+                json={"session": {"type": "transcription"}},
+            )
+        assert response.status_code == 400
+        assert "model is required" in response.text
+        assert "gpt-realtime-whisper" not in response.text
+        mock_route_request.assert_not_called()
+    finally:
+        proxy_app.dependency_overrides.pop(user_api_key_auth, None)
+
+
+@pytest.mark.asyncio
 async def test_transcription_sessions_rejects_disallowed_team_model_scope(
     proxy_app,
 ):
