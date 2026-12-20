@@ -6962,19 +6962,16 @@ def test_translate_system_message_keeps_billing_header_for_first_party_anthropic
     assert "You are Claude Code, Anthropic's official CLI for Claude." in texts
 
 
-def test_translate_system_message_strips_billing_header_for_bedrock():
+def test_translate_system_message_keeps_billing_header_for_claude_platform_on_aws():
     from litellm.llms.bedrock.claude_platform.transformation import (
         BedrockClaudePlatformConfig,
     )
 
-    config = BedrockClaudePlatformConfig()
-    assert config.should_strip_billing_metadata() is True
+    result = BedrockClaudePlatformConfig().translate_system_message(
+        messages=_system_with_billing_header("real system prompt")
+    )
 
-    result = config.translate_system_message(messages=_system_with_billing_header("real system prompt"))
-
-    texts = [block["text"] for block in result]
-    assert all(not t.startswith("x-anthropic-billing-header:") for t in texts)
-    assert "real system prompt" in texts
+    assert result == [BILLING_HEADER_BLOCK, {"type": "text", "text": "real system prompt"}]
 
 
 def test_anthropic_messages_request_keeps_billing_header_for_first_party():
@@ -7082,7 +7079,7 @@ def test_translate_system_message_keeps_billing_header_first_for_bedrock_invoke(
         (
             "litellm.llms.bedrock.claude_platform.transformation",
             "BedrockClaudePlatformConfig",
-            True,
+            False,
         ),
         (
             "litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation",
