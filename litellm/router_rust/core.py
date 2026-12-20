@@ -4395,8 +4395,34 @@ _OCR_HANDLERS: Final = frozenset(("aocr", "ocr"))
 
 
 def _may_serve_ocr(deployment: Mapping[str, object]) -> bool:
-    mode: Final = (as_str_mapping(deployment.get("model_info")) or {}).get("mode")
-    return not isinstance(mode, str) or not mode.strip() or mode == "ocr"
+    mode: Final = _deployment_mode(deployment)
+    return mode is None or mode == "ocr"
+
+
+def _deployment_mode(deployment: Mapping[str, object]) -> str | None:
+    model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
+    litellm_params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    provider: Final = litellm_params.get("custom_llm_provider")
+    return _known_mode(model_info.get("mode")) or next(
+        (
+            mode
+            for model in (model_info.get("base_model"), litellm_params.get("model"))
+            if isinstance(model, str)
+            and (mode := _known_mode(_catalog_mode(model, provider if isinstance(provider, str) else None)))
+        ),
+        None,
+    )
+
+
+def _known_mode(mode: object) -> str | None:
+    return mode if isinstance(mode, str) and mode.strip() else None
+
+
+def _catalog_mode(model: str, custom_llm_provider: str | None) -> object:
+    from litellm.utils import ModelInfoLookupMiss, lookup_catalog_model_info
+
+    info: Final = lookup_catalog_model_info(model, custom_llm_provider)
+    return None if isinstance(info, ModelInfoLookupMiss) else info.get("mode")
 
 
 def _no_deployment_serves_ocr(deployments: Sequence[Mapping[str, object]] | None) -> bool:
@@ -6234,8 +6260,9 @@ class _Driver:
             return self._pick_raised(error, logged=False)
 
     async def allow_fallback(self, target: str) -> object:
-        """`_is_fallback_target_authorized`, an OCR call's skip of a group whose every deployment is
-        configured for another mode, then `_is_fallback_target_within_budget`. A check that raises
+        """`_is_fallback_target_authorized`, an OCR call's skip of a group whose every deployment's
+        ``model_info.mode``, else its model's cost map mode, is another mode, then
+        `_is_fallback_target_within_budget`. A check that raises
         ends the chain outside any hop's ``try``, as a chain's own failure: the level raises what it
         would have (``async_function_with_fallbacks_common_utils`` catches it), and its note or an
         order path reads the error as the next level's."""
@@ -6255,7 +6282,7 @@ class _Driver:
                 self._walk.targets().record_skip(target, FallbackSkipReason.NOT_AUTHORIZED)
                 return False
             if self._plan.handler in _OCR_HANDLERS and _no_deployment_serves_ocr(
-                self._core.registry().deployments(target, source="named")
+                self._core.registry().deployments(target, source="group")
             ):
                 self._walk.targets().record_skip(target, FallbackSkipReason.MODE_INCOMPATIBLE)
                 return False

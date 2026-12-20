@@ -675,7 +675,7 @@ def test_format_fallback_outcome_names_every_group_skipped_for_its_configured_mo
 
     assert message.endswith(
         "Fallback to reachable also failed: boom "
-        "Fallback to chat-one, chat-two was skipped because their configured mode cannot serve this call."
+        "Fallback to chat-one, chat-two was skipped because they cannot serve this call type."
     )
 
 

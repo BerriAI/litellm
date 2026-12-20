@@ -274,6 +274,76 @@ async def test_an_ocr_fallback_still_tries_a_group_listing_a_chat_deployment_bef
     assert host.deployments_called() in (["ocr", "mixed-chat"], ["ocr", "mixed-ocr"])
 
 
+def _cost_map_chat_model() -> str:
+    return next(
+        name
+        for name in sorted(litellm.open_ai_chat_completion_models)
+        if litellm.model_cost.get(name, {}).get("mode") == "chat"
+    )
+
+
+async def test_an_ocr_fallback_skips_a_group_with_no_mode_whose_model_the_cost_map_lists_for_chat(
+    make_core: MakeCore, host: EndpointHost
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            *_ocr_model_list(),
+            deployment("priced-chat-fallback", "priced-chat", model=f"openai/{_cost_map_chat_model()}"),
+        ],
+        fallbacks=[{"document-ocr": ["priced-chat-fallback", "ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "ocr2"]
+
+
+async def test_an_ocr_fallback_still_tries_a_group_whose_mode_is_blank(make_core: MakeCore, host: EndpointHost):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), deployment("blank-fallback", "blank", model_info={"mode": " "})],
+        fallbacks=[{"document-ocr": ["blank-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "blank"]
+
+
+async def test_an_ocr_fallback_skips_an_alias_of_a_chat_group(make_core: MakeCore, host: EndpointHost):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=_ocr_model_list(),
+        model_group_alias={"chat-alias": "chat-fallback"},
+        fallbacks=[{"document-ocr": ["chat-alias", "ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "ocr2"]
+
+
+async def test_an_ocr_fallback_through_a_wildcard_route_is_checked_by_the_requested_model(
+    make_core: MakeCore, host: EndpointHost
+):
+    chat_model: Final = f"openai/{_cost_map_chat_model()}"
+    _fails(host, "ocr")
+    host.answer(chat_model, litellm.InternalServerError(message="boom", llm_provider="openai", model=chat_model))
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), deployment("openai/*", "wildcard", model="openai/*")],
+        fallbacks=[{"document-ocr": [chat_model, "openai/unknown-ocr"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "wildcard"]
+
+
 async def test_an_ocr_call_with_no_ocr_capable_fallback_says_why_the_fallback_was_skipped(
     make_core: MakeCore, host: EndpointHost
 ):
@@ -291,7 +361,7 @@ async def test_an_ocr_call_with_no_ocr_capable_fallback_says_why_the_fallback_wa
     assert host.deployments_called() == ["ocr"]
     assert str(raised.value).endswith(
         "LiteLLM: model group 'document-ocr' failed with the error above. "
-        "Fallback to chat-fallback was skipped because its configured mode cannot serve this call."
+        "Fallback to chat-fallback was skipped because it cannot serve this call type."
     )
 
 

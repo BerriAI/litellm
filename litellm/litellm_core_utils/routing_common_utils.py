@@ -335,7 +335,7 @@ def format_fallback_outcome_message(
     mode_incompatible_sentence: Final = (
         (
             f"Fallback to {mode_incompatible_text} was skipped because "
-            f"{'its' if len(mode_incompatible_targets) == 1 else 'their'} configured mode cannot serve this call.",
+            f"{'it' if len(mode_incompatible_targets) == 1 else 'they'} cannot serve this call type.",
         )
         if mode_incompatible_targets
         else ()
