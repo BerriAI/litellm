@@ -3749,3 +3749,34 @@ def test_completed_response_keeps_the_streamed_message_alongside_generated_image
     assert output[delta.output_index].id == delta.item_id
     assert output[delta.output_index].content[0].text == delta.delta == "Here you go."
     assert [image.result for image in output[1:]] == ["YXBwbGU=", "cGVhcg=="]
+
+
+@pytest.mark.usefixtures("_databricks_httpx_transport")
+def test_non_streamed_response_keeps_the_message_alongside_generated_images(respx_mock: respx.MockRouter) -> None:
+    said: Final = {"type": "text", "text": "Here you go."}
+    completion: Final = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "databricks-gemini-3-1-flash-image",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": [said, _generated_image_block("YXBwbGU=")]},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+    }
+    respx_mock.post(DATABRICKS_CHAT_COMPLETIONS_URL).respond(json=completion)
+
+    response: Final = litellm.responses(
+        model="databricks/databricks-gemini-3-1-flash-image",
+        input="Draw an apple.",
+        api_base=DATABRICKS_API_BASE,
+        api_key=DATABRICKS_API_KEY,
+    )
+
+    texts: Final = [part.text for item in response.output if item.type == "message" for part in item.content]
+    images: Final = [item.result for item in response.output if item.type == "image_generation_call"]
+    assert (texts, images) == (["Here you go."], ["YXBwbGU="])

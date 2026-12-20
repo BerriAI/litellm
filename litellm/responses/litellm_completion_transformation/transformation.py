@@ -4178,11 +4178,7 @@ class LiteLLMCompletionResponsesConfig:
             LiteLLMCompletionResponsesConfig._unclaimed_web_search_calls(chat_completion_response, choices)
         )
         responses_output.extend(
-            LiteLLMCompletionResponsesConfig._extract_message_output_items(
-                chat_completion_response,
-                choices,
-                stream=responses_api_request is not None and responses_api_request.get("stream") is True,
-            )
+            LiteLLMCompletionResponsesConfig._extract_message_output_items(chat_completion_response, choices)
         )
         responses_output.extend(
             LiteLLMCompletionResponsesConfig.transform_chat_completion_tools_to_responses_tools(
@@ -4413,8 +4409,6 @@ class LiteLLMCompletionResponsesConfig:
     def _extract_message_output_items(
         chat_completion_response: ModelResponse,
         choices: list[Choices],
-        *,
-        stream: bool = False,
     ) -> list[GenericResponseOutputItem | OutputImageGenerationCall]:
         message_output_items: Final[list[GenericResponseOutputItem | OutputImageGenerationCall]] = []
         for choice in choices:
@@ -4423,7 +4417,7 @@ class LiteLLMCompletionResponsesConfig:
                     choice=choice,
                 )
                 message_output_items.extend(image_generation_items)
-                if not stream or not choice.message.content:
+                if not choice.message.content:
                     continue
                 if (get_hidden_params(chat_completion_response) or {}).get("custom_llm_provider") != "databricks":
                     continue
