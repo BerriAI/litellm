@@ -43,6 +43,10 @@ from litellm.proxy.a2a.version_convert import (
     normalize_request_params,
     normalize_stream_event,
 )
+from litellm.proxy.agent_endpoints.a2a_jwt_signer import (
+    resolve_a2a_jwt_injection,
+    validate_a2a_jwt_header_conflicts,
+)
 from litellm.proxy.agent_endpoints.databricks_oauth import (
     AgentBackendAuth,
     has_databricks_oauth,
@@ -266,9 +270,11 @@ def _forwarding_headers(
     request_data: Mapping[str, object],
     agent_extra_headers: Mapping[str, str] | None,
     backend_auth_header: Mapping[str, str] | None,
+    extra_signed_headers: Mapping[str, str] | None = None,
 ) -> dict[str, str] | None:
     backend_auth: Final = tuple(backend_auth_header.items()) if backend_auth_header else ()
-    minted_names: Final = frozenset(name.lower() for name, _ in backend_auth)
+    signed_headers: Final = tuple(extra_signed_headers.items()) if extra_signed_headers else ()
+    minted_names: Final = frozenset(name.lower() for name, _ in (*backend_auth, *signed_headers))
     passthrough: Final = tuple(
         (name, value)
         for name, value in (agent_extra_headers.items() if agent_extra_headers else ())
@@ -276,7 +282,7 @@ def _forwarding_headers(
     )
     trace_id: Final = request_data.get("litellm_trace_id")
     trace: Final = (("X-LiteLLM-Trace-Id", str(trace_id)),) if trace_id else ()
-    merged: Final = dict((*passthrough, *caller_identity.items(), *trace, *backend_auth))
+    merged: Final = dict((*passthrough, *caller_identity.items(), *trace, *backend_auth, *signed_headers))
     return merged or None
 
 
@@ -1053,16 +1059,60 @@ async def invoke_agent_a2a(
                     if header_name:
                         dynamic_headers[header_name] = val
 
+        try:
+            jwt_injection: Final = await resolve_a2a_jwt_injection(
+                agent=agent,
+                user_api_key_dict=user_api_key_auth_for_call,
+                raw_headers=raw_headers,
+                static_headers=static_headers,
+                lookup_agent=_get_agent,
+            )
+        except HTTPException as jwt_rejection:
+            await _log_agent_rejection(
+                proxy_logging_obj=proxy_logging_obj,
+                user_api_key_dict=user_api_key_auth_for_call,
+                request_id=request_id,
+                method=method,
+                rejection=jwt_rejection,
+                target_agent_id=agent.agent_id,
+                model=f"a2a_agent/{agent_name}",
+            )
+            raise
+
+        if jwt_injection is not None:
+            for existing_key in [key for key in dynamic_headers if key.lower() in jwt_injection.strip_dynamic_headers]:
+                dynamic_headers.pop(existing_key, None)
+
         merged_agent_headers: Final = merge_agent_headers(
             dynamic_headers=dynamic_headers or None,
             static_headers=static_headers or None,
         )
         backend_auth: Final = await _resolve_backend_auth(litellm_params, custom_llm_provider, merged_agent_headers)
+        if jwt_injection is not None:
+            try:
+                validate_a2a_jwt_header_conflicts(
+                    target_header=jwt_injection.target_header,
+                    existing_headers=backend_auth.header,
+                    source_label="backend auth",
+                )
+            except HTTPException as conflict_rejection:
+                await _log_agent_rejection(
+                    proxy_logging_obj=proxy_logging_obj,
+                    user_api_key_dict=user_api_key_auth_for_call,
+                    request_id=request_id,
+                    method=method,
+                    rejection=conflict_rejection,
+                    target_agent_id=agent.agent_id,
+                    model=f"a2a_agent/{agent_name}",
+                )
+                raise
+
         agent_extra_headers: Final = _forwarding_headers(
             caller_identity=caller_identity,
             request_data=data,
             agent_extra_headers=merged_agent_headers,
             backend_auth_header=backend_auth.header,
+            extra_signed_headers=jwt_injection.headers if jwt_injection is not None else None,
         )
         from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import bind_caller_token
 

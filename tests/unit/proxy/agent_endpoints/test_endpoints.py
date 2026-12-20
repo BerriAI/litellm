@@ -1930,3 +1930,184 @@ def test_okta_registration_exercises_real_jwt_issuer_opt_in_without_stubbing(mon
     assert not_opted_resp.status_code == 400, not_opted_resp.text
     assert "agent_identity_provider: okta first" in not_opted_resp.text
     database.db.litellm_agentstable.create.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("end_user_jwt", "static_headers", "expected_substring"),
+    [
+        pytest.param(
+            {"header_name": "x-jwt\r\nX-Injected: 1"},
+            None,
+            "Invalid HTTP header name",
+            id="crlf-header",
+        ),
+        pytest.param(
+            {"header_name": "X-LiteLLM-User-Id"},
+            None,
+            "x-litellm-",
+            id="reserved-litellm-header",
+        ),
+        pytest.param(
+            {"ttl_seconds": 0},
+            None,
+            "ttl_seconds",
+            id="non-positive-ttl",
+        ),
+        pytest.param(
+            {"unknown_option": True},
+            None,
+            "unknown_option",
+            id="extra-field-forbidden",
+        ),
+        pytest.param(
+            {"header_name": "X-Internal-Api-Key"},
+            {"x-internal-api-key": "configured-secret"},
+            "conflicts with configured static_headers",
+            id="static-headers-collision",
+        ),
+    ],
+)
+def test_admin_create_and_update_agent_reject_invalid_end_user_jwt_or_static_header_collision(
+    monkeypatch: pytest.MonkeyPatch,
+    end_user_jwt: Mapping[str, object],
+    static_headers: Mapping[str, str] | None,
+    expected_substring: str,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    admin_app: Final = _make_app_with_role(LitellmUserRoles.PROXY_ADMIN)
+    mock_registry: Final = MagicMock()
+    mock_registry.get_agent_by_name = MagicMock(return_value=None)
+    mock_registry.add_agent_to_db = AsyncMock()
+    mock_registry.update_agent_in_db = AsyncMock()
+    monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", mock_registry)
+
+    existing_row: Final = MagicMock()
+    existing_row.model_dump.return_value = _sample_agent_response().model_dump()
+    database: Final = MagicMock()
+    database.db.litellm_agentstable.find_unique = AsyncMock(return_value=existing_row)
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+
+    payload: Final = {
+        **_sample_agent_config(),
+        "litellm_params": {"end_user_jwt": dict(end_user_jwt)},
+        **({"static_headers": dict(static_headers)} if static_headers is not None else {}),
+    }
+
+    create_resp: Final = admin_app.post("/v1/agents", json=payload, headers={"Authorization": "Bearer k"})
+    assert create_resp.status_code == 400, create_resp.text
+    assert expected_substring in create_resp.text
+    mock_registry.add_agent_to_db.assert_not_awaited()
+
+    update_resp: Final = admin_app.put("/v1/agents/agent-123", json=payload, headers={"Authorization": "Bearer k"})
+    assert update_resp.status_code == 400, update_resp.text
+    assert expected_substring in update_resp.text
+    mock_registry.update_agent_in_db.assert_not_awaited()
+
+
+def test_non_admin_get_agents_strips_end_user_jwt_from_litellm_params(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.agent_endpoints import agent_registry as ar_mod
+
+    viewer_app: Final = _make_app_with_role(LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+    admin_app: Final = _make_app_with_role(LitellmUserRoles.PROXY_ADMIN)
+    stored_agent: Final = AgentResponse(
+        agent_id="agent-jwt-1",
+        agent_name="loans_agent",
+        agent_card_params=_sample_agent_card_params(),
+        litellm_params={
+            "model": "openai/gpt-4.1",
+            "end_user_jwt": {"enabled": True, "audience": "api://loans"},
+        },
+    )
+    mock_registry: Final = MagicMock()
+    mock_registry.get_agent_list = MagicMock(return_value=[stored_agent])
+    mock_registry.ids_for_agent = MagicMock(return_value=frozenset({"agent-jwt-1"}))
+    monkeypatch.setattr(ar_mod, "global_agent_registry", mock_registry)
+    monkeypatch.setattr(
+        "litellm.proxy.agent_endpoints.auth.agent_permission_handler.AgentRequestHandler.resolve_agent_access",
+        AsyncMock(return_value=RestrictedAgentAccess(frozenset({"agent-jwt-1"}))),
+    )
+    database: Final = MagicMock()
+    database.db.litellm_agentstable.find_many = AsyncMock(return_value=[])
+    database.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+
+    viewer_resp: Final = viewer_app.get("/v1/agents", headers={"Authorization": "Bearer k"})
+    assert viewer_resp.status_code == 200, viewer_resp.text
+    viewer_params: Final = viewer_resp.json()[0]["litellm_params"]
+    assert "end_user_jwt" not in viewer_params
+    assert viewer_params["model"] == "openai/gpt-4.1"
+
+    admin_resp: Final = admin_app.get("/v1/agents", headers={"Authorization": "Bearer k"})
+    assert admin_resp.status_code == 200, admin_resp.text
+    admin_params: Final = admin_resp.json()[0]["litellm_params"]
+    assert admin_params["end_user_jwt"] == {"enabled": True, "audience": "api://loans"}
+
+
+def test_admin_create_update_and_patch_reject_end_user_jwt_on_custom_llm_provider_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    admin_app: Final = _make_app_with_role(LitellmUserRoles.PROXY_ADMIN)
+    mock_registry: Final = MagicMock()
+    mock_registry.get_agent_by_name = MagicMock(return_value=None)
+    mock_registry.add_agent_to_db = AsyncMock()
+    mock_registry.update_agent_in_db = AsyncMock()
+    mock_registry.patch_agent_in_db = AsyncMock()
+    monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", mock_registry)
+
+    existing_agent: Final = _sample_agent_response().model_copy(
+        update={"litellm_params": {"custom_llm_provider": "langgraph"}}
+    )
+    existing_row: Final = MagicMock()
+    existing_row.model_dump.return_value = existing_agent.model_dump()
+    database: Final = MagicMock()
+    database.db.litellm_agentstable.find_unique = AsyncMock(return_value=existing_row)
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+
+    headers: Final = {"Authorization": "Bearer k"}
+    payload: Final = {
+        **_sample_agent_config(),
+        "litellm_params": {"custom_llm_provider": "langgraph", "end_user_jwt": {"enabled": True}},
+    }
+
+    create_resp: Final = admin_app.post("/v1/agents", json=payload, headers=headers)
+    assert create_resp.status_code == 400, create_resp.text
+    assert "custom_llm_provider" in create_resp.text
+    mock_registry.add_agent_to_db.assert_not_awaited()
+
+    update_resp: Final = admin_app.put("/v1/agents/agent-123", json=payload, headers=headers)
+    assert update_resp.status_code == 400, update_resp.text
+    assert "custom_llm_provider" in update_resp.text
+    mock_registry.update_agent_in_db.assert_not_awaited()
+
+    patch_resp: Final = admin_app.patch(
+        "/v1/agents/agent-123",
+        json={"litellm_params": {"end_user_jwt": {"enabled": True}}},
+        headers=headers,
+    )
+    assert patch_resp.status_code == 400, patch_resp.text
+    assert "custom_llm_provider" in patch_resp.text
+    mock_registry.patch_agent_in_db.assert_not_awaited()
+
+
+def test_admin_create_allows_disabled_end_user_jwt_on_custom_llm_provider_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admin_app: Final = _make_app_with_role(LitellmUserRoles.PROXY_ADMIN)
+    mock_registry: Final = MagicMock()
+    mock_registry.get_agent_by_name = MagicMock(return_value=None)
+    mock_registry.add_agent_to_db = AsyncMock(return_value=_sample_agent_response())
+    monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", mock_registry)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+
+    payload: Final = {
+        **_sample_agent_config(),
+        "litellm_params": {"custom_llm_provider": "langgraph", "end_user_jwt": {"enabled": False}},
+    }
+    resp: Final = admin_app.post("/v1/agents", json=payload, headers={"Authorization": "Bearer k"})
+
+    assert resp.status_code == 200, resp.text
+    mock_registry.add_agent_to_db.assert_awaited_once()

@@ -1,13 +1,85 @@
-"""MCP JWT Signer guardrail — built-in LiteLLM guardrail for zero trust MCP auth."""
+"""MCP JWT Signer guardrail for zero trust MCP and A2A authentication."""
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
-from litellm.types.guardrails import SupportedGuardrailIntegrations
+from pydantic import TypeAdapter, ValidationError
 
-from .mcp_jwt_signer import MCPJWTSigner, get_mcp_jwt_signer
+from litellm.proxy.guardrails.guardrail_initializers import configured_event_hooks
+from litellm.types.guardrails import GuardrailEventHooks, SupportedGuardrailIntegrations
+
+from .mcp_jwt_signer import (
+    A2ASignedResult,
+    MCPJWTSigner,
+    get_active_mcp_jwt_signers,
+    get_all_mcp_jwt_jwks,
+    get_all_mcp_jwt_signing_algorithms,
+    get_mcp_jwt_signer,
+    validate_jwt_header_name,
+)
 
 if TYPE_CHECKING:
     from litellm.types.guardrails import Guardrail, LitellmParams
+
+_SUPPORTED_MODES: Final = frozenset(
+    {
+        GuardrailEventHooks.pre_mcp_call.value,
+        GuardrailEventHooks.pre_a2a_call.value,
+    }
+)
+_STR_LIST_ADAPTER: Final = TypeAdapter(tuple[str, ...])
+_CLAIM_MAP_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+
+
+def _get_raw_param(litellm_params: "LitellmParams", optional_params: object, key: str) -> object:
+    if optional_params is not None:
+        nested_value: Final[object] = getattr(optional_params, key, None)
+        if nested_value is not None:
+            return nested_value
+    return getattr(litellm_params, key, None)
+
+
+def _get_optional_str(litellm_params: "LitellmParams", optional_params: object, key: str) -> str | None:
+    value: Final = _get_raw_param(litellm_params, optional_params, key)
+    return value if isinstance(value, str) else None
+
+
+def _get_optional_int(litellm_params: "LitellmParams", optional_params: object, key: str) -> int | None:
+    value: Final = _get_raw_param(litellm_params, optional_params, key)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip():
+        return int(value)
+    return None
+
+
+def _get_optional_bool(litellm_params: "LitellmParams", optional_params: object, key: str) -> bool:
+    value: Final = _get_raw_param(litellm_params, optional_params, key)
+    return value if isinstance(value, bool) else False
+
+
+def _get_optional_str_list(
+    litellm_params: "LitellmParams", optional_params: object, key: str
+) -> list[str] | None:  # mutable-ok: MCPJWTSigner.__init__ accepts list[str] | None for existing params
+    value: Final = _get_raw_param(litellm_params, optional_params, key)
+    if value is None:
+        return None
+    try:
+        return list(_STR_LIST_ADAPTER.validate_python(value))
+    except ValidationError:
+        return None
+
+
+def _get_optional_claim_map(
+    litellm_params: "LitellmParams", optional_params: object, key: str
+) -> Mapping[str, object] | None:
+    value: Final = _get_raw_param(litellm_params, optional_params, key)
+    if value is None:
+        return None
+    try:
+        return _CLAIM_MAP_ADAPTER.validate_python(value)
+    except ValidationError:
+        return None
 
 
 def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail") -> MCPJWTSigner:
@@ -18,50 +90,45 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
         raise ValueError("MCPJWTSigner guardrail requires a guardrail_name")
 
     mode: Final = litellm_params.mode
-    if mode != "pre_mcp_call":
+    hooks: Final = configured_event_hooks(mode)
+    if not hooks or any(hook not in _SUPPORTED_MODES for hook in hooks):
         raise ValueError(
-            f"MCPJWTSigner guardrail '{guardrail_name}' has mode='{mode}' but must use "
-            "mode='pre_mcp_call'. JWT injection only fires for MCP tool calls."
+            f"MCPJWTSigner guardrail '{guardrail_name}' has mode={mode!r} but must use "
+            "a non-empty subset of {'pre_mcp_call', 'pre_a2a_call'}."
         )
 
     optional_params: Final[object] = getattr(litellm_params, "optional_params", None)
-
-    def _get(key: str):
-        if optional_params is not None:
-            v: Final = getattr(optional_params, key, None)
-            if v is not None:
-                return v
-        return getattr(litellm_params, key, None)
+    event_hooks: Final[list[GuardrailEventHooks]] = [  # mutable-ok: CustomGuardrail expects list[GuardrailEventHooks]
+        GuardrailEventHooks(hook) for hook in hooks
+    ]
+    resolved_event_hook: Final = (
+        GuardrailEventHooks(mode) if isinstance(mode, str) else event_hooks if isinstance(mode, list) else mode
+    )
 
     signer: Final = MCPJWTSigner(
         guardrail_name=guardrail_name,
-        event_hook=litellm_params.mode,
-        default_on=litellm_params.default_on,
-        # Core signing
-        issuer=_get("issuer"),
-        audience=_get("audience"),
-        ttl_seconds=_get("ttl_seconds"),
-        # FR-5: verify + re-sign
-        access_token_discovery_uri=_get("access_token_discovery_uri"),
-        token_introspection_endpoint=_get("token_introspection_endpoint"),
-        verify_issuer=_get("verify_issuer"),
-        verify_audience=_get("verify_audience"),
-        # FR-12: end-user identity mapping
-        end_user_claim_sources=_get("end_user_claim_sources"),
-        # FR-13: claim operations
-        add_claims=_get("add_claims"),
-        set_claims=_get("set_claims"),
-        remove_claims=_get("remove_claims"),
-        # FR-14: two-token model
-        channel_token_audience=_get("channel_token_audience"),
-        channel_token_ttl=_get("channel_token_ttl"),
-        # FR-15: incoming claim validation
-        required_claims=_get("required_claims"),
-        optional_claims=_get("optional_claims"),
-        # FR-9: debug headers
-        debug_headers=_get("debug_headers") or False,
-        # FR-10: configurable scopes
-        allowed_scopes=_get("allowed_scopes"),
+        event_hook=resolved_event_hook,
+        default_on=bool(litellm_params.default_on),
+        issuer=_get_optional_str(litellm_params, optional_params, "issuer"),
+        audience=_get_optional_str(litellm_params, optional_params, "audience"),
+        ttl_seconds=_get_optional_int(litellm_params, optional_params, "ttl_seconds"),
+        access_token_discovery_uri=_get_optional_str(litellm_params, optional_params, "access_token_discovery_uri"),
+        token_introspection_endpoint=_get_optional_str(litellm_params, optional_params, "token_introspection_endpoint"),
+        verify_issuer=_get_optional_str(litellm_params, optional_params, "verify_issuer"),
+        verify_audience=_get_optional_str(litellm_params, optional_params, "verify_audience"),
+        end_user_claim_sources=_get_optional_str_list(litellm_params, optional_params, "end_user_claim_sources"),
+        add_claims=_get_optional_claim_map(litellm_params, optional_params, "add_claims"),
+        set_claims=_get_optional_claim_map(litellm_params, optional_params, "set_claims"),
+        remove_claims=_get_optional_str_list(litellm_params, optional_params, "remove_claims"),
+        channel_token_audience=_get_optional_str(litellm_params, optional_params, "channel_token_audience"),
+        channel_token_ttl=_get_optional_int(litellm_params, optional_params, "channel_token_ttl"),
+        required_claims=_get_optional_str_list(litellm_params, optional_params, "required_claims"),
+        optional_claims=_get_optional_str_list(litellm_params, optional_params, "optional_claims"),
+        debug_headers=_get_optional_bool(litellm_params, optional_params, "debug_headers"),
+        allowed_scopes=_get_optional_str_list(litellm_params, optional_params, "allowed_scopes"),
+        a2a_target_header=_get_optional_str(litellm_params, optional_params, "a2a_target_header"),
+        end_user_token_header=_get_optional_str(litellm_params, optional_params, "end_user_token_header"),
+        max_act_chain_depth=_get_optional_int(litellm_params, optional_params, "max_act_chain_depth"),
         timeout=litellm_params.timeout,
     )
     litellm.logging_callback_manager.add_litellm_callback(signer)
@@ -77,7 +144,12 @@ guardrail_class_registry: Final = {
 }
 
 __all__ = [
+    "A2ASignedResult",
     "MCPJWTSigner",
+    "get_active_mcp_jwt_signers",
+    "get_all_mcp_jwt_jwks",
+    "get_all_mcp_jwt_signing_algorithms",
     "get_mcp_jwt_signer",
     "initialize_guardrail",
+    "validate_jwt_header_name",
 ]

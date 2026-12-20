@@ -21,6 +21,9 @@ from litellm.constants import A2A_CHAT_COMPLETION_BRIDGE_PROVIDERS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, callable_of, require_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.agent_endpoints.a2a_jwt_signer import (
+    is_a2a_jwt_signing_active_for_agent,
+)
 from litellm.proxy.agent_endpoints.databricks_oauth import (
     resolve_databricks_backend_auth,
 )
@@ -184,6 +187,19 @@ async def route_a2a_agent_request(
                 status_code=403,
                 detail=f"Agent '{agent_name}' is not allowed for your key/team. Contact proxy admin for access.",
             )
+
+    if await is_a2a_jwt_signing_active_for_agent(
+        agent=agent,
+        user_api_key_dict=user_api_key_dict,
+        request_data=data,
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Agent '{agent_name}' requires gateway-signed end-user JWT verification "
+                f"and must be invoked via '/a2a/{agent_name}' rather than chat completions."
+            ),
+        )
 
     litellm_params: Final = agent.litellm_params or {}
 
