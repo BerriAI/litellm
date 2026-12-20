@@ -217,11 +217,8 @@ class MemoryStore:
 
     @property
     def _caller(self) -> tuple[str | bool | None, ...]:
-        # A shared agent remembers across users of one team. Without a team, keep each user's runs separate.
-        context: Final = ("team", self.team_id) if self.team_id else ("user", self.user_id)
-        space: Final = (
-            hashlib.sha256(json.dumps((self.agent_id, *context)).encode()).hexdigest() if self.agent_id else None
-        )
+        # User and team grants determine access. All authorized callers share the agent's space.
+        space: Final = hashlib.sha256(json.dumps(self.agent_id).encode()).hexdigest() if self.agent_id else None
         return self.user_id, self.agent_id, self.team_id, space, self.config_agent
 
     async def spaces(self) -> tuple[MemorySpace, ...]:

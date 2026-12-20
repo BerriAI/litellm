@@ -164,7 +164,7 @@ def _agent(gateway: Gateway, scenario: Scenario, **fields: JsonValue) -> str:
     return identity
 
 
-def test_agent_memory_is_shared_only_within_the_same_team_and_agent(
+def test_agent_memory_is_shared_across_authorized_users_and_teams(
     signed_gateway: tuple[Gateway, rsa.RSAPrivateKey],
 ) -> None:
     gateway, private = signed_gateway
@@ -176,16 +176,17 @@ def test_agent_memory_is_shared_only_within_the_same_team_and_agent(
         sales: Final = scenario.team(object_permission={"agents": [release]})
         author: Final = scenario.member(engineering)
         peer: Final = scenario.member(engineering)
-        gateway.post("/team/member_add", {"team_id": sales, "member": {"role": "user", "user_id": author}})
+        direct: Final = scenario.user(user_role="internal_user", object_permission={"agents": [release]})
+        outsider: Final = scenario.user(user_role="internal_user")
 
-        def token(user: str, agent: str, team: str) -> str:
+        def token(user: str, agent: str, team: str | None = None) -> str:
             return jwt.encode(
                 {
                     "iss": _USER_ISSUER,
                     "aud": _AUDIENCE,
                     "sub": user,
                     "agent": agent,
-                    "team": team,
+                    **({"team": team} if team else {}),
                     "exp": int(time.time()) + 300,
                 },
                 private,
@@ -202,7 +203,8 @@ def test_agent_memory_is_shared_only_within_the_same_team_and_agent(
         writer: Final = token(author, release, engineering)
         reader: Final = token(peer, release, engineering)
         sibling: Final = token(author, support, engineering)
-        other_team: Final = token(author, release, sales)
+        other_team: Final = token(scenario.member(sales), release, sales)
+        teamless: Final = token(direct, release)
         gateway.post("/v1/memory", {"content": "Personal release notes"}, key=human)
         saved: Final = gateway.post("/v1/memory", {"content": "Release checklist"}, key=writer)
         assert saved["scope"] == "agent"
@@ -215,19 +217,22 @@ def test_agent_memory_is_shared_only_within_the_same_team_and_agent(
         note: Final = gateway.post("/v1/memory", {"content": "Release FAQ"}, key=sibling)
         assert note["scope"] == "agent"
         assert read(sibling) == {"Friday release", "Release FAQ"}
-        assert read(other_team) == set()
+        assert read(other_team) == {"Release checklist"}
+        assert read(teamless) == {"Release checklist"}
+        assert gateway.request("GET", path, key=token(outsider, release)).status_code in (401, 403, 404)
         assert read(human) == {"Personal release notes", "Friday release"}
         assert (
             gateway.request("POST", "/v1/memory", {"content": "Mine", "scope": "personal"}, key=writer).status_code
             == 403
         )
         forged: Final = {"content": "Mine", "scope": "agent", "scope_id": saved["scope_id"]}
-        for caller in (human, sibling, other_team):
+        for caller in (human, sibling):
             assert gateway.request("POST", "/v1/memory", forged, key=caller).status_code == 403
             assert gateway.request("GET", path, key=caller).status_code in (403, 404)
             assert gateway.request("PUT", path, {"content": "Changed"}, key=caller).status_code == 404
             assert gateway.request("DELETE", path, key=caller).status_code in (403, 404)
-        assert tools.call("update_knowledge", {**_TARGET, "id": saved["memory_id"], "content": "Release steps"}).ok
+        editor: Final = McpCaller(gateway, other_team, "mcp")
+        assert editor.call("update_knowledge", {**_TARGET, "id": saved["memory_id"], "content": "Release steps"}).ok
         assert read(writer) == {"Release steps", "Friday release"}
         gateway.post("/team/member_delete", {"team_id": engineering, "user_id": peer})
         revoked: Final = gateway.request("GET", path, key=reader)
