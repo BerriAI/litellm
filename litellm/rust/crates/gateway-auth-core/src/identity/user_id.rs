@@ -14,7 +14,8 @@ pub fn canonical_user_id(affixes: &[UserIdAffix], user_id: String) -> String {
 
 /// `written` when a `strip_user_id_affixes` rule turned it into `user_id`.
 pub fn original_user_id(affixes: &[UserIdAffix], written: String, user_id: &str) -> Option<String> {
-    (written != user_id && canonical_user_id(affixes, written.clone()) == user_id).then_some(written)
+    (written != user_id && canonical_user_id(affixes, written.clone()) == user_id)
+        .then_some(written)
 }
 
 #[cfg(test)]

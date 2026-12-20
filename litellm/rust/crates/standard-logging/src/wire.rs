@@ -15,8 +15,8 @@ pub(crate) struct StatusFields {
 
 /// `StandardLoggingMetadata` in the key order Python logs it: the defaults
 /// `get_standard_logging_metadata` builds, `is_silent_experiment` when set, the keys it copies from
-/// the request that the defaults lack (the app and customer keys, in the order the TypedDict
-/// declares them, since Python's own order there follows set iteration), and
+/// the request that the defaults lack (the app, customer and original user id keys, in the order
+/// the TypedDict declares them, since Python's own order there follows set iteration), and
 /// `claude_subscription_usage`, which `get_standard_logging_object_payload` appends.
 #[derive(Serialize)]
 pub(crate) struct Metadata {
@@ -72,6 +72,8 @@ pub(crate) struct Metadata {
     pub(crate) user_api_key_customer_member_alias: Option<String>,
     pub(crate) user_api_key_customer_budget_scopes: Option<String>,
     pub(crate) user_api_key_customer_hierarchy: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) user_api_key_original_user_id: Option<String>,
     pub(crate) claude_subscription_usage: Option<ClaudeSubscriptionUsage>,
 }
 

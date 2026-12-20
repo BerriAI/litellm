@@ -562,7 +562,9 @@ mod tests {
     #[rstest]
     #[case::a_rule_stripped_it(Some("u1_example"))]
     #[case::no_rule_changed_it(None)]
-    fn the_logged_metadata_keeps_the_callers_own_user_id_only_when_a_rule_changed_it(#[case] written: Option<&str>) {
+    fn the_logged_metadata_keeps_the_callers_own_user_id_only_when_a_rule_changed_it(
+        #[case] written: Option<&str>,
+    ) {
         let charged = Charged {
             user_id: Some("u1".to_owned()),
             original_user_id: written.map(str::to_owned),
@@ -571,7 +573,12 @@ mod tests {
         let row = row(&input(&charged, &call(None), false));
         let metadata: Value = serde_json::from_str(&row.metadata).unwrap();
         assert_eq!(
-            (row.user.as_str(), metadata.get("user_api_key_original_user_id").and_then(Value::as_str)),
+            (
+                row.user.as_str(),
+                metadata
+                    .get("user_api_key_original_user_id")
+                    .and_then(Value::as_str)
+            ),
             ("u1", written)
         );
     }
