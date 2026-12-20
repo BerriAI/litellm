@@ -12,6 +12,7 @@ from pydantic import JsonValue
 from tests.integration._support.client import (
     JSON_OBJECT,
     Gateway,
+    Scenario,
     gateway_from_environment,
     list_value,
     object_value,
@@ -21,6 +22,7 @@ from tests.integration._support.database import write_rows
 from tests.integration._support.process import OwnedState, graceful_stop_seconds, owned_proxy
 
 pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
+_ROOT: Final = "/v1/change_requests"
 
 
 @pytest.fixture(scope="module")
@@ -50,6 +52,25 @@ class Review:
     peer: str = field(repr=False)
     admin: str = field(repr=False)
     marker: str = field(repr=False)
+
+    def propose(self, author: str, description: str, version: int = 3) -> str:
+        response: Final = self.proxy.request(
+            "POST",
+            _ROOT,
+            {
+                "team_id": self.team,
+                "resource_type": "agent",
+                "resource_id": self.agent,
+                "made_from": version,
+                "change": {"agent_card_params": {"description": description}},
+            },
+            key=author,
+        )
+        assert response.status_code == 201, response.status_code
+        assert self.marker not in response.text
+        body: Final = JSON_OBJECT.validate_json(response.content)
+        assert body["actions"] == ["withdraw"]
+        return f"{_ROOT}/{string_value(body['id'])}"
 
     def live(self) -> list[dict[str, JsonValue]]:
         return self.proxy.rows(
@@ -109,6 +130,45 @@ def review(proxy: Gateway) -> Iterator[Review]:
         yield case
 
 
+def test_delegated_proposals_require_membership_in_the_selected_team(proxy: Gateway) -> None:
+    with proxy.scenario() as scenario:
+        team: Final = scenario.team()
+        member: Final = scenario.member(team)
+        outsider: Final = scenario.user(user_role="internal_user")
+        change: Final[dict[str, JsonValue]] = {
+            "resource_type": "agent",
+            "team_id": team,
+            "change": {"agent_name": f"delegated-{uuid4()}"},
+        }
+        unbound: Final = proxy.request("POST", _ROOT, change, key=scenario.key(user_id=member))
+        assert unbound.status_code == 403
+        denied: Final = proxy.request("POST", _ROOT, change, headers={"X-LiteLLM-Impersonate-User": outsider})
+        assert denied.status_code == 403
+        assert denied.json()["detail"]["code"] == "membership_required"
+
+        response: Final = proxy.request("POST", _ROOT, change, headers={"X-LiteLLM-Impersonate-User": member})
+        assert response.status_code == 201, response.status_code
+        proposal: Final = JSON_OBJECT.validate_json(response.content)
+        assert (proposal["created_by"], proposal["team_id"], proposal["status"]) == (member, team, "proposed")
+        agent: Final = string_value(proposal["resource_id"])
+        assert proxy.rows('SELECT agent_id FROM "LiteLLM_AgentsTable" WHERE agent_id=%s', (agent,)) == []
+
+
+def test_a_create_may_send_null_for_the_agent_it_does_not_have_yet(review: Review) -> None:
+    body: Final[dict[str, JsonValue]] = {
+        "resource_type": "agent",
+        "team_id": review.team,
+        "resource_id": None,
+        "made_from": None,
+        "change": {"agent_name": f"new-{uuid4()}"},
+    }
+    created: Final = review.proxy.request("POST", _ROOT, body, key=review.owner)
+    assert created.status_code == 201, created.status_code
+    assert JSON_OBJECT.validate_json(created.content)["kind"] == "proposal_create"
+    blank: Final = review.proxy.request("POST", _ROOT, {**body, "resource_id": " "}, key=review.owner)
+    assert (blank.status_code, blank.json()["detail"]["message"]) == (400, "Select an agent.")
+
+
 def test_management_reads_return_the_config_and_version_together(review: Review) -> None:
     path: Final = f"/v1/agents/{review.agent}"
 
@@ -155,3 +215,22 @@ def test_a_managed_agents_last_sign_in_keeps_its_time_zone(review: Review) -> No
     detail: Final = review.proxy.request("GET", f"/v1/agents/{review.agent}", key=review.admin)
     identity: Final = object_value(JSON_OBJECT.validate_json(detail.content)["identity"])
     assert (identity["client_id"], identity["last_authenticated_at"]) == ("client", "2026-01-02T03:04:05.678000Z")
+
+
+def _viewer(scenario: Scenario) -> str:
+    return scenario.key(user_id=scenario.user(user_role="proxy_admin_viewer"))
+
+
+def test_only_the_author_and_admins_can_read_a_proposal(review: Review) -> None:
+    proxy: Final = review.proxy
+    path: Final = review.propose(review.owner, "rewrite")
+    for reader, actions in ((review.owner, ["withdraw"]), (review.admin, ["deploy", "reject"])):
+        shown = proxy.request("GET", path, key=reader)
+        assert shown.status_code == 200, shown.text
+        assert (shown.json()["status"], shown.json()["actions"]) == ("proposed", actions)
+        assert review.marker not in shown.text
+    with proxy.scenario() as scenario:
+        for stranger in (review.peer, _viewer(scenario)):
+            for unseen in (path, f"{_ROOT}/absent"):
+                hidden = proxy.request("GET", unseen, key=stranger)
+                assert (hidden.status_code, hidden.json()) == (404, {"detail": "Not Found"})
