@@ -68,7 +68,8 @@ class Server:
 
 def _register(scenario: Scenario, meter: WorkMeter) -> Server:
     alias: Final = f"work{uuid.uuid4().hex[:10]}"
-    return Server(register_mcp(scenario, meter.peer, alias), alias)
+    # Without instructions of its own, /mcp asks a server for them again every 10 seconds.
+    return Server(register_mcp(scenario, meter.peer, alias, instructions="Echoes its input."), alias)
 
 
 def _access_group(scenario: Scenario, name: str, identities: list[str]) -> str:
