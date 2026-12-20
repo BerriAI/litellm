@@ -396,6 +396,7 @@ jobs:
               tests/unit/llms/runwayml
               tests/unit/llms/s3_vectors
               tests/unit/llms/sagemaker
+              tests/unit/llms/safeslice
               tests/unit/llms/sail
               tests/unit/llms/sambanova
               tests/unit/llms/scaledown

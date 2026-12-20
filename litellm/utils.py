@@ -11432,8 +11432,11 @@ class ProviderConfigManager:
             return ProviderConfigManager._get_vertex_ai_rerank_config_cached()
         elif litellm.LlmProviders.FIREWORKS_AI == provider:
             return litellm.FireworksAIRerankConfig()
-        elif litellm.LlmProviders.VOYAGE == provider:
-            return litellm.VoyageRerankConfig()
+        elif provider in (litellm.LlmProviders.VOYAGE, litellm.LlmProviders.SAFESLICE):
+            return {
+                litellm.LlmProviders.VOYAGE: litellm.VoyageRerankConfig,
+                litellm.LlmProviders.SAFESLICE: litellm.SafeSliceRerankConfig,
+            }[provider]()
         elif litellm.LlmProviders.WATSONX == provider:
             return litellm.IBMWatsonXRerankConfig()
         elif provider in (

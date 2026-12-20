@@ -1950,6 +1950,9 @@ if TYPE_CHECKING:
     from .llms.scaleway.rerank.transformation import (
         ScalewayRerankConfig as ScalewayRerankConfig,
     )
+    from .llms.safeslice.rerank.transformation import (
+        SafeSliceRerankConfig as SafeSliceRerankConfig,
+    )
     from .llms.deepinfra.rerank.transformation import (
         DeepinfraRerankConfig as DeepinfraRerankConfig,
     )
