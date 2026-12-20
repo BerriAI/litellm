@@ -145,6 +145,23 @@ jobs:
           uv pip install --no-config --exclude-newer "3 days" --python .venv-mcp-peer 'mcp==1.28.1' 'langchain-mcp-adapters==0.2.1'
           echo "MCP_TEST_PEER_PYTHON=$PWD/.venv-mcp-peer/bin/python" >> "$GITHUB_ENV"
 
+      - name: Install the last release for the MCP upgrade replay
+        if: matrix.suite == 'mcp'
+        timeout-minutes: 5
+        env:
+          LAST_RELEASE_SHA256: 7404d1d12086024416c90458cfda910bbc4822f6d35de9cf4fd2667cd6ff2d0c
+        run: |
+          version="$(sed -n 's/^VERSION: Final = "\(.*\)"$/\1/p' tests/unit/proxy/mcp_server/auth/last_release/record.py)"
+          release="$RUNNER_TEMP/last-release"
+          echo "litellm[extra-proxy,proxy]==$version --hash=sha256:$LAST_RELEASE_SHA256" > "$release.txt"
+          uv venv --python 3.12 "$release"
+          uv pip install --no-config --exclude-newer 2026-12-16T00:00:00Z --python "$release" -r "$release.txt" \
+            --exclude-newer-package litellm=false --exclude-newer-package litellm-proxy=false \
+            --exclude-newer-package litellm-proxy-extras=false --exclude-newer-package litellm-enterprise=false
+          PATH="$release/bin:$PATH" "$release/bin/prisma" generate \
+            --schema "$release/lib/python3.12/site-packages/litellm/proxy/schema.prisma"
+          echo "MCP_LAST_RELEASE_PYTHON=$release/bin/python" >> "$GITHUB_ENV"
+
       - name: Install the requests versions the lite TLS test runs against
         if: matrix.suite == 'sdk'
         timeout-minutes: 5
@@ -232,3 +249,61 @@ jobs:
           name: integration-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: test-results/
           retention-days: 14
+
+  mcp-tracking-issue:
+    name: mcp tracking issue
+    needs: integration
+    if: always() && github.event_name == 'schedule' && github.repository == 'BerriAI/litellm'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - name: Report a red MCP run or an outdated last-release record
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RECORD: tests/unit/proxy/mcp_server/auth/last_release/record.py
+        with:
+          script: |
+            const { RUN_URL, RECORD } = process.env;
+            const openIssue = async (title) => {
+              const q = `repo:${context.repo.owner}/${context.repo.repo} is:issue is:open author:app/github-actions in:title "${title}"`;
+              const { data } = await github.rest.search.issuesAndPullRequests({ q, per_page: 20 });
+              return data.items.find((issue) => issue.title === title);
+            };
+            const track = async (title, wrong, body) => {
+              const open = await openIssue(title);
+              if (wrong && open === undefined) {
+                await github.rest.issues.create({ ...context.repo, title, body, assignees: ["shrey-berri"], labels: ["domain:mcp-gateway"] });
+              }
+              if (!wrong && open !== undefined) {
+                await github.rest.issues.createComment({ ...context.repo, issue_number: open.number, body: `Fixed as of ${RUN_URL}` });
+                await github.rest.issues.update({ ...context.repo, issue_number: open.number, state: "closed" });
+              }
+            };
+
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              ...context.repo, run_id: context.runId, filter: "all", per_page: 100,
+            });
+            const runs = jobs.filter((job) => job.name === "integration mcp").sort((a, b) => b.run_attempt - a.run_attempt);
+            const conclusion = runs[0]?.conclusion ?? "not run";
+            await track(
+              "Scheduled MCP integration run is red",
+              conclusion !== "success",
+              `The scheduled \`integration mcp\` job on main ended as ${conclusion}: ${RUN_URL}\n\nThis issue closes itself when the job passes.`,
+            );
+
+            const { data: record } = await github.rest.repos.getContent({ ...context.repo, path: RECORD });
+            const recorded = Buffer.from(record.content, "base64").toString().match(/^VERSION: Final = "(.+)"$/m)[1];
+            const response = await fetch("https://pypi.org/pypi/litellm/json");
+            if (!response.ok) throw new Error(`PyPI answered ${response.status}`);
+            const newest = (await response.json()).info.version;
+            const minor = (version) => version.split(".").slice(0, 2).join(".");
+            await track(
+              "MCP last-release record is outdated",
+              minor(newest) !== minor(recorded),
+              `The newest stable release is ${newest} and the MCP tests still compare main with ${recorded}. \`${RECORD}\` says what to update.`,
+            );
