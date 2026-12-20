@@ -257,6 +257,9 @@ class ClaimReading:
     def get_user_id(self, token: dict[str, object], default_value: str | None) -> str | None:
         return claims(token, self.litellm_jwtauth).claim_user_id or default_value
 
+    def get_written_user_id(self, token: Mapping[str, object]) -> str | None:
+        return jwt_claims(dict(token), self.litellm_jwtauth).claim_user_id
+
     def get_user_email(self, token: dict[str, object], default_value: str | None) -> str | None:
         return claims(token, self.litellm_jwtauth).user_email or default_value
 

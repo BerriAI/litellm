@@ -137,7 +137,7 @@ fn original_user_id<R: Rows>(
     settings: &JwtSettings,
     user_id: Option<&str>,
 ) -> Option<String> {
-    if settings.user_id_affixes.is_empty() || caller.agent.is_some() {
+    if settings.user_id_affixes.is_empty() {
         return None;
     }
     let object_id = claims::object_id(claims, settings).filter(|text| !text.is_empty());
@@ -257,6 +257,8 @@ async fn admin<H: AuthHost>(
         team_id_upsert,
     )
     .await?;
+    let original_user_id = original_user_id(&caller, claims, settings, user_id.as_deref());
+    refuse_deactivated_original(host, original_user_id.as_deref()).await?;
     let user = user::admin_user(
         host,
         claims,
@@ -269,8 +271,6 @@ async fn admin<H: AuthHost>(
     if user.as_ref().is_some_and(|user| user.deactivated) {
         return Err(JwtDenial::UserDeactivated { user_id }.into());
     }
-    let original_user_id = original_user_id(&caller, claims, settings, user_id.as_deref());
-    refuse_deactivated_original(host, original_user_id.as_deref()).await?;
     let member_id = user
         .as_ref()
         .map(|user| user.user_id.as_str())
@@ -344,6 +344,11 @@ async fn resolve_jwt_principal<H: AuthHost>(
 
     let org = org::read(host, claims, settings).await?;
     let upsert = provisioned.is_some_and(|provisioning| provisioning.user_id_upsert);
+    refuse_deactivated_original(
+        host,
+        original_user_id(&caller, claims, settings, user_id.as_deref()).as_deref(),
+    )
+    .await?;
     let ResolvedUser {
         user,
         user_id,
@@ -361,7 +366,6 @@ async fn resolve_jwt_principal<H: AuthHost>(
         return Err(JwtDenial::UserDeactivated { user_id }.into());
     }
     let original_user_id = original_user_id(&caller, claims, settings, user_id.as_deref());
-    refuse_deactivated_original(host, original_user_id.as_deref()).await?;
     let end_user_id = claims::end_user_id(claims, settings);
     let end_user = match end_user_id.as_deref().filter(|text| !text.is_empty()) {
         Some(end_user_id) => Some(host.find_jwt_end_user(end_user_id).await?),
@@ -1446,8 +1450,8 @@ mod tests {
             calls(&host),
             [
                 "managed_agent",
-                "resolve_user a1 team=- upsert",
-                "key_owner a1_example"
+                "key_owner a1_example",
+                "resolve_user a1 team=- upsert"
             ]
         );
     }
@@ -1476,6 +1480,43 @@ mod tests {
                 user_id: Some("a1_example".to_owned()),
             }
             .into())
+        );
+        assert_eq!(calls(&host), ["managed_agent", "key_owner a1_example"]);
+    }
+
+    #[rstest]
+    #[case::active(&[], Ok((Some("a1".to_owned()), Some("a1_example".to_owned()))))]
+    #[case::scim_deactivated(
+        &["a1_example"],
+        Err(JwtDenial::UserDeactivated { user_id: Some("a1_example".to_owned()) }.into())
+    )]
+    #[tokio::test]
+    async fn a_delegated_agent_acting_for_a_suffixed_login_is_refused_and_logged_as_that_login(
+        #[case] deactivated: &[&'static str],
+        #[case] expected: Result<(Option<String>, Option<String>), Error>,
+    ) {
+        let host = ScriptedHost {
+            managed: Some(ManagedAgent {
+                user_id: Some("a1".to_owned()),
+                ..agent(AgentMode::Delegated)
+            }),
+            delegated_team: Some("t5"),
+            teams: HashMap::from([("t5", team("t5"))]),
+            users: HashMap::from([("a1", user("a1", "internal_user", &[]))]),
+            key_owner: Some(false),
+            deactivated_owners: deactivated.iter().copied().collect(),
+            ..host(json!({"iss": "https://idp", "sub": "a1_example"}))
+        };
+        let identity = authorize_with(
+            &host,
+            request(CHAT),
+            &stripping_example_suffix(settings(config())),
+            PROVISIONED,
+        )
+        .await;
+        assert_eq!(
+            identity.map(|identity| (identity.user_id, identity.original_user_id)),
+            expected
         );
     }
 
