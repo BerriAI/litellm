@@ -1604,6 +1604,7 @@ def _claude_container_to_reuse(
         message_field(item, "container_id")
         for item in parts_of(input_items)
         if message_field(item, "type") == "code_interpreter_call"
+        and str(message_field(item, "id") or "").startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX)
     )
     container_id: Final = next(
         (

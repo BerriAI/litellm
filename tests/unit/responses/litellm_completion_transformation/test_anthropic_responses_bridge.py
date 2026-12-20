@@ -1706,6 +1706,43 @@ def test_replaying_a_code_interpreter_call_runs_the_next_turn_in_its_claude_cont
     assert replayed_container_id not in json.dumps(sent["messages"])
 
 
+def test_a_conversation_that_ran_code_on_openai_keeps_claude_in_its_own_container(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "hello-42"})
+    )
+
+    litellm.responses(
+        model=_MODEL,
+        tools=[_CODE_INTERPRETER],
+        api_key="mock_api_key",
+        input=[
+            {"role": "user", "content": "Write hello-42 to /tmp/state.txt."},
+            {
+                "type": "code_interpreter_call",
+                "id": "srvtoolu_write",
+                "code": "printf hello-42 > /tmp/state.txt",
+                "container_id": "container_abc",
+                "outputs": [],
+                "status": "completed",
+            },
+            {"role": "user", "content": "Add 1 and 2."},
+            {
+                "type": "code_interpreter_call",
+                "id": "ci_openai_step",
+                "code": "print(1 + 2)",
+                "container_id": "cntr_openai",
+                "outputs": [{"type": "logs", "logs": "3\n"}],
+                "status": "completed",
+            },
+            {"role": "user", "content": "Now print /tmp/state.txt."},
+        ],
+    )
+
+    assert json.loads(route.calls.last.request.content)["container"] == "container_abc"
+
+
 _REPLAYED_HOSTED_TOOL_STEPS: Final = (
     {"role": "user", "content": "Click the search box, then count the files."},
     {
@@ -2508,9 +2545,10 @@ def test_a_code_interpreter_call_claude_never_ran_reaches_it_as_text(respx_mock:
         ],
     )
 
-    sent: Final = json.loads(route.calls.last.request.content)["messages"]
-    assert [block["type"] for block in sent[1]["content"]] == ["text"]
-    assert "print(1 + 2)" in sent[1]["content"][0]["text"]
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert "container" not in sent
+    assert [block["type"] for block in sent["messages"][1]["content"]] == ["text"]
+    assert "print(1 + 2)" in sent["messages"][1]["content"][0]["text"]
 
 
 class _SnapshotKeepingResponseStreamState(ResponseStreamState[None]):
