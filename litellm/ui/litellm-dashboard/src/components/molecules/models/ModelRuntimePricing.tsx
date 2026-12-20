@@ -170,6 +170,7 @@ export const pricingCardModel = (pricing: RuntimePricing, model: SummaryModel): 
     ...runtimePricingSummary(pricing),
     output_cost_per_second_tiers: model.output_cost_per_second_tiers,
     model_info: {
+      mode: model.model_info?.mode,
       pricing_overrides: pricing.prices
         .filter((price) => price.source === "litellm_params" || price.source === "model_info")
         .map((price) => price.field),

@@ -151,7 +151,12 @@ describe("pricingCardModel", () => {
   });
 
   it("reports no custom prices for a model billed from the cost map", () => {
-    expect(pricingCardModel(costMapPriced, model).model_info).toEqual({ pricing_overrides: [] });
+    expect(pricingCardModel(costMapPriced, model).model_info?.pricing_overrides).toEqual([]);
+  });
+
+  it("keeps the mode that decides which per-second rate is billed", () => {
+    const transcription = { ...model, model_info: { mode: "audio_transcription" } };
+    expect(pricingCardModel(costMapPriced, transcription).model_info?.mode).toBe("audio_transcription");
   });
 
   it("shows no prices or source for a deployment billing a flat PTU cost", () => {
