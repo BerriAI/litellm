@@ -34,6 +34,9 @@ def per_call_model_info(
     the custom pricing fields the request itself set, so a Router call pays request overrides over deployment prices.
     The entry travels on the logging object and is never written into ``litellm.model_cost``, so the next call for the
     same model name is priced from the cost map again."""
+    from litellm.utils import refresh_scheduled_pricing
+
+    refresh_scheduled_pricing()
     deployment: Final = _router_deployment_model_info(kwargs)
     registered_entry: Final[object] = litellm.model_cost.get(str(deployment["id"])) if deployment is not None else None
     registered: Final = _STR_MAPPING.validate_python(registered_entry) if registered_entry is not None else None

@@ -1,6 +1,9 @@
 import asyncio
 import importlib
 import os
+from collections.abc import Mapping
+from types import SimpleNamespace
+from typing import Final
 
 import pytest
 
@@ -125,6 +128,32 @@ def _hermetic_server_root_path():
             os.environ["SERVER_ROOT_PATH"] = saved
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_public_dns_for_mcp_tests(monkeypatch):
+    import ipaddress
+    import socket
+
+    from litellm.litellm_core_utils import url_utils
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def _getaddrinfo(host, port, *args, **kwargs):
+        if isinstance(host, str):
+            normalized = host.lower().rstrip(".")
+            if normalized in ("localhost", "localhost.localdomain"):
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port or 80))]
+            try:
+                ip = ipaddress.ip_address(normalized)
+            except ValueError:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 80))]
+            family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+            sockaddr = (str(ip), port or 80, 0, 0) if ip.version == 6 else (str(ip), port or 80)
+            return [(family, socket.SOCK_STREAM, 6, "", sockaddr)]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(url_utils.socket, "getaddrinfo", _getaddrinfo)
+
+
 @pytest.fixture
 def _mcp_request_ctx():
     def _mcp_request_ctx(**overrides):
@@ -146,3 +175,53 @@ def _mcp_request_ctx():
         return ServerRequestContext(**kwargs)
 
     return _mcp_request_ctx
+
+
+class _UserCredentialsTable:
+    """The prisma actions the per-user credential helpers call, over rows kept in memory."""
+
+    def __init__(self) -> None:
+        self.rows: dict[tuple[str, str], SimpleNamespace] = {}
+        self.writes = 0
+
+    async def find_unique(self, where: Mapping[str, Mapping[str, str]]) -> SimpleNamespace | None:
+        pair: Final = where["user_id_server_id"]
+        return self.rows.get((pair["user_id"], pair["server_id"]))
+
+    async def upsert(
+        self, where: Mapping[str, Mapping[str, str]], data: Mapping[str, Mapping[str, str]]
+    ) -> SimpleNamespace:
+        pair: Final = where["user_id_server_id"]
+        self.writes += 1
+        row: Final = SimpleNamespace(**data["create"], updated_at=self.writes)
+        self.rows = {**self.rows, (pair["user_id"], pair["server_id"]): row}
+        return row
+
+    async def delete_many(self, where: Mapping[str, str]) -> int:
+        key: Final = (where["user_id"], where["server_id"])
+        existing: Final = self.rows.get(key)
+        if existing is None or existing.credential_b64 != where["credential_b64"]:
+            return 0
+        self.rows = {pair: row for pair, row in self.rows.items() if pair != key}
+        return 1
+
+    async def update_many(self, data: Mapping[str, object], where: Mapping[str, str]) -> int:
+        key: Final = (where["user_id"], where["server_id"])
+        existing: Final = self.rows.get(key)
+        if existing is None or existing.credential_b64 != where["credential_b64"]:
+            return 0
+        self.writes += 1
+        self.rows = {**self.rows, key: SimpleNamespace(**{**vars(existing), "updated_at": self.writes, **data})}
+        return 1
+
+
+@pytest.fixture
+def credentials_prisma(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """The proxy's prisma client, with the per-user credentials table kept in memory."""
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "per-user-credential-test-salt")
+    database: Final = SimpleNamespace(litellm_mcpusercredentials=_UserCredentialsTable())
+    prisma: Final = SimpleNamespace(db=database, writer_db=database)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    return prisma

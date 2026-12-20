@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_or_create_metadata_bucket,
     redact_nested_match_and_regex_keys,
 )
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import proxy_recorded
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.guardrails import (
@@ -142,6 +143,27 @@ def _user_api_key_auth_from_request(request_data: Mapping[str, object]) -> "User
         api_key=stamped_str("user_api_key_hash"),
         request_route=stamped_str("user_api_key_request_route"),
     )
+
+
+def _request_team_id(request_data: Mapping[str, object]) -> str | None:
+    """Team id of the key that made the request, from the first metadata bucket that carries one."""
+    params: Final = request_data.get("litellm_params")
+    holders: Final = (request_data, params) if isinstance(params, dict) else (request_data,)
+    for holder in holders:
+        for bucket_name in ("metadata", "litellm_metadata"):
+            bucket = holder.get(bucket_name)
+            if isinstance(bucket, dict) and "user_api_key_team_id" in bucket:
+                team_id = bucket["user_api_key_team_id"]
+                return team_id if isinstance(team_id, str) and team_id else None
+    return None
+
+
+# interface-ok: call sites that hand a client body to guardrails use it so the key's team is the one they read
+def stamp_request_team_id(request_data: dict[str, object], team_id: str | None) -> None:  # mutable-ok: stamps in place
+    """Set the key's team in `metadata`, the first bucket `_request_team_id` reads, over any client value."""
+    metadata: Final = request_data.get("metadata")
+    stamped: Final = {**(metadata if isinstance(metadata, dict) else {}), "user_api_key_team_id": team_id}
+    request_data["metadata"] = stamped  # rebind-ok: stamping the caller's request is this function's job
 
 
 def _unified_hook_fields(guardrail: "CustomGuardrail", request_data: Mapping[str, object]) -> Mapping[str, object]:
@@ -346,6 +368,8 @@ class CustomGuardrail(CustomLogger):
     records_own_guardrail_information: ClassVar[bool] = False
     logging_only_scope: LoggingOnlyScope | None
     logging_only_continue_on_input_failure: bool
+    team_id: str | None = None
+    team_submitted: bool = False
 
     stream_scope_default: GuardrailStreamScope = DEFAULT_GUARDRAIL_STREAM_SCOPE
     stream_scope_by_hook: tuple[tuple[str, GuardrailStreamScope], ...] = ()
@@ -1358,6 +1382,9 @@ class CustomGuardrail(CustomLogger):
             return is_streaming
         return not is_streaming
 
+    def team_scope_allows(self, data: Mapping[str, object]) -> bool:
+        return self.team_id is None or self.team_id == _request_team_id(data)
+
     def should_run_guardrail(
         self,
         data,
@@ -1367,6 +1394,9 @@ class CustomGuardrail(CustomLogger):
         Returns True if the guardrail should be run on the event_type
         """
         if self._suppressed_by_auto_router_compression():
+            return False
+
+        if not self.team_scope_allows(data):
             return False
 
         requested_guardrails: Final = self.get_guardrail_from_metadata(data)
@@ -1575,7 +1605,7 @@ class CustomGuardrail(CustomLogger):
 
         clean_guardrail_response = mask_credentials_in_payload(clean_guardrail_response)
 
-        slg: Final = StandardLoggingGuardrailInformation(
+        recorded_entry: Final = StandardLoggingGuardrailInformation(
             guardrail_name=self.guardrail_name,
             guardrail_provider=guardrail_provider,
             guardrail_mode=guardrail_mode,
@@ -1587,6 +1617,7 @@ class CustomGuardrail(CustomLogger):
             masked_entity_count=masked_entity_count,
             **(tracing_detail or {}),
         )
+        slg: Final = proxy_recorded(recorded_entry)
 
         def _append_guardrail_info(container: dict) -> None:
             key: Final = "standard_logging_guardrail_information"

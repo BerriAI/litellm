@@ -5071,6 +5071,54 @@ class TestStreamCloseOnDisconnect:
 
         assert released == [reservation]
 
+    @pytest.mark.parametrize(
+        ("first_frame", "refunds"),
+        [
+            (b'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1"}}\n\n', True),
+            (
+                b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,'
+                b'"delta":{"type":"text_delta","text":"A"}}\n\n',
+                False,
+            ),
+        ],
+        ids=["only-message-start-reached-the-client", "content-reached-the-client"],
+    )
+    async def test_async_streaming_data_generator_refunds_a_disconnect_that_only_saw_message_start(
+        self, first_frame: bytes, refunds: bool
+    ):
+        from litellm.router import FallbackAwareAnthropicMessagesStream
+
+        async def frames():
+            yield first_frame
+            yield b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+
+        ProxyLogging._callback_capabilities_cache.clear()
+        reservation = object()
+        user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
+        user_api_key_dict.budget_reservation = reservation
+        gen = ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
+            response=FallbackAwareAnthropicMessagesStream(frames(), object()),
+            user_api_key_dict=user_api_key_dict,
+            request_data={"model": "mock-model"},
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=MagicMock()),
+            serialize_chunk=lambda c: "data: x\n\n",
+            serialize_error=lambda e: "data: error\n\n",
+        )
+
+        released: list[object] = []
+
+        async def record_release(budget_reservation: object) -> None:
+            released.append(budget_reservation)
+
+        with patch(
+            "litellm.proxy.spend_tracking.budget_reservation.release_budget_reservation_on_cancel",
+            new=record_release,
+        ):
+            await gen.__anext__()
+            await gen.aclose()
+
+        assert released == ([reservation] if refunds else [])
+
     async def test_async_streaming_data_generator_redacts_internal_details_on_error(
         self,
     ):
@@ -9667,6 +9715,7 @@ class TestStreamingClientDisconnectBilling:
 
         logging_obj: Final = MagicMock(spec=LiteLLMLoggingObj)
         logging_obj.model_call_details = {}
+        logging_obj.stream_success_refused = False
         stream: Final = _SlowPartialStream()
         other_request: Final = asyncio.create_task(_serve_other_request())
 
@@ -9675,6 +9724,57 @@ class TestStreamingClientDisconnectBilling:
 
         assert stream.built_while_loop_served is True
         assert billed is False
+
+    @pytest.mark.asyncio
+    async def test_a_cut_stream_behind_the_messages_cache_writer_bills_the_inner_streams_partial_response(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.caching.caching_handler import LLMCachingHandler
+        from litellm.llms.anthropic.pass_through.messages.response_cache import AnthropicMessagesStreamCacheWriter
+        from litellm.types.llms.openai import ResponseIncompleteEvent, ResponsesAPIResponse, ResponsesAPIStreamEvents
+
+        partial: Final = ResponsesAPIResponse.model_validate(
+            {
+                "id": "resp_cached_bridge",
+                "object": "response",
+                "created_at": 1,
+                "status": "incomplete",
+                "model": "gpt-4o-mini",
+                "output": [],
+                "usage": {"input_tokens": 29, "output_tokens": 2, "total_tokens": 31},
+            }
+        )
+
+        class _BridgedResponsesStream:
+            def __aiter__(self) -> "_BridgedResponsesStream":
+                return self
+
+            async def __anext__(self) -> bytes:
+                raise StopAsyncIteration
+
+            def partial_response_on_disconnect(self) -> ResponseIncompleteEvent:
+                return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
+
+        recorder: Final = _RecordingSuccessLogger()
+        monkeypatch.setattr(litellm, "callbacks", [recorder])
+        logging_obj: Final = (await self._start_partial_stream()).logging_obj
+        cached_stream: Final = AnthropicMessagesStreamCacheWriter(
+            stream=_BridgedResponsesStream(),
+            caching_handler=LLMCachingHandler(
+                original_function=litellm.anthropic_messages, request_kwargs={}, start_time=datetime.datetime(2026, 1, 1)
+            ),
+        )
+
+        billed: Final = await _bill_partial_streamed_spend_on_disconnect(
+            {"litellm_logging_obj": logging_obj}, cached_stream
+        )
+        for _ in range(50):
+            if recorder.success_events:
+                break
+            await asyncio.sleep(0.1)
+
+        assert billed is True
+        assert recorder.success_events[0]["kwargs"]["standard_logging_object"]["prompt_tokens"] == 29
 
     @pytest.mark.asyncio
     async def test_a_cut_after_a_fallback_bills_the_partials_tokens_over_the_failed_attempts_stash(self, monkeypatch):

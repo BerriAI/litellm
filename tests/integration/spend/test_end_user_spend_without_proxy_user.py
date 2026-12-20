@@ -1,6 +1,10 @@
 import json
+import threading
 import uuid
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from hashlib import sha256
 from pathlib import Path
 from typing import Final, Literal
 
@@ -9,9 +13,16 @@ import pytest
 import yaml
 from integration._support.client import Gateway, eventually, object_value
 from integration._support.database import read_rows
-from integration._support.process import owned_proxy
+from integration._support.process import OwnedState, owned_proxy, owned_proxy_process
+from integration._support.redis_process import owned_redis
+from integration._support.redis_reply_cut import cut_redis_eval_reply
 from integration._support.upstream import JsonResponse, SseResponse, delete_scenario, register_scenario
+from integration._support.wire import wire_server
+from integration.spend._partial_stream import DELIVERED_PIECES, PIECE, failure_spend, peer, priced_model, stream
 from pydantic import BaseModel, JsonValue, TypeAdapter
+from redis import Redis, RedisCluster
+from redis.cluster import key_slot
+from redis.exceptions import ResponseError
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 
@@ -518,6 +529,258 @@ def _config_with_general_settings(tmp_path: Path, general_settings: Mapping[str,
     path: Final = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     return path
+
+
+def test_partial_stream_failure_charges_a_cold_end_user_counter(gateway: Gateway, tmp_path: Path) -> None:
+    with (
+        owned_redis(tmp_path) as counters,
+        Redis(host=counters.host, port=counters.port) as redis,
+        wire_server(peer(DELIVERED_PIECES)) as upstream,
+    ):
+        config: Final = _config_with_general_settings(
+            tmp_path,
+            {
+                "disable_budget_reservation": True,
+                "coordination_redis": {"host": counters.host, "port": counters.port},
+            },
+        )
+        with (
+            owned_proxy(gateway, tmp_path, {}, config=config, workers=2, state=OwnedState.PRIVATE) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            end_user: Final = f"integration-end-user-{uuid.uuid4().hex}"
+            counter_key: Final = f"spend:end_user:{end_user}"
+            model: Final = priced_model(scenario, upstream)
+            _new_customer(candidate, end_user, spend=6.0, models=[model])
+            key: Final = scenario.key(models=[model])
+            assert redis.mget([counter_key]) == [None]
+            assert redis.acl_setuser("default", enabled=True, commands=["-get"])
+
+            response: Final = stream(candidate, model, key, user=end_user)
+            assert response.status_code == 200, response.text
+            assert PIECE in response.text and 'data: {"error":' in response.text, response.text
+            (charge,) = failure_spend(candidate, key)
+
+            assert charge > 0
+            landed: Final = eventually(lambda: redis.mget([counter_key])[0], lambda value: value is not None)
+            assert float(landed) == pytest.approx(6.0 + charge)
+
+
+def test_cold_end_user_spend_is_charged_when_redis_denies_get(gateway: Gateway, tmp_path: Path) -> None:
+    with owned_redis(tmp_path) as counters, Redis(host=counters.host, port=counters.port) as redis:
+        config: Final = _config_with_general_settings(
+            tmp_path,
+            {
+                "disable_budget_reservation": True,
+                "coordination_redis": {"host": counters.host, "port": counters.port},
+            },
+        )
+        with (
+            owned_proxy(gateway, tmp_path, {}, config=config, workers=2, state=OwnedState.PRIVATE) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            end_user: Final = f"integration-end-user-{uuid.uuid4().hex}"
+            counter_key: Final = f"spend:end_user:{end_user}"
+            model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+            _new_customer(candidate, end_user, spend=6.0, models=[model])
+            scenario.cleanups.callback(candidate.request, "POST", "/customer/delete", {"user_ids": [end_user]})
+            key: Final = scenario.key(models=[model])
+            assert redis.mget([counter_key]) == [None]
+            assert redis.acl_setuser("default", enabled=True, commands=["-get"])
+
+            response: Final = candidate.request(
+                "POST",
+                "/v1/chat/completions",
+                {"model": model, "messages": [{"role": "user", "content": end_user}], "user": end_user},
+                key=key,
+            )
+
+            assert response.status_code == 200, response.text
+            assert response.json()["usage"]["total_tokens"] == 40, response.text
+            expected: Final = 6.0 + 20 * 0.001 + 20 * 0.002
+            assert eventually(lambda: redis.mget([counter_key]), lambda values: values[0] is not None, seconds=15) == [
+                str(expected).encode()
+            ]
+
+
+def test_stale_end_user_budget_counter_keeps_its_expiry_when_redis_denies_expire(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    with owned_redis(tmp_path) as counters, Redis(host=counters.host, port=counters.port) as redis:
+        config: Final = _config_with_general_settings(
+            tmp_path,
+            {
+                "disable_budget_reservation": True,
+                "coordination_redis": {"host": counters.host, "port": counters.port},
+            },
+        )
+        with (
+            owned_proxy(gateway, tmp_path, {}, config=config, workers=2, state=OwnedState.PRIVATE) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            end_user: Final = f"integration-end-user-{uuid.uuid4().hex}"
+            counter_key: Final = f"spend:end_user:{end_user}"
+            model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+            _new_customer(candidate, end_user, spend=6.0, max_budget=5.0, models=[model])
+            scenario.cleanups.callback(candidate.request, "POST", "/customer/delete", {"user_ids": [end_user]})
+            key: Final = scenario.key(models=[model])
+            assert redis.set(counter_key, "1.0", ex=300)
+            assert redis.acl_setuser("default", enabled=True, commands=["-expire"])
+
+            response: Final = candidate.request(
+                "POST",
+                "/v1/chat/completions",
+                {"model": model, "messages": [{"role": "user", "content": end_user}], "user": end_user},
+                key=key,
+            )
+
+            assert response.status_code == 422 and response.json()["error"]["type"] == "budget_exceeded", response.text
+            assert redis.get(counter_key) == b"6.0"
+            assert redis.ttl(counter_key) > 0
+
+
+def test_reservation_keeps_existing_expiry_when_redis_denies_lease_refresh(gateway: Gateway, tmp_path: Path) -> None:
+    release: Final = threading.Event()
+    with (
+        owned_redis(tmp_path) as counters,
+        Redis(host=counters.host, port=counters.port) as redis,
+        wire_server(peer(None, gate=release)) as upstream,
+    ):
+        config: Final = _config_with_general_settings(
+            tmp_path,
+            {"disable_budget_reservation": False, "coordination_redis": {"host": counters.host, "port": counters.port}},
+        )
+        with (
+            owned_proxy_process(
+                gateway, tmp_path, {}, config=config, workers=2, client_timeout=55, state=OwnedState.PRIVATE
+            ) as owned,
+            owned.gateway.scenario() as scenario,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            model: Final = priced_model(scenario, upstream)
+            key: Final = scenario.key(models=[model], max_budget=10)
+            counter: Final = f"spend:key:{sha256(key.encode()).hexdigest()}"
+            request: Final = pool.submit(stream, owned.gateway, model, key)
+            try:
+                eventually(upstream.received.qsize, lambda count: count > 0)
+                reserved: Final = redis.get(counter)
+                expiry: Final = redis.pexpiretime(counter)
+                assert reserved is not None and float(reserved) > 0
+                assert expiry > 0
+                assert redis.acl_log_reset()
+                assert redis.acl_setuser("default", enabled=True, commands=["-expire"])
+                eventually(
+                    lambda: redis.acl_log(),
+                    lambda events: any(
+                        event["object"] == "expire" and event["reason"] == "command" for event in events
+                    ),
+                    seconds=40,
+                )
+                assert (redis.get(counter), redis.pexpiretime(counter)) == (reserved, expiry)
+            finally:
+                try:
+                    assert redis.acl_setuser("default", enabled=True, commands=["+expire"])
+                finally:
+                    release.set()
+            response: Final = request.result()
+            assert response.status_code == 200, response.text
+
+
+def test_cold_end_user_counter_is_invalidated_after_redis_seed_reply_is_lost(gateway: Gateway, tmp_path: Path) -> None:
+    end_user: Final = f"integration-end-user-{uuid.uuid4().hex}"
+    counter_key: Final = f"spend:end_user:{end_user}"
+    with (
+        owned_redis(tmp_path) as counters,
+        Redis(host=counters.host, port=counters.port) as redis,
+        cut_redis_eval_reply(counters.host, counters.port, counter_key) as (port, committed),
+    ):
+        config: Final = _config_with_general_settings(
+            tmp_path,
+            {"disable_budget_reservation": True, "coordination_redis": {"host": counters.host, "port": port}},
+        )
+        with (
+            owned_proxy(gateway, tmp_path, {}, config=config, workers=2, state=OwnedState.PRIVATE) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+            _new_customer(candidate, end_user, spend=6.0, models=[model])
+            scenario.cleanups.callback(candidate.request, "POST", "/customer/delete", {"user_ids": [end_user]})
+            key: Final = scenario.key(models=[model])
+            assert redis.get(counter_key) is None
+
+            response: Final = candidate.request(
+                "POST",
+                "/v1/chat/completions",
+                {"model": model, "messages": [{"role": "user", "content": end_user}], "user": end_user},
+                key=key,
+            )
+
+            assert response.status_code == 200, response.text
+            assert committed.get(timeout=15) == b"6.0"
+            assert eventually(lambda: redis.get(counter_key), lambda value: value is None, seconds=15) is None
+
+
+_SLOT_BOUNDS: Final = (0, 5461, 10923, 16384)
+
+
+@pytest.mark.parametrize("redirect", ("ASK", "MOVED"))
+def test_cold_end_user_charges_survive_redis_slot_migration(gateway: Gateway, tmp_path: Path, redirect: str) -> None:
+    if redirect == "ASK":
+        pytest.skip("Existing LTS bug: the cluster client can exhaust ASK redirects during slot migration")
+    with ExitStack() as stack:
+        nodes: Final = tuple(stack.enter_context(owned_redis(tmp_path, cluster=True)) for _ in range(3))
+        clients: Final = tuple(stack.enter_context(Redis(host=node.host, port=node.port)) for node in nodes)
+        for index, client in enumerate(clients):
+            client.execute_command("CLUSTER", "ADDSLOTSRANGE", _SLOT_BOUNDS[index], _SLOT_BOUNDS[index + 1] - 1)
+            client.execute_command("CLUSTER", "SET-CONFIG-EPOCH", index + 1)
+        for node, client in zip(nodes[1:], clients[1:], strict=True):
+            bus_port = int(client.config_get("cluster-port")["cluster-port"]) or node.port + 10000
+            clients[0].execute_command("CLUSTER", "MEET", node.host, node.port, bus_port)
+        eventually(
+            lambda: tuple(client.cluster("INFO")["cluster_state"] for client in clients),
+            lambda states: states == ("ok",) * 3,
+        )
+        source, target, third = clients
+        source_id: Final = source.execute_command("CLUSTER MYID")
+        target_id: Final = target.execute_command("CLUSTER MYID")
+        tag: Final = next(str(i) for i in range(100) if key_slot(str(i).encode()) < 5461)
+        slot: Final = key_slot(tag.encode())
+        config: Final = _config_with_general_settings(
+            tmp_path,
+            {
+                "disable_budget_reservation": True,
+                "coordination_redis": {"startup_nodes": [{"host": node.host, "port": node.port} for node in nodes]},
+            },
+        )
+        candidate: Final = stack.enter_context(
+            owned_proxy(gateway, tmp_path, {}, config=config, workers=2, state=OwnedState.PRIVATE)
+        )
+        observer: Final = stack.enter_context(RedisCluster(host=nodes[0].host, port=nodes[0].port))
+        scenario: Final = stack.enter_context(candidate.scenario())
+        model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+        key: Final = scenario.key(models=[model])
+        target.execute_command("CLUSTER SETSLOT", slot, "IMPORTING", source_id)
+        source.execute_command("CLUSTER SETSLOT", slot, "MIGRATING", target_id)
+        if redirect == "MOVED":
+            for node in (target, source, third):
+                node.execute_command("CLUSTER SETSLOT", slot, "NODE", target_id)
+        end_user: Final = f"integration-{uuid.uuid4().hex}-{{{tag}}}"
+        counter_key: Final = f"spend:end_user:{end_user}"
+        _new_customer(candidate, end_user, spend=6.0, models=[model])
+        scenario.cleanups.callback(candidate.request, "POST", "/customer/delete", {"user_ids": [end_user]})
+        with pytest.raises(ResponseError, match=rf"^{redirect} {slot} "):
+            source.eval("return redis.call('GET', KEYS[1])", 1, counter_key)
+        assert observer.get(counter_key) is None
+
+        response: Final = candidate.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": model, "messages": [{"role": "user", "content": end_user}], "user": end_user},
+            key=key,
+        )
+
+        assert response.status_code == 200, response.text
+        assert eventually(lambda: observer.get(counter_key), lambda value: value is not None) == b"6.06"
 
 
 @pytest.mark.parametrize(

@@ -8,10 +8,12 @@ from litellm.llms.bedrock.common_utils import(
     BedrockModelInfo,
     bedrock_converse_resolves_tool_schema_defs,
     bedrock_native_output_is_opt_in,
+    bedrock_refuses_logit_bias,
     deployment_model_info,
     extract_model_name_from_bedrock_arn,
     get_bedrock_base_model,
     get_bedrock_cross_region_inference_regions,
+    invoke_takes_openai_chat_body,
     is_bedrock_native_output_rejection,
     normalize_json_schema_custom_types_to_object,
     strip_bedrock_routing_prefix,
@@ -2179,3 +2181,51 @@ def test_normalize_json_schema_custom_types_to_object_reaches_subschemas_under_d
         "properties": {"tool": {"$ref": "#/$defs/Tool"}},
         "$defs": {"Tool": tool_schema("object")},
     }
+
+
+@pytest.mark.parametrize(
+    ("model", "model_cost", "expected"),
+    [
+        ("invoke/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"bedrock_invoke_takes_openai_chat_body": False}}, False),
+        (
+            "invoke/mistral.mistral-7b-instruct-v9:0",
+            {"mistral.mistral-7b-instruct-v9:0": {"bedrock_invoke_takes_openai_chat_body": True}},
+            True,
+        ),
+        ("invoke/meta.llama9", {"bedrock/invoke/meta.llama9": {"bedrock_invoke_takes_openai_chat_body": True}}, True),
+        (
+            "invoke/us.anthropic.claude-sonnet-9",
+            {"anthropic.claude-sonnet-9": {"bedrock_invoke_takes_openai_chat_body": True}},
+            False,
+        ),
+        ("invoke/us.qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"mode": "chat"}}, True),
+        ("invoke/qwen.qwen9-unlisted", {}, True),
+        ("invoke/mistral.mistral-7b-instruct-v9:0", {}, False),
+        ("invoke/meta.llama9", {}, False),
+    ],
+)
+def test_invoke_chat_body_reads_the_cost_map_flag_before_the_model_name(
+    model: str, model_cost: dict[str, dict[str, object]], expected: bool
+) -> None:
+    assert invoke_takes_openai_chat_body(model, model_cost.get) is expected
+
+
+@pytest.mark.parametrize(
+    ("model", "model_cost", "expected"),
+    [
+        ("chat_completions/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"supports_logit_bias": False}}, True),
+        (
+            "chat_completions/us.mistral.mistral-large-9",
+            {"mistral.mistral-large-9": {"supports_logit_bias": False}},
+            True,
+        ),
+        ("eu-west-2/qwen.qwen9-unlisted", {"bedrock/eu-west-2/qwen.qwen9-unlisted": {"supports_logit_bias": False}}, True),
+        ("chat_completions/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"supports_logit_bias": True}}, False),
+        ("chat_completions/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"mode": "chat"}}, False),
+        ("chat_completions/qwen.qwen3-32b-v1:0", {}, False),
+    ],
+)
+def test_logit_bias_refusal_follows_the_cost_map_flag_not_the_model_name(
+    model: str, model_cost: dict[str, dict[str, object]], expected: bool
+) -> None:
+    assert bedrock_refuses_logit_bias(model, model_cost.get) is expected

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 import httpx
 from typing_extensions import Self
 
-from litellm.types.llms.openai import OpenAIRealtimeStreamSessionEvents
+from litellm.types.llms.openai import OpenAIRealtimeDoneEvent, OpenAIRealtimeStreamSessionEvents
 from litellm.types.realtime import (
     RealtimeInputAudioTranscriptionUsage,
     RealtimeResponseTransformInput,
@@ -95,6 +95,9 @@ class BaseRealtimeConfig(ABC):
         return None
 
     def unbilled_usage_on_session_close(self, model: str) -> RealtimeInputAudioTranscriptionUsage | None:
+        return None
+
+    def unbilled_response_on_session_close(self, model: str) -> OpenAIRealtimeDoneEvent | None:
         return None
 
     def transcription_addon_pricing_models(self) -> tuple[str, ...]:

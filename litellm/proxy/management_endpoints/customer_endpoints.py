@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import datetime, timedelta
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypeVar, overload
+from typing import TYPE_CHECKING, Annotated, Final, NamedTuple, Protocol, TypeVar, overload
 
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.user_api_key_cache import (
@@ -59,6 +60,7 @@ from litellm.types.proxy.management_endpoints.customer_endpoints import (
 _RowT_co: Final = TypeVar("_RowT_co", covariant=True)
 _STR_OBJECT_DICT: Final = TypeAdapter(dict[str, object])
 _CLEARABLE_LIST_FIELDS: Final = frozenset({"models"})
+_MAX_PRISMA_OFFSET: Final = 2**63 - 1
 
 
 def _should_update_field(field: str, value: object, sent_fields: AbstractSet[str]) -> bool:
@@ -84,6 +86,9 @@ if TYPE_CHECKING:
             self,
             where: Mapping[str, object] | None = None,
             include: Mapping[str, bool] | None = None,
+            take: int | None = None,
+            skip: int | None = None,
+            order: Mapping[str, str] | None = None,
         ) -> Sequence[_RowT_co]: ...
 
         async def create(
@@ -447,10 +452,13 @@ async def new_end_user(
         ## CREATE BUDGET ## if set
         _new_budget: Final = new_budget_request(data)
         if _new_budget is not None:
+            budget_fields: Final = _new_budget.model_dump(exclude_unset=True)
+            model_max_budget: Final[object] = budget_fields.get("model_max_budget")
             try:
                 budget_record: Final = await _typed_table(BudgetRepository(prisma_client)).create(
                     data={
-                        **_new_budget.model_dump(exclude_unset=True),
+                        **budget_fields,
+                        **({"model_max_budget": safe_dumps(model_max_budget)} if model_max_budget is not None else {}),
                         "created_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
                         "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
                     }
@@ -868,9 +876,15 @@ async def delete_end_user(
 async def list_end_user(
     http_request: Request,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    page: Annotated[int, fastapi.Query(ge=1, description="Page number")] = 1,
+    page_size: Annotated[int, fastapi.Query(ge=1, le=100, description="Number of customers per page")] = 50,
+    search: Annotated[
+        str | None,
+        fastapi.Query(description="Case-insensitive search by customer ID or alias"),
+    ] = None,
 ) -> list[CustomerResponse]:
     """
-    [Admin-only] List all available customers
+    [Admin-only] List customers in pages of up to 100, ordered by user ID. Defaults to 50 customers per page.
 
     Example curl:
     ```
@@ -897,8 +911,23 @@ async def list_end_user(
                 detail={"error": CommonProxyErrors.db_not_connected_error.value},
             )
 
+        offset: Final = (page - 1) * page_size
+        if offset > _MAX_PRISMA_OFFSET:
+            return []
+
         response: Final = await _typed_table(EndUserRepository(prisma_client)).find_many(
-            include={"litellm_budget_table": True, "object_permission": True}
+            where={
+                "OR": (
+                    {"user_id": {"contains": search, "mode": "insensitive"}},
+                    {"alias": {"contains": search, "mode": "insensitive"}},
+                )
+            }
+            if search
+            else None,
+            include={"litellm_budget_table": True, "object_permission": True},
+            take=page_size,
+            skip=offset,
+            order={"user_id": "asc"},
         )
 
         return [_to_customer_response(item) for item in response]

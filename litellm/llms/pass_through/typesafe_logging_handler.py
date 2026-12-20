@@ -47,6 +47,9 @@ def _parse_typesafe_response(response_body: Mapping[str, object]) -> _TypeSafeRe
 
 
 def _pricing_for(model_keys: tuple[str, ...]) -> _RegistryPricing:
+    from litellm.utils import refresh_scheduled_pricing
+
+    refresh_scheduled_pricing()
     for model_key in model_keys:
         if model_key not in litellm.model_cost:  # pyright: ignore[reportUnknownMemberType]  # registry is dynamically typed
             continue

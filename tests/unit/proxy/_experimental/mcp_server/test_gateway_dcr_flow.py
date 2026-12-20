@@ -62,7 +62,11 @@ from litellm.proxy._experimental.mcp_server.outbound_credentials.session_token i
     mint_session_refresh_token,
     mint_session_token,
 )
-from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
+from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+    decrypt_bearer_token,
+    encrypt_bearer_token,
+    encrypt_value_helper,
+)
 
 MASTER_KEY = "sk-gateway-dcr-flow-tests"
 REDIRECT_URI = "https://claude.ai/api/mcp/auth_callback"
@@ -323,7 +327,7 @@ async def test_authorize_with_session_hands_browser_to_connect_page_with_flow_co
     response = _authorize(client_id, session_user_id="u1")
     assert response.status_code == 303
     location = urlparse(response.headers["location"])
-    assert location.path == "/ui/connect"
+    assert location.path == "/ui/connect/"
     params = parse_qs(location.query)
     handle = params["connect_flow"][0]
     assert set(params) == {"connect_flow"}
@@ -1109,7 +1113,11 @@ async def _finish_connect_page(response, scoped_server=None):
 def _sealed_wire_json(sealed, prefix, debug_key):
     from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 
-    raw = decrypt_value_helper(sealed.removeprefix(prefix), debug_key, return_original_value=False)
+    raw = (
+        decrypt_bearer_token(sealed, prefix=prefix)
+        if prefix == GATEWAY_AUTH_CODE_PREFIX
+        else decrypt_value_helper(sealed.removeprefix(prefix), debug_key, return_original_value=False)
+    )
     assert isinstance(raw, str)
     return json.loads(raw)
 
@@ -1146,23 +1154,25 @@ def test_legacy_server_scope_payloads_open_as_single_server_ids():
         "exp": 2,
         "resource_server_id": "server-1",
     }
-    encrypted_code_payload: Final = encrypt_value_helper(json.dumps(code_payload))
-    assert isinstance(encrypted_code_payload, str)
+    encrypted_code_payload: Final = encrypt_bearer_token(
+        json.dumps(code_payload),
+        prefix=GATEWAY_AUTH_CODE_PREFIX,
+    )
     opened_code: Final = _open_sealed(
-        f"{GATEWAY_AUTH_CODE_PREFIX}{encrypted_code_payload}",
+        encrypted_code_payload,
         GATEWAY_AUTH_CODE_PREFIX,
         _GatewayAuthCode,
         _AUTH_CODE_DEBUG_KEY,
     )
     assert opened_code is not None
     assert opened_code.resource_server_ids == ("server-1",)
-    rejected_code_payload: Final = encrypt_value_helper(
-        json.dumps(code_payload | {"resource_server_ids": ["server-1"]})
+    rejected_code_payload: Final = encrypt_bearer_token(
+        json.dumps(code_payload | {"resource_server_ids": ["server-1"]}),
+        prefix=GATEWAY_AUTH_CODE_PREFIX,
     )
-    assert isinstance(rejected_code_payload, str)
     assert (
         _open_sealed(
-            f"{GATEWAY_AUTH_CODE_PREFIX}{rejected_code_payload}",
+            rejected_code_payload,
             GATEWAY_AUTH_CODE_PREFIX,
             _GatewayAuthCode,
             _AUTH_CODE_DEBUG_KEY,
@@ -1229,7 +1239,7 @@ async def test_scoped_authorize_runs_connect_page_with_sealed_scope():
         response = _scoped_authorize(client_id, SCOPED_RESOURCE)
     assert response.status_code == 303
     location = urlparse(response.headers["location"])
-    assert location.path == "/ui/connect"
+    assert location.path == "/ui/connect/"
     assert set(parse_qs(location.query)) == {"connect_flow"}
     _, cookies = _flow_cookie_from(response)
     assert _sealed_wire_json(next(iter(cookies.values())), "", "gateway_connect_flow")["resource_server_id"] == (
@@ -1508,7 +1518,7 @@ async def test_unscoped_resources_leave_flow_and_token_byte_identical(resource, 
         response = _scoped_authorize(client_id, resource)
     assert response.status_code == 303
     location = urlparse(response.headers["location"])
-    assert location.path == "/ui/connect"
+    assert location.path == "/ui/connect/"
     assert set(parse_qs(location.query)) == {"connect_flow"}
     _, cookies = _flow_cookie_from(response)
     assert "resource_server_ids" not in _sealed_wire_json(next(iter(cookies.values())), "", "gateway_connect_flow")
@@ -1541,7 +1551,7 @@ async def test_scoped_authorize_delegate_server_stays_unscoped():
         manager.get_mcp_server_by_identifier.return_value = _scoped_mcp_server(delegate_auth_to_upstream=True)
         response = _scoped_authorize(client_id, SCOPED_RESOURCE)
     location = urlparse(response.headers["location"])
-    assert location.path == "/ui/connect"
+    assert location.path == "/ui/connect/"
     assert set(parse_qs(location.query)) == {"connect_flow"}
     assert json.loads((await _describe_page(response)).body)["server_id"] is None
     code = await _finish_connect_page(response)
@@ -2957,7 +2967,7 @@ async def test_token_exchange_relays_a_mint_refusal(failure, status, error):
 
 
 @pytest.mark.asyncio
-async def test_connect_flow_retains_step_up_scope_until_the_vendor_grants_it():
+async def test_connect_flow_retains_step_up_scope_until_the_vendor_grants_it() -> None:
     from unittest.mock import AsyncMock, patch
 
     client_id = (await _register([REDIRECT_URI]))["client_id"]
@@ -2969,7 +2979,7 @@ async def test_connect_flow_retains_step_up_scope_until_the_vendor_grants_it():
     described = await _describe_page(response, scoped_server=server, vendor=vendor)
     assert json.loads(described.body)["requested_scopes"] == ["tools.write"]
     assert json.loads(described.body)["connected"] is False
-    vendor.assert_awaited_once_with("u1", server.server_id, ("tools.write",))
+    vendor.assert_awaited_once_with("u1", server.server_id)
     premature = await _complete_page(response, scoped_server=server, vendor=vendor)
     assert premature.status_code == 400
     vendor.return_value = "present"
@@ -3021,7 +3031,7 @@ async def test_aggregate_step_up_rejects_malformed_permissions(scope):
 
 
 @pytest.mark.asyncio
-async def test_step_up_validates_every_target_before_credential_reads_and_preserves_each_grant():
+async def test_step_up_validates_every_target_before_credential_reads_and_preserves_each_grant() -> None:
     from unittest.mock import AsyncMock, patch
 
     from litellm.proxy._experimental.mcp_server.oauth_utils import encode_upstream_scope
@@ -3049,10 +3059,7 @@ async def test_step_up_validates_every_target_before_credential_reads_and_preser
         pending = await describe_connect_flow(_request(cookies=cookies), handle, "u1", vendor, reachable)
         assert json.loads(pending.body)["server_id"] == second.server_id
         assert json.loads(pending.body)["requested_scopes"] == ["second.write"]
-        assert [call.args for call in vendor.await_args_list] == [
-            ("u1", first.server_id, ("first.write",)),
-            ("u1", second.server_id, ("second.write",)),
-        ]
+        assert [call.args for call in vendor.await_args_list] == [("u1", first.server_id), ("u1", second.server_id)]
         vendor.reset_mock()
         wrong_user = await describe_connect_flow(_request(cookies=cookies), handle, "u2", vendor, reachable)
         assert wrong_user.status_code == 403
@@ -3499,3 +3506,43 @@ def test_aggregate_metadata_advertises_basic_client_auth_only_with_the_grant_tha
     assert isinstance(methods, list)
     assert ("client_secret_basic" in methods) is jwt_bearer_available
     assert "none" in methods and "client_secret_post" in methods
+
+
+@pytest.mark.asyncio
+async def test_gateway_auth_code_rejects_generic_and_reprefixed_ciphertexts() -> None:
+    now: Final = int(datetime.now(timezone.utc).timestamp())
+    payload: Final = json.dumps(
+        {
+            "user_id": "u1",
+            "client_id": "llm_dcrc_x",
+            "redirect_uri": REDIRECT_URI,
+            "code_challenge": CODE_CHALLENGE,
+            "jti": "forged-jti",
+            "iat": now,
+            "exp": now + GATEWAY_AUTH_CODE_TTL_SECONDS,
+        }
+    )
+    generic_ciphertext: Final = encrypt_value_helper(payload)
+    assert isinstance(generic_ciphertext, str)
+    forged_from_generic: Final = f"{GATEWAY_AUTH_CODE_PREFIX}{generic_ciphertext}"
+    other_purpose_ciphertext: Final = encrypt_bearer_token(payload, prefix="llm_other_")
+    reprefixed: Final = f"{GATEWAY_AUTH_CODE_PREFIX}{other_purpose_ciphertext.removeprefix('llm_other_')}"
+
+    assert _open_sealed(forged_from_generic, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode, _AUTH_CODE_DEBUG_KEY) is None
+    assert _open_sealed(reprefixed, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode, _AUTH_CODE_DEBUG_KEY) is None
+
+    for bad_code in (forged_from_generic, reprefixed):
+        response: Final = await aggregate_token(
+            request=_request("/token", method="POST"),
+            grant_type="authorization_code",
+            code=bad_code,
+            redirect_uri=REDIRECT_URI,
+            client_id="llm_dcrc_x",
+            code_verifier=CODE_VERIFIER,
+            refresh_token=None,
+            master_key=MASTER_KEY,
+            reload_user=_reload_user_active,
+            cache=DualCache(),
+        )
+        assert response.status_code == 400
+        assert json.loads(response.body)["error"] == "invalid_grant"

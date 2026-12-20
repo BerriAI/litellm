@@ -563,6 +563,139 @@ class TestSkipSystemMessageScopesInstructions:
         ]
 
 
+_WEATHER_CALL: Final = {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"}
+_WEATHER_OUTPUT: Final = {"type": "function_call_output", "call_id": "call_1", "output": "answered"}
+
+
+def _unmatched_output(output: object, call_id: object = None, **fields: object) -> dict[str, object]:
+    return {"type": "function_call_output", "call_id": call_id, "output": output, **fields}
+
+
+async def _masked(
+    items: list[dict[str, object]], guardrail: RecordingMaskingGuardrail, **request: object
+) -> dict[str, object]:
+    return await OpenAIResponsesHandler().process_input_messages(
+        {"model": "claude-opus-5-5", "input": copy.deepcopy(items), **request}, guardrail
+    )
+
+
+class TestUnmatchedToolOutputsReachTextsGuardrails:
+    """A tool output that answers no call reaches the model as a user message, so its text is scanned and rewritten."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_id", [None, "", "call_from_an_old_session"])
+    async def test_unmatched_output_is_scanned_in_item_order_and_rewritten_in_place(self, call_id: object) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+
+        result: Final = await _masked(
+            [
+                {"role": "user", "content": "first"},
+                _unmatched_output("SECRET", call_id),
+                {"role": "user", "content": [{"type": "input_text", "text": "last"}]},
+            ],
+            guardrail,
+        )
+
+        assert guardrail.seen_texts == [["first", "SECRET", "last"]]
+        assert result["input"] == [
+            {"role": "user", "content": "first [GUARDRAILED]"},
+            _unmatched_output("SECRET [GUARDRAILED]", call_id),
+            {"role": "user", "content": [{"type": "input_text", "text": "last [GUARDRAILED]"}]},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_heartbeat_that_is_the_whole_input_is_scanned(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+
+        result: Final = await _masked([_unmatched_output("SECRET")], guardrail)
+
+        assert guardrail.seen_texts == [["SECRET"]]
+        assert result["input"] == [_unmatched_output("SECRET [GUARDRAILED]")]
+
+    @pytest.mark.asyncio
+    async def test_answered_output_stays_unscanned_when_reasoning_sits_between_it_and_its_call(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        reasoning: Final = {"type": "reasoning", "id": "rs_1", "summary": []}
+
+        result: Final = await _masked(
+            [
+                {"role": "user", "content": "weather"},
+                _WEATHER_CALL,
+                reasoning,
+                _WEATHER_OUTPUT,
+                _unmatched_output("SECRET"),
+            ],
+            guardrail,
+        )
+
+        assert guardrail.seen_texts == [["weather", "SECRET"]]
+        assert result["input"][3] == _WEATHER_OUTPUT
+
+    @pytest.mark.asyncio
+    async def test_each_text_part_is_rewritten_and_other_parts_stay(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        image: Final = {"type": "input_image", "image_url": "https://example.com/map.png"}
+
+        result: Final = await _masked(
+            [_unmatched_output([{"type": "input_text", "text": "a"}, image, {"type": "input_text", "text": "b"}])],
+            guardrail,
+        )
+
+        assert guardrail.seen_texts == [["a", "b"]]
+        assert result["input"][0]["output"] == [
+            {"type": "input_text", "text": "a [GUARDRAILED]"},
+            image,
+            {"type": "input_text", "text": "b [GUARDRAILED]"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_dict_output_is_scanned_as_json_and_becomes_the_rewritten_text(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+
+        result: Final = await _masked([_unmatched_output({"code": "SECRET"})], guardrail)
+
+        assert result["input"][0]["output"] == '{"code": "SECRET"} [GUARDRAILED]'
+
+    @pytest.mark.asyncio
+    async def test_dict_output_the_guardrail_leaves_alone_stays_a_dict(self) -> None:
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {"model": "claude-opus-5-5", "input": [_unmatched_output({"code": "fine"})]},
+            ToolCallRecordingGuardrail(guardrail_name="test"),
+        )
+
+        assert result["input"] == [_unmatched_output({"code": "fine"})]
+
+    @pytest.mark.asyncio
+    async def test_stored_follow_up_scans_only_the_output_with_no_call_id(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+
+        await _masked(
+            [_unmatched_output("stored answer", "call_in_the_stored_turn"), _unmatched_output("SECRET")],
+            guardrail,
+            previous_response_id="resp_1",
+        )
+
+        assert guardrail.seen_texts == [["SECRET"]]
+
+    @pytest.mark.asyncio
+    async def test_a_role_on_the_output_does_not_hide_it_when_system_messages_are_skipped(self) -> None:
+        guardrail: Final = _skipping_system(RecordingMaskingGuardrail(guardrail_name="test"))
+
+        await _masked([_unmatched_output("SECRET", role="system")], guardrail)
+
+        assert guardrail.seen_texts == [["SECRET"]]
+
+    @pytest.mark.asyncio
+    async def test_skip_tool_message_in_guardrail_keeps_the_output_out_of_the_scan(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        guardrail.skip_tool_message_in_guardrail = True
+
+        result: Final = await _masked([{"role": "user", "content": "hi"}, _unmatched_output("kept")], guardrail)
+
+        assert guardrail.seen_texts == [["hi"]]
+        assert result["input"][1] == _unmatched_output("kept")
+
+
 class TestOpenAIResponsesHandlerOutputProcessing:
     """Test output processing functionality"""
 

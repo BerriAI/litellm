@@ -7,7 +7,7 @@ from enum import Enum
 from functools import lru_cache
 from itertools import accumulate, chain, starmap
 from types import MappingProxyType
-from typing import Any, Final, Literal, TypeVar, cast, get_type_hints
+from typing import Any, Final, Literal, TypeAlias, TypeVar, cast, get_type_hints
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -18,6 +18,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.litellm_core_utils.fallback_generalizations import match_fill_missing_generalizations
+from litellm.litellm_core_utils.get_model_cost_map import AliasedCostEntry
 from litellm.litellm_core_utils.prompt_templates.common_utils import unpack_defs
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -56,12 +57,17 @@ GEMINI_FILES_API_URI_PREFIXES: Final = (
 )
 
 
-def gemini_media_capability(
-    model: str,
-    key: Literal["supports_part_media_resolution", "supports_media_in_tool_response"],
-    *,
-    custom_llm_provider: str | None = None,
-) -> bool:
+def _is_served_under_an_alias(row: Mapping[str, object], name: str, key: str) -> bool:
+    return (
+        key.startswith("gemini_")
+        and isinstance(row, AliasedCostEntry)
+        and bool(row.names)
+        and name != row.names[0]
+        and key not in row.registered_fields
+    )
+
+
+def _gemini_catalog_flag(model: str, key: str, custom_llm_provider: str | None) -> bool | None:
     name: Final = model.rsplit("/", 1)[-1]
     qualified_name: Final = f"gemini/{name}"
     catalog: Final = cast(  # cast-ok: the live model-cost table contains model rows
@@ -74,20 +80,70 @@ def gemini_media_capability(
     )
     for candidate in candidates:
         row = catalog.get(candidate)
-        if row is None:
+        if row is None or _is_served_under_an_alias(row, candidate, key):
             continue
         flag = row.get(key)
         if isinstance(flag, bool):
             return flag
     defaults: Final = match_fill_missing_generalizations(qualified_name, custom_llm_provider or "gemini")
     default_flag: Final = defaults.get(key) if defaults is not None else None
-    if isinstance(default_flag, bool):
-        return default_flag
+    return default_flag if isinstance(default_flag, bool) else None
+
+
+def gemini_media_capability(
+    model: str,
+    key: Literal["supports_part_media_resolution", "supports_media_in_tool_response"],
+    *,
+    custom_llm_provider: str | None = None,
+) -> bool:
+    flag: Final = _gemini_catalog_flag(model, key, custom_llm_provider)
+    if flag is not None:
+        return flag
 
     from .gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
     # Older cost maps lack these flags, including for models no longer listed in the catalog.
     return VertexGeminiConfig.is_gemini_3_or_newer(model)
+
+
+GeminiRowFlag: TypeAlias = Literal[
+    "gemini_supports_function_call_id",
+    "gemini_supports_penalty_parameters",
+    "gemini_uses_thinking_level",
+    "gemini_requires_thought_signature",
+    "gemini_uses_v1alpha_api",
+    "gemini_supports_response_json_schema",
+]
+
+
+def _name_takes_response_json_schema(model: str) -> bool:
+    return re.search(r"gemini-(?:[2-9]|[1-9]\d+)(?:\.|\-)", model.lower()) is not None
+
+
+def gemini_row_flag(model: str, key: GeminiRowFlag, *, custom_llm_provider: str | None = None) -> bool:
+    # A route that wraps the Google AI Studio API, like opencode_go, reads the same rows AI Studio does.
+    provider: Final = (
+        custom_llm_provider
+        if custom_llm_provider in (None, "gemini", "vertex_ai")
+        else "vertex_ai"
+        if custom_llm_provider == "vertex_ai_beta"
+        else "gemini"
+    )
+    flag: Final = _gemini_catalog_flag(model, key, provider)
+    if flag is not None:
+        return flag
+    if key == "gemini_supports_response_json_schema":
+        return _name_takes_response_json_schema(model)
+
+    from .gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    # Rows without the flag, and models not in the cost map, keep the behavior their name implies.
+    is_gemini_3_or_newer: Final = VertexGeminiConfig.is_gemini_3_or_newer(model)
+    return not is_gemini_3_or_newer if key == "gemini_supports_penalty_parameters" else is_gemini_3_or_newer
+
+
+def gemini_creates_explicit_context_caches(model: str, custom_llm_provider: str) -> bool:
+    return _gemini_catalog_flag(model, "supports_explicit_context_caching", custom_llm_provider) is not False
 
 
 _YOUTUBE_VIDEO_URL: Final = re.compile(
@@ -230,27 +286,6 @@ def redact_vertex_ai_metadata_from_logged_object(obj: object) -> None:
             setattr(obj, field, [])
     hidden_params = getattr(obj, "_hidden_params", None)
     if isinstance(hidden_params, dict):
-        for field in VERTEX_AI_PROVIDER_METADATA_FIELDS:
-            hidden_params.pop(field, None)
-
-
-def redact_vertex_ai_metadata_from_litellm_params(model_call_details: Mapping[str, object]) -> None:
-    """
-    success_handler() merges response._hidden_params into
-    litellm_params.metadata['hidden_params'] before redaction runs, so the Vertex
-    metadata must be scrubbed from that copy too.
-    """
-    litellm_params: Final = model_call_details.get("litellm_params")
-    if not isinstance(litellm_params, dict):
-        return
-
-    for metadata_key in ("metadata", "litellm_metadata"):
-        metadata = litellm_params.get(metadata_key)
-        if not isinstance(metadata, dict):
-            continue
-        hidden_params = metadata.get("hidden_params")
-        if not isinstance(hidden_params, dict):
-            continue
         for field in VERTEX_AI_PROVIDER_METADATA_FIELDS:
             hidden_params.pop(field, None)
 
@@ -445,32 +480,10 @@ def get_supports_response_schema(
     return _supports_response_schema
 
 
-def supports_response_json_schema(model: str) -> bool:
-    """
-    Check if the model supports responseJsonSchema (JSON Schema format).
-
-    responseJsonSchema is supported by Gemini 2.0+ models and uses standard
-    JSON Schema format with lowercase types (string, object, etc.) instead of
-    the OpenAPI-style responseSchema with uppercase types (STRING, OBJECT, etc.).
-
-    Benefits of responseJsonSchema:
-    - Supports additionalProperties for stricter schema validation
-    - Uses standard JSON Schema format (no type conversion needed)
-    - Better compatibility with Pydantic's model_json_schema()
-
-    Args:
-        model: The model name (e.g., "gemini-2.0-flash", "gemini-2.5-pro")
-
-    Returns:
-        True if the model supports responseJsonSchema, False otherwise
-    """
-    model_lower: Final = model.lower()
-
-    # Gemini 2.0+ and 2.5+ models support responseJsonSchema
-    # Pattern matches: gemini-2.0-*, gemini-2.5-*, gemini-3-*, etc.
-    gemini_2_plus_pattern: Final = re.compile(r"gemini-(?:[2-9]|[1-9]\d+)(?:\.|\-)")
-
-    return bool(gemini_2_plus_pattern.search(model_lower))
+def supports_response_json_schema(model: str, custom_llm_provider: str | None = None) -> bool:
+    """Gemini 1.x only takes the OpenAPI-style responseSchema. Later Gemini models take responseJsonSchema,
+    which keeps additionalProperties and standard lowercase JSON Schema types."""
+    return gemini_row_flag(model, "gemini_supports_response_json_schema", custom_llm_provider=custom_llm_provider)
 
 
 from typing import Literal
@@ -699,12 +712,10 @@ def get_gemini_url(
     ``x-goog-api-key`` header instead to avoid leaking credentials in
     error tracebacks.
     """
-    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
-        VertexGeminiConfig,
-    )
-
     _gemini_model_name: Final = f"models/{model}"
-    api_version: Final = "v1alpha" if VertexGeminiConfig.is_gemini_3_or_newer(model) else "v1beta"
+    api_version: Final = (
+        "v1alpha" if gemini_row_flag(model, "gemini_uses_v1alpha_api", custom_llm_provider="gemini") else "v1beta"
+    )
 
     if mode == "chat":
         endpoint = "generateContent"

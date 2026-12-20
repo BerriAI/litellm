@@ -180,6 +180,8 @@ from .auth_utils import (
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
 
+    from litellm.proxy.auth.resolvers.grants import UserModelGrant
+
     Span = _Span
 else:
     Span = Any
@@ -520,7 +522,9 @@ def _get_router_zero_cost_cache(llm_router: Router) -> dict[str, bool] | None:
           previous router's ``id()`` and serving its cached entries.
     """
     cache: Final = getattr(llm_router, "_zero_cost_cache", None)
-    return cache if isinstance(cache, dict) else None
+    if not isinstance(cache, dict):
+        return None
+    return llm_router.get_zero_cost_cache()
 
 
 def is_model_cost_zero(model: str | list[str] | None, llm_router: Router | None) -> bool:
@@ -1046,13 +1050,31 @@ def is_mcp_discovery_request(route: str, request_body: Mapping[str, object]) -> 
 
 
 def route_skips_budget_checks(route: str) -> bool:
-    return route not in BUDGET_ENFORCED_SIDE_EFFECT_ROUTES and (
-        route in MODEL_DISCOVERY_ROUTES or not RouteChecks.is_llm_api_route(route=route)
+    if route in BUDGET_ENFORCED_SIDE_EFFECT_ROUTES:
+        return False
+    if route in MODEL_DISCOVERY_ROUTES:
+        return True
+    if RouteChecks.is_llm_api_route(route=route):
+        return False
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import the auth stack
+        InitPassThroughEndpointHelpers,
     )
 
+    return not InitPassThroughEndpointHelpers.is_registered_pass_through_route(route=route)
 
-def request_skips_budget_checks(route: str, model: str | list[str] | None, llm_router: Router | None) -> bool:
-    return route_skips_budget_checks(route=route) or is_model_cost_zero(model=model, llm_router=llm_router)
+
+def request_skips_budget_checks(
+    route: str,
+    model: str | list[str] | None,
+    llm_router: Router | None,
+    *,
+    request_body: Mapping[str, object] | None = None,
+) -> bool:
+    if route_skips_budget_checks(route=route):
+        return True
+    if request_body is not None and is_mcp_discovery_request(route=route, request_body=request_body):
+        return True
+    return is_model_cost_zero(model=model, llm_router=llm_router)
 
 
 async def common_checks(
@@ -1102,10 +1124,11 @@ async def common_checks(
         team_id=valid_token.team_id if valid_token is not None else None,
     )
 
-    skip_all_budget_checks: Final = (
-        skip_budget_checks
-        or route_skips_budget_checks(route=route)
-        or is_mcp_discovery_request(route=route, request_body=_typed_request_body(request_body))
+    skip_all_budget_checks: Final = skip_budget_checks or request_skips_budget_checks(
+        route=route,
+        model=_model,
+        llm_router=llm_router,
+        request_body=_typed_request_body(request_body),
     )
 
     membership_user_id: Final = (
@@ -1491,6 +1514,7 @@ async def common_checks(
             team_object=team_object,
             valid_token=valid_token,
             user_object=user_object,
+            project_object=project_object,
             deny_by_default=_vector_store_deny_by_default(_typed_request_body(general_settings)),
         )
 
@@ -5472,7 +5496,7 @@ async def can_key_call_resolved_model(
         user_api_key_cache,
     )
 
-    skip_key_model_check: Final = valid_token.config or (
+    skip_key_model_check: Final = (
         isinstance(valid_token.models, list) and SpecialModelNames.all_team_models.value in valid_token.models
     )
     if not skip_key_model_check:
@@ -5804,29 +5828,154 @@ async def can_user_call_model(
     user_object: LiteLLM_UserTable | None,
     key_model_aliases: Mapping[str, str] | None = None,
 ) -> Literal[True]:
+    from litellm.proxy.auth.resolvers.grants import (
+        RestrictedModelGrant,
+        UnreadableModelGrant,
+        UnrestrictedModelGrant,
+        read_user_model_grant,
+    )
+
     if user_object is None:
         return True
 
-    if SpecialModelNames.no_default_models.value in user_object.models:
-        internal_message: Final = (
-            f"User not allowed to access model. No default model access, only team models allowed. "
-            f"Tried to access {model}"
-        )
-        raise ModelAccessDeniedProxyException(
-            message=model_access_denied_client_message(model=model),
-            internal_message=internal_message,
-            type=ProxyErrorTypes.key_model_access_denied,
-            param="model",
-            code=status.HTTP_403_FORBIDDEN,
-        )
+    match read_user_model_grant(user_object):
+        case UnrestrictedModelGrant():
+            return True
+        case UnreadableModelGrant():
+            raise ModelAccessDeniedProxyException(
+                message=model_access_denied_client_message(model=model),
+                internal_message=f"User model grants are unreadable. Tried to access {model}",
+                type=ProxyErrorTypes.key_model_access_denied,
+                param="model",
+                code=status.HTTP_403_FORBIDDEN,
+            )
+        case RestrictedModelGrant(models=models):
+            if SpecialModelNames.no_default_models.value in models:
+                internal_message: Final = (
+                    f"User not allowed to access model. No default model access, only team models allowed. "
+                    f"Tried to access {model}"
+                )
+                raise ModelAccessDeniedProxyException(
+                    message=model_access_denied_client_message(model=model),
+                    internal_message=internal_message,
+                    type=ProxyErrorTypes.key_model_access_denied,
+                    param="model",
+                    code=status.HTTP_403_FORBIDDEN,
+                )
 
-    return can_object_call_model(
-        model=model,
-        llm_router=llm_router,
-        models=user_object.models,
-        key_model_aliases=key_model_aliases,
-        object_type="user",
+            return can_object_call_model(
+                model=model,
+                llm_router=llm_router,
+                models=list(models),
+                key_model_aliases=key_model_aliases,
+                object_type="user",
+            )
+
+
+def user_grant_allows_model(
+    *,
+    model: str,
+    grant: "UserModelGrant",
+    llm_router: Router | None,
+    key_model_aliases: Mapping[str, str] | None = None,
+) -> bool:
+    from litellm.proxy.auth.resolvers.grants import (
+        RestrictedModelGrant,
+        UnreadableModelGrant,
+        UnrestrictedModelGrant,
     )
+
+    match grant:
+        case UnreadableModelGrant():
+            return False
+        case UnrestrictedModelGrant():
+            return True
+        case RestrictedModelGrant(models=models):
+            if SpecialModelNames.no_default_models.value in models:
+                return False
+            try:
+                return can_object_call_model(
+                    model=model,
+                    llm_router=llm_router,
+                    models=list(models),
+                    key_model_aliases=key_model_aliases,
+                    object_type="user",
+                )
+            except ProxyException:
+                return False
+
+
+def personal_key_owner_model_access_applies(
+    *,
+    user_api_key_dict: UserAPIKeyAuth,
+    requested_team_object: LiteLLM_TeamTableCachedObj | None,
+    key_models: Sequence[str],
+    team_models: Sequence[str],
+) -> bool:
+    return (
+        user_api_key_dict.via_virtual_key
+        and user_api_key_dict.team_id is None
+        and requested_team_object is None
+        and user_api_key_dict.user_id is not None
+        and user_api_key_dict.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS
+        and user_api_key_dict.user_role not in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+        and not key_models
+        and not team_models
+    )
+
+
+async def personal_key_owner_visible_models(
+    *,
+    models: Sequence[str],
+    user_api_key_dict: UserAPIKeyAuth,
+    llm_router: Router | None,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache | None,
+    proxy_logging_obj: ProxyLogging | None,
+) -> tuple[str, ...]:
+    from litellm.proxy.auth.resolvers.grants import (
+        RestrictedModelGrant,
+        UnreadableModelGrant,
+        UnrestrictedModelGrant,
+        read_user_model_grant,
+    )
+
+    if user_api_key_cache is None or user_api_key_dict.user_id is None:
+        return ()
+    try:
+        owner: Final = await get_user_object(
+            user_id=user_api_key_dict.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            parent_otel_span=user_api_key_dict.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    except Exception:  # noqa: BLE001  # fail closed if user lookup raises any cache/DB error
+        verbose_proxy_logger.debug(
+            "Failed to load owner models while listing models for a personal virtual key",
+            exc_info=True,
+        )
+        return ()
+
+    grant: Final = read_user_model_grant(owner)
+    match grant:
+        case UnreadableModelGrant():
+            return ()
+        case UnrestrictedModelGrant():
+            return tuple(models)
+        case RestrictedModelGrant():
+            aliases: Final = key_model_aliases_for_auth_check(user_api_key_dict)
+            return tuple(
+                model
+                for model in models
+                if user_grant_allows_model(
+                    model=model,
+                    grant=grant,
+                    llm_router=llm_router,
+                    key_model_aliases=aliases,
+                )
+            )
 
 
 def personal_key_team_model_access_applies(valid_token: UserAPIKeyAuth | None) -> bool:
@@ -7687,6 +7836,7 @@ async def vector_store_access_check(
     valid_token: UserAPIKeyAuth | None,
     *,
     user_object: LiteLLM_UserTable | None = None,
+    project_object: LiteLLM_ProjectTableCachedObj | None = None,
     deny_by_default: bool = False,
 ):
     """
@@ -7727,6 +7877,13 @@ async def vector_store_access_check(
     registry_ids: Final = (
         _strict_requested_vector_store_ids(_typed_request_body(request_body))
         if deny_by_default
+        or (
+            project_object is not None
+            and (
+                project_object.object_permission_id is not None
+                or (project_object.object_permission is not None and project_object.object_permission.vector_stores)
+            )
+        )
         else (
             litellm.vector_store_registry.get_vector_store_ids_to_run(
                 non_default_params=request_body, tools=request_body.get("tools", None)
@@ -7763,16 +7920,46 @@ async def vector_store_access_check(
                 vector_store_ids_to_run=vector_store_ids_to_run,
                 object_permissions=grant,
             )
+    if project_object is not None:
+        project_grant: Final = await _cached_object_permission(
+            project_object.object_permission_id,
+            project_object.object_permission,
+            prisma_client,
+            user_api_key_cache,
+        )
+        if project_grant is not None:
+            _can_object_call_vector_stores(
+                object_type="project",
+                vector_store_ids_to_run=vector_store_ids_to_run,
+                object_permissions=project_grant,
+            )
+        elif project_object.object_permission_id is not None:
+            raise ProxyException(
+                message=(
+                    f"Project={project_object.project_id} permission "
+                    f"{project_object.object_permission_id} could not be loaded for vector store access check."
+                ),
+                type=ProxyErrorTypes.project_vector_store_access_denied,
+                param="vector_store",
+                code=status.HTTP_401_UNAUTHORIZED,
+            )
+    elif valid_token is not None and valid_token.project_id is not None:
+        raise ProxyException(
+            message=(f"Project={valid_token.project_id} could not be loaded for vector store access check."),
+            type=ProxyErrorTypes.project_vector_store_access_denied,
+            param="vector_store",
+            code=status.HTTP_401_UNAUTHORIZED,
+        )
     return True
 
 
 def _can_object_call_vector_stores(
-    object_type: Literal["key", "team", "org", "user"],
+    object_type: Literal["key", "team", "org", "user", "project"],
     vector_store_ids_to_run: Sequence[str],
     object_permissions: _VectorStorePermissionsRow | None,
 ):
     """
-    Raises ProxyException if the object (key, team, org) cannot access the specific vector store.
+    Raises ProxyException if the object (key, team, org, project) cannot access the specific vector store.
     """
     if object_permissions is None:
         return True

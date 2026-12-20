@@ -4848,6 +4848,11 @@ class TestLLMClassifier:
         assert call_kwargs["metadata"] == {**request_metadata, "internal_call_origin": "autorouter_classifier"}
 
 
+SONNET_4_6: Final = "anthropic/claude-sonnet-4-6"
+BEDROCK_INVOKE_SONNET_4_6: Final = "bedrock/us.anthropic.claude-sonnet-4-6"
+ADAPTIVE: Final = {"thinking": {"type": "adaptive"}}
+
+
 class TestRouterPreRoutingAliasOverrides:
     """
     Regression tests for: litellm_params configured on a complexity-router alias
@@ -5038,6 +5043,124 @@ class TestRouterPreRoutingAliasOverrides:
         assert "thinking" not in request_kwargs
         assert "output_config" not in request_kwargs
 
+    @staticmethod
+    def _effort_tier_router(reasoning_effort: str, deployments: tuple[tuple[str, float], ...]) -> Router:
+        return Router(
+            model_list=[
+                {
+                    "model_name": "smart-router",
+                    "litellm_params": {
+                        "model": "auto_router/complexity_router",
+                        "complexity_router_config": {
+                            "tiers": {
+                                "SIMPLE": {
+                                    "model_name": "small",
+                                    "litellm_params": {"reasoning_effort": reasoning_effort},
+                                }
+                            }
+                        },
+                    },
+                },
+                *(
+                    {"model_name": "small", "litellm_params": {"model": model, "weight": weight}}
+                    for model, weight in deployments
+                ),
+            ]
+        )
+
+    @staticmethod
+    async def _sent_to_the_deployment(router: Router, **request_params) -> dict:
+        mock_acompletion: Final = AsyncMock(
+            return_value=litellm.ModelResponse(choices=[{"message": {"content": "hi"}}])
+        )
+        with patch.object(litellm, "acompletion", mock_acompletion):
+            await router.acompletion(
+                model="smart-router", messages=[{"role": "user", "content": "hi"}], **request_params
+            )
+        return mock_acompletion.call_args.kwargs
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("deployments", "reasoning_effort", "client_thinking", "keeps_edit"),
+        [
+            pytest.param(((SONNET_4_6, 1),), "none", ADAPTIVE, False, id="none-over-requested-thinking"),
+            pytest.param((("anthropic/claude-sonnet-5", 1),), "none", {}, False, id="none-over-default-thinking"),
+            pytest.param(((SONNET_4_6, 1),), "none", {}, False, id="none-without-client-thinking"),
+            pytest.param(
+                ((SONNET_4_6, 1),), "none", {"thinking": {"type": "disabled"}}, False, id="none-over-disabled-thinking"
+            ),
+            pytest.param(((SONNET_4_6, 1),), "low", ADAPTIVE, True, id="low-keeps-thinking-on"),
+            pytest.param((("anthropic/claude-fable-5", 1),), "none", ADAPTIVE, True, id="always-on-model-still-thinks"),
+            pytest.param(
+                (("anthropic/claude-sonnet-5-5", 1),), "none", ADAPTIVE, False, id="none-maps-to-between-tools"
+            ),
+            pytest.param(
+                ((BEDROCK_INVOKE_SONNET_4_6, 1),), "none", ADAPTIVE, False, id="bedrock-invoke-follows-the-pin"
+            ),
+            pytest.param(
+                (("bedrock_mantle/claude-sonnet-4-6", 1),), "none", ADAPTIVE, False, id="bedrock-mantle-follows-the-pin"
+            ),
+            pytest.param((("openai/gpt-5.6", 1),), "none", ADAPTIVE, True, id="provider-without-the-edit"),
+            pytest.param(
+                ((BEDROCK_INVOKE_SONNET_4_6, 0), ("anthropic/claude-fable-5", 1)),
+                "none",
+                ADAPTIVE,
+                True,
+                id="always-on-deployment-picked-beside-one-that-stops-thinking",
+            ),
+            pytest.param(
+                ((BEDROCK_INVOKE_SONNET_4_6, 1), ("anthropic/claude-fable-5", 0)),
+                "none",
+                ADAPTIVE,
+                False,
+                id="deployment-that-stops-thinking-picked-beside-an-always-on-one",
+            ),
+        ],
+    )
+    async def test_tier_pinning_effort_none_removes_the_clear_thinking_edit_where_the_picked_deployment_stops_thinking(
+        self,
+        deployments: tuple[tuple[str, float], ...],
+        reasoning_effort: str,
+        client_thinking: Dict,
+        keeps_edit: bool,
+    ):
+        clear_thinking_edit: Final = {"type": "clear_thinking_20251015", "keep": "all"}
+        clear_tool_uses_edit: Final = {"type": "clear_tool_uses_20250919"}
+
+        sent: Final = await self._sent_to_the_deployment(
+            self._effort_tier_router(reasoning_effort, deployments),
+            **client_thinking,
+            context_management={"edits": [clear_thinking_edit, clear_tool_uses_edit]},
+        )
+
+        assert sent["reasoning_effort"] == reasoning_effort
+        assert sent["context_management"] == {
+            "edits": [clear_thinking_edit, clear_tool_uses_edit] if keeps_edit else [clear_tool_uses_edit]
+        }
+        assert "_effort_none_tier_pin" not in sent
+
+    @pytest.mark.asyncio
+    async def test_tier_pinning_effort_none_logs_the_clear_thinking_removal_once(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        clear_tool_uses_edit: Final = {"type": "clear_tool_uses_20250919"}
+
+        with (
+            caplog.at_level(logging.WARNING, logger="LiteLLM"),
+            caplog.at_level(logging.WARNING, logger="LiteLLM Router"),
+        ):
+            sent: Final = await self._sent_to_the_deployment(
+                self._effort_tier_router("none", ((SONNET_4_6, 1),)),
+                **ADAPTIVE,
+                context_management={"edits": [{"type": "clear_thinking_20251015"}, clear_tool_uses_edit]},
+            )
+
+        removals: Final = tuple(
+            record.getMessage() for record in caplog.records if "removed the clear_thinking" in record.getMessage()
+        )
+        assert sent["context_management"] == {"edits": [clear_tool_uses_edit]}
+        assert len(removals) == 1, removals
+
     def test_drop_client_effort_carriers_helper_edge_shapes(self):
         no_pin: Dict = {"thinking": {"type": "adaptive"}}
         Router._drop_client_carriers_a_tier_pin_supersedes(no_pin, {"temperature": 0.1})
@@ -5184,7 +5307,7 @@ class TestRouterPreRoutingAliasOverrides:
         import time
 
         monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
-        (tmp_path / "api-key.json").write_text(json.dumps({"token": "tid=test", "expires_at": int(time.time()) + 3600}))
+        (tmp_path / "access-token").write_text("gho_test")
         router = Router(
             model_list=[
                 {
@@ -14749,7 +14872,7 @@ class TestContextWindowEscalation:
         import time
 
         monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
-        (tmp_path / "api-key.json").write_text(json.dumps({"token": "tid=test", "expires_at": int(time.time()) + 3600}))
+        (tmp_path / "access-token").write_text("gho_test")
         router = ComplexityRouter(
             model_name="test-router",
             litellm_router_instance=Router(

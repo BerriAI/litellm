@@ -160,6 +160,7 @@ if MCP_AVAILABLE:
         delete_mcp_server,
         delete_user_credential,
         delete_user_env_vars,
+        delete_user_oauth_credential_if_grant_matches,
         get_all_mcp_servers,
         get_draft_mcp_server,
         get_mcp_server,
@@ -196,6 +197,11 @@ if MCP_AVAILABLE:
     )
     from litellm.proxy._experimental.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
+    )
+    from litellm.proxy._experimental.mcp_server.oauth_utils import (
+        ADMIN_CONFIGURED_OAUTH_URL_FIELDS,
+        stamp_admin_oauth_url_trust,
+        strip_admin_oauth_url_trust,
     )
     from litellm.proxy._experimental.mcp_server.server_resolution import (
         MCPServerTargetCatalog,
@@ -269,6 +275,7 @@ if MCP_AVAILABLE:
         validate_mcp_protocol_transport,
     )
     from litellm.types.mcp_server.mcp_server_manager import MCPServer, PinnedMCPTool
+    from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 
     @dataclass
     class _TemporaryMCPServerEntry:
@@ -687,7 +694,7 @@ if MCP_AVAILABLE:
         return redacted_server.model_copy(
             update={
                 "mcp_info": {
-                    **(redacted_server.mcp_info or {}),
+                    **(strip_admin_oauth_url_trust(redacted_server.mcp_info) or {}),
                     "is_public": is_public,
                     "is_public_explicit": is_public and redacted_server.server_id in (litellm.public_mcp_servers or ()),
                 }
@@ -1634,6 +1641,7 @@ if MCP_AVAILABLE:
         payload.approval_status = MCPApprovalStatus.pending_review
         payload.submitted_by = user_api_key_dict.user_id
         payload.submitted_at = datetime.now(timezone.utc)
+        payload.mcp_info = strip_admin_oauth_url_trust(payload.mcp_info)
 
         try:
             new_mcp_server: Final = await create_mcp_server_if_identifier_free(
@@ -2070,6 +2078,7 @@ if MCP_AVAILABLE:
         payload.approval_status = MCPApprovalStatus.active
         payload.submitted_by = None
         payload.submitted_at = None
+        payload.mcp_info = stamp_admin_oauth_url_trust(payload.mcp_info, payload=payload)
 
         # The database write is the commit point: if it fails nothing was
         # persisted and the request is a genuine failure.
@@ -2363,13 +2372,13 @@ if MCP_AVAILABLE:
                             # no key supplied).
                             pass
                         else:
-                            return UserAPIKeyAuth()
+                            return MCPUnsignedCaller()
                     else:
                         # /authorize and other PKCE-flow GETs are safe to
                         # bypass: PKCE binds the upstream issuer's ``code``
                         # to the original ``code_challenge`` so no anonymous
                         # token can be minted via the redirect alone.
-                        return UserAPIKeyAuth()
+                        return MCPUnsignedCaller()
 
         request_data = await read_request_body(  # rebind-ok: pre-existing rebinding on a rename-only line
             request=request
@@ -2799,12 +2808,21 @@ if MCP_AVAILABLE:
         # Only delete if the stored credential is actually an OAuth2 token.
         # This prevents accidentally deleting a BYOK credential if one exists
         # for the same (user_id, server_id) pair.
-        cred_to_delete: Final = await get_user_oauth_credential(prisma_client, target_user_id, server_id)
+        cred_to_delete: Final = await get_user_oauth_credential(
+            prisma_client, target_user_id, server_id, use_writer=True, include_invalidated=True
+        )
         if cred_to_delete is not None:
-            try:
-                await delete_user_credential(prisma_client, target_user_id, server_id)
-            except RecordNotFoundError:
-                pass  # Already gone — treat as a successful delete
+            delete_result: Final = await delete_user_oauth_credential_if_grant_matches(
+                prisma_client,
+                target_user_id,
+                server_id,
+                grant_generation=cred_to_delete.get("grant_id") or cred_to_delete.get("connected_at"),
+            )
+            if delete_result == "changed":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"error": "oauth_credential_changed"},
+                )
             from litellm.proxy._experimental.mcp_server.mcp_server_manager import (  # noqa: PLC0415
                 global_mcp_server_manager,
             )
@@ -3293,12 +3311,22 @@ if MCP_AVAILABLE:
                     },
                 )
 
+        cred_url_keys_updated: Final = (
+            "credentials" in payload_fields_set
+            and isinstance(payload.credentials, Mapping)
+            and bool({"token_exchange_endpoint", "id_jag_resource_token_endpoint"} & payload.credentials.keys())
+        )
+        url_fields_updated: Final = cred_url_keys_updated or any(
+            f in payload_fields_set for f in ADMIN_CONFIGURED_OAUTH_URL_FIELDS
+        )
+
         # try to update the mcp server
         mcp_server_record_updated: Final = await update_mcp_server(
             prisma_client,
             payload,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             fields_set=payload_fields_set,
+            stamp_oauth_urls=url_fields_updated or "mcp_info" in payload_fields_set,
         )
 
         if isinstance(mcp_server_record_updated, McpIdentifierConflict):

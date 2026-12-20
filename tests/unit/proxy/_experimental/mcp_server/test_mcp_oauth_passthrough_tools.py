@@ -5,6 +5,7 @@ from litellm.proxy._experimental.mcp_server import operations as mcp_operations
 import asyncio
 import logging
 import sys
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -24,6 +25,7 @@ from litellm.proxy._experimental.mcp_server.mcp_server_manager import (
     MCPServerManager,
     _extract_upstream_auth_failure,
 )
+from litellm.proxy._experimental.mcp_server.scope_challenge import OAuthScopeResponse, is_listing_request
 from litellm.proxy._types import MCPTransport
 from litellm.types.mcp import MCPAuth
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -242,6 +244,20 @@ def test_to_http_exception_preserves_upstream_www_authenticate(public_detail: ob
     }
 
 
+def test_managed_reauth_replaces_an_upstream_challenge_with_the_gateway_challenge():
+    err: Final = MCPUpstreamAuthError(
+        status_code=401,
+        www_authenticate='Bearer resource_metadata="https://upstream/.well-known/oauth-protected-resource"',
+        server_name="sample_docs",
+        managed_reauth=True,
+    )
+
+    http_exc: Final = err.to_http_exception(base_url="https://gateway.example.com/")
+    assert http_exc.headers == {
+        "www-authenticate": 'Bearer resource_metadata="https://gateway.example.com/.well-known/oauth-protected-resource/mcp/sample_docs"'
+    }
+
+
 def test_to_http_exception_skips_fabrication_when_base_url_missing():
     """Without ``base_url`` we cannot build an RFC 9728 §3.2-compliant absolute
     URI, so we omit the fabricated ``WWW-Authenticate`` challenge entirely
@@ -340,7 +356,6 @@ async def test_aggregate_list_tools_absorbs_one_unauthenticated_server():
 
     from mcp.types import Tool as MCPTool
 
-    from litellm.proxy._experimental.mcp_server import server as mcp_server
     from litellm.proxy._types import UserAPIKeyAuth
 
     delegate = _http_server(
@@ -375,12 +390,10 @@ async def test_aggregate_list_tools_absorbs_one_unauthenticated_server():
 
 
 @pytest.mark.asyncio
-async def test_single_server_route_also_absorbs_upstream_auth_error():
+async def test_single_server_route_also_absorbs_upstream_auth_error() -> None:
     """A single-server route (/<server>/mcp) absorbs an upstream-auth error just like the aggregate:
     the failing server contributes no tools and an "auth_required" outcome rather than re-raising.
-    Surfacing it to the client as a 401 + WWW-Authenticate challenge cannot be done from this list
-    handler — the MCP session manager serializes a raise into a JSON-RPC error, not an HTTP 401 — so
-    re-auth surfacing is handled by a request-scope preemptive check, tracked separately."""
+    The 401 a single-server request receives is sent through its scope response, not raised from here."""
     from unittest.mock import patch
 
     from litellm.proxy._experimental.mcp_server import server as mcp_server
@@ -531,12 +544,12 @@ async def test_scope_challenge_replaces_pending_stream_headers_once():
 
     send = AsyncMock()
     response = OAuthScopeResponse(send, "https://gateway.example", "/docs/mcp")
-    await response({"type": "http.response.start", "status": 200, "headers": []})
+    headers: Final = asyncio.create_task(response({"type": "http.response.start", "status": 200, "headers": []}))
     body = asyncio.create_task(response({"type": "http.response.body", "body": b"event: message\n"}))
     await asyncio.sleep(0)
     send.assert_not_awaited()
     response.deny(MCPUpstreamAuthError(403, None, "docs", required_scope="tools.write"))
-    await asyncio.wait_for(body, 1)
+    await asyncio.wait_for(asyncio.gather(headers, body), 1)
     await response({"type": "http.response.body", "body": b"private tool error"})
     assert send.await_count == 2
     start, result = [call.args[0] for call in send.await_args_list]
@@ -567,7 +580,7 @@ async def test_scope_authorization_releases_progress_without_waiting_for_tool_re
     context = ServerRequestContext(session=MagicMock(), lifespan_context={}, protocol_version="2025-11-25", method="tools/call", request=request)
     token = active_mcp_request_ctx_var.set(context)
     try:
-        await gate({"type": "http.response.start", "status": 200, "headers": []})
+        headers: Final = asyncio.create_task(gate({"type": "http.response.start", "status": 200, "headers": []}))
         progress = asyncio.create_task(gate({"type": "http.response.body", "body": b"progress", "more_body": True}))
         await asyncio.sleep(0)
         for method, status in [("initialize", 200), ("tools/list", 200), ("tools/call", 403)]:
@@ -582,7 +595,7 @@ async def test_scope_authorization_releases_progress_without_waiting_for_tool_re
         upstream = MCPClient(server_url="https://upstream.example/mcp")
         async with upstream._create_httpx_client_factory(transport=httpx2.MockTransport(lambda request: httpx2.Response(200, content=b"tool result")))() as client:
             async with client.stream("POST", "https://upstream.example/mcp", json={"method": "tools/call"}):
-                await asyncio.wait_for(progress, 1)
+                await asyncio.wait_for(asyncio.gather(headers, progress), 1)
                 assert send.await_args_list[-1].args[0]["body"] == b"progress"
         gate.deny(MCPUpstreamAuthError(403, None, "docs", required_scope="tools.write"))
         await gate({"type": "http.response.body", "body": b"result"})
@@ -697,13 +710,14 @@ async def test_scope_challenges_are_isolated_between_concurrent_requests():
         context = ServerRequestContext(session=MagicMock(), lifespan_context={}, protocol_version="2025-11-25", method="tools/call", request=Request({"type": "http", SCOPE_RESPONSE_KEY: gate}))
         token = active_mcp_request_ctx_var.set(context)
         try:
-            await gate({"type": "http.response.start", "status": 200, "headers": []})
+            headers: Final = asyncio.create_task(gate({"type": "http.response.start", "status": 200, "headers": []}))
             await asyncio.sleep(0)
             assert get_scope_response() is gate
             if denied:
                 gate.deny(MCPUpstreamAuthError(403, None, "docs", required_scope="tools.write"))
             else:
                 await record_upstream_tool_authorization(httpx2.Response(200, request=httpx2.Request("POST", "https://upstream.example/mcp", json={"method": "tools/call"})), pending=get_scope_response())
+            await headers
             await gate({"type": "http.response.body", "body": b"done"})
             return send.await_args_list[0].args[0]["status"]
         finally:
@@ -736,6 +750,48 @@ async def test_scope_middleware_preserves_non_http_requests():
     assert returned.content[0].text == "tools/call"
 
 
+@pytest.mark.parametrize(
+    ("server_name", "path", "resource"),
+    [
+        pytest.param("alpha", "/mcp/alpha,beta", "", id="several-servers-share-the-gateway-resource"),
+        pytest.param("a,b", "/mcp/a,b", "/mcp/a,b", id="one-server-named-with-a-comma-keeps-its-own"),
+    ],
+)
+def test_managed_reauth_metadata_follows_the_route_the_client_addressed(
+    server_name: str, path: str, resource: str
+) -> None:
+    error: Final = MCPUpstreamAuthError(401, None, server_name, managed_reauth=True)
+
+    response: Final = error.to_http_exception("https://gateway.test", path)
+
+    assert response.headers["www-authenticate"] == (
+        f'Bearer resource_metadata="https://gateway.test/.well-known/oauth-protected-resource{resource}"'
+    )
+
+
+@pytest.mark.parametrize("path", ["/mcp", "/toolset/demo/mcp"])
+def test_managed_reauth_on_an_aggregate_route_names_the_aggregate_resource(path: str) -> None:
+    from urllib.parse import urlsplit
+
+    from mcp.shared.auth_utils import check_resource_allowed
+
+    error: Final = MCPUpstreamAuthError(
+        401,
+        'Bearer resource_metadata="https://upstream/.well-known/oauth-protected-resource"',
+        "docs",
+        managed_reauth=True,
+    )
+    response: Final = error.to_http_exception("https://gateway.test", path)
+    challenge: Final = response.headers["www-authenticate"]
+    assert challenge == 'Bearer resource_metadata="https://gateway.test/.well-known/oauth-protected-resource"'
+    metadata_path: Final = urlsplit(challenge.split('resource_metadata="', 1)[1].split('"', 1)[0]).path
+    resource_path: Final = metadata_path.removeprefix("/.well-known/oauth-protected-resource")
+    assert check_resource_allowed(
+        requested_resource=f"https://gateway.test{path}",
+        configured_resource=f"https://gateway.test{resource_path}",
+    ), "the SDK must accept the advertised resource before it can reauthorize"
+
+
 @pytest.mark.parametrize("path", ["/mcp", "/toolset/demo/mcp"])
 def test_managed_step_up_metadata_matches_the_sdk_configured_resource(path):
     from mcp.shared.auth_utils import check_resource_allowed
@@ -751,3 +807,97 @@ def test_managed_step_up_metadata_matches_the_sdk_configured_resource(path):
         requested_resource=f"https://gateway.test{path}",
         configured_resource=f"https://gateway.test{resource_path}",
     ), "the SDK must accept the advertised resource before it can reauthorize"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}', True),
+        (b'{"jsonrpc":"2.0","id":1,"method":"prompts/list"}', True),
+        (b'{"jsonrpc":"2.0","id":1,"method":"resources/list"}', True),
+        (b'{"jsonrpc":"2.0","id":1,"method":"resources/templates/list"}', True),
+        (b'{"jsonrpc":"2.0","id":1,"method":"tools/call"}', False),
+        (b'{"jsonrpc":"2.0","id":1,"method":"initialize"}', False),
+        (b'{"jsonrpc":"2.0","id":1,"method":["tools/list"]}', False),
+        (b'{"jsonrpc":"2.0","id":1}', False),
+        (b"not json", False),
+    ],
+)
+def test_listing_requests_are_recognised_by_method(body: bytes, expected: bool) -> None:
+    assert is_listing_request(body) is expected
+
+
+async def _pending_listing_response(gate: OAuthScopeResponse, send: AsyncMock) -> "asyncio.Task[None]":
+    task: Final = asyncio.create_task(gate({"type": "http.response.start", "status": 200, "headers": []}))
+    await asyncio.sleep(0)
+    send.assert_not_awaited()
+    return task
+
+
+@pytest.mark.asyncio
+async def test_reauth_denial_replaces_the_pending_listing_response_with_the_gateway_challenge() -> None:
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(send, "https://gateway.example", "/docs/mcp", reauthorize_as="docs")
+    started: Final = await _pending_listing_response(gate, send)
+
+    gate.deny_reauth()
+    await asyncio.wait_for(started, 1)
+
+    start, body = [call.args[0] for call in send.await_args_list]
+    assert start["status"] == 401
+    assert dict(start["headers"])[b"www-authenticate"].decode() == (
+        'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource/docs/mcp"'
+    )
+    assert body["body"] == b'{"detail":"Unauthorized"}'
+
+
+@pytest.mark.asyncio
+async def test_a_gate_that_does_not_reauthorize_ignores_a_reauth_denial() -> None:
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(send, "https://gateway.example", "/docs/mcp")
+    started: Final = await _pending_listing_response(gate, send)
+
+    gate.deny_reauth()
+    assert gate.pending
+    gate.allow()
+    await asyncio.wait_for(started, 1)
+
+    assert [call.args[0]["status"] for call in send.await_args_list] == [200]
+
+
+@pytest.mark.asyncio
+async def test_scope_step_up_denial_still_ignores_an_unauthorized_response() -> None:
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(send, "https://gateway.example", "/docs/mcp", reauthorize_as="docs")
+    started: Final = await _pending_listing_response(gate, send)
+
+    gate.deny(MCPUpstreamAuthError(401, None, "docs"))
+    assert gate.pending
+    gate.allow()
+    await asyncio.wait_for(started, 1)
+
+    assert [call.args[0]["status"] for call in send.await_args_list] == [200]
+
+
+@pytest.mark.asyncio
+async def test_managed_reauth_denial_replaces_the_pending_tool_response_with_the_gateway_challenge() -> None:
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(send, "https://gateway.example", "/docs/mcp")
+    started: Final = await _pending_listing_response(gate, send)
+
+    gate.deny(
+        MCPUpstreamAuthError(
+            401,
+            'Bearer resource_metadata="https://upstream/.well-known/oauth-protected-resource"',
+            "docs",
+            managed_reauth=True,
+        )
+    )
+    await asyncio.wait_for(started, 1)
+
+    start, body = [call.args[0] for call in send.await_args_list]
+    assert start["status"] == 401
+    assert dict(start["headers"])[b"www-authenticate"].decode() == (
+        'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource/docs/mcp"'
+    )
+    assert body["body"] == b'{"detail":"Unauthorized"}'

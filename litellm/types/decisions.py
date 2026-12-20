@@ -277,9 +277,29 @@ class DecisionsResponse(_HiddenParamsResponse):
     model_config = ConfigDict(extra="allow", frozen=True)
 
 
+class OpenAIDecisionPromptCacheBreakpoint(LiteLLMPydanticObjectBase):
+    mode: Literal["explicit"]
+    ttl: str | None = None
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
+class OpenAIDecisionPromptCacheOptions(LiteLLMPydanticObjectBase):
+    mode: str | None = None
+    ttl: str | None = None
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
+class OpenAIDecisionPromptCacheOptionsFields(TypedDict, total=False):
+    mode: ReadOnly[Literal["implicit", "explicit"]]
+    ttl: ReadOnly[Literal["30m", "12h"]]
+
+
 class OpenAIDecisionInputText(LiteLLMPydanticObjectBase):
     type: Literal["input_text"]
     text: str
+    prompt_cache_breakpoint: OpenAIDecisionPromptCacheBreakpoint | None = None
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -288,6 +308,7 @@ class OpenAIDecisionInputImage(LiteLLMPydanticObjectBase):
     type: Literal["input_image"]
     image_url: str
     detail: str | None = None
+    prompt_cache_breakpoint: OpenAIDecisionPromptCacheBreakpoint | None = None
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -306,11 +327,19 @@ OpenAIDecisionContentPart: TypeAlias = Annotated[
 
 
 class OpenAIDecisionInputMessage(LiteLLMPydanticObjectBase):
-    role: Literal["user"] = "user"
+    role: Literal["user", "developer", "system"] = "user"
     type: Literal["message"] = "message"
     content: str | Sequence[OpenAIDecisionContentPart]
 
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+    @model_validator(mode="after")
+    def _developer_and_system_are_text(self) -> "OpenAIDecisionInputMessage":
+        if self.role == "user" or isinstance(self.content, str):
+            return self
+        if any(not isinstance(part, OpenAIDecisionInputText) for part in self.content):
+            raise ValueError(f"{self.role} messages only accept input text")
+        return self
 
 
 OpenAIDecisionInput: TypeAlias = str | Sequence[OpenAIDecisionInputMessage]
@@ -396,7 +425,9 @@ class OpenAIDecisionRequestBody(DecisionsMediaBody):
         OpenAIDecisionInput,
         Field(
             description=(
-                "The text being judged, or user messages whose content mixes input_text, input_image and input_json parts"
+                "The text being judged, or user, developer, and system messages. "
+                "Developer and system messages are input text. "
+                "User messages can mix input_text, input_image and input_json parts."
             )
         ),
     ]
@@ -412,6 +443,11 @@ class OpenAIDecisionRequestBody(DecisionsMediaBody):
         str | None,
         Field(description="A stable id for your end user. Sent to OpenAI and dropped for other providers"),
     ] = None
+    prompt_cache_key: Annotated[
+        str | None,
+        Field(description="Partitions prompt-cache reuse. Sent to OpenAI and dropped for other providers"),
+    ] = None
+    prompt_cache_options: OpenAIDecisionPromptCacheOptions | None = None
 
     model_config = ConfigDict(extra="allow", frozen=True)
 
@@ -485,9 +521,21 @@ OpenAIDecisionAnswer: TypeAlias = Annotated[
 ]
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
+class OpenAIDecisionCacheWriteTokensDetails(LiteLLMPydanticObjectBase):
+    ttl_30m_tokens: int = 0
+    ttl_12h_tokens: int = 0
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
 class OpenAIDecisionInputTokensDetails(LiteLLMPydanticObjectBase):
     cached_tokens: int = 0
     cache_write_tokens: int = 0
+    cache_write_tokens_details: OpenAIDecisionCacheWriteTokensDetails | None = Field(default=None, exclude_if=_is_none)
 
     model_config = ConfigDict(frozen=True)
 
@@ -584,6 +632,8 @@ class DecisionsIRRequest:
     input: DecisionsIRState | DecisionsIRMessages
     questions: tuple[DecisionsIRQuestion, ...]
     safety_identifier: str | None = None
+    prompt_cache_key: str | None = None
+    prompt_cache_options: OpenAIDecisionPromptCacheOptions | None = None
     assets: Mapping[str, DecisionsAsset] = field(default_factory=lambda: _NO_ASSETS)
     audio: tuple[DecisionsAudio, ...] = ()
     videos: tuple[DecisionsVideo, ...] = ()
@@ -652,6 +702,7 @@ class DecisionsIRUsage:
     output_tokens: int = 0
     cached_tokens: int = 0
     cache_write_tokens: int = 0
+    cache_write_tokens_details: OpenAIDecisionCacheWriteTokensDetails | None = None
     reasoning_tokens: int = 0
     extra: Mapping[str, object] = field(default_factory=lambda: _NO_EXTRA)
 

@@ -528,6 +528,72 @@ async def test_can_key_call_resolved_model_teamless_all_team_models_passes():
         mock_call.assert_not_awaited()
 
 
+_LEGACY_KEY_CONFIG: Final = {"model_list": [{"model_name": "gpt-4o-mini", "litellm_params": {"model": "gpt-4o-mini"}}]}
+
+
+async def _check_key_model_gate(
+    monkeypatch: pytest.MonkeyPatch, gate: str, token: UserAPIKeyAuth, request_data: dict[str, object]
+) -> None:
+    from litellm import Router
+    from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
+    from litellm.proxy.auth.user_api_key_auth import enforce_key_and_fallback_model_access
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": f"openai/{name}", "api_key": "test-key"}}
+            for name in ("gpt-4o", "gpt-4o-mini")
+        ]
+    )
+    if gate == "resolved model":
+        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+        await can_key_call_resolved_model(
+            model=str(request_data["model"]), llm_model_list=None, valid_token=token, llm_router=router
+        )
+        return
+    await enforce_key_and_fallback_model_access(
+        valid_token=token,
+        request_data=request_data,
+        route="/chat/completions",
+        request=None,
+        llm_model_list=None,
+        llm_router=router,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config", [{}, _LEGACY_KEY_CONFIG], ids=["no config", "legacy config"])
+@pytest.mark.parametrize(
+    "gate, key_models, request_data, allowed",
+    [
+        pytest.param("request", ["gpt-4o"], {"model": "gpt-4o"}, True, id="listed model"),
+        pytest.param("request", ["gpt-4o"], {"model": "gpt-4o-mini"}, False, id="unlisted model"),
+        pytest.param(
+            "request", ["gpt-4o"], {"model": "gpt-4o", "fallbacks": ["gpt-4o-mini"]}, False, id="unlisted fallback"
+        ),
+        pytest.param("request", [], {"model": "gpt-4o-mini"}, True, id="no model list"),
+        pytest.param("resolved model", ["gpt-4o"], {"model": "gpt-4o"}, True, id="resolved listed model"),
+        pytest.param("resolved model", ["gpt-4o"], {"model": "gpt-4o-mini"}, False, id="resolved unlisted model"),
+        pytest.param("resolved model", [], {"model": "gpt-4o-mini"}, True, id="resolved with no model list"),
+    ],
+)
+async def test_key_model_list_is_enforced_whatever_config_the_key_stores(
+    monkeypatch: pytest.MonkeyPatch,
+    config: dict[str, object],
+    gate: str,
+    key_models: list[str],
+    request_data: dict[str, object],
+    allowed: bool,
+) -> None:
+    token: Final = UserAPIKeyAuth(api_key="test-key", models=key_models, config=config)
+
+    if allowed:
+        await _check_key_model_gate(monkeypatch, gate, token, request_data)
+        return
+    with pytest.raises(ProxyException) as denied:
+        await _check_key_model_gate(monkeypatch, gate, token, request_data)
+    assert denied.value.type == ProxyErrorTypes.key_model_access_denied
+
+
 @pytest.mark.asyncio
 async def test_can_team_access_model_all_team_models_expands_router_models():
     from litellm import Router
@@ -10607,9 +10673,47 @@ def test_route_skips_budget_checks_marks_only_spend_free_routes() -> None:
     assert route_skips_budget_checks(route="/v1/chat/completions") is False
 
 
-def test_request_skips_budget_checks_extends_route_rule_with_zero_cost_models() -> None:
-    assert request_skips_budget_checks(route="/v1/models", model=None, llm_router=None) is True
-    assert request_skips_budget_checks(route="/v1/chat/completions", model=None, llm_router=None) is False
+@pytest.mark.parametrize(
+    "route, request_body, model, expected",
+    [
+        ("/v1/models", None, None, True),
+        ("/v1/models", None, "paid", True),
+        ("/v1/chat/completions", None, None, False),
+        ("/v1/chat/completions", None, "free", True),
+        ("/v1/chat/completions", None, "paid", False),
+        ("/mcp", {"method": "tools/list"}, "paid", True),
+        ("/mcp", {"method": "tools/call"}, "paid", False),
+        ("/mcp", None, "paid", False),
+        ("/mcp/tools/call", {"method": "initialize"}, "paid", False),
+        ("/health/services", None, "paid", False),
+    ],
+)
+def test_request_skips_budget_checks_for_non_spending_requests(
+    route: str, request_body: Mapping[str, object] | None, model: str | None, expected: bool
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "free",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "input_cost_per_token": 0,
+                    "output_cost_per_token": 0,
+                },
+            },
+            {
+                "model_name": "paid",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "input_cost_per_token": 1,
+                    "output_cost_per_token": 1,
+                },
+            },
+        ]
+    )
+    assert (
+        request_skips_budget_checks(route=route, model=model, llm_router=router, request_body=request_body) is expected
+    )
 
 
 def _agent_model_ceiling_resolver(
@@ -11273,3 +11377,164 @@ async def test_authoritative_group_grants_propagate_policy_outages(
             await get_agent_ids_from_access_groups(["group"], check_db_only=True)
     else:
         assert await get_agent_ids_from_access_groups(["group"]) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "project_vector_stores,requested_store,denied_by",
+    [
+        (["vs-allowed"], "vs-private", ProxyErrorTypes.project_vector_store_access_denied),
+        (["vs-allowed"], "vs-allowed", None),
+        ([], "vs-private", None),
+        (None, "vs-private", None),
+    ],
+    ids=["project-denies-private", "project-allows-listed", "project-empty-allows-all", "project-none-allows-all"],
+)
+async def test_vector_store_access_check_enforces_project_allowlist(
+    project_vector_stores: list[str] | None,
+    requested_store: str,
+    denied_by: ProxyErrorTypes | None,
+) -> None:
+    from litellm.proxy._types import LiteLLM_ProjectTableCachedObj
+
+    valid_token: Final = UserAPIKeyAuth(
+        token="project-bound-key",
+        project_id="proj-1",
+        object_permission_id="key-permission",
+        object_permission=_allowlist("key-permission", ["vs-allowed", "vs-private"]),
+    )
+    project_object: Final = LiteLLM_ProjectTableCachedObj(
+        project_id="proj-1",
+        object_permission_id="proj-permission" if project_vector_stores is not None else None,
+        object_permission=_allowlist("proj-permission", project_vector_stores)
+        if project_vector_stores is not None
+        else None,
+    )
+    request_body: Final[dict[str, object]] = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "lookup"}],
+        "retrieval_config": {"vector_store_id": requested_store},
+    }
+    with (
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.proxy.proxy_server.prisma_client", MagicMock()
+        ),
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.vector_store_registry", VectorStoreRegistry()
+        ),
+    ):
+        await _assert_rag_query_outcome(
+            vector_store_access_check(
+                request_body=request_body,
+                team_object=None,
+                valid_token=valid_token,
+                project_object=project_object,
+            ),
+            denied_by,
+        )
+
+
+@pytest.mark.asyncio
+async def test_vector_store_access_check_rejects_malformed_ids_when_project_restricts() -> None:
+    from litellm.proxy._types import LiteLLM_ProjectTableCachedObj
+
+    valid_token: Final = UserAPIKeyAuth(token="project-bound-key", project_id="proj-1")
+    project_object: Final = LiteLLM_ProjectTableCachedObj(
+        project_id="proj-1",
+        object_permission_id="proj-permission",
+        object_permission=_allowlist("proj-permission", ["vs-allowed"]),
+    )
+    request_body: Final[dict[str, object]] = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "lookup"}],
+        "vector_store_ids": 7,
+    }
+    with (
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.proxy.proxy_server.prisma_client", MagicMock()
+        ),
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.vector_store_registry", VectorStoreRegistry()
+        ),
+    ):
+        with pytest.raises(ProxyException) as exc_info:
+            await vector_store_access_check(
+                request_body=request_body,
+                team_object=None,
+                valid_token=valid_token,
+                project_object=project_object,
+            )
+    assert exc_info.value.code == "400"
+    assert exc_info.value.type == "invalid_request_error"
+
+
+@pytest.mark.asyncio
+async def test_vector_store_access_check_fails_closed_when_project_permission_unreadable() -> None:
+    from litellm.proxy._types import LiteLLM_ProjectTableCachedObj
+
+    valid_token: Final = UserAPIKeyAuth(token="project-bound-key", project_id="proj-1")
+    project_object: Final = LiteLLM_ProjectTableCachedObj(
+        project_id="proj-1",
+        object_permission_id="proj-permission",
+        object_permission=None,
+    )
+    request_body: Final[dict[str, object]] = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "lookup"}],
+        "retrieval_config": {"vector_store_id": "vs-private"},
+    }
+    failing_prisma: Final = MagicMock()
+    failing_prisma.db.litellm_objectpermissiontable.find_unique = AsyncMock(side_effect=RuntimeError("db down"))
+    with (
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.proxy.proxy_server.prisma_client", failing_prisma
+        ),
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()
+        ),
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.vector_store_registry", VectorStoreRegistry()
+        ),
+    ):
+        await _assert_rag_query_outcome(
+            vector_store_access_check(
+                request_body=request_body,
+                team_object=None,
+                valid_token=valid_token,
+                project_object=project_object,
+            ),
+            ProxyErrorTypes.project_vector_store_access_denied,
+        )
+
+
+@pytest.mark.asyncio
+async def test_vector_store_access_check_fails_closed_when_project_row_missing() -> None:
+    valid_token: Final = UserAPIKeyAuth(token="project-bound-key", project_id="proj-1")
+    request_body: Final[dict[str, object]] = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "lookup"}],
+        "retrieval_config": {"vector_store_id": "vs-private"},
+    }
+    with (
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.proxy.proxy_server.prisma_client", MagicMock()
+        ),
+        patch(  # test-quality-ok: production auth reads this module global; no dependency injection seam exists
+            "litellm.vector_store_registry", VectorStoreRegistry()
+        ),
+    ):
+        await _assert_rag_query_outcome(
+            vector_store_access_check(
+                request_body=request_body,
+                team_object=None,
+                valid_token=valid_token,
+                project_object=None,
+            ),
+            ProxyErrorTypes.project_vector_store_access_denied,
+        )
+
+
+def _allowlist(object_permission_id: str, vector_stores: list[str] | None) -> LiteLLM_ObjectPermissionTable | None:
+    if vector_stores is None:
+        return None
+    return LiteLLM_ObjectPermissionTable(object_permission_id=object_permission_id, vector_stores=vector_stores)

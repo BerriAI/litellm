@@ -138,6 +138,8 @@ class MCPServer(LiteLLMBaseModel):
     configured_authorization_url: str | None = None
     configured_token_url: str | None = None
     configured_registration_url: str | None = None
+    oauth_endpoints_from_config: bool = Field(default=False, frozen=True, exclude=True)
+    admin_trusted_oauth_urls: dict[str, str] = Field(default_factory=dict, frozen=True, exclude=True)
     configured_scopes: tuple[str, ...] | None = None
     # How the gateway authenticates to the upstream token endpoint. When
     # "client_secret_basic" the credentials go in an HTTP Basic Authorization
@@ -376,6 +378,12 @@ class MCPServer(LiteLLMBaseModel):
         discovered ``authorization_url`` / ``token_url`` enriches only the gateway's own OAuth front
         door and is never a precondition for opening a session."""
         return self.is_true_passthrough or self.is_oauth_delegate
+
+    @property
+    def reauthorizes_in_client(self) -> bool:
+        """True when a caller can fix an upstream 401 by authenticating again: the client-forwarded
+        token modes and gateway-vaulted per-user OAuth."""
+        return self.is_client_forwarded_token or (self.is_gateway_managed_oauth2 and self.needs_user_oauth_token)
 
     @property
     def is_dcr_bridge(self) -> bool:

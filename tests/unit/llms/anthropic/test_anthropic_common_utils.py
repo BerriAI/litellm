@@ -11,6 +11,7 @@ Verifies that:
 """
 
 import json
+import logging
 import os
 import sys
 import threading
@@ -1611,6 +1612,122 @@ class TestAnthropicThinkingSignatureSelfHeal:
         assert "thinking" not in data
         assert data["messages"] == []
 
+    @pytest.mark.parametrize("thinking", [{"type": "adaptive"}, {"type": "enabled", "budget_tokens": 1024}])
+    def test_strip_thinking_request_dict_keeps_thinking_for_a_clear_thinking_edit(
+        self, thinking: dict[str, object]
+    ) -> None:
+        from litellm.llms.anthropic.common_utils import (
+            strip_thinking_blocks_from_anthropic_messages_request_dict,
+        )
+
+        context_management: Final = {
+            "edits": [{"type": "clear_thinking_20251015", "keep": "all"}, {"type": "clear_tool_uses_20250919"}]
+        }
+        data: Final[dict[str, object]] = {
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": "unsigned"}]},
+            ],
+            "thinking": thinking,
+            "context_management": context_management,
+        }
+        strip_thinking_blocks_from_anthropic_messages_request_dict(data)
+        assert data == {
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": thinking,
+            "context_management": context_management,
+        }
+
+    def test_strip_thinking_request_dict_drops_thinking_without_a_clear_thinking_edit(self) -> None:
+        from litellm.llms.anthropic.common_utils import (
+            strip_thinking_blocks_from_anthropic_messages_request_dict,
+        )
+
+        data: Final[dict[str, object]] = {
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "adaptive"},
+            "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]},
+        }
+        strip_thinking_blocks_from_anthropic_messages_request_dict(data)
+        assert data == {
+            "messages": [{"role": "user", "content": "hi"}],
+            "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]},
+        }
+
+    @pytest.mark.parametrize(
+        ("context_management", "expected"),
+        [
+            pytest.param(
+                {"edits": [{"type": "clear_thinking_20990101"}, {"type": "clear_tool_uses_20250919"}]},
+                {"edits": [{"type": "clear_tool_uses_20250919"}]},
+                id="any-clear-thinking-version-dropped-others-kept",
+            ),
+            pytest.param({"edits": [{"type": "clear_thinking_20251015"}]}, None, id="emptied-removed"),
+            pytest.param(
+                {"edits": [{"type": "clear_thinking_20251015"}], "extra": 1},
+                {"edits": [], "extra": 1},
+                id="other-keys-kept",
+            ),
+            pytest.param({"edits": []}, {"edits": []}, id="empty-edits-untouched"),
+            pytest.param("clear_thinking_20251015", "clear_thinking_20251015", id="non-dict-untouched"),
+            pytest.param({"edits": "clear_thinking"}, {"edits": "clear_thinking"}, id="non-list-edits-untouched"),
+            pytest.param(
+                {"edits": ["clear_thinking_20251015", {"type": "clear_thinking_20251015"}]},
+                {"edits": ["clear_thinking_20251015"]},
+                id="non-dict-edit-kept",
+            ),
+        ],
+    )
+    def test_drop_clear_thinking_edits(self, context_management: object, expected: object) -> None:
+        from litellm.llms.anthropic.common_utils import (
+            drop_clear_thinking_edits,
+        )
+
+        params: Final[dict[str, object]] = {"context_management": context_management}
+        dropped: Final = drop_clear_thinking_edits(params)
+        assert params == ({} if expected is None else {"context_management": expected})
+        assert dropped is (expected != context_management)
+
+    @pytest.mark.usefixtures("local_model_cost_map")
+    @pytest.mark.parametrize(
+        ("model", "edits", "warned"),
+        [
+            pytest.param("claude-sonnet-4-5", [{"type": "clear_thinking_20251015"}], True, id="dropped-warns"),
+            pytest.param("claude-sonnet-5-5", [{"type": "clear_thinking_20251015"}], False, id="kept-quiet"),
+            pytest.param("claude-sonnet-4-5", [{"type": "clear_tool_uses_20250919"}], False, id="nothing-dropped"),
+        ],
+    )
+    def test_drop_clear_thinking_edits_for_model_warns_only_when_an_edit_goes(
+        self, model: str, edits: list[dict[str, str]], warned: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from litellm.llms.anthropic.common_utils import drop_clear_thinking_edits_for_model
+
+        params: Final[dict[str, object]] = {"context_management": {"edits": edits}}
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            drop_clear_thinking_edits_for_model(params, model, "anthropic")
+        warnings: Final = [r.getMessage() for r in caplog.records if "clear_thinking" in r.getMessage()]
+
+        assert len(warnings) == int(warned)
+        assert all(model in w and "model_info.thinking_on_by_default" in w for w in warnings)
+
+    @pytest.mark.usefixtures("local_model_cost_map")
+    def test_drop_clear_thinking_edits_for_model_skips_the_flag_hint_when_the_client_turned_thinking_off(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from litellm.llms.anthropic.common_utils import drop_clear_thinking_edits_for_model
+
+        params: Final[dict[str, object]] = {
+            "thinking": {"type": "disabled"},
+            "context_management": {"edits": [{"type": "clear_thinking_20251015"}]},
+        }
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            drop_clear_thinking_edits_for_model(params, "claude-sonnet-4-5", "anthropic")
+        warnings: Final = [r.getMessage() for r in caplog.records if "clear_thinking" in r.getMessage()]
+
+        assert params == {"thinking": {"type": "disabled"}}
+        assert len(warnings) == 1
+        assert "model_info.thinking_on_by_default" not in warnings[0]
+
     def test_strip_empty_content_blocks_from_anthropic_messages(self):
         """Covers #22930.  The core regression scenario: an assistant message
         with an empty text block alongside ``tool_use`` loses the empty block
@@ -2127,6 +2244,51 @@ class TestAnthropicThinkingSignatureSelfHeal:
 
         should_retry = AnthropicMessagesConfig().should_retry_anthropic_messages_on_http_error(
             err, {}, request_body={"model": "claude-opus-5-5", "thinking": thinking}
+        )
+
+        assert should_retry is expected
+
+    @pytest.mark.parametrize(
+        ("edit", "replays_thinking", "expected"),
+        (
+            ({"type": "clear_thinking_20251015", "keep": "all"}, True, True),
+            ({"type": "clear_thinking_20251015", "keep": "all"}, False, False),
+            ({"type": "clear_tool_uses_20250919"}, False, True),
+        ),
+        ids=("clear_thinking_edit_with_blocks_to_strip", "clear_thinking_edit_with_nothing_to_strip", "other_edit"),
+    )
+    def test_anthropic_messages_retry_fires_only_when_it_changes_the_request(
+        self, edit: Mapping[str, object], replays_thinking: bool, expected: bool
+    ) -> None:
+        from litellm.llms.anthropic.pass_through.messages.transformation import (
+            AnthropicMessagesConfig,
+        )
+
+        req: Final = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+        resp: Final = httpx.Response(
+            400,
+            request=req,
+            text=json.dumps(
+                {"type": "error", "error": {"type": "invalid_request_error", "message": _NULL_SIGNATURE_ERROR}}
+            ),
+        )
+        err: Final = httpx.HTTPStatusError("bad", request=req, response=resp)
+        thinking_blocks: Final = (
+            [{"type": "thinking", "thinking": "2+2 is 4.", "signature": "sig"}] if replays_thinking else []
+        )
+        body: Final = {
+            "model": "claude-sonnet-4-6",
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "context_management": {"edits": [edit]},
+            "messages": [
+                {"role": "user", "content": "What is 2+2?"},
+                {"role": "assistant", "content": [*thinking_blocks, {"type": "text", "text": "4"}]},
+                {"role": "user", "content": "And 3+3?"},
+            ],
+        }
+
+        should_retry: Final = AnthropicMessagesConfig().should_retry_anthropic_messages_on_http_error(
+            err, {}, request_body=body
         )
 
         assert should_retry is expected

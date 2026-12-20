@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import Mapping
 from contextlib import ExitStack
 from typing import Final
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 import json
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
@@ -9543,7 +9543,7 @@ async def test_key_does_not_override_explicit_budget_duration():
 @patch(
     "litellm.proxy.management_endpoints.key_management_endpoints.rotate_mcp_server_credentials_master_key"
 )
-async def test_rotate_master_key_reencrypts_model_params_in_place(
+async def test_reencrypt_credentials_for_aes_migration_reencrypts_model_params_in_place(
     mock_rotate_mcp,
 ):
     """
@@ -9559,7 +9559,7 @@ async def test_rotate_master_key_reencrypts_model_params_in_place(
 
     from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
     from litellm.proxy.management_endpoints.key_management_endpoints import (
-        rotate_master_key,
+        reencrypt_credentials_for_aes_migration,
     )
 
     # Setup mock prisma client
@@ -9627,7 +9627,7 @@ async def test_rotate_master_key_reencrypts_model_params_in_place(
         "litellm.proxy.proxy_server.proxy_config",
         mock_proxy_config,
     ):
-        await rotate_master_key(
+        await reencrypt_credentials_for_aes_migration(
             prisma_client=mock_prisma_client,
             user_api_key_dict=user_api_key_dict,
             current_master_key="sk-old-master-key",
@@ -9661,6 +9661,117 @@ async def test_rotate_master_key_reencrypts_model_params_in_place(
     assert (
         reencrypted_params["api_key"] != "sk-decrypted-key"
     ), "api_key must be stored re-encrypted under the new master key, not in plaintext"
+
+
+def _rotation_table(*rows: object) -> MagicMock:
+    return MagicMock(find_many=AsyncMock(return_value=rows), update=AsyncMock())
+
+
+def _rotated_value(table: MagicMock, field: str) -> str:
+    return table.update.await_args.kwargs["data"][field]
+
+
+@pytest.mark.asyncio
+async def test_reencrypt_credentials_for_aes_migration_with_a_salt_key_keeps_stored_values_under_the_salt_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_if_encrypted_with, encrypt_value_helper
+    from litellm.proxy.management_endpoints.key_management_endpoints import reencrypt_credentials_for_aes_migration
+    from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-key")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-old-master-key")
+    monkeypatch.setenv("ROTATION_TEST_SALTED", "restored-by-monkeypatch")
+    monkeypatch.delenv("ROTATION_TEST_SALTED")
+    mcp_servers: Final = _rotation_table(
+        SimpleNamespace(
+            server_id="mcp-1",
+            credentials={"auth_value": encrypt_value_helper("sk-mcp-server")},
+            env_vars=None,
+            static_headers=None,
+            env=None,
+        )
+    )
+    mcp_user_credentials: Final = _rotation_table(
+        SimpleNamespace(user_id="user-1", server_id="mcp-1", credential_b64=encrypt_value_helper("sk-byok"))
+    )
+    mcp_user_env_vars: Final = _rotation_table(
+        SimpleNamespace(user_id="user-1", server_id="mcp-1", values_b64=encrypt_value_helper("stored-mcp-env"))
+    )
+    sso_assertions: Final = _rotation_table(
+        SimpleNamespace(user_id="user-1", assertion_b64=encrypt_value_helper("stored-assertion"))
+    )
+    model_row: Final = SimpleNamespace(
+        model_id="model-1",
+        model_name="salted-model",
+        litellm_params={
+            "model": encrypt_value_helper("openai/gpt-4o-mini"),
+            "api_key": encrypt_value_helper("sk-model"),
+        },
+        model_info={"id": "model-1"},
+    )
+    credential_row: Final = CredentialItem(
+        credential_name="salted-credential",
+        credential_values={"api_key": encrypt_value_helper("sk-credential")},
+        credential_info={},
+    )
+    tx: Final = MagicMock()
+    tx.litellm_proxymodeltable.update_many = AsyncMock()
+    prisma_client: Final = AsyncMock()
+    prisma_client.db = MagicMock(
+        litellm_mcpservertable=mcp_servers,
+        litellm_mcpserveroauthclient=_rotation_table(),
+        litellm_mcpusercredentials=mcp_user_credentials,
+        litellm_mcpuserenvvars=mcp_user_env_vars,
+        litellm_ssoidentityassertion=sso_assertions,
+    )
+    prisma_client.db.tx = MagicMock(
+        return_value=AsyncMock(__aenter__=AsyncMock(return_value=tx), __aexit__=AsyncMock(return_value=False))
+    )
+    prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[model_row])
+    prisma_client.db.litellm_credentialstable.find_many = AsyncMock(return_value=[credential_row])
+    prisma_client.db.litellm_credentialstable.update = AsyncMock()
+    prisma_client.db.litellm_config.update = AsyncMock()
+    prisma_client.db.litellm_config.find_many = AsyncMock(
+        return_value=[
+            SimpleNamespace(
+                param_name="environment_variables",
+                param_value={"ROTATION_TEST_SALTED": encrypt_value_helper("stored-env-value")},
+            )
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", ProxyConfig())
+
+    await reencrypt_credentials_for_aes_migration(
+        prisma_client=prisma_client,
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-9876"),
+        current_master_key="sk-old-master-key",
+        new_master_key="sk-new-master-key",
+    )
+
+    model_params: Final = tx.litellm_proxymodeltable.update_many.call_args.kwargs["data"]["litellm_params"].data
+    credential_update: Final = prisma_client.db.litellm_credentialstable.update.call_args.kwargs["data"]
+    env_vars: Final = prisma_client.db.litellm_config.update.call_args.kwargs["data"]["param_value"].data
+    stored: Final = {
+        "model": model_params["api_key"],
+        "credential": credential_update["credential_values"].data["api_key"],
+        "config env var": env_vars["ROTATION_TEST_SALTED"],
+        "mcp server": json.loads(_rotated_value(mcp_servers, "credentials"))["auth_value"],
+        "mcp user credential": _rotated_value(mcp_user_credentials, "credential_b64"),
+        "mcp user env vars": _rotated_value(mcp_user_env_vars, "values_b64"),
+        "sso assertion": _rotated_value(sso_assertions, "assertion_b64"),
+    }
+    assert {store: decrypt_if_encrypted_with(value, "sk-salt-key") for store, value in stored.items()} == {
+        "model": "sk-model",
+        "credential": "sk-credential",
+        "config env var": "stored-env-value",
+        "mcp server": "sk-mcp-server",
+        "mcp user credential": "sk-byok",
+        "mcp user env vars": "stored-mcp-env",
+        "sso assertion": "stored-assertion",
+    }
 
 
 async def test_default_key_generate_params_duration(monkeypatch):
@@ -18809,11 +18920,12 @@ async def test_list_keys_without_expires_param_forwards_none():
 @patch(
     "litellm.proxy.management_endpoints.key_management_endpoints.rotate_mcp_server_credentials_master_key"
 )
-async def test_rotate_master_key_rotates_sso_identity_assertions(
+async def test_reencrypt_credentials_for_aes_migration_rotates_sso_identity_assertions(
     mock_rotate_mcp_server,
     mock_rotate_mcp_user,
     mock_rotate_env_vars,
     mock_rotate_sso,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """Master-key rotation must re-encrypt the SSO identity assertion store alongside
     the sibling per-user encrypted tables, or a salt rotation orphans every stored
@@ -18822,9 +18934,10 @@ async def test_rotate_master_key_rotates_sso_identity_assertions(
 
     from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
     from litellm.proxy.management_endpoints.key_management_endpoints import (
-        rotate_master_key,
+        reencrypt_credentials_for_aes_migration,
     )
 
+    monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
     mock_prisma_client = AsyncMock()
     mock_prisma_client.db = MagicMock()
     mock_prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
@@ -18856,7 +18969,7 @@ async def test_rotate_master_key_rotates_sso_identity_assertions(
         "litellm.proxy.proxy_server.proxy_config",
         mock_proxy_config,
     ):
-        await rotate_master_key(
+        await reencrypt_credentials_for_aes_migration(
             prisma_client=mock_prisma_client,
             user_api_key_dict=user_api_key_dict,
             current_master_key="sk-old-master-key",
@@ -18870,7 +18983,7 @@ async def test_rotate_master_key_rotates_sso_identity_assertions(
 
 
 @pytest.mark.asyncio
-async def test_rotate_master_key_rotates_search_tools(monkeypatch):
+async def test_reencrypt_credentials_for_aes_migration_rotates_search_tools(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
 
@@ -18880,7 +18993,7 @@ async def test_rotate_master_key_rotates_search_tools(monkeypatch):
         encrypt_value_helper,
     )
     from litellm.proxy.management_endpoints.key_management_endpoints import (
-        rotate_master_key,
+        reencrypt_credentials_for_aes_migration,
     )
 
     monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
@@ -18915,7 +19028,7 @@ async def test_rotate_master_key_rotates_search_tools(monkeypatch):
         user_id="test-user",
     )
 
-    await rotate_master_key(
+    await reencrypt_credentials_for_aes_migration(
         prisma_client=mock_prisma_client,
         user_api_key_dict=user_api_key_dict,
         current_master_key="sk-old-master-key",
@@ -22650,7 +22763,7 @@ async def test_member_key_request_with_the_setting_off_is_refused_without_readin
 
 
 @pytest.mark.asyncio
-async def test_rotate_master_key_reencrypts_guardrail_params(monkeypatch):
+async def test_reencrypt_credentials_for_aes_migration_reencrypts_guardrail_params(monkeypatch):
     import json
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
@@ -22662,7 +22775,7 @@ async def test_rotate_master_key_reencrypts_guardrail_params(monkeypatch):
     )
     from litellm.proxy.management_endpoints import key_management_endpoints
     from litellm.proxy.management_endpoints.key_management_endpoints import (
-        rotate_master_key,
+        reencrypt_credentials_for_aes_migration,
     )
 
     for rotator in (
@@ -22687,7 +22800,7 @@ async def test_rotate_master_key_reencrypts_guardrail_params(monkeypatch):
     mock_prisma_client.db.litellm_guardrailstable.find_many = AsyncMock(return_value=[guardrail_row])
     mock_prisma_client.db.litellm_guardrailstable.update_many = AsyncMock(return_value=1)
 
-    await rotate_master_key(
+    await reencrypt_credentials_for_aes_migration(
         prisma_client=mock_prisma_client,
         user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
         current_master_key="sk-old-master-key",
@@ -22856,3 +22969,155 @@ async def test_key_generate_reads_the_team_from_the_writer_database_not_the_cach
         )
 
     assert raised.value.message == "Team not found for team_id=1234. Non-admin users cannot create keys for non-existent teams."
+
+
+_OPT_OUT_METADATA: Final = {"opted_out_global_guardrails": ["pii"]}
+_ALLOW_KEY_POLICY: Final = MappingProxyType({"decision": True})
+
+
+async def _allow_key_policy(_policy_request: CustomKeyPolicyRequest) -> Mapping[str, object]:
+    return _ALLOW_KEY_POLICY
+
+
+@pytest.mark.asyncio
+async def test_generate_key_refuses_a_non_admin_opting_the_key_out_of_a_default_guardrail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "litellm.proxy.management_endpoints.key_management_endpoints.litellm.default_key_generate_params",
+        None,
+        raising=False,
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await _common_key_generation_helper(
+            data=GenerateKeyRequest(metadata=dict(_OPT_OUT_METADATA)),
+            user_api_key_dict=_make_alice_internal_user(),
+            litellm_changed_by=None,
+            team_table=None,
+        )
+
+    assert exc_info.value.status_code == 403
+    assert "opted_out_global_guardrails" in str(exc_info.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_service_account_key_refuses_a_team_admin_opting_the_key_out_of_a_default_guardrail() -> None:
+    generate_key_helper: Final = AsyncMock(return_value=_POLICY_GENERATED_KEY)
+    mock_prisma: Final = _policy_generate_prisma()
+    mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=MagicMock())
+
+    with (
+        _generate_policy_mocks(mock_prisma, generate_key_helper, _allow_key_policy),
+        patch(  # test-quality-ok: team lookup is outside the opt-out check
+            "litellm.proxy.management_endpoints.key_management_endpoints.get_team_object",
+            new_callable=AsyncMock,
+            return_value=LiteLLM_TeamTableCachedObj(
+                team_id="team-1", members_with_roles=[Member(user_id="alice", role="admin")]
+            ),
+        ),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await generate_service_account_key_fn(
+                data=GenerateKeyRequest(team_id="team-1", metadata=dict(_OPT_OUT_METADATA)),
+                user_api_key_dict=_make_alice_internal_user(),
+                litellm_changed_by=None,
+            )
+
+    assert exc_info.value.status_code == 403
+    generate_key_helper.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_update_key_refuses_a_non_admin_opting_the_key_out_of_a_default_guardrail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_prisma_client: Final = AsyncMock()
+    mock_prisma_client.jsonify_object = lambda data: data
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _validate_update_key_data(
+            data=UpdateKeyRequest(key="sk-test-fake-key", metadata=dict(_OPT_OUT_METADATA)),
+            existing_key_row=_make_personal_key_row_for_alice(),
+            user_api_key_dict=_make_alice_internal_user(),
+            llm_router=None,
+            premium_user=True,
+            prisma_client=mock_prisma_client,
+            user_api_key_cache=MagicMock(),
+        )
+
+    assert exc_info.value.status_code == 403
+    assert "opted_out_global_guardrails" in str(exc_info.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_update_key_lets_a_non_admin_resend_a_stored_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    mock_prisma_client: Final = AsyncMock()
+    mock_prisma_client.jsonify_object = lambda data: data
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+    existing_key_row: Final = _make_personal_key_row_for_alice()
+    existing_key_row.metadata = dict(_OPT_OUT_METADATA)
+
+    result: Final = await _validate_update_key_data(
+        data=UpdateKeyRequest(key="sk-test-fake-key", metadata=dict(_OPT_OUT_METADATA)),
+        existing_key_row=existing_key_row,
+        user_api_key_dict=_make_alice_internal_user(),
+        llm_router=None,
+        premium_user=True,
+        prisma_client=mock_prisma_client,
+        user_api_key_cache=MagicMock(),
+    )
+
+    assert result is None
+
+
+@pytest.mark.asyncio
+async def test_regenerate_key_refuses_a_non_admin_opting_the_key_out_of_a_default_guardrail() -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import regenerate_key_fn
+
+    mock_repo: Final = MagicMock()
+    mock_repo.table.find_unique = AsyncMock(return_value=_make_regenerate_existing_key())
+
+    with (
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        patch("litellm.proxy.proxy_server.prisma_client", AsyncMock()),
+        patch(
+            "litellm.proxy.management_endpoints.key_management_endpoints.VerificationTokenRepository",
+            return_value=mock_repo,
+        ),
+        pytest.raises(ProxyException) as exc_info,
+    ):
+        await regenerate_key_fn(
+            key=None,
+            data=RegenerateKeyRequest(key="sk-test-fake-key", metadata=dict(_OPT_OUT_METADATA)),
+            user_api_key_dict=_make_alice_internal_user(),
+            litellm_changed_by=None,
+        )
+
+    assert int(exc_info.value.code) == 403
+    assert "opted_out_global_guardrails" in str(exc_info.value.message)
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_team_keys_refuses_a_team_member_opting_keys_out_of_a_default_guardrail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import bulk_update_team_keys
+    from litellm.types.proxy.management_endpoints.key_management_endpoints import (
+        BulkUpdateTeamKeysRequest,
+        KeyUpdateFields,
+    )
+
+    mock: Final = _setup_team_keys_mocks(monkeypatch, find_many=[_make_team_key("tok-a")], update_data=AsyncMock())
+
+    response: Final = await bulk_update_team_keys(
+        data=BulkUpdateTeamKeysRequest(
+            team_id="team-abc", key_ids=["tok-a"], update_fields=KeyUpdateFields(metadata=dict(_OPT_OUT_METADATA))
+        ),
+        user_api_key_dict=_internal_user(),
+        litellm_changed_by=None,
+    )
+
+    assert (len(response.successful_updates), len(response.failed_updates)) == (0, 1)
+    assert "opted_out_global_guardrails" in response.failed_updates[0].failed_reason
+    mock.update_data.assert_not_called()

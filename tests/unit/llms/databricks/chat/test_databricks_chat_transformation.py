@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict
 
 import litellm
+from litellm.exceptions import BadRequestError
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
@@ -2561,3 +2562,50 @@ def test_completion_sends_extra_body_tools_and_max_tokens_to_databricks_unchange
     request_body: Final = json.loads(upstream.calls[0].request.read())
     assert request_body["tools"] == tools
     assert request_body["max_tokens"] == 60
+
+
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        ("databricks-claude-sonnet-5", {"type": "disabled"}),
+        ("databricks-claude-haiku-4-5", None),
+        ("databricks-claude-sonnet-5-5", {"type": "between_tools"}),
+    ],
+)
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_none_disables_only_optional_default_thinking(model: str, expected: dict[str, str] | None, drop_params: bool) -> None:
+    params: Final = DatabricksConfig().map_openai_params({"reasoning_effort": "none"}, {}, model, drop_params)
+    assert params.get("thinking") == expected
+    assert "output_config" not in params
+    assert "reasoning_effort" not in params
+
+
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        ("databricks-claude-sonnet-5", {"type": "disabled"}),
+        ("databricks-claude-sonnet-5-5", {"type": "between_tools"}),
+        ("databricks-claude-opus-5-5", None),
+        ("databricks-claude-fable-5-1", None),
+    ],
+)
+def test_disabled_thinking_becomes_between_tools_or_is_omitted_on_always_thinking_claude(
+    _use_local_model_cost_map, model: str, expected: dict[str, str] | None
+) -> None:
+    params: Final = DatabricksConfig().map_openai_params({"thinking": {"type": "disabled"}}, {}, model, False)
+    assert params.get("thinking") == expected
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_always_on_none_requires_drop_params(drop_params: bool) -> None:
+    if not drop_params:
+        with pytest.raises(BadRequestError, match=r"cannot disable thinking.*drop_params") as error:
+            DatabricksConfig().map_openai_params(
+                {"reasoning_effort": "none"}, {}, "databricks-claude-fable-5-1", drop_params
+            )
+        assert error.value.status_code == 400
+        return
+    params: Final = DatabricksConfig().map_openai_params(
+        {"reasoning_effort": "none"}, {}, "databricks-claude-fable-5-1", drop_params
+    )
+    assert "thinking" not in params

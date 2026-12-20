@@ -92,7 +92,9 @@ from litellm.proxy._experimental.mcp_server.outbound_credentials.session_token i
     open_session_token,
 )
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+    decrypt_bearer_token,
     decrypt_value_helper,
+    encrypt_bearer_token,
     encrypt_value_helper,
 )
 from litellm.proxy.common_utils.html_forms.native_client_consent import (
@@ -283,9 +285,7 @@ class ConsentTeam(LiteLLMBaseModel):
 class LookupVendorCredential(Protocol):
     """Injected read of a user's vendor credential for one server."""
 
-    def __call__(
-        self, user_id: str, server_id: str, requested_scopes: tuple[str, ...] = (), /
-    ) -> Awaitable[VendorCredentialState]: ...
+    def __call__(self, user_id: str, server_id: str, /) -> Awaitable[VendorCredentialState]: ...
 
 
 class LookupServerReachability(Protocol):
@@ -329,9 +329,7 @@ async def _refuse_assertion(
     )
 
 
-async def _unavailable_vendor_credential(
-    user_id: str, server_id: str, requested_scopes: tuple[str, ...] = ()
-) -> VendorCredentialState:
+async def _unavailable_vendor_credential(user_id: str, server_id: str) -> VendorCredentialState:
     return "unavailable"
 
 
@@ -488,7 +486,10 @@ def _seal(prefix: str, payload: BaseModel) -> str:
     whose strict models forbid unknown keys. This holds for every sealed artifact and every
     future optional claim by construction; it requires each optional field to default to
     ``None`` so reopening restores exactly what was sealed."""
-    return prefix + encrypt_value_helper(payload.model_dump_json(exclude_none=True))
+    serialized: Final = payload.model_dump_json(exclude_none=True)
+    if prefix == GATEWAY_AUTH_CODE_PREFIX:
+        return encrypt_bearer_token(serialized, prefix=prefix)
+    return prefix + encrypt_value_helper(serialized)
 
 
 _SealedModelT = TypeVar("_SealedModelT", bound=BaseModel)
@@ -499,7 +500,11 @@ def _open_sealed(value: str, prefix: str, model: type[_SealedModelT], debug_key:
     or does not validate returns ``None`` for the caller to map onto an OAuth error."""
     if not value.startswith(prefix):
         return None
-    decrypted: Final = decrypt_value_helper(value[len(prefix) :], debug_key, return_original_value=False)
+    decrypted: Final = (
+        decrypt_bearer_token(value, prefix=prefix)
+        if prefix == GATEWAY_AUTH_CODE_PREFIX
+        else decrypt_value_helper(value[len(prefix) :], debug_key, return_original_value=False)
+    )
     if not isinstance(decrypted, str):
         return None
     try:
@@ -757,7 +762,7 @@ def aggregate_authorize(
         else (),
         upstream_scopes=upstream_scopes,
     )
-    connect_url: Final = _append_query_params(f"{base_url}/ui/connect", (("connect_flow", handle),))
+    connect_url: Final = _append_query_params(f"{base_url}/ui/connect/", (("connect_flow", handle),))
     response: Final = RedirectResponse(connect_url, status_code=303)
     _set_flow_cookie(response, request, handle, flow)
     return response
@@ -1118,11 +1123,7 @@ async def _describe_interactive_target(
     scopes: tuple[str, ...],
     lookup_vendor_credential: LookupVendorCredential,
 ) -> ConnectFlowDescription | Response:
-    credential: Final = (
-        await lookup_vendor_credential(flow.user_id, server.server_id, scopes)
-        if scopes
-        else await lookup_vendor_credential(flow.user_id, server.server_id)
-    )
+    credential: Final = await lookup_vendor_credential(flow.user_id, server.server_id)
     if credential == "unavailable":
         return _oauth_error(503, "temporarily_unavailable", _DB_UNAVAILABLE_DESCRIPTION)
     described: Final[ConnectFlowDescription] = {

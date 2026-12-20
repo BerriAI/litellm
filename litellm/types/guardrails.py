@@ -1220,6 +1220,14 @@ class BaseLitellmParams(ContentFilterConfigModel):  # works for new and patch up
         description="Python-like code containing the apply_guardrail function for custom guardrail logic",
     )
 
+    full_request_metadata: bool | None = Field(
+        default=None,
+        description=(
+            "Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy "
+            "merged it, rather than a plain-data copy. Off by default"
+        ),
+    )
+
     timeout: float | None = Field(
         default=None,
         description=(
@@ -1458,6 +1466,7 @@ class Guardrail(TypedDict, total=False):
     policy_template: str | None
     created_at: datetime | None
     updated_at: datetime | None
+    team_id: ReadOnly[object]
 
 
 class guardrailConfig(TypedDict):

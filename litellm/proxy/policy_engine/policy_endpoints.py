@@ -630,7 +630,8 @@ async def test_pipeline(
     data: Final = {
         "messages": request.test_messages,
         "model": "test",
-        "metadata": {},
+        # The caller's team decides which team-submitted guardrails run, as on real traffic
+        "metadata": {"user_api_key_team_id": user_api_key_dict.team_id},
     }
 
     try:

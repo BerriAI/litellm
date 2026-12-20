@@ -13,6 +13,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.constants import BEDROCK_EMBEDDING_PROVIDERS_LITERAL
+from litellm.litellm_core_utils.aws_partition import get_bedrock_host_region
 from litellm.llms.base_llm.embedding.transformation import with_base64_embeddings
 from litellm.llms.cohere.embed.handler import embedding as cohere_embedding
 from litellm.llms.custom_httpx.http_handler import (
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
 
 
 _FIELDS: Final = TypeAdapter(dict[str, object])
+_OPTIONAL_STR: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 
 
 def _sign_get_request(
@@ -615,11 +617,11 @@ class BedrockEmbedding(BaseAWSLLM):
             dict: Status response from AWS Bedrock
         """
 
-        # Get the runtime endpoint
+        job_region_name: Final = self._get_aws_region_from_model_arn(invocation_arn) or aws_region_name
         endpoint_url, _ = self.get_runtime_endpoint(
-            api_base=None,
+            api_base=_OPTIONAL_STR.validate_python(_FIELDS.validate_python(kwargs).get("api_base")),
             aws_bedrock_runtime_endpoint=kwargs.get("aws_bedrock_runtime_endpoint"),
-            aws_region_name=aws_region_name,
+            aws_region_name=job_region_name,
         )
 
         from urllib.parse import quote
@@ -634,7 +636,10 @@ class BedrockEmbedding(BaseAWSLLM):
         def sign_status_request() -> AWSPreparedRequest:
             credentials, _ = self._load_credentials(kwargs)
             return _sign_get_request(
-                credentials=credentials, url=status_url, headers=headers, aws_region_name=aws_region_name
+                credentials=credentials,
+                url=status_url,
+                headers=headers,
+                aws_region_name=get_bedrock_host_region(endpoint_url) or job_region_name,
             )
 
         prepped: Final = await run_aws_signing(sign_status_request)

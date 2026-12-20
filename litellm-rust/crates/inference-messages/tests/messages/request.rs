@@ -279,6 +279,127 @@ async fn additional_drop_params_remove_fields_before_sending(call: MessagesCall)
     assert_eq!(sent["top_k"], 3);
 }
 
+fn with_clear_thinking_edits(thinking: Value, effort: Value) -> Value {
+    Value::Object(
+        object(json!({
+            "thinking": thinking,
+            "context_management": {"edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]},
+        }))
+        .into_iter()
+        .chain(object(effort))
+        .collect(),
+    )
+}
+
+#[rstest]
+#[case::effort_none_turns_thinking_off(json!({"reasoning_effort": "none"}), json!([{"type": "clear_tool_uses_20250919"}]))]
+#[case::model_still_thinks_by_default(json!({}), json!([{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]))]
+#[tokio::test]
+async fn a_deployment_dropping_thinking_keeps_the_clear_thinking_edit_only_while_the_model_still_thinks(
+    call: MessagesCall,
+    #[case] effort: Value,
+    #[case] sent_edits: Value,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(MessagesCall {
+        api_key: Some("sk".into()),
+        api_base: Some(upstream.uri()),
+        shaping: MessagesShaping {
+            capabilities: MessagesModelCapabilities {
+                supports_reasoning: true,
+                supports_adaptive_thinking: true,
+                thinking_on_by_default: true,
+                ..MessagesModelCapabilities::default()
+            },
+            settings: MessagesSettings {
+                additional_drop_params: vec!["thinking".into()],
+                ..MessagesSettings::default()
+            },
+        },
+        ..with_fields(
+            call,
+            with_clear_thinking_edits(json!({"type": "adaptive"}), effort),
+        )
+    })
+    .await;
+
+    assert_eq!(
+        only_request(&upstream).await.json()["context_management"]["edits"],
+        sent_edits
+    );
+}
+
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<String>>>);
+
+impl litellm_tracing::Sink for Warnings {
+    fn enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+        *metadata.level() == litellm_tracing::Level::WARN
+    }
+
+    fn emit(&self, record: &litellm_tracing::Record) {
+        self.0.lock().unwrap().push(record.message.clone());
+    }
+}
+
+#[rstest]
+#[case::effort_none_turns_thinking_off(json!({"reasoning_effort": "none"}), vec![], false)]
+#[case::litellm_drops_thinking(json!({}), vec!["thinking".into()], true)]
+#[tokio::test]
+async fn the_clear_thinking_removal_warning_suggests_thinking_on_by_default_only_without_an_effort(
+    call: MessagesCall,
+    #[case] effort: Value,
+    #[case] additional_drop_params: Vec<String>,
+    #[case] suggests_the_flag: bool,
+) {
+    let upstream = upstream([message_response()]).await;
+    let warnings = Warnings::default();
+
+    litellm_tracing::Logger::new(warnings.clone())
+        .instrument(run_message(MessagesCall {
+            api_key: Some("sk".into()),
+            api_base: Some(upstream.uri()),
+            shaping: MessagesShaping {
+                capabilities: MessagesModelCapabilities {
+                    supports_reasoning: true,
+                    ..MessagesModelCapabilities::default()
+                },
+                settings: MessagesSettings {
+                    additional_drop_params,
+                    ..MessagesSettings::default()
+                },
+            },
+            ..with_fields(
+                call,
+                with_clear_thinking_edits(
+                    json!({"type": "enabled", "budget_tokens": 1024}),
+                    effort,
+                ),
+            )
+        }))
+        .await;
+
+    assert_eq!(
+        only_request(&upstream).await.json()["context_management"]["edits"],
+        json!([{"type": "clear_tool_uses_20250919"}])
+    );
+    let removals: Vec<String> = warnings
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|message| message.starts_with("litellm removed the clear_thinking"))
+        .cloned()
+        .collect();
+    assert_eq!(removals.len(), 1, "{removals:?}");
+    assert_eq!(
+        removals[0].contains("thinking_on_by_default"),
+        suggests_the_flag,
+        "{removals:?}"
+    );
+}
+
 #[rstest]
 #[case::claude_base_model(Some("anthropic/claude-sonnet-4-5"), json!([]))]
 #[case::open_base_model(Some("deepseek/deepseek-v4-pro"), json!([{"type": "thinking", "thinking": "plan", "signature": ""}]))]

@@ -125,6 +125,11 @@ REASONING_EFFORT_STRENGTH_RANK: Final = MappingProxyType(
 DEFAULT_REASONING_EFFORT: Final = "default"
 
 
+def deployment_rounds_reasoning_effort(deployment_model_info: object) -> bool:
+    declared: Final = deployment_reasoning_effort_levels(as_str_mapping(deployment_model_info))
+    return declared is not None and any(level in REASONING_EFFORT_STRENGTH_ORDER for level in declared)
+
+
 def nearest_declared_reasoning_effort(requested: str, declared: Sequence[str]) -> str:
     """Rounds a request up to the weakest declared level at least as strong as it, and down to the
     strongest declared level when it asks for more than the model has, so the caller gets no less
@@ -148,12 +153,8 @@ def nearest_declared_reasoning_effort(requested: str, declared: Sequence[str]) -
     )
 
 
-def reasoning_effort_within_thinking_budget(requested: object, budget_effort: str | None) -> str | None:
-    budget_rank: Final = REASONING_EFFORT_STRENGTH_RANK.get(budget_effort) if budget_effort else None
-    if budget_rank is None or not isinstance(requested, str) or requested in ("", DEFAULT_REASONING_EFFORT):
-        return budget_effort
-    requested_rank: Final = REASONING_EFFORT_STRENGTH_RANK.get(requested)
-    return budget_effort if requested_rank is not None and requested_rank > budget_rank else requested
+def requested_reasoning_effort_or(fallback: str | None, requested: object) -> str | None:
+    return requested if isinstance(requested, str) and requested not in ("", DEFAULT_REASONING_EFFORT) else fallback
 
 
 def _requested_level(requested: object) -> str | None:
@@ -205,10 +206,31 @@ def gpt_5_row_refuses_reasoning_effort(
     return declared is not None and level not in declared
 
 
+_ANTHROPIC_THINKING_PROVIDERS: Final = frozenset(
+    (
+        "anthropic",
+        "azure_ai",
+        "bedrock",
+        "bedrock_converse",
+        "bedrock_mantle",
+        "databricks",
+        "vertex_ai-anthropic_models",
+    )
+)
+
+
 def _supports_none_reasoning_effort(model_info: Mapping[str, object], flag: object) -> bool:
     """Opt-in only where a request path refuses the level. AzureOpenAIGPT5Config raises
     UnsupportedParamsError on reasoning_effort='none' without an explicit true, and it is selected
-    only for the gpt-5 family, so every other azure deployment keeps the opt-out default."""
+    only for the gpt-5 family, so every other azure deployment keeps the opt-out default. A model
+    that always thinks refuses the level too where LiteLLM maps it to Anthropic's thinking param,
+    unless it can fall back to between-tools thinking. Gateways that take the level as is keep it."""
+    if (
+        model_info.get("thinking_always_on") is True
+        and model_info.get("supports_between_tools_thinking") is not True
+        and model_info.get("litellm_provider") in _ANTHROPIC_THINKING_PROVIDERS
+    ):
+        return flag is True
     if model_info.get("litellm_provider") != "azure":
         return flag is not False
 

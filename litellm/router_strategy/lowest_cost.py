@@ -12,12 +12,14 @@ from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.router_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.router_utils.deployment_pricing import deployment_pricing_models, str_keyed
+from litellm.utils import refresh_scheduled_pricing
 
 
 def _deployment_cost_map_rates(deployment: object) -> tuple[float | None, float | None]:
     """Input and output per-token prices from the first cost-map row among the deployment's
     pricing models that carries one; (None, None) when no row does, so the caller falls back to
     its unmapped default."""
+    refresh_scheduled_pricing()
     rows: Final = (str_keyed(_cost_map().get(model)) for model in deployment_pricing_models(deployment))
     row: Final = next((row for row in rows if _declares_token_price(row)), None)
     if row is None:

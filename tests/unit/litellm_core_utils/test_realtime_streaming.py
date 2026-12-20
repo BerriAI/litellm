@@ -28,6 +28,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeBackend
 from litellm.llms.elevenlabs.common_utils import ElevenLabsException
 from litellm.llms.elevenlabs.realtime.transformation import ElevenLabsRealtimeConfig
+from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
 from litellm.types.llms.elevenlabs import ElevenLabsRealtimeOptions
 from litellm.llms.xai.realtime.transformation import XAIRealtimeNormalizer
 from litellm.llms.xai.realtime.usage_meter import XAIRealtimeUsageMeter
@@ -2129,6 +2130,7 @@ async def test_provider_path_suppresses_duplicate_session_created_after_syntheti
     backend_ws.send = AsyncMock()
 
     provider_config = MagicMock()
+    provider_config.unbilled_response_on_session_close.return_value = None
     provider_config.transform_realtime_response = MagicMock(
         return_value={
             "response": [
@@ -2181,6 +2183,7 @@ async def test_duplicate_session_created_still_triggers_guardrail_turn_detection
     backend_ws.send = AsyncMock()
 
     provider_config = MagicMock()
+    provider_config.unbilled_response_on_session_close.return_value = None
     provider_config.transform_realtime_response = MagicMock(
         return_value={
             "response": [
@@ -3218,6 +3221,7 @@ async def test_session_close_flushes_unbilled_transcription_usage():
     provider_config: Final = MagicMock()
     provider_config.transform_realtime_response = MagicMock(return_value=transcript_frame)
     provider_config.unbilled_usage_on_session_close = MagicMock(return_value=usage)
+    provider_config.unbilled_response_on_session_close = MagicMock(return_value=None)
     provider_config.session_refusal = MagicMock(return_value=None)
 
     streaming: Final = RealTimeStreaming(
@@ -3271,6 +3275,7 @@ async def test_session_close_flush_noop_without_unbilled_usage():
 
     provider_config: Final = MagicMock()
     provider_config.unbilled_usage_on_session_close = MagicMock(return_value=None)
+    provider_config.unbilled_response_on_session_close = MagicMock(return_value=None)
 
     streaming: Final = RealTimeStreaming(
         client_ws,
@@ -3305,6 +3310,7 @@ class _InlineLoggingWorker:
 
 class _RecordingLogging:
     def __init__(self) -> None:
+        self.litellm_trace_id: str = "trace_recording"
         self.model_call_details: dict[str, object] = {}
         self.logged_sessions: tuple[tuple[dict, ...], ...] = ()
         self.logged_failures: tuple[Exception, ...] = ()
@@ -3482,6 +3488,55 @@ async def test_bidirectional_forward_relays_normal_upstream_close_without_error_
     assert _error_events_sent_to(client_ws) == []
     client_ws.close.assert_awaited_once()
     assert client_ws.close.await_args.kwargs["code"] == 1000
+
+
+_GEMINI_TURN_LEFT_IN_PROGRESS: Final = (
+    {
+        "serverContent": {
+            "outputTranscription": {"text": "Let me think."},
+            "modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm", "data": "QUJD"}}]},
+        }
+    },
+    {"serverContent": {"generationComplete": True}},
+    {
+        "serverContent": {"turnComplete": True, "interactionStatus": "IN_PROGRESS"},
+        "usageMetadata": {
+            "promptTokenCount": 143,
+            "responseTokenCount": 53,
+            "totalTokenCount": 503,
+            "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 75}],
+            "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": 53}],
+            "thoughtsTokenCount": 391,
+        },
+    },
+)
+
+
+@pytest.mark.asyncio
+async def test_gemini_session_closed_mid_interaction_logs_the_in_progress_turn_usage_once() -> None:
+    client_ws: Final = _client_ws_that_never_sends()
+    backend_ws: Final = _backend_ws_closing_with(
+        *(json.dumps(frame).encode() for frame in _GEMINI_TURN_LEFT_IN_PROGRESS), ConnectionClosed(None, None)
+    )
+    logging: Final = _RecordingLogging()
+    worker: Final = _InlineLoggingWorker()
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        logging,
+        provider_config=GeminiRealtimeConfig(),
+        model="gemini-2.5-flash-native-audio",
+        logging_worker=worker,
+    )
+
+    await streaming.backend_to_client_send_messages()
+    await worker.drain()
+
+    sent_types: Final = [json.loads(call.args[0])["type"] for call in client_ws.send_text.await_args_list]
+    assert (sent_types.count("response.created"), sent_types.count("response.done")) == (1, 0)
+    (logged_session,) = logging.logged_sessions
+    logged_done: Final = [message for message in logged_session if message.get("type") == "response.done"]
+    assert [done["response"]["usage"]["input_tokens"] for done in logged_done] == [143]
 
 
 @pytest.mark.asyncio
@@ -3931,6 +3986,7 @@ async def test_transcription_guardrail_sends_no_session_update_after_transcripti
     provider_config: Final = MagicMock() if uses_provider_config else None
     if provider_config is not None:
         provider_config.requires_session_configuration.return_value = True
+        provider_config.unbilled_response_on_session_close.return_value = None
         provider_config.transform_realtime_response.return_value = {
             "response": session_created,
             "current_output_item_id": None,
@@ -3970,6 +4026,7 @@ async def test_provider_transcription_session_created_flags_session_without_inte
     session_created: Final = {"type": "session.created", "session": {"id": "sess_1", "type": "transcription"}}
     provider_config: Final = MagicMock()
     provider_config.requires_session_configuration.return_value = False
+    provider_config.unbilled_response_on_session_close.return_value = None
     provider_config.transform_realtime_response.return_value = {
         "response": session_created,
         "current_output_item_id": None,
@@ -4048,6 +4105,7 @@ def _passthrough_transcription_config() -> MagicMock:
     provider_config.requires_session_configuration.return_value = False
     provider_config.transform_realtime_response.side_effect = transform_response
     provider_config.transform_realtime_request.side_effect = transform_request
+    provider_config.unbilled_response_on_session_close.return_value = None
     return provider_config
 
 

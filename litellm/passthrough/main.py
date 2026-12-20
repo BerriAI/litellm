@@ -7,13 +7,14 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import weakref
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Coroutine, Generator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Coroutine, Generator, Iterator, Mapping
 from functools import partial
 from types import TracebackType
 from typing import Final, cast
 
 import httpx
 from httpx._types import CookieTypes, QueryParamTypes, RequestContent, RequestFiles
+from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
@@ -22,10 +23,12 @@ from litellm.llms.base_llm.passthrough.transformation import BasePassthroughConf
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.passthrough.utils import CommonUtils
-from litellm.utils import client
+from litellm.utils import client, get_base_model_from_metadata
 
 base_llm_http_handler = BaseLLMHTTPHandler()
 from .utils import BasePassthroughUtils
+
+_PRICE_PARAMS: Final = TypeAdapter(Mapping[str, object])
 
 _provider_errors: Final[weakref.WeakSet[httpx.HTTPStatusError]] = weakref.WeakSet()
 
@@ -62,6 +65,7 @@ class _SpendCollection:
             model=litellm_logging_obj.model,
             custom_llm_provider=litellm_logging_obj.model_call_details.get("custom_llm_provider", ""),
             endpoint=litellm_logging_obj.model_call_details.get("endpoint", ""),
+            base_model=get_base_model_from_metadata(litellm_logging_obj.model_call_details),
         )
         self.chunk_count = 0
         self._failed = False
@@ -521,8 +525,8 @@ def llm_passthrough_route(
         litellm_params=litellm_params_dict,
     )
 
-    # [TODO: Refactor to bedrockpassthroughconfig] need to encode the id of application-inference-profile for bedrock
-    if custom_llm_provider == "bedrock" and "application-inference-profile" in endpoint:
+    # [TODO: Refactor to bedrockpassthroughconfig] need to encode the id of an ARN model for bedrock
+    if custom_llm_provider == "bedrock":
         encoded_url_str: Final = CommonUtils.encode_bedrock_runtime_modelid_arn(str(updated_url))
         updated_url = httpx.URL(encoded_url_str)
 
@@ -581,6 +585,12 @@ def llm_passthrough_route(
 
     # Update logging object with streaming status
     litellm_logging_obj.stream = is_streaming_request
+
+    litellm_logging_obj.set_price_region(
+        provider_config.price_region(
+            model=model, endpoint=endpoint, api_base=api_base, litellm_params=_PRICE_PARAMS.validate_python(kwargs)
+        )
+    )
 
     ## LOGGING PRE-CALL
     request_data: Final = data if data else json

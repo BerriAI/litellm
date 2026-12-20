@@ -11,10 +11,13 @@ import httpx
 import pytest
 from integration._support.client import JSON_OBJECT, Gateway, Scenario, eventually, object_value, string_value
 from integration._support.database import read_rows
-from integration._support.process import owned_proxy
+from integration._support.process import OwnedState, owned_proxy
+from integration._support.redis_process import owned_redis
 from integration._support.upstream import delete_scenario, register_scenario
 from integration.cost_calculation.cost_tracking_case import JsonResponse, RoutedResponse, TextResponse
+from integration.spend.test_end_user_spend_without_proxy_user import _config_with_general_settings
 from pydantic import JsonValue
+from redis import Redis
 
 REASONING_TOKENS: Final = (30, 50)
 PROMPT_TOKENS: Final = 10
@@ -162,12 +165,14 @@ class CompletedBatch:
     retrieval: httpx.Response
 
 
-def _complete_a_batch(gateway: Gateway, scenario: Scenario, created_endpoint: str, *, managed: bool) -> CompletedBatch:
+def _complete_a_batch(
+    gateway: Gateway, scenario: Scenario, created_endpoint: str, *, managed: bool, tag: str | None = None
+) -> CompletedBatch:
     scenario_id: Final = f"batch-observability-{uuid.uuid4().hex[:12]}"
     handle: Final = register_scenario(scenario_id, _provider_routes(created_endpoint))
     scenario.cleanups.callback(delete_scenario, handle)
     model_name: Final = scenario.model(api_base=handle.api_base())
-    key: Final = scenario.key(models=[model_name])
+    key: Final = scenario.key(models=[model_name], **({"metadata": {"tags": [tag]}} if tag is not None else {}))
     file_response: Final = gateway.request_multipart(
         "/v1/files",
         {"purpose": "batch", "target_model_names" if managed else "model": model_name},
@@ -192,6 +197,62 @@ def _complete_a_batch(gateway: Gateway, scenario: Scenario, created_endpoint: st
     )
     assert retrieval.status_code == 200, retrieval.text
     return CompletedBatch(key=key, batch_id=batch_id, retrieval=retrieval)
+
+
+def test_managed_batch_completion_charges_its_cold_creator_tag(gateway: Gateway, tmp_path: Path) -> None:
+    with owned_redis(tmp_path) as counters, Redis(host=counters.host, port=counters.port) as redis:
+        config: Final = _config_with_general_settings(
+            tmp_path,
+            {
+                "disable_budget_reservation": True,
+                "coordination_redis": {"host": counters.host, "port": counters.port},
+            },
+        )
+        with (
+            owned_proxy(
+                gateway,
+                tmp_path,
+                {"PROXY_BATCH_POLLING_ENABLED": "false"},
+                config=config,
+                workers=2,
+                state=OwnedState.PRIVATE,
+            ) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            tag: Final = f"integration-batch-{uuid.uuid4().hex}"
+            candidate.post("/tag/new", {"name": tag, "max_budget": 5})
+            counter: Final = f"spend:tag:{tag}"
+            warm_model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+            warm_key: Final = scenario.key(models=[warm_model], metadata={"tags": [tag]})
+            warm: Final = candidate.request(
+                "POST",
+                "/v1/chat/completions",
+                {"model": warm_model, "messages": [{"role": "user", "content": "warm tag"}]},
+                key=warm_key,
+            )
+            assert warm.status_code == 200, warm.text
+            baseline: Final = eventually(
+                lambda: redis.mget([counter])[0], lambda value: value is not None and float(value) > 0
+            )
+            assert baseline is not None
+            redis.delete(counter)
+            assert redis.mget([counter]) == [None]
+            assert redis.acl_setuser("default", enabled=True, commands=["-get"])
+
+            batch: Final = _complete_a_batch(candidate, scenario, "/v1/chat/completions", managed=True, tag=tag)
+            rows: Final = eventually(
+                lambda: candidate.rows(
+                    'SELECT spend FROM "LiteLLM_SpendLogs" '
+                    "WHERE api_key=%s AND call_type='aretrieve_batch' AND spend>0",
+                    (sha256(batch.key.encode()).hexdigest(),),
+                ),
+                lambda values: len(values) == 1,
+                seconds=70,
+            )
+            charge: Final = float(str(rows[0]["spend"]))
+            landed: Final = eventually(lambda: redis.mget([counter])[0], lambda value: value is not None)
+            assert landed is not None
+            assert float(landed) == pytest.approx(float(baseline) + charge)
 
 
 @pytest.mark.covers("spend.batches.retrieval_row_aggregates_reasoning_tokens_and_per_request_counts")

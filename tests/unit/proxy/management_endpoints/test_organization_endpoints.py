@@ -1615,3 +1615,25 @@ async def test_delete_organization_is_refused_while_one_of_its_teams_holds_a_ptu
     prisma_client.db.litellm_teamtable.delete_many.assert_not_called()
     prisma_client.db.litellm_verificationtoken.delete_many.assert_not_called()
     prisma_client.db.litellm_organizationtable.delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_new_organization_writes_tool_permissions_as_one_json_string() -> None:
+    """mcp_tool_permissions is keyed by server ids, which aren't GraphQL names, so it goes in as JSON text."""
+    from litellm.proxy._types import LiteLLM_ObjectPermissionBase, NewOrganizationRequest
+    from litellm.proxy.management_endpoints.organization_endpoints import _set_object_permission
+
+    server_id: Final = "3e64b1c2-9f5a-4c1e-8a2b-7d0f9e6c5a41"
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[])
+    prisma_client.db.litellm_objectpermissiontable.create = AsyncMock(return_value=MagicMock(object_permission_id="p1"))
+    data: Final = NewOrganizationRequest(
+        organization_alias="org",
+        object_permission=LiteLLM_ObjectPermissionBase(mcp_tool_permissions={server_id: ["search"]}),
+    )
+
+    await _set_object_permission(data=data, prisma_client=prisma_client)
+
+    written: Final = prisma_client.db.litellm_objectpermissiontable.create.await_args.kwargs["data"]
+    assert isinstance(written["mcp_tool_permissions"], str)
+    assert json.loads(written["mcp_tool_permissions"]) == {server_id: ["search"]}

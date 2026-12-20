@@ -61,6 +61,7 @@ from litellm.proxy._types import (
     SpendLogsPayload,
     SpendLogsRouterMetadata,
 )
+from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.proxy.utils import PrismaClient, hash_token, query_raw_within_statement_timeout
@@ -900,7 +901,9 @@ def get_logging_payload(
         # Explicitly clear large intermediate objects to reduce memory pressure
         del response_obj_dict, usage, clean_metadata, additional_usage_values
 
-        return payload
+        return cast(  # cast-ok: the conformed copy has the payload's keys
+            SpendLogsPayload, conform_spend_log_columns(payload, containers_only=True)
+        )
     except Exception as e:
         spend_log_error("Error creating spendlogs object - %s", str(e), exc=e)
         raise e

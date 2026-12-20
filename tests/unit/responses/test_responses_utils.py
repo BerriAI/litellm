@@ -1,9 +1,12 @@
 from importlib import import_module
 import base64
+import json
 from typing import Final
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
+import respx
 
 
 import litellm
@@ -305,6 +308,15 @@ class TestResponsesAPIRequestUtils:
         assert decoded.get("response_id") == "cntr_x"
 
 
+class _CountedEstimate:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self) -> ResponseAPIUsage:
+        self.calls += 1
+        return ResponseAPIUsage(input_tokens=5, output_tokens=7, total_tokens=12)
+
+
 class TestResponseAPILoggingUtils:
     def test_is_response_api_usage_true(self):
         """Test identification of Response API usage format"""
@@ -385,6 +397,178 @@ class TestResponseAPILoggingUtils:
         assert result.prompt_tokens == 15
         assert result.completion_tokens == 25
         assert result.total_tokens == 40  # 15 + 25
+
+    @pytest.mark.parametrize(
+        ("usage", "filled"),
+        [
+            ({"input_tokens": 12, "output_tokens": None, "total_tokens": None, "cost": 0.0042}, (12, 7, 19, 0, 0.0042)),
+            ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30, "cost": 0.0042}, (12, 18, 30, 0, 0.0042)),
+            ({"input_tokens": "many", "output_tokens": 6, "total_tokens": 30, "cost": 0.0042}, (24, 6, 30, 0, 0.0042)),
+            ({"input_tokens": None, "output_tokens": 30, "total_tokens": None, "cost": 0.0042}, (5, 30, 35, 0, 0.0042)),
+            ({"input_tokens": 12, "output_tokens": 2.5, "total_tokens": 10, "cost": 0.0042}, (12, 7, 19, 0, 0.0042)),
+            ({"input_tokens": None, "output_tokens": None, "total_tokens": 30}, (12, 18, 30, 0, None)),
+            ({"input_tokens": None, "output_tokens": None, "total_tokens": 3}, (1, 2, 3, 0, None)),
+            ({"input_tokens": 12, "output_tokens": None, "total_tokens": 5}, (12, 7, 19, 0, None)),
+            ({"input_tokens": None, "output_tokens": 30, "total_tokens": 20}, (5, 30, 35, 0, None)),
+            (
+                {
+                    "input_tokens": 12,
+                    "output_tokens": None,
+                    "total_tokens": None,
+                    "output_tokens_details": {"reasoning_tokens": 500},
+                },
+                (12, 507, 519, 0, None),
+            ),
+            (
+                {
+                    "input_tokens": 12,
+                    "output_tokens": None,
+                    "total_tokens": 600,
+                    "output_tokens_details": {"reasoning_tokens": 500},
+                },
+                (12, 588, 600, 0, None),
+            ),
+            (
+                {
+                    "input_tokens": 12,
+                    "output_tokens": 6,
+                    "total_tokens": 18,
+                    "cost": 0.12345,
+                    "input_tokens_details": {"cached_tokens": 8, "cached_tokens_details": "x"},
+                    "output_tokens_details": "x",
+                },
+                (12, 6, 18, 8, 0.12345),
+            ),
+            (
+                {
+                    "input_tokens": 12,
+                    "output_tokens": None,
+                    "total_tokens": None,
+                    "cost": 0.12345,
+                    "input_tokens_details": "x",
+                },
+                (12, 7, 19, 0, 0.12345),
+            ),
+            ({"input_tokens": None, "output_tokens": None, "total_tokens": None}, (5, 7, 12, 0, None)),
+            ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30, "cost": "lots"}, (12, 18, 30, 0, None)),
+            (
+                {
+                    "input_tokens": 12,
+                    "input_tokens_details": {"cached_tokens": None},
+                    "output_tokens": 30,
+                    "total_tokens": 42,
+                    "cost": 0.0042,
+                },
+                (12, 30, 42, 0, 0.0042),
+            ),
+            (
+                {
+                    "input_tokens": 12,
+                    "input_token_details": {"cached_tokens": 4},
+                    "input_tokens_details": None,
+                    "output_tokens": None,
+                    "total_tokens": None,
+                    "cost": 0.0042,
+                },
+                (12, 7, 19, 4, 0.0042),
+            ),
+        ],
+        ids=[
+            "null_output_and_total",
+            "null_output_with_total",
+            "unparseable_input_with_total",
+            "null_input_and_total",
+            "fractional_output_above_the_total",
+            "null_counts_with_total",
+            "null_counts_with_total_below_the_estimated_input",
+            "null_output_with_total_below_the_input",
+            "null_input_with_total_below_the_output",
+            "null_output_with_reasoning_tokens",
+            "null_output_with_reasoning_tokens_and_total",
+            "malformed_details_with_valid_counts",
+            "malformed_input_details_with_null_output",
+            "every_count_null",
+            "unparseable_cost",
+            "null_cached_tokens",
+            "null_output_with_realtime_details",
+        ],
+    )
+    def test_usage_with_missing_counts_filled_keeps_every_reported_count_and_cost(
+        self, usage: dict[str, object], filled: tuple[object, ...]
+    ) -> None:
+        result: Final = ResponseAPILoggingUtils.usage_with_missing_counts_filled(
+            usage, lambda: ResponseAPIUsage(input_tokens=5, output_tokens=7, total_tokens=12)
+        )
+
+        assert result is not None
+        cached: Final = 0 if result.input_tokens_details is None else result.input_tokens_details.cached_tokens
+        assert (result.input_tokens, result.output_tokens, result.total_tokens, cached, result.cost) == filled
+
+    @pytest.mark.parametrize(
+        ("estimate", "usage", "split"),
+        [
+            ((90, 10), {}, (27, 3)),
+            ((90, 0), {"output_tokens_details": {"reasoning_tokens": 10}}, (27, 3)),
+            ((0, 0), {}, (0, 30)),
+        ],
+        ids=["input_estimate_above_the_total", "reasoning_tokens_count_as_output", "nothing_estimated"],
+    )
+    def test_usage_with_only_a_total_splits_it_by_the_estimated_input_and_output_shares(
+        self, estimate: tuple[int, int], usage: dict[str, object], split: tuple[int, int]
+    ) -> None:
+        estimated_input, estimated_output = estimate
+        result: Final = ResponseAPILoggingUtils.usage_with_missing_counts_filled(
+            {"input_tokens": None, "output_tokens": None, "total_tokens": 30, **usage},
+            lambda: ResponseAPIUsage(
+                input_tokens=estimated_input,
+                output_tokens=estimated_output,
+                total_tokens=estimated_input + estimated_output,
+            ),
+        )
+
+        assert result is not None
+        assert (result.input_tokens, result.output_tokens, result.total_tokens) == (*split, 30)
+
+    @pytest.mark.parametrize(
+        ("usage", "needs_estimate"),
+        [
+            ({"input_tokens": 12, "output_tokens": 6, "total_tokens": 18}, False),
+            ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30}, False),
+            ({"input_tokens": None, "output_tokens": 6, "total_tokens": 30}, False),
+            ({"input_tokens": 12, "output_tokens": None, "total_tokens": None}, True),
+            ({"input_tokens": 12, "output_tokens": None, "total_tokens": 5}, True),
+            ({"input_tokens": None, "output_tokens": None, "total_tokens": 30}, True),
+            ({"prompt_tokens": 12, "completion_tokens": None, "total_tokens": None}, False),
+            (None, False),
+        ],
+        ids=[
+            "every_count_reported",
+            "output_derived_from_total",
+            "input_derived_from_total",
+            "output_missing",
+            "output_missing_with_invalid_total",
+            "both_counts_missing",
+            "chat_shaped",
+            "no_usage",
+        ],
+    )
+    def test_usage_counts_need_estimate_exactly_when_the_fill_estimates(
+        self, usage: dict[str, object] | None, needs_estimate: bool
+    ) -> None:
+        estimate: Final = _CountedEstimate()
+
+        _ = ResponseAPILoggingUtils.usage_with_missing_counts_filled(usage, estimate)
+
+        assert ResponseAPILoggingUtils.usage_counts_need_estimate(usage) is needs_estimate
+        assert (estimate.calls == 1) is needs_estimate
+
+    def test_usage_with_missing_counts_filled_reads_no_chat_shaped_usage(self) -> None:
+        def no_estimate() -> ResponseAPIUsage:
+            raise AssertionError("chat-shaped usage has no Responses counts to fill")
+
+        chat_usage: Final = {"prompt_tokens": 12, "completion_tokens": 30, "total_tokens": 42}
+
+        assert ResponseAPILoggingUtils.usage_with_missing_counts_filled(chat_usage, no_estimate) is None
 
     def test_transform_response_api_usage_with_image_tokens(self):
         """Test transformation handles image_tokens from image generation responses.
@@ -766,36 +950,35 @@ class TestResponsesAPIProviderSpecificParams:
         assert "temperature" in result
 
 
-def test_responses_extra_body_forwarded_to_completion_transformation_handler():
-    """
-    Regression test: extra_body must be forwarded to response_api_handler
-    when responses_api_provider_config is None (completion transformation path).
+def test_responses_extra_body_reaches_the_chat_completions_request_of_the_bridge(respx_mock: respx.MockRouter):
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Answer"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+        )
+    )
 
-    Before the fix, extra_body was a named parameter of responses() but was
-    not passed to litellm_completion_transformation_handler.response_api_handler(),
-    so it was silently dropped.
-    """
-    with (
-        patch.object(
-            import_module("litellm.responses.main").ProviderConfigManager, "get_provider_responses_api_config",
-            return_value=None,
-        ),
-        patch.object(
-            import_module("litellm.responses.main").litellm_completion_transformation_handler, "response_api_handler",
-        ) as mock_handler,
+    with patch.object(
+        import_module("litellm.responses.main").ProviderConfigManager, "get_provider_responses_api_config",
+        return_value=None,
     ):
-        mock_handler.return_value = MagicMock()
-
         litellm.responses(
             model="openai/gpt-4o",
             input="Hello",
             extra_body={"custom_key": "custom_value"},
+            api_key="fake-provider-api-key",
+            num_retries=0,
         )
 
-        mock_handler.assert_called_once()
-        call_kwargs = mock_handler.call_args
-        # extra_body can be a positional or keyword arg; check both
-        assert call_kwargs.kwargs.get("extra_body") == {"custom_key": "custom_value"}
+    assert upstream.call_count == 1
+    assert json.loads(upstream.calls[0].request.read())["custom_key"] == "custom_value"
 
 
 def test_responses_maps_reasoning_effort_from_litellm_params_to_reasoning():
