@@ -154,7 +154,7 @@ impl RouteGroups {
 }
 
 /// `RouteChecks.is_raw_provider_fine_tuning_job_route`: a read of one fine-tuning job whose id is
-/// not one the proxy issued, which is base64 of text starting with [`MANAGED_ID_PREFIX`].
+/// not one the proxy issued, which is base64 of UTF-8 text starting with [`MANAGED_ID_PREFIX`].
 pub fn is_raw_provider_fine_tuning_job_route(route: &str) -> bool {
     if !FINE_TUNING_JOB_ROUTES.matches(route) {
         return false;
@@ -162,7 +162,9 @@ pub fn is_raw_provider_fine_tuning_job_route(route: &str) -> bool {
     let id = route.rsplit('/').next().unwrap_or_default();
     !URL_SAFE_NO_PAD
         .decode(id.trim_end_matches('='))
-        .is_ok_and(|decoded| decoded.starts_with(MANAGED_ID_PREFIX.as_bytes()))
+        .ok()
+        .and_then(|decoded| String::from_utf8(decoded).ok())
+        .is_some_and(|decoded| decoded.starts_with(MANAGED_ID_PREFIX))
 }
 
 /// `route_matches_wildcard_pattern`: a trailing `*` matches by prefix, anything else exactly.
@@ -229,6 +231,11 @@ mod tests {
         true
     )]
     #[case::base64_of_other_text("openai_routes", "/v1/fine_tuning/jobs/b3RoZXI", false)]
+    #[case::managed_prefix_then_invalid_utf8(
+        "openai_routes",
+        "/v1/fine_tuning/jobs/bGl0ZWxsbV9wcm94eTtqb2I7__4",
+        false
+    )]
     #[case::list("openai_routes", "/v1/fine_tuning/jobs", true)]
     #[case::cancel("openai_routes", "/v1/fine_tuning/jobs/ftjob-abc123/cancel", true)]
     #[case::raw_id_named_exactly(
