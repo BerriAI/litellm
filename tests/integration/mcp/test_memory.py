@@ -301,18 +301,22 @@ def test_user_can_manage_granted_agent_memory_without_an_agent_claim(
         assert gateway.request("GET", path, key=reader).status_code in (403, 404)
 
 
-def test_virtual_key_requires_an_explicit_agent_grant_for_memory(memory_gateway: Gateway) -> None:
+def test_virtual_key_can_only_narrow_agent_memory_grants(memory_gateway: Gateway) -> None:
     with memory_gateway.scenario() as scenario:
         agent: Final = _agent(memory_gateway, scenario)
-        user: Final = scenario.user(user_role="internal_user")
-        granted: Final = scenario.key(user_id=user, object_permission={"agents": [agent]})
-        ungranted: Final = scenario.key(user_id=user)
+        grants: Final = {"agents": [agent]}
+        user: Final = scenario.user(user_role="internal_user", object_permission=grants)
+        granted: Final = scenario.key(user_id=user)
+        restricted: Final = scenario.key(user_id=user, object_permission={"agents": [_agent(memory_gateway, scenario)]})
+        key_only: Final = scenario.key(user_id=scenario.user(user_role="internal_user"), object_permission=grants)
         body: Final = {"scope": "agent", "scope_id": agent, "content": "Release checklist"}
         saved: Final = memory_gateway.post("/v1/memory", body, key=granted)
         path: Final = f"/v1/memory/{saved['key']}"
+        for denied in (key_only, restricted):
+            assert memory_gateway.request("GET", path, key=denied).status_code in (403, 404)
+            assert memory_gateway.request("POST", "/v1/memory", body, key=denied).status_code == 403
+            assert memory_gateway.request("DELETE", path, key=denied).status_code in (403, 404)
         assert memory_gateway.request("GET", path, key=granted).json()["value"] == body["content"]
-        assert memory_gateway.request("GET", path, key=ungranted).status_code in (403, 404)
-        assert memory_gateway.request("POST", "/v1/memory", body, key=ungranted).status_code == 403
 
 
 @pytest.mark.asyncio

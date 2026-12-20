@@ -197,8 +197,10 @@ async def _agent_grants(auth: UserAPIKeyAuth) -> frozenset[str]:
             return frozenset()
         if fresh.user_id != auth.authenticated_user_id or fresh.team_id != auth.team_id:
             return frozenset()
-        access: Final = await AgentRequestHandler.resolve_agent_access(fresh, strict=True)
-        return access.agent_ids if isinstance(access, RestrictedAgentAccess) else frozenset()
+        # A key can narrow its owner's grants, never create them.
+        access: Final = await AgentRequestHandler.resolve_key_team_agent_access(fresh, strict=True)
+        grants: Final = await verified_human_agent_grants(fresh.user_id, fresh.team_id)
+        return grants & access.agent_ids if isinstance(access, RestrictedAgentAccess) else grants
     if auth.jwt_claims and auth.token is None:
         return await verified_human_agent_grants(auth.authenticated_user_id, auth.team_id)
     return frozenset()
