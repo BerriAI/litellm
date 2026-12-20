@@ -26,18 +26,18 @@ class Cost:
     postgres: int
     redis: int
     upstream: int = 0
-    reads_per_server: int = 0
+    fetches_per_server: int = 0
     upstream_per_server: int = 0
 
     def at(self, servers: int) -> Totals:
         return Totals(
-            self.postgres + self.reads_per_server * servers,
-            self.redis + self.reads_per_server * servers,
+            self.postgres + self.fetches_per_server * servers,
+            self.redis + self.fetches_per_server * servers,
             self.upstream + self.upstream_per_server * servers,
         )
 
 
-# BUG: a caller with every level reads Postgres and Redis once more for each server it lists over /mcp.
+# Listing over /mcp fetches a key's access group again for each server: one Postgres query and one Redis write.
 COSTS: Final[dict[tuple[Grants, EntryPoint, Action], Cost]] = {
     ("team", "mcp", "first list"): Cost(postgres=19, redis=45, upstream_per_server=3),
     ("team", "mcp", "list"): Cost(postgres=10, redis=5, upstream_per_server=3),
@@ -48,8 +48,8 @@ COSTS: Final[dict[tuple[Grants, EntryPoint, Action], Cost]] = {
     ("team", "rest", "first list"): Cost(postgres=6, redis=13, upstream_per_server=3),
     ("team", "rest", "list"): Cost(postgres=3, redis=5, upstream_per_server=3),
     ("team", "rest", "call"): Cost(postgres=3, redis=5, upstream=4),
-    ("every level", "mcp", "first list"): Cost(postgres=32, redis=37, reads_per_server=1, upstream_per_server=3),
-    ("every level", "mcp", "list"): Cost(postgres=23, redis=19, reads_per_server=1, upstream_per_server=3),
+    ("every level", "mcp", "first list"): Cost(postgres=32, redis=37, fetches_per_server=1, upstream_per_server=3),
+    ("every level", "mcp", "list"): Cost(postgres=23, redis=19, fetches_per_server=1, upstream_per_server=3),
     ("every level", "mcp", "call"): Cost(postgres=12, redis=5, upstream=4),
     ("every level", "server_mcp", "first list"): Cost(postgres=26, redis=35, upstream=3),
     ("every level", "server_mcp", "list"): Cost(postgres=17, redis=17, upstream=3),
@@ -155,6 +155,6 @@ def test_a_request_does_the_recorded_work_at_every_number_of_servers(gateway: Ga
         # case counts as changed only when a second, separate measurement says so too.
         changed: Final = unlike_the_record(unlike_the_record(product(SERVER_COUNTS, COSTS)))
     assert not changed, "\n\n".join(
-        f"{' '.join(cost)} at {count} servers: expected {COSTS[cost].at(count)}, did\n{work}"
+        f"{' '.join(cost)} at {count} servers: expected {COSTS[cost].at(count)}, did {work.totals()}\n{work}"
         for (count, cost), work in changed.items()
     )
