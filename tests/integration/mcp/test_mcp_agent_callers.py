@@ -5,7 +5,7 @@ import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
-from itertools import product
+from itertools import chain, product
 from types import MappingProxyType
 from typing import Final, Literal
 
@@ -27,7 +27,7 @@ from integration._support.mcp_grants import create_agent
 from integration._support.process import owned_proxy
 
 SERVERS: Final = ("a", "b", "c")
-EVERY_TOOL: Final = frozenset(f"{server}_{verb}" for server in SERVERS for verb in ("read", "write"))
+EVERY_TOOL: Final = frozenset(map("_".join, product(SERVERS, ("read", "write"))))
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,14 +93,13 @@ class World:
 
         for peer in self.peers.values():
             peer.drain()
-        listed: Final = caller.list_tools()
+        shown: Final = caller.list_tools().tools
+        listed: Final = frozenset({name(tool): tool for tool in EVERY_TOOL}.get(one, one) for one in shown)
         answered: Final = frozenset(
             tool for tool in EVERY_TOOL if caller.call(name(tool), {"x": 1}, self.identities[tool[0]]).ok
         )
-        asked: Final = frozenset(
-            str(call["body"]["params"]["name"]) for peer in self.peers.values() for call in tool_calls(peer.drain())
-        )
-        return frozenset(tool for tool in EVERY_TOOL if name(tool) in listed.tools), answered, asked
+        received: Final = chain.from_iterable(tool_calls(peer.drain()) for peer in self.peers.values())
+        return listed, answered, frozenset(str(call["body"]["params"]["name"]) for call in received)
 
 
 @pytest.fixture(scope="module")
