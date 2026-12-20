@@ -13826,7 +13826,7 @@ class _CountingSSEStream(httpx.AsyncByteStream):
         self._finish()
 
 
-def _max_parallel_router(max_parallel_requests: int) -> Router:
+def _max_parallel_router(max_parallel_requests: int | None) -> Router:
     return Router(
         model_list=[
             {
@@ -13835,7 +13835,7 @@ def _max_parallel_router(max_parallel_requests: int) -> Router:
                     "model": "openai/gpt-5.6",
                     "api_key": "sk-fake",
                     "api_base": "https://max-parallel.local/v1",
-                    "max_parallel_requests": max_parallel_requests,
+                    **({} if max_parallel_requests is None else {"max_parallel_requests": max_parallel_requests}),
                 },
             }
         ],
@@ -14152,6 +14152,132 @@ async def test_router_max_parallel_requests_removed_cap_uncaps_and_reenabled_cap
     assert outcomes == ["ok", "ok", "ok"]
     assert route.call_count == 3
     assert tracker.peak == 3
+    assert tracker.current == 0
+
+
+@pytest.mark.asyncio
+async def test_router_max_parallel_requests_initially_uncapped_call_counts_when_cap_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    tracker: Final = _InFlightTracker()
+    router: Final = _max_parallel_router(max_parallel_requests=None)
+    release: Final = asyncio.Event()
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        tracker.enter()
+        try:
+            await asyncio.wait_for(release.wait(), timeout=10)
+        finally:
+            tracker.exit()
+        return httpx.Response(
+            200,
+            json={
+                "id": "c",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-5.6",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "x"}, "finish_reason": "stop"}],
+            },
+        )
+
+    async def one_call() -> str:
+        try:
+            await router.acompletion(model="gpt-5.6", messages=[{"role": "user", "content": "hi"}])
+        except litellm.RateLimitError as e:
+            return f"rejected:{e.status_code}"
+        return "ok"
+
+    with respx.mock(assert_all_called=True) as respx_mock:
+        route: Final = respx_mock.post("https://max-parallel.local/v1/chat/completions").mock(side_effect=upstream)
+        held: Final = asyncio.create_task(one_call())
+        try:
+            deadline: Final = asyncio.get_running_loop().time() + 5
+            while tracker.current < 1:
+                if asyncio.get_running_loop().time() > deadline:
+                    pytest.fail("uncapped call never reached upstream")
+                await asyncio.sleep(0.01)
+            entries: Final = router.registry().deployments("gpt-5.6")
+            assert entries
+            capped: Final = copy.deepcopy(entries[0])
+            capped["litellm_params"]["max_parallel_requests"] = 1
+            router.apply(ChangeSet(upsert=[Deployment(**capped)]))  # pyright: ignore[reportArgumentType]  # a model_list entry
+            assert await asyncio.wait_for(one_call(), timeout=10) == "rejected:429"
+        finally:
+            release.set()
+        assert await asyncio.wait_for(held, timeout=10) == "ok"
+
+    assert route.call_count == 1
+    assert tracker.peak == 1
+    assert tracker.current == 0
+
+
+@pytest.mark.asyncio
+async def test_router_max_parallel_requests_uncapped_call_after_flush_counts_when_cap_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    tracker: Final = _InFlightTracker()
+    router: Final = _max_parallel_router(max_parallel_requests=1)
+    release: Final = asyncio.Event()
+    release.set()
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        tracker.enter()
+        try:
+            await asyncio.wait_for(release.wait(), timeout=10)
+        finally:
+            tracker.exit()
+        return httpx.Response(
+            200,
+            json={
+                "id": "c",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-5.6",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "x"}, "finish_reason": "stop"}],
+            },
+        )
+
+    async def one_call() -> str:
+        try:
+            await router.acompletion(model="gpt-5.6", messages=[{"role": "user", "content": "hi"}])
+        except litellm.RateLimitError as e:
+            return f"rejected:{e.status_code}"
+        return "ok"
+
+    def upsert(max_parallel_requests: int | None) -> None:
+        entries: Final = router.registry().deployments("gpt-5.6")
+        assert entries
+        changed: Final = copy.deepcopy(entries[0])
+        if max_parallel_requests is None:
+            changed["litellm_params"].pop("max_parallel_requests", None)
+        else:
+            changed["litellm_params"]["max_parallel_requests"] = max_parallel_requests
+        router.apply(ChangeSet(upsert=[Deployment(**changed)]))  # pyright: ignore[reportArgumentType]  # a model_list entry
+
+    with respx.mock(assert_all_called=True) as respx_mock:
+        route: Final = respx_mock.post("https://max-parallel.local/v1/chat/completions").mock(side_effect=upstream)
+        assert await one_call() == "ok"
+        upsert(None)
+        assert await one_call() == "ok"
+        router.flush_cache()
+        release.clear()
+        held: Final = asyncio.create_task(one_call())
+        try:
+            deadline: Final = asyncio.get_running_loop().time() + 5
+            while tracker.current < 1:
+                if asyncio.get_running_loop().time() > deadline:
+                    pytest.fail("uncapped call after flush never reached upstream")
+                await asyncio.sleep(0.01)
+            upsert(1)
+            assert await asyncio.wait_for(one_call(), timeout=10) == "rejected:429"
+        finally:
+            release.set()
+        assert await asyncio.wait_for(held, timeout=10) == "ok"
+
+    assert route.call_count == 3
+    assert tracker.peak == 1
     assert tracker.current == 0
 
 
