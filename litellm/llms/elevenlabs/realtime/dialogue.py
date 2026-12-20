@@ -3,6 +3,7 @@ import json
 import re
 from collections import deque
 from collections.abc import Mapping
+from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal
@@ -67,7 +68,6 @@ _PATH: Final = "/v1/text-to-dialogue/stream-input"
 _GENERATION_MIN_CHARACTERS: Final = 40
 _GENERATION_MIN_WORDS: Final = 8
 _MAX_INPUT_CHARACTERS: Final = 2000
-_WORD_OR_SPACE: Final = re.compile(r"(\S+)|\s+")
 _INPUT_CHUNK: Final = re.compile(
     rf".{{1,{_MAX_INPUT_CHARACTERS - 1}}}(?:\s|\Z)|.{{1,{_MAX_INPUT_CHARACTERS}}}", re.DOTALL
 )
@@ -87,13 +87,35 @@ def _voice_id(voice: str) -> str:
     return ElevenLabsTextToSpeechConfig.VOICE_MAPPINGS.get(name.lower(), name)
 
 
-def _starts_generation(characters: int, word_outline: str) -> bool:
-    return characters >= _GENERATION_MIN_CHARACTERS and len(word_outline.split()) >= _GENERATION_MIN_WORDS
+@dataclass(frozen=True, slots=True)
+class _Waiting:
+    words: int = 0
+    first_word_at: int = 0
+    last_word_at: int = 0
+    end: int = 0
 
+    def after(self, typed: str, at: int) -> "_Waiting":
+        trimmed: Final = typed.rstrip()
+        if not trimmed:
+            return self
+        continues_last_word: Final = self.words > 0 and self.end == at and not typed[0].isspace()
+        typed_words: Final = len(trimmed.split(None, _GENERATION_MIN_WORDS))
+        return _Waiting(
+            words=min(self.words + typed_words - (1 if continues_last_word else 0), _GENERATION_MIN_WORDS),
+            first_word_at=self.first_word_at if self.words else at + len(typed) - len(typed.lstrip()),
+            last_word_at=(
+                self.last_word_at
+                if continues_last_word and typed_words == 1
+                else at + len(trimmed) - len(trimmed.rsplit(None, 1)[-1])
+            ),
+            end=at + len(trimmed),
+        )
 
-def _word_outline(text: str) -> str:
-    outline: Final = _WORD_OR_SPACE.sub(lambda match: "w" if match.group(1) else " ", text)
-    return outline[: 2 * _GENERATION_MIN_WORDS + 1]
+    def starts_generation(self) -> bool:
+        return self.words >= _GENERATION_MIN_WORDS and self.end - self.first_word_at >= _GENERATION_MIN_CHARACTERS
+
+    def held_back(self) -> "_Waiting":
+        return _Waiting(words=1, first_word_at=self.last_word_at, last_word_at=self.last_word_at, end=self.end)
 
 
 def _registration(voice: str) -> str:
@@ -208,7 +230,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         self._response_started = False
         self._characters = 0
         self._generating_through = 0
-        self._words_since_generation = ""
+        self._waiting = _Waiting()
         self._flushed: Final = deque[int]()
         self._new_turn = False
         self._received_audio = False
@@ -400,7 +422,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
 
     def _reject(self, error: ElevenLabsException) -> None:
         self._closing = True
-        self._words_since_generation = ""
+        self._waiting = _Waiting()
         if self._received_audio:
             self._characters = self._generated_at_last_audio
             self._generating_through = self._characters
@@ -430,7 +452,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
                 self._flushed.append(self._characters)
                 self._characters = 0
                 self._generating_through = 0
-                self._words_since_generation = ""
+                self._waiting = _Waiting()
             return
         inputs: Final = json_object(message).get("inputs")
         if isinstance(inputs, list):
@@ -438,14 +460,15 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
             typed: Final = "".join(
                 text for part in inputs if isinstance(part, dict) and isinstance(text := part.get("text"), str)
             )
+            self._waiting = self._waiting.after(typed, self._characters)
             self._characters += len(typed)
-            self._words_since_generation = _word_outline(self._words_since_generation + typed)
-            if _starts_generation(self._characters - self._generating_through, self._words_since_generation):
-                self._start_generation()
+            if self._waiting.starts_generation():
+                self._generating_through = self._waiting.last_word_at
+                self._waiting = self._waiting.held_back()
 
     def _start_generation(self) -> None:
         self._generating_through = self._characters
-        self._words_since_generation = ""
+        self._waiting = _Waiting()
 
     def session_refusal(self) -> Exception | None:
         return self._refusal
@@ -522,7 +545,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         self._flushed.clear()
         self._characters = 0
         self._generating_through = 0
-        self._words_since_generation = ""
+        self._waiting = _Waiting()
         return self._done(remaining, "incomplete")
 
     def _finish_turn(
@@ -535,7 +558,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         if drain:
             self._characters = 0
             self._generating_through = 0
-            self._words_since_generation = ""
+            self._waiting = _Waiting()
             self._flushed.clear()
         audio_done: Final[OpenAIRealtimeResponseAudioDone] = {
             "type": "response.output_audio.done",

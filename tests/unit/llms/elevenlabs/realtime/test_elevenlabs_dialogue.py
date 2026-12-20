@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from datetime import datetime, timezone
 from typing import Final
 from urllib.parse import parse_qs, urlsplit
@@ -363,7 +364,7 @@ async def test_unflushed_text_is_billed_on_disconnect_once_elevenlabs_speaks_or_
     assert few_words.unbilled_response_on_session_close(MODEL) is None
     generating: Final = buffered.unbilled_response_on_session_close(MODEL)
     assert generating is not None
-    assert generating["response"]["usage"]["input_characters"] == len("".join(long_text))
+    assert generating["response"]["usage"]["input_characters"] == "".join(long_text).index("dawn.")
     spoken: Final = speaking.unbilled_response_on_session_close(MODEL)
     assert spoken is not None
     assert spoken["response"]["id"] == delta["response_id"]
@@ -394,15 +395,17 @@ async def test_a_cut_off_turn_bills_unflushed_text_only_through_where_elevenlabs
         if end.endswith("error"):
             events: Final = _events(config, logger, '{"error":"something_went_wrong","code":1011}')
             done: Final = next(e for e in events if e["type"] == "response.done")
-            assert done["response"]["usage"]["input_characters"] == len(spoken)
+            assert done["response"]["usage"]["input_characters"] == spoken.index("pier.")
             return
     closed: Final = config.unbilled_response_on_session_close(MODEL)
     assert closed is not None
     flushed_in_full: Final = end == "flush-then-hang-up"
-    assert closed["response"]["usage"]["input_characters"] == len(spoken + tail if flushed_in_full else spoken)
+    assert closed["response"]["usage"]["input_characters"] == (
+        len(spoken + tail) if flushed_in_full else spoken.index("pier.")
+    )
 
 
-async def test_an_elevenlabs_error_bills_only_text_sent_before_the_last_audio(logger: Logging) -> None:
+async def test_an_elevenlabs_error_bills_only_what_elevenlabs_was_generating_at_the_last_audio(logger: Logging) -> None:
     first: Final = "The tide keeps rolling in. The gulls keep circling the pier. "
     later: Final = "Meanwhile the evening ferry crossed the bay carrying travelers back to the island. "
     config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
@@ -414,7 +417,7 @@ async def test_an_elevenlabs_error_bills_only_text_sent_before_the_last_audio(lo
         await _send(config, backend, '{"type":"response.create"}')
         events: Final = _events(config, logger, '{"error":"something_went_wrong","code":1011}')
     done: Final = next(e for e in events if e["type"] == "response.done")
-    assert done["response"]["usage"]["input_characters"] == len(first)
+    assert done["response"]["usage"]["input_characters"] == first.index("pier.")
 
 
 async def test_elevenlabs_closing_the_socket_after_audio_bills_only_what_it_was_generating_at_the_last_audio(
@@ -438,7 +441,49 @@ async def test_elevenlabs_closing_the_socket_after_audio_bills_only_what_it_was_
             await backend.recv()
     closed: Final = config.unbilled_response_on_session_close(MODEL)
     assert closed is not None
-    assert closed["response"]["usage"]["input_characters"] == len(first)
+    assert closed["response"]["usage"]["input_characters"] == first.index("pier.")
+
+
+_HARBOR: Final = "The harbor bell rang twice as the first boat came back to the dock. "
+
+
+@pytest.mark.parametrize(
+    ("typed", "held_back"),
+    (
+        pytest.param((_HARBOR, "I am so glad we did it at all, ok? "), "ok?", id="tail-starts-generation"),
+        pytest.param((_HARBOR, "The seagulls finally came down to rest. "), "rest.", id="seven-word-tail"),
+        pytest.param((_HARBOR, "I am so glad we did it at all. "), "dock.", id="tail-under-40-characters"),
+        pytest.param(
+            (_HARBOR, "Extraordinary circumstances necessitated unprecedented international cooperation. "),
+            "dock.",
+            id="tail-under-8-words",
+        ),
+        pytest.param(tuple(re.findall(r"\S+\s*", _HARBOR)), "boat", id="one-word-per-message"),
+        pytest.param(tuple(re.findall(r"\s*\S+", _HARBOR)), "boat", id="one-word-per-message-leading-spaces"),
+        pytest.param(tuple(re.findall(r"\S+|\s+", _HARBOR)), "boat", id="spaces-sent-separately"),
+        pytest.param(("  The harbor bell rang twice as the first",), None, id="leading-spaces-are-not-counted"),
+        pytest.param(("The harbor bell rang twice as the first", "ly "), "firstly", id="word-finished-later"),
+        pytest.param(
+            ("Extraordinary circumstances necessitated truly unprecedented international coop", "eration. "),
+            None,
+            id="word-split-across-messages",
+        ),
+    ),
+)
+async def test_a_hang_up_bills_unflushed_text_through_the_last_word_elevenlabs_held_back(
+    typed: tuple[str, ...], held_back: str | None
+) -> None:
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
+    backend: Final = await config.open_backend("wss://example.test", {})
+    async with backend:
+        for text in typed:
+            await _send(config, backend, _append(text))
+    closed: Final = config.unbilled_response_on_session_close(MODEL)
+    if held_back is None:
+        assert closed is None
+        return
+    assert closed is not None
+    assert closed["response"]["usage"]["input_characters"] == "".join(typed).rindex(held_back)
 
 
 async def test_a_failed_write_does_not_count_as_synthesized_text() -> None:
