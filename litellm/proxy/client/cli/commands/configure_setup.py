@@ -14,11 +14,10 @@ from InquirerPy import inquirer
 from InquirerPy.base.control import Choice
 from pydantic import TypeAdapter, ValidationError
 
-from litellm.constants import CLAUDE_CODE_CLIENT, GATEWAY_CLIENT_HEADER
 from litellm.rust_bridge import _rust
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
-from .agents import codex_config_path
+from .agents import CLAUDE_CODE_LISTING_HEADERS, codex_config_path
 from .claude_settings import (
     STARTING_MODEL_ROLE,
     ClaudeSettingsError,
@@ -54,9 +53,6 @@ _CLAUDE_TARGET: Final = "claude"
 _CODEX_TARGET: Final = "codex"
 _TARGETS: Final = ((_CLAUDE_TARGET, "Claude Code (CLI)"), (_CODEX_TARGET, "Codex (CLI)"))
 _KEEP_DEFAULT_MODEL: Final = "Keep Claude Code's own default"
-_CLAUDE_CODE_VIEW: Final = MappingProxyType(
-    {"anthropic-version": "2023-06-01", GATEWAY_CLIENT_HEADER: CLAUDE_CODE_CLIENT}
-)
 MODEL_OPTION_HELP: Final = (
     f"Proxy model to set as {STARTING_MODEL_ROLE}. Must be listed on /v1/models for the key; omission keeps "
     "the saved choice. Use --default-model to stop pinning a model. Nothing pins Claude "
@@ -130,7 +126,7 @@ def _fetch_models(base_url: str, key: str, target: Target) -> tuple[ListedModel,
         base_url,
         key,
         get=partial(requests.get, allow_redirects=False),
-        headers=_CLAUDE_CODE_VIEW if target == _CLAUDE_TARGET else MappingProxyType({}),
+        headers=CLAUDE_CODE_LISTING_HEADERS if target == _CLAUDE_TARGET else MappingProxyType({}),
     )
 
 

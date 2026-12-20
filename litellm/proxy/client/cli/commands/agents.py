@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -19,6 +20,8 @@ import click
 import requests
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
 
+from litellm.constants import CLAUDE_CODE_CLIENT, GATEWAY_CLIENT_HEADER
+from litellm.litellm_core_utils.private_json import write_private_json
 from litellm.proxy.common_utils.codex_model_catalog import (
     CODEX_BASE_INSTRUCTIONS_PATH,
     CodexCatalogRow,
@@ -71,6 +74,10 @@ ANTHROPIC_AUTH_TOKEN_ENV: Final = "ANTHROPIC_AUTH_TOKEN"
 ANTHROPIC_API_KEY_ENV: Final = "ANTHROPIC_API_KEY"
 ANTHROPIC_CUSTOM_HEADERS_ENV: Final = "ANTHROPIC_CUSTOM_HEADERS"
 LITELLM_KEY_HEADER: Final = "x-litellm-api-key"
+CLAUDE_CODE_LISTING_HEADERS: Final = MappingProxyType(
+    {"anthropic-version": "2023-06-01", GATEWAY_CLIENT_HEADER: CLAUDE_CODE_CLIENT}
+)
+CLAUDE_GATEWAY_MODELS_CACHE: Final = Path("cache") / "gateway-models.json"
 ENABLE_TOOL_SEARCH_ENV: Final = "ENABLE_TOOL_SEARCH"
 ENABLE_TOOL_SEARCH_VALUE: Final = "true"
 ENABLE_GATEWAY_MODEL_DISCOVERY_ENV: Final = "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"
@@ -1150,15 +1157,16 @@ def verify_proxy_key(
     *,
     get: Callable[..., requests.Response] = requests.get,
     key_header: str = "Authorization",
-) -> None:
-    """Probe the proxy with the key so bad creds fail here, not inside the agent.
+    headers: Mapping[str, str] = MappingProxyType({}),
+) -> requests.Response:
+    """Probe the proxy with the key so bad creds fail here, not inside the agent, and return its listing.
 
     Raises AgentRunError when the proxy is unreachable or rejects the key. Other
     non-2xx responses are tolerated; the agent's own call is the real test.
     """
     url: Final = base_url.rstrip("/") + "/v1/models"
     try:
-        resp: Final = get(url, headers={key_header: f"Bearer {api_key}"}, timeout=10)
+        resp: Final = get(url, headers={**headers, key_header: f"Bearer {api_key}"}, timeout=10)
     except requests.RequestException as e:
         raise AgentRunError(
             f"Could not reach the LiteLLM proxy at {base_url.rstrip('/')}: {e}. "
@@ -1169,6 +1177,7 @@ def verify_proxy_key(
             f"LiteLLM rejected your key (HTTP {resp.status_code}). "
             "Run `lite login` to refresh it, or pass a valid --api-key."
         )
+    return resp
 
 
 def verify_subscription_key(
@@ -1176,8 +1185,97 @@ def verify_subscription_key(
     api_key: str,
     *,
     get: Callable[..., requests.Response] = requests.get,
-) -> None:
-    verify_proxy_key(base_url, api_key, get=get, key_header=LITELLM_KEY_HEADER)
+) -> requests.Response:
+    """The subscription probe, which asks for Claude Code's view of the listing so a Claude Code launch can seed
+    its model picker from the same response."""
+    return verify_proxy_key(
+        base_url, api_key, get=get, key_header=LITELLM_KEY_HEADER, headers=CLAUDE_CODE_LISTING_HEADERS
+    )
+
+
+class _ClaudeListedModel(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    display_name: str | None = None
+
+
+class _ClaudeModelListing(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    data: tuple[_ClaudeListedModel, ...]
+
+
+class _GatewayModelsCache(LiteLLMBaseModel):
+    """The fields of Claude Code's gateway model cache that lite knows; any other field means a format it does not."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    baseUrl: str | None = None
+    fetchedAt: JsonValue = None
+    models: JsonValue = None
+
+
+_CLAUDE_MODEL_LISTING: Final = TypeAdapter(_ClaudeModelListing)
+_GATEWAY_MODELS_CACHE: Final = TypeAdapter(_GatewayModelsCache)
+
+
+def claude_gateway_models_path(environ: Mapping[str, str]) -> Path:
+    """Where Claude Code keeps the model list it discovers from the gateway, beside its settings.json."""
+    return claude_settings_path(environ).parent / CLAUDE_GATEWAY_MODELS_CACHE
+
+
+def _foreign_gateway_cache(path: Path, base_url: str) -> str | None:
+    """Why the cache at path is not one lite may replace for base_url: a file lite cannot read as Claude Code's
+    gateway model cache, or one Claude Code wrote for another gateway."""
+    try:
+        text: Final = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f"could not read {path}: {e}"
+    try:
+        cached: Final = _GATEWAY_MODELS_CACHE.validate_json(text)
+    except ValidationError:
+        return f"{path} is not in a format lite knows"
+    if cached.baseUrl != base_url:
+        return f"{path} belongs to another gateway"
+    return None
+
+
+def seed_claude_gateway_models(
+    probe: requests.Response,
+    base_url: str,
+    environ: Mapping[str, str],
+    *,
+    now: Callable[[], float] = time.time,
+) -> str | None:
+    """Write the probe's listing into Claude Code's gateway model cache, or say why it was left alone.
+
+    Claude Code fills its /model picker from that cache, and on the claude.ai login it never refreshes it itself,
+    since its gateway discovery needs a credential that `--subscription` keeps out of its environment. The file is
+    written only when it is missing or already Claude Code's cache for this proxy, so a newer Claude Code format
+    or another gateway's list is never overwritten.
+    """
+    if probe.status_code != 200:
+        return f"/v1/models returned HTTP {probe.status_code}"
+    try:
+        listing: Final = _CLAUDE_MODEL_LISTING.validate_json(probe.content)
+    except ValidationError:
+        return "/v1/models returned an unexpected body"
+    if not listing.data:
+        return "the proxy lists no models for your key"
+    root: Final = base_url.rstrip("/")
+    path: Final = claude_gateway_models_path(environ)
+    foreign: Final = _foreign_gateway_cache(path, root)
+    if foreign is not None:
+        return foreign
+    models: Final = [{"id": model.id, "display_name": model.display_name or model.id} for model in listing.data]
+    try:
+        write_private_json(str(path), {"baseUrl": root, "fetchedAt": int(now() * 1000), "models": models})
+    except OSError as e:
+        return f"could not write {path}: {e}"
+    return None
 
 
 _WINDOWS_SHIM_SUFFIXES: Final[frozenset[str]] = frozenset({".cmd", ".bat"})
@@ -1278,8 +1376,9 @@ def run_agent(
     subscription: bool = False,
     base_env: Mapping[str, str] | None = None,
     which: Callable[[str], str | None] = shutil.which,
-    verify: Callable[[str, str], None] = verify_proxy_key,
-    verify_subscription: Callable[[str, str], None] = verify_subscription_key,
+    verify: Callable[[str, str], requests.Response | None] = verify_proxy_key,
+    verify_subscription: Callable[[str, str], requests.Response | None] = verify_subscription_key,
+    seed_claude_models: Callable[[requests.Response, str, Mapping[str, str]], str | None] = seed_claude_gateway_models,
     sync_models: Callable[[str, Mapping[str, str], str, str, bool], ModelSyncResult] = agent_model_sync_env,
     warn: Callable[[str], None] = _warn,
     launcher: Callable[[str, Sequence[str], Mapping[str, str]], None] = _hand_off,
@@ -1309,8 +1408,9 @@ def run_agent(
         hint: Final = f" Install it first: {docs}" if docs else ""
         raise AgentRunError(f"Could not find `{command[0]}` on your PATH.{hint}")
 
-    if not skip_verify:
-        (verify_subscription if subscription else verify)(base_url, api_key)
+    probe: Final = (
+        None if skip_verify else verify_subscription(base_url, api_key) if subscription else verify(base_url, api_key)
+    )
 
     env_before_sync: Final = base_env if base_env is not None else os.environ
     project: Final = project_dir if project_dir is not None else Path.cwd()
@@ -1369,6 +1469,10 @@ def run_agent(
         if subscription and os.path.basename(command[0]) == "claude"
         else _launch_key_overlay_args(command, base_url, api_key, settings_hide_key, env_before_sync, write_overlay)
     )
+    if subscription and probe is not None and os.path.basename(command[0]) == "claude":
+        unseeded: Final = seed_claude_models(probe, base_url, env_before_sync)
+        if unseeded is not None:
+            warn(f"litellm: not syncing {display_name} models from the proxy: {unseeded}")
     if reattach_terminal is not None:
         reattach_terminal()
     launcher(binary, [command[0], *extra_args, *settings_args, *forwarded], env)
@@ -1492,12 +1596,14 @@ __all__ = [
     "agent_model_sync_env",
     "agent_profile",
     "build_agent_env",
+    "claude_gateway_models_path",
     "claude_settings_files",
     "opencode_model_sync_env",
     "opencode_provider_config",
     "prepare_pi",
     "resolve_api_key",
     "run_agent",
+    "seed_claude_gateway_models",
     "subscription_launch_args",
     "verify_proxy_key",
     "verify_subscription_key",
