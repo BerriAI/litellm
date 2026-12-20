@@ -197,7 +197,7 @@ describe("VendorClientSetup", () => {
     expect(updateMCPServer).not.toHaveBeenCalled();
   });
 
-  it("leaves the scopes a Microsoft server already has", async () => {
+  it("keeps a Microsoft server's own scopes and adds the one that keeps users signed in", async () => {
     const credentials = { scopes: ["chosen.by.admin"] };
     const listed = [server("azure_devops", { needs_oauth_client: "microsoft", credentials })];
     vi.mocked(fetchMCPServers).mockResolvedValue(listed);
@@ -207,7 +207,8 @@ describe("VendorClientSetup", () => {
     fireEvent.change(screen.getByLabelText("Tenant ID"), { target: { value: "contoso.example" } });
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(onClose).toHaveBeenCalled());
-    const sent = { credentials: { client_id: "client-1", client_secret: "<SECRET>" } };
+    const scopes = ["chosen.by.admin", "offline_access"];
+    const sent = { credentials: { client_id: "client-1", client_secret: "<SECRET>", scopes } };
     expect(updateMCPServer).toHaveBeenCalledExactlyOnceWith("tok", expect.objectContaining(sent));
   });
 
@@ -225,7 +226,7 @@ describe("VendorClientSetup", () => {
 
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(onClose).toHaveBeenCalled());
-    const credentials = { client_id: "client-1", client_secret: "<SECRET>", scopes: ["devops.read"] };
+    const credentials = { client_id: "client-1", client_secret: "<SECRET>", scopes: ["devops.read", "offline_access"] };
     expect(updateMCPServer).toHaveBeenCalledExactlyOnceWith("tok", expect.objectContaining({ credentials }));
   });
 
@@ -243,7 +244,7 @@ describe("VendorClientSetup", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalled());
     const saved = {
       server_id: "id-azure_devops",
-      credentials: { client_id: "client-1", client_secret: "<SECRET>", scopes: ["devops.read"] },
+      credentials: { client_id: "client-1", client_secret: "<SECRET>", scopes: ["devops.read", "offline_access"] },
       authorization_url: "https://login.microsoftonline.com/contoso.example/oauth2/v2.0/authorize",
       token_url: "https://login.microsoftonline.com/contoso.example/oauth2/v2.0/token",
     };
