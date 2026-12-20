@@ -53,16 +53,22 @@ describe("ModelPricingSummary", () => {
     expect(screen.queryByText("-")).not.toBeInTheDocument();
   });
 
-  it("shows only the output per-second rate when it is the one billed", () => {
+  it("shows only the output per-second rate of a transcription model, the one it is billed", () => {
     const pricedBothWays = {
       input_cost: null,
       output_cost: null,
       input_cost_per_second: 0.0001,
-      output_cost_per_second: 0.0001,
+      output_cost_per_second: 0.0002,
     };
-    render(<ModelPricingSummary model={pricedBothWays} />);
-    expect(screen.getByText("Output: $0.0001/s")).toBeInTheDocument();
+    const { rerender } = render(
+      <ModelPricingSummary model={{ ...pricedBothWays, model_info: { mode: "audio_transcription" } }} />,
+    );
+    expect(screen.getByText("Output: $0.0002/s")).toBeInTheDocument();
     expect(screen.queryByText("Input: $0.0001/s")).not.toBeInTheDocument();
+
+    rerender(<ModelPricingSummary model={{ ...pricedBothWays, model_info: { mode: "realtime" } }} />);
+    expect(screen.getByText("Input: $0.0001/s")).toBeInTheDocument();
+    expect(screen.getByText("Output: $0.0002/s")).toBeInTheDocument();
   });
 
   it("renders a dash when the model has no pricing at all", () => {

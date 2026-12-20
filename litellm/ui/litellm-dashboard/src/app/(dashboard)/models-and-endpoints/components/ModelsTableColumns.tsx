@@ -255,7 +255,7 @@ function CostRow({ label, value }: { label: string; value: string }) {
 function CostsCell({ model }: { model: ModelData }) {
   const { t } = useTranslation();
   const { input_cost: inputCost, output_cost: outputCost, output_cost_per_second: outputPerSecond } = model;
-  const inputPerSecond = billedInputPerSecond(model.input_cost_per_second, outputPerSecond);
+  const inputPerSecond = billedInputPerSecond(model.input_cost_per_second, outputPerSecond, model.model_info?.mode);
   const hasPerSecond = inputPerSecond != null || outputPerSecond != null;
   const showInput = inputCost != null && (!hasPerSecond || Number(inputCost) > 0);
   const showOutput = outputCost != null && (!hasPerSecond || Number(outputCost) > 0);

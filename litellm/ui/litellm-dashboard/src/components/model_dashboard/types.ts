@@ -15,6 +15,7 @@ export interface ModelInfo {
   blocked?: boolean;
   team_public_model_name?: string;
   key?: string;
+  mode?: string | null;
   pricing_overrides?: string[];
 }
 

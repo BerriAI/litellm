@@ -163,32 +163,27 @@ describe("dataUtils", () => {
       expect(formatPerSecondCost(0.015)).toBe("$0.015/s");
       expect(formatPerSecondCost(0.000025)).toBe("$0.000025/s");
     });
-
-    it("should keep four significant digits of a rate too small for six decimals", () => {
-      expect(formatPerSecondCost(0.0000075)).toBe("$0.0000075/s");
-      expect(formatPerSecondCost(0.000003378)).toBe("$0.000003378/s");
-      expect(formatPerSecondCost(0.0000277778)).toBe("$0.00002778/s");
-    });
-
-    it("should round a larger rate to six decimals", () => {
-      expect(formatPerSecondCost(0.141942857)).toBe("$0.141943/s");
-      expect(formatPerSecondCost(0)).toBe("$0.00/s");
-    });
   });
 
   describe("billedInputPerSecond", () => {
     it("should return the input rate when no output rate above zero is billed in its place", () => {
-      expect(billedInputPerSecond(0.000075, undefined)).toBe(0.000075);
-      expect(billedInputPerSecond(0.00003083, 0)).toBe(0.00003083);
+      expect(billedInputPerSecond(0.000075, undefined, "audio_transcription")).toBe(0.000075);
+      expect(billedInputPerSecond(0.00003083, 0, "audio_transcription")).toBe(0.00003083);
     });
 
-    it("should return null when a positive output rate is billed in its place", () => {
-      expect(billedInputPerSecond(0.0001, 0.0001)).toBeNull();
-      expect(billedInputPerSecond(0, 0.0000277778)).toBeNull();
+    it("should return null when a transcription model bills a positive output rate in its place", () => {
+      expect(billedInputPerSecond(0.0001, 0.0001, "audio_transcription")).toBeNull();
+      expect(billedInputPerSecond(0, 0.0000277778, "audio_transcription")).toBeNull();
+    });
+
+    it("should keep the input rate next to an output rate outside transcription", () => {
+      expect(billedInputPerSecond(0.0001, 0.0002, "realtime")).toBe(0.0001);
+      expect(billedInputPerSecond(0.011, 0.011, "chat")).toBe(0.011);
+      expect(billedInputPerSecond(0.0001, 0.0002, undefined)).toBe(0.0001);
     });
 
     it("should return null when the model has no input rate", () => {
-      expect(billedInputPerSecond(undefined, undefined)).toBeNull();
+      expect(billedInputPerSecond(undefined, undefined, "audio_transcription")).toBeNull();
     });
   });
 

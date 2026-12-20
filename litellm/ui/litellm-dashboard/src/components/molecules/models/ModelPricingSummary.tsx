@@ -7,7 +7,7 @@ import { billedInputPerSecond, formatPerSecondCost } from "@/utils/dataUtils";
 type PricingFields = Pick<
   ModelData,
   "input_cost" | "output_cost" | "input_cost_per_second" | "output_cost_per_second" | "output_cost_per_second_tiers"
-> & { model_info?: Pick<ModelInfo, "pricing_overrides"> };
+> & { model_info?: Pick<ModelInfo, "mode" | "pricing_overrides"> };
 
 function PricingSource({ overrides }: { overrides: string[] | undefined }) {
   const { t } = useTranslation();
@@ -28,7 +28,7 @@ function PricingSource({ overrides }: { overrides: string[] | undefined }) {
 export function ModelPricingSummary({ model }: { model: PricingFields }) {
   const { t } = useTranslation();
   const perSecond = model.output_cost_per_second;
-  const inputPerSecond = billedInputPerSecond(model.input_cost_per_second, perSecond);
+  const inputPerSecond = billedInputPerSecond(model.input_cost_per_second, perSecond, model.model_info?.mode);
   const hasPerSecond = inputPerSecond != null || perSecond != null;
   const showInput = model.input_cost != null && (!hasPerSecond || Number(model.input_cost) > 0);
   const showOutput = model.output_cost != null && (!hasPerSecond || Number(model.output_cost) > 0);

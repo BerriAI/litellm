@@ -359,15 +359,21 @@ describe("AllModelsTable", () => {
     expect(screen.getByRole("cell", { name: "IN$0.0001/sOUT$0.00/s" })).toBeInTheDocument();
   });
 
-  it("renders only the output per-second rate when it is the one billed", () => {
+  it("renders only the output per-second rate of a transcription model, the one it is billed", () => {
     const pricedBothWays = {
       input_cost: "0.00",
       output_cost: "0.00",
       input_cost_per_second: 0.0001,
-      output_cost_per_second: 0.0001,
+      output_cost_per_second: 0.0002,
     };
-    render(<AllModelsTable {...baseProps} data={[makeModel(pricedBothWays)]} />);
-    expect(screen.getByRole("cell", { name: "OUT$0.0001/s" })).toBeInTheDocument();
+    const transcription = { mode: "audio_transcription" } as ModelData["model_info"];
+    const { rerender } = render(
+      <AllModelsTable {...baseProps} data={[makeModel({ ...pricedBothWays, model_info: transcription })]} />,
+    );
+    expect(screen.getByRole("cell", { name: "OUT$0.0002/s" })).toBeInTheDocument();
+
+    rerender(<AllModelsTable {...baseProps} data={[makeModel(pricedBothWays)]} />);
+    expect(screen.getByRole("cell", { name: "IN$0.0001/sOUT$0.0002/s" })).toBeInTheDocument();
   });
 
   it("collapses extra access groups behind a +N more badge", async () => {
