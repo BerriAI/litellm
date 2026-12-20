@@ -789,6 +789,47 @@ async def test_litellm_proxy_calls_pass_on_only_the_callers_own_drop_params(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api", "request_kwargs", "proxy_response"),
+    [
+        (
+            "decisions",
+            {
+                "input": "review",
+                "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+            },
+            _OPENAI_PREDICATE_RESPONSE,
+        ),
+        ("systemone", {"state": "review", "questions": _QUESTIONS}, _RESPONSE),
+    ],
+    ids=("decisions", "systemone"),
+)
+async def test_litellm_proxy_calls_pass_on_bivia_request_options(
+    api: str,
+    request_kwargs: dict[str, object],
+    proxy_response: dict[str, object],
+    respx_mock: respx.MockRouter,
+) -> None:
+    options: Final = {
+        "mode": "deep",
+        "documents": [{"b64": "SGVsbG8=", "filename": "note.txt", "mime": "text/plain"}],
+        "signals": [{"name": "heart_rate", "data": [72, 75], "fs": 1}],
+    }
+    route: Final = respx_mock.post(f"https://proxy.example/v1/{api}").respond(json=proxy_response)
+
+    await getattr(litellm, f"a{api}")(
+        model="litellm_proxy/bivia/dec-1",
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        **request_kwargs,
+        **options,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert {name: sent.get(name) for name in options} == options
+
+
+@pytest.mark.asyncio
 async def test_litellm_proxy_calls_pass_on_answers_the_proxy_returns_without_confidence(
     respx_mock: respx.MockRouter,
 ) -> None:

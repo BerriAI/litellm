@@ -299,6 +299,15 @@ def test_jwt_result_carries_every_row_the_identity_names(
     assert proxy_jwt.auth_from_result(result).team_tpm_limit == 9
 
 
+def test_only_direct_jwt_admission_proves_the_calling_agent(jwt_identity: Callable[..., RustIdentity.Jwt]) -> None:
+    from litellm.proxy.memory.scoped import has_identity
+
+    token: Final = proxy_jwt.auth_from_result(proxy_jwt.jwt_result(jwt_identity(agent_id="a"), "jwt"))
+    assert has_identity(token)
+    assert not has_identity(type(token).model_validate({**token.model_dump(), "jwt_agent_id": "a"}))
+    assert not has_identity(token.model_copy(update={"agent_id": "b"}))
+
+
 def test_delegated_managed_agent_carries_its_one_shot_proof(
     jwt_identity: Callable[..., RustIdentity.Jwt],
 ) -> None:
