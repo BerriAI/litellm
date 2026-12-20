@@ -3,9 +3,11 @@ Streaming iterator for transforming Responses API stream to Interactions API str
 """
 
 from collections import deque
-from collections.abc import AsyncIterator, Iterator
-from typing import Any, Final, cast
+from collections.abc import AsyncIterator, Iterator, Mapping
+from typing import Final, cast
 
+from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported, close_if_supported
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
     ResponsesAPIStreamingIterator,
@@ -20,6 +22,7 @@ from litellm.types.llms.openai import (
     OutputTextDeltaEvent,
     ResponseCompletedEvent,
     ResponseCreatedEvent,
+    ResponseIncompleteEvent,
     ResponseInProgressEvent,
     ResponsesAPIStreamingResponse,
 )
@@ -33,11 +36,8 @@ class LiteLLMResponsesInteractionsStreamingIterator:
     streaming events (output.text.delta, response.completed, etc.) to Interactions
     API streaming events.
 
-    Schema selection:
-    - New schema (default, use_legacy_interactions_schema=False):
-        interaction.created -> step.start -> step.delta ... -> step.stop -> interaction.completed
-    - Legacy schema (use_legacy_interactions_schema=True, remove after June 8 2026):
-        interaction.start -> content.start -> content.delta ... -> content.stop -> interaction.complete
+    Emits the event sequence
+    ``interaction.created -> step.start -> step.delta ... -> step.stop -> interaction.completed``.
     """
 
     def __init__(
@@ -47,24 +47,20 @@ class LiteLLMResponsesInteractionsStreamingIterator:
         request_input: InteractionInput | None,
         optional_params: InteractionsAPIOptionalRequestParams,
         custom_llm_provider: str | None = None,
-        litellm_metadata: dict[str, Any] | None = None,
+        litellm_metadata: Mapping[str, object] | None = None,
     ):
-        import litellm
-
         self.model = model
         self.responses_stream_iterator = litellm_custom_stream_wrapper
         self.request_input = request_input
         self.optional_params = optional_params
         self.custom_llm_provider = custom_llm_provider
         self.litellm_metadata = litellm_metadata or {}
+        bridged_hidden_params: Final = fireworks_provider_headers_hidden_params(litellm_custom_stream_wrapper)
+        self._hidden_params: Final[dict[str, object]] = dict(bridged_hidden_params)  # mutable-ok: the proxy tags it
         self.finished = False
         self.collected_text = ""
         self.sent_interaction_start = False
         self.sent_content_start = False
-        # Capture the schema flag once at construction time so all events
-        # emitted by this stream use a consistent schema, even if the global
-        # flag is mutated mid-stream (e.g. by a config reload).
-        self._use_legacy: bool = litellm.use_legacy_interactions_schema
         # Buffer of events that have been derived from upstream chunks but not
         # yet returned to the caller. A single Responses API chunk may expand
         # into multiple Interactions API events (e.g. the first text delta
@@ -85,9 +81,8 @@ class LiteLLMResponsesInteractionsStreamingIterator:
     # ------------------------------------------------------------------
 
     def _build_interaction_start_event(self, interaction_id: str) -> InteractionsAPIStreamingResponse:
-        event_type: Final = "interaction.start" if self._use_legacy else "interaction.created"
         return InteractionsAPIStreamingResponse(
-            event_type=event_type,
+            event_type="interaction.created",
             id=interaction_id,
             object="interaction",
             status="in_progress",
@@ -95,13 +90,6 @@ class LiteLLMResponsesInteractionsStreamingIterator:
         )
 
     def _build_content_start_event(self, interaction_id: str) -> InteractionsAPIStreamingResponse:
-        if self._use_legacy:
-            return InteractionsAPIStreamingResponse(
-                event_type="content.start",
-                id=interaction_id,
-                object="content",
-                delta={"type": "text", "text": ""},
-            )
         return InteractionsAPIStreamingResponse(
             event_type="step.start",
             index=0,
@@ -109,13 +97,6 @@ class LiteLLMResponsesInteractionsStreamingIterator:
         )
 
     def _build_text_delta_event(self, interaction_id: str, delta_text: str) -> InteractionsAPIStreamingResponse:
-        if self._use_legacy:
-            return InteractionsAPIStreamingResponse(
-                event_type="content.delta",
-                id=interaction_id,
-                object="content",
-                delta={"type": "text", "text": delta_text},
-            )
         return InteractionsAPIStreamingResponse(
             event_type="step.delta",
             index=0,
@@ -123,33 +104,17 @@ class LiteLLMResponsesInteractionsStreamingIterator:
         )
 
     def _build_content_stop_event(self, interaction_id: str | None) -> InteractionsAPIStreamingResponse:
-        if self._use_legacy:
-            return InteractionsAPIStreamingResponse(
-                event_type="content.stop",
-                id=interaction_id,
-                object="content",
-                delta={"type": "text", "text": self.collected_text},
-            )
         return InteractionsAPIStreamingResponse(
             event_type="step.stop",
             index=0,
         )
 
-    def _build_completion_event(self, response_id: str) -> InteractionsAPIStreamingResponse:
-        if self._use_legacy:
-            return InteractionsAPIStreamingResponse(
-                event_type="interaction.complete",
-                id=response_id,
-                object="interaction",
-                status="completed",
-                model=self.model,
-                outputs=[{"type": "text", "text": self.collected_text}],
-            )
+    def _build_completion_event(self, response_id: str, status: str = "completed") -> InteractionsAPIStreamingResponse:
         return InteractionsAPIStreamingResponse(
             event_type="interaction.completed",
             id=response_id,
             object="interaction",
-            status="completed",
+            status=status,
             model=self.model,
             steps=[
                 {
@@ -214,7 +179,7 @@ class LiteLLMResponsesInteractionsStreamingIterator:
         # and completion events by id (response.id may differ from the item_id
         # used to derive the initial id when the stream starts directly with a
         # text delta).
-        if isinstance(responses_chunk, ResponseCompletedEvent):
+        if isinstance(responses_chunk, (ResponseCompletedEvent, ResponseIncompleteEvent)):
             self.finished = True
             response: Final = responses_chunk.response
             response_id = self._interaction_id or getattr(response, "id", None) or f"interaction_{id(self)}"
@@ -222,7 +187,12 @@ class LiteLLMResponsesInteractionsStreamingIterator:
             terminal: Final[list[InteractionsAPIStreamingResponse]] = []
             if self.sent_content_start:
                 terminal.append(self._build_content_stop_event(response_id))
-            terminal.append(self._build_completion_event(response_id))
+            terminal.append(
+                self._build_completion_event(
+                    response_id,
+                    status="incomplete" if isinstance(responses_chunk, ResponseIncompleteEvent) else "completed",
+                )
+            )
             self._sent_completion_event = True
             return terminal
 
@@ -234,7 +204,7 @@ class LiteLLMResponsesInteractionsStreamingIterator:
         """
         Build the events to flush when the upstream stream ends without a
         ResponseCompletedEvent. Ensures consumers always observe a terminal
-        interaction.completed/interaction.complete carrying the full text.
+        interaction.completed carrying the full text.
         """
         if self._sent_completion_event:
             return []
@@ -254,6 +224,12 @@ class LiteLLMResponsesInteractionsStreamingIterator:
 
     def __iter__(self) -> Iterator[InteractionsAPIStreamingResponse]:
         return self
+
+    def close(self) -> None:
+        close_if_supported(self.responses_stream_iterator)
+
+    async def aclose(self) -> None:
+        await aclose_if_supported(self.responses_stream_iterator)
 
     def __next__(self) -> InteractionsAPIStreamingResponse:
         if self._pending_events:

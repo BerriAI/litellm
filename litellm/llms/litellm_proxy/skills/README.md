@@ -102,7 +102,7 @@ litellm.callbacks.append(hook)
 # ONE request - LiteLLM handles everything automatically
 # The container parameter triggers the SkillsInjectionHook
 response = await litellm.acompletion(
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
     messages=[{"role": "user", "content": "Create a bouncing ball GIF"}],
     container={
         "skills": [{"type": "custom", "skill_id": "litellm_skill_abc123"}]
@@ -144,7 +144,7 @@ litellm/llms/litellm_proxy/skills/
 ├── transformation.py     # LiteLLMSkillsTransformationHandler - SDK transformation layer
 ├── prompt_injection.py   # SkillPromptInjectionHandler - SKILL.md extraction and injection
 ├── sandbox_executor.py   # SkillsSandboxExecutor - Docker sandbox code execution
-├── code_execution.py     # CodeExecutionHandler - automatic agentic loop
+├── code_execution.py     # litellm_code_execution tool definitions
 └── README.md             # This file
 
 litellm/proxy/hooks/litellm_skills/
@@ -369,7 +369,7 @@ model LiteLLM_SkillsTable {
 Run the tests:
 
 ```bash
-pytest tests/proxy_unit_tests/test_skills_db.py -v
+pytest tests/unit/skills/test_skills_db.py -v
 ```
 
 Tests cover:

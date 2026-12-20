@@ -4,8 +4,8 @@ Translates from OpenAI's `/v1/chat/completions` to Docker Model Runner's `/engin
 Docker Model Runner API Reference: https://docs.docker.com/ai/model-runner/api-reference/
 """
 
-from collections.abc import Coroutine
-from typing import Any, Final, Literal, overload
+from collections.abc import Coroutine, Mapping
+from typing import Final, Literal, overload
 
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     handle_messages_with_content_list_to_str_conversion,
@@ -23,7 +23,7 @@ class DockerModelRunnerChatConfig(OpenAIGPTConfig):
         messages: list[AllMessageValues],  # mutable-ok: signature dictated by OpenAIGPTConfig
         model: str,
         is_async: Literal[True],
-    ) -> Coroutine[Any, Any, list[AllMessageValues]]: ...  # mutable-ok: signature dictated by OpenAIGPTConfig
+    ) -> Coroutine[object, object, list[AllMessageValues]]: ...
 
     @overload
     def _transform_messages(
@@ -31,7 +31,7 @@ class DockerModelRunnerChatConfig(OpenAIGPTConfig):
         messages: list[AllMessageValues],  # mutable-ok: signature dictated by OpenAIGPTConfig
         model: str,
         is_async: Literal[False] = False,
-    ) -> list[AllMessageValues]: ...  # mutable-ok: signature dictated by OpenAIGPTConfig
+    ) -> list[AllMessageValues]: ...
 
     @staticmethod
     def _has_multimodal_content(message: AllMessageValues) -> bool:
@@ -51,14 +51,10 @@ class DockerModelRunnerChatConfig(OpenAIGPTConfig):
         messages: list[AllMessageValues],  # mutable-ok: signature dictated by OpenAIGPTConfig
         model: str,
         is_async: bool = False,
-    ) -> (
-        list[AllMessageValues]  # mutable-ok: signature dictated by OpenAIGPTConfig
-        | Coroutine[Any, Any, list[AllMessageValues]]  # mutable-ok: signature dictated by OpenAIGPTConfig
-    ):
+    ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:
         text_only_messages: Final = [  # mutable-ok: API request payload
             m for m in messages if not self._has_multimodal_content(m)
         ]
-
         converted: Final = iter(handle_messages_with_content_list_to_str_conversion(text_only_messages))
         transformed: Final = [  # mutable-ok: API request payload
             m if self._has_multimodal_content(m) else next(converted) for m in messages
@@ -66,8 +62,7 @@ class DockerModelRunnerChatConfig(OpenAIGPTConfig):
 
         if is_async:
             return super()._transform_messages(messages=transformed, model=model, is_async=True)
-        else:
-            return super()._transform_messages(messages=transformed, model=model, is_async=False)
+        return super()._transform_messages(messages=transformed, model=model, is_async=False)
 
     def _get_openai_compatible_provider_info(
         self, api_base: str | None, api_key: str | None
@@ -77,28 +72,33 @@ class DockerModelRunnerChatConfig(OpenAIGPTConfig):
 
         Default API base: http://localhost:12434/engines/v1
         """
-        api_base = (  # rebind-ok: normalize the argument locally, mirrors hosted_vllm
+        resolved_api_base: Final = (
             api_base or get_secret_str("DOCKER_MODEL_RUNNER_API_BASE") or "http://localhost:12434/engines/v1"
         )
-        # Docker Model Runner may not require authentication for local instances
         dynamic_api_key: Final = api_key or get_secret_str("DOCKER_MODEL_RUNNER_API_KEY") or "dummy-key"
-        return api_base, dynamic_api_key
+        return resolved_api_base, dynamic_api_key
+
+    def get_openai_compatible_provider_info(
+        self,
+        api_base: str | None,
+        api_key: str | None,
+    ) -> tuple[str | None, str | None]:
+        return self._get_openai_compatible_provider_info(api_base, api_key)
 
     def validate_environment(
         self,
-        headers: dict,  # mutable-ok: signature dictated by OpenAIGPTConfig
+        headers: dict,
         model: str,
         messages: list[AllMessageValues],  # mutable-ok: signature dictated by OpenAIGPTConfig
-        optional_params: dict,  # mutable-ok: signature dictated by OpenAIGPTConfig
-        litellm_params: dict,  # mutable-ok: signature dictated by OpenAIGPTConfig
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:  # mutable-ok: signature dictated by OpenAIGPTConfig
+    ) -> dict:
         default_headers: Final = {  # mutable-ok: API request payload
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key or 'dummy-key'}",
         }
-
         return {**default_headers, **headers}  # mutable-ok: API request payload
 
     def get_complete_url(
@@ -106,14 +106,14 @@ class DockerModelRunnerChatConfig(OpenAIGPTConfig):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,  # mutable-ok: signature dictated by OpenAIGPTConfig
-        litellm_params: dict,  # mutable-ok: signature dictated by OpenAIGPTConfig
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
         base_url: Final = (api_base or "http://localhost:12434/engines/v1").rstrip("/")
         return f"{base_url}/chat/completions"
 
-    def get_supported_openai_params(self, model: str) -> list:  # mutable-ok: signature dictated by OpenAIGPTConfig
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Get the supported OpenAI params for Docker Model Runner.
 
@@ -123,11 +123,11 @@ class DockerModelRunnerChatConfig(OpenAIGPTConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,  # mutable-ok: signature dictated by OpenAIGPTConfig
-        optional_params: dict,  # mutable-ok: signature dictated by OpenAIGPTConfig
+        non_default_params: Mapping[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:  # mutable-ok: signature dictated by OpenAIGPTConfig
+    ) -> dict[str, object]:
         """
         Map OpenAI parameters to Docker Model Runner parameters.
 

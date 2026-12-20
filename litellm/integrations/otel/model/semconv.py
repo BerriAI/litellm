@@ -10,6 +10,9 @@ from typing import Final
 
 from litellm._logging import verbose_logger
 
+GEN_AI_LATEST_EXPERIMENTAL: Final = "gen_ai_latest_experimental"
+"""The ``OTEL_SEMCONV_STABILITY_OPT_IN`` token for the experimental GenAI conventions."""
+
 
 class GenAIOperation(str, Enum):
     """Values for ``gen_ai.operation.name``.
@@ -33,7 +36,9 @@ class GenAIOperation(str, Enum):
     LITELLM_VECTOR_STORE_MANAGEMENT = "litellm.vector_store_management"
     LITELLM_VECTOR_STORE_FILE_MANAGEMENT = "litellm.vector_store_file_management"
     LITELLM_RESPONSES_MANAGEMENT = "litellm.responses_management"
+    LITELLM_SKILLS_MANAGEMENT = "litellm.skills_management"
     LITELLM_MODERATION = "litellm.moderation"
+    LITELLM_PASSTHROUGH = "litellm.passthrough"
 
 
 class GenAIOutputType(str, Enum):
@@ -204,6 +209,9 @@ class Error:
 
     TYPE: Final = "error.type"
     MESSAGE: Final = "error.message"
+    # The same text under the bare key the semconv-ai / Traceloop vocabulary uses
+    # (see ``LegacyMapper``), so anything reading or redacting error text covers both.
+    MESSAGE_LEGACY: Final = "error"
 
 
 class LiteLLMError:
@@ -215,6 +223,7 @@ class LiteLLMError:
     CODE: Final = "litellm.provider.error.code"
     STACK_TRACE: Final = "litellm.provider.error.stack_trace"
     LLM_PROVIDER: Final = "litellm.provider.error.llm_provider"
+    PROVIDER_SPECIFIC_FIELDS: Final = "litellm.provider.error.provider_specific_fields"
 
 
 class ExceptionEvent:
@@ -242,12 +251,17 @@ class GenAIEvent:
     details, unlike the deprecated ``error.message`` span attribute.
     """
 
+    NAME_KEY: Final = "event.name"
     OPERATION_EXCEPTION: Final = "gen_ai.client.operation.exception"
 
 
 class Server:
     ADDRESS: Final = "server.address"
     PORT: Final = "server.port"
+
+
+class User:
+    ID: Final = "user.id"
 
 
 class DB:
@@ -262,6 +276,8 @@ class DB:
     # still infers a span's database type from this key.
     SYSTEM_LEGACY: Final = "db.system"
     OPERATION_NAME: Final = "db.operation.name"
+    COLLECTION_NAME: Final = "db.collection.name"
+    QUERY_SUMMARY: Final = "db.query.summary"
     NAMESPACE: Final = "db.namespace"
 
 
@@ -296,6 +312,9 @@ class LiteLLM:
     PROVIDER_MODEL: Final = "litellm.provider.model"
     REQUEST_STREAMING: Final = "litellm.request.streaming"
     REQUEST_ROUTE: Final = "litellm.request.route"
+    # Which litellm feature made this LLM call when it is not the caller's own
+    # provider attempt (e.g. ``autorouter_classifier``); absent on the real call.
+    REQUEST_PURPOSE: Final = "litellm.request.purpose"
     TOOLS_DECLARED: Final = "litellm.request.tools.declared"
     GUARDRAIL_NAME: Final = "litellm.guardrail.name"
     GUARDRAIL_MODE: Final = "litellm.guardrail.mode"
@@ -322,11 +341,18 @@ class LiteLLM:
     GUARDRAIL_COST_IN_SPEND: Final = "litellm.guardrail.cost_in_spend"
     SERVICE_NAME: Final = "litellm.service.name"
     SERVICE_CALL_TYPE: Final = "litellm.service.call_type"
+    SERVICE_CALLER: Final = "litellm.service.caller"
+    SERVICE_TARGET: Final = "litellm.service.target"
     PREPROCESSING_MS: Final = "litellm.preprocessing.duration_ms"
     # The logical name of the MCP server a tool call was routed to. There is no
     # semconv key for an MCP server's *name* (the convention uses ``server.address``
     # for its network location), so it lives under the vendor namespace.
     MCP_SERVER_NAME: Final = "litellm.mcp.server.name"
+    CACHE_HIT: Final = "litellm.cache_hit"
+    SAVED_CACHE_COST: Final = "litellm.saved_cache_cost"
+    USED_CLIENT_OAUTH_TOKEN: Final = "litellm.used_client_oauth_token"
+    NAMED_TRACE_ID: Final = "litellm.otel.named_trace_id"
+    TRACE_ID_SKIPPED: Final = "litellm.otel.trace_id_skipped"
 
 
 class Metric:
@@ -435,6 +461,14 @@ _OPERATION_BY_CALL_TYPE: Final[dict[str, GenAIOperation]] = {
     "avector_store_file_update": GenAIOperation.LITELLM_VECTOR_STORE_FILE_MANAGEMENT,
     "vector_store_file_delete": GenAIOperation.LITELLM_VECTOR_STORE_FILE_MANAGEMENT,
     "avector_store_file_delete": GenAIOperation.LITELLM_VECTOR_STORE_FILE_MANAGEMENT,
+    "create_skill": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "acreate_skill": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "list_skills": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "alist_skills": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "get_skill": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "aget_skill": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "delete_skill": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
+    "adelete_skill": GenAIOperation.LITELLM_SKILLS_MANAGEMENT,
 }
 
 
@@ -467,14 +501,21 @@ def resolve_provider(custom_llm_provider: str | None) -> str:
     return mapped.value if mapped is not None else custom_llm_provider
 
 
-def resolve_operation(call_type: str | None) -> GenAIOperation:
+PASSTHROUGH_OPERATION_KEY: Final = "passthrough_gen_ai_operation"
+
+
+def resolve_operation(call_type: str | None, passthrough_operation: object = None) -> GenAIOperation:
     """Map a litellm ``call_type`` to a ``gen_ai.operation.name`` value.
 
     An unmapped call type still falls back to ``chat`` so every series keeps an
     operation label, but it logs at debug rather than falling through silently:
     a new call type mislabelled as ``chat`` mixes its latency and cost into
     everyone's chat charts, which is invisible until someone reads the numbers.
+
+    A pass-through call's operation, stored under ``PASSTHROUGH_OPERATION_KEY``, wins over its call type.
     """
+    if isinstance(passthrough_operation, GenAIOperation):
+        return passthrough_operation
     if not call_type:
         return GenAIOperation.CHAT
     mapped: Final = _OPERATION_BY_CALL_TYPE.get(call_type.lower())
