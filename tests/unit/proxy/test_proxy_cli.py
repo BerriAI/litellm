@@ -1832,7 +1832,7 @@ class TestProxyInitializationHelpers:
                     "host": "localhost",
                     "port": 8000,
                 }
-                result = CliRunner().invoke(run_server, ["--local", "--skip_server_startup", *flag_args])
+                result = CliRunner().invoke(run_server, ["--skip_server_startup", *flag_args])
                 assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
                 mock_proxy_module.save_worker_config.assert_called_once()
                 worker_api_version: Final = mock_proxy_module.save_worker_config.call_args[1]["api_version"]
