@@ -1738,6 +1738,43 @@ class TestCiscoAIDefenseResponsesAPIBypass:
             f"in the wire body. Sent: {sent!r}"
         )
 
+    @pytest.mark.parametrize(
+        "data,expected",
+        [
+            pytest.param(
+                {
+                    "messages": [
+                        "not a message",
+                        {"content": "no role"},
+                        {"role": "", "content": "empty role"},
+                        {"role": "user", "content": "hello"},
+                    ]
+                },
+                [{"role": "user", "content": "hello"}],
+                id="malformed_chat_messages",
+            ),
+            pytest.param(
+                {"messages": [{"role": "user", "content": "hello"}], "input": None},
+                [{"role": "user", "content": "hello"}],
+                id="null_responses_input",
+            ),
+            pytest.param({"input": 12345}, [{"role": "user", "content": "12345"}], id="non_list_responses_input"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_pre_call_scans_only_well_formed_request_messages(self, data, expected):
+        g = _make_guardrail()
+        post_mock = AsyncMock(return_value=_safe_response())
+        with _patch_inspection_post(g, post_mock):
+            await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="completion",
+            )
+
+        assert post_mock.call_args.kwargs["json"]["messages"] == expected
+
     @pytest.mark.asyncio
     async def test_responses_api_instructions_are_scanned(self):
         g = _make_guardrail(event_hook="pre_call")
@@ -1847,7 +1884,7 @@ class TestCiscoAIDefenseToolCallBypass:
         g = _make_guardrail(event_hook="pre_call", on_flagged_action="block")
         cisco_resp = _redact_response(sanitized_text="redacted")
 
-        with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
+        with _patch_inspection_post(g, AsyncMock(side_effect=[cisco_resp, _safe_response()])):
             await g.async_pre_call_hook(
                 user_api_key_dict=UserAPIKeyAuth(),
                 cache=DualCache(),
@@ -3132,6 +3169,10 @@ def _ai_defense_verdict(messages: list[dict[str, str]], redact: bool) -> Respons
     )
 
 
+def _sent_roles(inspect: AsyncMock) -> list[list[str]]:
+    return [[message["role"] for message in call.kwargs["json"]["messages"]] for call in inspect.await_args_list]
+
+
 def _fake_ai_defense(redact: bool = False):
     async def _inspect(url: str, headers: object, json: dict, follow_redirects: bool | None) -> Response:
         return _ai_defense_verdict(json["messages"], redact)
@@ -3252,24 +3293,138 @@ class TestCiscoAIDefenseTrailingAssistantTurn:
         assert exc.value.status_code == 400
 
     @pytest.mark.asyncio
-    async def test_pre_call_keeps_earlier_assistant_turns_as_history(self):
+    async def test_pre_call_sends_earlier_assistant_turns_as_assistant(self):
         g = _make_guardrail()
         data = {
             "messages": [
                 {"role": "system", "content": "be helpful"},
-                {"role": "user", "content": f"My card is {_CARD}"},
+                {"role": "user", "content": "What is on file?"},
                 {"role": "assistant", "content": "ok"},
                 {"role": "user", "content": "thanks"},
             ]
         }
-        with _patch_inspection_post(g, _fake_ai_defense()):
-            result = await g.async_pre_call_hook(
+        inspect = AsyncMock(side_effect=_fake_ai_defense())
+        with _patch_inspection_post(g, inspect):
+            await g.async_pre_call_hook(
                 user_api_key_dict=UserAPIKeyAuth(),
                 cache=DualCache(),
                 data=data,
                 call_type="completion",
             )
+        assert _sent_roles(inspect) == [["system", "user", "assistant", "user"]]
+
+    @pytest.mark.asyncio
+    async def test_pre_call_still_applies_response_rules_to_trailing_assistant_turn(self):
+        g = _make_guardrail()
+        data = {
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": f"Here it is {_RESPONSE_RULE_MARKER}"},
+            ]
+        }
+        with _patch_inspection_post(g, _fake_ai_defense()):
+            with pytest.raises(HTTPException) as exc:
+                await g.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    cache=DualCache(),
+                    data=data,
+                    call_type="completion",
+                )
+        assert exc.value.status_code == 400
+
+    @pytest.mark.parametrize(
+        "call_type,data",
+        [
+            pytest.param(
+                "completion",
+                {
+                    "messages": [
+                        {"role": "user", "content": "Which card is on file?"},
+                        {"role": "assistant", "content": f"The card on file is {_CARD}"},
+                        {
+                            "role": "user",
+                            "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}],
+                        },
+                    ]
+                },
+                id="chat_completions_image_only",
+            ),
+            pytest.param(
+                "anthropic_messages",
+                {
+                    "messages": [
+                        {"role": "user", "content": [{"type": "text", "text": "Which card is on file?"}]},
+                        {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": f"The card on file is {_CARD}"}],
+                        },
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "toolu_1",
+                                    "content": [
+                                        {
+                                            "type": "image",
+                                            "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0"},
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                    ]
+                },
+                id="anthropic_messages_image_tool_result",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_pre_call_keeps_assistant_reply_as_history_when_newest_message_has_no_text(self, call_type, data):
+        g = _make_guardrail()
+        inspect = AsyncMock(side_effect=_fake_ai_defense())
+        with _patch_inspection_post(g, inspect):
+            result = await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type=call_type,
+            )
         assert result is data
+        assert _sent_roles(inspect) == [["user", "assistant"]]
+
+    @pytest.mark.parametrize(
+        "redact_reply",
+        [
+            pytest.param(_redact_response(sanitized_text="My card is [REDACTED]"), id="masked_text_only"),
+            pytest.param(
+                _redact_response(sanitized_messages=[{"role": "user", "content": "My card is [REDACTED]"}]),
+                id="fewer_masked_messages",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_unmappable_mask_on_trailing_assistant_turn_leaves_request_unchanged(self, redact_reply):
+        g = _make_guardrail()
+        messages = [
+            {"role": "user", "content": "Finish this sentence."},
+            {"role": "assistant", "content": f"My card is {_CARD}"},
+        ]
+        data = {"messages": [dict(message) for message in messages]}
+
+        async def _inspect(url: str, headers: object, json: dict, follow_redirects: bool | None) -> Response:
+            return redact_reply if json["messages"][-1]["role"] == "user" else _safe_response()
+
+        with _patch_inspection_post(g, _inspect):
+            with pytest.raises(HTTPException) as exc:
+                await g.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    cache=DualCache(),
+                    data=data,
+                    call_type="completion",
+                )
+        assert exc.value.status_code == 400
+        assert data["messages"] == messages
 
     @pytest.mark.parametrize(
         "data,field,expected",
