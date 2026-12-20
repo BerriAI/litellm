@@ -82,3 +82,9 @@ class Refused:
             "message": self.message,
             **{name: value for name, value in optional.items() if value is not None},
         }
+
+
+def stale(current_version: int | None) -> Refused:
+    return Refused(
+        "stale_version", "This agent changed. Reload it and review the changes.", current_version=current_version
+    )

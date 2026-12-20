@@ -1118,7 +1118,9 @@ async def delete_agent(
         if existing_agent is None:
             raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found in DB.")
 
-        await AGENT_REGISTRY.delete_agent_from_db(agent_id=agent_id, prisma_client=prisma_client)
+        await AGENT_REGISTRY.delete_agent_from_db(
+            agent_id=agent_id, prisma_client=prisma_client, deleted_by=user_api_key_dict.user_id or "unknown"
+        )
 
         return {"message": f"Agent {agent_id} deleted successfully"}
     except HTTPException:
