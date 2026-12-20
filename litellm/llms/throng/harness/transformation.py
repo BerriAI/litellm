@@ -78,15 +78,13 @@ class ThrongHarnessConfig(BaseCLIHarnessConfig[None, ThrongStreamState]):
             '[providers.openai]\napi_key_env = "THRONG_SESSION_KEY"\n'
             f"base_url = {json.dumps(base_url)}\n"
         )
+        # Throng derives its secret-file sandbox denylist from inherited HOME/XDG_CONFIG_HOME.
         return HarnessSessionSetup(
             files=MappingProxyType({"config.toml": config.encode()}),
             env=MappingProxyType(
                 {
                     "THRONG_CONFIG": f"{private_dir}/config.toml",
                     "THRONG_HOME": f"{private_dir}/data",
-                    "XDG_CONFIG_HOME": f"{private_dir}/config",
-                    "XDG_DATA_HOME": f"{private_dir}/share",
-                    "HOME": private_dir,
                     "THRONG_SESSION_KEY": ctx.endpoint.token,
                 }
             ),
