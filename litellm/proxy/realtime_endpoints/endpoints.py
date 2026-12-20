@@ -924,7 +924,16 @@ async def create_realtime_transcription_session(
         with _invalid_request_body_answers_400():
             req: Final = RealtimeTranscriptionSessionRequest.model_validate(body)
 
-        model: Final[str] = req.resolved_model() or "gpt-realtime-whisper"
+        model: Final = req.resolved_model()
+        if not model:
+            raise ProxyException(
+                message=(
+                    "model is required. Set model, input_audio_transcription.model, or audio.input.transcription.model."
+                ),
+                type="invalid_request_error",
+                param="model",
+                code=400,
+            )
         await can_key_call_resolved_model(
             model=model,
             valid_token=user_api_key_dict,

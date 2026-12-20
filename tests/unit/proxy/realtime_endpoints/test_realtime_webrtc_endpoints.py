@@ -640,6 +640,48 @@ async def test_transcription_sessions_rejects_disallowed_resolved_model(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"input_audio_format": "pcm16"},
+        {"session": {"type": "transcription", "audio": {"input": {"transcription": {"model": "gpt-live-transcribe"}}}}},
+    ],
+)
+async def test_transcription_sessions_without_a_resolvable_model_answer_400_instead_of_a_default_model(
+    proxy_app,
+    body,
+):
+    proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="test-user",
+        models=["gpt-live-transcribe"],
+    )
+    try:
+        client = TestClient(proxy_app, raise_server_exceptions=False)
+        with (
+            patch("litellm.proxy.proxy_server.route_request") as mock_route_request,
+            patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_logging,
+        ):
+            mock_logging.post_call_failure_hook = AsyncMock()
+
+            response = client.post("/v1/realtime/transcription_sessions", json=body)
+
+        assert response.status_code == 400, response.text
+        assert response.json() == {
+            "error": {
+                "message": (
+                    "model is required. Set model, input_audio_transcription.model, or audio.input.transcription.model."
+                ),
+                "type": "invalid_request_error",
+                "param": "model",
+                "code": "400",
+            }
+        }
+        mock_route_request.assert_not_called()
+    finally:
+        proxy_app.dependency_overrides.pop(user_api_key_auth, None)
+
+
+@pytest.mark.asyncio
 async def test_transcription_sessions_rejects_disallowed_team_model_scope(
     proxy_app,
 ):
@@ -2066,7 +2108,9 @@ def test_realtime_calls_refuse_a_call_the_proxy_could_not_join_to_meter(
 ) -> None:
     from litellm.proxy import proxy_server
 
-    async def _provider_refuses_the_sideband(client: SidebandClientWebSocket, *_args: object, **_kwargs: object) -> None:
+    async def _provider_refuses_the_sideband(
+        client: SidebandClientWebSocket, *_args: object, **_kwargs: object
+    ) -> None:
         await close_after_upstream_handshake_refusal(client, 404)
 
     monkeypatch.setattr(proxy_server, "_route_realtime_websocket_session", _provider_refuses_the_sideband)
@@ -2457,9 +2501,7 @@ def test_a_guardrails_retry_after_reaches_the_realtime_client(
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
     proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="test-user")
     try:
-        response = TestClient(proxy_app, raise_server_exceptions=False).post(
-            route, **request_kwargs()
-        )
+        response = TestClient(proxy_app, raise_server_exceptions=False).post(route, **request_kwargs())
     finally:
         proxy_app.dependency_overrides.pop(user_api_key_auth, None)
 
