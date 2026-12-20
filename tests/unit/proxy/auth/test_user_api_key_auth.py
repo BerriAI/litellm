@@ -1014,6 +1014,61 @@ async def test_aaauser_personal_budgets(key_ownership, monkeypatch):
         await user_api_key_auth(request=request, api_key="Bearer " + user_key)
 
 
+async def _key_auth_outcome(request: StarletteRequest, api_key: str) -> UserAPIKeyAuth | ProxyException:
+    try:
+        return await user_api_key_auth(request=request, api_key=api_key)
+    except ProxyException as denied:
+        return denied
+
+
+@pytest.mark.parametrize(
+    ("general_settings", "mapped_owner_spend", "expected"),
+    [
+        ({"strip_user_id_affixes": [{"suffix": "_example"}]}, 11, ProxyErrorTypes.budget_exceeded),
+        ({"strip_user_id_affixes": [{"suffix": "_example"}]}, 1, ("a1", "a1_example")),
+        ({}, 11, ("a1_example", None)),
+    ],
+    ids=["rule_set_hits_the_mapped_users_budget", "rule_set_charges_the_mapped_user", "rule_unset_keeps_the_owner"],
+)
+@pytest.mark.asyncio
+async def test_a_key_owned_by_an_affixed_user_id_is_budgeted_and_charged_as_the_user_the_rule_maps_it_to(
+    monkeypatch: pytest.MonkeyPatch,
+    general_settings: dict[str, object],
+    mapped_owner_spend: float,
+    expected: ProxyErrorTypes | tuple[str, str | None],
+) -> None:
+    from litellm.proxy import proxy_server
+
+    key: Final = "sk-affixed-owner"
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(
+        key=AuthObject.virtual_key(hash_token(key)),
+        value=UserAPIKeyAuth(token=hash_token(key), last_refreshed_at=time.time(), user_id="a1_example"),
+    )
+    cache.set_cache(
+        key=AuthObject.user("a1"),
+        value=LiteLLM_UserTable(user_id="a1", spend=mapped_owner_spend, max_budget=10, user_email=""),
+    )
+    cache.set_cache(
+        key=AuthObject.user("a1_example"),
+        value=LiteLLM_UserTable(user_id="a1_example", spend=0, max_budget=10, user_email=""),
+    )
+    install_rust_auth_stores(monkeypatch)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "prisma_client", _NoMembershipRowPrisma())
+    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
+    request: Final = StarletteRequest(
+        scope={"type": "http", "method": "POST", "path": "/chat/completions", "headers": []}
+    )
+
+    outcome: Final = await _key_auth_outcome(request, f"Bearer {key}")
+
+    assert (
+        outcome.type if isinstance(outcome, ProxyException) else (outcome.user_id, outcome.original_user_id)
+    ) == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("body", "headers"),

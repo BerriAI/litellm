@@ -3,8 +3,8 @@
 
 /// The `general_settings` keys the proxy applies from the `general_settings` row:
 /// `_db_managed_general_settings_keys` in `litellm/proxy/proxy_server.py`, which is every field of
-/// `ConfigGeneralSettings` in `litellm/proxy/_types.py` plus the spend log cleanup keys,
-/// `allowed_ips` and `email_settings`.
+/// `ConfigGeneralSettings` in `litellm/proxy/_types.py` but the YAML-only `strip_user_id_affixes`,
+/// plus the spend log cleanup keys, `allowed_ips` and `email_settings`.
 pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "access_group_rules",
     "admission_queue_timeout_seconds",
@@ -152,7 +152,6 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "spend_logs_prompt_storage",
     "store_model_in_db",
     "store_prompts_in_spend_logs",
-    "strip_user_id_affixes",
     "supported_db_objects",
     "transcribe_media_buckets",
     "trusted_proxy_ranges",

@@ -36,7 +36,9 @@ pub(crate) async fn authenticate<H: AuthHost>(
         Verified::MasterKey { hash, end_user } => Ok(KeyIdentity::MasterKey { hash, end_user }),
         Verified::CachedAdmin { key, end_user } => Ok(KeyIdentity::CachedAdmin { key, end_user }),
         Verified::VirtualKey { key, end_user } => {
-            let principal = identity::key::resolve_principal(host, key, end_user).await?;
+            let principal =
+                identity::key::resolve_principal(host, key, end_user, &settings.user_id_affixes)
+                    .await?;
             let admitted = crate::admission::admit_key(host, principal, request, settings).await?;
             Ok(KeyIdentity::VirtualKey(Box::new(KeyContext::from(
                 admitted,
@@ -50,6 +52,7 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use jiff::Timestamp;
+    use litellm_config::{Affix, UserIdAffix};
     use rstest::{fixture, rstest};
 
     use super::*;
@@ -598,6 +601,44 @@ mod tests {
                 "proxy_budget_alert db+prepared",
             ]
         );
+    }
+
+    #[rstest]
+    #[case::rule_set(vec![UserIdAffix::Suffix(Affix::try_from("_example".to_owned()).unwrap())], "u")]
+    #[case::rule_unset(vec![], "u_example")]
+    #[tokio::test]
+    async fn a_key_owner_and_membership_are_read_under_the_owner_id_without_its_affix(
+        settings: KeySettings,
+        #[case] user_id_affixes: Vec<UserIdAffix>,
+        #[case] owner: &str,
+    ) {
+        let settings = KeySettings {
+            user_id_affixes: user_id_affixes.into(),
+            ..settings
+        };
+        let host = ScriptedHost {
+            db: Some(KeyRecord {
+                user_id: Some("u_example".to_owned()),
+                team_id: Some("t".to_owned()),
+                ..virtual_key()
+            }),
+            key_owner: Some(false),
+            key_team_found: true,
+            ..ScriptedHost::default()
+        };
+        let context = context(run(&host, "sk-1", "/chat/completions", &settings).await);
+        assert_eq!(
+            (context.key.as_str(), context.affiliation.holder),
+            (
+                "db+prepared",
+                Holder::Member {
+                    user: Named::Stored(format!("owner {owner}")),
+                    team: Team::Row("team t".to_owned()),
+                    membership: Some(format!("membership {owner} t")),
+                }
+            )
+        );
+        assert!(host.calls().contains(&format!("key_owner {owner}")));
     }
 
     #[rstest]

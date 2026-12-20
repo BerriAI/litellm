@@ -20,6 +20,7 @@ use crate::{
             user::{self, ResolvedUser},
         },
         key::project,
+        user_id,
     },
 };
 
@@ -127,6 +128,26 @@ fn claimed_ids<R: Rows>(
     );
     let team_id = object_id.filter(|_| caller.rbac_role == Some(RbacRole::Team));
     (team_id, user_id)
+}
+
+/// The user id the token wrote, when `strip_user_id_affixes` turned it into `user_id`.
+fn original_user_id<R: Rows>(
+    caller: &Caller<R>,
+    claims: &Claims,
+    settings: &JwtSettings,
+    user_id: Option<&str>,
+) -> Option<String> {
+    if settings.user_id_affixes.is_empty() || caller.agent.is_some() {
+        return None;
+    }
+    let object_id = claims::object_id(claims, settings).filter(|text| !text.is_empty());
+    let written = claims::effective_user_id(
+        &[],
+        caller.rbac_role,
+        object_id.as_deref(),
+        claims::written_user_id(claims, settings),
+    )?;
+    user_id::original_user_id(&settings.user_id_affixes, written, user_id?)
 }
 
 /// `JWTAuthManager.authorize_jwt` after `authenticate_jwt`: the caller and what it may call, then
@@ -237,6 +258,7 @@ async fn admin<H: AuthHost>(
         .or(user_id.as_deref());
     let team = bind_team_member(host, team, member_id).await?;
     let org_id = claims::org_id(claims, settings);
+    let original_user_id = original_user_id(&caller, claims, settings, user_id.as_deref());
     Ok(JwtIdentity {
         claims: claims.0.clone(),
         is_proxy_admin: true,
@@ -250,6 +272,7 @@ async fn admin<H: AuthHost>(
             project: None,
         },
         user_id,
+        original_user_id,
         user_email: info.user_email,
         team_id: team.map(|team| team.team_id),
         org_id,
@@ -381,9 +404,11 @@ async fn resolve_jwt_principal<H: AuthHost>(
         }
         _ => grants,
     };
+    let original_user_id = original_user_id(&caller, claims, settings, user_id.as_deref());
     Ok(Principal {
         caller,
         user_id,
+        original_user_id,
         user_email: info.user_email,
         user,
         team_id,
@@ -413,6 +438,7 @@ fn identity_of<R: Rows>(claims: Map<String, Value>, principal: Principal<R>) -> 
     let Principal {
         caller,
         user_id,
+        original_user_id,
         user_email,
         user,
         team_id,
@@ -446,6 +472,7 @@ fn identity_of<R: Rows>(claims: Map<String, Value>, principal: Principal<R>) -> 
         claims,
         is_proxy_admin,
         user_id,
+        original_user_id,
         user_email,
         team_id,
         org_id,
@@ -1413,8 +1440,37 @@ mod tests {
         }));
         let identity = authorize_with(&host, request(CHAT), &settings, PROVISIONED).await;
         assert_eq!(
-            identity.map(|identity| (identity.user_id, identity.is_proxy_admin)),
-            Ok((Some("a1".to_owned()), true))
+            identity.map(|identity| (
+                identity.user_id,
+                identity.original_user_id,
+                identity.is_proxy_admin
+            )),
+            Ok((Some("a1".to_owned()), Some("a1_example".to_owned()), true))
+        );
+    }
+
+    #[rstest]
+    #[case::stripped("a1_example", Some("a1_example"))]
+    #[case::unchanged("a1", None)]
+    #[tokio::test]
+    async fn a_jwt_identity_keeps_the_user_id_claim_only_when_a_rule_stripped_it(
+        #[case] sub: &str,
+        #[case] original: Option<&str>,
+    ) {
+        let host = ScriptedHost {
+            users: HashMap::from([("a1", user("a1", "internal_user", &[]))]),
+            ..host(json!({"sub": sub}))
+        };
+        let identity = authorize_with(
+            &host,
+            request(CHAT),
+            &stripping_example_suffix(settings(config())),
+            PROVISIONED,
+        )
+        .await;
+        assert_eq!(
+            identity.map(|identity| (identity.user_id, identity.original_user_id)),
+            Ok((Some("a1".to_owned()), original.map(str::to_owned)))
         );
     }
 

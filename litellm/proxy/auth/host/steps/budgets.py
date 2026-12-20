@@ -133,7 +133,9 @@ class BudgetChecks:
     async def team_member_budget(self, token: UserAPIKeyAuth, owner: LiteLLM_UserTable | None) -> None:
         """The key owner's spend in the key's team against the membership's budget, with an unexpired temporary
         increase applied. Only the request it refuses sends the alert, since `common_checks` sends it otherwise."""
-        user_id: Final = token.user_id
+        from litellm.proxy.proxy_server import get_current_spend, proxy_config  # noqa: PLC0415  # proxy globals
+
+        user_id: Final = None if token.user_id is None else proxy_config.mapped_user_id(token.user_id).user_id
         team_id: Final = token.team_id
         if token.team_member_spend is None or self.prisma_client is None or user_id is None or team_id is None:
             return
@@ -143,8 +145,6 @@ class BudgetChecks:
         max_budget: Final = membership.effective_budget_with_rollover(now=datetime.now(timezone.utc))
         if max_budget is None or max_budget <= 0:
             return
-        from litellm.proxy.proxy_server import get_current_spend  # noqa: PLC0415  # proxy global
-
         spend: Final = await get_current_spend(
             counter_key=team_member_counter(user_id, team_id),
             fallback_spend=token.team_member_spend,

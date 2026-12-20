@@ -1,7 +1,10 @@
+use litellm_config::UserIdAffix;
+
 use crate::{
     Affiliation, AuthHost, Holder, KeyHash, Named, Team, Token,
     authn::key::Keyed,
     host::{AffiliationRead, EndUserRow, KeyRow, Rows},
+    identity::user_id::canonical_user_id,
     outcome::Refused,
 };
 
@@ -54,9 +57,15 @@ pub(crate) async fn resolve_principal<H: AuthHost>(
     host: &H,
     key: Keyed<KeyRow<H>>,
     end_user: EndUserRow<H>,
+    user_id_affixes: &[UserIdAffix],
 ) -> Result<KeyPrincipal<H::Rows>, Refused<H::Rows>> {
     host.prefetch_auth_objects(&key.row, &end_user).await?;
-    let owner = owner::read(host, &key.record)
+    let owner_id = key
+        .record
+        .user_id
+        .clone()
+        .map(|user_id| canonical_user_id(user_id_affixes, user_id));
+    let owner = owner::read(host, owner_id.clone())
         .await
         .map_err(|denial| Refused::new(denial, Some(&key.row)))?;
     let team = team::read(host, &key.record).await?;
@@ -75,11 +84,11 @@ pub(crate) async fn resolve_principal<H: AuthHost>(
     } else {
         None
     };
-    let membership = match (&owner, &team, &key.record.user_id, &key.record.team_id) {
+    let membership = match (&owner, &team, owner_id, &key.record.team_id) {
         (Some(_), Some(team::Read::Stored(_)), Some(user_id), Some(team_id))
             if H::READ_KEY_AFFILIATIONS =>
         {
-            Box::pin(host.load_team_membership(user_id, team_id, AffiliationRead::Key)).await?
+            Box::pin(host.load_team_membership(&user_id, team_id, AffiliationRead::Key)).await?
         }
         _ => None,
     };

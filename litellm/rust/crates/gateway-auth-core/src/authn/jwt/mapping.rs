@@ -8,9 +8,12 @@ use crate::{
     AuthHost, Error, JwtDenial, KeyHash, Rows,
     authn::key::Keyed,
     host::KeyRow,
-    identity::jwt::{
-        JwtIdentity, JwtOutcome, UserLookup, UserRead,
-        claims::{self, InternalClaim, nested_value},
+    identity::{
+        jwt::{
+            JwtIdentity, JwtOutcome, UserLookup, UserRead,
+            claims::{self, InternalClaim, nested_value},
+        },
+        user_id::canonical_user_id,
     },
     value::id_text,
 };
@@ -395,7 +398,13 @@ async fn mapped_outcome<H: AuthHost>(
     mapped: MappedKey<KeyRow<H>>,
     settings: &JwtSettings,
 ) -> JwtOutcome<H::Rows> {
-    let user_email = match (mapped.key.record.user_id.as_deref(), mapped.user_email) {
+    let owner = mapped
+        .key
+        .record
+        .user_id
+        .clone()
+        .map(|owner| canonical_user_id(&settings.user_id_affixes, owner));
+    let user_email = match (owner.as_deref(), mapped.user_email) {
         (Some(owner), None) => match (
             claims::user_email(claims, settings),
             claims::user_id(claims, settings, None),
@@ -501,6 +510,7 @@ mod tests {
             claims: Map::new(),
             is_proxy_admin: false,
             user_id: None,
+            original_user_id: None,
             user_email: None,
             team_id: None,
             org_id: None,

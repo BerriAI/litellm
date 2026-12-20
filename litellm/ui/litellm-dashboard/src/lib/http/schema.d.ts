@@ -34672,7 +34672,7 @@ export interface components {
             store_prompts_in_spend_logs?: boolean | null;
             /**
              * Strip User Id Affixes
-             * @description Ordered prefix or suffix rules that map a caller's user id to its LiteLLM user id, so [{suffix: _example}] maps a1_example to a1. The first rule that matches strips its text once, matching is case-sensitive, and an id that is only the affix is kept. It applies to the JWT user id claim, an internal_user RBAC object id, the OAuth2 introspection and OAuth2 proxy user ids, an internal_user header in user_header_mappings and an ID-JAG subject, never to an email fallback or an end-user id. Set it only when every source of those ids is trusted, since ids that differ only by an affix then share one user, budget and spend. YAML only.
+             * @description Ordered prefix or suffix rules that map a caller's user id to its LiteLLM user id, so [{suffix: _example}] maps a1_example to a1. The first rule that matches strips its text once, matching is case-sensitive, and an id that is only the affix is kept. It applies to the JWT user id claim, an internal_user RBAC object id, the OAuth2 introspection and OAuth2 proxy user ids, an internal_user header in user_header_mappings, an ID-JAG subject and a virtual key's owner, never to an email fallback or an end-user id, and a stored key keeps the owner it was created for. Set it only when every source of those ids is trusted, since ids that differ only by an affix then share one user, budget and spend. A mapped id gets every right of the user it maps to, a proxy admin's included, so list only affixes your identity provider adds to the same person's id. When a rule changes the caller's id, the spend log metadata keeps the id as sent under user_api_key_original_user_id. YAML only, and a value stored in the database is ignored.
              */
             strip_user_id_affixes?: (components["schemas"]["UserIdPrefixRule"] | components["schemas"]["UserIdSuffixRule"])[] | null;
             /**
@@ -57201,6 +57201,8 @@ export interface components {
             organization_rpm_limit?: number | null;
             /** Organization Tpm Limit */
             organization_tpm_limit?: number | null;
+            /** Original User Id */
+            original_user_id?: string | null;
             /** Parent Otel Span */
             parent_otel_span?: unknown | null;
             /**

@@ -2042,6 +2042,7 @@ mod tests {
                     jwt: JwtStamp {
                         claims,
                         user_email: None,
+                        original_user_id: None,
                     },
                     actor: JwtActor::User { role },
                 },

@@ -66,6 +66,7 @@ fn admin_jwt() -> Caller<Held> {
             jwt: auth_core::JwtStamp {
                 claims: serde_json::Map::new(),
                 user_email: None,
+                original_user_id: None,
             },
             actor: auth_core::JwtActor::User {
                 role: LitellmRole::ProxyAdmin,

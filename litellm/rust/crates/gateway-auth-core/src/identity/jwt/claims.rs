@@ -207,6 +207,13 @@ pub fn user_id(claims: &Claims, settings: &JwtSettings, default: Option<&str>) -
     }
 }
 
+/// The user id claim as the token wrote it, before `strip_user_id_affixes`.
+pub fn written_user_id(claims: &Claims, settings: &JwtSettings) -> Option<String> {
+    trusted_claim(claims, settings, InternalClaim::UserId)
+        .or_else(|| configured_claim(claims, settings.config.user_id_jwt_field.as_ref()))
+        .and_then(id_text)
+}
+
 /// `get_user_roles(token, None)`
 pub fn user_roles(claims: &Claims, settings: &JwtSettings) -> Option<Vec<String>> {
     configured_claim(claims, settings.config.user_roles_jwt_field.as_ref())

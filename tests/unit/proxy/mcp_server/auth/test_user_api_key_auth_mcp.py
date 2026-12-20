@@ -4114,6 +4114,7 @@ class TestMCPDelegateAuthToUpstream:
                 team_membership=None,
                 jwt_claims={},
                 agent_id=None,
+                original_user_id=None,
             )
         )
 

@@ -30,6 +30,8 @@ pub(crate) struct Caller<R: Rows> {
 pub(crate) struct Principal<R: Rows> {
     pub(crate) caller: Caller<R>,
     pub(crate) user_id: Option<String>,
+    /// The user id the token wrote, when `strip_user_id_affixes` turned it into `user_id`.
+    pub(crate) original_user_id: Option<String>,
     pub(crate) user_email: Option<String>,
     pub(crate) user: Option<User<R::User>>,
     pub(crate) team_id: Option<String>,

@@ -1,4 +1,4 @@
-use litellm_config::{GeneralSettings, JwtAuthSettings, RolePermissions};
+use litellm_config::{GeneralSettings, JwtAuthSettings, RolePermissions, UserIdAffix};
 use litellm_gateway_auth_core::{
     HostFacts, MasterKey, Settings, identity::user_id::canonical_user_id,
 };
@@ -150,9 +150,25 @@ impl AuthSettings {
     fn jwt_leeway_seconds(&self) -> u64 {
         self.0.jwt.leeway_seconds
     }
+}
 
-    /// `user_id` without the first `general_settings.strip_user_id_affixes` affix it carries.
-    fn canonical_user_id(&self, user_id: String) -> String {
-        canonical_user_id(&self.0.jwt.user_id_affixes, user_id)
+/// `general_settings.strip_user_id_affixes`, read once per config load.
+#[pyclass(
+    frozen,
+    name = "RustUserIdAffixes",
+    module = "litellm.rust_bridge._rust"
+)]
+pub(crate) struct UserIdAffixes(pub(crate) Box<[UserIdAffix]>);
+
+#[pymethods]
+impl UserIdAffixes {
+    #[new]
+    fn new(rules: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(Self(from_py(rules)?))
+    }
+
+    /// `user_id` without the first affix it carries.
+    fn canonical(&self, user_id: String) -> String {
+        canonical_user_id(&self.0, user_id)
     }
 }

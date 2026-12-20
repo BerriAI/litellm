@@ -3161,9 +3161,13 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "[{suffix: _example}] maps a1_example to a1. The first rule that matches strips its text once, matching "
             "is case-sensitive, and an id that is only the affix is kept. It applies to the JWT user id claim, an "
             "internal_user RBAC object id, the OAuth2 introspection and OAuth2 proxy user ids, an internal_user "
-            "header in user_header_mappings and an ID-JAG subject, never to an email fallback or an end-user id. Set "
-            "it only when every source of those ids is trusted, since ids that differ only by an affix then share "
-            "one user, budget and spend. YAML only."
+            "header in user_header_mappings, an ID-JAG subject and a virtual key's owner, never to an email fallback "
+            "or an end-user id, and a stored key keeps the owner it was created for. Set it only when every source "
+            "of those ids is trusted, since ids that differ only by an affix then share one user, budget and spend. "
+            "A mapped id gets every right of the user it maps to, a proxy admin's included, so list only affixes "
+            "your identity provider adds to the same person's id. When a rule changes the caller's id, the spend "
+            "log metadata keeps the id as sent under user_api_key_original_user_id. YAML only, and a value stored "
+            "in the database is ignored."
         ),
     )
     customer_org_alias_header: str | None = Field(
@@ -4218,6 +4222,7 @@ class SpendLogsMetadata(TypedDict):
     user_api_key_customer_team_alias: ReadOnly[NotRequired[str | None]]
     user_api_key_customer_member_id: ReadOnly[NotRequired[str | None]]
     user_api_key_customer_member_alias: ReadOnly[NotRequired[str | None]]
+    user_api_key_original_user_id: ReadOnly[NotRequired[str | None]]
     user_api_key_customer_usage: ReadOnly[NotRequired[str | None]]
     actor_agent_id: ReadOnly[NotRequired[str | None]]
     target_agent_id: ReadOnly[NotRequired[str | None]]
@@ -5209,6 +5214,7 @@ class JWTAuthBuilderResult(TypedDict):
     jwt_claims: dict  # Decoded JWT token claims (avoids re-decoding)
     managed_agent_context: ReadOnly[NotRequired[ManagedAgentContext | None]]
     agent_id: ReadOnly[str | None]
+    original_user_id: ReadOnly[str | None]
 
 
 class ClientSideFallbackModel(TypedDict, total=False):

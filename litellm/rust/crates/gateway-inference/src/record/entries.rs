@@ -107,6 +107,9 @@ pub struct Charged {
     pub key_hash: Option<String>,
     pub key_alias: Option<String>,
     pub user_id: Option<String>,
+    /// The user id the caller sent, when `strip_user_id_affixes` turned it into `user_id`,
+    /// `user_api_key_original_user_id`.
+    pub original_user_id: Option<String>,
     pub team: Option<Label>,
     pub org: Option<Label>,
     pub project: Option<Label>,

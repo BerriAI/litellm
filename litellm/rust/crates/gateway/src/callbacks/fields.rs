@@ -111,10 +111,15 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
             None,
         ),
     };
+    let original_user_id = match credential {
+        Credential::Jwt { jwt, .. } => jwt.original_user_id.clone(),
+        Credential::MasterKey | Credential::DatabaseUnavailable | Credential::Key { .. } => None,
+    };
     Charged {
         key_hash,
         key_alias,
         user_id,
+        original_user_id,
         team: holder.team().map(Team::label),
         org: org.as_ref().map(Named::label),
         project: project.as_ref().map(Named::label),
@@ -909,11 +914,16 @@ mod tests {
     }
 
     fn jwt(holder: Holder<RustRows>) -> Authenticated<RustRows> {
+        jwt_written_as(holder, None)
+    }
+
+    fn jwt_written_as(holder: Holder<RustRows>, original_user_id: Option<&str>) -> Authenticated<RustRows> {
         Authenticated::from(Caller {
             credential: Credential::Jwt {
                 jwt: JwtStamp {
                     claims: Map::new(),
                     user_email: None,
+                    original_user_id: original_user_id.map(str::to_owned),
                 },
                 actor: JwtActor::User {
                     role: LitellmRole::InternalUser,
@@ -1042,6 +1052,20 @@ mod tests {
         #[case] expected: Charged,
     ) {
         assert_eq!(to_charged(&identity), expected);
+    }
+
+    #[rstest]
+    #[case::a_rule_stripped_it(Some("u1_example"))]
+    #[case::no_rule_changed_it(None)]
+    fn a_jwt_call_keeps_the_user_id_the_token_wrote_only_when_a_rule_changed_it(#[case] written: Option<&str>) {
+        assert_eq!(
+            to_charged(&jwt_written_as(Holder::User(jwt_user()), written)),
+            Charged {
+                user_id: Some("u1".to_owned()),
+                original_user_id: written.map(str::to_owned),
+                ..Charged::default()
+            }
+        );
     }
 
     #[rstest]

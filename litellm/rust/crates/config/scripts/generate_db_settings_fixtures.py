@@ -54,6 +54,13 @@ CASES = [
         },
     },
     {
+        "name": "strip_user_id_affixes_is_yaml_only",
+        "file": {"general_settings": {"max_parallel_requests": 10}},
+        "rows": {
+            "general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}], "max_parallel_requests": 5},
+        },
+    },
+    {
         "name": "router_and_litellm_settings",
         "file": {
             "router_settings": {"routing_strategy": "simple-shuffle"},

@@ -396,6 +396,7 @@ impl Sent {
 )]
 #[case::virtual_key_team("virtual_key_team")]
 #[case::virtual_key_owner("virtual_key_owner")]
+#[case::virtual_key_owner_affixes("virtual_key_owner_affixes")]
 #[case::virtual_key_project("virtual_key_project")]
 #[case::user_agent_tags_settings("user_agent_tags_settings")]
 #[case::virtual_key_org("virtual_key_org")]

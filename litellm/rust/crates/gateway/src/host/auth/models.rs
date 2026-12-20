@@ -112,6 +112,7 @@ mod tests {
             jwt: JwtStamp {
                 claims: serde_json::Map::new(),
                 user_email: None,
+                original_user_id: None,
             },
             actor: JwtActor::User {
                 role: LitellmRole::InternalUser,

@@ -227,6 +227,7 @@ from litellm.router_strategy.auto_router.auto_router_tuning_baseline import (
     snapshot_tuning_baselines,
     tuning_limit_violation,
 )
+from litellm.rust_bridge._rust import RustUserIdAffixes
 from litellm.rust_bridge.catalog import NATIVE_MESSAGES_TARGETS, Target
 from litellm.types.caching import EXACT_CACHE_SCOPE_PARAM, ExactCacheScope
 from litellm.types.utils import (
@@ -5700,7 +5701,9 @@ def _general_settings_row_is_readable(row: _ConfigParamValueRow | None) -> bool:
 # The Rust gateway keeps a copy in litellm/rust/crates/config/src/db/settings/keys.rs, which
 # test_rust_gateway_copy_of_db_settings_keys_matches_python in tests/unit/proxy/test_proxy_server.py enforces.
 def _db_managed_general_settings_keys() -> frozenset[str]:
-    return frozenset((*ConfigGeneralSettings.model_fields, *_CLEANUP_SCHEDULE_KEYS, "allowed_ips", "email_settings"))
+    return frozenset(
+        (*ConfigGeneralSettings.model_fields, *_CLEANUP_SCHEDULE_KEYS, "allowed_ips", "email_settings")
+    ) - {"strip_user_id_affixes"}
 
 
 def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
@@ -5883,12 +5886,18 @@ def _configured_db_callbacks(litellm_settings: Mapping[str, object], setting_key
     return tuple((setting_key, callback) for callback in callbacks if isinstance(callback, str))
 
 
+class MappedUserId(NamedTuple):
+    user_id: str
+    original_user_id: str | None
+
+
 class ProxyConfig:
     """
     Abstraction class on top of config loading/updating logic. Gives us one place to control all config updating logic.
     """
 
     def __init__(self) -> None:
+        self.user_id_affixes: RustUserIdAffixes | None = None
         self.agentcore_caller_token_runtime_arns: frozenset[str] = frozenset()
         self.skill_hub_refresh_tokens: object = None
         self.claude_code_gateway: ClaudeCodeGatewaySettings = ClaudeCodeGatewaySettings()
@@ -5954,9 +5963,18 @@ class ProxyConfig:
             (yaml_settings or {}).get("agentcore_caller_token_runtime_arns", [])
         )
         self.skill_hub_refresh_tokens = (yaml_settings or {}).get("skill_hub_refresh_tokens")
+        affix_rules: Final = ConfigGeneralSettings.model_validate(
+            MappingProxyType({"strip_user_id_affixes": (yaml_settings or {}).get("strip_user_id_affixes")})
+        ).strip_user_id_affixes
+        self.user_id_affixes = RustUserIdAffixes([rule.model_dump() for rule in affix_rules]) if affix_rules else None
 
         for section, store in self._settings_stores.items():
             _reload_settings_store(section, store, config.get(section))
+
+    def mapped_user_id(self, user_id: str) -> MappedUserId:
+        affixes: Final = self.user_id_affixes
+        canonical: Final = user_id if affixes is None else affixes.canonical(user_id)
+        return MappedUserId(canonical, None if canonical == user_id else user_id)
 
     def _config_with_resolved_settings(self, config: Mapping[str, object]) -> dict[str, object]:
         return {

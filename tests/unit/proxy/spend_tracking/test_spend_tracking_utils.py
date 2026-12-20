@@ -199,6 +199,30 @@ def test_spend_log_customer_identity_without_a_customer_member(hierarchy: Custom
     assert stored.get("user_api_key_customer_org_alias") is None
 
 
+@pytest.mark.parametrize(
+    ("original_user_id", "logged"),
+    [("a1_example", {"user_api_key_original_user_id": "a1_example"}), (None, {})],
+    ids=["rule_changed_the_id", "no_rule_changed_the_id"],
+)
+def test_spend_log_keeps_the_callers_own_user_id_only_when_a_rule_changed_it(
+    original_user_id: str | None, logged: dict[str, str]
+) -> None:
+    stamped: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(
+        UserAPIKeyAuth(user_id="a1", original_user_id=original_user_id)
+    )
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    payload: Final = get_logging_payload(
+        kwargs={"model": "test-model", "call_type": "acompletion", "litellm_params": {"metadata": {**stamped}}},
+        response_obj={},
+        start_time=now,
+        end_time=now,
+    )
+    stored: Final = TypeAdapter(Mapping[str, object]).validate_json(payload["metadata"])
+
+    assert payload["user"] == "a1"
+    assert {key: value for key, value in stored.items() if key == "user_api_key_original_user_id"} == logged
+
+
 @pytest.mark.parametrize("value", (None, 42, {"invalid": True}, " "))
 def test_spend_log_omits_invalid_customer_identity(value: object) -> None:
     stored: Final = _get_spend_logs_metadata({"user_api_key_customer_org_id": value})
@@ -8342,6 +8366,7 @@ def test_spend_logs_payload(model_id: str | None):
         "user_api_key_app_id",
         "user_api_key_app_alias",
         "user_api_key_app_group_id",
+        "user_api_key_original_user_id",
     }
 
     assert "metadata" in payload

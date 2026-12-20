@@ -35,6 +35,7 @@ from litellm.proxy.auth import core
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.host.facts import EndUserRow
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.rust_bridge._rust import RustAuthSettings, RustIdentity
 from litellm.types.proxy.agent_identity import ManagedAgentContext
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
@@ -361,9 +362,11 @@ def test_claims_strip_the_configured_user_id_affix_but_not_the_email_or_end_user
 ) -> None:
     from litellm.proxy import proxy_server
 
-    monkeypatch.setattr(
-        proxy_server, "general_settings", {"strip_user_id_affixes": [{"suffix": "_example"}, {"prefix": "ext-"}]}
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores(
+        {"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}, {"prefix": "ext-"}]}}
     )
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
 
     mapped: Final = proxy_jwt.claims(
         token,
@@ -424,6 +427,48 @@ async def test_verify_returns_the_claims_of_a_token_the_jwks_signed(jwt_settings
     verified: Final = await proxy_jwt.verify(jwt_settings, _signed({"sub": "user-1"}))
 
     assert verified["sub"] == "user-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("jwt_settings")
+@pytest.mark.parametrize(
+    ("general_settings", "written", "user_id", "logged"),
+    [
+        (
+            {"strip_user_id_affixes": [{"suffix": "_example"}]},
+            "a1_example",
+            "a1",
+            {"user_api_key_original_user_id": "a1_example"},
+        ),
+        ({"strip_user_id_affixes": [{"suffix": "_example"}]}, "a1", "a1", {}),
+        ({}, "a1_example", "a1_example", {}),
+    ],
+    ids=["rule_stripped_it", "rule_matched_nothing", "no_rule"],
+)
+async def test_an_authorized_jwt_logs_the_user_id_it_wrote_only_when_a_rule_changed_it(
+    general_settings: dict[str, object], written: str, user_id: str, logged: dict[str, str]
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+
+    proxy_server.user_api_key_cache.set_cache(
+        key=AuthObject.user(user_id), value=LiteLLM_UserTable(user_id=user_id, user_email=None)
+    )
+    settings: Final = RustAuthSettings(
+        {"enable_jwt_auth": True, **general_settings},
+        LiteLLM_JWTAuth(user_id_jwt_field="sub"),
+        core.HostFacts(master_key=None, premium=True, has_db=False),
+    )
+
+    auth: Final = proxy_jwt.auth_from_result(
+        await proxy_jwt.authorize(
+            settings, _signed({"sub": written}), "/v1/chat/completions", "POST", provisioning=False
+        )
+    )
+    metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(auth)
+
+    assert auth.user_id == user_id
+    assert {key: value for key, value in metadata.items() if key == "user_api_key_original_user_id"} == logged
 
 
 @pytest.mark.asyncio

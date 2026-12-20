@@ -75,7 +75,16 @@ def _with_team_grant(token: UserAPIKeyAuth, grant: RustTeamGrant) -> UserAPIKeyA
 
 def _context_token(context: RustKeyContext) -> UserAPIKeyAuth:
     """The key with what its checks loaded: the owner's per-model budget, the team's values and the project's."""
-    return with_project(_with_team_grant(with_owner(context.key, context.owner), context.team), context.project)
+    return with_project(
+        _with_team_grant(with_owner(_owned_as(context.key, context.owner_id), context.owner), context.team),
+        context.project,
+    )
+
+
+def _owned_as(key: UserAPIKeyAuth, owner_id: str | None) -> UserAPIKeyAuth:
+    if owner_id is None or owner_id == key.user_id:
+        return key
+    return key.model_copy(update={"user_id": owner_id, "original_user_id": key.user_id})
 
 
 async def project(outcome: RustAuthOutcome, host: PythonAuthHost) -> UserAPIKeyAuth:

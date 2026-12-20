@@ -41,6 +41,35 @@
     },
     {
       "file": {
+        "general_settings": {
+          "max_parallel_requests": 10
+        }
+      },
+      "merged": {
+        "general_settings": {
+          "max_parallel_requests": 10
+        }
+      },
+      "name": "strip_user_id_affixes_is_yaml_only",
+      "rows": {
+        "general_settings": {
+          "max_parallel_requests": 5,
+          "strip_user_id_affixes": [
+            {
+              "suffix": "_example"
+            }
+          ]
+        }
+      },
+      "shadowed": [
+        [
+          "general_settings",
+          "max_parallel_requests"
+        ]
+      ]
+    },
+    {
+      "file": {
         "litellm_settings": {
           "callbacks": [
             "file_callback"
@@ -519,7 +548,6 @@
       "spend_logs_prompt_storage",
       "store_model_in_db",
       "store_prompts_in_spend_logs",
-      "strip_user_id_affixes",
       "supported_db_objects",
       "team_guardrails_apply_to_all_teams",
       "team_guardrails_resolve_os_environ",

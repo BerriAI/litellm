@@ -12,12 +12,17 @@ pub fn canonical_user_id(affixes: &[UserIdAffix], user_id: String) -> String {
         .unwrap_or(user_id)
 }
 
+/// `written` when a `strip_user_id_affixes` rule turned it into `user_id`.
+pub fn original_user_id(affixes: &[UserIdAffix], written: String, user_id: &str) -> Option<String> {
+    (written != user_id && canonical_user_id(affixes, written.clone()) == user_id).then_some(written)
+}
+
 #[cfg(test)]
 mod tests {
     use litellm_config::{Affix, UserIdAffix};
     use rstest::rstest;
 
-    use super::canonical_user_id;
+    use super::{canonical_user_id, original_user_id};
 
     fn prefix(text: &str) -> UserIdAffix {
         UserIdAffix::Prefix(Affix::try_from(text.to_owned()).unwrap())
@@ -44,5 +49,22 @@ mod tests {
         #[case] expected: &str,
     ) {
         assert_eq!(canonical_user_id(&affixes, user_id.to_owned()), expected);
+    }
+
+    #[rstest]
+    #[case::stripped(vec![suffix("_example")], "a1_example", "a1", Some("a1_example"))]
+    #[case::unchanged(vec![suffix("_example")], "a1", "a1", None)]
+    #[case::no_rules(vec![], "a1_example", "a1_example", None)]
+    #[case::another_id(vec![suffix("_example")], "b1_example", "a1", None)]
+    fn the_original_user_id_is_kept_only_when_a_rule_changed_it(
+        #[case] affixes: Vec<UserIdAffix>,
+        #[case] written: &str,
+        #[case] user_id: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(
+            original_user_id(&affixes, written.to_owned(), user_id),
+            expected.map(str::to_owned)
+        );
     }
 }

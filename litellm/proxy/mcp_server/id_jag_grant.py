@@ -304,6 +304,12 @@ def proxy_user_lookup(get_user: GetUser) -> LookupUser:
     return lookup_user
 
 
+def _mapped_subject(subject: str) -> str:
+    from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # proxy_server imports this module
+
+    return proxy_config.mapped_user_id(subject).user_id
+
+
 def subject_resolver(reader: ClaimReader, lookup_user: LookupUser, lookup_teams: LookupTeams) -> ResolveSubject:
     """``ResolveSubject`` over the JWT auth claim mapping and the proxy's user and team lookups."""
 
@@ -313,7 +319,7 @@ def subject_resolver(reader: ClaimReader, lookup_user: LookupUser, lookup_teams:
         token: Final = dict(claims)
         subject: Final = claims.get("sub")
         claimed_user_id: Final = reader.get_user_id(token=token, default_value=None) or (
-            proxy_settings().canonical_user_id(subject) if isinstance(subject, str) else None
+            _mapped_subject(subject) if isinstance(subject, str) else None
         )
         if claimed_user_id is None:
             return None
