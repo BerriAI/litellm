@@ -55,6 +55,7 @@ describe("Microsoft script", () => {
           ?.slice(1)
           .join(" ") ?? [],
     );
+    // Checked 2026-12-18 against the Microsoft pages cited in microsoft.ts
     expect(granted).toEqual([
       "fdcc1f02-fc51-4226-8753-f668596af7f7 WorkIQAgent.Ask",
       ...["MCP.Server.Access", "User.Read", "User.Read.All", "Group.Read.All", "Device.Read.All"].map(
