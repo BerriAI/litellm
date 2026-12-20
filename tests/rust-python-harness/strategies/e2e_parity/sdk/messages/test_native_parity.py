@@ -1737,10 +1737,10 @@ THINKING_RETRY_CASES: Final = (
         upstream=(_rejected("max_tokens: 4096 > 64000, which is the maximum allowed"),),
     ),
     Case(
-        "binding_mismatch_retried_when_the_caller_did_not_pin_it",
+        "binding_mismatch_raised_when_the_caller_did_not_pin_it",
         _kw(messages=list(THINKING_REPLAY), thinking={"type": "adaptive"}, max_tokens=4096),
         model=OPUS_ADAPTIVE,
-        upstream=(_rejected(BOUND_ELSEWHERE), _ok()),
+        upstream=(_rejected(BOUND_ELSEWHERE),),
     ),
     Case(
         "binding_mismatch_raised_when_the_caller_pinned_it",

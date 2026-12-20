@@ -2550,7 +2550,7 @@ class LiteLLMProxyRequestSetup:
             return user_api_key_dict
         header_value: Final = LiteLLMProxyRequestSetup._get_case_insensitive_header(headers, header_name)
         if header_value:
-            user_api_key_dict.user_id = header_value
+            user_api_key_dict.apply_user_attribution(header_value)
             return user_api_key_dict
         return user_api_key_dict
 

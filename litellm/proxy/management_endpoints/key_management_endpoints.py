@@ -6635,6 +6635,7 @@ async def can_modify_verification_token(
     user_api_key_cache: UserApiKeyCache,
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient,
+    team_member_route: KeyManagementRoutes | None = None,
 ) -> bool:
     """
     Check if user has permission to modify (delete/regenerate) a verification token.
@@ -6642,7 +6643,8 @@ async def can_modify_verification_token(
     Rules:
     - Proxy admin can modify any key
     - Internal jobs service account can modify any key (for auto-rotation)
-    - For team keys: only team admin or key owner can modify
+    - For team keys: only team admin or key owner can modify, plus any member of the
+      key's team when the team grants `team_member_route` to its members
     - For personal keys: only key owner can modify
 
     Args:
@@ -6650,6 +6652,7 @@ async def can_modify_verification_token(
         user_api_key_cache: Cache for user API keys
         user_api_key_dict: The user making the request
         prisma_client: Prisma client for database access
+        team_member_route: The route a team can grant its members to let them modify its keys
 
     Returns:
         True if user can modify the key, False otherwise
@@ -6690,8 +6693,13 @@ async def can_modify_verification_token(
         if key_info.user_id is not None and key_info.user_id == user_api_key_dict.user_id:
             return True
 
-        # Not team admin and doesn't own the key
-        return False
+        return (
+            team_member_route is not None
+            and get_caller_team_role(team_table=team_table, user_api_key_dict=user_api_key_dict) is not None
+            and TeamMemberPermissionChecks.is_route_granted_to_team_members(
+                team_table=team_table, route=team_member_route.value
+            )
+        )
 
     # 4. For personal keys: only key owner can modify
     if key_info.user_id is not None and key_info.user_id == user_api_key_dict.user_id:
@@ -6756,6 +6764,7 @@ async def delete_verification_tokens(
                         user_api_key_cache=user_api_key_cache,
                         user_api_key_dict=user_api_key_dict,
                         prisma_client=prisma_client,
+                        team_member_route=KeyManagementRoutes.KEY_DELETE,
                     ):
                         authorized_keys.append(key)
                     else:

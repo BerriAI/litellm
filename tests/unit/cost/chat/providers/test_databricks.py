@@ -35,6 +35,7 @@ PRICE_FIELDS: Final = (
 )
 PUBLISHED_DBU_PER_MILLION: Final = {
     "databricks/system.ai.gpt-6-2-astra": ("114.286", "571.429", "142.857", "5.714"),
+    "databricks/system.ai.gpt-6-3-astra": ("114.286", "571.429", "142.857", "5.714"),
     "databricks/system.ai.gpt-6-2-sol": ("28.571", "142.857", "35.714", "1.429"),
     "databricks/databricks-claude-haiku-5-5": ("1.429", "7.143", "1.786", "0.143"),
     "databricks/databricks-claude-sonnet-5-5": ("28.571", "142.857", "35.714", "1.429"),
@@ -226,11 +227,14 @@ def test_every_model_without_published_cache_dbu_bills_cache_writes_at_its_own_i
         assert info["cache_creation_input_token_cost"] == pytest.approx(info["input_cost_per_token"]), model
 
 
-@pytest.mark.parametrize("model", ("databricks/system.ai.gpt-6-2-astra", "databricks/system.ai.gpt-6-2-sol"))
+@pytest.mark.parametrize(
+    "model",
+    ("databricks/system.ai.gpt-6-2-astra", "databricks/system.ai.gpt-6-3-astra", "databricks/system.ai.gpt-6-2-sol"),
+)
 def test_unity_gateway_cache_billing_uses_published_dbu_rates(local_model_cost_map: None, model: str) -> None:
     """Standard short-context DBUs from
     https://www.databricks.com/product/pricing/proprietary-foundation-model-serving,
-    read 2026-11-19; cache writes have a published rate, not an input-rate fallback."""
+    read 2026-12-19; cache writes have a published rate, not an input-rate fallback."""
     input_rate, output_rate, write_rate, read_rate = tuple(
         _dollars_per_token(rate) for rate in PUBLISHED_DBU_PER_MILLION[model]
     )

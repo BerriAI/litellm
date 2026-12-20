@@ -290,10 +290,15 @@ def target_keeps_claude_code_billing_header(
 
 
 def _system_sent_to_target(
-    system: object, model: str, custom_llm_provider: str | None, base_model: str | None
+    system: object,
+    model: str,
+    custom_llm_provider: str | None,
+    base_model: str | None,
+    *,
+    only_claude_code_fields: bool = False,
 ) -> str | Sequence[object] | None:
     if not target_keeps_claude_code_billing_header(model, custom_llm_provider, base_model):
-        return system_without_claude_code_billing_header(system)
+        return system_without_claude_code_billing_header(system, only_claude_code_fields=only_claude_code_fields)
     return system if isinstance(system, str) else as_object_list(system)
 
 
@@ -579,9 +584,16 @@ EFFORT_UNSUPPORTED_WITHOUT_THINKING_WARNING: Final = (
 
 
 class LiteLLMAnthropicMessagesAdapter:
-    def __init__(self, *, keep_cache_control: bool = False, keep_tool_errors: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        keep_cache_control: bool = False,
+        keep_tool_errors: bool = False,
+        only_claude_code_billing_fields: bool = False,
+    ) -> None:
         self.keep_cache_control: Final = keep_cache_control
         self.keep_tool_errors: Final = keep_tool_errors
+        self.only_claude_code_billing_fields: Final = only_claude_code_billing_fields
 
     ### FOR [BETA] `/v1/messages` endpoint support
 
@@ -1152,7 +1164,11 @@ class LiteLLMAnthropicMessagesAdapter:
         if "system" not in anthropic_message_request:
             return
         system_content: Final = _system_sent_to_target(
-            anthropic_message_request["system"], anthropic_message_request["model"], custom_llm_provider, base_model
+            anthropic_message_request["system"],
+            anthropic_message_request["model"],
+            custom_llm_provider,
+            base_model,
+            only_claude_code_fields=self.only_claude_code_billing_fields,
         )
         if not system_content:
             return
