@@ -373,6 +373,10 @@ describe("AllModelsTable", () => {
     expect(screen.getByRole("cell", { name: "OUT$0.0002/s" })).toBeInTheDocument();
 
     rerender(<AllModelsTable {...baseProps} data={[makeModel(pricedBothWays)]} />);
+    expect(screen.getByRole("cell", { name: "OUT$0.0002/s" })).toBeInTheDocument();
+
+    const realtime = { mode: "realtime" } as ModelData["model_info"];
+    rerender(<AllModelsTable {...baseProps} data={[makeModel({ ...pricedBothWays, model_info: realtime })]} />);
     expect(screen.getByRole("cell", { name: "IN$0.0001/sOUT$0.0002/s" })).toBeInTheDocument();
   });
 

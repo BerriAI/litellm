@@ -15,7 +15,12 @@ import { Button } from "@/components/ui/button";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Switch } from "@/components/ui/switch";
 import { getDisplayModelName } from "@/components/view_model/model_name_display";
-import { copyToClipboard, billedInputPerSecond, formatPerSecondCost } from "@/utils/dataUtils";
+import {
+  copyToClipboard,
+  billedInputPerSecond,
+  formatInputPerSecondCost,
+  formatPerSecondCost,
+} from "@/utils/dataUtils";
 import i18n from "@/i18n/i18n";
 
 export const MODEL_ID_COLUMN_ID = "model_info_id";
@@ -282,7 +287,7 @@ function CostsCell({ model }: { model: ModelData }) {
           {inputPerSecond != null && (
             <CostRow
               label={t("modelsAndEndpoints.modelsTableColumns.costs.input")}
-              value={formatPerSecondCost(inputPerSecond)}
+              value={formatInputPerSecondCost(inputPerSecond)}
             />
           )}
           {outputPerSecond != null && (
