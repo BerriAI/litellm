@@ -85,3 +85,42 @@ async def test_make_aporia_api_request_raises_400_when_aporia_blocks(respx_mock:
 
     assert blocked.value.status_code == 400
     assert blocked.value.detail == {"error": "Violated guardrail policy", "aporia_ai_response": verdict}
+
+
+_ENV_NAMES = ("APORIA_API_KEY", "APORIA_API_BASE", "APORIO_API_KEY", "APORIO_API_BASE")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["APORIA", "APORIO"], ids=["documented-name", "legacy-misspelled-name"])
+async def test_guardrail_reads_its_key_and_base_from_the_environment(
+    prefix: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    for name in _ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(f"{prefix}_API_KEY", "env-key")
+    monkeypatch.setenv(f"{prefix}_API_BASE", _API_BASE)
+    route = respx_mock.post(f"{_API_BASE}/validate").respond(json={"action": "passthrough"})
+
+    guardrail = AporiaGuardrail(guardrail_name="aporia-guard", event_hook="during_call", default_on=True)
+    await guardrail.make_aporia_api_request(request_data={}, new_messages=[_USER_MESSAGE])
+
+    assert route.calls.last.request.headers["X-APORIA-API-KEY"] == "env-key"
+
+
+def test_guardrail_prefers_the_documented_env_name_over_the_legacy_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("APORIA_API_KEY", "documented-key")
+    monkeypatch.setenv("APORIO_API_KEY", "legacy-key")
+    monkeypatch.setenv("APORIA_API_BASE", _API_BASE)
+    monkeypatch.delenv("APORIO_API_BASE", raising=False)
+
+    guardrail = AporiaGuardrail(guardrail_name="aporia-guard", event_hook="during_call", default_on=True)
+
+    assert guardrail.aporia_api_key == "documented-key"
+
+
+def test_guardrail_without_a_key_names_the_documented_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+
+    with pytest.raises(KeyError, match="APORIA_API_KEY"):
+        AporiaGuardrail(guardrail_name="aporia-guard", event_hook="during_call", default_on=True)

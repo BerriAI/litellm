@@ -41,6 +41,13 @@ if TYPE_CHECKING:
     from litellm.types.proxy.guardrails.guardrail_hooks.aporia_ai import AporiaGuardrailConfigModel
 
 
+def _env_with_legacy_name(name: str, legacy_name: str) -> str:
+    value: Final = os.environ.get(name) or os.environ.get(legacy_name)
+    if value is None:
+        raise KeyError(name)
+    return value
+
+
 class AporiaGuardrail(CustomGuardrail):
     @classmethod
     def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:
@@ -52,8 +59,8 @@ class AporiaGuardrail(CustomGuardrail):
     def __init__(self, api_key: str | None = None, api_base: str | None = None, **kwargs):
         kwargs.setdefault("supported_event_hooks", list(self.get_supported_event_hooks()))
         self.async_handler = get_async_httpx_client(llm_provider=httpxSpecialProvider.GuardrailCallback)
-        self.aporia_api_key = api_key or os.environ["APORIO_API_KEY"]
-        self.aporia_api_base = api_base or os.environ["APORIO_API_BASE"]
+        self.aporia_api_key = api_key or _env_with_legacy_name("APORIA_API_KEY", "APORIO_API_KEY")
+        self.aporia_api_base = api_base or _env_with_legacy_name("APORIA_API_BASE", "APORIO_API_BASE")
         super().__init__(**kwargs)
 
     #### CALL HOOKS - proxy only ####
@@ -103,10 +110,10 @@ class AporiaGuardrail(CustomGuardrail):
         _json_data: Final = json.dumps(data)
 
         """
-        export APORIO_API_KEY=<your key>
+        export APORIA_API_KEY=<your key>
         curl https://gr-prd-trial.aporia.com/some-id \
             -X POST \
-            -H "X-APORIA-API-KEY: $APORIO_API_KEY" \
+            -H "X-APORIA-API-KEY: $APORIA_API_KEY" \
             -H "Content-Type: application/json" \
             -d '{
                 "messages": [
