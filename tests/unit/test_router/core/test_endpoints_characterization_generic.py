@@ -359,6 +359,31 @@ def _cost_map_ocr_model() -> str:
     )
 
 
+@pytest.mark.parametrize("base_model_under", ["model_info", "litellm_params"])
+async def test_an_ocr_fallback_tries_a_group_whose_model_the_cost_map_lists_for_ocr_despite_a_chat_base_model(
+    make_core: MakeCore, host: EndpointHost, base_model_under: str
+):
+    _fails(host, "ocr")
+    ocr_model: Final = _cost_map_ocr_model()
+    chat_base_model: Final = f"openai/{_cost_map_chat_model()}"
+    chat_based_ocr: Final = (
+        deployment(
+            "chat-based-ocr-fallback", "chat-based-ocr", model=ocr_model, model_info={"base_model": chat_base_model}
+        )
+        if base_model_under == "model_info"
+        else deployment("chat-based-ocr-fallback", "chat-based-ocr", model=ocr_model, base_model=chat_base_model)
+    )
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), chat_based_ocr],
+        fallbacks=[{"document-ocr": ["chat-based-ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "chat-based-ocr"]
+
+
 @pytest.mark.parametrize("priced", [False, True], ids=["unpriced-model", "priced-ocr-model"])
 async def test_an_ocr_fallback_tries_a_group_with_no_mode_when_another_group_labels_the_same_model_for_embeddings(
     make_core: MakeCore, host: EndpointHost, priced: bool
@@ -474,7 +499,10 @@ async def test_an_ocr_fallback_to_a_name_with_no_deployments_is_not_reported_as_
 async def test_a_chat_call_still_falls_back_to_a_group_configured_for_chat(make_core: MakeCore, host: EndpointHost):
     _fails(host, "a")
     core: Final = make_core(
-        model_list=[deployment("a", "a", model_info={"mode": "chat"}), deployment("b", "b", model_info={"mode": "chat"})],
+        model_list=[
+            deployment("a", "a", model_info={"mode": "chat"}),
+            deployment("b", "b", model_info={"mode": "chat"}),
+        ],
         fallbacks=[{"a": ["b"]}],
         num_retries=0,
     )

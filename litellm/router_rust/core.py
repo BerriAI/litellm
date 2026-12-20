@@ -4395,22 +4395,22 @@ _OCR_HANDLERS: Final = frozenset(("aocr", "ocr"))
 
 
 def _may_serve_ocr(deployment: Mapping[str, object]) -> bool:
-    mode: Final = _deployment_mode(deployment)
-    return mode is None or mode == "ocr"
-
-
-def _deployment_mode(deployment: Mapping[str, object]) -> str | None:
     model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
-    litellm_params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    configured_mode: Final = _known_mode(model_info.get("mode"))
+    if configured_mode is not None:
+        return configured_mode == "ocr"
+    catalog_modes: Final = _catalog_modes(model_info, as_str_mapping(deployment.get("litellm_params")) or {})
+    return not catalog_modes or "ocr" in catalog_modes
+
+
+def _catalog_modes(model_info: Mapping[str, object], litellm_params: Mapping[str, object]) -> frozenset[str]:
     provider: Final = litellm_params.get("custom_llm_provider")
-    return _known_mode(model_info.get("mode")) or next(
-        (
-            mode
-            for model in (model_info.get("base_model"), litellm_params.get("base_model"), litellm_params.get("model"))
-            if isinstance(model, str)
-            and (mode := _known_mode(_catalog_mode(model, provider if isinstance(provider, str) else None)))
-        ),
-        None,
+    models: Final = (model_info.get("base_model"), litellm_params.get("base_model"), litellm_params.get("model"))
+    return frozenset(
+        mode
+        for model in models
+        if isinstance(model, str)
+        and (mode := _known_mode(_catalog_mode(model, provider if isinstance(provider, str) else None)))
     )
 
 
