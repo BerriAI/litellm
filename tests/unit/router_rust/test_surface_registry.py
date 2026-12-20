@@ -14,6 +14,7 @@ from litellm.types.router import Deployment
 PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a5md7k8bk571"
 SYSTEM_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-haiku-5-5"
 UNPRICED_HINT: Final = "records $0 spend"
+PROFILE_BEHIND_A_LABEL: Final = {"model": "bedrock/converse/my-claude", "model_id": PROFILE_ARN}
 
 
 def _unpriced_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -55,15 +56,11 @@ def _profile_deployment(
         "base_model-is-the-profile-arn",
     ],
 )
-def test_loading_an_application_profile_arn_without_base_model_warns_once(
+def test_loading_an_application_profile_arn_the_lookup_cannot_price_without_base_model_warns_once(
     model_info: dict[str, object] | None, caplog: pytest.LogCaptureFixture
 ):
     with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
-        Router(
-            model_list=[
-                _profile_deployment("claude-arn-nobase", {"model": f"bedrock/converse/{PROFILE_ARN}"}, model_info)
-            ]
-        )
+        Router(model_list=[_profile_deployment("claude-arn-nobase", PROFILE_BEHIND_A_LABEL, model_info)])
 
     warnings: Final = _unpriced_warnings(caplog)
     assert len(warnings) == 1
@@ -89,6 +86,8 @@ def test_loading_an_application_profile_arn_without_base_model_warns_once(
         ({"model": "bedrock/converse/anthropic.claude-haiku-5-5", "model_id": PROFILE_ARN}, None),
         ({"model": f"bedrock/converse/{SYSTEM_PROFILE_ARN}"}, None),
         ({"model": PROFILE_ARN, "custom_llm_provider": "openai"}, None),
+        ({"model": f"bedrock/converse/{PROFILE_ARN}"}, None),
+        ({"model": f"bedrock/invoke/anthropic/{PROFILE_ARN}"}, None),
     ],
     ids=[
         "model_info-base_model",
@@ -99,6 +98,8 @@ def test_loading_an_application_profile_arn_without_base_model_warns_once(
         "named-model-with-profile-model_id",
         "system-inference-profile",
         "not-bedrock",
+        "converse-profile-arn-priced-by-its-lookup",
+        "invoke-profile-arn-priced-by-its-lookup",
     ],
 )
 def test_a_deployment_litellm_can_price_loads_without_the_warning(
@@ -145,7 +146,7 @@ def test_the_warning_fires_exactly_when_calls_log_zero_spend_and_names_the_base_
             model_list=[
                 _profile_deployment(
                     "claude-arn",
-                    {"model": f"bedrock/converse/{PROFILE_ARN}", **base_model_param},
+                    {**PROFILE_BEHIND_A_LABEL, **base_model_param},
                     {"base_model": model_info_base_model},
                 )
             ]
@@ -183,7 +184,7 @@ def test_a_profile_arn_reached_through_model_id_under_a_label_the_cost_map_lacks
 def test_an_application_profile_arn_priced_through_register_model_loads_without_the_warning(
     caplog: pytest.LogCaptureFixture,
 ):
-    model: Final = f"bedrock/converse/{PROFILE_ARN}"
+    model: Final = "bedrock/converse/my-claude-registered"
     litellm.register_model(
         {
             model: {
@@ -196,20 +197,22 @@ def test_an_application_profile_arn_priced_through_register_model_loads_without_
     )
 
     with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
-        Router(model_list=[_profile_deployment("claude-arn-registered", {"model": model})])
+        Router(model_list=[_profile_deployment("claude-arn-registered", {"model": model, "model_id": PROFILE_ARN})])
 
     assert _unpriced_warnings(caplog) == []
     assert litellm.cost_per_token(model=model, prompt_tokens=1000, completion_tokens=1000) == (0.001, 0.005)
 
 
 def test_an_application_profile_arn_registered_with_only_a_multiplier_still_warns(caplog: pytest.LogCaptureFixture):
-    model: Final = f"bedrock/converse/{PROFILE_ARN}"
+    model: Final = "bedrock/converse/my-claude-multiplier-only"
     litellm.register_model(
         {model: {"regional_processing_uplift_multiplier_us": 1.1, "litellm_provider": "bedrock", "mode": "chat"}}
     )
 
     with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
-        Router(model_list=[_profile_deployment("claude-arn-multiplier-only", {"model": model})])
+        Router(
+            model_list=[_profile_deployment("claude-arn-multiplier-only", {"model": model, "model_id": PROFILE_ARN})]
+        )
 
     assert len(_unpriced_warnings(caplog)) == 1
     assert litellm.cost_per_token(model=model, prompt_tokens=1000, completion_tokens=1000) == (0.0, 0.0)
@@ -221,7 +224,7 @@ def test_the_warning_names_a_team_model_by_the_name_the_admin_gave_it(caplog: py
             model_list=[
                 _profile_deployment(
                     "model_name_team-1_0b9f2c4e",
-                    {"model": f"bedrock/converse/{PROFILE_ARN}"},
+                    PROFILE_BEHIND_A_LABEL,
                     {"team_id": "team-1", "team_public_model_name": "claude-team"},
                 )
             ]
@@ -242,7 +245,7 @@ def test_an_application_profile_arn_deployment_skipped_for_this_environment_does
             model_list=[
                 _profile_deployment(
                     "claude-arn-prod-only",
-                    {"model": f"bedrock/converse/{PROFILE_ARN}"},
+                    PROFILE_BEHIND_A_LABEL,
                     {"supported_environments": ["production"]},
                 )
             ]
@@ -259,7 +262,7 @@ def test_adding_an_application_profile_arn_without_base_model_warns_once_per_dep
     deployment: Final = Deployment(
         **_profile_deployment(  # pyright: ignore[reportArgumentType]  # the dict carries Deployment's fields
             "claude-arn-added",
-            {"model": f"bedrock/converse/{PROFILE_ARN}"},
+            PROFILE_BEHIND_A_LABEL,
             {"id": "claude-arn-added-id"},
         )
     )

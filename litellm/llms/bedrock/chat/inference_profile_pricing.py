@@ -343,13 +343,17 @@ def application_profile_pricing(
     )
 
 
+def priced_by_profile_lookup(model: str) -> bool:
+    return (
+        BedrockModelInfo.get_bedrock_route(model) in ("invoke", "converse")
+        and _APPLICATION_PROFILE_ARN.search(model) is not None
+    )
+
+
 def request_profile_pricing(
     model: str, provider: str | None, request: Mapping[str, object]
 ) -> ApplicationProfilePricing | None:
-    if provider != LlmProviders.BEDROCK.value or BedrockModelInfo.get_bedrock_route(model) not in (
-        "invoke",
-        "converse",
-    ):
+    if provider != LlmProviders.BEDROCK.value or not priced_by_profile_lookup(model):
         return None
     client: Final = request.get("client")
     return application_profile_pricing(
