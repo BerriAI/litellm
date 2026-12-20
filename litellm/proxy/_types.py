@@ -3166,8 +3166,9 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "of those ids is trusted, since ids that differ only by an affix then share one user, budget and spend. "
             "A mapped id gets every right of the user it maps to, a proxy admin's included, so list only affixes "
             "your identity provider adds to the same person's id. When a rule changes the caller's id, the spend "
-            "log metadata keeps the id as sent under user_api_key_original_user_id. YAML only, and a value stored "
-            "in the database is ignored."
+            "log metadata keeps the id as sent under user_api_key_original_user_id. A user row stored under an "
+            "affixed id is no longer read, so its budget and past spend stay on it, but a key created for an id "
+            "SCIM deactivated is still refused. YAML only, and a value stored in the database is ignored."
         ),
     )
     customer_org_alias_header: str | None = Field(

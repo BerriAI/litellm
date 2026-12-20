@@ -44,7 +44,6 @@ from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import (
     budget_served_model,
     check_key_model_budget_with_fallback,
-    check_user_model_budget,
     enforce_user_model_budget,
     fetch_global_spend_with_event_coordination,
     get_model_from_request_context,
@@ -133,9 +132,7 @@ class BudgetChecks:
     async def team_member_budget(self, token: UserAPIKeyAuth, owner: LiteLLM_UserTable | None) -> None:
         """The key owner's spend in the key's team against the membership's budget, with an unexpired temporary
         increase applied. Only the request it refuses sends the alert, since `common_checks` sends it otherwise."""
-        from litellm.proxy.proxy_server import get_current_spend, proxy_config  # noqa: PLC0415  # proxy globals
-
-        user_id: Final = None if token.user_id is None else proxy_config.mapped_user_id(token.user_id).user_id
+        user_id: Final = _mapped_owner_id(token)
         team_id: Final = token.team_id
         if token.team_member_spend is None or self.prisma_client is None or user_id is None or team_id is None:
             return
@@ -145,6 +142,8 @@ class BudgetChecks:
         max_budget: Final = membership.effective_budget_with_rollover(now=datetime.now(timezone.utc))
         if max_budget is None or max_budget <= 0:
             return
+        from litellm.proxy.proxy_server import get_current_spend  # noqa: PLC0415  # proxy global
+
         spend: Final = await get_current_spend(
             counter_key=team_member_counter(user_id, team_id),
             fallback_spend=token.team_member_spend,
@@ -223,9 +222,22 @@ class BudgetChecks:
         )
 
     async def _user_model(self, token: UserAPIKeyAuth, models: Sequence[str]) -> None:
-        await check_user_model_budget(
-            valid_token=token, model_max_budget_limiter=self.model_max_budget_limiter, models=models
+        user_id: Final = _mapped_owner_id(token)
+        if user_id is None:
+            return
+        await enforce_user_model_budget(
+            user_id=user_id,
+            user_model_max_budget=token.user_model_max_budget,
+            team_id=token.team_id,
+            model_max_budget_limiter=self.model_max_budget_limiter,
+            models=models,
         )
+
+
+def _mapped_owner_id(token: UserAPIKeyAuth) -> str | None:
+    from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # proxy_server imports this module
+
+    return None if token.user_id is None else proxy_config.mapped_user_id(token.user_id).user_id
 
 
 async def proxy_budget_alert(

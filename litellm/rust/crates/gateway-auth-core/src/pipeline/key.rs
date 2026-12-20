@@ -642,6 +642,45 @@ mod tests {
     }
 
     #[rstest]
+    #[case::created_for_id(HashSet::from(["u_example"]), Some("u_example"))]
+    #[case::owner_id(HashSet::from(["u"]), Some("u"))]
+    #[case::neither(HashSet::new(), None)]
+    #[tokio::test]
+    async fn a_key_is_refused_when_scim_deactivated_its_owner_with_or_without_the_affix(
+        settings: KeySettings,
+        #[case] deactivated_owners: HashSet<&'static str>,
+        #[case] refused_as: Option<&str>,
+    ) {
+        let settings = KeySettings {
+            user_id_affixes: vec![UserIdAffix::Suffix(
+                Affix::try_from("_example".to_owned()).unwrap(),
+            )]
+            .into(),
+            ..settings
+        };
+        let host = ScriptedHost {
+            db: Some(KeyRecord {
+                user_id: Some("u_example".to_owned()),
+                team_id: Some("t".to_owned()),
+                ..virtual_key()
+            }),
+            key_owner: Some(false),
+            deactivated_owners,
+            key_team_found: true,
+            ..ScriptedHost::default()
+        };
+        assert_eq!(
+            run(&host, "sk-1", "/chat/completions", &settings)
+                .await
+                .err(),
+            refused_as.map(|user_id| KeyDenial::UserDeactivated {
+                user_id: user_id.to_owned()
+            }
+            .into())
+        );
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn blocked_key_is_refused_before_any_request_work(settings: KeySettings) {
         let host = ScriptedHost {

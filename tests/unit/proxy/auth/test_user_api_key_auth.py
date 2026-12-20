@@ -1069,6 +1069,80 @@ async def test_a_key_owned_by_an_affixed_user_id_is_budgeted_and_charged_as_the_
     ) == expected
 
 
+@pytest.mark.parametrize(
+    ("owner", "general_settings", "expected"),
+    [
+        ("a1_example", {"strip_user_id_affixes": [{"suffix": "_example"}]}, ProxyErrorTypes.budget_exceeded),
+        ("a1", {"strip_user_id_affixes": [{"suffix": "_example"}]}, ProxyErrorTypes.budget_exceeded),
+        ("a1_example", {}, "a1_example"),
+    ],
+    ids=["rule_set_affixed_owner", "rule_set_mapped_owner", "rule_unset_affixed_owner"],
+)
+@pytest.mark.asyncio
+async def test_a_key_owned_by_an_affixed_user_id_is_held_to_the_mapped_users_per_model_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    owner: str,
+    general_settings: dict[str, object],
+    expected: ProxyErrorTypes | str,
+) -> None:
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import Litellm_EntityType
+    from litellm.proxy.hooks.model_max_budget_limiter import (
+        PROXY_VirtualKeyModelMaxBudgetLimiter,
+        model_budget_spend_cache_key,
+    )
+    from litellm.rust_bridge._rust import RustUserIdAffixes
+
+    budget: Final = {"gpt-4o": {"budget_limit": 1.0, "time_period": "1d"}}
+    key: Final = f"sk-model-budget-{owner}"
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(
+        key=AuthObject.virtual_key(hash_token(key)),
+        value=UserAPIKeyAuth(token=hash_token(key), last_refreshed_at=time.time(), user_id=owner),
+    )
+    cache.set_cache(
+        key=AuthObject.user("a1"),
+        value=LiteLLM_UserTable(user_id="a1", spend=0, user_email="", model_max_budget=budget),
+    )
+    cache.set_cache(
+        key=AuthObject.user("a1_example"), value=LiteLLM_UserTable(user_id="a1_example", spend=0, user_email="")
+    )
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    await limiter.dual_cache.async_set_cache(
+        key=model_budget_spend_cache_key(Litellm_EntityType.USER, "a1", "gpt-4o", "1d"), value=5.0
+    )
+    install_rust_auth_stores(monkeypatch)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "prisma_client", _NoMembershipRowPrisma())
+    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
+    monkeypatch.setattr(proxy_server, "model_max_budget_limiter", limiter)
+    monkeypatch.setattr(
+        proxy_server.proxy_config,
+        "user_id_affixes",
+        RustUserIdAffixes([{"suffix": "_example"}]) if general_settings else None,
+    )
+    body: Final = json.dumps({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}).encode()
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    request: Final = StarletteRequest(
+        scope={
+            "type": "http",
+            "method": "POST",
+            "path": "/chat/completions",
+            "headers": [(b"content-type", b"application/json")],
+        },
+        receive=receive,
+    )
+
+    outcome: Final = await _key_auth_outcome(request, f"Bearer {key}")
+
+    assert (outcome.type if isinstance(outcome, ProxyException) else outcome.user_id) == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("body", "headers"),

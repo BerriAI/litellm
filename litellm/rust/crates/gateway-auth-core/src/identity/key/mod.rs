@@ -65,7 +65,7 @@ pub(crate) async fn resolve_principal<H: AuthHost>(
         .user_id
         .clone()
         .map(|user_id| canonical_user_id(user_id_affixes, user_id));
-    let owner = owner::read(host, owner_id.clone())
+    let owner = owner::read(host, key.record.user_id.as_deref(), owner_id.clone())
         .await
         .map_err(|denial| Refused::new(denial, Some(&key.row)))?;
     let team = team::read(host, &key.record).await?;
