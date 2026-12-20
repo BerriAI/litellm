@@ -524,23 +524,6 @@ async def _detach_access_group_from_agents(tx: _AccessGroupTx, access_group_id: 
     return tuple(agent.agent_id for agent in ordered_agents)
 
 
-def _detach_access_group_from_agent_registry(agent_ids: Sequence[str], access_group_id: str) -> None:
-    registered: Final = tuple(
-        agent
-        for agent in (global_agent_registry.get_agent_by_id(agent_id) for agent_id in agent_ids)
-        if agent is not None
-    )
-    for agent in registered:
-        global_agent_registry.deregister_agent(agent_name=agent.agent_name)
-        global_agent_registry.register_agent(
-            agent_config=agent.model_copy(
-                update=_AgentAccessGroupsData(
-                    access_group_ids=_without_access_group(agent.access_group_ids, access_group_id)
-                )
-            )
-        )
-
-
 async def _evict_cached_assignments(
     team_ids: Sequence[str],
     team_aliases: Sequence[str],
@@ -785,7 +768,7 @@ async def delete_access_group(
 
             await tx.litellm_accessgrouptable.delete(where={"access_group_id": access_group_id})
 
-        _detach_access_group_from_agent_registry(detached_agent_ids, access_group_id)
+        global_agent_registry.detach_access_group(detached_agent_ids, access_group_id)
         await _evict_cached_assignments(
             affected_team_ids, team_aliases, affected_key_tokens, (AuthObject.access_group(access_group_id).key,)
         )

@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType
@@ -15,7 +16,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
-from litellm.proxy.agent_endpoints.identity_store import evict_cached_bindings
+from litellm.proxy.agent_endpoints.agent_commit import BindingKeys, Saved
 from litellm.proxy.agent_endpoints.kill_switch import restore_kill_switch
 from litellm.proxy.agent_endpoints.managed_identity import (
     IdentityHistoryEntry,
@@ -23,10 +24,7 @@ from litellm.proxy.agent_endpoints.managed_identity import (
     raise_identity_failure,
 )
 from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
-from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
-from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.management_helpers.access_group_member_sync import drop_agent_from_access_groups
-from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
 from litellm.proxy.management_helpers.object_permission_utils import (
     prepare_object_permission_upsert,
 )
@@ -256,35 +254,6 @@ def _binding_cache_keys(identity: _BoundIdentity) -> tuple[tuple[str, str, str],
     return (primary,)
 
 
-class AgentWriteEffects(NamedTuple):
-    binding_keys: tuple[tuple[str, str, str], ...]
-    publish_registry_change: bool = True
-    access_group_ids: tuple[str, ...] = ()
-
-    async def run_after_commit(self, *, team_cache_keys: Sequence[str] = ()) -> None:
-        from litellm.proxy.proxy_server import user_api_key_cache
-
-        if self.publish_registry_change:
-            try:
-                await publish_config_change_for_object_type(AgentsRepository.table_name)
-            except Exception as exc:  # noqa: BLE001  # best-effort post-commit effect
-                verbose_proxy_logger.warning("Post-commit agent config sync failed: %s", exc)
-        if self.access_group_ids:
-            try:
-                await invalidate_access_group_caches(self.access_group_ids)
-            except Exception as exc:  # noqa: BLE001  # best-effort post-commit effect
-                verbose_proxy_logger.warning("Post-commit access group cache eviction failed: %s", exc)
-        try:
-            await evict_cached_bindings(user_api_key_cache, self.binding_keys)
-        except Exception as exc:  # noqa: BLE001  # best-effort post-commit effect
-            verbose_proxy_logger.warning("Post-commit agent binding eviction failed: %s", exc)
-        if team_cache_keys:
-            try:
-                await evict_and_broadcast(team_cache_keys, user_api_key_cache)
-            except Exception as exc:  # noqa: BLE001  # best-effort post-commit effect
-                verbose_proxy_logger.warning("Post-commit team cache eviction failed: %s", exc)
-
-
 _DELETE_AGENT_TOKENS_SQL: Final = (
     'WITH locked AS (SELECT "token" FROM "LiteLLM_VerificationToken" WHERE "agent_id" = $1 '
     'ORDER BY "token" COLLATE "C" FOR UPDATE) '
@@ -293,7 +262,7 @@ _DELETE_AGENT_TOKENS_SQL: Final = (
 )
 
 
-def _binding_keys(*identities: _BoundIdentity | None) -> tuple[tuple[str, str, str], ...]:
+def _binding_keys(*identities: _BoundIdentity | None) -> BindingKeys:
     from itertools import chain
 
     return tuple(chain.from_iterable(_binding_cache_keys(identity) for identity in identities if identity is not None))
@@ -556,11 +525,52 @@ class AgentRegistry:
     def register_agent(self, agent_config: AgentResponse):
         self.agent_list.append(agent_config)
 
+    def detach_access_group(self, agent_ids: Sequence[str], access_group_id: str) -> None:
+        if not agent_ids:
+            return
+        affected: Final = frozenset(agent_ids)
+        for index, agent in enumerate(self.agent_list):
+            if agent.agent_id in affected:
+                remaining = tuple(group for group in (agent.access_group_ids or ()) if group != access_group_id)
+                self.agent_list[index] = agent.model_copy(update={"access_group_ids": remaining})
+
+    async def apply_committed_agent(
+        self, prisma_client: PrismaClient, agent_id: str, committed: AgentResponse | None
+    ) -> None:
+        # Commit acknowledgements can arrive out of order, including after a delete, so the newest row wins.
+        async with AGENT_RECONCILE_LOCK:
+            row: Final = await self._newest_agent(prisma_client, agent_id, committed)
+            if row is None:
+                self._evict_db_agent(agent_id)
+            else:
+                self.register_agent_from_db(row)
+
+    @staticmethod
+    async def _newest_agent(
+        prisma_client: PrismaClient, agent_id: str, committed: AgentResponse | None
+    ) -> Mapping[str, object] | None:
+        try:
+            row: Final = await AgentsRepository(prisma_client, use_writer=True).table.find_unique(
+                where={"agent_id": agent_id}, include={"object_permission": True, "identity": True}
+            )
+        except Exception as exc:  # noqa: BLE001  # what this worker just saved still beats what it served before
+            verbose_proxy_logger.warning("Agent reload after a save failed: %s", type(exc).__name__)
+            return None if committed is None else committed.model_dump()
+        return None if row is None else row.model_dump()
+
     def deregister_agent(self, agent_name: str):
         self.agent_list = [agent for agent in self.agent_list if agent.agent_name != agent_name]
         self.db_agent_names = self.db_agent_names.difference((agent_name,))
 
+    def _evict_db_agent(self, agent_id: str) -> None:
+        for agent in self.agent_list:
+            if agent.agent_id == agent_id and agent.agent_name in self.db_agent_names:
+                self.deregister_agent(agent.agent_name)
+
     def register_agent_from_db(self, db_agent: Mapping[str, object]) -> bool:
+        agent_id: Final = db_agent.get("agent_id")
+        if isinstance(agent_id, str):
+            self._evict_db_agent(agent_id)
         name: Final = db_agent.get("agent_name")
         if isinstance(name, str):
             self.deregister_agent(agent_name=name)
@@ -726,21 +736,19 @@ class AgentRegistry:
         agent_id: str | None = None,
     ) -> AgentResponse:
         async with prisma_client.db.tx() as tx:
-            written, effects = await self.add_agent_in_transaction(agent, tx, created_by, agent_id)
-        await effects.run_after_commit()
+            written, bindings = await self.add_agent_in_transaction(
+                agent, tx, created_by, agent_id or str(uuid.uuid4())
+            )
+        await Saved(written.agent_id, written, bindings).publish(prisma_client, self)
         return written
 
     async def add_agent_in_transaction(
-        self, agent: AgentConfig, tx: "PrismaTransaction", created_by: str, agent_id: str | None = None
-    ) -> tuple[AgentResponse, AgentWriteEffects]:
-        """
-        Add an agent to the database.
-
-        If ``agent_id`` is provided, it is used as the primary key for the new
-        row (otherwise the DB generates a UUID). Callers pass an explicit ID
-        when the agent_card_params must reference the agent's own URL before
-        the row exists, e.g. the A2A merge in ``create_agent``.
-        """
+        self,
+        agent: AgentConfig,
+        tx: "PrismaTransaction",
+        created_by: str,
+        agent_id: str,
+    ) -> tuple[AgentResponse, BindingKeys]:
         try:
             agent_name: Final = agent.get("agent_name")
 
@@ -770,6 +778,7 @@ class AgentRegistry:
             access_group_ids_val: Final = agent.get("access_group_ids")
 
             create_data: Final[dict[str, object]] = {
+                "agent_id": agent_id,
                 "agent_name": agent_name,
                 "litellm_params": litellm_params,
                 "agent_card_params": agent_card_params,
@@ -779,8 +788,6 @@ class AgentRegistry:
                 "created_at": datetime.now(timezone.utc),
                 "updated_at": datetime.now(timezone.utc),
             }
-            if agent_id is not None:
-                create_data["agent_id"] = agent_id
             if static_headers_val is not None:
                 create_data["static_headers"] = static_headers_val
             if extra_headers_val is not None:
@@ -814,27 +821,27 @@ class AgentRegistry:
             raise
         else:
             written: Final = AgentResponse.model_validate(created_agent.model_dump())
-            return written, AgentWriteEffects(_binding_keys(written.identity))
+            return written, _binding_keys(written.identity)
 
     async def delete_agent_from_db(self, agent_id: str, prisma_client: PrismaClient) -> Mapping[str, object]:
         async with prisma_client.db.tx() as tx:
-            deleted, effects = await self.delete_agent_in_transaction(agent_id, tx)
-        await effects.run_after_commit()
+            groups: Final = await drop_agent_from_access_groups(
+                tx,  # pyright: ignore[reportArgumentType]  # untyped Prisma client behind the pin
+                agent_id,
+            )
+            deleted, bindings = await self.delete_agent_in_transaction(agent_id, tx)
+        await Saved(agent_id, deleted, bindings, groups).publish(prisma_client, self)
         return deleted
 
     async def delete_agent_in_transaction(
         self, agent_id: str, tx: "PrismaTransaction"
-    ) -> tuple[Mapping[str, object], AgentWriteEffects]:
+    ) -> tuple[Mapping[str, object], BindingKeys]:
         from prisma.types import LiteLLM_AgentsTableWhereUniqueInput
 
         where: Final[LiteLLM_AgentsTableWhereUniqueInput] = {"agent_id": agent_id}
         existing: Final = await tx.litellm_agentstable.find_unique(where=where, include={"identity": True})
         if existing is None:
             raise ValueError(f"Agent not found, passed agent_id={agent_id}")
-        touched_access_group_ids: Final = await drop_agent_from_access_groups(
-            tx,  # pyright: ignore[reportArgumentType]  # untyped Prisma client behind the pin
-            agent_id,
-        )
         if existing.identity_managed:
             await tx.execute_raw(_DELETE_AGENT_TOKENS_SQL, agent_id)
         deleted_agent: Final = await tx.litellm_agentstable.delete(where=where)
@@ -845,11 +852,7 @@ class AgentRegistry:
                 where={"original_agent_id": agent_id},
                 data={"create": {"original_agent_id": agent_id}, "update": {}},
             )
-        return deleted_agent.model_dump(), AgentWriteEffects(
-            _binding_keys(existing.identity),
-            False,
-            access_group_ids=touched_access_group_ids,
-        )
+        return deleted_agent.model_dump(), _binding_keys(existing.identity)
 
     async def patch_agent_in_db(
         self,
@@ -859,13 +862,13 @@ class AgentRegistry:
         updated_by: str,
     ) -> AgentResponse:
         async with prisma_client.db.tx() as tx:
-            written, effects = await self.patch_agent_in_transaction(agent_id, agent, tx, updated_by)
-        await effects.run_after_commit()
+            written, bindings = await self.patch_agent_in_transaction(agent_id, agent, tx, updated_by)
+        await Saved(agent_id, written, bindings).publish(prisma_client, self)
         return written
 
     async def patch_agent_in_transaction(
         self, agent_id: str, agent: PatchAgentRequest, tx: "PrismaTransaction", updated_by: str
-    ) -> tuple[AgentResponse, AgentWriteEffects]:
+    ) -> tuple[AgentResponse, BindingKeys]:
         database: Final = TransactionDatabase(tx)
         existing_record: Final = await tx.litellm_agentstable.find_unique(
             where={"agent_id": agent_id}, include={"identity": True}
@@ -932,7 +935,7 @@ class AgentRegistry:
             raise
         else:
             written: Final = AgentResponse.model_validate(patched_agent.model_dump())
-            return written, AgentWriteEffects(_binding_keys(previous.identity, written.identity))
+            return written, _binding_keys(previous.identity, written.identity)
 
     async def update_agent_in_db(
         self,
@@ -942,13 +945,13 @@ class AgentRegistry:
         updated_by: str,
     ) -> AgentResponse:
         async with prisma_client.db.tx() as tx:
-            written, effects = await self.update_agent_in_transaction(agent_id, agent, tx, updated_by)
-        await effects.run_after_commit()
+            written, bindings = await self.update_agent_in_transaction(agent_id, agent, tx, updated_by)
+        await Saved(agent_id, written, bindings).publish(prisma_client, self)
         return written
 
     async def update_agent_in_transaction(
         self, agent_id: str, agent: AgentConfig, tx: "PrismaTransaction", updated_by: str
-    ) -> tuple[AgentResponse, AgentWriteEffects]:
+    ) -> tuple[AgentResponse, BindingKeys]:
         if "agent_card_params" not in agent:
             return await self.patch_agent_in_transaction(
                 agent_id=agent_id,
@@ -1047,7 +1050,7 @@ class AgentRegistry:
             raise
         else:
             written: Final = AgentResponse.model_validate(updated_agent.model_dump())
-            return written, AgentWriteEffects(_binding_keys(previous.identity if previous else None, written.identity))
+            return written, _binding_keys(previous.identity if previous else None, written.identity)
 
     @staticmethod
     async def get_all_agents_from_db(

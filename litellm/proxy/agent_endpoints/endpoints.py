@@ -744,18 +744,6 @@ async def create_agent(
             agent_id=new_agent_id,
         )
 
-        agent_name: Final = result.agent_name
-        agent_id: Final = result.agent_id
-
-        # Also register in memory
-        try:
-            AGENT_REGISTRY.register_agent(agent_config=result)
-            verbose_proxy_logger.info("Successfully registered agent '%s' (ID: %s) in memory", agent_name, agent_id)
-        except Exception as reg_error:
-            verbose_proxy_logger.warning(
-                "Failed to register agent '%s' (ID: %s) in memory: %s", agent_name, agent_id, reg_error
-            )
-
         # The caller is a proxy admin (enforced above); litellm_params
         # secrets are still never echoed back in the response.
         return _redact_sensitive_agent_fields(
@@ -968,15 +956,6 @@ async def update_agent(
             updated_by=updated_by,
         )
 
-        # deregister in memory
-        AGENT_REGISTRY.deregister_agent(agent_name=existing_agent.get("agent_name"))
-        # register in memory
-        AGENT_REGISTRY.register_agent(agent_config=result)
-
-        verbose_proxy_logger.info(
-            "Successfully updated agent '%s' (ID: %s) in memory", existing_agent.get("agent_name"), agent_id
-        )
-
         return _redact_sensitive_agent_fields(
             (result,),
             is_admin=True,
@@ -1080,15 +1059,6 @@ async def patch_agent(
             updated_by=updated_by,
         )
 
-        # deregister in memory
-        AGENT_REGISTRY.deregister_agent(agent_name=existing_agent.get("agent_name"))
-        # register in memory
-        AGENT_REGISTRY.register_agent(agent_config=result)
-
-        verbose_proxy_logger.info(
-            "Successfully updated agent '%s' (ID: %s) in memory", existing_agent.get("agent_name"), agent_id
-        )
-
         return _redact_sensitive_agent_fields(
             (result,),
             is_admin=True,
@@ -1147,8 +1117,6 @@ async def delete_agent(
             raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found in DB.")
 
         await AGENT_REGISTRY.delete_agent_from_db(agent_id=agent_id, prisma_client=prisma_client)
-
-        AGENT_REGISTRY.deregister_agent(agent_name=existing_agent.get("agent_name"))
 
         return {"message": f"Agent {agent_id} deleted successfully"}
     except HTTPException:

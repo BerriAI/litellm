@@ -8,6 +8,7 @@ import psycopg
 import pytest
 
 from litellm.proxy.agent_endpoints.agent_commit import is_outage, transaction
+from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
 from litellm.proxy.agent_endpoints.change_refusal import Refused
 from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.prisma_clients import connected_proxy_prisma
@@ -86,3 +87,18 @@ async def test_a_full_connection_pool_is_an_outage_and_not_a_bug(
     assert isinstance(read_error, Exception)
     assert "connection pool" in str(read_error)
     assert is_outage(read_error)
+
+
+@pytest.mark.asyncio
+async def test_a_worker_serves_what_it_saved_even_when_it_cannot_read_it_back(
+    agent_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
+    registry: Final = AgentRegistry()
+    async with connected_proxy_prisma(agent_database) as client:
+        saved: Final = await registry.add_agent_to_db({"agent_name": "served", "rpm_limit": 1}, client, "alice")
+    # Leaving the block disconnected the client, so every read through it now fails.
+    await registry.apply_committed_agent(client, saved.agent_id, saved.model_copy(update={"rpm_limit": 2}))
+    assert [(agent.agent_id, agent.rpm_limit) for agent in registry.get_agent_list()] == [(saved.agent_id, 2)]
+    await registry.apply_committed_agent(client, saved.agent_id, None)
+    assert registry.get_agent_list() == ()
