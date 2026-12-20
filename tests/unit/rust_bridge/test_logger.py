@@ -12,7 +12,7 @@ from litellm._logging import (
     trace_id_var,
     verbose_logger,
 )
-from litellm._logging_facilities import show_database_records_as_proxy
+from litellm._logging_facilities import hold_to_proxy_filters
 from litellm.constants import MINIMUM_CUSTOM_KEY_LENGTH
 from litellm.litellm_core_utils.secret_redaction import (
     _python_redact_internal_details,
@@ -102,13 +102,13 @@ def test_native_database_lines_stay_on_the_sdk_logger_until_the_database_facilit
     with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"), caplog.at_level(logging.WARNING, logger="LiteLLM"):
         assert logger.context(database)[1] == (logging.WARNING,)
         logger.emit(database[0], logging.WARNING, "unset", "writer.rs", 1, "litellm_spend_log_writer", {}, ("", ""))
-        show_database_records_as_proxy(logging.getLogger(database[0]), shown=False)
+        hold_to_proxy_filters(logging.getLogger(database[0]), shown_as_proxy=False)
         try:
             with caplog.at_level(logging.DEBUG, logger=database[0]):
                 assert logger.context(database)[1] == (logging.DEBUG,)
                 logger.emit(database[0], logging.DEBUG, "set", "writer.rs", 2, "litellm_spend_log_writer", {}, ("", ""))
         finally:
-            show_database_records_as_proxy(logging.getLogger(database[0]), shown=True)
+            hold_to_proxy_filters(logging.getLogger(database[0]), shown_as_proxy=True)
 
     assert [(record.name, record.getMessage()) for record in caplog.records] == [
         ("LiteLLM", "unset"),
