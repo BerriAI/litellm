@@ -373,12 +373,12 @@ def _joined_notes(items: Sequence[object]) -> Mapping[object, str]:
     )
 
 
-def _is_sent_closing(scanned: str, released: str, closing: str) -> bool:
+def _is_sent_closing(scanned: str, released: str, held: str, closing: str) -> bool:
     return (
         closing[:1].isspace()
         and scanned.endswith(closing)
         and released.endswith(closing)
-        and scanned.count(closing) == released.count(closing)
+        and scanned.count(closing) <= released.count(closing) + held.count(closing)
     )
 
 
@@ -406,8 +406,10 @@ def _trailers_open_with_held_ending(released: str, held: str) -> Iterator[bool]:
     return (length > 0 for length in itertools.islice(matched, 1, None))
 
 
-def _breaks_before_sent_trailer(scanned: str, released: str, closing_at: int) -> bool:
-    return _is_sent_closing(scanned, released, released[closing_at:]) and scanned.startswith(released[:closing_at])
+def _breaks_before_sent_trailer(scanned: str, released: str, held: str, closing_at: int) -> bool:
+    return _is_sent_closing(scanned, released, held, released[closing_at:]) and scanned.startswith(
+        released[:closing_at]
+    )
 
 
 def _without_note_separator(note: str, held: str) -> str:
@@ -438,13 +440,12 @@ def _cuts_matching_held_whitespace(note: str, held: str) -> frozenset[int]:
 
 
 def _note_before_gap(scanned: str, released: str, held: str, gap: re.Match[str], cuts_kept_around: range) -> str | None:
-    tried: Final = range(max(gap.start(), cuts_kept_around.start), min(gap.end(), cuts_kept_around.stop))
-    first: Final = next((at for at in tried if _breaks_before_sent_trailer(scanned, released, at)), None)
-    if first is None:
+    first: Final = max(gap.start(), cuts_kept_around.start)
+    if first >= min(gap.end(), cuts_kept_around.stop):
         return None
     shifts: Final = _cuts_matching_held_whitespace(scanned[first : len(scanned) - len(released) + first], held)
     later_cuts: Final = sorted(first + shift for shift in shifts if 0 < shift < gap.end() - first)
-    cuts: Final = (first, *(cut for cut in later_cuts if _breaks_before_sent_trailer(scanned, released, cut)))
+    cuts: Final = (first, *(cut for cut in later_cuts if _breaks_before_sent_trailer(scanned, released, held, cut)))
     notes: Final = (_note_at_cut(scanned, released, held, cut) for cut in cuts)
     return min(notes, key=lambda note: _whitespace_unlike_held(note, held))
 
@@ -453,12 +454,17 @@ def _shared_prefix_length(left: str, right: str) -> int:
     return next((at for at, (one, other) in enumerate(zip(left, right)) if one != other), min(len(left), len(right)))
 
 
+def _sent_text_ends_with_note(released: str, held: str) -> bool:
+    held_words: Final = held.split()
+    return len(held_words) > 1 and released.split()[-len(held_words) :] == held_words
+
+
 def _note_before_kept_trailer(scanned: str, released: str, held: str) -> str | None:
     cuts_kept_around: Final = range(
         len(released) - _shared_prefix_length(scanned[::-1], released[::-1]),
         _shared_prefix_length(scanned, released) + 1,
     )
-    if not cuts_kept_around:
+    if not cuts_kept_around or _sent_text_ends_with_note(released, held):
         return None
     gaps: Final = itertools.takewhile(
         lambda gap: gap.end() > cuts_kept_around.start,
@@ -492,7 +498,7 @@ def _joiner_start(before_held: str, released: str) -> int:
 
 def _held_note_onward(scanned: str, released: str, held: str, held_at: int) -> str:
     after_held: Final = scanned[held_at + len(held) :]
-    sent_closing: Final = after_held if _is_sent_closing(scanned, released, after_held) else ""
+    sent_closing: Final = after_held if _is_sent_closing(scanned, released, held, after_held) else ""
     start: Final = _joiner_start(scanned[:held_at], released)
     return _without_note_separator(scanned[start : len(scanned) - len(sent_closing)], held)
 

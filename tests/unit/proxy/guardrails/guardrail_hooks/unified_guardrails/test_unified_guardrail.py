@@ -3641,6 +3641,56 @@ class TestStreamingScanDedup:
                 ("Fetching now.\r\n", None, "Still fetching.\r\n"),
                 "Fetching now.\r\n\n\nStill fetching.\r\n",
             ),
+            (
+                _ClosingLineGuardrail,
+                ("Still working.\n\n[AI-generated]", None, *("Still working.\n\n[AI-generated]",) * 2),
+                "\n\n".join(("Still working.\n\n[AI-generated]",) * 3),
+            ),
+            pytest.param(
+                _ClosingLineGuardrail,
+                (
+                    "Checking the weather now." + "\n" * 100_000,
+                    None,
+                    "Still grabbing some bread." + "\n" * 100_002 + "[AI-generated] done." + "\n" * 100_000,
+                ),
+                "Checking the weather now."
+                + "\n" * 100_002
+                + "[AI-generated]\n\nStill grabbing some bread."
+                + "\n" * 100_002
+                + "[AI-generated] done."
+                + "\n" * 100_000,
+                marks=pytest.mark.timeout(10),
+            ),
+            (
+                _IndentedDisclaimerGuardrail,
+                ("Fetching now.", None, "[AI-generated]"),
+                "Fetching now.\n\n    -- [AI-generated]",
+            ),
+            (
+                _FirstRepeatSofteningGuardrail,
+                ("Fetching\n\nnow.", None, "Still\n\nnow.", "Still\n\nnow."),
+                "Fetching\n\nnow.\n\nStill\n\nnow.\n\nStill\n\nnow.",
+            ),
+            (
+                _IndentedDisclaimerGuardrail,
+                ("Fetching now.", None, "Working.\n\n[AI-generated]"),
+                "Fetching now.\n\n    -- [AI-generated]\n\nWorking.\n\n",
+            ),
+            (
+                _ClosingLineGuardrail,
+                ("Checking the weather.", None, "Still checking.\n\n[AI-generated] done. [AI-generated]"),
+                "Checking the weather.\n\n[AI-generated]\n\nStill checking.\n\n[AI-generated] done. [AI-generated]",
+            ),
+            (
+                _ClosingLineGuardrail,
+                ("Fetching now.", None, "Still BLOCKME.\n\n[AI-generated] done."),
+                "Fetching now.\n\n[AI-generated]\n\nStill [masked].\n\n[AI-generated] done.",
+            ),
+            (
+                _ClosingLineGuardrail,
+                ("Checking the weather.", None, "\n[AI-generated] Still checking."),
+                "Checking the weather.\n\n[AI-generated]\n\n\n[AI-generated] Still checking.",
+            ),
         ],
         ids=[
             "note-before-the-answer",
@@ -3708,6 +3758,14 @@ class TestStreamingScanDedup:
             "repeated-words-each-note-ends-with-kept-without-stalling-when-notes-end-in-the-closing-text",
             "note-repeated-after-one-it-ends-with-when-each-scan-tags-the-notes-again",
             "crlf-each-note-ends-with-kept-when-each-scan-joins-the-notes-again",
+            "repeated-note-ending-in-the-closing-text-sent-whole-each-time-the-guardrail-drops-it",
+            "long-line-break-run-before-the-closing-text-in-a-later-note-kept-without-stalling-or-resending-it",
+            "note-that-is-only-the-closing-text-not-sent-again-when-the-guardrail-drops-it",
+            "two-paragraph-note-repeated-after-the-guardrail-changes-a-sent-note-sent-as-written",
+            "note-ending-in-the-closing-text-sent-without-it-when-the-guardrail-moves-the-closing-after-it",
+            "note-ending-like-the-closing-that-holds-the-closing-text-once-more-sent-without-a-second-closing",
+            "masked-note-holding-the-closing-text-sent-without-a-second-closing",
+            "note-opening-on-a-new-line-with-the-closing-text-sent-without-a-second-closing",
         ],
     )
     async def test_chat_note_a_guardrail_rewrites_reaches_the_client_rewritten_while_the_answer_is_the_newest_text(
