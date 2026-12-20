@@ -32,6 +32,9 @@ export interface GuardrailInformation {
   guardrail_cost?: number;
   guardrail_cost_in_spend?: boolean;
   guardrail_provider?: string;
+  risk_score?: number;
+  patterns_checked?: number;
+  confidence_score?: number;
 }
 
 // ===== Builders =====

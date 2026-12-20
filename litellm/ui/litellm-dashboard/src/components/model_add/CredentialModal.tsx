@@ -56,7 +56,7 @@ const AUTH_METHOD_SELECT_ID = "credential_auth_method";
 const API_KEY_FIELDS: readonly string[] = ["api_key"];
 const NO_HIDDEN_FIELDS: readonly string[] = [];
 
-const authMethodItems: { value: AuthMethod; labelKey: ParseKeys }[] = [
+const defaultAuthMethods: { value: AuthMethod; labelKey: ParseKeys }[] = [
   { value: "api_key", labelKey: "modelAdd.credentialModal.authMethods.apiKey" },
   { value: "federation", labelKey: "modelAdd.credentialModal.authMethods.federation" },
 ];
@@ -115,6 +115,13 @@ function CredentialModalForm({
   const [selectedProvider, setSelectedProvider] = useState<string | null>(
     (existingCredential?.credential_info.custom_llm_provider as Providers) ?? initialProvider ?? Providers.OpenAI,
   );
+  const authMethodItems: { value: AuthMethod; labelKey: ParseKeys }[] =
+    federatedProviderOf(selectedProvider) === "anthropic"
+      ? [
+          ...defaultAuthMethods,
+          { value: "claude_subscription", labelKey: "addModel.providerAuthTypes.claudeSubscription.label" },
+        ]
+      : defaultAuthMethods;
   const storedProvider = existingCredential?.credential_info.custom_llm_provider ?? null;
   const storedValues: Record<string, unknown> = existingCredential?.credential_values ?? {};
   const storedAuthMethod = inferAuthMethod(storedValues);
@@ -122,8 +129,10 @@ function CredentialModalForm({
     ? inferIdentitySource(storedValues)
     : DEFAULT_IDENTITY_SOURCE;
   const storedSelection = selectionFor(federatedProviderOf(storedProvider), storedAuthMethod, storedIdentitySource);
-  const [authMethod, setAuthMethod] = useState<AuthMethod>(
-    existingCredential ? storedAuthMethod : initialAuthMethod ?? "api_key",
+  const [authMethod, setAuthMethod] = useState<AuthMethod>(() =>
+    existingCredential
+      ? storedAuthMethod
+      : initialAuthMethod ?? (initialAuthTypeId === "claude_subscription" ? "claude_subscription" : "api_key"),
   );
   const [identitySource, setIdentitySource] = useState<IdentitySourceId>(storedIdentitySource);
   const selection = selectionFor(federatedProviderOf(selectedProvider), authMethod, identitySource);
@@ -145,6 +154,9 @@ function CredentialModalForm({
 
   const changeAuthMethod = (method: AuthMethod) => {
     form.clearErrors(Object.keys(providerFieldValidators(selection)));
+    if (method !== authMethod && (method === "claude_subscription" || authMethod === "claude_subscription")) {
+      form.setValue("api_key", "");
+    }
     setAuthMethod(method);
   };
 
@@ -299,6 +311,7 @@ function CredentialModalForm({
                 selectedProvider={selectedProvider}
                 hiddenFieldKeys={selection.authMethod === "federation" ? API_KEY_FIELDS : NO_HIDDEN_FIELDS}
                 initialAuthTypeId={initialAuthTypeId}
+                subscription={selection.authMethod === "claude_subscription"}
                 fieldValidators={providerFieldValidators(selection)}
               />
 

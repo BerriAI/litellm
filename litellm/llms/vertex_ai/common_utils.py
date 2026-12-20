@@ -596,6 +596,13 @@ def get_vertex_ai_fine_tuned_endpoint_id(model: str) -> str | None:
     return candidate if candidate.isdigit() else None
 
 
+_CONTAINING_MULTI_REGIONS: Final = (("us-", "us"), ("europe-", "eu"))
+
+
+def containing_multi_region(location: str) -> str:
+    return next((region for prefix, region in _CONTAINING_MULTI_REGIONS if location.startswith(prefix)), location)
+
+
 def validate_vertex_location(vertex_location: str | None) -> str:
     """
     Validate a Vertex AI location before interpolating it into a request host or
