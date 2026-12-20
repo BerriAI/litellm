@@ -458,12 +458,11 @@ def _spend_logs_metadata_with_key_and_team_defaults(
     user_api_key_dict: UserAPIKeyAuth, request_values: object
 ) -> object:
     """Team values are the defaults, the key's values replace them, and the request's own values win."""
-    caller: Final = _METADATA_ADAPTER.validate_python(
-        user_api_key_dict.model_dump(include={"metadata", "team_metadata"})
-    )
+    team_metadata: Final[object] = getattr(user_api_key_dict, "team_metadata", None)
+    key_metadata: Final[object] = getattr(user_api_key_dict, "metadata", None)
     defaults: Final = {
-        **_json_object(_json_object(caller.get("team_metadata")).get("spend_logs_metadata")),
-        **_json_object(_json_object(caller.get("metadata")).get("spend_logs_metadata")),
+        **_json_object(_json_object(team_metadata).get("spend_logs_metadata")),
+        **_json_object(_json_object(key_metadata).get("spend_logs_metadata")),
     }
     return {**defaults, **_json_object(request_values)} or request_values
 
