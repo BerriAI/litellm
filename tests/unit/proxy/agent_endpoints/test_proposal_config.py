@@ -139,6 +139,11 @@ def test_a_mistake_in_a_new_agent_is_named(change: dict[str, object], refusal: t
     ("name", "bad"),
     [
         ("model", 3),
+        ("aws_region_name", "evil.example.org/"),
+        ("vertex_location", "x#"),
+        ("vertex_project", "a@b"),
+        ("tenant_id", "a\\b"),
+        ("api_version", "1?x="),
         ("timeout", "5"),
         ("timeout", -1),
         ("timeout", True),

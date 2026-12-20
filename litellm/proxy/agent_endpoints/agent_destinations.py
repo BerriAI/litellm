@@ -150,20 +150,32 @@ def _moved(live: AgentSnapshot | None, candidate: AgentSnapshot) -> Mapping[str,
     return MappingProxyType({field: url for field, url in destinations(candidate).items() if url != old.get(field)})
 
 
+def _signed_in(agent: AgentSnapshot | None) -> Mapping[str, str]:
+    """The destinations that get credentials. AgentCore ignores the card's, and takes its own from the model."""
+    params: Final = (agent.litellm_params if agent else None) or {}
+    if not is_bedrock_agentcore(params.get("custom_llm_provider"), params.get("model")):
+        return destinations(agent)
+    return {field: url for field, url in destinations(agent).items() if field != "agent_card_params.url"}
+
+
+def _filled(value: FrozenJsonValue) -> bool:
+    """Whether a provider would use this credential. Some fall back to the proxy's own when it is blank."""
+    return isinstance(value, str) and bool(value.strip())
+
+
 def check_destinations(live: AgentSnapshot | None, candidate: AgentSnapshot) -> Refused | None:
     """Refuse a new address the proxy must not call, or one that would receive credentials meant for another."""
     if _leaves_aws(_model(candidate)) and _model(candidate) != _model(live):
         return Refused("invalid_field", "Destination not allowed.", "litellm_params.model")
-    old, new = destinations(live), destinations(candidate)
-    moved: Final = _moved(live, candidate)
-    blocked: Final = next((field for field, url in moved.items() if not _is_allowed(url)), None)
+    blocked: Final = next((field for field, url in _moved(live, candidate).items() if not _is_allowed(url)), None)
     if blocked is not None:
         return Refused("invalid_field", "Destination not allowed.", blocked)
     if live is None or not _sent_credentials(live) & _sent_credentials(candidate):
         return None
+    old, new = _signed_in(live), _signed_in(candidate)
     known: Final = frozenset(map(_origin, old.values()))
-    for field, url in moved.items():
-        if _origin(url) not in ((_origin(old[field]),) if field in old else known):
+    for field, url in new.items():
+        if url != old.get(field) and _origin(url) not in ((_origin(old[field]),) if field in old else known):
             return Refused("invalid_field", "Replace inherited credentials before changing origin.", field)
     remaining: Final = frozenset(map(_origin, new.values()))
     redirected: Final = any(remaining != frozenset((_origin(url),)) for field, url in old.items() if field not in new)
@@ -178,23 +190,21 @@ def _receives_proxy_key(agent: AgentSnapshot | None) -> frozenset[tuple[FrozenJs
     provider: Final = params.get("custom_llm_provider")
     if not provider or provider in _PROVIDERS_WITHOUT_KEYS:
         return frozenset()
-    if params.get("api_key") and provider in _PROVIDERS_USING_THE_AGENTS_KEY:
+    if _filled(params.get("api_key")) and provider in _PROVIDERS_USING_THE_AGENTS_KEY:
         return frozenset()
     nested: Final = params.get("databricks_oauth")
     oauth: Final = nested if isinstance(nested, Mapping) else params
     # The plain databricks provider ignores an agent's own client and signs in with the proxy's.
-    if provider == DATABRICKS_AGENT_PROVIDER and oauth.get("client_id") and oauth.get("client_secret"):
+    if provider == DATABRICKS_AGENT_PROVIDER and _filled(oauth.get("client_id")) and _filled(oauth.get("client_secret")):
         return frozenset()
-    # AgentCore takes its address from the model unless the parameters name one.
-    unused: Final = "agent_card_params.url" if is_bedrock_agentcore(provider, params.get("model")) else None
-    return frozenset((provider, _origin(url)) for field, url in destinations(agent).items() if field != unused)
+    return frozenset((provider, _origin(url)) for url in _signed_in(agent).values())
 
 
 def check_own_key(live: AgentSnapshot | None, candidate: AgentSnapshot) -> Refused | None:
     """Refuse a proposal that would send the proxy's own provider credentials somewhere new."""
     if _receives_proxy_key(candidate) <= _receives_proxy_key(live):
         return None
-    if (candidate.litellm_params or {}).get("api_key"):
+    if _filled((candidate.litellm_params or {}).get("api_key")):
         field: Final = "litellm_params.custom_llm_provider"
         return Refused("invalid_field", "Only an admin can set the address for this provider.", field)
     return Refused("invalid_field", "Add the API key for this address.", "litellm_params.api_key")

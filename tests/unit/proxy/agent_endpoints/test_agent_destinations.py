@@ -148,6 +148,29 @@ def test_the_proxys_own_provider_key_goes_only_where_it_already_went() -> None:
         assert refusal == Refused("invalid_field", "Add the API key for this address.", "litellm_params.api_key")
 
 
+@pytest.mark.parametrize("blank", ["", " ", "\t"])
+def test_a_blank_credential_does_not_replace_the_proxys_own(blank: str) -> None:
+    url: Final = "https://b.example.com"
+    keyed: Final = agent(litellm_params={"custom_llm_provider": "anthropic", "api_base": url, "api_key": blank})
+    client: Final = {"client_id": "id", "client_secret": blank, "workspace_url": url}
+    signed: Final = agent(litellm_params={"custom_llm_provider": "databricks_agent", "databricks_oauth": client})
+    for candidate in (keyed, signed):
+        refusal = check_own_key(None, candidate)
+        assert (refusal and refusal.message) == "Add the API key for this address."
+
+
+def test_an_agentcore_key_does_not_follow_the_card_to_another_provider() -> None:
+    def served_by(model: str, url: str) -> AgentSnapshot:
+        params: Final = {"custom_llm_provider": "bedrock", "api_key": "stored", "model": model}
+        return agent(agent_card_params=card(url), litellm_params=params)
+
+    runtime: Final = "bedrock/agentcore/arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/r"
+    live: Final = served_by(runtime, "https://card.example.com")
+    moved: Final = check_destinations(live, served_by("bedrock/some-model", "https://card.example.com"))
+    assert (moved and moved.message) == "Replace inherited credentials before changing origin."
+    assert check_destinations(live, served_by(runtime, "https://new-card.example.com")) is None
+
+
 @pytest.mark.parametrize("provider", ["vertex_ai", "vertex_ai_beta", "gigachat", "watsonx", "a_provider_added_later"])
 def test_a_key_the_provider_may_ignore_does_not_open_a_new_address(provider: str) -> None:
     def served_by(url: str, **params: object) -> AgentSnapshot:

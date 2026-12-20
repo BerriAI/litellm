@@ -10,15 +10,17 @@ from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, FrozenJs
 from litellm.types.agents import AgentCard
 
 ParamKind: TypeAlias = Literal[
-    "text", "path", "url", "secret", "amount", "count", "flag", "names", "headers", "values", "oauth"
+    "text", "name", "path", "url", "secret", "amount", "count", "flag", "names", "headers", "values", "oauth"
 ]
 PARAMS: Final[Mapping[str, ParamKind]] = MappingProxyType(
     {
         **dict.fromkeys(
-            "model custom_llm_provider api_version client_id scope aws_region_name aws_role_name vertex_project "
-            "vertex_location instance_id wxo_agent_id username auth_mode thread_id tenant_id "
+            "model client_id scope aws_role_name instance_id wxo_agent_id username auth_mode thread_id "
             "a2a_protocol_version".split(),
             "text",
+        ),
+        **dict.fromkeys(
+            "custom_llm_provider api_version aws_region_name vertex_project vertex_location tenant_id".split(), "name"
         ),
         "agent_card_path": "path",
         **dict.fromkeys("api_base base_url workspace_url cp4d_host".split(), "url"),

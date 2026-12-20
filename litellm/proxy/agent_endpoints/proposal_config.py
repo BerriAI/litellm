@@ -47,6 +47,8 @@ _INTERFACES: Final = TypeAdapter(list[dict[str, object]])
 _HEADERS: Final = TypeAdapter(dict[str, StrictStr | None])
 _NAMES: Final = TypeAdapter(list[_Name])
 _TEXT: Final[_Kind] = TypeAdapter(str)
+# Providers put these into a host name, where a separator would name another host.
+_ADDRESS_PART: Final[_Kind] = TypeAdapter(Annotated[str, StringConstraints(pattern=r"^[^/\\?#@\s]*$")])
 _NAME: Final[TypeAdapter[str]] = TypeAdapter(_Name)
 _AMOUNT: Final[TypeAdapter[float]] = TypeAdapter(Annotated[float, Field(ge=0, allow_inf_nan=False)])
 _COUNT: Final[TypeAdapter[int]] = TypeAdapter(Annotated[int, Field(ge=0)])
@@ -54,6 +56,7 @@ _FLAG: Final[_Kind] = TypeAdapter(bool)
 _KINDS: Final[Mapping[ParamKind, _Kind]] = MappingProxyType(
     {
         "text": _TEXT,
+        "name": _ADDRESS_PART,
         "path": _TEXT,
         "url": _TEXT,
         "secret": _TEXT,
