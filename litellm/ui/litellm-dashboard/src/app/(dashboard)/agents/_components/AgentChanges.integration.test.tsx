@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Team } from "@/components/key_team_helpers/key_list";
@@ -243,6 +243,32 @@ describe("agent change requests", () => {
     await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", `${root}/p/withdraw`, null));
     expect(await screen.findByRole("heading", { name: /Withdrawn/ })).toBeInTheDocument();
     expect(onDeployed).not.toHaveBeenCalled();
+  });
+
+  it("proposes a new agent for the chosen team", async () => {
+    const user = userEvent.setup();
+    asMember();
+    renderWithProviders(ui);
+    await user.click(await screen.findByRole("button", { name: "Propose a change" }));
+    fireEvent.change(await screen.findByLabelText("Agent name"), { target: { value: "Billing" } });
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "gpt-5" } });
+    expect(screen.getByRole("button", { name: "Submit for review" })).toBeDisabled();
+    await user.selectOptions(screen.getByRole("combobox", { name: "Team" }), "t");
+    await user.click(screen.getByRole("button", { name: "Submit for review" }));
+    const change = { agent_name: "Billing", litellm_params: { model: "gpt-5" } };
+    const sent = { resource_type: "agent", team_id: "t", change };
+    await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", root, sent));
+  });
+
+  it("keeps the member's draft when their teams fail to refresh", async () => {
+    const user = userEvent.setup();
+    asMember();
+    renderWithProviders(ui, { searchParams: { changes: "propose" } });
+    await user.selectOptions(await screen.findByRole("combobox", { name: "Team" }), "t");
+    fireEvent.change(screen.getByLabelText("Agent name"), { target: { value: "my draft" } });
+    server.teams = null;
+    await act(() => testQueryClient.refetchQueries());
+    expect(screen.getByLabelText("Agent name")).toHaveValue("my draft");
   });
 
   it("distinguishes failure from empty, then follows the cursor without losing the filter", async () => {

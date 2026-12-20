@@ -63,12 +63,15 @@ export function useChangeDetail(id: string) {
 }
 
 export type Action =
+  | { type: "propose"; body: Proposal }
   | { type: "withdraw"; id: string }
   | { type: "decide"; id: string; deploy: boolean; note: string }
   | { type: "restore"; agentId: string; source: number; expected: number };
 
 function submit(action: Action) {
   switch (action.type) {
+    case "propose":
+      return client.POST("/v1/change_requests", { body: action.body });
     case "withdraw":
       return client.POST("/v1/change_requests/{id}/withdraw", { params: { path: { id: action.id } } });
     case "decide":

@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { History, Inbox } from "lucide-react";
+import { History, Inbox, Plus } from "lucide-react";
 import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -11,23 +11,24 @@ import { toast } from "@/lib/toast";
 import { isProxyAdminRole } from "@/utils/roles";
 import { ChangeFilters, states } from "./ChangeFilters";
 import { ChangeList } from "./ChangeList";
+import { ChangeProposal } from "./ChangeProposal";
 import { ChangeReview } from "./ChangeReview";
 import type { ChangeDetail } from "./changeRequests";
 
 const params = {
-  changes: parseAsStringLiteral(["queue", "history"] as const),
+  changes: parseAsStringLiteral(["queue", "history", "propose"] as const),
   changeId: parseAsString,
   historyAgent: parseAsString,
   changeStatus: parseAsStringLiteral(states),
 };
 
-type Props = { admin: boolean; onDeployed: (agentId: string) => void };
+type Props = { userId: string; admin: boolean; onDeployed: (agentId: string) => void };
 
 export default function AgentChanges({ onDeployed }: Pick<Props, "onDeployed">) {
   const { userId, userRole, isViewOnly } = useAuthorized();
   const settings = useUISettings({ selectedDataplane: true, staleTime: 0 });
   if (!settings.data?.enable_change_requests || isViewOnly || !userId) return null;
-  return <Changes admin={isProxyAdminRole(userRole ?? "")} onDeployed={onDeployed} />;
+  return <Changes userId={userId} admin={isProxyAdminRole(userRole ?? "")} onDeployed={onDeployed} />;
 }
 
 function Changes(props: Props) {
@@ -39,9 +40,10 @@ function Changes(props: Props) {
   const title = props.admin ? t("queue") : t("mine");
   const history = props.admin && changes === "history";
   const status = changeStatus ?? (props.admin ? "proposed" : undefined);
-  const open = changes === "queue" || history;
+  const open = changes === "queue" || changes === "propose" || history;
   const headings = {
     history: [t("history"), t("historyHint")],
+    propose: [t("propose"), t("submitHint")],
     queue: [title, t("queueHint")],
   };
   const [heading, hint] = headings[changes ?? "queue"];
@@ -50,7 +52,7 @@ function Changes(props: Props) {
     void queryClient.invalidateQueries({ queryKey: ["agentChange"] });
     void queryClient.invalidateQueries({ queryKey: ["agentChangeTargets"] });
   };
-  function start(button: HTMLButtonElement, view: "queue" | "history") {
+  function start(button: HTMLButtonElement, view: "queue" | "history" | "propose") {
     trigger.current = button;
     const selection = { changes: view, changeId: null, changeStatus: null, historyAgent: null };
     void update(selection);
@@ -75,13 +77,17 @@ function Changes(props: Props) {
         <Inbox />
         {title}
       </Button>
+      <Button variant="outline" onClick={(e) => start(e.currentTarget, "propose")}>
+        <Plus />
+        {t("propose")}
+      </Button>
       {props.admin && (
         <Button variant="outline" onClick={(e) => start(e.currentTarget, "history")}>
           <History />
           {t("history")}
         </Button>
       )}
-      <Dialog open={open} onOpenChange={close}>
+      <Dialog open={open} onOpenChange={close} disablePointerDismissal={changes === "propose"}>
         <DialogContent
           className="max-h-[90dvh] grid-cols-1 overflow-auto p-4 sm:max-w-2xl sm:p-6"
           finalFocus={trigger}
@@ -92,43 +98,49 @@ function Changes(props: Props) {
             <DialogDescription>{hint}</DialogDescription>
           </DialogHeader>
           <fieldset className="grid min-w-0 grid-cols-1 gap-4" disabled={busy}>
-            {changeId ? (
-              <Button variant="link" className="w-fit" onClick={() => void update({ changeId: null })}>
-                {t("back")}
-              </Button>
+            {changes === "propose" ? (
+              <ChangeProposal userId={props.userId} onBusy={setBusy} onSuccess={complete} />
             ) : (
-              <ChangeFilters
-                history={history}
-                historyAgent={historyAgent}
-                admin={props.admin}
-                status={status}
-                onChange={update}
-                onRefresh={refresh}
-              />
-            )}
-            {(!history || historyAgent) && (
-              <ChangeList
-                resourceId={history ? historyAgent ?? undefined : undefined}
-                status={history ? "deployed" : status}
-                onSelect={(id) => void update({ changeId: id })}
-                detail={
-                  changeId
-                    ? (head) => (
-                        <ChangeReview
-                          key={changeId}
-                          id={changeId}
-                          admin={props.admin}
-                          historyHead={history ? head : undefined}
-                          historyAgent={history ? historyAgent : null}
-                          onBusy={setBusy}
-                          onSuccess={complete}
-                          onRefresh={refresh}
-                          onAgentChanged={props.onDeployed}
-                        />
-                      )
-                    : undefined
-                }
-              />
+              <>
+                {changeId ? (
+                  <Button variant="link" className="w-fit" onClick={() => void update({ changeId: null })}>
+                    {t("back")}
+                  </Button>
+                ) : (
+                  <ChangeFilters
+                    history={history}
+                    historyAgent={historyAgent}
+                    admin={props.admin}
+                    status={status}
+                    onChange={update}
+                    onRefresh={refresh}
+                  />
+                )}
+                {(!history || historyAgent) && (
+                  <ChangeList
+                    resourceId={history ? historyAgent ?? undefined : undefined}
+                    status={history ? "deployed" : status}
+                    onSelect={(id) => void update({ changeId: id })}
+                    detail={
+                      changeId
+                        ? (head) => (
+                            <ChangeReview
+                              key={changeId}
+                              id={changeId}
+                              admin={props.admin}
+                              historyHead={history ? head : undefined}
+                              historyAgent={history ? historyAgent : null}
+                              onBusy={setBusy}
+                              onSuccess={complete}
+                              onRefresh={refresh}
+                              onAgentChanged={props.onDeployed}
+                            />
+                          )
+                        : undefined
+                    }
+                  />
+                )}
+              </>
             )}
           </fieldset>
         </DialogContent>
