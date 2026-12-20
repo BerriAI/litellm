@@ -3,7 +3,7 @@ import type { MCPServer } from "@/components/mcp_tools/types";
 import type { EditServerPayload as Payload } from "./editServerPayload";
 import { groupOfField, groupOfInfo, type EditGroup } from "./mcpAccess";
 
-export type SavedEdit = { form: Payload; server: MCPServer; source: MCPServer };
+export type SavedEdit = { form: Payload; server: MCPServer; source: MCPServer; expected: MCPServer };
 export type EditServerChanges = Readonly<Record<string, unknown>> & { readonly server_id: string };
 
 // The server derives, checks or clears one of these because of the other.
@@ -32,10 +32,7 @@ const CLEARED_BY_TRANSPORT: readonly string[] = [
 ];
 
 /** A payload leaves out a flag its sign-in type does not use, so the stored flags come from the server itself. */
-export const withStoredFlags = (
-  payload: Payload,
-  stored: Pick<MCPServer, "delegate_auth_to_upstream" | "oauth_passthrough" | "dcr_bridge">,
-): Payload => ({
+export const withStoredFlags = (payload: Payload, stored: Partial<MCPServer>): Payload => ({
   ...payload,
   delegate_auth_to_upstream: Boolean(stored.delegate_auth_to_upstream),
   oauth_passthrough: Boolean(stored.oauth_passthrough),

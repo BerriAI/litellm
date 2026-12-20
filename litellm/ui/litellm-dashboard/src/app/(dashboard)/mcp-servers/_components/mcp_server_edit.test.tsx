@@ -1505,10 +1505,17 @@ describe("MCPServerEdit (OAuth token persistence on save)", () => {
     expect(mockSetToken).not.toHaveBeenCalled();
   });
 
-  it("does not store a staged token when the server response has a different upstream", async () => {
+  it.each([
+    { url: "https://moved.example.com/mcp" },
+    { issuer: "https://changed.example.com" },
+    { url: null },
+    { delegate_auth_to_upstream: true },
+    { token_url: "https://changed.example.com/token" },
+    { credentials: { scopes: ["changed"] } },
+  ])("does not store a staged token when the saved identity changes by %j", async (change) => {
     mockOauth.tokenResponse = { access_token: "obo-tok", expires_in: 3600, token_type: "Bearer" };
     const server = { ...interactiveOAuthServer, rpm: 10 };
-    const moved = { ...server, url: "https://moved.example.com/mcp", rpm: 7 };
+    const moved = { ...server, ...change, rpm: 7 };
     vi.mocked(networking.updateMCPServer).mockResolvedValueOnce(moved);
     const props = { accessToken: "access-token", userID: "user-1", onCancel: vi.fn(), onSuccess: vi.fn() };
     render(<MCPServerEdit {...props} mcpServer={server} availableAccessGroups={[]} />);
@@ -1604,6 +1611,8 @@ describe("MCPServerEdit (OAuth token persistence on save)", () => {
     rerender(editor(latest));
     fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
     await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(expect.stringContaining("write failed")));
+    const refetched = { ...latest, updated_at: "2026-01-01T00:00:01Z", rpm: 7 };
+    rerender(editor(refetched));
     fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
     await waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1));
     expect(networking.storeMCPOAuthUserCredential).toHaveBeenCalledTimes(2);

@@ -107,6 +107,13 @@ interface MCPServerEditProps {
 
 export const EDIT_OAUTH_UI_STATE_KEY = "litellm-mcp-oauth-edit-state";
 
+// The proxy returns scopes and resource, but redacts the OAuth client and secret.
+const identity = (row: MCPServer) => {
+  const { scopes, upstream_resource } = row.credentials ?? {};
+  const id = getOAuthAuthorizationIdentity({ ...mapMcpEditDefaults(row), credentials: { scopes, upstream_resource } });
+  return JSON.stringify([id, Boolean(row.delegate_auth_to_upstream)]);
+};
+
 const ServerEditForm: React.FC<MCPServerEditProps> = ({
   mcpServer: latest,
   editable = EVERY_GROUP,
@@ -769,9 +776,10 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
       const remote = changedKeys({ ...(retry?.source ?? mcpServer) }, { ...latest }).filter((k) => k !== "status");
       const refresh = { opened: retry?.form ?? mcpServer, latest: retry && !remote.length ? retry.server : latest };
       const payload = changesToSend(built.payload, retry?.form ?? before, editable, refresh);
-      const reauthorize = remote.some((key) => !["description", "rpm", "tool_name_to_description"].includes(key));
+      const reauthorize = identity(latest) !== identity(retry?.source ?? mcpServer);
       const conflict = t("mcpServers.serverEdit.toasts.conflict");
       if (payload === "conflict" || (oauthTokenResponse?.access_token && reauthorize)) return toast.error(conflict);
+      const expected = { ...(retry?.expected ?? mcpServer), ...payload };
 
       const updated = payload === null ? refresh.latest : await updateMCPServer(accessToken, payload);
 
@@ -787,7 +795,7 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
           delegate_auth_to_upstream: Boolean(values.delegate_auth_to_upstream ?? mcpServer.delegate_auth_to_upstream),
         });
         try {
-          if (updated?.url && updated.url !== (values.url ?? mcpServer.url)) throw new Error(conflict);
+          if (identity(updated) !== identity(expected)) throw new Error(conflict);
           if (oauthMode === "authorization_code") {
             const scope = oauthTokenResponse.scope;
             const oauthCredentialPayload = {
@@ -806,7 +814,7 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
             setToken(mcpServer.server_id, browserHeldToken, userID);
           }
         } catch (error: unknown) {
-          if (payload !== null) setRetry({ form: built.payload, server: updated, source: latest });
+          if (payload !== null) setRetry({ form: built.payload, server: updated, source: latest, expected });
           const message = error instanceof Error ? error.message : "";
           toast.fromError(
             message

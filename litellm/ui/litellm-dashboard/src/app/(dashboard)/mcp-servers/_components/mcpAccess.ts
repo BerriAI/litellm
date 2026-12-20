@@ -27,13 +27,9 @@ const FIELD_GROUP: ReadonlyMap<string, EditGroup> = new Map([
   ...GROUP_FIELDS.proxy_admin.map((field) => [field, "proxy_admin"] as const),
 ]);
 
-const INFO_GROUP: ReadonlyMap<string, EditGroup> = new Map([
-  ["server_name", "metadata"],
-  ["description", "metadata"],
-  ["logo_url", "metadata"],
-  ["mcp_server_cost_info", "proxy_admin"],
-]);
-
 export const groupOfField = (name: string): EditGroup => FIELD_GROUP.get(name.split(".")[0]) ?? "connection";
 
-export const groupOfInfo = (key: string): EditGroup => INFO_GROUP.get(key) ?? "connection";
+export const groupOfInfo = (key: string): EditGroup => {
+  if (key === "mcp_server_cost_info") return "proxy_admin";
+  return ["server_name", "description", "logo_url"].includes(key) ? "metadata" : "connection";
+};
