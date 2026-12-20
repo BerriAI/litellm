@@ -883,6 +883,36 @@ def _pin_rate_limit_minute(router: Router) -> None:
 
 
 @pytest.mark.asyncio
+async def test_router_retries_on_a_healthy_sibling_when_the_preferred_deployment_exhausts_rpm() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "weighted",
+                "litellm_params": {
+                    "model": "openai/gpt-4",
+                    "api_key": "<API_KEY>",
+                    "rpm": rpm,
+                    "weight": weight,
+                },
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id, rpm, weight in (("d1", 1, 1), ("d2", 10, 0))
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=2,
+    )
+    _pin_rate_limit_minute(router)
+    try:
+        for expected in ("d1", "d2"):
+            response: Final = await router.acompletion(
+                model="weighted", messages=[{"role": "user", "content": "hi"}], mock_response="ok"
+            )
+            assert response._hidden_params["model_id"] == expected
+    finally:
+        router.discard()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "limit,answer",
     [
