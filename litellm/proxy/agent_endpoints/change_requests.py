@@ -18,7 +18,7 @@ from pydantic import (
 from litellm.proxy.agent_endpoints import agent_history, proposal_config, team_grant
 from litellm.proxy.agent_endpoints.agent_commit import read_live, transaction
 from litellm.proxy.agent_endpoints.agent_destinations import check_resolution
-from litellm.proxy.agent_endpoints.agent_history import Version
+from litellm.proxy.agent_endpoints.agent_history import Revision, Version
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, same_configuration
 from litellm.proxy.agent_endpoints.change_refusal import Refused, explain, stale, storable
 from litellm.proxy.agent_endpoints.change_views import NOT_FOUND, Actor, AgentChangeDetail, detail
@@ -29,7 +29,9 @@ if TYPE_CHECKING:
     from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
     from litellm.proxy.db.prisma_client import PrismaTransaction
 
+_ALREADY_DECIDED: Final = Refused("already_decided", "This proposal has already been decided. Reload it.")
 _REVIEW_REQUIRED: Final = Refused("review_required", "The reviewed configuration is no longer valid. Review it again.")
+_WRONG_ACTOR: Final = Refused("wrong_actor", "Only the author can withdraw. A different full proxy admin must review.")
 
 Text: TypeAlias = Annotated[StrictStr, AfterValidator(storable)]
 
@@ -152,3 +154,30 @@ async def propose(
         return await detail(tx, actor, revision)
 
     return await transaction(client, save)
+
+
+def _decidable(revision: Revision | None, actor: Actor, *, withdrawing: bool) -> Revision | Refused:
+    if revision is None or not revision.is_proposal:
+        return NOT_FOUND
+    own: Final = revision.created_by == actor.user_id
+    if not (own if withdrawing else actor.admin and not own):
+        return _WRONG_ACTOR
+    return revision if revision.status == "proposed" else _ALREADY_DECIDED
+
+
+async def _close(
+    client: PrismaClient, actor: Actor, proposal_id: str, status: Literal["rejected", "withdrawn"], note: str | None
+) -> AgentChangeDetail | Refused:
+    async def save(tx: PrismaTransaction) -> AgentChangeDetail | Refused:
+        held: Final = await agent_history.hold(tx, proposal_id, author=actor.author_scope)
+        pending: Final = _decidable(held, actor, withdrawing=status == "withdrawn")
+        if isinstance(pending, Refused):
+            return pending
+        closed: Final = await agent_history.close(tx, proposal_id, status=status, actor=actor.user_id, note=note)
+        return _ALREADY_DECIDED if closed is None else await detail(tx, actor, closed)
+
+    return await transaction(client, save)
+
+
+async def withdraw(client: PrismaClient, actor: Actor, proposal_id: str) -> AgentChangeDetail | Refused:
+    return await _close(client, actor, proposal_id, "withdrawn", None)

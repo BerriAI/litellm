@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Annotated, Final, NoReturn, TypeAlias, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints import change_requests, change_views
@@ -25,6 +25,10 @@ _ROOT: Final = "/v1/change_requests"
 _FORBIDDEN: Final = Refused("forbidden", "You do not have permission to perform this action.")
 T = TypeVar("T")
 Body = TypeVar("Body", bound=BaseModel)
+
+
+class _Withdraw(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
 
 def _refuse(refusal: Refused) -> NoReturn:
@@ -73,15 +77,17 @@ Caller: TypeAlias = Annotated[_Caller, Depends(_caller)]
 def _schema(model: type[BaseModel]) -> dict[str, object]:  # mutable-ok: FastAPI takes only a dict
     return {
         "requestBody": {
-            "required": True,
+            "required": model is not _Withdraw,
             "content": {"application/json": {"schema": model.model_json_schema()}},
         }
     }
 
 
-def _invalid(error: ValidationError) -> Refused:
+def _invalid(error: ValidationError, model: type[BaseModel]) -> Refused:
     first: Final = error.errors(include_input=False)[0]
     name: Final = ".".join(map(str, first["loc"])) or "body"
+    if model is _Withdraw:
+        return Refused("invalid_body", "Send an empty body or an empty JSON object.", "body")
     explanation: Final = first["msg"] if first["type"] == EXPLAINED else None
     return Refused("invalid_field", explanation or "Check this field and try again.", name)
 
@@ -91,9 +97,9 @@ async def _body(request: Request, model: type[Body]) -> Body:
     if raw and is_form_content_type(request.headers.get("content-type", "")):
         _refuse(Refused("invalid_body", "Send a JSON object.", "body"))
     try:
-        return model.model_validate_json(raw, strict=True)
+        return model.model_validate_json(b"{}" if model is _Withdraw and not raw else raw, strict=True)
     except ValidationError as exc:
-        _refuse(_invalid(exc))
+        _refuse(_invalid(exc, model))
 
 
 @router.post(_ROOT, status_code=201, openapi_extra=_schema(Submit))
@@ -116,3 +122,9 @@ async def propose_agent_change(request: Request, caller: Caller) -> AgentChangeD
 @router.get(_ROOT + "/{id}")
 async def get_agent_change(id: str, caller: Caller) -> AgentChangeDetail:
     return _result(await transaction(caller.client, lambda tx: change_views.read(tx, caller.actor, id)))
+
+
+@router.post(_ROOT + "/{id}/withdraw", openapi_extra=_schema(_Withdraw))
+async def withdraw_agent_change(id: str, request: Request, caller: Caller) -> AgentChangeDetail:
+    await _body(request, _Withdraw)
+    return _result(await change_requests.withdraw(caller.client, caller.actor, id))
