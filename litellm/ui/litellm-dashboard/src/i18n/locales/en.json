@@ -21022,7 +21022,7 @@
         "unknownDate": "Unknown date"
       },
       "costs": {
-        "perSecondTooltip": "Cost per 1M tokens; /s is cost per second of output",
+        "perSecondTooltip": "Cost per 1M tokens; /s is cost per second of input or output",
         "tooltip": "Cost per 1M tokens",
         "input": "IN",
         "output": "OUT"
@@ -21807,6 +21807,7 @@
     "overridesCostMap": "Overrides the model cost map for {{fields}}",
     "inputPerMillion": "Input: ${{cost}}/1M tokens",
     "outputPerMillion": "Output: ${{cost}}/1M tokens",
+    "inputPerSecond": "Input: {{cost}}",
     "outputPerSecond": "Output: {{cost}}",
     "outputPerSecondTier": "Output ({{resolution}}): {{cost}}"
   },
