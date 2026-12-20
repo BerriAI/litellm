@@ -150,6 +150,24 @@ fn original_user_id<R: Rows>(
     user_id::original_user_id(&settings.user_id_affixes, written, user_id?)
 }
 
+async fn refuse_deactivated_original<H: AuthHost>(
+    host: &H,
+    original_user_id: Option<&str>,
+) -> Result<(), Error> {
+    let Some(original_user_id) = original_user_id else {
+        return Ok(());
+    };
+    if Error::absent_unless_declined(host.find_key_owner(original_user_id).await)?
+        .is_some_and(|row| row.deactivated)
+    {
+        return Err(JwtDenial::UserDeactivated {
+            user_id: Some(original_user_id.to_owned()),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// `JWTAuthManager.authorize_jwt` after `authenticate_jwt`: the caller and what it may call, then
 /// a proxy admin's or an autonomous agent's identity, or the team, organization and user behind
 /// anyone else, each check as soon as what it reads exists.
@@ -251,6 +269,8 @@ async fn admin<H: AuthHost>(
     if user.as_ref().is_some_and(|user| user.deactivated) {
         return Err(JwtDenial::UserDeactivated { user_id }.into());
     }
+    let original_user_id = original_user_id(&caller, claims, settings, user_id.as_deref());
+    refuse_deactivated_original(host, original_user_id.as_deref()).await?;
     let member_id = user
         .as_ref()
         .map(|user| user.user_id.as_str())
@@ -258,7 +278,6 @@ async fn admin<H: AuthHost>(
         .or(user_id.as_deref());
     let team = bind_team_member(host, team, member_id).await?;
     let org_id = claims::org_id(claims, settings);
-    let original_user_id = original_user_id(&caller, claims, settings, user_id.as_deref());
     Ok(JwtIdentity {
         claims: claims.0.clone(),
         is_proxy_admin: true,
@@ -341,6 +360,8 @@ async fn resolve_jwt_principal<H: AuthHost>(
     if user.as_ref().is_some_and(|user| user.deactivated) {
         return Err(JwtDenial::UserDeactivated { user_id }.into());
     }
+    let original_user_id = original_user_id(&caller, claims, settings, user_id.as_deref());
+    refuse_deactivated_original(host, original_user_id.as_deref()).await?;
     let end_user_id = claims::end_user_id(claims, settings);
     let end_user = match end_user_id.as_deref().filter(|text| !text.is_empty()) {
         Some(end_user_id) => Some(host.find_jwt_end_user(end_user_id).await?),
@@ -404,7 +425,6 @@ async fn resolve_jwt_principal<H: AuthHost>(
         }
         _ => grants,
     };
-    let original_user_id = original_user_id(&caller, claims, settings, user_id.as_deref());
     Ok(Principal {
         caller,
         user_id,
@@ -600,7 +620,7 @@ async fn register<H: AuthHost>(
 #[cfg(test)]
 mod tests {
     use litellm_config::RouteList;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use litellm_config::{
         Affix, JwtAuthSettings, JwtLitellmRoleMap, RoleMapping, ScopeMapping,
@@ -1424,7 +1444,38 @@ mod tests {
         );
         assert_eq!(
             calls(&host),
-            ["managed_agent", "resolve_user a1 team=- upsert"]
+            [
+                "managed_agent",
+                "resolve_user a1 team=- upsert",
+                "key_owner a1_example"
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::internal_user(json!({"sub": "a1_example"}))]
+    #[case::proxy_admin(json!({"sub": "a1_example", "scope": "litellm_proxy_admin"}))]
+    #[tokio::test]
+    async fn a_suffixed_user_id_claim_is_refused_when_scim_deactivated_the_suffixed_row(
+        #[case] claims: Value,
+    ) {
+        let host = ScriptedHost {
+            users: HashMap::from([("a1", user("a1", "internal_user", &[]))]),
+            key_owner: Some(false),
+            deactivated_owners: HashSet::from(["a1_example"]),
+            ..host(claims)
+        };
+        let settings = stripping_example_suffix(settings(JwtAuthSettings {
+            admin_allowed_routes: Box::new(["openai_routes".to_owned()]),
+            ..config()
+        }));
+        let identity = authorize_with(&host, request(CHAT), &settings, PROVISIONED).await;
+        assert_eq!(
+            identity.map(|identity| identity.user_id),
+            Err(JwtDenial::UserDeactivated {
+                user_id: Some("a1_example".to_owned()),
+            }
+            .into())
         );
     }
 

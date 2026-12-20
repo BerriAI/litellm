@@ -481,6 +481,30 @@ async def test_an_authorized_jwt_logs_the_user_id_it_wrote_only_when_a_rule_chan
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("jwt_settings")
+async def test_a_jwt_naming_an_affixed_id_is_refused_when_scim_deactivated_that_id() -> None:
+    from litellm.proxy import proxy_server
+
+    proxy_server.user_api_key_cache.set_cache(
+        key=AuthObject.user("a1"), value=LiteLLM_UserTable(user_id="a1", user_email=None)
+    )
+    proxy_server.user_api_key_cache.set_cache(
+        key=AuthObject.user("a1_example"),
+        value=LiteLLM_UserTable(user_id="a1_example", user_email=None, metadata={"scim_active": False}),
+    )
+    settings: Final = RustAuthSettings(
+        {"enable_jwt_auth": True, "strip_user_id_affixes": [{"suffix": "_example"}]},
+        LiteLLM_JWTAuth(user_id_jwt_field="sub"),
+        core.HostFacts(master_key=None, premium=True, has_db=False),
+    )
+
+    with pytest.raises(Exception, match="User=a1_example has been deactivated via SCIM"):
+        await proxy_jwt.authorize(
+            settings, _signed({"sub": "a1_example"}), "/v1/chat/completions", "POST", provisioning=False
+        )
+
+
+@pytest.mark.asyncio
 async def test_verify_refuses_a_token_another_key_signed(jwt_settings: RustAuthSettings) -> None:
     forged: Final = _signed({"sub": "user-1"}, rsa.generate_private_key(public_exponent=65537, key_size=2048))
 
