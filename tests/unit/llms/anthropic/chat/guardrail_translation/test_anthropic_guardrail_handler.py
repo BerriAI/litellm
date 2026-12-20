@@ -2937,6 +2937,27 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
         assert data["system"] == system_with(header_shaped_text.replace("POISON", "[BLOCKED]"))
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("counter_field", ["cc_prompt_index", "cc_turn_index"])
+    async def test_billing_header_counter_holding_a_card_number_is_scanned(self, counter_field: str):
+        card_number: Final = "4111111111111111"
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}={card_number};"},
+                {"type": "text", "text": "Be concise."},
+            ],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=card_number))
+
+        assert data["system"] == [
+            {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}=[BLOCKED];"},
+            {"type": "text", "text": "Be concise."},
+        ]
+
+    @pytest.mark.asyncio
     async def test_skip_system_message_keeps_the_top_level_system_out(self):
         handler = AnthropicMessagesHandler()
         guardrail = InputsRecordingGuardrail()
