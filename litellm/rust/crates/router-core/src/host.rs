@@ -325,6 +325,7 @@ pub struct Attempt {
     /// How many deployments `get_model_list` lists for the level's group (`model_group_size`).
     pub model_group_size: usize,
     pub refused_ids: Vec<String>,
+    pub attempted_targets: Vec<crate::call::Tried>,
     pub provider_refused_window: bool,
 }
 
