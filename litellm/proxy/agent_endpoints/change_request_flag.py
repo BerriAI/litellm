@@ -12,7 +12,10 @@ from starlette.types import Scope
 from litellm.proxy._types import ProxyException
 from litellm.proxy.common_utils.http_parsing_utils import is_form_content_type
 
-DECISION_ROUTES: Final = ("/v1/change_requests/{id}/withdraw",)
+DECISION_ROUTES: Final = (
+    "/v1/change_requests/{id}/decide",
+    "/v1/change_requests/{id}/withdraw",
+)
 _FLAG: Final = TypeAdapter(bool)
 
 
