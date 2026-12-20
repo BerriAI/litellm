@@ -3401,7 +3401,7 @@ def _answer_text(answer: object) -> str | None:
 def _answering_deployment(answer: str, **routing_metrics: float) -> dict[str, object]:
     return {
         "model_name": "weighted",
-        "litellm_params": {"model": "openai/gpt-5.5", "api_key": "sk-test", "mock_response": answer, **routing_metrics},
+        "litellm_params": {"model": "openai/gpt-5.5", "api_key": "<API_KEY>", "mock_response": answer, **routing_metrics},
     }
 
 
