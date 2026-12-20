@@ -16,13 +16,13 @@ import respx
 import litellm
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired, is_past_deprecation_date
-from litellm.litellm_core_utils.reasoning_effort_strength import REASONING_EFFORT_STRENGTH_ORDER
 from litellm import completion
+from litellm.litellm_core_utils.reasoning_effort_strength import REASONING_EFFORT_STRENGTH_ORDER
 from litellm.llms.nebius.chat.transformation import NebiusConfig
 
 
 class TestNebiusConfig:
-    """Test class for Nebius AI Studio functionality"""
+    """Test class for Nebius Token Factory functionality"""
 
     def test_default_api_base(self):
         """Test that default API base is used when none is provided"""
@@ -45,14 +45,12 @@ class TestNebiusConfig:
         assert result["Authorization"] == f"Bearer {api_key}"
         assert result["Content-Type"] == "application/json"
 
-        # We can't directly test the api_base value here since validate_environment
-        # only returns the headers, but we can verify it doesn't raise an exception
-        # which would happen if api_base handling was incorrect
+        assert NebiusConfig.get_api_base() == "https://api.tokenfactory.nebius.com/v1"
 
     @pytest.mark.respx()
     def test_nebius_completion_mock(self, respx_mock):
         """
-        Mock test for Nebius AI Studio completion using the model format from docs.
+        Mock test for a Nebius completion sent to an explicit legacy api_base.
         This test mocks the actual HTTP request to test the integration properly.
         """
 
@@ -64,7 +62,7 @@ class TestNebiusConfig:
         model = "nebius/Qwen/Qwen3-4B"
         model_name = "Qwen3-4B"  # The actual model name without provider prefix
 
-        # Mock the HTTP request to the Nebius AI Studio API
+        # Mock the HTTP request to the legacy Nebius host
         respx_mock.post(f"{api_base}/chat/completions").respond(
             json={
                 "id": "chatcmpl-123",
@@ -209,6 +207,15 @@ def test_a_nebius_api_base_selects_the_nebius_provider(monkeypatch: pytest.Monke
     assert (model, provider, api_key, resolved_base) == ("moonshotai/Kimi-K3", "nebius", "nebius-env-key", api_base)
 
 
+def test_a_plain_http_nebius_api_base_gets_no_server_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NEBIUS_API_KEY", "nebius-env-key")
+    _, provider, api_key, _ = litellm.get_llm_provider(
+        model="moonshotai/Kimi-K3", api_base="http://api.tokenfactory.nebius.com/v1"
+    )
+
+    assert (provider, api_key) == (None, None)
+
+
 @pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize("model", _models_declaring_reasoning_levels())
 @pytest.mark.parametrize("effort", REASONING_EFFORT_STRENGTH_ORDER)
@@ -228,6 +235,73 @@ def test_nebius_sends_only_a_declared_reasoning_effort_at_least_as_strong(model:
 @pytest.mark.parametrize("effort", ["none", *REASONING_EFFORT_STRENGTH_ORDER])
 def test_nebius_forwards_reasoning_effort_unchanged_for_a_model_the_catalog_does_not_describe(effort: str) -> None:
     assert _sent_body("acme/unlisted-reasoner", reasoning_effort=effort)["reasoning_effort"] == effort
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("model", _models_declaring_reasoning_levels())
+@pytest.mark.parametrize("effort", REASONING_EFFORT_STRENGTH_ORDER)
+def test_nebius_rounds_reasoning_effort_down_when_the_operator_asks(
+    monkeypatch: pytest.MonkeyPatch, model: str, effort: str
+) -> None:
+    monkeypatch.setattr(litellm, "reasoning_effort_rounding", "down")
+    declared: Final = _catalog_rows()[model]["reasoning_effort_levels"]
+    assert isinstance(declared, list)
+    weakest: Final = min(
+        REASONING_EFFORT_STRENGTH_ORDER.index(level) for level in declared if level in REASONING_EFFORT_STRENGTH_ORDER
+    )
+    sent: Final = _sent_body(model, reasoning_effort=effort)["reasoning_effort"]
+
+    assert sent in declared
+    assert effort not in declared or sent == effort
+    assert REASONING_EFFORT_STRENGTH_ORDER.index(sent) <= max(REASONING_EFFORT_STRENGTH_ORDER.index(effort), weakest)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_nebius_rounds_reasoning_effort_the_way_each_deployment_configured() -> None:
+    model: Final = next(
+        m
+        for m in _models_declaring_reasoning_levels()
+        if "xhigh" not in _catalog_rows()[m]["reasoning_effort_levels"]
+        and {"high", "max"} <= set(_catalog_rows()[m]["reasoning_effort_levels"])
+    )
+    deployment: Final = {"model": f"nebius/{model}", "api_key": "nebius-test-key"}
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "rounds-down",
+                "litellm_params": deployment,
+                "model_info": {"id": "rounds-down", "reasoning_effort_rounding": "down"},
+            },
+            {"model_name": "rounds-by-default", "litellm_params": deployment, "model_info": {"id": "rounds-by-default"}},
+        ]
+    )
+    with respx.mock() as upstream:
+        route: Final = upstream.post(TOKEN_FACTORY_CHAT_URL).respond(200, json=_chat_response(model))
+        for model_name in ("rounds-down", "rounds-by-default"):
+            router.completion(model=model_name, messages=[{"role": "user", "content": "Hi"}], reasoning_effort="xhigh")
+
+    assert [json.loads(call.request.content)["reasoning_effort"] for call in route.calls] == ["high", "max"]
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_nebius_rounds_onto_the_levels_register_model_declares() -> None:
+    litellm.register_model(
+        {
+            "nebius/acme/registered-reasoner": {
+                "litellm_provider": "nebius",
+                "mode": "chat",
+                "supports_reasoning": True,
+                "reasoning_effort_levels": ["low", "high"],
+            }
+        }
+    )
+
+    assert _sent_body("acme/registered-reasoner", reasoning_effort="medium")["reasoning_effort"] == "high"
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_nebius_sends_no_reasoning_effort_for_the_provider_default() -> None:
+    assert "reasoning_effort" not in _sent_body(_first_model(reasoning=True), reasoning_effort="default")
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
@@ -275,6 +349,23 @@ def test_a_sibling_deployments_declared_levels_leave_the_nebius_request_alone() 
         router.completion(model="sibling", messages=[{"role": "user", "content": "Hi"}], reasoning_effort="medium")
 
     assert json.loads(route.calls.last.request.content)["reasoning_effort"] == "medium"
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_a_sibling_deployment_marked_non_reasoning_leaves_the_nebius_request_alone() -> None:
+    model: Final = _first_model(reasoning=True)
+    deployment: Final = {"model": f"nebius/{model}", "api_key": "nebius-test-key"}
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "marked", "litellm_params": deployment, "model_info": {"supports_reasoning": False}},
+            {"model_name": "sibling", "litellm_params": deployment},
+        ]
+    )
+    with respx.mock() as upstream:
+        route: Final = upstream.post(TOKEN_FACTORY_CHAT_URL).respond(200, json=_chat_response(model))
+        router.completion(model="sibling", messages=[{"role": "user", "content": "Hi"}], reasoning_effort="high")
+
+    assert json.loads(route.calls.last.request.content)["reasoning_effort"] == "high"
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
