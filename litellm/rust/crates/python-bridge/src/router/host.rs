@@ -260,6 +260,7 @@ pub(crate) enum HostCall {
         model_group_size: usize,
         shape: AttemptShape,
         refused_ids: Vec<String>,
+        attempted_targets: Vec<litellm_router_core::call::Tried>,
         provider_refused_window: bool,
     },
     Sleep {
@@ -890,6 +891,7 @@ impl RouterHost for PythonRouterHost {
             model_group_size: attempt.model_group_size,
             shape: AttemptShape::of(attempt),
             refused_ids: attempt.refused_ids.clone(),
+            attempted_targets: attempt.attempted_targets.clone(),
             provider_refused_window: attempt.provider_refused_window,
         };
         let (result, cached_tokens, blocked, deferred, tracks_usage) = match call_host(call).await {
