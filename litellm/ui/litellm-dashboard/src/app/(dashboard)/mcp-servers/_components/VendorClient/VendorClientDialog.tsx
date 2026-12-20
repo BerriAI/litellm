@@ -47,7 +47,8 @@ export const VendorClientDialog: React.FC<VendorClientDialogProps> = ({
     const client = { client_id: clientId, client_secret: clientSecret };
     const unsaved = await saveVendorClient(accessToken, attempted, client);
     setFailed(unsaved);
-    if (unsaved.length < attempted.length) setIsPartlySaved(true);
+    // A save that failed may still have reached the gateway, so the retry has to send the same client
+    if (unsaved.length > 0) setIsPartlySaved(true);
     await onSaved();
     setIsSaving(false);
     if (unsaved.length > 0) return;

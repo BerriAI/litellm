@@ -737,8 +737,8 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           />
         )}
 
-        {/* Per-user env-var fill modal — backed by /v1/mcp/server/{id}/user-env-vars */}
         {renderVendorClientSetup()}
+        {/* Per-user env-var fill modal — backed by /v1/mcp/server/{id}/user-env-vars */}
         <UserEnvVarsModal
           server={activeEnvVarsServer}
           open={!!activeEnvVarsServer}

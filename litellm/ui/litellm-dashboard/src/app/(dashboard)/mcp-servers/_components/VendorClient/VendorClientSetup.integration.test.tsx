@@ -94,12 +94,13 @@ describe("VendorClientSetup", () => {
     expect(vi.mocked(updateMCPServer).mock.calls.map(([, body]) => body.server_id)).toEqual(["id-drive"]);
   });
 
-  it("finishes on retry when the client was saved but the reply was lost", async () => {
+  it("retries with the same client when it was saved but the reply was lost, so success is never wrong", async () => {
     vi.mocked(updateMCPServer).mockRejectedValue(new Error("timeout"));
     const { onClose } = renderSetup("github");
     fill("client-1", "<SECRET>");
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     await screen.findByText("Not saved for: github. Save again to retry.");
+    expect(screen.getByLabelText("Client ID")).toBeDisabled();
     vi.mocked(fetchMCPServers).mockResolvedValue([server("github", { needs_oauth_client: null })]);
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(onClose).toHaveBeenCalled());
