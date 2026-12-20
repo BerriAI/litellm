@@ -82,6 +82,23 @@ def test_discovery_selects_a_launchable_transport_for_the_gateway(monkeypatch: p
                 assert "command" not in filesystem
 
 
+@pytest.mark.parametrize(("base_url", "configured"), [("https://gateway.example.com", True), (None, False)])
+def test_discovery_says_whether_the_proxy_knows_its_own_url(
+    monkeypatch: pytest.MonkeyPatch, base_url: str | None, configured: bool
+) -> None:
+    app: Final = FastAPI()
+    app.include_router(mgmt_endpoints.router)
+    app.dependency_overrides[mgmt_endpoints.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN
+    )
+    if base_url is None:
+        monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("PROXY_BASE_URL", base_url)
+    with TestClient(app) as client:
+        assert client.get("/v1/mcp/discover").json()["proxy_base_url_configured"] is configured
+
+
 @pytest.mark.parametrize("team_id", [None, "example-team"])
 def test_discovery_remains_admin_only_for_internal_users(monkeypatch: pytest.MonkeyPatch, team_id: str | None) -> None:
     monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")

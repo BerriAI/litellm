@@ -41,6 +41,7 @@ const defaultProps = {
   onSelectServer: vi.fn(),
   onCustomServer: vi.fn(),
   onInstalled: vi.fn(),
+  availableAccessGroups: ["support"],
   accessToken: "tok",
   canInstall: true,
 };
@@ -253,6 +254,7 @@ describe("MCPDiscovery", () => {
       vi.mocked(fetchDiscoverableMCPServers).mockResolvedValue({
         servers: [notion, linear, sentry, gitlab],
         categories: ["Productivity", "Developer Tools"],
+        proxy_base_url_configured: true,
       });
     });
 
@@ -270,7 +272,11 @@ describe("MCPDiscovery", () => {
       await userEvent.click(screen.getByRole("button", { name: "Add 2 servers" }));
 
       await waitFor(() => expect(defaultProps.onClose).toHaveBeenCalled());
-      expect(installMCPServers).toHaveBeenCalledExactlyOnceWith("tok", { servers: ["notion", "sentry"] });
+      expect(installMCPServers).toHaveBeenCalledExactlyOnceWith("tok", {
+        servers: ["notion", "sentry"],
+        access_groups: [],
+        allow_all_keys: false,
+      });
       expect(defaultProps.onInstalled).toHaveBeenCalledOnce();
       expect(defaultProps.onSelectServer).not.toHaveBeenCalled();
     });
@@ -301,6 +307,7 @@ describe("MCPDiscovery", () => {
       render(<MCPDiscovery {...defaultProps} />);
       await tick("Notion");
       await userEvent.click(screen.getByRole("button", { name: "Add 1 server" }));
+      expect(screen.getByRole("radio", { name: "Everyone" })).toHaveAttribute("aria-disabled", "true");
       await userEvent.keyboard("{Escape}");
       expect(defaultProps.onClose).not.toHaveBeenCalled();
 
@@ -333,11 +340,21 @@ describe("MCPDiscovery", () => {
       expect(screen.getByRole("button", { name: "Add 1 server" })).toBeEnabled();
     });
 
+    it("selects only the servers of a category that need no typing", async () => {
+      render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await screen.findByRole("button", { name: "Select all in Productivity" }));
+      expect(screen.getByRole("button", { name: "Add 2 servers" })).toBeInTheDocument();
+      expect(screen.getByRole("checkbox", { name: "Sentry" })).not.toBeChecked();
+      await userEvent.click(screen.getByRole("button", { name: "Clear Productivity" }));
+      expect(screen.queryByRole("button", { name: /^Add \d/ })).not.toBeInTheDocument();
+    });
+
     it("offers no ticking to an admin who can only view", async () => {
       render(<MCPDiscovery {...defaultProps} canInstall={false} />);
       await userEvent.click(await screen.findByRole("button", { name: "Notion" }));
       expect(defaultProps.onSelectServer).toHaveBeenCalledWith(notion);
       expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /^Select all/ })).not.toBeInTheDocument();
     });
 
     it("keeps the ticks while the admin looks at a form, and clears them on close", async () => {
@@ -358,6 +375,31 @@ describe("MCPDiscovery", () => {
       await userEvent.click(await screen.findByRole("button", { name: "Configure Notion" }));
       await userEvent.click(screen.getByRole("button", { name: "GitLab" }));
       expect(defaultProps.onSelectServer.mock.calls).toEqual([[notion], [gitlab]]);
+    });
+
+    it("asks for a group before adding to access groups, and takes a typed one", async () => {
+      render(<MCPDiscovery {...defaultProps} />);
+      await tick("Notion");
+      await userEvent.click(screen.getByRole("radio", { name: "Access groups" }));
+      expect(screen.getByRole("button", { name: "Add 1 server" })).toBeDisabled();
+      await userEvent.type(screen.getByRole("combobox"), "new-team");
+      expect(screen.getByRole("listbox").closest("[data-side]")).toHaveAttribute("data-side", "top");
+      await userEvent.keyboard("{Enter}");
+      expect(screen.getByText("Add 1 server")).toBeEnabled();
+    });
+
+    it.each([
+      [true, 0],
+      [false, 1],
+    ])("warns about sign-in only when PROXY_BASE_URL is set: %s", async (configured, warnings) => {
+      vi.mocked(fetchDiscoverableMCPServers).mockResolvedValue({
+        servers: [notion],
+        categories: [],
+        proxy_base_url_configured: configured,
+      });
+      render(<MCPDiscovery {...defaultProps} />);
+      await tick("Notion");
+      expect(screen.queryAllByText(/PROXY_BASE_URL is not set/)).toHaveLength(warnings);
     });
   });
 });

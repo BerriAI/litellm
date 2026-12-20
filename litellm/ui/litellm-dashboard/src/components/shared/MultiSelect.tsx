@@ -39,6 +39,7 @@ interface MultiSelectProps {
   commitInputOnEnter?: boolean;
   className?: string;
   contentClassName?: string;
+  contentSide?: ComponentProps<typeof ComboboxContent>["side"];
 }
 
 const splitOnCommas = (raw: string): string[] =>
@@ -69,6 +70,7 @@ export function MultiSelect({
   commitInputOnEnter = false,
   className,
   contentClassName,
+  contentSide,
 }: MultiSelectProps) {
   const { t } = useTranslation();
   const anchor = useComboboxAnchor();
@@ -159,7 +161,7 @@ export function MultiSelect({
           )}
         </ComboboxValue>
       </ComboboxChips>
-      <ComboboxContent anchor={anchor} className={contentClassName}>
+      <ComboboxContent anchor={anchor} className={contentClassName} side={contentSide}>
         <ComboboxEmpty>{emptyText}</ComboboxEmpty>
         <ComboboxList>
           {(option: MultiSelectOption) => (
