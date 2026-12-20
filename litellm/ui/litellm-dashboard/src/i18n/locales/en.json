@@ -648,6 +648,10 @@
       "reject": "Reject",
       "deploy": "Deploy",
       "withdraw": "Withdraw proposal",
+      "restoreHint": "Restore v{{source}} as a new version after v{{expected}}. Current credentials, headers, access, limits, and runtime settings stay in place.",
+      "restore": "Restore version",
+      "confirmRestore": "Confirm restore",
+      "cancel": "Cancel",
       "kind": {
         "proposal_create": "New agent proposed",
         "proposal_edit": "Change proposed",

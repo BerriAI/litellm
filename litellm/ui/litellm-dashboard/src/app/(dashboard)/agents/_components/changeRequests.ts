@@ -60,7 +60,10 @@ export function useChangeDetail(id: string) {
   });
 }
 
-export type Action = { type: "withdraw"; id: string } | { type: "decide"; id: string; deploy: boolean; note: string };
+export type Action =
+  | { type: "withdraw"; id: string }
+  | { type: "decide"; id: string; deploy: boolean; note: string }
+  | { type: "restore"; agentId: string; source: number; expected: number };
 
 function submit(action: Action) {
   switch (action.type) {
@@ -70,6 +73,11 @@ function submit(action: Action) {
       return client.POST("/v1/change_requests/{id}/decide", {
         params: { path: { id: action.id } },
         body: { deploy: action.deploy, note: action.note },
+      });
+    case "restore":
+      return client.POST("/v1/agents/{agent_id}/rollback", {
+        params: { path: { agent_id: action.agentId } },
+        body: { version: action.source, expected_version: action.expected },
       });
   }
 }
