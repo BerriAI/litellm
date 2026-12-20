@@ -86,11 +86,11 @@ describe("Microsoft script", () => {
     expect(calls.join()).not.toContain("credential reset");
   });
 
-  it("names a service the tenant does not have and still sets up the others", () => {
+  it("names a service Azure could not add and still sets up the others", () => {
     const script = microsoftAppScript(CALLBACK, ["microsoft_work_iq", "microsoft_admin"]);
     const { printed, calls } = runScript(script, { missingApp: "fdcc1f02-fc51-4226-8753-f668596af7f7" });
     expect(printed[0]).toBe(
-      "Skipped microsoft_work_iq: this tenant does not have the service, so users cannot sign in to it",
+      "Skipped microsoft_work_iq: Azure could not add its service to this tenant, for the reason above. Users cannot sign in to it",
     );
     expect(printed).toContain("Client secret: <SECRET>");
     const granted = calls.filter((call) => call.startsWith("ad app permission add"));

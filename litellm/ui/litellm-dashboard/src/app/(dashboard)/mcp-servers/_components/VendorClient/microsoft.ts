@@ -44,7 +44,7 @@ export const microsoftAppScript = (gatewayCallback: string, catalogNames: string
     "grant() {",
     '  NAME="$1"; API="$2"; shift 2',
     '  az ad sp show --id "$API" -o none 2>/dev/null || az ad sp create --id "$API" -o none || {',
-    '    echo "Skipped $NAME: this tenant does not have the service, so users cannot sign in to it"; return 0',
+    '    echo "Skipped $NAME: Azure could not add its service to this tenant, for the reason above. Users cannot sign in to it"; return 0',
     "  }",
     '  for PERMISSION in "$@"; do',
     `    ID=$(az ad sp show --id "$API" --query "oauth2PermissionScopes[?value=='$PERMISSION'].id" -o tsv)`,
