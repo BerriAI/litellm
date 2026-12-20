@@ -6,7 +6,9 @@ close, or fall back. A streamed speech response keeps it until its audio ends. A
 every slot is taken gets a 429, which the core records as that attempt's failure.
 
 The limit object is the one the Python router caches (``MaxParallelRequestsLimit``), kept in the
-core's routing cache under the same key, so its in-flight count is shared by every attempt.
+core's routing cache under the same key, so its in-flight count is shared by every attempt. The
+cache is bounded and can evict the entry while calls are in flight, so the core also retains each
+limit in router-scoped state under the same key and the cache lookup below is only a fallback.
 """
 
 import contextlib
@@ -67,16 +69,23 @@ def _slot_counter(
         default_max_parallel_requests=core.endpoints.default_max_parallel_requests,  # pyright: ignore[reportArgumentType]  # the setting as given, as the Python router passes it
     )
     model_group: Final = str(deployment.get("model_name", ""))
+    retained: Final = core.router._max_parallel_requests_limits.get(key)  # pyright: ignore[reportPrivateUsage]  # the core's own slot-limit registry, read through its port
+    if isinstance(retained, MaxParallelRequestsLimit):
+        retained.max_parallel_requests = calculated or None
+        retained.model_group = model_group
+        return retained
     cached: Final[object] = cache.get_cache(key=key, local_only=True, parent_otel_span=span)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportArgumentType]  # the cache holds untyped values
     if isinstance(cached, MaxParallelRequestsLimit):
         cached.max_parallel_requests = calculated or None
         cached.model_group = model_group
+        core.router._max_parallel_requests_limits[key] = cached  # pyright: ignore[reportPrivateUsage]  # see above
         return cached
     if not calculated:
         return None
     limit: Final = MaxParallelRequestsLimit(
         max_parallel_requests=calculated, model_id=str(model_id), model_group=model_group
     )
+    core.router._max_parallel_requests_limits[key] = limit  # pyright: ignore[reportPrivateUsage]  # see above
     cache.set_cache(key=key, value=limit, local_only=True, ttl=_LIMIT_TTL_SECONDS)  # pyright: ignore[reportUnknownMemberType]  # the routing cache
     return limit
 
