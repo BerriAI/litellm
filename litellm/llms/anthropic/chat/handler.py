@@ -568,7 +568,14 @@ class AnthropicChatCompletion(BaseLLM):
         optional_params.pop("vertex_count_tokens_location", None)
         _is_function_call: Final = False
         messages = copy.deepcopy(messages)
-        headers = AnthropicConfig().validate_environment(
+        from litellm.llms.claude_subscription import ClaudeSubscriptionConfig
+
+        auth_config: Final = (
+            ClaudeSubscriptionConfig()
+            if _STR_KEYED_MAPPING.validate_python(litellm_params).get("anthropic_auth_type") == "claude_subscription"
+            else AnthropicConfig()
+        )
+        headers = auth_config.validate_environment(
             api_key=api_key,
             headers=headers,
             model=model,
@@ -1055,7 +1062,7 @@ class ModelResponseIterator:
 
     def _complete_web_search_call(self, result: dict[str, object], tool_name: str) -> None:
         tool_use_id: Final = result.get("tool_use_id")
-        if not isinstance(tool_use_id, str) or tool_use_id not in self._web_search_calls:
+        if not isinstance(tool_use_id, str):
             return
         self._web_search_calls[tool_use_id] = build_web_search_call(
             tool_id=tool_use_id,

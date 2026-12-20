@@ -122,6 +122,10 @@ def response_timing_metrics(
 
 _HIDDEN_PARAMS_DICT: Final = TypeAdapter(dict[str, object])
 _OPAQUE_REQUEST_KWARGS: Final = TypeAdapter(object)
+_DECISIONS_CALL_TYPES: Final = frozenset(
+    call_type.value
+    for call_type in (CallTypes.decisions, CallTypes.adecisions, CallTypes.systemone, CallTypes.asystemone)
+)
 
 
 def _hidden_params_mapping(hidden_params: object) -> Mapping[str, object]:
@@ -152,8 +156,19 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
 
 
-def _called_bedrock_url(logging_obj: LiteLLMLoggingObject) -> str | None:
-    if getattr(logging_obj, "custom_llm_provider", None) != "bedrock":
+def _is_vertex_decisions(logging_obj: LiteLLMLoggingObject) -> bool:
+    return (
+        getattr(logging_obj, "custom_llm_provider", None) == "vertex_ai"
+        and getattr(logging_obj, "call_type", None) in _DECISIONS_CALL_TYPES
+    )
+
+
+def _reports_called_url(logging_obj: LiteLLMLoggingObject) -> bool:
+    return getattr(logging_obj, "custom_llm_provider", None) == "bedrock" or _is_vertex_decisions(logging_obj)
+
+
+def _called_url(logging_obj: LiteLLMLoggingObject) -> str | None:
+    if not _reports_called_url(logging_obj):
         return None
     litellm_params: Final[object] = logging_obj.model_call_details.get("litellm_params")
     called: Final[object] = _hidden_params_mapping(litellm_params).get("api_base")
@@ -161,8 +176,10 @@ def _called_bedrock_url(logging_obj: LiteLLMLoggingObject) -> str | None:
 
 
 def _reported_api_base(configured: str | None, logging_obj: LiteLLMLoggingObject) -> str | None:
-    called: Final = _called_bedrock_url(logging_obj)
-    if configured is None or called is None or _origin(called) == _origin(configured):
+    called: Final = _called_url(logging_obj)
+    if called is None or (configured is None and not _is_vertex_decisions(logging_obj)):
+        return configured
+    if configured is not None and _origin(called) == _origin(configured):
         return configured
     return _origin(called)
 

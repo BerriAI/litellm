@@ -243,6 +243,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_bedrock_native_structured_output_by_default: ReadOnly[bool | None]
     supports_parallel_function_calling: bool | None
     supports_web_search: bool | None
+    supports_service_tier: ReadOnly[bool | None]
     supports_reasoning: bool | None
     supports_sampling_params: ReadOnly[bool | None]
     supports_adaptive_thinking: bool | None
@@ -4202,6 +4203,7 @@ class StandardCallbackDynamicParams(TypedDict, total=False):
     arize_success_sampling_rate: ReadOnly[float | None]
     arize_error_sampling_rate: ReadOnly[float | None]
     arize_otlp_protocol: ReadOnly[ArizeOtlpProtocol | None]
+    arize_project_name: ReadOnly[str | None]
 
     # PostHog dynamic params
     posthog_api_key: str | None
@@ -4721,7 +4723,7 @@ server_owned_wif_litellm_params: Final = (
     + oauth_token_exchange_litellm_params
     + github_copilot_oauth_litellm_params
     + provider_oauth_litellm_params
-    + ("chatgpt_auth_file",)
+    + ("anthropic_auth_type", "chatgpt_auth_file")
 )
 secret_bearing_wif_litellm_params: Final = tuple(
     sorted(
@@ -4842,6 +4844,7 @@ class LlmProviders(str, Enum):
     STRANDS_DECIDER = "strands_decider"
     LAYA = "laya"
     BESPOKE = "bespoke"
+    BIVIA = "bivia"
     EMPIRIOLABS = "empiriolabs"
     EU_JEV = "eu_jev"
     MISTRAL = "mistral"

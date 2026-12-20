@@ -2183,6 +2183,13 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         base_litellm_params: Final[dict[str, object]] = {}
 
+        # The proxy creates the logger before routing. Use this attempt's resolved
+        # credential type, clearing any subscription marker on an API-key retry.
+        if additional_params.get("custom_llm_provider") == "anthropic" and (
+            "anthropic_auth_type" in kwargs or "anthropic_auth_type" in self.litellm_params
+        ):
+            base_litellm_params["anthropic_auth_type"] = kwargs.get("anthropic_auth_type")
+
         metadata: Final = kwargs.get("metadata")
         if _is_dict(metadata):
             base_litellm_params["metadata"] = require_attributes(metadata, _Copyable, "copy").copy()
@@ -3340,7 +3347,7 @@ class Logging(LiteLLMLoggingBaseClass):
             return 0.0
 
         subscription_usage: Final = claude_subscription_usage(self.model_call_details, result)
-        if claude_subscription_covers_cost(subscription_usage):
+        if claude_subscription_covers_cost(subscription_usage) and not self.custom_pricing_for(result):
             return self._only_additional_response_cost()
 
         if isinstance(result, (OpenAIStream, OpenAIAsyncStream)):
@@ -3620,6 +3627,8 @@ class Logging(LiteLLMLoggingBaseClass):
     ) -> tuple[StandardLoggingZeroCostDiagnostic, str] | None:
         metadata: Final = StandardLoggingPayloadSetup.merge_litellm_metadata(self.litellm_params)
         if response_cost or is_unbilled_non_inference_call(self.call_type, metadata, result):
+            return None
+        if claude_subscription_covers_cost(claude_subscription_usage(self.model_call_details, result)):
             return None
         usage: Final = get_usage_object(completion_response=result)
         if usage is None:
@@ -3901,12 +3910,15 @@ class Logging(LiteLLMLoggingBaseClass):
             return True
         if self.model_call_details.get("cache_hit") is True or _served_from_cache_at_no_charge(result):
             return True
-        params: Final = _LITELLM_PARAMS.validate_python(self._model_call_details_view.get("litellm_params") or {})
         if is_unbilled_non_inference_call(
-            payload["call_type"], StandardLoggingPayloadSetup.merge_litellm_metadata(params), result
+            payload["call_type"], StandardLoggingPayloadSetup.merge_litellm_metadata(self._litellm_params_view), result
         ):
             return True
-        if self.custom_cost_per_token is not None or self.custom_cost_per_second is not None:
+        if (
+            self.custom_cost_per_token is not None
+            or self.custom_cost_per_second is not None
+            or self.custom_pricing_for(result)
+        ):
             return True
         passthrough: Final = _LITELLM_PARAMS.validate_python(
             self._model_call_details_view.get("passthrough_logging_payload") or {}
@@ -4787,6 +4799,10 @@ class Logging(LiteLLMLoggingBaseClass):
             status="success",
             standard_built_in_tools_params=self.standard_built_in_tools_params,
         )
+        if payload is not None:
+            self.model_call_details["response_price_is_known"] = self._response_price_is_known(
+                init_response_obj, payload["response_cost"], payload
+            )
         self.callback_duration_ms += (time.time() - _start) * 1000
         return payload
 

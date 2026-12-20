@@ -21,7 +21,7 @@ from litellm.anthropic_beta_headers_manager import (
 )
 from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX
 from litellm.exceptions import AuthenticationError, UnsupportedParamsError
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, keyword_arguments
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, keyword_arguments
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE, warn_non_string_reasoning_effort
 from litellm.litellm_core_utils.url_utils import ensure_api_route
@@ -683,7 +683,9 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         from litellm.exceptions import BadRequestError as _BadRequestError
         from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 
-        if AnthropicConfig.is_adaptive_thinking_model(model, custom_llm_provider):
+        if "supports_adaptive_thinking" in self._deployment_thinking_capabilities or (
+            AnthropicConfig.is_adaptive_thinking_model(model, custom_llm_provider)
+        ):
             return
 
         output_config: Final = optional_params.get("output_config")
@@ -769,6 +771,19 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         effort_enabled: Final = isinstance(output_config, dict) and output_config.get("effort") is not None
         if thinking_enabled or effort_enabled:
             optional_params.pop("temperature", None)
+
+    def _drop_incompatible_temperature_unless_deployment_is_adaptive(
+        self,
+        model: str,
+        optional_params: dict[str, object],  # mutable-ok: edits optional params in place
+    ) -> None:
+        thinking: Final = as_str_mapping(optional_params.get("thinking"))
+        legacy_thinking: Final = thinking is not None and thinking.get("type") == "enabled"
+        if "supports_adaptive_thinking" in self._deployment_thinking_capabilities and not legacy_thinking:
+            return
+        self._drop_incompatible_temperature_for_thinking(
+            model=model, optional_params=optional_params, custom_llm_provider=self._resolved_provider
+        )
 
     def anthropic_api_version(self, headers: Mapping[str, object], api_base: str | None) -> str | None:
         serves_versions: Final = self._resolved_provider == "anthropic" and serves_anthropic_api_versions(
@@ -867,10 +882,9 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                 max_tokens=max_tokens,  # pyright: ignore[reportUnknownArgumentType]  # max_tokens is popped from the bare request dict
             )
 
-        self._drop_incompatible_temperature_for_thinking(
+        self._drop_incompatible_temperature_unless_deployment_is_adaptive(
             model=model,
             optional_params=anthropic_messages_optional_request_params,
-            custom_llm_provider=self._resolved_provider,
         )
 
         dropped_sampling_params: Final = sampling_params_to_drop(

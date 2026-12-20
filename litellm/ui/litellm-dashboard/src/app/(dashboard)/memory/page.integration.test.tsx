@@ -1,4 +1,4 @@
-import { screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import Memory from "./page";
 import { renderWithProviders, testQueryClient } from "../../../../tests/test-utils";
@@ -32,6 +32,42 @@ describe("Memory page access by role", () => {
       json: async () => ({ memories: [], total: 0 }),
     });
     vi.stubGlobal("fetch", fetchMock);
+  });
+
+  it("shows how to enable the beta while legacy memory remains available", async () => {
+    fetchMock.mockImplementation(async (input: Request | string) => {
+      const path = typeof input === "string" ? input : input.url;
+      return Response.json(path.endsWith("/memory/settings") ? { enabled: false } : { memories: [], total: 0 });
+    });
+    renderAs("Admin");
+    expect(await screen.findByText(/memory_content_search_enabled/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Share feedback on GitHub" })).toHaveAttribute(
+      "href",
+      expect.stringContaining("/discussions/"),
+    );
+  });
+
+  it.each([
+    [{}, "Keyword search", "No embedding model or S3 bucket is required."],
+    [{ embedding_model: "memory-embeddings" }, "memory-embeddings", "PostgreSQL"],
+    [
+      { embedding_model: "memory-embeddings", s3_vector_index: "example-memory-vectors:facts" },
+      "memory-embeddings",
+      "example-memory-vectors:facts",
+    ],
+  ] as const)("shows the configured MCP storage for %j", async (settings, model, storage) => {
+    fetchMock.mockImplementation(async (input: Request | string) => {
+      const path = typeof input === "string" ? input : input.url;
+      return Response.json(
+        path.endsWith("/memory/settings") ? { enabled: true, ...settings } : { memories: [], total: 0 },
+      );
+    });
+    renderAs("Admin");
+    fireEvent.click(await screen.findByRole("button", { name: "Memory settings" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent(model);
+    expect(dialog).toHaveTextContent(storage);
+    expect(dialog).toHaveTextContent("PostgreSQL");
   });
 
   it("lists memory entries for an admin", async () => {
