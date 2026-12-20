@@ -786,6 +786,7 @@ strands_decider_models: Final[set[str]] = set()  # mutable-ok: populated when th
 parallel_ai_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 empiriolabs_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 eevo_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+bivia_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 bedrock_mantle_models: Set[str] = set()
 anthropic_google_cloud_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 
@@ -978,6 +979,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "parallel_ai": parallel_ai_models,
             "empiriolabs": empiriolabs_models,
             "eevo": eevo_models,
+            "bivia": bivia_models,
             "bedrock_mantle": bedrock_mantle_models,
             "anthropic_google_cloud": anthropic_google_cloud_models,
         }
@@ -1313,6 +1315,7 @@ def _known_models() -> frozenset[str]:
         | parallel_ai_models
         | empiriolabs_models
         | eevo_models
+        | bivia_models
         | bedrock_mantle_models
         | anthropic_google_cloud_models
         | coralbricks_models
@@ -1476,6 +1479,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "parallel_ai": parallel_ai_models,
         "empiriolabs": empiriolabs_models,
         "eevo": eevo_models,
+        "bivia": bivia_models,
         "bedrock_mantle": bedrock_mantle_models,
         "anthropic_google_cloud": anthropic_google_cloud_models,
     }
@@ -1959,6 +1963,9 @@ if TYPE_CHECKING:
     from .llms.gemini.decisions.transformation import (
         GeminiDecisionsConfig as GeminiDecisionsConfig,
     )
+    from .llms.vertex_ai.decisions.transformation import (
+        VertexAIDecisionsConfig as VertexAIDecisionsConfig,
+    )
     from .llms.nace.decisions.transformation import (
         NaceDecisionsConfig as NaceDecisionsConfig,
     )
@@ -2006,6 +2013,9 @@ if TYPE_CHECKING:
     )
     from .llms.eevo.decisions.transformation import (
         EevoDecisionsConfig as EevoDecisionsConfig,
+    )
+    from .llms.bivia.decisions.transformation import (
+        BiviaDecisionsConfig as BiviaDecisionsConfig,
     )
     from .llms.empiriolabs.decisions.transformation import (
         EmpirioLabsDecisionsConfig as EmpirioLabsDecisionsConfig,
@@ -2592,6 +2602,7 @@ if TYPE_CHECKING:
     get_response_string: Callable[..., str]
     supports_function_calling: Callable[..., bool]
     supports_web_search: Callable[..., bool]
+    supports_service_tier: Callable[..., bool]
     supports_tool_search: Callable[..., bool]
     supports_url_context: Callable[..., bool]
     supports_continuation: Callable[..., bool]

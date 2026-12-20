@@ -3280,6 +3280,7 @@ class MCPServerManager:
                 auth_type=auth_type,
                 authentication_token=server_config.get("authentication_token", server_config.get("auth_value", None)),
                 mcp_info=mcp_info,
+                description=server_config.get("description"),
                 extra_headers=server_config.get("extra_headers", None),
                 allowed_tools=server_config.get("allowed_tools", None),
                 disallowed_tools=server_config.get("disallowed_tools", None),
@@ -3887,6 +3888,7 @@ class MCPServerManager:
             auth_type=auth_type,
             authentication_token=auth_value,
             mcp_info=strip_admin_oauth_url_trust(mcp_info),
+            description=mcp_server.description,
             extra_headers=getattr(mcp_server, "extra_headers", None),
             static_headers=static_headers_dict,
             env_vars=env_vars_list,
@@ -5125,7 +5127,7 @@ class MCPServerManager:
             if user_api_key_auth is not None and not server.spec_path:
                 from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
                     get_mcp_jwt_signer,
-                    inject_mcp_jwt_headers_for_upstream,
+                    inject_mcp_jwt_headers_for_listing,
                 )
                 from litellm.proxy.mcp_server.upstream import checks_forwarded_token
 
@@ -5145,11 +5147,11 @@ class MCPServerManager:
                     and not _server_key_occupies_authorization(server)
                     and not checks_forwarded_token(server)
                 ):
-                    extra_headers = await inject_mcp_jwt_headers_for_upstream(
-                        user_api_key_dict=user_api_key_auth,
+                    extra_headers = await inject_mcp_jwt_headers_for_listing(
+                        await MCPRequestHandler.guardrail_auths_for_listing(user_api_key_auth, server),
                         extra_headers=extra_headers,
                         raw_headers=raw_headers,
-                        for_list_tools=True,
+                        server_guardrails=server.guardrails or (),
                     )
 
             stdio_env: Final = self.build_stdio_env(server, raw_headers)
@@ -8603,7 +8605,7 @@ class MCPServerManager:
             server_id=server.server_id,
             server_name=server.server_name,
             alias=server.alias,
-            description=(server.mcp_info.get("description") if server.mcp_info else None),
+            description=(server.mcp_info or {}).get("description") or server.description,
             url=server.url,
             transport=server.transport,
             auth_type=server.auth_type,
@@ -8718,7 +8720,7 @@ class MCPServerManager:
             is_config=self.is_config_declared_server(server.server_id) and server.server_id not in self.registry,
             server_name=server.server_name,
             alias=server.alias,
-            description=(server.mcp_info.get("description") if server.mcp_info else None),
+            description=(server.mcp_info or {}).get("description") or server.description,
             url=server.url,
             spec_path=server.spec_path,
             transport=server.transport,

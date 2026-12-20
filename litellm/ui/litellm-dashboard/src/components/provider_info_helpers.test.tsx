@@ -282,6 +282,7 @@ describe("provider_info_helpers", () => {
       const knownLogolessProviders = [
         Providers.AUTO_ROUTER,
         Providers.Bespoke,
+        Providers.Bivia,
         Providers.BYTEZ,
         Providers.CLARIFAI,
         Providers.Cognition,
@@ -485,6 +486,7 @@ describe("provider_info_helpers", () => {
       [Providers.Laya, "laya/english"],
       [Providers.Bespoke, "bespoke/nimble"],
       [Providers.Eevo, "eevo/eevo-1"],
+      [Providers.Bivia, "bivia/dec-1"],
     ])("should return the %s decisions model placeholder", (provider, placeholder) => {
       expect(getPlaceholder(provider)).toBe(placeholder);
     });

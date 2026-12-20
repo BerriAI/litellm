@@ -726,6 +726,7 @@ class BaseDecisionsConfig(ABC):
     inlines_remote_images: bool = False
     sends_images_as_assets: bool = False
     openai_evidence_fields: frozenset[str] = frozenset()
+    provider_request_fields: tuple[str, ...] = ()
     confidence_optional: bool = False
     health_check_questions: Mapping[str, Mapping[str, object]] = MappingProxyType(
         {"reachable": MappingProxyType({"type": "noul", "instructions": "Is the service reachable?"})}
@@ -771,6 +772,15 @@ class BaseDecisionsConfig(ABC):
     def resolve_connection(self, api_base: str | None, api_key: str | None) -> tuple[str | None, str | None]:
         self.validate_client_connection(api_base, api_key)
         return self.resolve_api_base(api_base), self.resolve_api_key(api_key)
+
+    def resolve_call_api_base(
+        self, api_base: str | None, model: str, litellm_params: Mapping[str, object]
+    ) -> str | None:
+        return api_base
+
+    def served_location(self, model: str, litellm_params: Mapping[str, object]) -> str | None:
+        """The provider location the call is sent to, when it changes the price (Vertex regional uplift)."""
+        return None
 
     def resolve_credential(
         self, api_key: str | None, api_base: str, litellm_params: Mapping[str, object]

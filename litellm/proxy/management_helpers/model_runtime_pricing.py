@@ -119,9 +119,17 @@ _MODE_CALL_TYPES: Final[Mapping[object, str]] = {
 }
 
 
-def _served_mode(model: object, provider: object, model_info: Mapping[str, object]) -> object:
-    if model_info.get("mode") is not None or not isinstance(model, str):
-        return model_info.get("mode")
+def _served_mode(model: object, provider: object, model_info: Mapping[str, object]) -> str | None:
+    own_mode: Final = model_info.get("mode")
+    if isinstance(own_mode, str):
+        return own_mode
+    cost_map_mode: Final = _cost_map_mode(model, provider)
+    return cost_map_mode if isinstance(cost_map_mode, str) else None
+
+
+def _cost_map_mode(model: object, provider: object) -> object:
+    if not isinstance(model, str):
+        return None
     try:
         return get_model_info(model=model, custom_llm_provider=provider if isinstance(provider, str) else None).get(
             "mode"

@@ -254,7 +254,7 @@ class ProxyHeadersHTTPException(HTTPException):
 
 
 def relayable_raised_headers(exc: Exception) -> dict[str, str]:  # mutable-ok: ProxyException.headers
-    if not isinstance(exc, HTTPException) or not exc.headers:
+    if not isinstance(exc, (HTTPException, ProxyException)) or not exc.headers:
         return {}
     return relayable_headers(exc.headers)
 
