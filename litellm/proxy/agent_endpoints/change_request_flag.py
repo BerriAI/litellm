@@ -12,6 +12,7 @@ from starlette.types import Scope
 from litellm.proxy._types import ProxyException
 from litellm.proxy.common_utils.http_parsing_utils import is_form_content_type
 
+DECISION_ROUTES: Final = ("/v1/change_requests/{id}/withdraw",)
 _FLAG: Final = TypeAdapter(bool)
 
 
@@ -53,6 +54,8 @@ class ChangeRequestGatedRoute(APIRoute):
             try:
                 return await handler(request)
             except ProxyException as exc:
+                if exc.code == "404" and exc.param == "change_request":
+                    raise generic_not_found_exception() from exc
                 if exc.code != "400" or exc.param != "request_body" or exc.type != "invalid_request_error":
                     raise
                 raise HTTPException(

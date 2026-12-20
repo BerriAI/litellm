@@ -234,3 +234,55 @@ def test_only_the_author_and_admins_can_read_a_proposal(review: Review) -> None:
             for unseen in (path, f"{_ROOT}/absent"):
                 hidden = proxy.request("GET", unseen, key=stranger)
                 assert (hidden.status_code, hidden.json()) == (404, {"detail": "Not Found"})
+
+
+def test_only_the_author_can_withdraw_a_proposal_and_only_once(review: Review) -> None:
+    proxy: Final = review.proxy
+    path: Final = review.propose(review.owner, "rewrite")
+
+    def withdraw(key: str) -> tuple[int, JsonValue]:
+        response: Final = proxy.request("POST", f"{path}/withdraw", {}, key=key)
+        body: Final = JSON_OBJECT.validate_json(response.content)
+        if response.status_code == 200:
+            return 200, body["status"]
+        detail: Final = body["detail"]
+        return response.status_code, detail["code"] if isinstance(detail, dict) else detail
+
+    with proxy.scenario() as scenario:
+        for stranger in (review.peer, _viewer(scenario)):
+            assert withdraw(stranger) == (404, "Not Found")
+    assert withdraw(review.admin) == (403, "wrong_actor")
+    assert withdraw(review.owner) == (200, "withdrawn")
+    assert withdraw(review.owner) == (409, "already_decided")
+    assert review.live() == [{"version": 3, "description": "third", "rpm_limit": 500}]
+
+
+@pytest.mark.parametrize(
+    ("content_type", "raw", "status"),
+    (
+        ("application/json", b"", 200),
+        ("application/json", b"{}", 200),
+        ("application/x-www-form-urlencoded", b"", 200),
+        ("application/x-www-form-urlencoded", b"note=done", 400),
+        ("application/x-www-form-urlencoded", b"&", 400),
+        ("application/json", b"null", 400),
+        ("application/json", b"[]", 400),
+        ("application/json", b'{"note":"done"}', 400),
+        ("application/json", b"{", 400),
+    ),
+)
+def test_withdrawal_only_accepts_no_bytes_or_an_empty_json_object(
+    review: Review, content_type: str, raw: bytes, status: int
+) -> None:
+    path: Final = review.propose(review.owner, "new description")
+    response: Final = review.proxy.client.post(
+        f"{path}/withdraw",
+        content=raw,
+        headers={"Authorization": f"Bearer {review.owner}", "Content-Type": content_type},
+    )
+    assert response.status_code == status
+    if status == 400:
+        detail: Final = object_value(JSON_OBJECT.validate_json(response.content)["detail"])
+        assert detail["code"] == "invalid_body" and detail["field"] == "body" and detail["message"]
+    stored: Final = review.proxy.request("GET", path, key=review.owner)
+    assert JSON_OBJECT.validate_json(stored.content)["status"] == ("withdrawn" if status == 200 else "proposed")

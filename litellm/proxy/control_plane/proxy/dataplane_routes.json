@@ -876,6 +876,7 @@
 {"path": "/v1/batches/{batch_id:path}/cancel", "methods": ["POST"], "category": "inference"},
 {"path": "/v1/change_requests", "methods": ["POST"], "category": "management"},
 {"path": "/v1/change_requests/{id}", "methods": ["GET"], "category": "management"},
+{"path": "/v1/change_requests/{id}/withdraw", "methods": ["POST"], "category": "management"},
 {"path": "/v1/chat/completions", "methods": ["POST"], "category": "inference"},
 {"path": "/v1/completions", "methods": ["POST"], "category": "inference"},
 {"path": "/v1/containers", "methods": ["GET"], "category": "inference"},
