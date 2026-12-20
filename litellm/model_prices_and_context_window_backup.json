@@ -147947,11 +147947,13 @@
         ],
         "supported_modalities": [
             "text",
-            "image"
+            "image",
+            "audio"
         ],
         "supported_output_modalities": [
             "text"
         ],
+        "supports_audio_input": true,
         "supports_computer_use": true,
         "supports_function_calling": true,
         "supports_max_reasoning_effort": false,
@@ -147994,11 +147996,13 @@
         ],
         "supported_modalities": [
             "text",
-            "image"
+            "image",
+            "audio"
         ],
         "supported_output_modalities": [
             "text"
         ],
+        "supports_audio_input": true,
         "supports_computer_use": true,
         "supports_function_calling": true,
         "supports_max_reasoning_effort": false,
@@ -148041,11 +148045,13 @@
         ],
         "supported_modalities": [
             "text",
-            "image"
+            "image",
+            "audio"
         ],
         "supported_output_modalities": [
             "text"
         ],
+        "supports_audio_input": true,
         "supports_computer_use": true,
         "supports_function_calling": true,
         "supports_max_reasoning_effort": false,
@@ -148088,11 +148094,13 @@
         ],
         "supported_modalities": [
             "text",
-            "image"
+            "image",
+            "audio"
         ],
         "supported_output_modalities": [
             "text"
         ],
+        "supports_audio_input": true,
         "supports_computer_use": true,
         "supports_function_calling": true,
         "supports_max_reasoning_effort": false,
