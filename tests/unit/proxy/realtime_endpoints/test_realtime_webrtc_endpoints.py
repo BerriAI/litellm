@@ -669,7 +669,9 @@ async def test_transcription_sessions_without_a_resolvable_model_answer_400_inst
         assert response.json() == {
             "error": {
                 "message": (
-                    "model is required. Set model, input_audio_transcription.model, or audio.input.transcription.model."
+                    "model is required. Set model, input_audio_transcription.model, or "
+                    "audio.input.transcription.model. The request named no model and this API key "
+                    "cannot use the default 'gpt-realtime-whisper'."
                 ),
                 "type": "invalid_request_error",
                 "param": "model",
@@ -677,6 +679,36 @@ async def test_transcription_sessions_without_a_resolvable_model_answer_400_inst
             }
         }
         mock_route_request.assert_not_called()
+    finally:
+        proxy_app.dependency_overrides.pop(user_api_key_auth, None)
+
+
+@pytest.mark.asyncio
+async def test_transcription_sessions_without_a_model_still_route_the_default_model_for_a_key_that_can_use_it(
+    proxy_app,
+    mock_route_request_transcription_sessions,
+    mock_add_litellm_data,
+    mock_pre_call_hook,
+):
+    proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="test-user", models=["gpt-realtime-whisper"]
+    )
+    route: Final = AsyncMock(side_effect=mock_route_request_transcription_sessions)
+    try:
+        client = TestClient(proxy_app)
+        with (
+            patch("litellm.proxy.proxy_server.route_request", route),
+            patch("litellm.proxy.proxy_server.add_litellm_data_to_request", side_effect=mock_add_litellm_data),
+            patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_logging,
+        ):
+            mock_logging.pre_call_hook = AsyncMock(side_effect=mock_pre_call_hook)
+            mock_logging.post_call_failure_hook = AsyncMock()
+
+            response = client.post("/v1/realtime/transcription_sessions", json={"input_audio_format": "pcm16"})
+
+        assert response.status_code == 200, response.text
+        route.assert_awaited_once()
+        assert route.await_args.kwargs["data"]["model"] == "gpt-realtime-whisper"
     finally:
         proxy_app.dependency_overrides.pop(user_api_key_auth, None)
 
