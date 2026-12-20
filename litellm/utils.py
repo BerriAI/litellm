@@ -12022,6 +12022,8 @@ class ProviderConfigManager:
             from litellm.llms.deepseek.common_utils import DeepSeekModelInfo
 
             return DeepSeekModelInfo()
+        elif LlmProviders.NEBIUS == provider:
+            return litellm.NebiusConfig()
         elif LlmProviders.OPENROUTER == provider:
             from litellm.llms.openrouter.common_utils import OpenRouterModelInfo
 
