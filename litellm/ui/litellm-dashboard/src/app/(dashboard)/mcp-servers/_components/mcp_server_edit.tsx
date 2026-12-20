@@ -55,7 +55,7 @@ import EnvVarsSection from "./EnvVarsSection";
 import { validateMCPServerUrl, validateMCPServerName, normalizeToolOverrideMap } from "./utils";
 import { AUTH_TYPES_REQUIRING_AUTH_VALUE } from "./createServerPayload";
 import { EditServerFormValues, buildEditServerPayload, editPayloadErrorMessage } from "./editServerPayload";
-import { changesToSend, withStoredFlags, type SavedEdit } from "./editServerChanges";
+import { changedKeys, changesToSend, withStoredFlags, type SavedEdit } from "./editServerChanges";
 import { EVERY_GROUP, type EditGroup } from "./mcpAccess";
 import { DUPLICATE_IDENTIFIER_MESSAGE_KEY, findDuplicateMcpServer, mcpSubmitErrorReason } from "./duplicateServerCheck";
 import { toast } from "@/lib/toast";
@@ -769,7 +769,8 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
       const retypesEnv = Boolean(values.env_json?.trim() || values.stdio_config?.trim());
       const stored = withStoredFlags(saved.payload, mcpServer);
       const before = retypesEnv ? { ...stored, env: undefined } : stored;
-      const refresh = { opened: retry?.form ?? mcpServer, latest: retry?.source === latest ? retry.server : latest };
+      const fresh = retry && changedKeys({ ...retry.source }, { ...latest }).some((key) => key !== "status");
+      const refresh = { opened: retry?.form ?? mcpServer, latest: retry && !fresh ? retry.server : latest };
       const payload = changesToSend(built.payload, retry?.form ?? before, editable, refresh);
       if (payload === "conflict") {
         toast.error(t("mcpServers.serverEdit.toasts.conflict"));

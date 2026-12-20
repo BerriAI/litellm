@@ -42,10 +42,8 @@ export const withStoredFlags = (
   dcr_bridge: Boolean(stored.dcr_bridge),
 });
 
-const changedKeys = (next: Readonly<Record<string, unknown>>, saved: Readonly<Record<string, unknown>>) =>
-  [...new Set([...Object.keys(next), ...Object.keys(saved)])].filter(
-    (key) => JSON.stringify(next[key]) !== JSON.stringify(saved[key]),
-  );
+export const changedKeys = (next: Readonly<Record<string, unknown>>, saved: Readonly<Record<string, unknown>>) =>
+  Object.keys({ ...saved, ...next }).filter((key) => JSON.stringify(next[key]) !== JSON.stringify(saved[key]));
 
 const pick = (source: Readonly<Record<string, unknown>>, keys: readonly string[]) =>
   Object.fromEntries(keys.filter((key) => key in source).map((key) => [key, source[key]]));
