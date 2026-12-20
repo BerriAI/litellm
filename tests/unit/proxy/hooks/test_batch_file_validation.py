@@ -1472,6 +1472,17 @@ async def test_the_input_file_is_read_with_the_provider_key_its_upload_used(
     )
     caller: Final = _a_team_wildcard_caller(team_models)
     upload: Final[dict[str, object]] = {}
+    if not reads_with_the_team_key:
+        from fastapi import HTTPException
+
+        with pytest.raises(HTTPException) as refused:
+            await apply_team_provider_credentials(
+                data=upload, llm_router=llm_router, user_api_key_dict=caller, custom_llm_provider="openai"
+            )
+        assert refused.value.status_code == 403
+        assert upload.get("api_key") is None
+        return
+
     await apply_team_provider_credentials(
         data=upload, llm_router=llm_router, user_api_key_dict=caller, custom_llm_provider="openai"
     )
@@ -1482,7 +1493,7 @@ async def test_the_input_file_is_read_with_the_provider_key_its_upload_used(
         )
 
     assert fetch_kwargs.get("api_key") == upload.get("api_key")
-    assert (upload.get("api_key") == "team-openai-key") is reads_with_the_team_key
+    assert upload.get("api_key") == "team-openai-key"
 
 @pytest.mark.asyncio
 async def test_check_and_increment_computes_descriptors_when_not_passed():
