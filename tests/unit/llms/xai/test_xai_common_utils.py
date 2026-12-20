@@ -1,4 +1,5 @@
 import re
+from typing import Final
 
 import httpx
 import pytest
@@ -50,6 +51,16 @@ def test_get_models_sends_the_api_key_as_bearer_token():
         XAIModelInfo().get_models(api_key="xai-test-key")
 
     assert route.calls[0].request.headers["authorization"] == "Bearer xai-test-key"
+
+
+@pytest.mark.parametrize("api_base", ["https://api.x.ai", "https://api.x.ai/v1", "https://api.x.ai/v1/"])
+def test_get_models_lists_from_the_bare_host_or_the_versioned_base_chat_calls(api_base: str):
+    with respx.mock:
+        route: Final = respx.get(MODELS_URL).mock(return_value=httpx.Response(200, json={"data": [{"id": "grok-4"}]}))
+        names: Final = XAIModelInfo().get_models(api_key="xai-test-key", api_base=api_base)
+
+    assert names == ["xai/grok-4"]
+    assert route.call_count == 1
 
 
 @pytest.mark.parametrize(

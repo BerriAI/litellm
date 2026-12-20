@@ -1,26 +1,45 @@
+import base64
+import copy
 import json
 import re
 from collections.abc import Mapping, Sequence
 from functools import reduce
+from typing import Final
 
 import pytest
-from pydantic import JsonValue
+from pydantic import JsonValue, TypeAdapter
 
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.proxy import proxy_server
-from litellm.proxy.auth.master_key_boot_check import MIGRATE_FROM_MASTER_KEY_ENV_VAR, SALT_KEY_ENV_VAR
-from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_if_encrypted_with, encrypt_value_helper
+from litellm.proxy.auth.master_key_boot_check import (
+    MIGRATE_FROM_MASTER_KEY_ENV_VAR,
+    MIGRATE_FROM_SALT_KEY_ENV_VAR,
+    SALT_KEY_ENV_VAR,
+)
+from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+    ALGO_AES_GCM,
+    ENCRYPTION_ALGORITHM_SETTING,
+    V2_GCM_PREFIX,
+    decrypt_if_encrypted_with,
+    encrypt_secret_map,
+    encrypt_value_helper,
+)
 from litellm.proxy.db.master_key_migration import (
     _SECRET_COLUMNS,
     Migrated,
     MigrationFailed,
     NothingToMigrate,
+    SaltKeyStoredInDatabaseError,
     count_values_encrypted_with,
     describe_outcome,
     migrate_from_previous_master_key,
+    migrate_from_salt_key_if_requested,
     migrate_if_requested,
+    ProfileRotation,
+    reencrypt_auth_profile_secrets,
     reencrypt_stored_values,
     replace_ciphertexts,
+    stored_auth_profile_sets,
 )
 from tests._master_key import MASTER_KEY
 
@@ -55,16 +74,19 @@ class _FakeDatabase:
                 for secret_column in _SECRET_COLUMNS
                 if secret_column.table not in self.tables_missing_from_the_schema
             ]
-        select = re.fullmatch(r'SELECT "(\w+)", "(\w+)" FROM "(\w+)" WHERE "\2" IS NOT NULL(.*)', query)
+        select = re.fullmatch(
+            r'SELECT "(\w+)", "(\w+)" FROM "(\w+)" WHERE "\2" IS NOT NULL(.*?)( ORDER BY "\1" COLLATE "C")?', query
+        )
         assert select is not None, query
-        primary_key, column, table, row_filter = select.groups()
+        primary_key, column, table, row_filter, ordered = select.groups()
         assert row_filter in ("", f" AND \"{column}\"::text LIKE '%litellm_enc::%'")
         assert table not in self.tables_missing_from_the_schema, f'relation "{table}" does not exist'
-        return [
+        rows = [
             {primary_key: row[primary_key], column: json.loads(json.dumps(row[column]))}
             for row in self.tables.get(table, [])
             if row.get(column) is not None and (not row_filter or "litellm_enc::" in json.dumps(row[column]))
         ]
+        return sorted(rows, key=lambda row: str(row[primary_key])) if ordered else rows
 
     async def execute_raw(self, query: str, *args: object) -> int:
         update = re.fullmatch(r'UPDATE "(\w+)" SET "(\w+)" = \$1(::jsonb|) WHERE "(\w+)" = \$2 AND "\2" = \$3\3', query)
@@ -112,13 +134,29 @@ def _seeded_tables() -> Tables:
             {
                 "server_id": "mcp-1",
                 "credentials": {"auth_value": _encrypted("mcp-token"), "aws_region_name": "us-east-1"},
+                "additional_auth": [
+                    {
+                        "id": "Build",
+                        "auth_type": "oauth2",
+                        "oauth2_flow": "client_credentials",
+                        "token_url": "https://issuer.invalid/token",
+                        "client_id": _encrypted("build-client"),
+                        "client_secret": _encrypted("build-secret"),
+                    },
+                    {
+                        "id": "Foreign",
+                        "auth_type": "bearer_token",
+                        "authentication_token": _encrypted("foreign", UNRELATED_KEY),
+                    },
+                ],
                 "static_headers": _encrypted('{"X-Api-Key": "header-secret"}'),
                 "env_vars": [
                     {"name": "GLOBAL", "scope": "global", "value": _encrypted("global-env")},
                     {"name": "PER_USER", "scope": "user", "value": ""},
                 ],
                 "env": {},
-            }
+            },
+            {"server_id": "malformed", "additional_auth": "{invalid"},
         ],
         "LiteLLM_MCPUserCredentials": [{"id": "cred-row-1", "credential_b64": _encrypted("byok-secret")}],
         "LiteLLM_TeamTable": [
@@ -141,7 +179,7 @@ def _seeded_tables() -> Tables:
     }
 
 
-_VALUES_UNDER_THE_PREVIOUS_KEY = 8
+_VALUES_UNDER_THE_PREVIOUS_KEY = 10
 
 
 @pytest.mark.asyncio
@@ -150,6 +188,7 @@ async def test_reencryption_moves_every_stored_shape_to_the_new_key_and_nothing_
     untouched_before = json.dumps(
         [tables["LiteLLM_ProxyModelTable"][1], tables["LiteLLM_Config"][1:], tables["LiteLLM_TeamTable"][1]]
     )
+    foreign_profile_before = json.loads(json.dumps(tables["LiteLLM_MCPServerTable"][0]["additional_auth"]))[1]
 
     migrated = await reencrypt_stored_values(_FakeDatabase(tables), from_key=PREVIOUS_KEY, to_key=NEW_KEY)
 
@@ -161,6 +200,21 @@ async def test_reencryption_moves_every_stored_shape_to_the_new_key_and_nothing_
     assert decrypt_if_encrypted_with(model_params["api_key"], PREVIOUS_KEY) is None
     assert (model_params["rpm"], model_params["use_in_pass_through"], model_params["api_base"]) == (10, False, None)
     mcp_server = tables["LiteLLM_MCPServerTable"][0]
+    build, foreign = TypeAdapter(tuple[dict[str, str], ...]).validate_python(mcp_server["additional_auth"])
+    assert tables["LiteLLM_MCPServerTable"][1]["additional_auth"] == "{invalid"
+    assert {
+        **build,
+        "client_id": decrypt_if_encrypted_with(build["client_id"], NEW_KEY),
+        "client_secret": decrypt_if_encrypted_with(build["client_secret"], NEW_KEY),
+    } == {
+        "id": "Build",
+        "auth_type": "oauth2",
+        "oauth2_flow": "client_credentials",
+        "token_url": "https://issuer.invalid/token",
+        "client_id": "build-client",
+        "client_secret": "build-secret",
+    }
+    assert foreign == foreign_profile_before
     assert decrypt_if_encrypted_with(mcp_server["static_headers"], NEW_KEY) == '{"X-Api-Key": "header-secret"}'
     assert mcp_server["credentials"]["aws_region_name"] == "us-east-1"
     assert decrypt_if_encrypted_with(mcp_server["env_vars"][0]["value"], NEW_KEY) == "global-env"
@@ -208,7 +262,7 @@ async def test_count_follows_the_values_from_the_previous_key_to_the_new_one():
 
     assert await count_values_encrypted_with(database, PREVIOUS_KEY) == 0
     assert await count_values_encrypted_with(database, NEW_KEY) == _VALUES_UNDER_THE_PREVIOUS_KEY
-    assert await count_values_encrypted_with(database, UNRELATED_KEY) == 1
+    assert await count_values_encrypted_with(database, UNRELATED_KEY) == 2
 
 
 @pytest.mark.asyncio
@@ -219,6 +273,7 @@ async def test_only_rows_holding_values_under_the_previous_key_are_written():
 
     assert sorted(database.writes) == [
         ("LiteLLM_Config", "param_value", "environment_variables"),
+        ("LiteLLM_MCPServerTable", "additional_auth", "mcp-1"),
         ("LiteLLM_MCPServerTable", "credentials", "mcp-1"),
         ("LiteLLM_MCPServerTable", "env_vars", "mcp-1"),
         ("LiteLLM_MCPServerTable", "static_headers", "mcp-1"),
@@ -264,8 +319,12 @@ async def test_schema_without_some_of_the_tables_is_migrated_for_the_tables_it_h
 class _SomeoneEditsEachRowAfterItIsRead(_FakeDatabase):
     async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
         rows = await super().query_raw(query, *args)
-        for row in self.tables.get("LiteLLM_MCPUserCredentials", []):
-            row["credential_b64"] = "edited-by-an-admin"
+        if 'FROM "LiteLLM_MCPUserCredentials"' in query:
+            for row in self.tables.get("LiteLLM_MCPUserCredentials", []):
+                row["credential_b64"] = "edited-by-an-admin"
+        if 'SELECT "server_id", "additional_auth" FROM "LiteLLM_MCPServerTable"' in query:
+            for row in self.tables.get("LiteLLM_MCPServerTable", []):
+                row["additional_auth"] = []
         return rows
 
 
@@ -279,6 +338,112 @@ async def test_value_edited_while_the_migration_runs_is_not_overwritten():
 
     assert migrated == 0
     assert tables["LiteLLM_MCPUserCredentials"][0]["credential_b64"] == "edited-by-an-admin"
+
+
+@pytest.mark.asyncio
+async def test_rotation_reports_a_concurrent_edit_without_overwriting_it() -> None:
+    tables: Final[Tables] = {
+        "LiteLLM_MCPUserCredentials": [{"id": "cred-row-1", "credential_b64": _encrypted("byok-secret")}]
+    }
+
+    result: Final = await reencrypt_stored_values(
+        _SomeoneEditsEachRowAfterItIsRead(tables), from_key=PREVIOUS_KEY, to_key=NEW_KEY, require_unchanged=True
+    )
+
+    assert result is None
+    assert tables["LiteLLM_MCPUserCredentials"][0]["credential_b64"] == "edited-by-an-admin"
+
+
+@pytest.mark.asyncio
+async def test_rotation_refuses_to_restore_a_profile_removed_after_its_secrets_were_read() -> None:
+    tables: Final[Tables] = {
+        "LiteLLM_MCPServerTable": [
+            {"server_id": "server", "additional_auth": [{"id": "Build", "authentication_token": _encrypted("token")}]}
+        ]
+    }
+
+    result: Final = await reencrypt_stored_values(
+        _SomeoneEditsEachRowAfterItIsRead(tables), from_key=PREVIOUS_KEY, to_key=NEW_KEY, require_unchanged=True
+    )
+
+    assert result is None
+    assert tables["LiteLLM_MCPServerTable"][0]["additional_auth"] == []
+
+
+@pytest.mark.asyncio
+async def test_rotation_preserves_json_string_wrappers_and_malformed_json() -> None:
+    malformed: Final = '{"secret":'
+    foreign: Final = _encrypted("foreign", UNRELATED_KEY)
+    tables: Final[Tables] = {
+        "LiteLLM_Config": [
+            {"param_name": "wrapped", "param_value": json.dumps([_encrypted("stored"), malformed, foreign])},
+            {"param_name": "malformed", "param_value": malformed},
+        ]
+    }
+    database: Final = _FakeDatabase(tables)
+
+    migrated: Final = await reencrypt_stored_values(
+        database, from_key=PREVIOUS_KEY, to_key=NEW_KEY, require_unchanged=True
+    )
+
+    assert migrated == 1
+    stored, unchanged_malformed, unchanged_foreign = json.loads(str(tables["LiteLLM_Config"][0]["param_value"]))
+    assert decrypt_if_encrypted_with(stored, NEW_KEY) == "stored"
+    assert decrypt_if_encrypted_with(stored, PREVIOUS_KEY) is None
+    assert (unchanged_malformed, unchanged_foreign) == (malformed, foreign)
+    assert tables["LiteLLM_Config"][1]["param_value"] == malformed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("algorithm", ["legacy", ALGO_AES_GCM])
+async def test_rotation_reencrypts_quoted_mcp_secret_maps(monkeypatch: pytest.MonkeyPatch, algorithm: str) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {ENCRYPTION_ALGORITHM_SETTING: algorithm})
+    plaintext: Final = {"X-Api-Key": "header-secret"}
+    stored: Final = encrypt_secret_map(plaintext, new_encryption_key=PREVIOUS_KEY)
+    tables: Final[Tables] = {"LiteLLM_MCPServerTable": [{"server_id": "mcp", "static_headers": stored}]}
+    database: Final = _FakeDatabase(tables)
+
+    assert await count_values_encrypted_with(database, PREVIOUS_KEY) == 1
+    assert await reencrypt_stored_values(database, from_key=PREVIOUS_KEY, to_key=NEW_KEY, require_unchanged=True) == 1
+    replacement: Final = json.loads(str(tables["LiteLLM_MCPServerTable"][0]["static_headers"]))
+    assert decrypt_if_encrypted_with(replacement, NEW_KEY) == '{"X-Api-Key":"header-secret"}'
+    assert await count_values_encrypted_with(database, PREVIOUS_KEY) == 0
+
+
+@pytest.mark.asyncio
+async def test_rotation_encrypts_legacy_mcp_secrets() -> None:
+    headers: Final = {"X-Api-Key": "header-secret"}
+    env: Final = {"MCP_TOKEN": "env-secret"}
+    legacy_credential: Final = base64.urlsafe_b64encode(b"byok-secret").decode()
+    foreign: Final = _encrypted("foreign", UNRELATED_KEY)
+    tables: Final[Tables] = {
+        "LiteLLM_MCPServerTable": [
+            {"server_id": "mcp", "static_headers": headers, "env": json.dumps(env)},
+            {"server_id": "empty", "static_headers": {}, "env": "{}"},
+        ],
+        "LiteLLM_MCPUserCredentials": [
+            {"id": "legacy", "credential_b64": legacy_credential},
+            {"id": "foreign", "credential_b64": foreign},
+        ],
+    }
+    database: Final = _FakeDatabase(tables)
+
+    assert (
+        await reencrypt_stored_values(
+            database, from_key=PREVIOUS_KEY, to_key=NEW_KEY, require_unchanged=True, upgrade_legacy_mcp=True
+        )
+        == 3
+    )
+    server, empty = tables["LiteLLM_MCPServerTable"]
+    for field, expected in (("static_headers", headers), ("env", env)):
+        ciphertext = json.loads(str(server[field]))
+        assert decrypt_if_encrypted_with(ciphertext, NEW_KEY) == json.dumps(expected, separators=(",", ":"))
+    assert (empty["static_headers"], empty["env"]) == ({}, "{}")
+    assert (
+        decrypt_if_encrypted_with(str(tables["LiteLLM_MCPUserCredentials"][0]["credential_b64"]), NEW_KEY)
+        == "byok-secret"
+    )
+    assert tables["LiteLLM_MCPUserCredentials"][1]["credential_b64"] == foreign
 
 
 def test_replacing_ciphertexts_keeps_structure_markers_and_non_strings():
@@ -585,10 +750,290 @@ async def test_boot_leaves_the_database_alone_unless_a_migration_was_requested_a
     assert len(logged) == (0 if outcome is None else 1)
 
 
+NEW_SALT_KEY: Final = "rotated-salt-key-for-tests"
+_IN_A_COLUMN_THAT_HOLDS_NO_SECRETS: Final = "unmarked, so never selected"
+
+
+def _plaintexts_readable_with(tables: Tables, key: str) -> list[str]:
+    found: Final[list[str]] = []
+
+    def keep(value: str) -> None:
+        plaintext: Final = decrypt_if_encrypted_with(value.removeprefix("litellm_enc::"), key)
+        if plaintext is not None and plaintext != _IN_A_COLUMN_THAT_HOLDS_NO_SECRETS:
+            found.append(plaintext)
+
+    for rows in tables.values():
+        for row in rows:
+            for stored in row.values():
+                replace_ciphertexts(TypeAdapter(JsonValue).validate_python(stored), keep)
+    return sorted(found)
+
+
 @pytest.mark.asyncio
-async def test_guardrail_params_move_to_the_new_key_and_legacy_plaintext_rows_are_left_alone():
+@pytest.mark.parametrize("algorithm", [None, ALGO_AES_GCM], ids=["xsalsa20", "aes-256-gcm"])
+async def test_boot_moves_every_value_from_the_previous_salt_key_to_the_new_salt_key(
+    monkeypatch: pytest.MonkeyPatch, algorithm: str | None
+) -> None:
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {} if algorithm is None else {ENCRYPTION_ALGORITHM_SETTING: algorithm}
+    )
+    tables: Final = _seeded_tables()
+    readable_before: Final = _plaintexts_readable_with(tables, PREVIOUS_KEY)
+    under_another_key_before: Final = _plaintexts_readable_with(tables, UNRELATED_KEY)
+    logged: Final[list[str]] = []
+
+    outcome: Final = await migrate_from_salt_key_if_requested(
+        environ={MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY, SALT_KEY_ENV_VAR: NEW_SALT_KEY},
+        master_key=NEW_KEY,
+        connected_database=lambda: _FakeDatabase(tables),
+        log=logged.append,
+        raise_unless_tolerated=_raise,
+    )
+
+    assert outcome == Migrated(migrated=_VALUES_UNDER_THE_PREVIOUS_KEY, remaining=0)
+    assert len(readable_before) == _VALUES_UNDER_THE_PREVIOUS_KEY
+    assert _plaintexts_readable_with(tables, NEW_SALT_KEY) == readable_before
+    assert _plaintexts_readable_with(tables, PREVIOUS_KEY) == []
+    assert _plaintexts_readable_with(tables, NEW_KEY) == []
+    assert _plaintexts_readable_with(tables, UNRELATED_KEY) == under_another_key_before
+    assert logged == [
+        f"Re-encrypting {_VALUES_UNDER_THE_PREVIOUS_KEY} stored value(s) from the {MIGRATE_FROM_SALT_KEY_ENV_VAR} "
+        "key to the new salt key.",
+        f"Done re-encrypting {_VALUES_UNDER_THE_PREVIOUS_KEY} stored value(s) with the new salt key. You may now "
+        f"delete the {MIGRATE_FROM_SALT_KEY_ENV_VAR} environment variable.",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_boot_moves_values_to_the_master_key_when_the_salt_key_was_removed() -> None:
+    tables: Final = _seeded_tables()
+    readable_before: Final = _plaintexts_readable_with(tables, PREVIOUS_KEY)
+    logged: Final[list[str]] = []
+
+    outcome: Final = await migrate_from_salt_key_if_requested(
+        environ={MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY},
+        master_key=NEW_KEY,
+        connected_database=lambda: _FakeDatabase(tables),
+        log=logged.append,
+        raise_unless_tolerated=_raise,
+    )
+
+    assert outcome == Migrated(migrated=_VALUES_UNDER_THE_PREVIOUS_KEY, remaining=0)
+    assert _plaintexts_readable_with(tables, NEW_KEY) == readable_before
+    assert _plaintexts_readable_with(tables, PREVIOUS_KEY) == []
+    assert logged[-1].startswith(
+        f"Done re-encrypting {_VALUES_UNDER_THE_PREVIOUS_KEY} stored value(s) with the master key."
+    )
+
+
+@pytest.mark.asyncio
+async def test_previous_salt_key_left_set_after_the_migration_writes_nothing_and_says_it_can_go() -> None:
+    database: Final = _FakeDatabase(_seeded_tables())
+    environ: Final = {MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY, SALT_KEY_ENV_VAR: NEW_SALT_KEY}
+    await migrate_from_salt_key_if_requested(
+        environ=environ,
+        master_key=NEW_KEY,
+        connected_database=lambda: database,
+        log=lambda line: None,
+        raise_unless_tolerated=_raise,
+    )
+    writes_after_the_migration: Final = list(database.writes)
+    stored_after_the_migration: Final = json.dumps(database.tables)
+    logged: Final[list[str]] = []
+
+    outcome: Final = await migrate_from_salt_key_if_requested(
+        environ=environ,
+        master_key=NEW_KEY,
+        connected_database=lambda: database,
+        log=logged.append,
+        raise_unless_tolerated=_raise,
+    )
+
+    assert outcome is NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY
+    assert logged == [
+        f"{MIGRATE_FROM_SALT_KEY_ENV_VAR} is still set, but nothing in the database is left to migrate from that "
+        f"key. You may now delete {MIGRATE_FROM_SALT_KEY_ENV_VAR}."
+    ]
+    assert database.writes == writes_after_the_migration
+    assert json.dumps(database.tables) == stored_after_the_migration
+
+
+@pytest.mark.asyncio
+async def test_values_edited_during_the_salt_key_migration_are_reported_as_still_on_the_previous_key() -> None:
+    tables: Final[Tables] = {"LiteLLM_MCPUserCredentials": [{"id": "cred-row-1", "credential_b64": _encrypted("byok-secret")}]}
+    stored_before: Final = json.dumps(tables)
+
+    class _EveryWriteLosesToAConcurrentEdit(_FakeDatabase):
+        async def execute_raw(self, query: str, *args: object) -> int:
+            return 0
+
+    logged: Final[list[str]] = []
+
+    outcome: Final = await migrate_from_salt_key_if_requested(
+        environ={MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY, SALT_KEY_ENV_VAR: NEW_SALT_KEY},
+        master_key=NEW_KEY,
+        connected_database=lambda: _EveryWriteLosesToAConcurrentEdit(tables),
+        log=logged.append,
+        raise_unless_tolerated=_raise,
+    )
+
+    assert outcome == Migrated(migrated=0, remaining=1)
+    assert json.dumps(tables) == stored_before
+    assert logged[-1] == (
+        "Re-encrypted 0 stored value(s), but 1 are still encrypted with the previous key because they changed "
+        f"during the migration. Keep {MIGRATE_FROM_SALT_KEY_ENV_VAR} set and restart the proxy to migrate them."
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "environ, master_key, outcome",
+    [
+        ({SALT_KEY_ENV_VAR: NEW_SALT_KEY}, NEW_KEY, None),
+        ({MIGRATE_FROM_MASTER_KEY_ENV_VAR: PREVIOUS_KEY, SALT_KEY_ENV_VAR: NEW_SALT_KEY}, NEW_KEY, None),
+        ({MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY}, None, None),
+        (
+            {MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY, SALT_KEY_ENV_VAR: PREVIOUS_KEY},
+            NEW_KEY,
+            NothingToMigrate.NOTHING_ENCRYPTED_WITH_PREVIOUS_KEY,
+        ),
+    ],
+    ids=["variable-not-set", "only-the-master-key-variable-set", "no-key-to-migrate-to", "salt-key-unchanged"],
+)
+async def test_boot_leaves_the_database_alone_unless_a_salt_key_migration_was_requested_and_can_apply(
+    environ: dict[str, str], master_key: str | None, outcome: NothingToMigrate | None
+) -> None:
+    logged: Final[list[str]] = []
+
+    result: Final = await migrate_from_salt_key_if_requested(
+        environ=environ,
+        master_key=master_key,
+        connected_database=_DatabaseThatMustNotBeTouched,
+        log=logged.append,
+        raise_unless_tolerated=_raise,
+    )
+
+    assert result is outcome
+    assert len(logged) == (0 if outcome is None else 1)
+
+
+@pytest.mark.asyncio
+async def test_boot_stops_on_a_failed_salt_key_migration_and_says_to_keep_the_variable() -> None:
+    logged: Final[list[str]] = []
+
+    with pytest.raises(ConnectionError, match="Can't reach database server"):
+        await migrate_from_salt_key_if_requested(
+            environ={MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY, SALT_KEY_ENV_VAR: NEW_SALT_KEY},
+            master_key=NEW_KEY,
+            connected_database=lambda: _DatabaseIsDown(_seeded_tables()),
+            log=logged.append,
+            raise_unless_tolerated=_raise,
+        )
+
+    assert logged == [
+        f"Could not migrate stored values from the {MIGRATE_FROM_SALT_KEY_ENV_VAR} key (ConnectionError: Can't reach "
+        "database server). Values still encrypted with the previous key cannot be read until the migration "
+        f"succeeds. Keep {MIGRATE_FROM_SALT_KEY_ENV_VAR} set and restart the proxy once the database is reachable."
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_name", [SALT_KEY_ENV_VAR, SALT_KEY_ENV_VAR.lower()])
+async def test_boot_refuses_the_salt_key_migration_when_the_database_stores_a_salt_key(stored_name: str) -> None:
+    tables: Final = _seeded_tables()
+    tables["LiteLLM_Config"][0]["param_value"] = {stored_name: _encrypted(PREVIOUS_KEY)}
+    before: Final = copy.deepcopy(tables)
+    database: Final = _FakeDatabase(tables)
+    logged: Final[list[str]] = []
+    refusal: Final = (
+        f"{MIGRATE_FROM_SALT_KEY_ENV_VAR} is set, but the database's stored environment variables hold "
+        f"{SALT_KEY_ENV_VAR}, which would replace the new salt key and leave every migrated value unreadable. "
+        f'Nothing was migrated. Delete {SALT_KEY_ENV_VAR} from the "environment_variables" row of '
+        '"LiteLLM_Config", then start the proxy again.'
+    )
+
+    with pytest.raises(SaltKeyStoredInDatabaseError) as raised:
+        await migrate_from_salt_key_if_requested(
+            environ={MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY, SALT_KEY_ENV_VAR: NEW_SALT_KEY},
+            master_key=NEW_KEY,
+            connected_database=lambda: database,
+            log=logged.append,
+            raise_unless_tolerated=_tolerate,
+        )
+
+    assert str(raised.value) == refusal
+    assert logged == [refusal]
+    assert tables == before
+    assert database.writes == []
+
+
+@pytest.mark.asyncio
+async def test_a_restart_refuses_a_stored_salt_key_when_everything_is_already_on_the_new_salt_key() -> None:
+    tables: Final = _seeded_tables()
+    database: Final = _FakeDatabase(tables)
+    environ: Final = {MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY, SALT_KEY_ENV_VAR: NEW_SALT_KEY}
+    first_boot: Final = await migrate_from_salt_key_if_requested(
+        environ=environ,
+        master_key=NEW_KEY,
+        connected_database=lambda: database,
+        log=lambda _: None,
+        raise_unless_tolerated=_raise,
+    )
+    assert first_boot == Migrated(migrated=_VALUES_UNDER_THE_PREVIOUS_KEY, remaining=0)
+    tables["LiteLLM_Config"][0]["param_value"] = {SALT_KEY_ENV_VAR: _encrypted("a-stored-salt-key", NEW_SALT_KEY)}
+    before_restart: Final = copy.deepcopy(tables)
+    writes_before_restart: Final = list(database.writes)
+
+    with pytest.raises(SaltKeyStoredInDatabaseError):
+        await migrate_from_salt_key_if_requested(
+            environ=environ,
+            master_key=NEW_KEY,
+            connected_database=lambda: database,
+            log=lambda _: None,
+            raise_unless_tolerated=_tolerate,
+        )
+
+    assert tables == before_restart
+    assert database.writes == writes_before_restart
+
+
+@pytest.mark.asyncio
+async def test_a_null_stored_salt_key_is_never_applied_so_the_salt_key_migration_runs() -> None:
+    tables: Final = _seeded_tables()
+    tables["LiteLLM_Config"][0]["param_value"] = {SALT_KEY_ENV_VAR: None}
+
+    outcome: Final = await migrate_from_salt_key_if_requested(
+        environ={MIGRATE_FROM_SALT_KEY_ENV_VAR: PREVIOUS_KEY, SALT_KEY_ENV_VAR: NEW_SALT_KEY},
+        master_key=NEW_KEY,
+        connected_database=lambda: _FakeDatabase(tables),
+        log=lambda _: None,
+        raise_unless_tolerated=_raise,
+    )
+
+    assert isinstance(outcome, Migrated), outcome
+    assert outcome.remaining == 0
+
+
+@pytest.mark.asyncio
+async def test_master_key_migration_still_runs_when_the_database_stores_a_salt_key() -> None:
+    tables: Final = _seeded_tables()
+    tables["LiteLLM_Config"][0]["param_value"] = {SALT_KEY_ENV_VAR: _encrypted("a-stored-salt-key")}
+
+    outcome: Final = await migrate_if_requested(
+        environ={MIGRATE_FROM_MASTER_KEY_ENV_VAR: PREVIOUS_KEY},
+        master_key=NEW_KEY,
+        connected_database=lambda: _FakeDatabase(tables),
+        log=lambda _: None,
+        raise_unless_tolerated=_raise,
+    )
+
+    assert outcome == Migrated(migrated=_VALUES_UNDER_THE_PREVIOUS_KEY, remaining=0)
+
+
+@pytest.mark.asyncio
+async def test_guardrail_params_move_to_the_new_key_and_legacy_plaintext_rows_are_left_alone() -> None:
     legacy_params = {"guardrail": "generic_guardrail_api", "api_key": "legacy-plaintext-key"}
-    tables: Tables = {
+    tables: Final[Tables] = {
         "LiteLLM_GuardrailsTable": [
             {
                 "guardrail_id": "guardrail-1",
@@ -600,7 +1045,7 @@ async def test_guardrail_params_move_to_the_new_key_and_legacy_plaintext_rows_ar
             {"guardrail_id": "guardrail-legacy", "litellm_params": dict(legacy_params)},
         ]
     }
-    database = _FakeDatabase(tables)
+    database: Final = _FakeDatabase(tables)
 
     assert await reencrypt_stored_values(database, from_key=PREVIOUS_KEY, to_key=NEW_KEY) == 1
 
@@ -609,3 +1054,98 @@ async def test_guardrail_params_move_to_the_new_key_and_legacy_plaintext_rows_ar
     assert decrypt_if_encrypted_with(migrated_key.removeprefix("litellm_enc::"), NEW_KEY) == "guardrail-vendor-key"
     assert tables["LiteLLM_GuardrailsTable"][1]["litellm_params"] == legacy_params
     assert database.writes == [("LiteLLM_GuardrailsTable", "litellm_params", "guardrail-1")]
+
+
+def _profiles_of(tables: Tables, server: int = 0) -> tuple[dict[str, str], ...]:
+    return TypeAdapter(tuple[dict[str, str], ...]).validate_python(
+        tables["LiteLLM_MCPServerTable"][server]["additional_auth"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_aes_migration_moves_profile_secrets_to_the_new_algorithm_and_nothing_else(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tables: Final = _seeded_tables()
+    before: Final = _profiles_of(json.loads(json.dumps(tables)))
+    monkeypatch.setattr(proxy_server, "general_settings", {ENCRYPTION_ALGORITHM_SETTING: ALGO_AES_GCM})
+    database: Final = _FakeDatabase(tables)
+
+    assert await reencrypt_auth_profile_secrets(
+        database, from_key=PREVIOUS_KEY, to_key=PREVIOUS_KEY
+    ) == ProfileRotation(rotated=2, conflicts=0)
+
+    build, foreign = _profiles_of(tables)
+    assert build["client_id"].startswith(V2_GCM_PREFIX) and build["client_secret"].startswith(V2_GCM_PREFIX)
+    assert {
+        **build,
+        "client_id": decrypt_if_encrypted_with(build["client_id"], PREVIOUS_KEY),
+        "client_secret": decrypt_if_encrypted_with(build["client_secret"], PREVIOUS_KEY),
+    } == {**before[0], "client_id": "build-client", "client_secret": "build-secret"}
+    assert foreign == before[1]
+    assert database.writes == [("LiteLLM_MCPServerTable", "additional_auth", "mcp-1")]
+
+
+@pytest.mark.asyncio
+async def test_aes_migration_writes_nothing_when_run_a_second_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {ENCRYPTION_ALGORITHM_SETTING: ALGO_AES_GCM})
+    database: Final = _FakeDatabase(_seeded_tables())
+    await reencrypt_auth_profile_secrets(database, from_key=PREVIOUS_KEY, to_key=PREVIOUS_KEY)
+    writes_after_the_first_run: Final = list(database.writes)
+
+    assert await reencrypt_auth_profile_secrets(
+        database, from_key=PREVIOUS_KEY, to_key=PREVIOUS_KEY
+    ) == ProfileRotation(rotated=0, conflicts=0)
+    assert database.writes == writes_after_the_first_run
+
+
+@pytest.mark.asyncio
+async def test_aes_migration_counts_a_profile_edited_after_it_was_read_as_a_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tables: Final = _seeded_tables()
+    monkeypatch.setattr(proxy_server, "general_settings", {ENCRYPTION_ALGORITHM_SETTING: ALGO_AES_GCM})
+
+    result: Final = await reencrypt_auth_profile_secrets(
+        _SomeoneEditsEachRowAfterItIsRead(tables), from_key=PREVIOUS_KEY, to_key=PREVIOUS_KEY
+    )
+
+    assert result == ProfileRotation(rotated=0, conflicts=1)
+    assert tables["LiteLLM_MCPServerTable"][0]["additional_auth"] == []
+
+
+@pytest.mark.asyncio
+async def test_profile_sets_are_read_as_stored_and_malformed_values_are_kept() -> None:
+    tables: Final = _seeded_tables()
+
+    assert await stored_auth_profile_sets(_FakeDatabase(tables)) == (
+        "{invalid",
+        tables["LiteLLM_MCPServerTable"][0]["additional_auth"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_profiles_are_skipped_when_the_column_does_not_exist() -> None:
+    tables: Final = _seeded_tables()
+    database: Final = _FakeDatabase(tables, tables_missing_from_the_schema=frozenset({"LiteLLM_MCPServerTable"}))
+
+    assert await stored_auth_profile_sets(database) == ()
+    assert await reencrypt_auth_profile_secrets(database, from_key=PREVIOUS_KEY, to_key=NEW_KEY) == ProfileRotation(
+        rotated=0, conflicts=0
+    )
+
+
+@pytest.mark.asyncio
+async def test_aes_migration_locks_the_profile_rows_in_server_id_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    profile = {"id": "Build", "auth_type": "bearer_token", "authentication_token": _encrypted("secret")}
+    monkeypatch.setattr(proxy_server, "general_settings", {ENCRYPTION_ALGORITHM_SETTING: ALGO_AES_GCM})
+    tables: Final[Tables] = {
+        "LiteLLM_MCPServerTable": [
+            {"server_id": server_id, "additional_auth": [dict(profile)]} for server_id in ("tickets", "Alpha", "build")
+        ]
+    }
+    database: Final = _FakeDatabase(tables)
+
+    await reencrypt_auth_profile_secrets(database, from_key=PREVIOUS_KEY, to_key=PREVIOUS_KEY)
+
+    assert [server_id for _, _, server_id in database.writes] == ["Alpha", "build", "tickets"]

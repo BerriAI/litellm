@@ -102,6 +102,22 @@ impl<V: Clone> Memory<V> {
         })
     }
 
+    /// Returns the value chosen while holding the same lock as local writers.
+    pub fn get_or_fill(
+        &self,
+        key: &str,
+        value: V,
+        ttl: Duration,
+        keep: impl FnOnce(&V) -> bool,
+    ) -> Result<V, Error> {
+        self.cache.update(key, Expiry::Refresh(Some(ttl)), |held| {
+            if let Some(current) = held.filter(|entry| keep(entry)) {
+                return Ok((None, current.clone()));
+            }
+            Ok((Some(value.clone()), value))
+        })
+    }
+
     pub fn delete(&self, key: &str) -> Result<(), Error> {
         self.cache.delete_cache(key)
     }

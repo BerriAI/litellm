@@ -5,7 +5,7 @@ from typing import Final
 from pydantic import TypeAdapter
 
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 
 _DECODED_RESPONSE: Final = TypeAdapter(object)
 
@@ -106,7 +106,7 @@ def normalize_tool_schema(tool: Mapping[str, object]) -> Mapping[str, object]:
     return normalized_tool
 
 
-def validate_schema(schema: dict, response: str):
+def validate_schema(schema: Mapping[str, object], response: str):
     """
     Validate if the returned json response follows the schema.
 

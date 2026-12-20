@@ -1,10 +1,14 @@
 import logging
 import os
+from collections.abc import Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 
+import litellm
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.chat.transformation import ChatCallTarget
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionRequest
 
 if TYPE_CHECKING:
@@ -50,14 +54,14 @@ class HuggingFaceChatConfig(OpenAIGPTConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: Mapping[str, object],
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         default_headers: Final = {
             "content-type": "application/json",
         }
@@ -88,8 +92,8 @@ class HuggingFaceChatConfig(OpenAIGPTConfig):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
         """
@@ -130,9 +134,9 @@ class HuggingFaceChatConfig(OpenAIGPTConfig):
         model: str,
         messages: list[AllMessageValues],
         optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
-    ) -> dict:
+        litellm_params: Mapping[str, object],
+        headers: Mapping[str, object],
+    ) -> dict[str, object]:
         lacks_explicit_api_base: Final = not litellm_params.get("api_base")
         if not lacks_explicit_api_base or _api_base_from_env():
             endpoint_messages: Final = (
@@ -163,3 +167,14 @@ class HuggingFaceChatConfig(OpenAIGPTConfig):
 
         messages = self._transform_messages(messages=messages, model=mapped_model)
         return dict(ChatCompletionRequest(model=mapped_model, messages=messages, **optional_params))
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_key=target.api_key
+            or litellm.huggingface_key
+            or os.environ.get("HF_TOKEN")
+            or os.environ.get("HUGGINGFACE_API_KEY")
+            or litellm.api_key,
+            headers=target.headers or litellm.headers,
+        )

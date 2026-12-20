@@ -1,31 +1,50 @@
 use std::{sync::Arc, time::Duration};
 
+use litellm_cache_redis::RedisCache;
+use litellm_cache_response::{ResponseCache, ResponseCacheCodec, ResponseCacheConfig};
+use litellm_callbacks_prometheus::services::Services;
 use litellm_circuit_breaker::Config as BreakerConfig;
-use litellm_config::{CacheSettings, Config, RedisSettings};
+use litellm_config::{CacheMode, CacheSettings, Config, Environment, RedisSettings};
 use litellm_env::Lookup;
+use litellm_gateway_inference::{ResponseCaching, RoutingCache};
 use litellm_http::ClientVariant;
-use litellm_python_compat::flags::{lower_is_true, str_to_bool_or_truthy};
+use litellm_python_compat::{
+    flags::{coerces_to_true, lower_is_true, redis_str_to_bool},
+    number::seconds,
+};
 use litellm_redis_client::{RedisClient, RedisEvents};
 use litellm_redis_connect::{HostServices, RedisHosts, TracingEvents};
 use litellm_redis_resolve::{Expected, Surface};
+use litellm_redis_store::{Remote, RouterTiers};
 use litellm_redis_types::Resolution;
 use litellm_secrets::SecretResolver;
 use serde::Deserialize;
 
-use crate::{Error, Resources};
+use crate::{Error, Resources, services::RedisCalls};
 
 const ENVIRONMENT_PING_TIMEOUT: Duration = Duration::from_secs(2);
+/// `BaseCache`'s `default_ttl`, which `RedisCache` keeps while `litellm.default_redis_ttl` is unset.
+const ROUTER_REDIS_DEFAULT_TTL: Duration = Duration::from_secs(60);
 type Params = Resolution;
+/// The name `_is_call_type_supported_by_cache` reads for a `/v1/messages` call: the `@client`
+/// function the proxy's router calls.
+const MESSAGES_CALL_TYPE: &str = "anthropic_messages";
+/// What the native cache's keys start with, under the Redis client's namespace.
+const RESPONSE_CACHE_PREFIX: &str = "litellm";
 
 #[derive(Clone, Default)]
 pub struct RedisClients {
     pub coordination: Option<RedisClient>,
     pub transaction_buffer: Option<RedisClient>,
     pub response_cache: Option<RedisClient>,
+    /// The Redis `router_settings` names, else the coordination Redis, which the proxy attaches to
+    /// a router that names none.
+    pub router: Option<RedisClient>,
 }
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Plan {
+    router: Option<Params>,
     coordination: Option<Target>,
     transaction_buffer_fallback: Option<Params>,
     response_cache: Option<Params>,
@@ -38,6 +57,7 @@ enum Target {
 }
 
 pub(crate) async fn plan(config: &Config, secrets: &SecretResolver) -> Result<Plan, Error> {
+    let router = resolve(Surface::Router(&config.router_settings.redis), secrets).await?;
     let response_cache = match redis_cache_params(config) {
         Some(settings) => resolve(Surface::CacheParams(settings), secrets).await?,
         None => None,
@@ -54,29 +74,49 @@ pub(crate) async fn plan(config: &Config, secrets: &SecretResolver) -> Result<Pl
             (None, false) => optional_environment(secrets).await.map(Target::Environment),
         },
     };
-    let transaction_buffer_fallback = match (&coordination, use_transaction_buffer(config)) {
+    let transaction_buffer_fallback = match (
+        &coordination,
+        config.general_settings.use_redis_transaction_buffer == Some(true),
+    ) {
         (Some(Target::Configured(_)), _) | (_, false) => None,
         (Some(Target::Environment(_)) | None, true) => {
             resolve(Surface::Environment, secrets).await?
         }
     };
     Ok(Plan {
+        router,
         coordination,
         transaction_buffer_fallback,
         response_cache,
     })
 }
 
-pub(crate) async fn connect(config: &Config, resources: &Resources) -> Result<RedisClients, Error> {
+/// The Redis clients `config` names, whose calls are recorded in `services` when it is set.
+pub(crate) async fn connect(
+    config: &Config,
+    resources: &Resources,
+    services: Option<Arc<Services>>,
+) -> Result<RedisClients, Error> {
     let plan = plan(config, &resources.secrets).await?;
     let environment: &dyn Lookup = resources.environment.as_ref();
+    if asks_for_password_refresh(config, environment) {
+        tracing::warn!(
+            "password_refresh is on, but the Rust gateway's Redis clients read the Redis password once at startup, so a rotated password needs a restart while LITELLM_RUST_FIRST is on"
+        );
+    }
     let breaker = breaker_config(environment)?;
-    let events: Arc<dyn RedisEvents> = Arc::new(TracingEvents::new(environment));
+    let hosts = RedisHosts::default();
+    let calls = Arc::new(RedisCalls {
+        logged: Arc::new(TracingEvents::new(environment)),
+        services,
+        breakers: hosts.breaker_registry(),
+        runtime: tokio::runtime::Handle::current(),
+    });
+    let events: Arc<dyn RedisEvents> = calls.clone();
     let http = resources
         .core
         .pool
         .client(&resources.http, ClientVariant::Provider)?;
-    let hosts = RedisHosts::default();
     let client = |params: Params| -> Result<RedisClient, Error> {
         Ok(hosts.client(
             params,
@@ -108,11 +148,110 @@ pub(crate) async fn connect(config: &Config, resources: &Resources) -> Result<Re
         (None, None) => None,
     };
     let response_cache = plan.response_cache.map(client).transpose()?;
+    let router = match plan.router {
+        Some(params) => Some(client(params)?),
+        None => coordination.clone(),
+    };
+    calls.record_breaker_phases();
     Ok(RedisClients {
         coordination,
         transaction_buffer,
         response_cache,
+        router,
     })
+}
+
+/// The intervals a Python process reads the routing state at: its defaults unless
+/// `DEFAULT_COOLDOWN_REDIS_READ_INTERVAL_SECONDS` or `DEFAULT_MAX_REDIS_BATCH_CACHE_SIZE` says
+/// otherwise.
+fn router_tiers(environment: &Environment) -> RouterTiers {
+    let defaults = RouterTiers::default();
+    RouterTiers {
+        cooldown_refresh: environment
+            .default_cooldown_redis_read_interval_seconds
+            .and_then(|interval| seconds(interval).ok())
+            .unwrap_or(defaults.cooldown_refresh),
+        tracked_reads: environment
+            .default_max_redis_batch_cache_size
+            .and_then(|size| usize::try_from(size).ok())
+            .unwrap_or(defaults.tracked_reads),
+        ..defaults
+    }
+}
+
+/// The routing state on the router's Redis, in memory alone when there is none.
+pub(crate) fn routing(redis: &RedisClients, environment: &Environment) -> RoutingCache {
+    let remote = redis.router.clone().map(|client| Remote {
+        client,
+        default_ttl: ROUTER_REDIS_DEFAULT_TTL,
+    });
+    RoutingCache::new(remote, router_tiers(environment))
+}
+
+/// The response cache `/v1/messages` is served from: the `cache_params` Redis, while its settings
+/// cache Messages calls without the caller opting in, as `litellm.Cache` would.
+pub(crate) fn response_caching(config: &Config, redis: &RedisClients) -> Option<ResponseCaching> {
+    let client = redis.response_cache.clone()?;
+    let settings = redis_cache_params(config)?.response_cache().ok()?;
+    let cached = settings.mode == CacheMode::DefaultOn && settings.caches(MESSAGES_CALL_TYPE);
+    cached.then(|| ResponseCaching {
+        service: Arc::new(
+            ResponseCache::new(Arc::new(RedisCache::new(
+                client,
+                ResponseCacheCodec,
+                settings.ttl,
+            )))
+            .with_config(ResponseCacheConfig {
+                namespace: RESPONSE_CACHE_PREFIX.to_owned(),
+                max_entry_bytes: usize::MAX,
+            }),
+        ),
+        max_messages: settings.max_messages,
+    })
+}
+
+/// `password_refresh_enabled` in `litellm/_redis.py` for one `password_refresh` value: an `os.environ/` reference is
+/// read first, then `_coerces_to_true` decides.
+fn setting_asks(value: Option<litellm_python_compat::Value>, environment: &dyn Lookup) -> bool {
+    match value {
+        Some(litellm_python_compat::Value::Str(text)) => match text.strip_prefix("os.environ/") {
+            Some(name) => environment
+                .get(name)
+                .is_some_and(|value| redis_str_to_bool(&value)),
+            None => redis_str_to_bool(&text),
+        },
+        Some(other) => coerces_to_true(&other),
+        None => false,
+    }
+}
+
+/// Whether the config or the environment turns on `password_refresh`, which the Python proxy reads to re-read a
+/// rotated Redis password and the gateway's own Redis clients do not support.
+fn asks_for_password_refresh(config: &Config, environment: &dyn Lookup) -> bool {
+    let block_asks = |settings: Option<&RedisSettings>| {
+        setting_asks(
+            settings
+                .and_then(|settings| settings.fields().get("password_refresh"))
+                .and_then(|value| litellm_python_compat::Value::deserialize(value).ok()),
+            environment,
+        )
+    };
+    let router_asks = setting_asks(
+        config
+            .router_settings
+            .redis
+            .cache_kwargs
+            .as_ref()
+            .and_then(|kwargs| kwargs.get("password_refresh"))
+            .and_then(|value| litellm_python_compat::Value::deserialize(value).ok()),
+        environment,
+    );
+    block_asks(redis_cache_params(config))
+        || block_asks(config.general_settings.coordination_redis.as_ref())
+        || router_asks
+        || environment
+            .get("REDIS_PASSWORD_REFRESH")
+            .is_some_and(|text| redis_str_to_bool(&text))
 }
 
 fn redis_cache_params(config: &Config) -> Option<&RedisSettings> {
@@ -144,15 +283,6 @@ async fn optional_environment(secrets: &SecretResolver) -> Option<Params> {
             None
         }
     }
-}
-
-fn use_transaction_buffer(config: &Config) -> bool {
-    config
-        .general_settings
-        .additional_fields
-        .get("use_redis_transaction_buffer")
-        .and_then(|value| litellm_python_compat::Value::deserialize(value).ok())
-        .is_some_and(|value| str_to_bool_or_truthy(&value))
 }
 
 async fn reachable(client: RedisClient) -> Option<RedisClient> {
@@ -231,13 +361,15 @@ fn environment_value<T>(
 mod tests {
     use std::{collections::HashMap, sync::Arc, time::Duration};
 
-    use litellm_config::Config;
-    use litellm_redis_client::{Standalone, StaticAuth, commands};
+    use litellm_config::{Config, Environment};
+    use litellm_redis_client::{Namespace, Standalone, StaticAuth, commands};
+    use litellm_redis_store::{RouterTiers, cache_invalidation, config_sync};
     use litellm_redis_testing::RedisServer;
     use litellm_redis_types::{Auth, HealthCheck};
+    use litellm_router_core::{RouterCache, health::CooldownValue};
     use rstest::rstest;
 
-    use super::{Params, Plan, Target, plan, use_transaction_buffer};
+    use super::{Params, Plan, Target, asks_for_password_refresh, plan};
     use crate::{Error, Resources};
 
     fn resources(config: &Config, environment: &[(&str, &str)]) -> Resources {
@@ -256,17 +388,21 @@ mod tests {
         config: &Config,
         environment: &[(&str, &str)],
     ) -> Result<super::RedisClients, Error> {
-        super::connect(config, &resources(config, environment)).await
+        super::connect(config, &resources(config, environment), None).await
+    }
+
+    fn standalone(name: &str, port: u16, db: i64) -> litellm_redis_client::Target {
+        litellm_redis_client::Target::Standalone(Standalone {
+            host: name.to_owned(),
+            port,
+            tls: None,
+            db,
+        })
     }
 
     fn host(name: &str, port: u16) -> Params {
         Params {
-            target: litellm_redis_client::Target::Standalone(Standalone {
-                host: name.to_owned(),
-                port,
-                tls: None,
-                db: 0,
-            }),
+            target: standalone(name, port, 0),
             auth: Auth::Static(StaticAuth::default()),
             namespace: None,
             timeout: None,
@@ -277,6 +413,52 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::cache_params(
+        "litellm_settings:\n  cache: true\n  cache_params:\n    type: redis\n    host: redis\n    password_refresh: true",
+        &[],
+        true
+    )]
+    #[case::coordination_redis(
+        "general_settings:\n  coordination_redis:\n    host: redis\n    password_refresh: \"True\"",
+        &[],
+        true
+    )]
+    #[case::router_cache_kwargs(
+        "router_settings:\n  redis_host: redis\n  redis_port: 6379\n  cache_kwargs:\n    password_refresh: true",
+        &[],
+        true
+    )]
+    #[case::environment("model_list: []", &[("REDIS_PASSWORD_REFRESH", "yes")], true)]
+    #[case::reference(
+        "general_settings:\n  coordination_redis:\n    host: redis\n    password_refresh: os.environ/REFRESH_FLAG",
+        &[("REFRESH_FLAG", "true")],
+        true
+    )]
+    #[case::number(
+        "litellm_settings:\n  cache: true\n  cache_params:\n    type: redis\n    host: redis\n    password_refresh: 1",
+        &[],
+        true
+    )]
+    #[case::off(
+        "general_settings:\n  coordination_redis:\n    host: redis\n    password_refresh: false",
+        &[("REDIS_PASSWORD_REFRESH", "false")],
+        false
+    )]
+    fn password_refresh_is_noticed_wherever_the_python_proxy_reads_it(
+        #[case] yaml: &str,
+        #[case] environment: &[(&str, &str)],
+        #[case] expected: bool,
+    ) {
+        let config = Config::from_yaml(yaml).unwrap();
+        let resources = resources(&config, environment);
+
+        assert_eq!(
+            asks_for_password_refresh(&config, resources.environment.as_ref()),
+            expected
+        );
+    }
+
     async fn resolved(yaml: &str, environment: &[(&str, &str)]) -> Result<Plan, Error> {
         let config = Config::from_yaml(yaml).unwrap();
         plan(&config, &resources(&config, environment).secrets).await
@@ -285,12 +467,13 @@ mod tests {
     fn configured(coordination: Params, response_cache: Option<Params>) -> Plan {
         Plan {
             coordination: Some(Target::Configured(coordination)),
-            transaction_buffer_fallback: None,
             response_cache,
+            ..NO_REDIS
         }
     }
 
     const NO_REDIS: Plan = Plan {
+        router: None,
         coordination: None,
         transaction_buffer_fallback: None,
         response_cache: None,
@@ -316,12 +499,17 @@ mod tests {
     #[case::environment_only_coordination_is_probed(
         "model_list: []",
         &[("REDIS_HOST", "env")],
-        Plan { coordination: Some(Target::Environment(host("env", 6379))), transaction_buffer_fallback: None, response_cache: None }
+        Plan { coordination: Some(Target::Environment(host("env", 6379))), ..NO_REDIS }
     )]
     #[case::the_transaction_buffer_falls_back_to_the_environment_only_when_enabled(
         "general_settings:\n  use_redis_transaction_buffer: \"true\"",
         &[("REDIS_HOST", "env")],
-        Plan { coordination: Some(Target::Environment(host("env", 6379))), transaction_buffer_fallback: Some(host("env", 6379)), response_cache: None }
+        Plan { coordination: Some(Target::Environment(host("env", 6379))), transaction_buffer_fallback: Some(host("env", 6379)), ..NO_REDIS }
+    )]
+    #[case::router_settings_name_the_routers_own_redis(
+        "router_settings:\n  redis_host: router\n  redis_port: 6380\n  redis_db: 2\n  cache_kwargs:\n    port: 6381",
+        &[("REDIS_HOST", "env")],
+        Plan { router: Some(Params { target: standalone("router", 6381, 2), ..host("router", 6381) }), coordination: Some(Target::Environment(host("env", 6379))), ..NO_REDIS }
     )]
     #[tokio::test]
     async fn resolves_each_redis_role_like_the_proxy(
@@ -332,28 +520,31 @@ mod tests {
         assert_eq!(resolved(yaml, environment).await.unwrap(), expected);
     }
 
-    /// Expected values from `str_to_bool(value) if isinstance(value, str) else value` read as a condition,
-    /// how `get_transaction_buffer_redis_cache` and `should_commit_spend_updates_to_redis` read the setting.
     #[rstest]
-    #[case::text_true("\"true\"", true)]
-    #[case::padded_text("\" True \"", true)]
-    #[case::text_false("\"false\"", false)]
-    #[case::yes_is_not_true("\"yes\"", false)]
-    #[case::on_is_not_true("\"on\"", false)]
-    #[case::text_one_is_not_true("\"1\"", false)]
-    #[case::number_one("1", true)]
-    #[case::number_zero("0", false)]
-    #[case::boolean("true", true)]
-    #[case::null("null", false)]
-    fn the_transaction_buffer_flag_reads_like_str_to_bool(
-        #[case] value: &str,
-        #[case] expected: bool,
+    #[case::omitted("", None)]
+    #[case::null("namespace: null", None)]
+    #[case::empty("namespace: ''", Some(""))]
+    #[case::named("namespace: app", Some("app"))]
+    #[tokio::test]
+    async fn coordination_channels_match_the_proxy(
+        #[case] setting: &str,
+        #[case] proxy: Option<&str>,
     ) {
-        let config = Config::from_yaml(&format!(
-            "general_settings:\n  use_redis_transaction_buffer: {value}"
-        ))
-        .unwrap();
-        assert_eq!(use_transaction_buffer(&config), expected);
+        let yaml =
+            format!("general_settings:\n  coordination_redis:\n    host: redis\n    {setting}");
+        let Some(Target::Configured(params)) = resolved(&yaml, &[]).await.unwrap().coordination
+        else {
+            panic!("expected configured coordination Redis");
+        };
+        let namespace = params.namespace.map(Namespace::new).unwrap_or_default();
+        assert_eq!(
+            cache_invalidation::channel(namespace.as_str()),
+            cache_invalidation::channel(proxy)
+        );
+        assert_eq!(
+            config_sync::channel(namespace.as_str()),
+            config_sync::channel(proxy)
+        );
     }
 
     #[rstest]
@@ -518,6 +709,89 @@ mod tests {
 
     fn port_of(server: &RedisServer) -> String {
         server.url().rsplit(':').next().unwrap().to_owned()
+    }
+
+    #[rstest]
+    #[case::unset(None, None, RouterTiers::default())]
+    #[case::set(
+        Some(2.5),
+        Some(42),
+        RouterTiers { cooldown_refresh: Duration::from_millis(2500), tracked_reads: 42, ..RouterTiers::default() }
+    )]
+    #[case::an_interval_that_is_not_a_time_keeps_the_default(
+        Some(f64::NAN),
+        None,
+        RouterTiers::default()
+    )]
+    fn the_routing_state_is_read_at_the_intervals_the_environment_sets(
+        #[case] interval: Option<f64>,
+        #[case] size: Option<u64>,
+        #[case] tiers: RouterTiers,
+    ) {
+        let environment = Environment {
+            default_cooldown_redis_read_interval_seconds: interval,
+            default_max_redis_batch_cache_size: size,
+            ..Environment::default()
+        };
+
+        assert_eq!(super::router_tiers(&environment), tiers);
+    }
+
+    #[rstest]
+    #[case::the_coordination_redis_when_router_settings_name_none(false)]
+    #[case::the_redis_router_settings_name(true)]
+    #[tokio::test]
+    async fn routing_state_is_shared_through(#[case] named: bool) {
+        let coordination = RedisServer::start().await.unwrap();
+        let own = RedisServer::start().await.unwrap();
+        let router_settings = match named {
+            true => format!(
+                "\nrouter_settings:\n  redis_host: 127.0.0.1\n  redis_port: {}",
+                port_of(&own)
+            ),
+            false => String::new(),
+        };
+        let config = Config::from_yaml(&format!(
+            "general_settings:\n  coordination_redis:\n    host: 127.0.0.1\n    port: {}{router_settings}",
+            port_of(&coordination)
+        ))
+        .unwrap();
+        let resources = resources(&config, &[]);
+        let clients = super::connect(&config, &resources, None).await.unwrap();
+        let routing = super::routing(&clients, &Environment::default());
+
+        routing
+            .put_cooldown(
+                "dep-a",
+                &CooldownValue {
+                    exception_received: "RateLimitError".to_owned(),
+                    status_code: "429".to_owned(),
+                    timestamp: 1_730_000_000.0,
+                    cooldown_time: 30.0,
+                },
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+
+        let held = |server: &RedisServer| {
+            let config = coordination_config(server);
+            async move {
+                connect(&config, &[])
+                    .await
+                    .unwrap()
+                    .coordination
+                    .unwrap()
+                    .send(commands::get::<String>("deployment:dep-a:cooldown"))
+                    .await
+                    .unwrap()
+                    .is_some()
+            }
+        };
+        assert_eq!(
+            (held(&coordination).await, held(&own).await),
+            (!named, named)
+        );
     }
 
     fn coordination_config(server: &RedisServer) -> Config {
