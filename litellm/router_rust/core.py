@@ -4415,14 +4415,18 @@ def _deployment_mode(deployment: Mapping[str, object]) -> str | None:
 
 
 def _known_mode(mode: object) -> str | None:
-    return mode if isinstance(mode, str) and mode.strip() else None
+    if not isinstance(mode, str):
+        return None
+    return mode.strip().lower() or None
 
 
 def _catalog_mode(model: str, custom_llm_provider: str | None) -> object:
-    from litellm.utils import ModelInfoLookupMiss, lookup_catalog_model_info
+    from litellm.utils import ModelInfoLookupMiss, catalog_with_runtime_registrations, lookup_catalog_model_info
 
     info: Final = lookup_catalog_model_info(model, custom_llm_provider)
-    return None if isinstance(info, ModelInfoLookupMiss) else info.get("mode")
+    key: Final = None if isinstance(info, ModelInfoLookupMiss) else info.get("key")
+    row: Final = catalog_with_runtime_registrations().get(key) if isinstance(key, str) else None
+    return None if row is None else row.get("mode")
 
 
 def _no_deployment_serves_ocr(deployments: Sequence[Mapping[str, object]] | None) -> bool:
@@ -6282,7 +6286,7 @@ class _Driver:
                 self._walk.targets().record_skip(target, FallbackSkipReason.NOT_AUTHORIZED)
                 return False
             if self._plan.handler in _OCR_HANDLERS and _no_deployment_serves_ocr(
-                self._core.registry().deployments(target, source="group")
+                self._core.registry().deployments(target, source="group", team_id=get_request_team_id(request))
             ):
                 self._walk.targets().record_skip(target, FallbackSkipReason.MODE_INCOMPATIBLE)
                 return False

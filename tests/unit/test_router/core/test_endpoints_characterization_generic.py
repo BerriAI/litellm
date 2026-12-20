@@ -313,6 +313,93 @@ async def test_an_ocr_fallback_still_tries_a_group_whose_mode_is_blank(make_core
     assert host.deployments_called() == ["ocr", "blank"]
 
 
+@pytest.mark.parametrize("mode", ["OCR", " ocr", "ocr "])
+async def test_an_ocr_fallback_tries_a_group_whose_mode_says_ocr_in_any_case_or_spacing(
+    make_core: MakeCore, host: EndpointHost, mode: str
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), deployment("spelled-ocr-fallback", "spelled-ocr", model_info={"mode": mode})],
+        fallbacks=[{"document-ocr": ["spelled-ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "spelled-ocr"]
+
+
+async def test_an_ocr_fallback_skips_a_group_with_no_mode_whose_base_model_the_cost_map_lists_for_chat(
+    make_core: MakeCore, host: EndpointHost
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            *_ocr_model_list(),
+            deployment(
+                "based-chat-fallback", "based-chat", model_info={"base_model": f"openai/{_cost_map_chat_model()}"}
+            ),
+        ],
+        fallbacks=[{"document-ocr": ["based-chat-fallback", "ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "ocr2"]
+
+
+def _cost_map_ocr_model() -> str:
+    return next(
+        name
+        for name, row in sorted(litellm.model_cost.items())
+        if row.get("mode") == "ocr" and name.startswith(f"{row.get('litellm_provider')}/")
+    )
+
+
+@pytest.mark.parametrize("priced", [False, True], ids=["unpriced-model", "priced-ocr-model"])
+async def test_an_ocr_fallback_tries_a_group_with_no_mode_when_another_group_labels_the_same_model_for_embeddings(
+    make_core: MakeCore, host: EndpointHost, priced: bool
+):
+    shared_model: Final = _cost_map_ocr_model() if priced else f"openai/shared-{uuid.uuid4().hex}"
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            *_ocr_model_list(),
+            deployment("shared-ocr-fallback", "shared-ocr", model=shared_model),
+            deployment("shared-embedding", "shared-embedding", model=shared_model, model_info={"mode": "embedding"}),
+        ],
+        fallbacks=[{"document-ocr": ["shared-ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "shared-ocr"]
+
+
+async def test_an_ocr_fallback_tries_the_callers_team_model_that_shares_a_chat_groups_name(
+    make_core: MakeCore, host: EndpointHost
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            *_ocr_model_list(),
+            deployment(
+                "team-t1-ocr",
+                "team-ocr",
+                model_info={"team_id": "T1", "team_public_model_name": "chat-fallback", "mode": "ocr"},
+            ),
+        ],
+        fallbacks=[{"document-ocr": ["chat-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={}, metadata={"user_api_key_team_id": "T1"})
+
+    assert host.deployments_called() == ["ocr", "team-ocr"]
+
+
 async def test_an_ocr_fallback_skips_an_alias_of_a_chat_group(make_core: MakeCore, host: EndpointHost):
     _fails(host, "ocr")
     core: Final = make_core(
@@ -363,6 +450,23 @@ async def test_an_ocr_call_with_no_ocr_capable_fallback_says_why_the_fallback_wa
         "LiteLLM: model group 'document-ocr' failed with the error above. "
         "Fallback to chat-fallback was skipped because it cannot serve this call type."
     )
+
+
+async def test_an_ocr_fallback_to_a_name_with_no_deployments_is_not_reported_as_skipped(
+    make_core: MakeCore, host: EndpointHost
+):
+    host.set_dynamic(expose_router_debug_in_errors=True)
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=_ocr_model_list(),
+        fallbacks=[{"document-ocr": ["no-such-group"]}],
+        num_retries=0,
+    )
+
+    with pytest.raises(litellm.InternalServerError) as raised:
+        await core.aocr(model="document-ocr", document={})
+
+    assert "Fallback to no-such-group also failed" in str(raised.value)
 
 
 async def test_a_chat_call_still_falls_back_to_a_group_configured_for_chat(make_core: MakeCore, host: EndpointHost):
