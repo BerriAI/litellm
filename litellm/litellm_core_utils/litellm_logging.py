@@ -2183,6 +2183,13 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         base_litellm_params: Final[dict[str, object]] = {}
 
+        # The proxy creates the logger before routing. Use this attempt's resolved
+        # credential type, clearing any subscription marker on an API-key retry.
+        if additional_params.get("custom_llm_provider") == "anthropic" and (
+            "anthropic_auth_type" in kwargs or "anthropic_auth_type" in self.litellm_params
+        ):
+            base_litellm_params["anthropic_auth_type"] = kwargs.get("anthropic_auth_type")
+
         metadata: Final = kwargs.get("metadata")
         if _is_dict(metadata):
             base_litellm_params["metadata"] = require_attributes(metadata, _Copyable, "copy").copy()
@@ -3340,7 +3347,7 @@ class Logging(LiteLLMLoggingBaseClass):
             return 0.0
 
         subscription_usage: Final = claude_subscription_usage(self.model_call_details, result)
-        if claude_subscription_covers_cost(subscription_usage):
+        if claude_subscription_covers_cost(subscription_usage) and not self.custom_pricing_for(result):
             return self._only_additional_response_cost()
 
         if isinstance(result, (OpenAIStream, OpenAIAsyncStream)):
@@ -3620,6 +3627,8 @@ class Logging(LiteLLMLoggingBaseClass):
     ) -> tuple[StandardLoggingZeroCostDiagnostic, str] | None:
         metadata: Final = StandardLoggingPayloadSetup.merge_litellm_metadata(self.litellm_params)
         if response_cost or is_unbilled_non_inference_call(self.call_type, metadata, result):
+            return None
+        if claude_subscription_covers_cost(claude_subscription_usage(self.model_call_details, result)):
             return None
         usage: Final = get_usage_object(completion_response=result)
         if usage is None:
