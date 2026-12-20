@@ -213,7 +213,7 @@ def claude_tool_calls_to_replay(builds_anthropic_request: bool, tools: object) -
         frozenset({"computer_call"}) if _declares_claude_computer_tool(tools) else frozenset()
     )
     replayed_code_calls: Final[frozenset[ClaudeHostedToolCall]] = (
-        frozenset({"code_interpreter_call"}) if _declares_claude_code_execution(tools) else frozenset()
+        frozenset({"code_interpreter_call"}) if runs_claude_code_execution(tools) else frozenset()
     )
     return replayed_computer_calls | replayed_code_calls
 
@@ -221,13 +221,6 @@ def claude_tool_calls_to_replay(builds_anthropic_request: bool, tools: object) -
 def _declares_claude_computer_tool(tools: object) -> bool:
     return any(
         message_field(tool, "type") == CLAUDE_COMPUTER_TOOLSET_TYPE or _is_native_computer_tool(tool)
-        for tool in parts_of(tools)
-    )
-
-
-def _declares_claude_code_execution(tools: object) -> bool:
-    return any(
-        isinstance(tool_type := message_field(tool, "type"), str) and tool_type.startswith("code_execution_")
         for tool in parts_of(tools)
     )
 
@@ -294,7 +287,10 @@ def _tool_call_for_other_models(
 
 
 def runs_claude_code_execution(tools: object) -> bool:
-    return any(message_field(tool, "type") == CLAUDE_CODE_EXECUTION_TOOL_TYPE for tool in parts_of(tools))
+    return any(
+        isinstance(tool_type := message_field(tool, "type"), str) and tool_type.startswith("code_execution_")
+        for tool in parts_of(tools)
+    )
 
 
 def latest_claude_container(messages: Sequence[object]) -> str | None:

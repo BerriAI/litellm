@@ -1730,8 +1730,12 @@ def test_responses_code_interpreter_naming_an_openai_container_answers_400_or_ru
 )
 @pytest.mark.parametrize(
     "code_tool",
-    [_CODE_INTERPRETER, {"type": CLAUDE_CODE_EXECUTION_TOOL_TYPE, "name": "code_execution"}],
-    ids=["code_interpreter", "claude_code_execution"],
+    [
+        _CODE_INTERPRETER,
+        {"type": CLAUDE_CODE_EXECUTION_TOOL_TYPE, "name": "code_execution"},
+        {"type": "code_execution_20250825", "name": "code_execution"},
+    ],
+    ids=["code_interpreter", "claude_code_execution", "older_claude_code_execution"],
 )
 def test_replaying_a_code_interpreter_call_runs_the_next_turn_in_its_claude_container(
     respx_mock: respx.MockRouter, replayed_container_id: str, code_tool: Mapping[str, object]
@@ -2310,8 +2314,12 @@ async def test_previous_response_id_keeps_a_call_to_a_client_function_named_comp
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("tools", "container"),
-    [((_CLAUDE_CODE_EXECUTION_TOOL,), _CODE_EXECUTION_CONTAINER["id"]), ((), None)],
-    ids=["code_execution", "no_code_execution"],
+    [
+        ((_CLAUDE_CODE_EXECUTION_TOOL,), _CODE_EXECUTION_CONTAINER["id"]),
+        (({"type": "code_execution_20250825", "name": "code_execution"},), _CODE_EXECUTION_CONTAINER["id"]),
+        ((), None),
+    ],
+    ids=["code_execution", "older_code_execution", "no_code_execution"],
 )
 async def test_previous_response_id_back_to_claude_runs_code_in_the_stored_container(
     respx_mock: respx.MockRouter, tools: Sequence[Mapping[str, object]], container: str | None
