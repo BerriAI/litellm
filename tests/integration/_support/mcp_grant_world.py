@@ -125,6 +125,19 @@ def answers(values: Mapping[Level, tuple[Setting, ...]]) -> Answers:
     return MappingProxyType({pair: either(*pair) for pair in PAIRS})
 
 
+def notices(mix: Mapping[Level, Setting], level: Level, part: Literal["servers", "tools"]) -> bool:
+    """Whether some answer for ``mix`` would change if the gateway ignored the servers, or the tools, of one level."""
+    served: Final = _servers({**mix, level: Setting()} if part == "servers" else mix)
+    limits: Final = {**mix, level: Setting(mix[level].named)} if part == "tools" else mix
+
+    def allowed(server: str, tool: str) -> bool:
+        limit: Final = _tools(limits, server)
+        return server in served and (limit is None or tool in limit)
+
+    right: Final = answers({name: (setting,) for name, setting in mix.items()})
+    return any(right[pair] != {allowed(*pair)} for pair in PAIRS)
+
+
 def _tool_lists(setting: Setting) -> dict[str, JsonValue]:  # mutable-ok: a JsonValue object is a dict
     return {server: sorted(tools) for server, tools in setting.tools.items()}
 
