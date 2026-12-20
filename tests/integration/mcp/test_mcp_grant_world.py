@@ -1,138 +1,38 @@
 import os
-from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
 from functools import partial
-from itertools import accumulate, chain, pairwise, product
+from itertools import chain, product
 from pathlib import Path
-from random import Random
 from threading import Event
 from types import MappingProxyType
-from typing import Final, Literal, TypeAlias
+from typing import Final
 
 import pytest
 import yaml
 from integration._support.client import Gateway, held
+from integration._support.mcp_grant_plan import (
+    FIXED_SEEDS,
+    KEY_ALONE,
+    ROUNDS,
+    WITH_AGENT_AND_END_USER,
+    Ask,
+    random_plan,
+)
 from integration._support.mcp_grant_world import (
-    LEVELS,
     PAIRS,
     SERVERS,
-    TOOLS,
     GrantWorld,
     Level,
     Pair,
     Setting,
-    answers,
     grant_world,
-    notices,
 )
 from integration._support.process import OwnedState, owned_proxy
 
-WITH_AGENT_AND_END_USER: Final[tuple[Level, ...]] = ("team", "key", "user", "end_user", "agent", "access_group")
-KEY_ALONE: Final[tuple[Level, ...]] = ("team", "key", "user", "access_group")
-FIXED_SEEDS: Final[tuple[tuple[str, tuple[Level, ...], tuple[int, ...]], ...]] = (
-    ("agent-and-end-user", WITH_AGENT_AND_END_USER, (58, 80)),
-    ("key-alone", KEY_ALONE, (979,)),
-    ("org", LEVELS, (168, 219)),
-)
 RUN_SEED: Final = int(os.environ.get("INTEGRATION_SEED", "0"))
-
-Ask: TypeAlias = Literal["list", "call"]
-ROUNDS: Final[tuple[tuple[Ask, ...], ...]] = (("call",), ("list",), ("list", "call"))
 CACHE_SECONDS: Final = 2
-
-
-@dataclass(frozen=True, slots=True)
-class Step:
-    level: Level
-    setting: Setting
-    replica: int
-
-
-@dataclass(frozen=True, slots=True)
-class Plan:
-    """A round is two bursts sent back to back, and a burst is changes to two levels sent at the same time."""
-
-    start: Mapping[Level, Setting]
-    rounds: tuple[tuple[tuple[Step, ...], ...], ...]
-
-
-def _setting(rng: Random, level: Level, grantable: frozenset[str]) -> Setting:
-    if rng.random() < 0.2:
-        return Setting()
-    servers: Final = grantable & {server for server in SERVERS if rng.random() < 0.75}
-    tools: Final = {
-        server: frozenset(tool for tool in TOOLS if rng.random() < 0.6) for server in SERVERS if rng.random() < 0.3
-    }
-    nameable: Final = servers if level == "access_group" else grantable
-    return Setting(servers, {server: allowed for server, allowed in tools.items() if server in nameable})
-
-
-def _grantable(level: Level, live: Mapping[Level, tuple[Setting, ...]]) -> frozenset[str]:
-    """The admin API lets a key name a server only if its team names it or the key already does."""
-    if level != "key":
-        return frozenset(SERVERS)
-    held_by_key: Final = live["key"][-1].named if "key" in live else frozenset[str]()
-    return frozenset.intersection(*(team.named for team in live["team"])) | held_by_key
-
-
-def _start(rng: Random, levels: tuple[Level, ...]) -> Mapping[Level, Setting]:
-    start: Final[MutableMapping[Level, Setting]] = {}  # mutable-ok: a key setting depends on the team setting
-    for level in levels:
-        start[level] = _setting(rng, level, _grantable(level, {name: (setting,) for name, setting in start.items()}))
-    return start
-
-
-def _bursts(rng: Random, current: Mapping[Level, Setting]) -> Iterator[tuple[Step, ...]]:
-    live: Final = {level: (setting,) for level, setting in current.items()}
-
-    def step(level: Level) -> Step:
-        setting: Final = _setting(rng, level, _grantable(level, live))
-        live[level] = (*live[level], setting)
-        return Step(level, setting, rng.randrange(2))
-
-    def burst(levels: Iterable[Level]) -> tuple[Step, ...]:
-        return tuple(step(level) for level in sorted(levels, key=LEVELS.index))
-
-    yield burst(rng.sample(tuple(current), 2))
-    yield burst(rng.sample(tuple(current), 2))
-
-
-def _drawn(rng: Random, levels: tuple[Level, ...]) -> Plan:
-    start: Final = _start(rng, levels)
-
-    current: Final = dict(start)
-
-    def drawn_round() -> tuple[tuple[Step, ...], ...]:
-        bursts: Final = tuple(_bursts(rng, current))
-        current.update({step.level: step.setting for step in chain.from_iterable(bursts)})
-        return bursts
-
-    return Plan(start, tuple(drawn_round() for _ in ROUNDS))
-
-
-def _settles_on(plan: Plan) -> tuple[Mapping[Level, Setting], ...]:
-    """Every level's setting at the start and after each round."""
-
-    def after(settings: Mapping[Level, Setting], bursts: tuple[tuple[Step, ...], ...]) -> Mapping[Level, Setting]:
-        return {**settings, **{step.level: step.setting for step in chain.from_iterable(bursts)}}
-
-    start: Final = {level: plan.start.get(level, Setting()) for level in LEVELS}
-    return tuple(accumulate(plan.rounds, after, initial=start))
-
-
-def _every_round_matters(plan: Plan) -> bool:
-    """Each round changes some answer, and the caller is allowed something and refused something after it."""
-    seen: Final = tuple(
-        answers({level: (setting,) for level, setting in settings.items()}) for settings in _settles_on(plan)
-    )
-    return all(before != after and len(frozenset(after.values())) == 2 for before, after in pairwise(seen))
-
-
-def _plan(seed: int, levels: tuple[Level, ...]) -> Plan:
-    rng: Final = Random(seed)
-    return next(plan for plan in iter(lambda: _drawn(rng, levels), None) if _every_round_matters(plan))
 
 
 def _asked_once(world: GrantWorld, replica: Gateway, ask: Callable[[], Mapping[Pair, bool]]) -> int:
@@ -219,24 +119,9 @@ def replicas(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory)
 
 
 @pytest.mark.parametrize(
-    ("levels", "seeds"), [pytest.param(levels, seeds, id=name) for name, levels, seeds in FIXED_SEEDS]
-)
-def test_the_fixed_seeds_notice_the_servers_or_the_tools_of_any_one_level_being_ignored(
-    levels: tuple[Level, ...], seeds: tuple[int, ...]
-) -> None:
-    settled: Final = tuple(chain.from_iterable(_settles_on(_plan(seed, levels)) for seed in seeds))
-    unnoticed: Final = tuple(
-        (level, part)
-        for level, part in product(levels, ("servers", "tools"))
-        if not any(notices(mix, level, part) for mix in settled)
-    )
-    assert not unnoticed, unnoticed
-
-
-@pytest.mark.parametrize(
     ("seed", "levels"),
     (
-        *(pytest.param(seed, levels, id=f"{name}-{seed}") for name, levels, seeds in FIXED_SEEDS for seed in seeds),
+        *(pytest.param(fixed.seed, fixed.levels, id=f"{fixed.group}-{fixed.seed}") for fixed in FIXED_SEEDS),
         pytest.param(RUN_SEED, WITH_AGENT_AND_END_USER, id="agent-and-end-user-run-seed"),
         pytest.param(RUN_SEED, KEY_ALONE, id="key-alone-run-seed"),
     ),
@@ -247,7 +132,7 @@ def test_grant_changes_in_flight_give_only_old_or_new_answers_and_settle_the_sam
     levels: tuple[Level, ...],
     record_property: Callable[[str, object], None],
 ) -> None:
-    plan: Final = _plan(seed, levels)
+    plan: Final = random_plan(seed, levels)
     record_property("seed", seed)
     record_property("grant changes", sum(map(len, chain.from_iterable(plan.rounds))))
     with grant_world(replicas[0], plan.start) as world:
