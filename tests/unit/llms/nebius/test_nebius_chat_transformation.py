@@ -15,7 +15,7 @@ import respx
 
 import litellm
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
+from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired, is_past_deprecation_date
 from litellm.litellm_core_utils.reasoning_effort_strength import REASONING_EFFORT_STRENGTH_ORDER
 from litellm import completion
 from litellm.llms.nebius.chat.transformation import NebiusConfig
@@ -299,6 +299,14 @@ def test_nebius_lists_every_live_catalog_model() -> None:
     live: Final = {f"nebius/{model}" for model, row in _catalog_rows().items() if not is_hidden_as_retired(row)}
 
     assert live <= set(litellm.get_valid_models(custom_llm_provider="nebius"))
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_nebius_hides_catalog_models_past_their_deprecation_date() -> None:
+    retired: Final = {f"nebius/{model}" for model, row in _catalog_rows().items() if is_past_deprecation_date(row)}
+
+    assert retired
+    assert retired.isdisjoint(litellm.get_valid_models(custom_llm_provider="nebius"))
 
 
 def test_nebius_lists_models_from_the_token_factory_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:

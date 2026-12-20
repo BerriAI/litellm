@@ -56133,7 +56133,9 @@
         "litellm_provider": "nebius",
         "mode": "chat",
         "supports_function_calling": true,
-        "source": "https://nebius.com/prices"
+        "source": "https://nebius.com/prices",
+        "deprecation_date": "2025-11-03",
+        "deprecation_source": "https://docs.tokenfactory.nebius.com/deprecation/deprecated-models"
     },
     "nebius/deepseek-ai/DeepSeek-V3-0324": {
         "max_input_tokens": 128000,
@@ -56166,7 +56168,9 @@
         "litellm_provider": "nebius",
         "mode": "chat",
         "supports_function_calling": true,
-        "source": "https://nebius.com/prices"
+        "source": "https://nebius.com/prices",
+        "deprecation_date": "2026-08-31",
+        "deprecation_source": "https://docs.tokenfactory.nebius.com/august-2026-deprecation-notice"
     },
     "nebius/meta-llama/Llama-Guard-3-8B": {
         "max_input_tokens": 128000,
@@ -56265,7 +56269,9 @@
         "litellm_provider": "nebius",
         "mode": "chat",
         "supports_function_calling": true,
-        "source": "https://tokenfactory.nebius.com/models/catalog/text2text/Qwen%2FQwen3-32B"
+        "source": "https://tokenfactory.nebius.com/models/catalog/text2text/Qwen%2FQwen3-32B",
+        "deprecation_date": "2026-08-31",
+        "deprecation_source": "https://docs.tokenfactory.nebius.com/august-2026-deprecation-notice"
     },
     "nebius/Qwen/Qwen3-30B-A3B": {
         "max_input_tokens": 32768,
@@ -56275,7 +56281,9 @@
         "litellm_provider": "nebius",
         "mode": "chat",
         "supports_function_calling": true,
-        "source": "https://nebius.com/prices"
+        "source": "https://nebius.com/prices",
+        "deprecation_date": "2025-11-03",
+        "deprecation_source": "https://docs.tokenfactory.nebius.com/deprecation/deprecated-models"
     },
     "nebius/Qwen/Qwen3-14B": {
         "max_input_tokens": 32768,
@@ -56285,7 +56293,9 @@
         "litellm_provider": "nebius",
         "mode": "chat",
         "supports_function_calling": true,
-        "source": "https://nebius.com/prices"
+        "source": "https://nebius.com/prices",
+        "deprecation_date": "2025-11-03",
+        "deprecation_source": "https://docs.tokenfactory.nebius.com/deprecation/deprecated-models"
     },
     "nebius/Qwen/Qwen3-4B": {
         "max_input_tokens": 32768,
@@ -56306,7 +56316,9 @@
         "mode": "chat",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "source": "https://nebius.com/prices"
+        "source": "https://nebius.com/prices",
+        "deprecation_date": "2025-11-03",
+        "deprecation_source": "https://docs.tokenfactory.nebius.com/deprecation/deprecated-models"
     },
     "nebius/Qwen/Qwen2.5-72B-Instruct": {
         "max_input_tokens": 128000,
@@ -56316,7 +56328,9 @@
         "litellm_provider": "nebius",
         "mode": "chat",
         "supports_function_calling": true,
-        "source": "https://nebius.com/prices"
+        "source": "https://nebius.com/prices",
+        "deprecation_date": "2025-11-03",
+        "deprecation_source": "https://docs.tokenfactory.nebius.com/deprecation/deprecated-models"
     },
     "nebius/Qwen/Qwen2.5-32B-Instruct": {
         "max_input_tokens": 128000,
@@ -56347,7 +56361,9 @@
         "mode": "chat",
         "supports_function_calling": true,
         "supports_vision": true,
-        "source": "https://tokenfactory.nebius.com/models/catalog/image2text/Qwen%2FQwen2.5-VL-72B-Instruct"
+        "source": "https://tokenfactory.nebius.com/models/catalog/image2text/Qwen%2FQwen2.5-VL-72B-Instruct",
+        "deprecation_date": "2026-08-31",
+        "deprecation_source": "https://docs.tokenfactory.nebius.com/august-2026-deprecation-notice"
     },
     "nebius/Qwen/Qwen2-VL-72B-Instruct": {
         "max_input_tokens": 131072,
@@ -56379,7 +56395,9 @@
         "mode": "chat",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "source": "https://tokenfactory.nebius.com/models/catalog/text2text/deepseek-ai%2FDeepSeek-V4-Flash"
+        "source": "https://tokenfactory.nebius.com/models/catalog/text2text/deepseek-ai%2FDeepSeek-V4-Flash",
+        "deprecation_date": "2026-08-31",
+        "deprecation_source": "https://docs.tokenfactory.nebius.com/august-2026-deprecation-notice"
     },
     "nebius/deepseek-ai/DeepSeek-V4-Flash-0731": {
         "max_input_tokens": 1048576,
@@ -56439,7 +56457,9 @@
         "mode": "chat",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "source": "https://tokenfactory.nebius.com/models/catalog/text2text/MiniMaxAI%2FMiniMax-M2.5"
+        "source": "https://tokenfactory.nebius.com/models/catalog/text2text/MiniMaxAI%2FMiniMax-M2.5",
+        "deprecation_date": "2026-08-31",
+        "deprecation_source": "https://docs.tokenfactory.nebius.com/august-2026-deprecation-notice"
     },
     "nebius/MiniMaxAI/MiniMax-M3": {
         "max_input_tokens": 1048576,
@@ -56544,7 +56564,9 @@
         "mode": "chat",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "source": "https://tokenfactory.nebius.com/models/catalog/text2text/NousResearch%2FHermes-4-70B"
+        "source": "https://tokenfactory.nebius.com/models/catalog/text2text/NousResearch%2FHermes-4-70B",
+        "deprecation_date": "2026-08-31",
+        "deprecation_source": "https://docs.tokenfactory.nebius.com/august-2026-deprecation-notice"
     },
     "nebius/nvidia/Cosmos3-Super-Reasoner": {
         "max_input_tokens": 262144,
@@ -56556,7 +56578,9 @@
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_vision": true,
-        "source": "https://tokenfactory.nebius.com/models/catalog/image2text/nvidia%2FCosmos3-Super-Reasoner"
+        "source": "https://tokenfactory.nebius.com/models/catalog/image2text/nvidia%2FCosmos3-Super-Reasoner",
+        "deprecation_date": "2026-08-31",
+        "deprecation_source": "https://docs.tokenfactory.nebius.com/august-2026-deprecation-notice"
     },
     "nebius/nvidia/Llama-3_1-Nemotron-Ultra-253B-v1": {
         "max_input_tokens": 131072,
@@ -56566,7 +56590,9 @@
         "litellm_provider": "nebius",
         "mode": "chat",
         "supports_reasoning": true,
-        "source": "https://tokenfactory.nebius.com/models/catalog/text2text/nvidia%2FLlama-3_1-Nemotron-Ultra-253B-v1"
+        "source": "https://tokenfactory.nebius.com/models/catalog/text2text/nvidia%2FLlama-3_1-Nemotron-Ultra-253B-v1",
+        "deprecation_date": "2026-08-31",
+        "deprecation_source": "https://docs.tokenfactory.nebius.com/august-2026-deprecation-notice"
     },
     "nebius/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B": {
         "max_input_tokens": 262144,
@@ -56591,7 +56617,9 @@
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_vision": true,
-        "source": "https://tokenfactory.nebius.com/models/catalog/text2text/nvidia%2FNemotron-3-Nano-Omni"
+        "source": "https://tokenfactory.nebius.com/models/catalog/text2text/nvidia%2FNemotron-3-Nano-Omni",
+        "deprecation_date": "2026-08-31",
+        "deprecation_source": "https://docs.tokenfactory.nebius.com/august-2026-deprecation-notice"
     },
     "nebius/nvidia/nemotron-3-super-120b-a12b": {
         "max_input_tokens": 262144,
@@ -56696,7 +56724,9 @@
         "mode": "chat",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "source": "https://tokenfactory.nebius.com/models/catalog/text2text/Qwen%2FQwen3-Next-80B-A3B-Thinking"
+        "source": "https://tokenfactory.nebius.com/models/catalog/text2text/Qwen%2FQwen3-Next-80B-A3B-Thinking",
+        "deprecation_date": "2026-08-31",
+        "deprecation_source": "https://docs.tokenfactory.nebius.com/august-2026-deprecation-notice"
     },
     "nebius/Qwen/Qwen3.5-397B-A17B": {
         "max_input_tokens": 262144,
