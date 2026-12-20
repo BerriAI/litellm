@@ -6,10 +6,12 @@ from typing import TYPE_CHECKING, Final
 
 import psycopg
 import pytest
+from fastapi import HTTPException
 
 from litellm.proxy.agent_endpoints.agent_commit import is_outage, transaction
 from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
 from litellm.proxy.agent_endpoints.change_refusal import Refused
+from litellm.types.agents import AgentConfig, AgentResponse
 from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.prisma_clients import connected_proxy_prisma
 
@@ -50,6 +52,28 @@ async def test_a_returned_refusal_after_mutation_rolls_back_on_the_primary(agent
             ).fetchall()
             == []
         )
+
+
+@pytest.mark.asyncio
+async def test_a_save_that_fails_its_check_of_the_current_agent_writes_nothing(agent_database: str) -> None:
+    registry: Final = AgentRegistry()
+
+    def refuse(current: AgentResponse) -> None:
+        raise HTTPException(422, f"{current.agent_name} is managed")
+
+    async with connected_proxy_prisma(agent_database) as client:
+        saved: Final = await registry.add_agent_to_db(
+            {"agent_name": "checked", "agent_card_params": {}, "rpm_limit": 1}, client, "admin"
+        )
+        replacement: Final = AgentConfig(agent_name="renamed", agent_card_params={})
+        with pytest.raises(HTTPException) as patched:
+            await registry.patch_agent_in_db(saved.agent_id, {"rpm_limit": 2}, client, "admin", refuse)
+        with pytest.raises(HTTPException) as replaced:
+            await registry.update_agent_in_db(saved.agent_id, replacement, client, "admin", refuse)
+    assert (patched.value.detail, replaced.value.detail) == ("checked is managed", "checked is managed")
+    with psycopg.connect(agent_database) as observer:
+        live: Final = 'SELECT agent_name, rpm_limit FROM "LiteLLM_AgentsTable" WHERE agent_id=%s'
+        assert observer.execute(live, (saved.agent_id,)).fetchall() == [("checked", 1)]
 
 
 @pytest.mark.asyncio
