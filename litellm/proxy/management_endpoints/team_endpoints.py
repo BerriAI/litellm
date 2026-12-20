@@ -220,6 +220,7 @@ from litellm.proxy.management_endpoints.team_admin_field_permissions import (
 )
 from litellm.proxy.management_helpers.access_group_team_sync import (
     TEAM_ADVISORY_LOCK_SQL,
+    USER_IDS_ADVISORY_LOCK_SQL,
     USER_ROWS_LOCK_SQL,
     AccessGroupSyncTx,
     invalidate_access_group_caches,
@@ -3704,7 +3705,9 @@ async def _lock_requested_member_rows(tx: "Prisma", members: Sequence[Member]) -
     emails_only: Final = tuple(m.user_email for m in members if m.user_id is None and m.user_email is not None)
     matched: Final = await find_many_in(_user_tx_db(tx), "user_email", emails_only)
     named: Final = (m.user_id for m in members if m.user_id is not None)
-    await tx.query_raw(USER_ROWS_LOCK_SQL, sorted({*named, *(row.user_id for row in matched)}))
+    user_ids: Final = sorted({*named, *(row.user_id for row in matched)})
+    await tx.query_raw(USER_IDS_ADVISORY_LOCK_SQL, user_ids)
+    await tx.query_raw(USER_ROWS_LOCK_SQL, user_ids)
 
 
 async def _add_team_members_to_team(
@@ -3725,6 +3728,8 @@ async def _add_team_members_to_team(
 
     Every existing user row the request names is locked through ``USER_ROWS_LOCK_SQL`` before
     the first member write, so a list of members never waits on a SCIM group push in a cycle.
+    The user ids are locked through ``USER_IDS_ADVISORY_LOCK_SQL`` before that, so a row this
+    call is about to create is covered too and two adds creating the same user cannot deadlock.
 
     The user and membership writes run on this transaction too, not on a second
     connection from the pool: a lock waiter that needs a connection it hasn't got yet is
