@@ -373,6 +373,36 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "changes": {
+      "queue": "变更请求",
+      "mine": "我的提案",
+      "queueHint": "提案需经另一位代理管理员审核后才能生效。",
+      "loading": "正在加载变更…",
+      "loadFailed": "无法加载变更请求。请刷新后重试。",
+      "emptyQueue": "没有符合此筛选条件的提案。",
+      "retry": "重试",
+      "reload": "刷新",
+      "more": "加载更多",
+      "all": "所有状态",
+      "status": "状态",
+      "state": {
+        "proposed": "待审核",
+        "withdrawn": "已撤回",
+        "deployed": "已部署",
+        "rejected": "已拒绝"
+      },
+      "author": "由 {{author}} 于 {{time}} 创建",
+      "version": "版本 {{version}}",
+      "kind": {
+        "proposal_create": "提议新建智能体",
+        "proposal_edit": "提议变更",
+        "baseline": "启用历史前的版本",
+        "admin_create": "由管理员创建",
+        "admin_edit": "由管理员编辑",
+        "delete": "已删除",
+        "rollback": "已恢复"
+      }
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "无",
