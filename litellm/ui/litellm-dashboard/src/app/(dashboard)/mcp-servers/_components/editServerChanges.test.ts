@@ -141,6 +141,17 @@ describe("changesToSend", () => {
     });
   });
 
+  it("checks a token retry against the submitted form even if the server returned newer tool prices", () => {
+    const prices = (alpha: number, base: number) => ({
+      server_name: "Search",
+      mcp_server_cost_info: { default_cost_per_query: base, tool_name_to_cost_per_query: { alpha } },
+    });
+    const form = edited({ mcp_info: prices(3, 1), rpm: 7 });
+    const latest = { mcp_info: prices(4, 1), rpm: 7 };
+    const next = edited({ mcp_info: prices(3, 2), rpm: 7 });
+    expect(changesToSend(next, form, EVERY_GROUP, { opened: form, latest })).toBe("conflict");
+  });
+
   it.each([0, null, 3])("stops a stale default cost edit of %s from replacing a refreshed tool rate", (rate) => {
     const prices = (alpha: number, base: number | null) => ({
       server_name: "Search",

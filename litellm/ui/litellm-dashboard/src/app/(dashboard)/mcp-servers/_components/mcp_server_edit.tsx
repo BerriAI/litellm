@@ -55,7 +55,7 @@ import EnvVarsSection from "./EnvVarsSection";
 import { validateMCPServerUrl, validateMCPServerName, normalizeToolOverrideMap } from "./utils";
 import { AUTH_TYPES_REQUIRING_AUTH_VALUE } from "./createServerPayload";
 import { EditServerFormValues, buildEditServerPayload, editPayloadErrorMessage } from "./editServerPayload";
-import { changesToSend, withStoredFlags } from "./editServerChanges";
+import { changesToSend, withStoredFlags, type SavedEdit } from "./editServerChanges";
 import { EVERY_GROUP, type EditGroup } from "./mcpAccess";
 import { DUPLICATE_IDENTIFIER_MESSAGE_KEY, findDuplicateMcpServer, mcpSubmitErrorReason } from "./duplicateServerCheck";
 import { toast } from "@/lib/toast";
@@ -121,6 +121,7 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
   const { t } = useTranslation();
   // A refetch behind an open form must not turn someone else's change into one of ours.
   const [mcpServer] = useState(latest);
+  const [retry, setRetry] = useState<SavedEdit>();
   const controlPlane = useControlPlane();
   const authTypeItems = mcpAuthTypeItems(t);
   const initialValues = React.useMemo(() => mapMcpEditDefaults(mcpServer), [mcpServer]);
@@ -768,7 +769,8 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
       const retypesEnv = Boolean(values.env_json?.trim() || values.stdio_config?.trim());
       const stored = withStoredFlags(saved.payload, mcpServer);
       const before = retypesEnv ? { ...stored, env: undefined } : stored;
-      const payload = changesToSend(built.payload, before, editable, { opened: mcpServer, latest });
+      const refresh = { opened: retry?.form ?? mcpServer, latest: retry?.source === latest ? retry.server : latest };
+      const payload = changesToSend(built.payload, retry?.form ?? before, editable, refresh);
       if (payload === "conflict") {
         toast.error(t("mcpServers.serverEdit.toasts.conflict"));
         return;
@@ -806,6 +808,7 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
             setToken(mcpServer.server_id, browserHeldToken, userID);
           }
         } catch (error: unknown) {
+          if (payload !== null) setRetry({ form: built.payload, server: updated, source: latest });
           const message = error instanceof Error ? error.message : "";
           toast.fromError(
             message

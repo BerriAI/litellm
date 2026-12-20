@@ -3,10 +3,8 @@ import type { MCPServer } from "@/components/mcp_tools/types";
 import type { EditServerPayload as Payload } from "./editServerPayload";
 import { groupOfField, groupOfInfo, type EditGroup } from "./mcpAccess";
 
-export interface EditServerChanges {
-  readonly server_id: string;
-  readonly [field: string]: unknown;
-}
+export type SavedEdit = { form: Payload; server: MCPServer; source: MCPServer };
+export type EditServerChanges = Readonly<Record<string, unknown>> & { readonly server_id: string };
 
 // The server derives, checks or clears one of these because of the other.
 const SENT_TOGETHER: readonly (readonly [string, readonly string[]])[] = [
@@ -53,11 +51,10 @@ const pick = (source: Readonly<Record<string, unknown>>, keys: readonly string[]
   Object.fromEntries(keys.filter((key) => key in source).map((key) => [key, source[key]]));
 
 // The server merges a role's keys into the stored ones, but replaces the whole object for a proxy admin.
-type Refresh = { opened: Partial<MCPServer>; latest: Partial<MCPServer> };
+type Refresh = { opened: Partial<MCPServer> | Payload; latest: Partial<MCPServer> };
 const infoChanges = (next: Payload, saved: Payload, editable: ReadonlySet<EditGroup>, refresh?: Refresh) => {
-  const allowlistChanged = changedKeys(next, saved).includes("allowed_tools");
   // Without the flag, the server reads an empty allowlist as "every tool".
-  const flag = allowlistChanged ? ["tool_allowlist_enforced"] : [];
+  const flag = changedKeys(next, saved).includes("allowed_tools") ? ["tool_allowlist_enforced"] : [];
   const changed = [...new Set([...changedKeys({ ...next.mcp_info }, { ...saved.mcp_info }), ...flag])];
   if (changed.length === 0) return {};
   const latest = refresh ? refresh.latest.mcp_info : next.mcp_info;
