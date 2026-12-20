@@ -2391,12 +2391,28 @@
     }
   },
   "memory": {
+    "settings": {
+      "beta": "Memory content search (beta)",
+      "enable": "To search personal, team, and organization memories, set memory_content_search_enabled to true under litellm_settings and restart the gateway.",
+      "feedback": "Share feedback on GitHub",
+      "title": "Memory settings",
+      "demo": "MCP clients can remember personal, team and organization facts across conversations. Try asking “Remember that I prefer brief summaries.” Then open a new chat and ask “What kind of summaries do I prefer?”",
+      "facts": "Facts and permissions",
+      "search": "Search",
+      "keyword": "Keyword search",
+      "semantic": "Keywords and semantic search",
+      "model": "Embedding model",
+      "vectors": "Vector storage",
+      "default": "No embedding model or S3 bucket is required.",
+      "guidance": "To add semantic search, set memory_embedding_model under litellm_settings. Vectors stay in PostgreSQL unless you set memory_s3_vector_index to bucket:index. Restart the gateway after changes.",
+      "incomplete": "The S3 index requires an embedding model. Search currently uses keywords."
+    },
     "page": {
       "title": "Memory"
     },
     "view": {
       "title": "Memory",
-      "intro": "Inspect what your agents have stored under <endpoint/>. Scoped to memories visible to your user / team (admins see all).",
+      "intro": "Manage key-value entries from <endpoint/>. MCP facts are separate and follow personal, team and organization permissions.",
       "newMemory": "New memory",
       "toasts": {
         "created": "Created {{name}}",

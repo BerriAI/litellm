@@ -293,6 +293,13 @@ S3_VECTORS_QUERY_SESSION_POLICY: Final = _policy(
     _allow("S3VectorsLiteLLM", ("s3vectors:QueryVectors", "s3vectors:GetVectors")),
 )
 
+S3_VECTORS_MEMORY_SESSION_POLICY: Final = _policy(
+    _allow(
+        "S3VectorsLiteLLM",
+        ("s3vectors:PutVectors", "s3vectors:QueryVectors", "s3vectors:GetVectors", "s3vectors:DeleteVectors"),
+    ),
+)
+
 S3_VECTORS_INGESTION_SESSION_POLICY: Final = _policy(
     _allow(
         "S3VectorsLiteLLM",
