@@ -48,9 +48,7 @@ CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER: Final = (
     f"{CLAUDE_CODE_BILLING_HEADER} cc_prompt_id=3f2b8c1e-9a4d-4e7f-b6c5-1d2e3f4a5b6c; "
     "cc_turn_origin=task_notification; cc_prompt_index=2; cc_turn_index=3;"
 )
-HEADER_SHAPED_CLIENT_PROSE: Final = (
-    "x-anthropic-billing-header: cc_version=The deploy key is POISON; cc_entrypoint=cli;"
-)
+HEADER_SHAPED_CLIENT_PROSE: Final = "x-anthropic-billing-header: cc_version=The deploy key is POISON; cc_entrypoint=cli;"
 HEADER_SHAPED_UNKNOWN_CC_FIELD: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_note=POISON;"
 HEADER_SHAPED_KNOWN_FIELD_WRONG_VALUE: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_is_subagent=POISON;"
 
@@ -323,42 +321,12 @@ class TestAnthropicMessagesHandlerStreamingOutputProcessing:
     @staticmethod
     def _ended_sse_chunks() -> list:
         events = [
-            (
-                "message_start",
-                {
-                    "type": "message_start",
-                    "message": {
-                        "id": "msg_1",
-                        "type": "message",
-                        "role": "assistant",
-                        "model": "claude-sonnet-4-5",
-                        "content": [],
-                        "stop_reason": None,
-                        "usage": {"input_tokens": 1, "output_tokens": 0},
-                    },
-                },
-            ),
-            (
-                "content_block_start",
-                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-            ),
-            (
-                "content_block_delta",
-                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hello "}},
-            ),
-            (
-                "content_block_delta",
-                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "world"}},
-            ),
+            ("message_start", {"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-4-5", "content": [], "stop_reason": None, "usage": {"input_tokens": 1, "output_tokens": 0}}}),
+            ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hello "}}),
+            ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "world"}}),
             ("content_block_stop", {"type": "content_block_stop", "index": 0}),
-            (
-                "message_delta",
-                {
-                    "type": "message_delta",
-                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
-                    "usage": {"output_tokens": 2},
-                },
-            ),
+            ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 2}}),
             ("message_stop", {"type": "message_stop"}),
         ]
         return [f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode() for name, payload in events]
@@ -489,9 +457,7 @@ class TestAnthropicMessagesHandlerStreamingOutputProcessing:
             b'"delta": {"type": "text_delta", "text": "world"}, "padding": ' + padding + b"}\n\n"
         )
         step = read_size or len(hidden_text_chunk)
-        hidden_text_reads = [
-            hidden_text_chunk[start : start + step] for start in range(0, len(hidden_text_chunk), step)
-        ]
+        hidden_text_reads = [hidden_text_chunk[start : start + step] for start in range(0, len(hidden_text_chunk), step)]
         ended_chunks = self._ended_sse_chunks()
         chunks = [*ended_chunks[:3], *hidden_text_reads, *(ended_chunks[4:] if stream_ended else ())]
 
@@ -541,58 +507,13 @@ class TestAnthropicMessagesHandlerStreamingOutputProcessing:
     @staticmethod
     def _ended_tool_use_sse_chunks() -> list:
         events = [
-            (
-                "message_start",
-                {
-                    "type": "message_start",
-                    "message": {
-                        "id": "msg_1",
-                        "type": "message",
-                        "role": "assistant",
-                        "model": "claude-sonnet-4-5",
-                        "content": [],
-                        "stop_reason": None,
-                        "usage": {"input_tokens": 1, "output_tokens": 0},
-                    },
-                },
-            ),
-            (
-                "content_block_start",
-                {
-                    "type": "content_block_start",
-                    "index": 0,
-                    "content_block": {"type": "tool_use", "id": "toolu_1", "name": "lookup_fruit", "input": {}},
-                },
-            ),
-            (
-                "content_block_delta",
-                {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": ""}},
-            ),
-            (
-                "content_block_delta",
-                {
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {"type": "input_json_delta", "partial_json": '{"fruit": "persim'},
-                },
-            ),
-            (
-                "content_block_delta",
-                {
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {"type": "input_json_delta", "partial_json": 'mon"}'},
-                },
-            ),
+            ("message_start", {"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-4-5", "content": [], "stop_reason": None, "usage": {"input_tokens": 1, "output_tokens": 0}}}),
+            ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "lookup_fruit", "input": {}}}),
+            ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": ""}}),
+            ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": '{"fruit": "persim'}}),
+            ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": 'mon"}'}}),
             ("content_block_stop", {"type": "content_block_stop", "index": 0}),
-            (
-                "message_delta",
-                {
-                    "type": "message_delta",
-                    "delta": {"stop_reason": "tool_use", "stop_sequence": None},
-                    "usage": {"output_tokens": 2},
-                },
-            ),
+            ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None}, "usage": {"output_tokens": 2}}),
             ("message_stop", {"type": "message_stop"}),
         ]
         return [f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode() for name, payload in events]
@@ -613,8 +534,7 @@ class TestAnthropicMessagesHandlerStreamingOutputProcessing:
             json.loads(line[len("data:") :].strip())["delta"]["partial_json"]
             for chunk in chunks
             for line in chunk.decode().split("\n")
-            if line.startswith("data:")
-            and json.loads(line[len("data:") :].strip()).get("type") == "content_block_delta"
+            if line.startswith("data:") and json.loads(line[len("data:") :].strip()).get("type") == "content_block_delta"
         ]
 
     @pytest.mark.asyncio
@@ -707,10 +627,7 @@ class TestAnthropicMessagesHandlerStreamingOutputProcessing:
                 logging_obj: Optional[LiteLLMLoggingObj] = None,
             ) -> GenericGuardrailAPIInputs:
                 for tool_call in inputs.get("tool_calls", []):
-                    if (
-                        isinstance(tool_call, ChatCompletionMessageToolCall)
-                        and "persimmon" in tool_call.function.arguments
-                    ):
+                    if isinstance(tool_call, ChatCompletionMessageToolCall) and "persimmon" in tool_call.function.arguments:
                         tool_call.function.arguments = '{"fruit": "[MASKED]"}'
                 return inputs
 
@@ -2970,7 +2887,9 @@ class TestAnthropicMessagesScanOnlyToolResults:
                 {"role": "user", "content": "weather in Paris?"},
                 {
                     "role": "assistant",
-                    "content": [{"type": "tool_use", "id": "tu1", "name": "get_weather", "input": {"city": "Paris"}}],
+                    "content": [
+                        {"type": "tool_use", "id": "tu1", "name": "get_weather", "input": {"city": "Paris"}}
+                    ],
                 },
                 {
                     "role": "user",
@@ -3216,10 +3135,7 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
     @pytest.mark.parametrize(
         ("guardrail_factory", "expected_prompt"),
         [
-            (
-                lambda: MockPassThroughGuardrail(guardrail_name="no-op"),
-                "You are Claude Code. The deploy key is POISON.",
-            ),
+            (lambda: MockPassThroughGuardrail(guardrail_name="no-op"), "You are Claude Code. The deploy key is POISON."),
             (MockCanaryMaskingGuardrail, "You are Claude Code. The deploy key is [BLOCKED]."),
         ],
         ids=["no-op", "masking"],
@@ -3412,9 +3328,7 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             "messages": [{"role": "user", "content": "hello"}],
         }
 
-        await handler.process_input_messages(
-            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=card_number)
-        )
+        await handler.process_input_messages(data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=card_number))
 
         assert data["system"] == [
             {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}=[BLOCKED];"},
@@ -3591,7 +3505,9 @@ class TestStructuredWriteBackKeepsToolResults:
         ],
         ids=["tool_reference", "empty"],
     )
-    async def test_tool_result_stays_right_after_its_tool_use(self, tool_result_content, expected_written_back_content):
+    async def test_tool_result_stays_right_after_its_tool_use(
+        self, tool_result_content, expected_written_back_content
+    ):
         handler = AnthropicMessagesHandler()
         data = {"model": "claude-fable-5", "messages": self._claude_code_tool_search_turns(tool_result_content)}
 
@@ -4190,11 +4106,9 @@ class TestToolsTheGuardrailLeftAloneReachTheProviderAsSent:
             (reversed, ["Write", "mcp__atlassian__create_confluence_footer_comment_with_a_very_long_name_x", "Read"]),
             (
                 lambda returned: map(
-                    lambda tool: (
-                        {**tool, "function": {**tool["function"], "description": "masked"}}
-                        if tool["function"]["name"] == "Read"
-                        else tool
-                    ),
+                    lambda tool: {**tool, "function": {**tool["function"], "description": "masked"}}
+                    if tool["function"]["name"] == "Read"
+                    else tool,
                     returned,
                 ),
                 ["Read", "mcp__atlassian__create_confluence_footer_comment_with_a_very_long_name_x", "Write"],
@@ -4898,9 +4812,7 @@ async def test_structured_rewrite_keeps_client_cache_control_on_a_claude_alias()
     }
 
     claude_alias: Final = litellm.Router(
-        model_list=[
-            {"model_name": "best-sonnet", "litellm_params": {"model": "bedrock/us.anthropic.claude-sonnet-5-5"}}
-        ]
+        model_list=[{"model_name": "best-sonnet", "litellm_params": {"model": "bedrock/us.anthropic.claude-sonnet-5-5"}}]
     )
 
     await AnthropicMessagesHandler(deployment_lookup=claude_alias.registry).process_input_messages(
