@@ -158,13 +158,9 @@ def _configured_deployment_id(deployment: Mapping[str, object]) -> str | None:
     return deployment_id if isinstance(deployment_id, str) else None
 
 
-def _string_mode_override(seed: Mapping[str, object]) -> Mapping[str, str | None]:
-    configured: Final = seed.get("mode")
-    if configured is None or isinstance(configured, str):
-        return {}
-    key: Final = seed.get("key")
+def _mode_of_a_deployment_without_one(key: object) -> Mapping[str, str | None]:
     if not isinstance(key, str):
-        return {"mode": None}
+        return {}
     try:
         resolved: Final = as_str_mapping(litellm.get_model_info(key))
     except Exception:  # noqa: BLE001  # an unmapped model has no mode
@@ -459,9 +455,16 @@ class HostModelInfo:
             case "group_seed":
                 entry: Final[object] = wire.from_wire(step["info"])
                 seed: Final = cast(dict[str, Any], entry)  # cast-ok: the first deployment's entry
-                group.info = ModelGroupInfo(  # rebind-ok: the merge's state, built from the first deployment
-                    **{**seed, **_string_mode_override(seed)}
+                mode: Final = seed.get("mode")
+                fields: Final = (
+                    seed
+                    if mode is None or isinstance(mode, str)
+                    else {
+                        **{name: value for name, value in seed.items() if name != "mode"},
+                        **_mode_of_a_deployment_without_one(seed.get("key")),
+                    }
                 )
+                group.info = ModelGroupInfo(**fields)  # rebind-ok: the merge's state, built from the first deployment
                 return group.info.model_dump(mode="json", include=set(_GROUP_COMPARED_FIELDS))
             case "reasoning_intersect":
                 current: Final = cast("Sequence[str] | None", step["current"])  # cast-ok: plain JSON efforts
