@@ -8738,7 +8738,9 @@ class TestMCPServerManager:
             pytest.param(
                 False, None, None, {"models": ["MCP: docs-search"]}, False, True, id="policy-scoped-to-a-prefixed-tool"
             ),
-            pytest.param(False, None, None, {"models": ["MCP: search"]}, False, True, id="policy-scoped-to-a-bare-tool"),
+            pytest.param(
+                False, None, None, {"models": ["MCP: search"]}, False, True, id="policy-scoped-to-a-bare-tool"
+            ),
             pytest.param(
                 False,
                 None,
@@ -8890,6 +8892,109 @@ class TestMCPServerManager:
             get_attachment_registry().load_attachments([{"policy": "sign-mcp", **policy_scope}])
         try:
             await manager._get_tools_from_server(server=server, user_api_key_auth=personal_key)
+        finally:
+            get_policy_registry().clear()
+            get_attachment_registry().clear()
+
+        upstream_headers: Final = manager.create_mcp_client.await_args.kwargs["extra_headers"] or {}
+        assert ("Authorization" in upstream_headers) is signed, upstream_headers.keys()
+
+    @pytest.mark.parametrize(
+        ("listed_server", "policy_scope", "caller", "signed"),
+        [
+            pytest.param("docs", {"models": ["MCP: docs-*"]}, {}, True, id="wildcard-over-this-servers-tools"),
+            pytest.param(
+                "docs-prod", {"models": ["MCP: docs-*"]}, {}, True, id="wildcard-that-also-covers-a-longer-prefix"
+            ),
+            pytest.param(
+                "docs-prod", {"models": ["MCP: docs-p*"]}, {}, True, id="wildcard-cut-inside-this-servers-prefix"
+            ),
+            pytest.param(
+                "docs", {"models": ["MCP: docs-prod-*"]}, {}, False, id="wildcard-over-a-longer-prefixed-servers-tools"
+            ),
+            pytest.param("docs", {"models": ["MCP: wiki-*"]}, {}, False, id="wildcard-over-another-servers-tools"),
+            pytest.param(
+                "docs-prod", {"models": ["MCP: docs-search"]}, {}, False, id="exact-tool-of-the-shorter-prefixed-server"
+            ),
+            pytest.param(
+                "docs",
+                {"models": ["MCP: docs-search"], "teams": ["docs-team"]},
+                {"team_alias": "docs-team"},
+                True,
+                id="tool-policy-of-the-callers-team",
+            ),
+            pytest.param(
+                "docs",
+                {"models": ["MCP: docs-search"], "teams": ["docs-team"]},
+                {"team_alias": "wiki-team"},
+                False,
+                id="tool-policy-of-another-team",
+            ),
+            pytest.param(
+                "docs",
+                {"models": ["MCP: docs-search"], "keys": ["docs-key"]},
+                {"key_alias": "docs-key"},
+                True,
+                id="tool-policy-of-the-callers-key",
+            ),
+            pytest.param(
+                "docs",
+                {"models": ["MCP: docs-search"], "keys": ["docs-key"]},
+                {"key_alias": "wiki-key"},
+                False,
+                id="tool-policy-of-another-key",
+            ),
+            pytest.param(
+                "docs",
+                {"models": ["MCP: docs-search"], "tags": ["signed-mcp"]},
+                {"metadata": {"tags": ["signed-mcp"]}},
+                True,
+                id="tool-policy-of-a-tag-the-caller-carries",
+            ),
+            pytest.param(
+                "docs",
+                {"models": ["MCP: docs-search"], "tags": ["signed-mcp"]},
+                {},
+                False,
+                id="tool-policy-of-a-tag-the-caller-lacks",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_tools_list_is_signed_only_when_a_tool_policy_can_match_the_caller_and_the_listed_servers_tools(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        listed_server: str,
+        policy_scope: dict[str, list[str]],
+        caller: dict[str, object],
+        signed: bool,
+    ) -> None:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import mcp_jwt_signer
+        from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+        from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+
+        monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=False)
+        manager = MCPServerManager()
+        manager.create_mcp_client = AsyncMock(return_value=_listing_client())
+        manager._fetch_tools_with_timeout = AsyncMock(return_value=ListToolsResult(tools=[]))
+        servers: Final = {
+            name: MCPServer(
+                server_id=name, name=name, transport=MCPTransport.http, url=f"http://{name}", auth_type=MCPAuth.none
+            )
+            for name in ("docs", "docs-prod", "wiki")
+        }
+        for name, registered in servers.items():
+            monkeypatch.setitem(manager.config_mcp_servers, name, registered)
+        get_policy_registry().load_policies({"sign-mcp": {"guardrails": {"add": ["mcp-jwt-signer"]}}})
+        get_attachment_registry().load_attachments([{"policy": "sign-mcp", **policy_scope}])
+        try:
+            await manager._get_tools_from_server(
+                server=servers[listed_server],
+                user_api_key_auth=UserAPIKeyAuth(api_key="hashed-key", user_id="alice", **caller),
+            )
         finally:
             get_policy_registry().clear()
             get_attachment_registry().clear()

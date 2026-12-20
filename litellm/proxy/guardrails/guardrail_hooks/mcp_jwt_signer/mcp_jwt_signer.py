@@ -952,15 +952,34 @@ def _policy_tool_models_for_server(
     server_tool_prefixes: Sequence[str], other_server_tool_prefixes: Sequence[str]
 ) -> tuple[str, ...]:
     """The MCP tool models policy attachments are scoped to that can name a tool of the server answering
-    to ``server_tool_prefixes``: every one except those whose longest known prefix belongs to another
-    server, so a server aliased ``docs`` never signs for a tool of one aliased ``docs-prod``. A listing
-    names no tool, so it is matched as each of these to keep a policy scoped to one tool signing the
-    listing that makes the tool callable."""
-    from litellm.proxy.mcp_server.utils import match_known_server_prefix, normalize_server_name
+    to ``server_tool_prefixes``. A model is judged by its text up to the first ``*``: it is dropped when
+    the longest known prefix of that text belongs to another server, so a server aliased ``docs`` never
+    signs for a tool of one aliased ``docs-prod``, unless a wildcard follows and this server's own prefix
+    extends that text, as ``docs-*`` also covers the tools of ``docs-prod``. A listing names no tool, so
+    it is matched as each of these to keep a policy scoped to one tool signing the listing that makes the
+    tool callable."""
+    from litellm.proxy.mcp_server.utils import (
+        MCP_TOOL_PREFIX_SEPARATOR,
+        match_known_server_prefix,
+        normalize_server_name,
+    )
     from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
 
     own_prefixes: Final = frozenset(normalize_server_name(prefix) for prefix in server_tool_prefixes if prefix)
     known_prefixes: Final = (*server_tool_prefixes, *other_server_tool_prefixes)
+
+    def can_name_a_tool_of_this_server(tool_pattern: str) -> bool:
+        literal_head, wildcard, _ = tool_pattern.partition("*")
+        owner: Final = match_known_server_prefix(literal_head, known_prefixes)
+        return (
+            owner is None
+            or owner[0] in own_prefixes
+            or (
+                bool(wildcard)
+                and any(f"{prefix}{MCP_TOOL_PREFIX_SEPARATOR}".startswith(literal_head) for prefix in own_prefixes)
+            )
+        )
+
     models: Final = itertools.chain.from_iterable(
         attachment.models or () for attachment in get_attachment_registry().get_all_attachments()
     )
@@ -968,11 +987,36 @@ def _policy_tool_models_for_server(
         model
         for model in dict.fromkeys(models)
         if model.startswith(MCP_SPEND_LOG_MODEL_PREFIX)
-        and (
-            (owner := match_known_server_prefix(model.removeprefix(MCP_SPEND_LOG_MODEL_PREFIX), known_prefixes)) is None
-            or owner[0] in own_prefixes
+        and can_name_a_tool_of_this_server(model.removeprefix(MCP_SPEND_LOG_MODEL_PREFIX))
+    )
+
+
+def _models_attached_to_caller(
+    models: Sequence[str], user_api_key_dict: UserAPIKeyAuth, selection_data: Mapping[str, object]
+) -> tuple[str, ...]:
+    """Those of ``models`` an attachment whose team, key and tag scope admits the caller is scoped to. One
+    pass over the attachments, so the policy resolver only runs for models that can enable the signer
+    for this caller instead of once per tool-scoped attachment of every other team."""
+    from litellm.proxy.litellm_pre_call_utils import policy_match_context
+    from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+    from litellm.proxy.policy_engine.policy_matcher import PolicyMatcher
+
+    wanted: Final = frozenset(models)
+    if not wanted:
+        return ()
+    scoped: Final = itertools.chain.from_iterable(
+        ((attachment.to_policy_scope(), model) for model in wanted.intersection(attachment.models or ()))
+        for attachment in get_attachment_registry().get_all_attachments()
+    )
+    admitted: Final = frozenset(
+        model
+        for scope, model in scoped
+        if PolicyMatcher.scope_matches(
+            scope=scope,
+            context=policy_match_context({**selection_data, "model": model}, "metadata", user_api_key_dict),
         )
     )
+    return tuple(model for model in models if model in admitted)
 
 
 async def inject_mcp_jwt_headers_for_upstream(
@@ -1021,8 +1065,8 @@ async def inject_mcp_jwt_headers_for_upstream(
         ),
     )
 
-    async def enabled_signer(model: str) -> MCPJWTSigner | None:
-        selection_data: Final[dict[str, object]] = {  # mutable-ok: the resolver writes guardrails into metadata
+    def selection_data_for(model: str) -> dict[str, object]:  # mutable-ok: the resolver writes guardrails into it
+        return {
             MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails),
             "model": model,
             "metadata": {
@@ -1034,6 +1078,9 @@ async def inject_mcp_jwt_headers_for_upstream(
                 "tags": list(tags),
             },
         }
+
+    async def enabled_signer(model: str) -> MCPJWTSigner | None:
+        selection_data: Final = selection_data_for(model)
         with contextlib.suppress(HTTPException):
             add_guardrails_from_auth_metadata(user_api_key_dict, selection_data, "metadata")
         await add_guardrails_from_policy_engine(selection_data, "metadata", user_api_key_dict)
@@ -1049,7 +1096,8 @@ async def inject_mcp_jwt_headers_for_upstream(
         )
 
     async def signers_by_model() -> AsyncIterator[MCPJWTSigner | None]:
-        for model in (f"{MCP_SPEND_LOG_MODEL_PREFIX}{mcp_tool_name or 'list_tools'}", *listed_tool_models):
+        yield await enabled_signer(f"{MCP_SPEND_LOG_MODEL_PREFIX}{mcp_tool_name or 'list_tools'}")
+        for model in _models_attached_to_caller(listed_tool_models, user_api_key_dict, selection_data_for("")):
             yield await enabled_signer(model)
 
     signer: Final = await anext((enabled async for enabled in signers_by_model() if enabled is not None), None)
