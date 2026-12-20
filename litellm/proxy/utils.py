@@ -10758,11 +10758,15 @@ async def update_daily_tag_spend(
 
 def _rollup_batch_never_applied(e: Exception) -> bool:
     """True when a drained rollup batch provably never reached its rows: Postgres had no
-    connection for it (53300), was unreachable or refusing connections (P1001, 57P03), or
-    cancelled it under ``lock_timeout`` before it took the row lock (55P03). In each case
+    connection for it (53300), was unreachable or refusing connections (P1001, 57P03),
+    cancelled it under ``lock_timeout`` before it took the row lock (55P03), or the
+    ledger confirmed the COMMIT did not apply (RollupBatchNotCommitted). In each case
     re-sending the batch cannot double-count, so it is requeued."""
+    from litellm.proxy.db.rollup_commit import RollupBatchNotCommitted
+
     return (
-        PrismaDBExceptionHandler.is_database_capacity_error(e)
+        isinstance(e, RollupBatchNotCommitted)
+        or PrismaDBExceptionHandler.is_database_capacity_error(e)
         or db_write_never_sent(e)
         or PrismaDBExceptionHandler.is_lock_timeout_error(e)
     )
@@ -10923,6 +10927,15 @@ async def _run_spend_logs_job(
             )
 
     await flush_baseline_accounting(prisma_client)
+
+    try:
+        from litellm.proxy.db.rollup_commit import prune_ledger
+
+        pruned: Final = await prune_ledger(prisma_client)
+        if pruned > 0:
+            verbose_proxy_logger.debug("Spend tracking - pruned %s old rollup ledger rows", pruned)
+    except Exception as prune_err:  # noqa: BLE001  # pruning is best-effort
+        verbose_proxy_logger.debug("Spend tracking - rollup ledger pruning failed (non-fatal): %s", prune_err)
 
     autorouter_queue_lock: Final = prisma_client._autorouter_turn_transactions_lock
     async with autorouter_queue_lock:

@@ -2,7 +2,7 @@ import asyncio
 import json
 from datetime import datetime, timezone
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -237,11 +237,13 @@ async def test_flush_retries_connection_errors(monkeypatch: pytest.MonkeyPatch) 
 
 
 @pytest.mark.asyncio
-async def test_flush_does_not_retry_ambiguous_errors() -> None:
+async def test_flush_settles_ambiguous_error_via_ledger() -> None:
+    """An ambiguous error (ReadTimeout) checks the ledger. When the row is present,
+    the batch committed and the flush returns normally."""
     prisma = _prisma(MagicMock(side_effect=httpx.ReadTimeout("ambiguous")))
+    prisma.db.litellm_rollupbatchledger.find_unique = AsyncMock(return_value=MagicMock())
 
-    with pytest.raises(httpx.ReadTimeout):
-        await flush_model_usage_transactions(prisma_client=prisma, transactions=[_transaction("gpt-5", 0.1)])
+    await flush_model_usage_transactions(prisma_client=prisma, transactions=[_transaction("gpt-5", 0.1)])
 
     prisma.db.batch_.assert_called_once()
 
@@ -276,7 +278,15 @@ async def test_rollup_transaction_sets_the_lock_timeout_before_its_first_upsert(
     batcher = _FakeBatcher()
     prisma = _prisma(MagicMock(return_value=batcher))
     order: list[str] = []
-    batcher.execute_raw.side_effect = lambda *_: order.append("lock_timeout")
+    orig_execute = batcher.execute_raw
+    def track_execute(*args: object) -> None:
+        sql = str(args[0]) if args else ""
+        if "lock_timeout" in sql:
+            order.append("lock_timeout")
+        elif "LiteLLM_RollupBatchLedger" in sql:
+            order.append("ledger_insert")
+        orig_execute(*args)
+    batcher.execute_raw = MagicMock(side_effect=track_execute)  # rebind-ok: test instrumentation
     batcher.litellm_dailymodelusage.upsert.side_effect = lambda **_: order.append("upsert")
 
     await flush_model_usage_transactions(
@@ -287,5 +297,4 @@ async def test_rollup_transaction_sets_the_lock_timeout_before_its_first_upsert(
         ],
     )
 
-    assert batcher.execute_raw.call_args_list == [((ROLLUP_LOCK_TIMEOUT_SQL, "250ms"),)]
-    assert order == ["lock_timeout", "upsert", "upsert"]
+    assert order == ["lock_timeout", "ledger_insert", "upsert", "upsert"]

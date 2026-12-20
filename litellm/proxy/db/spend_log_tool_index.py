@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -242,18 +243,9 @@ async def flush_tool_usage_transactions(
     n_retry_times: int = 3,
 ) -> None:
     """Write the index rows as bounded standalone statements, then every rollup
-    upsert for the drained queue batch in one transaction. One flush fans out to
-    transactions x tools index rows, so the index write is split by the spend-log
-    statement budgets; a split inside ``batch_()`` would not help, since the
-    batcher ships every queued statement to the query engine as one payload.
-    Retries only ConnectError, the one failure that proves the statements never
-    reached the database; replayed index rows are no-ops under skip_duplicates.
-    Post-send failures (Read timeouts and errors) are ambiguous and are NOT
-    retried: the engine can abandon the transaction open on the pooled
-    connection, so a retry's statements stack into the same transaction and one
-    commit applies both increment sets. Ambiguous failures drop the batch; the
-    caller logs it at error. Callers must not add their own retry around this
-    function."""
+    upsert for the drained queue batch in one transaction. A ledger row written
+    in the same transaction settles an unknown COMMIT outcome: if the row is
+    present the batch committed and is not requeued."""
     if not transactions:
         return
 
@@ -269,38 +261,64 @@ async def flush_tool_usage_transactions(
 
     index_table: Final = SpendLogToolIndexRepository(prisma_client).table
     for attempt in range(n_retry_times + 1):
+        batch_id = str(uuid.uuid4())
         try:
             for statement_rows in spend_log_write_batches(
                 index_rows, SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_ROWS
             ):
                 async with db_span("index_spend_log_tools", "LiteLLM_SpendLogToolIndex"):
                     await index_table.create_many(data=statement_rows, skip_duplicates=True)
-            async with (
-                db_span("commit_daily_tool_spend", "LiteLLM_DailyToolSpend"),
-                _tool_rollup_batch(prisma_client) as batcher,
-            ):
-                batcher.execute_raw(ROLLUP_LOCK_TIMEOUT_SQL, rollup_lock_timeout_setting())
-                for (date_key, tool_name), grouped in groupby(per_tool_day, key=lambda entry: (entry[0], entry[1])):
-                    entries = tuple(grouped)
-                    spend = sum(entry[2] for entry in entries)
-                    total_tokens = sum(entry[3] for entry in entries)
-                    batcher.litellm_dailytoolspend.upsert(
-                        where={"date_tool_name": {"date": date_key, "tool_name": tool_name}},
-                        data={
-                            "create": {
-                                "date": date_key,
-                                "tool_name": tool_name,
-                                "spend": spend,
-                                "total_tokens": total_tokens,
-                                "request_count": len(entries),
+            try:
+                async with (
+                    db_span("commit_daily_tool_spend", "LiteLLM_DailyToolSpend"),
+                    _tool_rollup_batch(prisma_client) as batcher,
+                ):
+                    batcher.execute_raw(ROLLUP_LOCK_TIMEOUT_SQL, rollup_lock_timeout_setting())
+                    from litellm.proxy.db.rollup_commit import LEDGER_INSERT_SQL
+
+                    batcher.execute_raw(LEDGER_INSERT_SQL, batch_id)
+                    for (date_key, tool_name), grouped in groupby(
+                        per_tool_day, key=lambda entry: (entry[0], entry[1])
+                    ):
+                        entries = tuple(grouped)
+                        spend = sum(entry[2] for entry in entries)
+                        total_tokens = sum(entry[3] for entry in entries)
+                        batcher.litellm_dailytoolspend.upsert(
+                            where={"date_tool_name": {"date": date_key, "tool_name": tool_name}},
+                            data={
+                                "create": {
+                                    "date": date_key,
+                                    "tool_name": tool_name,
+                                    "spend": spend,
+                                    "total_tokens": total_tokens,
+                                    "request_count": len(entries),
+                                },
+                                "update": {
+                                    "spend": {"increment": spend},
+                                    "total_tokens": {"increment": total_tokens},
+                                    "request_count": {"increment": len(entries)},
+                                },
                             },
-                            "update": {
-                                "spend": {"increment": spend},
-                                "total_tokens": {"increment": total_tokens},
-                                "request_count": {"increment": len(entries)},
-                            },
-                        },
-                    )
+                        )
+            except DB_RETRY_SAFE_ERROR_TYPES:
+                raise
+            except Exception as flush_err:  # noqa: BLE001  # settles any ambiguous COMMIT via the ledger
+                import prisma.errors
+
+                from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_never_sent
+                from litellm.proxy.db.rollup_commit import settle_ambiguous_rollup
+
+                if (
+                    db_write_never_sent(flush_err)
+                    or PrismaDBExceptionHandler.is_database_capacity_error(flush_err)
+                    or PrismaDBExceptionHandler.is_lock_timeout_error(flush_err)
+                    or isinstance(flush_err, prisma.errors.DataError)
+                ):
+                    raise
+                await settle_ambiguous_rollup(
+                    prisma_client, batch_id, "tool usage", len(transactions), flush_err
+                )
+                return
             return
         except DB_RETRY_SAFE_ERROR_TYPES:
             if attempt >= n_retry_times:

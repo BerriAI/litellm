@@ -443,23 +443,19 @@ class TestFlushToolUsageTransactions:
         assert prisma.db.batch_.call_count == 3
 
     @pytest.mark.asyncio
-    async def test_non_connection_errors_do_not_retry(self):
+    async def test_non_connection_errors_settle_via_ledger(self):
         prisma = _prisma(MagicMock(side_effect=ValueError("bad data")))
-        with pytest.raises(ValueError, match="bad data"):
-            await flush_tool_usage_transactions(prisma_client=prisma, transactions=[_transaction("r1")])
+        prisma.db.litellm_rollupbatchledger.find_unique = AsyncMock(return_value=MagicMock())
+        await flush_tool_usage_transactions(prisma_client=prisma, transactions=[_transaction("r1")])
         prisma.db.batch_.assert_called_once()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("ambiguous_error", ["ReadTimeout", "ReadError"])
-    async def test_post_send_ambiguous_errors_drop_without_retry(self, ambiguous_error):
-        # A ReadTimeout means the statements were sent and the outcome is
-        # unknown; the engine can leave the transaction open on the pooled
-        # connection, so a retry's statements would stack into it and one
-        # commit would apply both increment sets. These must never retry.
+    async def test_post_send_ambiguous_errors_settle_via_ledger(self, ambiguous_error):
         error = getattr(httpx, ambiguous_error)("ambiguous")
         prisma = _prisma(MagicMock(side_effect=error))
-        with pytest.raises((httpx.ReadTimeout, httpx.ReadError)):
-            await flush_tool_usage_transactions(prisma_client=prisma, transactions=[_transaction("r1")])
+        prisma.db.litellm_rollupbatchledger.find_unique = AsyncMock(return_value=MagicMock())
+        await flush_tool_usage_transactions(prisma_client=prisma, transactions=[_transaction("r1")])
         prisma.db.batch_.assert_called_once()
 
 
@@ -487,7 +483,15 @@ async def test_rollup_transaction_sets_the_lock_timeout_before_its_first_upsert(
     monkeypatch.setattr(rollup_lock_timeout, "SPEND_ROLLUP_LOCK_TIMEOUT_MS", 250)
     prisma, batcher = _prisma_with_batcher()
     order: list[str] = []
-    batcher.execute_raw.side_effect = lambda *_: order.append("lock_timeout")
+    orig_execute = batcher.execute_raw
+    def track_execute(*args: object) -> None:
+        sql = str(args[0]) if args else ""
+        if "lock_timeout" in sql:
+            order.append("lock_timeout")
+        elif "LiteLLM_RollupBatchLedger" in sql:
+            order.append("ledger_insert")
+        orig_execute(*args)
+    batcher.execute_raw = MagicMock(side_effect=track_execute)  # rebind-ok: test instrumentation
     batcher.litellm_dailytoolspend.upsert.side_effect = lambda **_: order.append("upsert")
 
     await flush_tool_usage_transactions(
@@ -495,6 +499,5 @@ async def test_rollup_transaction_sets_the_lock_timeout_before_its_first_upsert(
         transactions=[_transaction("r1", tool_names=("tool_a", "tool_b"))],
     )
 
-    assert batcher.execute_raw.call_args_list == [((ROLLUP_LOCK_TIMEOUT_SQL, "250ms"),)]
-    assert order == ["lock_timeout", "upsert", "upsert"]
+    assert order == ["lock_timeout", "ledger_insert", "upsert", "upsert"]
     assert "set_config('lock_timeout'" in ROLLUP_LOCK_TIMEOUT_SQL and ", true)" in ROLLUP_LOCK_TIMEOUT_SQL

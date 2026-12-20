@@ -2684,3 +2684,11 @@ model LiteLLM_ChatUIMessage {
 
   @@id([conversation_id, seq])
 }
+
+model LiteLLM_RollupBatchLedger {
+  id          String   @id
+  backend_pid Int?
+  created_at  DateTime @default(now())
+
+  @@index([created_at])
+}
