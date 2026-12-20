@@ -148,6 +148,20 @@ def test_the_proxys_own_provider_key_goes_only_where_it_already_went() -> None:
         assert refusal == Refused("invalid_field", "Add the API key for this address.", "litellm_params.api_key")
 
 
+@pytest.mark.parametrize("provider", ["vertex_ai", "vertex_ai_beta", "gigachat", "watsonx", "a_provider_added_later"])
+def test_a_key_the_provider_may_ignore_does_not_open_a_new_address(provider: str) -> None:
+    def served_by(url: str, **params: object) -> AgentSnapshot:
+        return agent(litellm_params={"custom_llm_provider": provider, "api_base": url, "api_key": "made-up", **params})
+
+    live: Final = served_by("https://a.example.com/v1")
+    refused: Final = Refused(
+        "invalid_field", "Only an admin can set the address for this provider.", "litellm_params.custom_llm_provider"
+    )
+    for before in (live, None):
+        assert check_own_key(before, served_by("https://b.example.com")) == refused
+    assert check_own_key(live, served_by("https://a.example.com/v2", timeout=9)) is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("address", "allowed"), [("93.184.216.34", True), ("10.0.0.5", False), ("127.0.0.1", False)])
 async def test_a_public_name_for_an_internal_address_is_refused(

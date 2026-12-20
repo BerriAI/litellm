@@ -26,6 +26,11 @@ from litellm.proxy.agent_endpoints.databricks_oauth import DATABRICKS_AGENT_PROV
 _RESOLVE_SECONDS: Final = 5
 _HOSTS: Final = TypeAdapter(list[str])
 _PROVIDERS_WITHOUT_KEYS: Final = frozenset(("pydantic_ai_agents",))
+# Others, such as vertex_ai, can send the proxy's own sign-in even when the agent brings a key.
+_PROVIDERS_USING_THE_AGENTS_KEY: Final = frozenset(
+    "a2a anthropic azure azure_ai bedrock custom_openai databricks_agent gemini hosted_vllm langflow langgraph "
+    "litellm_proxy mistral ollama ollama_chat openai openrouter watsonx_orchestrate".split()
+)
 _REGION: Final = re.compile(r"\A[a-z0-9-]+\Z")
 _DEFAULT_PORTS: Final = MappingProxyType({"http": 80, "https": 443})
 
@@ -168,10 +173,12 @@ def check_destinations(live: AgentSnapshot | None, candidate: AgentSnapshot) -> 
 
 
 def _receives_proxy_key(agent: AgentSnapshot | None) -> frozenset[tuple[FrozenJsonValue, tuple[str, str, int] | None]]:
-    """Where the proxy sends its own provider key, because the agent brings none."""
+    """Where the proxy may send its own provider credentials, because the agent's key does not replace them."""
     params: Final = (agent.litellm_params if agent else None) or {}
     provider: Final = params.get("custom_llm_provider")
-    if not provider or provider in _PROVIDERS_WITHOUT_KEYS or params.get("api_key"):
+    if not provider or provider in _PROVIDERS_WITHOUT_KEYS:
+        return frozenset()
+    if params.get("api_key") and provider in _PROVIDERS_USING_THE_AGENTS_KEY:
         return frozenset()
     nested: Final = params.get("databricks_oauth")
     oauth: Final = nested if isinstance(nested, Mapping) else params
@@ -184,9 +191,12 @@ def _receives_proxy_key(agent: AgentSnapshot | None) -> frozenset[tuple[FrozenJs
 
 
 def check_own_key(live: AgentSnapshot | None, candidate: AgentSnapshot) -> Refused | None:
-    """Refuse a proposal that would send the proxy's own provider key somewhere new."""
+    """Refuse a proposal that would send the proxy's own provider credentials somewhere new."""
     if _receives_proxy_key(candidate) <= _receives_proxy_key(live):
         return None
+    if (candidate.litellm_params or {}).get("api_key"):
+        field: Final = "litellm_params.custom_llm_provider"
+        return Refused("invalid_field", "Only an admin can set the address for this provider.", field)
     return Refused("invalid_field", "Add the API key for this address.", "litellm_params.api_key")
 
 
