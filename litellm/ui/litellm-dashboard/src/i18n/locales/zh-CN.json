@@ -382,6 +382,7 @@
       "historyHint": "选择智能体或输入其 ID 可查看历史版本，包括已删除的智能体。",
       "submitHint": "仅提交修改的字段以供审核。批准前，线上智能体保持不变。",
       "loading": "正在加载变更…",
+      "listFailed": "无法刷新智能体列表。请重试以获取最新版本。",
       "loadFailed": "无法加载变更请求。请刷新后重试。",
       "teamsFailed": "无法验证您的团队。",
       "noTeams": "请先加入活跃团队再提出变更。",
@@ -435,6 +436,8 @@
       "reject": "拒绝",
       "deploy": "部署",
       "withdraw": "撤回提案",
+      "revise": "修改并重新提议",
+      "reviseHint": "请检查变更并重新输入新的受保护值。系统会创建一份新提案。",
       "restoreHint": "在 v{{expected}} 后将 v{{source}} 恢复为新版本。保留当前的凭据、请求头、访问权限、限额和运行时设置。",
       "restore": "恢复版本",
       "confirmRestore": "确认恢复",
@@ -448,6 +451,7 @@
         "delete": "已删除",
         "rollback": "已恢复"
       },
+      "create": "创建新智能体",
       "fields": {
         "name": "智能体名称",
         "description": "描述",
@@ -463,6 +467,7 @@
       "advancedHint": "留空可保留现有值。对象按键更新，数组会替换整个列表。",
       "emptyChange": "请至少修改一个字段再提交。",
       "invalid": "请检查{{field}}的值。",
+      "reconcile": "我已查看 v{{version}}，希望将更改应用于该版本。",
       "submit": "提交审核"
     },
     "killSwitchConfig": {

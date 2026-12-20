@@ -34,6 +34,7 @@ export default function AgentChanges({ onDeployed }: Pick<Props, "onDeployed">) 
 function Changes(props: Props) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const [{ changes, changeId, changeStatus, historyAgent }, update] = useQueryStates(params);
+  const [earlier, setEarlier] = useState<ChangeDetail>();
   const [busy, setBusy] = useState(false);
   const trigger = useRef<HTMLButtonElement | null>(null);
   const queryClient = useQueryClient();
@@ -54,17 +55,24 @@ function Changes(props: Props) {
   };
   function start(button: HTMLButtonElement, view: "queue" | "history" | "propose") {
     trigger.current = button;
+    setEarlier(undefined);
     const selection = { changes: view, changeId: null, changeStatus: null, historyAgent: null };
     void update(selection);
   }
   function close(value: boolean) {
     if (value || busy) return;
+    setEarlier(undefined);
     void update(null);
+  }
+  function revise(row: ChangeDetail) {
+    setEarlier(row);
+    void update({ changes: "propose", changeId: null, historyAgent: null });
   }
   function complete(row: ChangeDetail) {
     toast.success(t(`state.${row.status}`));
     if (row.status === "deployed") props.onDeployed(row.resource_id);
     refresh();
+    setEarlier(undefined);
     void update({
       changes: history ? "history" : "queue",
       changeId: row.id,
@@ -99,7 +107,7 @@ function Changes(props: Props) {
           </DialogHeader>
           <fieldset className="grid min-w-0 grid-cols-1 gap-4" disabled={busy}>
             {changes === "propose" ? (
-              <ChangeProposal userId={props.userId} onBusy={setBusy} onSuccess={complete} />
+              <ChangeProposal userId={props.userId} earlier={earlier} onBusy={setBusy} onSuccess={complete} />
             ) : (
               <>
                 {changeId ? (
@@ -134,6 +142,7 @@ function Changes(props: Props) {
                               onSuccess={complete}
                               onRefresh={refresh}
                               onAgentChanged={props.onDeployed}
+                              onRevise={revise}
                             />
                           )
                         : undefined

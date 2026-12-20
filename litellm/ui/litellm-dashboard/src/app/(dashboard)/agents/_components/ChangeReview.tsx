@@ -23,6 +23,7 @@ type ReviewProps = {
   historyHead?: number | null;
   historyAgent: string | null;
   onSuccess: (result: ChangeDetail) => void;
+  onRevise: (result: ChangeDetail) => void;
   onRefresh: () => void;
   onAgentChanged: (agentId: string) => void;
   onBusy: (busy: boolean) => void;
@@ -131,11 +132,13 @@ function Restore({ row, blocked, send, expected }: Controls & { expected: number
 }
 
 function reviewState(row: ChangeDetail) {
+  const deleted = row.made_from !== null && row.current_version === null;
   return {
     stale: row.status === "proposed" && row.made_from !== row.current_version,
     canDecide: row.actions.includes("reject"),
     canDeploy: row.actions.includes("deploy"),
     canWithdraw: row.actions.includes("withdraw"),
+    canRevise: row.suggested_change !== null && !deleted,
   };
 }
 
@@ -150,6 +153,7 @@ function ReviewBody({
   admin,
   historyHead,
   onSuccess,
+  onRevise,
   onRefresh,
   onAgentChanged,
   onBusy,
@@ -159,7 +163,7 @@ function ReviewBody({
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const action = useChangeAction(onSuccess);
   const diff = reviewDiff.safeParse(row.diff);
-  const { stale, canDecide, canDeploy, canWithdraw } = reviewState(row);
+  const { stale, canDecide, canDeploy, canWithdraw, canRevise } = reviewState(row);
   const follow = (failure?: ActionFailure) => {
     if (failure && agentMayHaveChanged(failure)) onAgentChanged(row.resource_id);
   };
@@ -196,6 +200,11 @@ function ReviewBody({
       {canWithdraw && (
         <Button variant="outline" disabled={action.blocked} onClick={() => void send({ type: "withdraw", id: row.id })}>
           {t("withdraw")}
+        </Button>
+      )}
+      {canRevise && (
+        <Button disabled={action.blocked} onClick={() => onRevise(row)}>
+          {t("revise")}
         </Button>
       )}
       {admin && historyHead != null && <Restore key={historyHead} {...controls} expected={historyHead} />}
