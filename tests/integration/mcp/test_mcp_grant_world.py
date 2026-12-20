@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-from itertools import chain, pairwise, product
+from itertools import accumulate, chain, pairwise, product
 from pathlib import Path
 from random import Random
 from threading import Event
@@ -25,11 +25,17 @@ from integration._support.mcp_grant_world import (
     Setting,
     answers,
     grant_world,
+    notices,
 )
 from integration._support.process import OwnedState, owned_proxy
 
 WITH_AGENT_AND_END_USER: Final[tuple[Level, ...]] = ("team", "key", "user", "end_user", "agent", "access_group")
 KEY_ALONE: Final[tuple[Level, ...]] = ("team", "key", "user", "access_group")
+FIXED_SEEDS: Final[tuple[tuple[str, tuple[Level, ...], tuple[int, ...]], ...]] = (
+    ("agent-and-end-user", WITH_AGENT_AND_END_USER, (58, 80)),
+    ("key-alone", KEY_ALONE, (979,)),
+    ("org", LEVELS, (168, 219)),
+)
 RUN_SEED: Final = int(os.environ.get("INTEGRATION_SEED", "0"))
 
 Ask: TypeAlias = Literal["list", "call"]
@@ -106,18 +112,22 @@ def _drawn(rng: Random, levels: tuple[Level, ...]) -> Plan:
     return Plan(start, tuple(drawn_round() for _ in ROUNDS))
 
 
+def _settles_on(plan: Plan) -> tuple[Mapping[Level, Setting], ...]:
+    """Every level's setting at the start and after each round."""
+
+    def after(settings: Mapping[Level, Setting], bursts: tuple[tuple[Step, ...], ...]) -> Mapping[Level, Setting]:
+        return {**settings, **{step.level: step.setting for step in chain.from_iterable(bursts)}}
+
+    start: Final = {level: plan.start.get(level, Setting()) for level in LEVELS}
+    return tuple(accumulate(plan.rounds, after, initial=start))
+
+
 def _every_round_matters(plan: Plan) -> bool:
     """Each round changes some answer, and the caller is allowed something and refused something after it."""
-    settings: Final = dict(plan.start)
-    seen: Final = [_answers(settings)]  # mutable-ok: each round adds what it settles on
-    for bursts in plan.rounds:
-        settings.update({step.level: step.setting for step in chain.from_iterable(bursts)})
-        seen.append(_answers(settings))
+    seen: Final = tuple(
+        answers({level: (setting,) for level, setting in settings.items()}) for settings in _settles_on(plan)
+    )
     return all(before != after and len(frozenset(after.values())) == 2 for before, after in pairwise(seen))
-
-
-def _answers(settings: Mapping[Level, Setting]) -> Mapping[Pair, frozenset[bool]]:
-    return answers({level: (settings.get(level, Setting()),) for level in LEVELS})
 
 
 def _plan(seed: int, levels: tuple[Level, ...]) -> Plan:
@@ -164,7 +174,7 @@ def _asked_throughout(
         except Exception as failure:
             stop.set()
             for earlier in filter(None, (watcher.exception() for watcher in watchers)):
-                failure.add_note(f"a wrong answer before this: {earlier}")
+                failure.add_note(f"{type(earlier).__name__} before this: {earlier}")
             raise
         finally:
             stop.set()
@@ -208,16 +218,27 @@ def replicas(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory)
         yield first, second
 
 
-# The fixed seeds of each group fail if the gateway ignores the servers or the tools of any one level.
-@pytest.mark.timeout(240)
+@pytest.mark.parametrize(
+    ("levels", "seeds"), [pytest.param(levels, seeds, id=name) for name, levels, seeds in FIXED_SEEDS]
+)
+def test_the_fixed_seeds_notice_the_servers_or_the_tools_of_any_one_level_being_ignored(
+    levels: tuple[Level, ...], seeds: tuple[int, ...]
+) -> None:
+    settled: Final = tuple(chain.from_iterable(_settles_on(_plan(seed, levels)) for seed in seeds))
+    unnoticed: Final = tuple(
+        (level, part)
+        for level, part in product(levels, ("servers", "tools"))
+        if not any(notices(mix, level, part) for mix in settled)
+    )
+    assert not unnoticed, unnoticed
+
+
 @pytest.mark.parametrize(
     ("seed", "levels"),
     (
-        *(pytest.param(seed, WITH_AGENT_AND_END_USER, id=f"agent-and-end-user-{seed}") for seed in (0, 7)),
-        pytest.param(1, KEY_ALONE, id="key-alone-1"),
+        *(pytest.param(seed, levels, id=f"{name}-{seed}") for name, levels, seeds in FIXED_SEEDS for seed in seeds),
         pytest.param(RUN_SEED, WITH_AGENT_AND_END_USER, id="agent-and-end-user-run-seed"),
         pytest.param(RUN_SEED, KEY_ALONE, id="key-alone-run-seed"),
-        *(pytest.param(seed, LEVELS, id=f"org-{seed}") for seed in (1, 121)),
     ),
 )
 def test_grant_changes_in_flight_give_only_old_or_new_answers_and_settle_the_same_on_both_replicas(
