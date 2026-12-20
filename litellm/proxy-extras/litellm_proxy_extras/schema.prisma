@@ -268,6 +268,7 @@ model LiteLLM_ProxyModelTable {
 // Agents on proxy
 model LiteLLM_AgentsTable {
   agent_id String @id @default(uuid())
+  version Int @default(0) @ignore
   agent_name String @unique
   litellm_params Json?
   agent_card_params Json
@@ -292,6 +293,32 @@ model LiteLLM_AgentsTable {
   created_by String
   updated_at    DateTime               @default(now()) @updatedAt @map("updated_at")
   updated_by String
+}
+
+model LiteLLM_AgentRevision {
+  id              String    @id @default(uuid())
+  resource_type   String    @default("agent")
+  resource_id     String
+  team_id         String?
+  team_created_at DateTime? @client.Timestamptz(3)
+  kind            String
+  made_from       Int?
+  version         Int?
+  restored_from   Int?
+  status          String
+  created_by      String
+  created_at      DateTime  @default(now()) @client.Timestamptz(3)
+  decided_by      String?
+  decided_at      DateTime? @client.Timestamptz(3)
+  note            String?   @client.VarChar(2000)
+  config          String?
+
+  @@unique([resource_type, resource_id, version])
+  @@index([kind, created_at, id])
+  @@index([kind, status, created_at, id])
+  @@index([kind, created_by, created_at, id])
+  @@index([kind, created_by, status, created_at, id])
+  @@index([kind, resource_id, created_at, id])
 }
 
 model LiteLLM_AgentIdentity {
