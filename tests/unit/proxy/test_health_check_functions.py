@@ -20,6 +20,7 @@ from litellm.proxy.db.health_check_latest import LatestHealthCheckRow
 from litellm.proxy.health_check import (
     _same_health_check_model,
     perform_health_check,
+    probes_paid_media_generation,
     public_wildcard_children,
     resolve_health_check_mode,
     update_litellm_params_for_health_check,
@@ -1303,6 +1304,37 @@ def test_public_wildcard_children_check_an_alias_target_only_a_wildcard_serves_u
     children: Final = public_wildcard_children(["bedrock/fast", "bedrock/steady"], router, None)
 
     assert [(c["model_name"], _field(c, "litellm_params")["model"]) for c in children] == [("bedrock/fast", target)]
+
+
+def test_probes_paid_media_generation_only_for_generative_media_modes():
+    def deployment(mode: str, **model_info: object) -> dict[str, object]:
+        return {
+            "model_info": {"id": mode, "mode": mode, **model_info},
+            "litellm_params": {"model": "openai/health-probe"},
+        }
+
+    assert [
+        mode
+        for mode in ("image_generation", "image_edit", "audio_speech", "video_generation")
+        if not probes_paid_media_generation(deployment(mode))
+    ] == []
+    assert [
+        mode
+        for mode in ("chat", "embedding", "audio_transcription", "responses")
+        if probes_paid_media_generation(deployment(mode))
+    ] == []
+
+
+def test_probes_paid_media_generation_honors_the_deployment_opt_in():
+    assert (
+        probes_paid_media_generation(
+            {
+                "model_info": {"mode": "image_generation", "health_check_allow_paid_media": True},
+                "litellm_params": {"model": "openai/health-probe"},
+            }
+        )
+        is False
+    )
 
 
 class _LatestRows:

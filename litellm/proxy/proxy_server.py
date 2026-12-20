@@ -804,6 +804,7 @@ from litellm.proxy.health_check import (
     health_check_filter_kwargs_from_general_settings,
     parse_background_health_check_model_groups,
     perform_health_check,
+    probes_paid_media_generation,
     public_wildcard_children,
     split_by_model_ids,
 )
@@ -4699,6 +4700,7 @@ async def _run_background_health_check():
             if not (info := as_str_mapping(deployment.get("model_info")) or {}).get(
                 "disable_background_health_check", False
             )
+            and not probes_paid_media_generation(deployment)
             and (not skip_blocked or info.get("blocked") is not True)
         ]
         if scoped_model_groups is not None and not _llm_model_list:

@@ -120,6 +120,26 @@ def resolve_health_check_mode(model_info: Mapping[str, object], litellm_params: 
         return None
 
 
+_PAID_MEDIA_GENERATION_MODES: Final[frozenset[str]] = frozenset(
+    {"image_generation", "image_edit", "audio_speech", "video_generation"}
+)
+
+
+def probes_paid_media_generation(deployment: Mapping[str, object]) -> bool:
+    """Whether a health probe for this deployment generates paid media.
+
+    The background loop skips these probes unless the deployment opts in with
+    ``model_info.health_check_allow_paid_media: true``.
+    """
+    raw_info: Final = deployment.get("model_info")
+    model_info: Final[Mapping[str, object]] = raw_info if isinstance(raw_info, Mapping) else {}
+    if model_info.get("health_check_allow_paid_media") is True:
+        return False
+    raw_params: Final = deployment.get("litellm_params")
+    litellm_params: Final[Mapping[str, object]] = raw_params if isinstance(raw_params, Mapping) else {}
+    return resolve_health_check_mode(model_info, litellm_params) in _PAID_MEDIA_GENERATION_MODES
+
+
 def _should_inject_health_check_max_tokens(model_info: Mapping[str, object], mode: str | None) -> bool:
     """
     Whether the health-check probe should include `max_tokens`.
