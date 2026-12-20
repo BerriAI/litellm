@@ -2891,11 +2891,13 @@ async fn a_failure_no_retry_clears_skips_the_retry_policy_lookup(
 #[rstest]
 #[case::agentic_followup(agentic_followup())]
 #[case::over_every_tpm_limit(over_every_tpm_limit())]
+#[case::statusless_guardrail(AttemptError::new(FailureKind::GuardrailIntervention, None))]
 #[tokio::test]
 async fn a_retry_that_fails_beyond_any_retry_ends_the_retries(
     config: RouterConfig,
     #[case] refusal: AttemptError,
 ) {
+    let expected_kind = refusal.kind;
     let host = Arc::new(ScriptedHost::failing(
         "primary",
         vec![server_error(), refusal],
@@ -2903,7 +2905,8 @@ async fn a_retry_that_fails_beyond_any_retry_ends_the_retries(
     let router = router(config, json!({"num_retries": 3}), host.clone());
     let refused = router.call(Op::from("acompletion"), request()).await;
     assert!(
-        matches!(refused, Err(Error::Attempt { failure: failed, .. }) if failed.ends_retries())
+        matches!(refused, Err(Error::Attempt { failure, .. })
+            if failure.kind == expected_kind && failure.ends_retries())
     );
     assert_eq!((host.retries(), host.selected().len()), (1, 2));
 }
@@ -3033,11 +3036,13 @@ async fn a_stream_that_failed_its_agentic_followup_is_not_retried(config: Router
 #[rstest]
 #[case::agentic_followup(agentic_followup())]
 #[case::over_every_tpm_limit(over_every_tpm_limit())]
+#[case::statusless_guardrail(AttemptError::new(FailureKind::GuardrailIntervention, None))]
 #[tokio::test]
 async fn a_stream_retry_that_fails_beyond_any_retry_ends_the_retries(
     config: RouterConfig,
     #[case] refusal: AttemptError,
 ) {
+    let expected_kind = refusal.kind;
     let host = Arc::new(ScriptedHost::failing("primary", vec![refusal]));
     let router = router(config, json!({}), host.clone());
     let refused = router
@@ -3049,7 +3054,8 @@ async fn a_stream_retry_that_fails_beyond_any_retry_ends_the_retries(
         )
         .await;
     assert!(
-        matches!(refused, Err(Error::Attempt { failure: failed, .. }) if failed.ends_retries())
+        matches!(refused, Err(Error::Attempt { failure, .. })
+            if failure.kind == expected_kind && failure.ends_retries())
     );
     assert_eq!((host.retries(), host.selected().len()), (1, 1));
 }
