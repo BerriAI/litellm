@@ -286,6 +286,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     billing_agent_policy: AgentResponse | None = Field(default=None, exclude=True)
     _managed_delegation_verified: bool = PrivateAttr(default=False)
     managed_agent_policy: AgentResponse | None = Field(default=None, exclude=True)
+    jwt_agent_id: str | None = Field(default=None, exclude=True)
     managed_agent_context: ManagedAgentContext | None = Field(default=None, exclude=True)
     agent_caller: AgentCaller | None = Field(
         default=None,
@@ -347,6 +348,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values.pop("authenticated_by_custom_auth", None)
         values.pop("impersonated_by", None)
         values.pop("agent_caller", None)
+        values.pop("jwt_agent_id", None)
         values.pop("managed_agent_context", None)
         values.pop("managed_agent_policy", None)
         values.pop("invoked_agent_id", None)

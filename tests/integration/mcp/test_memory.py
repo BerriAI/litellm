@@ -1,5 +1,6 @@
 import json
 import time
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
@@ -8,13 +9,18 @@ import jwt
 import pytest
 import yaml
 from cryptography.hazmat.primitives.asymmetric import rsa
-from integration._support.client import Gateway
+from integration._support.client import Gateway, Scenario, string_value
 from integration._support.mcp import McpCaller
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, wire_server
+from pydantic import JsonValue
 
 from litellm.proxy.mcp_server.memory_tools import MEMORY_ID as MEMORY_SERVER_ID
 
+_TENANT: Final = str(uuid.uuid4())
+_ISSUER: Final = f"https://login.microsoftonline.com/{_TENANT}/v2.0"
+_AUDIENCE: Final = "api://memory-gateway"
+_USER_ISSUER: Final = "https://idp.example.com"
 _TARGET: Final = {"litellm_tool_target": "litellm_memory"}
 
 
@@ -97,7 +103,11 @@ def test_memory_and_mcp_share_facts_without_exposing_legacy_keys(memory_gateway:
         assert gateway.request("DELETE", shared_path, key=owner).status_code == 200
 
 
-def test_jwt_team_removal_revokes_rest_and_native_memory(gateway: Gateway, tmp_path: Path) -> None:
+@pytest.fixture(scope="module")
+def signed_gateway(
+    session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[tuple[Gateway, rsa.RSAPrivateKey]]:
+    tmp_path: Final = tmp_path_factory.mktemp("signed-memory")
     private: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public: Final = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private.public_key()))
 
@@ -106,28 +116,180 @@ def test_jwt_team_removal_revokes_rest_and_native_memory(gateway: Gateway, tmp_p
 
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     path: Final = tmp_path / "jwt-memory.yaml"
-    path.write_text(
-        yaml.safe_dump(
-            {
-                **config,
-                "litellm_settings": {**config["litellm_settings"], "memory_content_search_enabled": True},
-                "general_settings": {
-                    **config["general_settings"],
-                    "enable_jwt_auth": True,
-                    "litellm_jwtauth": {"user_id_jwt_field": "sub"},
-                },
-            }
+    with wire_server(respond) as jwks:
+        settings: Final = {
+            "issuers": [
+                {"issuer": issuer, "jwks_url": jwks.url, "audience": _AUDIENCE} for issuer in (_ISSUER, _USER_ISSUER)
+            ],
+            "user_id_jwt_field": "sub",
+            "team_id_jwt_field": "team",
+            "agent_id_jwt_field": "agent",
+            "team_allowed_routes": ["mcp_routes", "/v1/memory", "/v1/memory/*"],
+        }
+        path.write_text(
+            yaml.safe_dump(
+                {
+                    **config,
+                    "litellm_settings": {**config["litellm_settings"], "memory_content_search_enabled": True},
+                    "general_settings": {
+                        **config["general_settings"],
+                        "enable_jwt_auth": True,
+                        "litellm_jwtauth": settings,
+                    },
+                }
+            )
         )
-    )
-    with (
-        wire_server(respond) as jwks,
-        owned_proxy(gateway, tmp_path, {"JWT_PUBLIC_KEY_URL": jwks.url}, config=path) as candidate,
-        candidate.scenario() as scenario,
-    ):
+        with owned_proxy(session_gateway, tmp_path, {}, config=path) as candidate:
+            yield candidate, private
+
+
+def _agent(gateway: Gateway, scenario: Scenario, **fields: JsonValue) -> str:
+    created: Final = gateway.post("/v1/agents", {"agent_name": f"memory-{uuid.uuid4().hex}", **fields})
+    identity: Final = string_value(created["agent_id"])
+    scenario.cleanups.callback(gateway.request, "DELETE", f"/v1/agents/{identity}")
+    return identity
+
+
+def test_agent_memory_is_shared_only_within_the_same_team_and_agent(
+    signed_gateway: tuple[Gateway, rsa.RSAPrivateKey],
+) -> None:
+    gateway, private = signed_gateway
+    with gateway.scenario() as scenario:
+        release: Final = _agent(gateway, scenario)
+        support: Final = _agent(gateway, scenario)
+        engineering: Final = scenario.team(object_permission={"agents": [release, support]})
+        sales: Final = scenario.team(object_permission={"agents": [release]})
+        author: Final = scenario.member(engineering)
+        peer: Final = scenario.member(engineering)
+        gateway.post("/team/member_add", {"team_id": sales, "member": {"role": "user", "user_id": author}})
+
+        def token(user: str, agent: str, team: str) -> str:
+            return jwt.encode(
+                {
+                    "iss": _USER_ISSUER,
+                    "aud": _AUDIENCE,
+                    "sub": user,
+                    "agent": agent,
+                    "team": team,
+                    "exp": int(time.time()) + 300,
+                },
+                private,
+                algorithm="RS256",
+                headers={"kid": "memory"},
+            )
+
+        def read(key: str) -> set[str]:
+            response: Final = gateway.request("GET", "/v1/memory", params={"query": "release"}, key=key)
+            assert response.status_code == 200
+            return {row["value"] for row in response.json()["memories"]}
+
+        human: Final = scenario.key(user_id=author)
+        writer: Final = token(author, release, engineering)
+        reader: Final = token(peer, release, engineering)
+        sibling: Final = token(author, support, engineering)
+        other_team: Final = token(author, release, sales)
+        gateway.post("/v1/memory", {"content": "Personal release notes"}, key=human)
+        saved: Final = gateway.post("/v1/memory", {"content": "Release checklist"}, key=writer)
+        assert saved["scope"] == "agent"
+        path: Final = f"/v1/memory/{saved['key']}"
+        tools: Final = McpCaller(gateway, reader, "mcp")
+        shared: Final = tools.call("save_knowledge", {**_TARGET, "content": "Friday release", "scope": "team"})
+        assert shared.ok
+        assert read(reader) == {"Release checklist", "Friday release"}
+        assert read(sibling) == {"Friday release"}
+        assert read(other_team) == set()
+        assert read(human) == {"Personal release notes", "Friday release"}
+        assert (
+            gateway.request("POST", "/v1/memory", {"content": "Mine", "scope": "personal"}, key=writer).status_code
+            == 403
+        )
+        forged: Final = {"content": "Mine", "scope": "agent", "scope_id": saved["scope_id"]}
+        for caller in (human, sibling, other_team):
+            assert gateway.request("POST", "/v1/memory", forged, key=caller).status_code == 403
+            assert gateway.request("GET", path, key=caller).status_code in (403, 404)
+            assert gateway.request("PUT", path, {"content": "Changed"}, key=caller).status_code == 404
+            assert gateway.request("DELETE", path, key=caller).status_code in (403, 404)
+        assert tools.call("update_knowledge", {**_TARGET, "id": saved["memory_id"], "content": "Release steps"}).ok
+        assert read(writer) == {"Release steps", "Friday release"}
+        gateway.post("/team/member_delete", {"team_id": engineering, "user_id": peer})
+        revoked: Final = gateway.request("GET", path, key=reader)
+        assert revoked.status_code in (401, 403, 404)
+        assert gateway.request("DELETE", path, key=writer).status_code == 200
+
+
+def test_autonomous_agents_have_their_own_memory_without_a_user(
+    signed_gateway: tuple[Gateway, rsa.RSAPrivateKey],
+) -> None:
+    gateway, private = signed_gateway
+    with gateway.scenario() as scenario:
+
+        def agent_tools() -> McpCaller:
+            client: Final = str(uuid.uuid4())
+            principal: Final = str(uuid.uuid4())
+            _agent(
+                gateway,
+                scenario,
+                identity={
+                    "provider": "microsoft_entra",
+                    "tenant_id": _TENANT,
+                    "client_id": client,
+                    "service_principal_id": principal,
+                },
+                execution_mode="autonomous",
+                object_permission={"mcp_servers": [MEMORY_SERVER_ID]},
+            )
+            token: Final = jwt.encode(
+                {
+                    "iss": _ISSUER,
+                    "aud": _AUDIENCE,
+                    "tid": _TENANT,
+                    "azp": client,
+                    "oid": principal,
+                    "sub": principal,
+                    "idtyp": "app",
+                    "iat": int(time.time()),
+                    "exp": int(time.time()) + 300,
+                },
+                private,
+                algorithm="RS256",
+                headers={"kid": "memory"},
+            )
+            return McpCaller(gateway, token, "mcp")
+
+        writer: Final = agent_tools()
+        other: Final = agent_tools()
+        saved: Final = writer.call("save_knowledge", {**_TARGET, "content": "Monday release"})
+        assert saved.ok and saved.text
+        found: Final = writer.call("search_knowledge", {**_TARGET, "query": "release"})
+        assert found.ok and found.text
+        assert [entry["scope"] for entry in json.loads(found.text)["entries"]] == ["agent"]
+        hidden: Final = other.call("search_knowledge", _TARGET)
+        assert hidden.ok and hidden.text and not json.loads(hidden.text)["entries"]
+        assert not writer.call("save_knowledge", {**_TARGET, "scope": "team", "content": "release"}).ok
+        delete: Final = {**_TARGET, "id": json.loads(saved.text)["id"]}
+        assert not other.call("delete_knowledge", delete).ok
+        assert writer.call("delete_knowledge", delete).ok
+
+
+def test_virtual_key_attribution_cannot_act_as_an_agent(memory_gateway: Gateway) -> None:
+    with memory_gateway.scenario() as scenario:
+        agent: Final = _agent(memory_gateway, scenario)
+        team: Final = scenario.team(object_permission={"agents": [agent]})
+        key: Final = scenario.key(user_id=scenario.member(team), team_id=team, agent_id=agent)
+        assert memory_gateway.request("POST", "/v1/memory", {"content": "Release notes"}, key=key).status_code == 403
+        assert not McpCaller(memory_gateway, key, "mcp").call("search_knowledge", _TARGET).ok
+
+
+def test_jwt_team_removal_revokes_rest_and_native_memory(signed_gateway: tuple[Gateway, rsa.RSAPrivateKey]) -> None:
+    candidate, private = signed_gateway
+    with candidate.scenario() as scenario:
         team: Final = scenario.team()
         member: Final = scenario.member(team)
         token: Final = jwt.encode(
-            {"sub": member, "exp": int(time.time()) + 300}, private, algorithm="RS256", headers={"kid": "memory"}
+            {"iss": _USER_ISSUER, "aud": _AUDIENCE, "sub": member, "exp": int(time.time()) + 300},
+            private,
+            algorithm="RS256",
+            headers={"kid": "memory"},
         )
         saved: Final = candidate.post(
             "/v1/memory", {"content": "Release checklist", "scope": "team", "scope_id": team}, key=token

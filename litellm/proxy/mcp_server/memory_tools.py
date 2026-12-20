@@ -73,7 +73,7 @@ def _tool(name: str, description: str) -> Tool:
 _TOOLS: Final = (
     _tool(
         "save_knowledge",
-        "Remember a fact across sessions. Default to personal. Share with a team or org only when asked.",
+        "Save for this agent or user by default. Share with a team or org only when asked.",
     ),
     _tool(
         "search_knowledge",
@@ -89,7 +89,7 @@ async def memory_tools_for_caller(key: UserAPIKeyAuth | None, server: BuiltinMem
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
     from litellm.proxy.mcp_server.utils import match_known_tool_name
 
-    if not litellm.memory_content_search_enabled or (key is not None and not key.user_id):
+    if not litellm.memory_content_search_enabled or (key is not None and not scoped.has_identity(key)):
         return ()
     allowed: Final = await MCPRequestHandler.get_allowed_tools_for_server(MEMORY_ID, key) if key else None
     return tuple(t for t in _TOOLS if allowed is None or match_known_tool_name(t.name, server, allowed) is not None)
@@ -99,7 +99,7 @@ async def memory_definitions(key: UserAPIKeyAuth | None, scoped_to: Sequence[str
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager as manager
     from litellm.proxy.mcp_server.utils import server_answers_to
 
-    if not litellm.memory_content_search_enabled or not key or not key.user_id:
+    if not litellm.memory_content_search_enabled or not key or not scoped.has_identity(key):
         return ()
     server: Final = manager.get_mcp_server_by_id(MEMORY_ID)
     if not isinstance(server, BuiltinMemoryServer):
@@ -141,8 +141,9 @@ async def dispatch_memory_tool(
 
     async def run(data: Mapping[str, object]) -> GatewayNativeToolRun:
         try:
+            store: Final = await scoped.store_for(key)
             if tool == "search_knowledge":
-                page: Final = await scoped.search(key, scoped.SearchMemory.model_validate(data))
+                page: Final = await store.search(scoped.SearchMemory.model_validate(data))
                 entries: Final = [
                     {
                         "id": r.memory_id,
@@ -157,6 +158,8 @@ async def dispatch_memory_tool(
                     _result({"spaces": [s.model_dump() for s in page.spaces], "entries": entries, "total": page.total})
                 )
             request: Final = _WRITES[tool].model_validate(data)
+        except HTTPException as exc:
+            return GatewayNativeToolRun(_result(exc.detail, error=True))
         except ValidationError:
             return GatewayNativeToolRun(_result("Invalid memory arguments.", error=True))
         memory_id: Final = str(uuid.uuid4()) if isinstance(request, scoped.SaveMemory) else request.id
@@ -164,9 +167,9 @@ async def dispatch_memory_tool(
         async def commit() -> CallToolResult | None:
             try:
                 if isinstance(request, _Delete):
-                    await scoped.delete(key, "fact/" + memory_id)
+                    await store.delete("fact/" + memory_id)
                 else:
-                    await scoped.save(key, request, memory_id)
+                    await store.save(request, memory_id)
             except HTTPException as exc:
                 return _result(exc.detail, error=True)
             return None

@@ -4255,6 +4255,7 @@ class MCPServerManager:
                 server_id
                 for server_id in server_ids
                 if server_id not in (ARTIFACTS_MCP_ID, MEMORY_ID)
+                or (server_id == MEMORY_ID and managed_agent_policy(user_api_key_auth) is not None)
                 or not isinstance(self.get_mcp_server_by_id(server_id), BuiltinToolServer)
             )
         return tuple(server_ids)

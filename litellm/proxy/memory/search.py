@@ -19,20 +19,14 @@ from litellm.exceptions import BudgetExceededError
 from litellm.llms.bedrock.base_aws_llm import AwsAuthError
 from litellm.llms.bedrock.web_identity_session_policy import S3_VECTORS_MEMORY_SESSION_POLICY, WebIdentitySessionPolicy
 from litellm.llms.s3_vectors.vector_stores.transformation import split_s3_vectors_store_id
-from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.common_utils.semantic_text_index import Vector, router_embedder
+from litellm.proxy.common_utils.semantic_text_index import Embedder, Vector
 from litellm.rag.ingestion.s3_vectors_ingestion import S3VectorsRAGIngestion
 
 
-async def embed(text: str, auth: UserAPIKeyAuth) -> Vector:
-    from litellm.proxy import proxy_server
-
-    model: Final = litellm.memory_embedding_model
-    router: Final = proxy_server.llm_router
-    if not model or not text or router is None:
+async def embed(text: str, encode: Embedder | None) -> Vector:
+    if not text or encode is None:
         return ()
     try:
-        encode: Final = router_embedder(router, model, auth, proxy_server.proxy_logging_obj)
         (vector,) = await asyncio.wait_for(encode((text,)), timeout=5)
         length: Final = math.hypot(*vector)
         return tuple(v / length for v in vector) if length and math.isfinite(length) else ()

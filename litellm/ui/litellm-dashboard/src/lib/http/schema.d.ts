@@ -43612,7 +43612,7 @@ export interface components {
              * Scope
              * @enum {string}
              */
-            scope: "personal" | "team" | "org";
+            scope: "personal" | "team" | "org" | "agent";
             /** Scope Id */
             scope_id: string;
             /** Team Id */
@@ -43659,7 +43659,7 @@ export interface components {
              * Scope
              * @enum {string}
              */
-            scope: "personal" | "team" | "org";
+            scope: "personal" | "team" | "org" | "agent";
             /** Scope Id */
             scope_id: string;
         };
@@ -51249,12 +51249,8 @@ export interface components {
         SaveMemory: {
             /** Content */
             content: string;
-            /**
-             * Scope
-             * @default personal
-             * @enum {string}
-             */
-            scope: "personal" | "team" | "org";
+            /** Scope */
+            scope?: ("personal" | "team" | "org" | "agent") | null;
             /** Scope Id */
             scope_id?: string | null;
         };
@@ -94432,7 +94428,7 @@ export interface operations {
                 search?: string | null;
                 /** @description Search memory content. An empty query lists recent memories. */
                 query?: string | null;
-                scope?: ("personal" | "team" | "org") | null;
+                scope?: ("personal" | "team" | "org" | "agent") | null;
                 scope_id?: string | null;
                 page?: number;
                 page_size?: number;

@@ -322,7 +322,8 @@ async def create_memory(
 ):
     """Create a new memory entry for the caller (or, for admins, any scope)."""
     if isinstance(body, scoped.SaveMemory):
-        return await scoped.save(user_api_key_dict, body, str(uuid.uuid4()))
+        store: Final = await scoped.store_for(user_api_key_dict)
+        return await store.save(body, str(uuid.uuid4()))
     _require_legacy_access(request)
     prisma_client: Final = _require_prisma()
     user_id, team_id = _resolve_scope(user_api_key_dict, body.user_id, body.team_id)
@@ -395,8 +396,8 @@ async def list_memory(
     if query is not None or scope is not None or scope_id is not None:
         if search is not None or key is not None or key_prefix is not None:
             raise HTTPException(400, "Use query for content search or search for key lookup.")
-        return await scoped.search(
-            user_api_key_dict,
+        store: Final = await scoped.store_for(user_api_key_dict)
+        return await store.search(
             scoped.SearchMemory(query=query or "", scope=scope, scope_id=scope_id, page=page, page_size=page_size),
         )
     _require_legacy_access(request)
@@ -461,8 +462,10 @@ async def get_memory(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """Get a single memory entry by key, scoped to the caller."""
-    if fact := await scoped.get(user_api_key_dict, key):
-        return fact
+    if key.startswith("fact/") and litellm.memory_content_search_enabled and scoped.has_identity(user_api_key_dict):
+        store: Final = await scoped.store_for(user_api_key_dict)
+        if fact := await store.get(key):
+            return fact
     _require_legacy_access(request)
     prisma_client: Final = _require_prisma()
     row: Final = await _find_memory_for_caller(prisma_client, key, user_api_key_dict)
@@ -490,7 +493,8 @@ async def upsert_memory(
     if isinstance(body, scoped.EditMemory):
         if not key.startswith("fact/"):
             raise HTTPException(404, "Memory not found.")
-        return await scoped.save(user_api_key_dict, body, key.removeprefix("fact/"))
+        store: Final = await scoped.store_for(user_api_key_dict)
+        return await store.save(body, key.removeprefix("fact/"))
     _require_legacy_access(request)
     prisma_client: Final = _require_prisma()
 
@@ -598,8 +602,10 @@ async def delete_memory(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """Delete a memory entry by key, scoped to the caller."""
-    if await scoped.get(user_api_key_dict, key):
-        return await scoped.delete(user_api_key_dict, key)
+    if key.startswith("fact/") and litellm.memory_content_search_enabled and scoped.has_identity(user_api_key_dict):
+        store: Final = await scoped.store_for(user_api_key_dict)
+        if await store.get(key):
+            return await store.delete(key)
     _require_legacy_access(request)
     prisma_client: Final = _require_prisma()
     row: Final = await _find_memory_for_caller(prisma_client, key, user_api_key_dict)
