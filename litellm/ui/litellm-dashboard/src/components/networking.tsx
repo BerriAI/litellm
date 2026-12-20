@@ -160,6 +160,8 @@ import type {
 } from "./UsagePage/dailyActivityApi";
 import { fetchDailyActivityPages } from "./UsagePage/dailyActivityApi";
 import { resolveApiBase } from "@/lib/http/resolveApiBase";
+import type { CatalogInstallRequest } from "@/app/(dashboard)/mcp-servers/_components/CatalogInstall/request";
+import type { MCPConnectorImportResponse } from "@/app/(dashboard)/mcp-servers/_components/ImportMCPServers/mapper";
 import {
   registerAuthHeaderNameGetter,
   registerAuthTokenGetter,
@@ -4650,6 +4652,18 @@ export const importMCPServers = async (accessToken: string, payload: Record<stri
     return await apiClient.post(`/v1/mcp/server/import`, { accessToken, body: payload });
   } catch (error) {
     console.error("Failed to import MCP servers:", error);
+    throw error;
+  }
+};
+
+export const installMCPServers = async (
+  accessToken: string,
+  payload: CatalogInstallRequest,
+): Promise<MCPConnectorImportResponse> => {
+  try {
+    return await apiClient.post(`/v1/mcp/server/install`, { accessToken, body: payload });
+  } catch (error) {
+    console.error("Failed to install MCP servers:", error);
     throw error;
   }
 };

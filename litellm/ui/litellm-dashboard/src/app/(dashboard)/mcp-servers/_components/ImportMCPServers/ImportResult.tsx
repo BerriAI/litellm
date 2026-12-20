@@ -6,6 +6,18 @@ export const ImportResult: React.FC<{ result: MCPConnectorImportResponse }> = ({
   const { t } = useTranslation();
   return (
     <div className="space-y-2 text-sm">
+      {result.errors.length > 0 && (
+        <div>
+          <span className="font-semibold">{t("mcpServers.importMcpServers.result.failed")}</span>
+          <ul className="ml-4 list-disc">
+            {result.errors.map((entry) => (
+              <li key={entry.name}>
+                {entry.name}: {entry.error}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {result.imported.length > 0 && (
         <div>
           <span className="font-semibold">{t("mcpServers.importMcpServers.result.imported")}</span>{" "}
@@ -19,18 +31,6 @@ export const ImportResult: React.FC<{ result: MCPConnectorImportResponse }> = ({
             {result.skipped.map((entry) => (
               <li key={entry.name}>
                 {entry.name}: {entry.reason}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-      {result.errors.length > 0 && (
-        <div>
-          <span className="font-semibold">{t("mcpServers.importMcpServers.result.failed")}</span>
-          <ul className="ml-4 list-disc">
-            {result.errors.map((entry) => (
-              <li key={entry.name}>
-                {entry.name}: {entry.error}
               </li>
             ))}
           </ul>

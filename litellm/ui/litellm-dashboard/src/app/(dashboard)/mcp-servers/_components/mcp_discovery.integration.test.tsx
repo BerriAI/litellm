@@ -1,8 +1,9 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import type { MCPConnectorImportResponse } from "./ImportMCPServers/mapper";
 import MCPDiscovery from "./mcp_discovery";
-import { fetchDiscoverableMCPServers } from "@/components/networking";
+import { fetchDiscoverableMCPServers, installMCPServers } from "@/components/networking";
 import type { DiscoverableMCPServer } from "@/components/mcp_tools/types";
 import { renderWithProviders } from "../../../../../tests/test-utils";
 import { setServerRootPath } from "@/lib/serverRootPath";
@@ -15,6 +16,7 @@ import zh from "@/i18n/locales/zh-CN.json";
 
 vi.mock("@/components/networking", () => ({
   fetchDiscoverableMCPServers: vi.fn(),
+  installMCPServers: vi.fn(),
 }));
 
 const githubServer = {
@@ -38,7 +40,9 @@ const defaultProps = {
   onClose: vi.fn(),
   onSelectServer: vi.fn(),
   onCustomServer: vi.fn(),
+  onInstalled: vi.fn(),
   accessToken: "tok",
+  canInstall: true,
 };
 
 describe("MCPDiscovery", () => {
@@ -224,5 +228,136 @@ describe("MCPDiscovery", () => {
     render(<MCPDiscovery {...defaultProps} isVisible={false} />);
 
     expect(fetchDiscoverableMCPServers).not.toHaveBeenCalled();
+  });
+
+  describe("adding several servers at once", () => {
+    const hosted = (name: string, title: string, category: string) =>
+      ({
+        name,
+        title,
+        description: title,
+        category,
+        transport: "http",
+        url: `https://${name}.example/mcp`,
+      }) as DiscoverableMCPServer;
+    const notion = hosted("notion", "Notion", "Productivity");
+    const linear = hosted("linear", "Linear", "Productivity");
+    const sentry = hosted("sentry", "Sentry", "Developer Tools");
+    const gitlab = { ...hosted("gitlab", "GitLab", "Productivity"), self_hosted: true };
+
+    const tick = async (...titles: string[]) => {
+      for (const title of titles) await userEvent.click(await screen.findByRole("checkbox", { name: title }));
+    };
+
+    beforeEach(() => {
+      vi.mocked(fetchDiscoverableMCPServers).mockResolvedValue({
+        servers: [notion, linear, sentry, gitlab],
+        categories: ["Productivity", "Developer Tools"],
+      });
+    });
+
+    it("sends every ticked server for admins only, then refreshes and closes", async () => {
+      vi.mocked(installMCPServers).mockResolvedValue({
+        imported: [
+          { name: "notion", alias: "notion", server_id: "1" },
+          { name: "sentry", alias: "sentry", server_id: "2" },
+        ],
+        skipped: [],
+        errors: [],
+      });
+      render(<MCPDiscovery {...defaultProps} />);
+      await tick("Notion", "Sentry");
+      await userEvent.click(screen.getByRole("button", { name: "Add 2 servers" }));
+
+      await waitFor(() => expect(defaultProps.onClose).toHaveBeenCalled());
+      expect(installMCPServers).toHaveBeenCalledExactlyOnceWith("tok", { servers: ["notion", "sentry"] });
+      expect(defaultProps.onInstalled).toHaveBeenCalledOnce();
+      expect(defaultProps.onSelectServer).not.toHaveBeenCalled();
+    });
+
+    it("stays open with the reason for each server that was not added", async () => {
+      vi.mocked(installMCPServers).mockResolvedValue({
+        imported: [],
+        skipped: [{ name: "notion", reason: "already exists" }],
+        errors: [{ name: "linear", error: "database unavailable" }],
+      });
+      render(<MCPDiscovery {...defaultProps} />);
+      await tick("Notion", "Linear");
+      await userEvent.click(screen.getByRole("button", { name: "Add 2 servers" }));
+
+      expect(await screen.findByText("notion: already exists")).toBeInTheDocument();
+      expect(screen.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+        "linear: database unavailable",
+        "notion: already exists",
+      ]);
+      expect(screen.getByRole("checkbox", { name: "Notion" })).not.toBeChecked();
+      expect(screen.getByRole("checkbox", { name: "Linear" })).toBeChecked();
+      expect(defaultProps.onClose).not.toHaveBeenCalled();
+    });
+
+    it("cannot be closed while adding, so a failure is always seen", async () => {
+      let answer = (_: MCPConnectorImportResponse) => {};
+      vi.mocked(installMCPServers).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+      render(<MCPDiscovery {...defaultProps} />);
+      await tick("Notion");
+      await userEvent.click(screen.getByRole("button", { name: "Add 1 server" }));
+      await userEvent.keyboard("{Escape}");
+      expect(defaultProps.onClose).not.toHaveBeenCalled();
+
+      answer({ imported: [], skipped: [], errors: [{ name: "notion", error: "database unavailable" }] });
+      expect(await screen.findByText("notion: database unavailable")).toBeInTheDocument();
+      await userEvent.keyboard("{Escape}");
+      expect(defaultProps.onClose).toHaveBeenCalled();
+    });
+
+    it("stays open until the servers are added when the admin goes back a page", async () => {
+      let answer = (_: MCPConnectorImportResponse) => {};
+      vi.mocked(installMCPServers).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+      const { rerender } = render(<MCPDiscovery {...defaultProps} initialQuery="notion" />);
+      await tick("Notion");
+      await userEvent.click(screen.getByRole("button", { name: "Add 1 server" }));
+      rerender(<MCPDiscovery {...defaultProps} isVisible={false} />);
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+      answer({ imported: [], skipped: [{ name: "notion", reason: "already added" }], errors: [] });
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    });
+
+    it("keeps the selection when the request fails", async () => {
+      vi.mocked(installMCPServers).mockRejectedValue(new Error("offline"));
+      render(<MCPDiscovery {...defaultProps} />);
+      await tick("Notion");
+      await userEvent.click(screen.getByRole("button", { name: "Add 1 server" }));
+      expect(await screen.findByText(/may not have been added/)).toBeInTheDocument();
+      expect(defaultProps.onInstalled).toHaveBeenCalledOnce();
+      expect(screen.getByRole("button", { name: "Add 1 server" })).toBeEnabled();
+    });
+
+    it("offers no ticking to an admin who can only view", async () => {
+      render(<MCPDiscovery {...defaultProps} canInstall={false} />);
+      await userEvent.click(await screen.findByRole("button", { name: "Notion" }));
+      expect(defaultProps.onSelectServer).toHaveBeenCalledWith(notion);
+      expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    });
+
+    it("keeps the ticks while the admin looks at a form, and clears them on close", async () => {
+      const { rerender } = render(<MCPDiscovery {...defaultProps} />);
+      await tick("Notion", "Sentry");
+      await userEvent.click(screen.getByRole("button", { name: "Configure Linear" }));
+      rerender(<MCPDiscovery {...defaultProps} isVisible={false} />);
+      rerender(<MCPDiscovery {...defaultProps} />);
+      expect(await screen.findByRole("button", { name: "Add 2 servers" })).toBeInTheDocument();
+
+      await userEvent.keyboard("{Escape}");
+      expect(defaultProps.onClose).toHaveBeenCalledOnce();
+      expect(await screen.findByRole("checkbox", { name: "Notion" })).not.toBeChecked();
+    });
+
+    it("still opens the full form from Configure and from a self-hosted server", async () => {
+      render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await screen.findByRole("button", { name: "Configure Notion" }));
+      await userEvent.click(screen.getByRole("button", { name: "GitLab" }));
+      expect(defaultProps.onSelectServer.mock.calls).toEqual([[notion], [gitlab]]);
+    });
   });
 });

@@ -16,6 +16,8 @@ vi.mock("@/components/networking", () => ({
   fetchMCPServers: vi.fn(),
   fetchMCPServerHealth: vi.fn(),
   deleteMCPServer: vi.fn(),
+  fetchDiscoverableMCPServers: vi.fn(),
+  installMCPServers: vi.fn(),
   getProxyBaseUrl: vi.fn().mockReturnValue("http://localhost:4000"),
   getGatewayBaseUrl: vi.fn().mockReturnValue("http://localhost:4000"),
   fetchMCPClientIp: vi.fn().mockResolvedValue(null),
@@ -445,4 +447,40 @@ describe("MCPServers URL state", () => {
       expect(onUrlUpdate.mock.calls.some(([update]) => update.searchParams.has("server"))).toBe(false);
     },
   );
+});
+
+describe("MCPServers catalog install", () => {
+  const notion = {
+    name: "notion",
+    title: "Notion",
+    description: "Notion",
+    category: "Productivity",
+    transport: "http",
+    url: "https://notion.example/mcp",
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    stubUiConfig({});
+    window.sessionStorage.clear();
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([urlServers[0]]);
+    vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
+    vi.mocked(networking.fetchDiscoverableMCPServers).mockResolvedValue({ servers: [notion], categories: [] });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("shows newly added servers without a reload", async () => {
+    vi.mocked(networking.installMCPServers).mockResolvedValue({
+      imported: [{ name: "notion", alias: "notion", server_id: "1" }],
+      skipped: [],
+      errors: [],
+    });
+    renderPage("");
+    expect(await screen.findByText("Alpha")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /Add New MCP Server/ }));
+    await userEvent.click(await screen.findByRole("checkbox", { name: "Notion" }));
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
+    await userEvent.click(screen.getByRole("button", { name: "Add 1 server" }));
+    expect(await screen.findByText("Bravo")).toBeInTheDocument();
+  });
 });
