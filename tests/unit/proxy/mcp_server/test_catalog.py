@@ -27,6 +27,7 @@ from starlette.requests import Request
 from starlette.types import Message, Receive, Scope, Send
 
 from litellm.proxy._types import (
+    LitellmUserRoles,
     LiteLLM_ObjectPermissionTable,
     LiteLLM_OrganizationTable,
     LiteLLM_TeamTable,
@@ -224,7 +225,6 @@ def _fresh_team_and_org_caller_over_servers(
     monkeypatch: pytest.MonkeyPatch, server_ids: tuple[str, ...]
 ) -> tuple[RustAuthStores, UserAPIKeyAuth]:
     from litellm.proxy import proxy_server
-    from litellm.proxy.mcp_server import mcp_server_manager
 
     grants: Final = {"mcp_servers": list(server_ids), "mcp_tool_permissions": {s: ["read"] for s in server_ids}}
     stores: Final = install_rust_auth_stores(monkeypatch)
@@ -244,6 +244,15 @@ def _fresh_team_and_org_caller_over_servers(
         )
     monkeypatch.setattr(proxy_server, "prisma_client", object())
     monkeypatch.setattr(proxy_server, "general_settings", {"supported_db_objects": []})
+    _install_read_write_servers(monkeypatch, server_ids)
+    caller: Final = UserAPIKeyAuth(api_key="list-key", team_id="listing-team", org_id="listing-org")
+    caller.requires_fresh_policy = True
+    caller.via_virtual_key = True
+    return stores, caller
+
+
+def _install_read_write_servers(monkeypatch: pytest.MonkeyPatch, server_ids: tuple[str, ...]) -> None:
+    from litellm.proxy.mcp_server import mcp_server_manager
 
     async def upstream(request: httpx2.Request) -> httpx2.Response:
         if request.method != "POST":
@@ -281,10 +290,6 @@ def _fresh_team_and_org_caller_over_servers(
         manager.registry[server_id] = MCPServer(
             server_id=server_id, name=server_id, url=f"https://{server_id}.test/mcp", transport=MCPTransport.http
         )
-    caller: Final = UserAPIKeyAuth(api_key="list-key", team_id="listing-team", org_id="listing-org")
-    caller.requires_fresh_policy = True
-    caller.via_virtual_key = True
-    return stores, caller
 
 
 def _policy_row_reads(stores: RustAuthStores) -> tuple[int, Mapping[str, int]]:
@@ -409,6 +414,82 @@ async def listing(
         fetch=fetch,
         now=now,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("groups", "role", "expected"),
+    [
+        (("reports",), LitellmUserRoles.INTERNAL_USER, 1),
+        (("reports", "search"), LitellmUserRoles.INTERNAL_USER, 2),
+        (("reports", "other"), LitellmUserRoles.INTERNAL_USER, 3),
+        (("invalid",), LitellmUserRoles.INTERNAL_USER, 3),
+        (("reports",), LitellmUserRoles.PROXY_ADMIN, 3),
+        ((), LitellmUserRoles.INTERNAL_USER, 3),
+    ],
+)
+async def test_tools_list_limits_the_combined_authorized_tools_by_access_group(
+    monkeypatch: pytest.MonkeyPatch, groups: tuple[str, ...], role: LitellmUserRoles, expected: int
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "catalog-test")
+    servers: Final = ("a", "b", "c")
+    _install_read_write_servers(monkeypatch, servers)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setitem(
+        proxy_server.general_settings, "mcp_tools_page_size_by_group", {"reports": 1, "search": 2, "invalid": True}
+    )
+    caller: Final = UserAPIKeyAuth(
+        user_role=role,
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="listing-policy",
+            mcp_servers=list(servers),
+            mcp_access_groups=list(groups),
+            mcp_tool_permissions={s: ["read"] for s in servers},
+        ),
+    )
+    context: Final = prepare_context(user_api_key_auth=caller)
+    result: Final = await catalog.list_gateway_catalog(context, ListToolsRequest(), log_list_tools_to_spendlogs=False)
+    assert isinstance(result, ListToolsResult)
+    assert [tool.name for tool in result.tools] == ["a-read", "b-read", "c-read"][:expected]
+    assert (result.next_cursor is not None) == (expected < len(servers))
+
+
+@pytest.mark.asyncio
+async def test_tool_limit_resumes_by_name_before_following_the_upstream_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "catalog-test")
+
+    async def read_page(names: tuple[str, ...], cursor: str | None = None) -> ListToolsResult:
+        async def fetch(server: str, upstream: str | None) -> ListToolsResult:
+            if server == "b":
+                return page("b-read")
+            if upstream == "next":
+                return page("a-final")
+            return ListToolsResult(
+                tools=[Tool(name=name, input_schema={"type": "object"}) for name in names],
+                next_cursor="next",
+            )
+
+        return await catalog.list_tools_page(
+            cursor=cursor,
+            caller_scope="caller",
+            snapshot="catalog",
+            server_ids=("b", "a"),
+            fetch=fetch,
+            now=10,
+            page_size=2,
+        )
+
+    first: Final = await read_page(("a-z", "a-c", "a-b"))
+    assert [tool.name for tool in first.tools] == ["a-b", "a-c"]
+    assert first.next_cursor
+    second: Final = await read_page(("a-a", "a-d", "a-z"), first.next_cursor)
+    assert [tool.name for tool in second.tools] == ["a-d", "a-z"]
+    assert second.next_cursor
+    last: Final = await read_page((), second.next_cursor)
+    assert [tool.name for tool in last.tools] == ["a-final", "b-read"]
+    assert last.next_cursor is None
 
 
 @pytest.mark.asyncio

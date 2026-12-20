@@ -19,6 +19,7 @@ from pydantic import (
     JsonValue,
     ModelWrapValidatorHandler,
     NonNegativeInt,
+    OnErrorOmit,
     PositiveInt,
     PrivateAttr,
     TypeAdapter,
@@ -2703,6 +2704,9 @@ class ClaudeCodeGatewaySettings(BaseModel):
         return self
 
 
+MCPToolPageSizes: TypeAlias = Mapping[str, OnErrorOmit[Annotated[PositiveInt, Field(strict=True)]]]
+
+
 class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     """
     Documents all the fields supported by `general_settings` in config.yaml
@@ -3327,6 +3331,12 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         "A disabled capability is left out of the initialize and server/discover responses, its list operations "
         "return an empty list without contacting any upstream MCP server, and its get/read operations answer "
         "METHOD_NOT_FOUND. Unset means prompts and resources stay advertised.",
+    )
+    mcp_tools_page_size_by_group: MCPToolPageSizes | None = Field(
+        None,
+        description="Maximum tools per tools/list page by MCP access group. The largest limit applies. "
+        "Admins and callers with any unconfigured group have no gateway limit. "
+        "Set the same LITELLM_SALT_KEY on all replicas for pagination.",
     )
     mcp_allowed_clients: list[MCPAllowedClient] | None = Field(
         None,
