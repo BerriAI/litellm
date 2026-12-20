@@ -2442,6 +2442,77 @@ def test_a_late_code_result_lands_at_the_same_output_position_streamed_or_not(re
     assert _kinds_and_step_ids(streamed.output) == _kinds_and_step_ids(non_streamed.output)
 
 
+def test_a_client_resending_every_output_item_sends_claude_its_own_code_step_blocks(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            _anthropic_message(_CODE_EXECUTION_USE, _SCREENSHOT_MEMBER_CALL),
+            _anthropic_message(_CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+            _anthropic_message({"type": "text", "text": "It printed 2**100."}),
+        ]
+    )
+    tools: Final = [_COMPUTER_USE_PREVIEW, _CODE_INTERPRETER]
+    asked: Final = {"role": "user", "content": "Compute 2**100 and take a screenshot at the same time."}
+
+    first: Final = litellm.responses(model=_MODEL, input=[asked], tools=tools, api_key="mock_api_key")
+    screenshot_call_id: Final = next(item.call_id for item in first.output if item.type == "computer_call")
+    turn_2_input: Final = [
+        asked,
+        *(item.model_dump(exclude_none=True) for item in first.output),
+        {
+            "type": "computer_call_output",
+            "call_id": screenshot_call_id,
+            "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,c2NyZWVuc2hvdA=="},
+        },
+    ]
+    second: Final = litellm.responses(model=_MODEL, input=turn_2_input, tools=tools, api_key="mock_api_key")
+    litellm.responses(
+        model=_MODEL,
+        input=[
+            *turn_2_input,
+            *(item.model_dump(exclude_none=True) for item in second.output),
+            {"role": "user", "content": "What did the Python step print?"},
+        ],
+        tools=tools,
+        api_key="mock_api_key",
+    )
+
+    turn_2_sent: Final = json.loads(route.calls[1].request.content)["messages"]
+    turn_3_sent: Final = json.loads(route.calls[2].request.content)["messages"]
+    assert turn_2_sent[1]["content"][0] == _CODE_EXECUTION_USE
+    assert turn_3_sent[1] == turn_2_sent[1]
+    assert turn_3_sent[3]["content"][0] == _CODE_EXECUTION_RESULT
+
+
+def test_a_code_interpreter_call_claude_never_ran_reaches_it_as_text(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "It printed 3."})
+    )
+
+    litellm.responses(
+        model=_MODEL,
+        tools=[_CODE_INTERPRETER],
+        api_key="mock_api_key",
+        input=[
+            {"role": "user", "content": "Add 1 and 2."},
+            {
+                "type": "code_interpreter_call",
+                "id": "ci_openai_step",
+                "code": "print(1 + 2)",
+                "container_id": "cntr_openai",
+                "outputs": [{"type": "logs", "logs": "3\n"}],
+                "status": "completed",
+            },
+            {"role": "user", "content": "What did it print?"},
+        ],
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)["messages"]
+    assert [block["type"] for block in sent[1]["content"]] == ["text"]
+    assert "print(1 + 2)" in sent[1]["content"][0]["text"]
+
+
 class _SnapshotKeepingResponseStreamState(ResponseStreamState[None]):
     snapshot: ParsedResponse[object] | None = None
 

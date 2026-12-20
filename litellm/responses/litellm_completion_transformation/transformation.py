@@ -196,6 +196,7 @@ from litellm.types.utils import (
 from .claude_hosted_tools import (
     ClaudeHostedToolCall,
     claude_code_execution_step_code,
+    claude_code_step_message,
     claude_computer_member_call_message,
     claude_tool_calls_to_replay,
     claude_tools_for_openai_hosted_tools,
@@ -3196,6 +3197,9 @@ class LiteLLMCompletionResponsesConfig:
         if input_item.get("type") == "web_search_call":
             return list(_web_search_call_messages(input_item, late_hosted_tool_results))
         if input_item.get("type") == "code_interpreter_call":
+            claude_step: Final = claude_code_step_message(input_item)
+            if claude_step is not None:
+                return [claude_step]
             replayed_step: Final = {key: value for key, value in input_item.items() if key != "container_id"}
             return [
                 GenericChatCompletionMessage(

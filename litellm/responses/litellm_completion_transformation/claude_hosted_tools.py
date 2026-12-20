@@ -27,11 +27,12 @@ from litellm.responses.litellm_completion_transformation.custom_tools import ser
 from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
+    ChatCompletionAssistantToolCall,
     ChatCompletionResponseMessage,
     ChatCompletionToolCallChunk,
     ChatCompletionToolCallFunctionChunk,
 )
-from litellm.types.responses.main import claude_code_execution_code
+from litellm.types.responses.main import OutputCodeInterpreterCall, claude_code_execution_code
 from litellm.types.utils import ChatCompletionMessageCustomToolCall, ChatCompletionMessageToolCall, Message
 
 CLAUDE_COMPUTER_TOOLSET_TYPE: Final = "computer_toolset_20260801"
@@ -287,6 +288,52 @@ def is_claude_code_execution_use(call_id: str, tool_name: str) -> bool:
 def claude_code_execution_step_code(arguments: str) -> str | None:
     tool_input: Final = loads_json_object(arguments)
     return None if tool_input is None else claude_code_execution_code(tool_input)
+
+
+def claude_code_step_message(item: Mapping[str, object]) -> ChatCompletionResponseMessage | None:
+    try:
+        step: Final = OutputCodeInterpreterCall.model_validate(
+            {"code": None, "container_id": None, "outputs": None, **item}
+        )
+    except ValidationError:
+        return None
+    if not step.id.startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX):
+        return None
+    server_tool_calls: Final = (
+        [
+            ChatCompletionAssistantToolCall(
+                id=step.id,
+                type="function",
+                function=ChatCompletionToolCallFunctionChunk(
+                    name="bash_code_execution", arguments=json.dumps({"command": step.code})
+                ),
+            )
+        ]
+        if step.code
+        else []
+    )
+    tool_results: Final = (
+        [
+            {
+                "type": "bash_code_execution_tool_result",
+                "tool_use_id": step.id,
+                "content": {
+                    "type": "bash_code_execution_result",
+                    "stdout": "".join(output.logs for output in step.outputs or ()),
+                    "stderr": "",
+                    "return_code": 0,
+                    "content": [],
+                },
+            }
+        ]
+        if step.status == "completed"
+        else []
+    )
+    return ChatCompletionResponseMessage(
+        role="assistant",
+        content=None,
+        provider_specific_fields={"server_tool_calls": server_tool_calls, "tool_results": tool_results},
+    )
 
 
 def openai_computer_call(
