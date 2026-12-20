@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
@@ -19,6 +20,7 @@ from litellm.types.memory_management import LiteLLM_MemoryRow, MemoryDeleteRespo
 if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaWrapper
 
+MEMORY_PROOF_HEADER: Final = "x-litellm-memory-proof"
 Scope: TypeAlias = Literal["personal", "team", "org", "agent"]
 
 
@@ -72,21 +74,22 @@ WITH caller AS (
            t.members_with_roles @> jsonb_build_array(jsonb_build_object('user_id',u.user_id,'role','admin')) AS admin
     FROM caller c JOIN "LiteLLM_UserTable" u USING(user_id)
     JOIN "LiteLLM_TeamTable" t ON t.team_id=ANY(u.teams)
-    WHERE (c.agent_id IS NULL OR t.team_id=c.team_id) AND NOT t.blocked
+    WHERE (c.agent_space IS NULL OR t.team_id=c.team_id) AND NOT t.blocked
       AND t.members_with_roles @> jsonb_build_array(jsonb_build_object('user_id',u.user_id))
 ), spaces(scope, scope_id, name, admin) AS (
     SELECT 'personal', user_id, 'Personal', true FROM caller JOIN "LiteLLM_UserTable" USING(user_id)
-    WHERE agent_id IS NULL
+    WHERE agent_space IS NULL
     UNION ALL
     SELECT 'agent', agent_space, 'Agent', true FROM caller
-    WHERE agent_id IS NOT NULL AND (team_id IS NULL OR EXISTS (SELECT 1 FROM teams))
+    WHERE agent_space IS NOT NULL AND (team_id IS NULL OR EXISTS (SELECT 1 FROM teams))
+      AND (agent_id IS NOT NULL OR EXISTS (SELECT 1 FROM "LiteLLM_UserTable" u WHERE u.user_id=caller.user_id))
     UNION ALL
     SELECT 'team', team_id, coalesce(team_alias,team_id), admin FROM teams
     UNION ALL
     SELECT 'org', m.organization_id, o.organization_alias, coalesce(m.user_role='org_admin',false)
     FROM caller c JOIN "LiteLLM_OrganizationMembership" m USING(user_id)
     JOIN "LiteLLM_OrganizationTable" o USING(organization_id)
-    WHERE c.agent_id IS NULL OR m.organization_id IN (SELECT organization_id FROM teams)
+    WHERE c.agent_space IS NULL OR m.organization_id IN (SELECT organization_id FROM teams)
 )
 """
 _VISIBLE: Final = (
@@ -175,11 +178,28 @@ def has_identity(auth: UserAPIKeyAuth) -> bool:
     return bool(auth.authenticated_user_id and auth.jwt_agent_id == auth.agent_id)
 
 
-async def store_for(auth: UserAPIKeyAuth) -> "MemoryStore":
+async def _app_space(auth: UserAPIKeyAuth, headers: Mapping[str, str], method: str, path: str) -> str | None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.auth_utils import bearer_credential
+    from litellm.proxy.mcp_server.gateway_dcr_flow import require_client_thumbprint
+
+    signed: Final = headers.get(MEMORY_PROOF_HEADER)
+    if signed is None:
+        return None
+    token: Final = headers.get("x-litellm-api-key") or bearer_credential(headers.get("authorization", ""))
+    if not token or auth.agent_id is not None:
+        raise HTTPException(403, "Memory proofs require a user credential.")
+    thumbprint: Final = await require_client_thumbprint(
+        signed, method=method, url=f"urn:litellm:{path}", access_token=token, cache=proxy_server.mcp_state_cache
+    )
+    return f"app:{thumbprint}"
+
+
+async def store_for(auth: UserAPIKeyAuth, headers: Mapping[str, str], method: str, path: str) -> "MemoryStore":
     from litellm.proxy import proxy_server
     from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 
-    if not litellm.memory_content_search_enabled or not has_identity(auth):
+    if not litellm.beta_memory_features_enabled or not has_identity(auth):
         raise HTTPException(403, "Content search requires a gateway user or an authenticated agent.")
     if proxy_server.prisma_client is None:
         raise HTTPException(503, "Memory requires a database.")
@@ -200,6 +220,7 @@ async def store_for(auth: UserAPIKeyAuth) -> "MemoryStore":
         db=proxy_server.prisma_client.writer_db,
         user_id=auth.authenticated_user_id,
         agent_id=auth.agent_id,
+        app_space=await _app_space(auth, headers, method, path),
         config_agent=configured,
         team_id=auth.team_id,
         encode=router_embedder(router, model, caller, proxy_server.proxy_logging_obj) if model and router else None,
@@ -214,13 +235,16 @@ class MemoryStore:
     config_agent: bool
     team_id: str | None
     encode: Embedder | None
+    app_space: str | None = None
 
     @property
     def _caller(self) -> tuple[str | bool | None, ...]:
         # A shared agent remembers across users of one team. Without a team, keep each user's runs separate.
         context: Final = ("team", self.team_id) if self.team_id else ("user", self.user_id)
         space: Final = (
-            hashlib.sha256(json.dumps((self.agent_id, *context)).encode()).hexdigest() if self.agent_id else None
+            hashlib.sha256(json.dumps((self.agent_id, *context)).encode()).hexdigest()
+            if self.agent_id
+            else self.app_space
         )
         return self.user_id, self.agent_id, self.team_id, space, self.config_agent
 
@@ -282,7 +306,7 @@ class MemoryStore:
 
     async def _destination(self, request: EditMemory, memory_id: str) -> MemorySpace | MemoryFact:
         if isinstance(request, SaveMemory):
-            scope: Final = request.scope or ("agent" if self.agent_id else "personal")
+            scope: Final = request.scope or ("agent" if self.agent_id or self.app_space else "personal")
             options: Final = [
                 s for s in await self.spaces() if s.scope == scope and request.scope_id in (None, s.scope_id)
             ]

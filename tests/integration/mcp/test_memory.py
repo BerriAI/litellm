@@ -8,13 +8,14 @@ from typing import Final
 import jwt
 import pytest
 import yaml
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from integration._support.client import Gateway, Scenario, string_value
 from integration._support.mcp import McpCaller
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue
 
+from litellm.proxy.auth.dpop import access_token_hash
 from litellm.proxy.mcp_server.memory_tools import MEMORY_ID as MEMORY_SERVER_ID
 
 _TENANT: Final = str(uuid.uuid4())
@@ -37,7 +38,7 @@ def memory_gateway(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFa
         yaml.safe_dump(
             {
                 **config,
-                "litellm_settings": {**config["litellm_settings"], "memory_content_search_enabled": True},
+                "litellm_settings": {**config["litellm_settings"], "beta_memory_features_enabled": True},
                 "general_settings": {
                     **config["general_settings"],
                     "user_header_mappings": [
@@ -144,7 +145,7 @@ def signed_gateway(
                 {
                     **config,
                     "agents": [_CONFIG_AGENT],
-                    "litellm_settings": {**config["litellm_settings"], "memory_content_search_enabled": True},
+                    "litellm_settings": {**config["litellm_settings"], "beta_memory_features_enabled": True},
                     "general_settings": {
                         **config["general_settings"],
                         "enable_jwt_auth": True,
@@ -206,6 +207,8 @@ def test_agent_memory_is_shared_only_within_the_same_team_and_agent(
         gateway.post("/v1/memory", {"content": "Personal release notes"}, key=human)
         saved: Final = gateway.post("/v1/memory", {"content": "Release checklist"}, key=writer)
         assert saved["scope"] == "agent"
+        mixed: Final = _proof(ec.generate_private_key(ec.SECP256R1()), writer)
+        assert gateway.request("GET", "/v1/memory", key=writer, headers=mixed, params={"query": ""}).status_code == 403
         path: Final = f"/v1/memory/{saved['key']}"
         tools: Final = McpCaller(gateway, reader, "mcp")
         shared: Final = tools.call("save_knowledge", {**_TARGET, "content": "Friday release", "scope": "team"})
@@ -369,3 +372,94 @@ def test_discovered_memory_tool_keeps_its_server_when_called(memory_gateway: Gat
         name: Final = next(tool["name"] for tool in json.loads(found.text) if tool["name"].endswith("search_knowledge"))
         result: Final = caller.call("mcp_tool_call", {"tool_name": name, "arguments": {**_TARGET, "query": "release"}})
         assert result.ok and result.text and json.loads(result.text)["entries"] == []
+
+
+def _proof(
+    bot: ec.EllipticCurvePrivateKey, key: str, method: str = "GET", path: str = "/v1/memory", *, age: int = 0
+) -> dict[str, str]:
+    public: Final = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(bot.public_key()))
+    signed: Final = jwt.encode(
+        {
+            "htm": method,
+            "htu": f"urn:litellm:{path}",
+            "ath": access_token_hash(key),
+            "iat": int(time.time()) - age,
+            "jti": uuid.uuid4().hex,
+        },
+        bot,
+        algorithm="ES256",
+        headers={"typ": "dpop+jwt", "jwk": public},
+    )
+    return {"x-litellm-memory-proof": signed}
+
+
+def test_bot_memory_follows_the_signing_key_and_shared_facts_follow_the_user(memory_gateway: Gateway) -> None:
+    gateway: Final = memory_gateway
+    with gateway.scenario() as scenario:
+        team: Final = scenario.team()
+        key: Final = scenario.key(user_id=scenario.member(team), team_id=team)
+        peer: Final = scenario.key(user_id=scenario.member(team), team_id=team)
+        other_team: Final = scenario.team()
+        other: Final = scenario.key(user_id=scenario.member(other_team), team_id=other_team)
+        bot: Final = ec.generate_private_key(ec.SECP256R1())
+        sibling: Final = ec.generate_private_key(ec.SECP256R1())
+        gateway.post("/v1/memory", {"content": "Personal"}, key=key)
+        gateway.post("/v1/memory", {"content": "Team", "scope": "team"}, key=key)
+        created: Final = gateway.request(
+            "POST", "/v1/memory", {"content": "Thursday deploys"}, key=key, headers=_proof(bot, key, "POST")
+        )
+        assert created.status_code == 200 and created.json()["scope"] == "agent"
+        path: Final = f"/v1/memory/{created.json()['key']}"
+
+        def read(token: str, signer: ec.EllipticCurvePrivateKey | None = None) -> set[str]:
+            headers: Final = _proof(signer, token) if signer else {}
+            response: Final = gateway.request("GET", "/v1/memory", key=token, headers=headers, params={"query": ""})
+            assert response.status_code == 200
+            return {m["value"] for m in response.json()["memories"]}
+
+        assert read(key) == {"Personal", "Team"}
+        assert read(peer, bot) == {"Thursday deploys", "Team"}
+        assert read(other, bot) == {"Thursday deploys"}
+        assert read(key, sibling) == {"Team"}
+        forged: Final = {"scope": "agent", "scope_id": created.json()["scope_id"], "content": "Other"}
+        assert gateway.request("POST", "/v1/memory", forged, key=key).status_code == 403
+        assert (
+            gateway.request(
+                "PUT", path, {"content": "Other"}, key=key, headers=_proof(sibling, key, "PUT", path)
+            ).status_code
+            == 404
+        )
+        assert gateway.request("DELETE", path, key=key, headers=_proof(sibling, key, "DELETE", path)).status_code == 403
+        caller: Final = McpCaller(gateway, key, "mcp", headers=_proof(bot, key, "POST", "/mcp/save_knowledge"))
+        assert caller.call("save_knowledge", {**_TARGET, "content": "Release notes"}).ok
+        rest: Final = McpCaller(gateway, peer, "rest", headers=_proof(bot, peer, "POST", "/mcp/search_knowledge"))
+        result: Final = rest.call("search_knowledge", _TARGET, MEMORY_SERVER_ID)
+        assert result.ok and result.text
+        assert {e["content"] for e in json.loads(result.text)["entries"]} == {
+            "Thursday deploys",
+            "Team",
+            "Release notes",
+        }
+        assert gateway.request("DELETE", path, key=peer, headers=_proof(bot, peer, "DELETE", path)).status_code == 200
+        assert read(key, bot) == {"Team", "Release notes"}
+
+
+def test_invalid_bot_proofs_never_fall_back_to_personal_memory(memory_gateway: Gateway) -> None:
+    gateway: Final = memory_gateway
+    with gateway.scenario() as scenario:
+        token: Final = scenario.key(user_id=scenario.user())
+        bot: Final = ec.generate_private_key(ec.SECP256R1())
+        gateway.post("/v1/memory", {"content": "Personal"}, key=token)
+
+        def search(headers: dict[str, str]) -> int:
+            return gateway.request("GET", "/v1/memory", key=token, headers=headers, params={"query": ""}).status_code
+
+        proof: Final = _proof(bot, token)
+        assert search(proof) == 200
+        assert search(proof) == 403
+        assert search(_proof(bot, token, age=180)) == 403
+        assert search(_proof(bot, token, "POST")) == 403
+        assert search(_proof(bot, token, path="/mcp/search_knowledge")) == 403
+        assert search(_proof(bot, scenario.key(user_id=scenario.user()))) == 403
+        assert search({"x-litellm-memory-proof": "invalid"}) == 403
+        assert gateway.request("GET", "/v1/memory", key=token, headers=_proof(bot, token)).status_code == 403

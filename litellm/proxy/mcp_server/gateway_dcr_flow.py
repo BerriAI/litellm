@@ -2087,10 +2087,22 @@ async def _unreplayed_proof(
     """The request's DPoP proof when it is valid for this exact method, URL and credential and its
     ``jti`` has not been presented before, on the token endpoint and the API alike. A claim the shared
     store could not record is ``unavailable``, never ``invalid``, so the client keeps its grant and retries."""
-    proof: Final = open_dpop_proof(
+    return await _verify_dpop_proof(
         request.headers.get("dpop"),
         method=request.method,
         url=f"{get_request_base_url(request)}{route}",
+        guard=guard,
+        access_token=access_token,
+    )
+
+
+async def _verify_dpop_proof(
+    signed: str | None, *, method: str, url: str, guard: _SingleUseGuard, access_token: str | None
+) -> DpopProof | Literal["invalid", "unavailable"]:
+    proof: Final = open_dpop_proof(
+        signed,
+        method=method,
+        url=url,
         now=datetime.now(timezone.utc).timestamp(),
         access_token=access_token,
     )
@@ -2100,6 +2112,17 @@ async def _unreplayed_proof(
         f"{_DPOP_REPLAY_CACHE_PREFIX}{proof.jkt}:{proof.jti}", 2 * DPOP_PROOF_WINDOW_SECONDS
     )
     return proof if claimed == "first" else "invalid" if claimed == "replayed" else "unavailable"
+
+
+async def require_client_thumbprint(signed: str, *, method: str, url: str, access_token: str, cache: DualCache) -> str:
+    proof: Final = await _verify_dpop_proof(
+        signed, method=method, url=url, guard=_SingleUseGuard(cache), access_token=access_token
+    )
+    if proof == "unavailable":
+        raise HTTPException(503, _CLAIM_UNAVAILABLE_DESCRIPTION)
+    if not isinstance(proof, DpopProof):
+        raise HTTPException(403, "Invalid or reused memory proof.")
+    return proof.jkt
 
 
 async def require_dpop_proof(
