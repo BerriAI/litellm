@@ -952,12 +952,15 @@ def _policy_tool_models_for_server(
     server_tool_prefixes: Sequence[str], other_server_tool_prefixes: Sequence[str]
 ) -> tuple[str, ...]:
     """The MCP tool models policy attachments are scoped to that can name a tool of the server answering
-    to ``server_tool_prefixes``: every one except those carrying only another server's prefix. A listing
+    to ``server_tool_prefixes``: every one except those whose longest known prefix belongs to another
+    server, so a server aliased ``docs`` never signs for a tool of one aliased ``docs-prod``. A listing
     names no tool, so it is matched as each of these to keep a policy scoped to one tool signing the
     listing that makes the tool callable."""
-    from litellm.proxy.mcp_server.utils import match_known_server_prefix
+    from litellm.proxy.mcp_server.utils import match_known_server_prefix, normalize_server_name
     from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
 
+    own_prefixes: Final = frozenset(normalize_server_name(prefix) for prefix in server_tool_prefixes if prefix)
+    known_prefixes: Final = (*server_tool_prefixes, *other_server_tool_prefixes)
     models: Final = itertools.chain.from_iterable(
         attachment.models or () for attachment in get_attachment_registry().get_all_attachments()
     )
@@ -966,9 +969,8 @@ def _policy_tool_models_for_server(
         for model in dict.fromkeys(models)
         if model.startswith(MCP_SPEND_LOG_MODEL_PREFIX)
         and (
-            match_known_server_prefix(tool := model.removeprefix(MCP_SPEND_LOG_MODEL_PREFIX), server_tool_prefixes)
-            is not None
-            or match_known_server_prefix(tool, other_server_tool_prefixes) is None
+            (owner := match_known_server_prefix(model.removeprefix(MCP_SPEND_LOG_MODEL_PREFIX), known_prefixes)) is None
+            or owner[0] in own_prefixes
         )
     )
 

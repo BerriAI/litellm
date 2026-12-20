@@ -8748,6 +8748,15 @@ class TestMCPServerManager:
                 False,
                 id="policy-scoped-to-another-servers-tool",
             ),
+            pytest.param(
+                False,
+                None,
+                None,
+                {"models": ["MCP: docs-prod-search"]},
+                False,
+                False,
+                id="policy-scoped-to-a-tool-of-a-server-whose-prefix-extends-this-one",
+            ),
             pytest.param(False, None, None, {"models": ["gpt-*"]}, False, False, id="policy-scoped-to-llm-models"),
             pytest.param(
                 False,
@@ -8865,11 +8874,17 @@ class TestMCPServerManager:
             monkeypatch.setattr(auth_checks, "_personal_key_team_within_budget", AsyncMock(return_value=True))
             monkeypatch.setitem(global_mcp_server_manager.registry, server.server_id, server)
 
-        monkeypatch.setitem(
-            manager.config_mcp_servers,
-            "wiki",
-            MCPServer(server_id="wiki", name="wiki", transport=MCPTransport.http, url="http://wiki"),
-        )
+        for other_server in ("wiki", "docs-prod"):
+            monkeypatch.setitem(
+                manager.config_mcp_servers,
+                other_server,
+                MCPServer(
+                    server_id=other_server,
+                    name=other_server,
+                    transport=MCPTransport.http,
+                    url=f"http://{other_server}",
+                ),
+            )
         if policy_scope is not None:
             get_policy_registry().load_policies({"sign-mcp": {"guardrails": {"add": ["mcp-jwt-signer"]}}})
             get_attachment_registry().load_attachments([{"policy": "sign-mcp", **policy_scope}])
