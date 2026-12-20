@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
@@ -64,8 +64,16 @@ class TeamIdentity:
     created_at: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class QueuePosition:
+    created_at: datetime
+    id: str
+
+
 _REVISION: Final = TypeAdapter(Revision)
+_SUMMARIES: Final = TypeAdapter(tuple[AgentChangeSummary, ...])
 _TABLE: Final = '"LiteLLM_AgentRevision"'
+_SUMMARY_COLUMNS: Final = ", ".join(column.name for column in fields(AgentChangeSummary))
 _COLUMNS: Final = ", ".join(column.name for column in fields(Revision))
 _OF_AGENT: Final = "resource_type = 'agent' AND resource_id = $1"
 _PROPOSE: Final = (
@@ -84,6 +92,7 @@ _DECIDE: Final = (
     "decided_at = GREATEST(clock_timestamp(), created_at), note = $5 "
     f"WHERE id = $1 AND status = 'proposed' RETURNING {_COLUMNS}"
 )
+_QUEUE_ORDER: Final = "ORDER BY created_at DESC, id DESC LIMIT $1"
 
 
 def _loaded(raw: Mapping[str, object] | None) -> Revision | None:
@@ -100,6 +109,13 @@ def _written(raw: Mapping[str, object] | None) -> Revision:
     if revision is None:
         raise UnreadableRevision("The database returned no row for a saved revision.")
     return revision
+
+
+def _summaries(rows: Sequence[Mapping[str, object]]) -> tuple[AgentChangeSummary, ...]:
+    try:
+        return _SUMMARIES.validate_python(rows)
+    except ValidationError:
+        raise UnreadableRevision("A stored revision has an unexpected shape.") from None
 
 
 async def propose(
@@ -196,4 +212,51 @@ async def is_recorded(tx: PrismaTransaction, agent_id: str, version: int) -> boo
 async def deployed(tx: PrismaTransaction, agent_id: str, version: int) -> Revision | None:
     return _loaded(
         await tx.query_first(f"SELECT {_COLUMNS} FROM {_TABLE} WHERE {_OF_AGENT} AND version = $2", agent_id, version)
+    )
+
+
+async def versions(
+    tx: PrismaTransaction, agent_id: str, *, before: int | None, limit: int
+) -> tuple[AgentChangeSummary, ...]:
+    """An agent's deployed versions, newest first."""
+    seek, position = ("", ()) if before is None else (" AND version < $3", (before,))
+    return _summaries(
+        await tx.query_raw(
+            f"SELECT {_SUMMARY_COLUMNS} FROM {_TABLE} WHERE {_OF_AGENT} AND version IS NOT NULL{seek} "
+            "ORDER BY version DESC LIMIT $2",
+            agent_id,
+            limit,
+            *position,
+        )
+    )
+
+
+async def proposals(
+    tx: PrismaTransaction,
+    *,
+    author: str | None,
+    status: Status | None,
+    agent_id: str | None,
+    after: QueuePosition | None,
+    limit: int,
+) -> tuple[AgentChangeSummary, ...]:
+    """Proposals matching every given filter, newest first."""
+    scope: Final = (("created_by", author), ("status", status), ("resource_id", agent_id))
+    filters: Final = tuple((name, value) for name, value in scope if value is not None)
+    where: Final = "".join(f" AND {name} = ${index}" for index, (name, _) in enumerate(filters, start=2))
+    start: Final = len(filters) + 2
+    seek: Final = f" AND (created_at, id) < (${start}::timestamptz, ${start + 1})" if after else ""
+    position: Final = (after.created_at.isoformat(), after.id) if after else ()
+    # Each kind walks an index in order. One agent with another filter also passes over that agent's other proposals.
+    arms: Final = " UNION ALL ".join(
+        f"(SELECT {_SUMMARY_COLUMNS} FROM {_TABLE} WHERE kind = '{kind}'{where}{seek} {_QUEUE_ORDER})"
+        for kind in PROPOSAL_KINDS
+    )
+    return _summaries(
+        await tx.query_raw(
+            f"SELECT {_SUMMARY_COLUMNS} FROM ({arms}) AS proposals {_QUEUE_ORDER}",
+            limit,
+            *(value for _, value in filters),
+            *position,
+        )
     )

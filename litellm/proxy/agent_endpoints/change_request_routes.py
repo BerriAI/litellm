@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Annotated, Final, NoReturn, TypeAlias, TypeVar
 
@@ -13,7 +14,7 @@ from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 from litellm.proxy.agent_endpoints.change_refusal import EXPLAINED, Refused
 from litellm.proxy.agent_endpoints.change_request_flag import ChangeRequestGatedRoute, generic_not_found_exception
 from litellm.proxy.agent_endpoints.change_requests import Decision, Restore, Submit
-from litellm.proxy.agent_endpoints.change_views import NOT_FOUND, Actor, AgentChangeDetail
+from litellm.proxy.agent_endpoints.change_views import NOT_FOUND, Actor, AgentChangeDetail, AgentChangePage, Filters
 from litellm.proxy.agent_endpoints.team_grant import MEMBERSHIP_REQUIRED, check_key
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.http_parsing_utils import is_form_content_type
@@ -88,6 +89,8 @@ def _invalid(error: ValidationError, model: type[BaseModel]) -> Refused:
     name: Final = ".".join(map(str, first["loc"])) or "body"
     if model is _Withdraw:
         return Refused("invalid_body", "Send an empty body or an empty JSON object.", "body")
+    if model is Filters and name in ("cursor", "limit"):
+        return Refused("invalid_page", "Use a valid cursor and a page size between 1 and 100.", name)
     explanation: Final = first["msg"] if first["type"] == EXPLAINED else None
     if model is Decision and name == "note":
         return Refused("invalid_note", explanation or "Enter a note of at most 2,000 characters.", name)
@@ -102,6 +105,15 @@ async def _body(request: Request, model: type[Body]) -> Body:
         return model.model_validate_json(b"{}" if model is _Withdraw and not raw else raw, strict=True)
     except ValidationError as exc:
         _refuse(_invalid(exc, model))
+
+
+def _filters(query: Mapping[str, str], given: int) -> Filters:
+    if given != len(query):
+        _refuse(Refused("invalid_field", "Specify each filter only once.", "query"))
+    try:
+        return Filters.model_validate(dict(query))
+    except ValidationError as exc:
+        _refuse(_invalid(exc, Filters))
 
 
 @router.post(_ROOT, status_code=201, openapi_extra=_schema(Submit))
@@ -124,6 +136,19 @@ async def propose_agent_change(request: Request, caller: Caller) -> AgentChangeD
 @router.get(_ROOT + "/{id}")
 async def get_agent_change(id: str, caller: Caller) -> AgentChangeDetail:
     return _result(await transaction(caller.client, lambda tx: change_views.read(tx, caller.actor, id)))
+
+
+@router.get(_ROOT)
+async def list_agent_changes(
+    request: Request,
+    caller: Caller,
+    status: str | None = None,
+    resource_id: str | None = None,
+    limit: str = "50",
+    cursor: str | None = None,
+) -> AgentChangePage:
+    filters: Final = _filters(request.query_params, len(request.query_params.multi_items()))
+    return _result(await transaction(caller.client, lambda tx: change_views.page(tx, caller.actor, filters)))
 
 
 @router.post(_ROOT + "/{id}/decide", openapi_extra=_schema(Decision))
