@@ -774,14 +774,16 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
       const stored = withStoredFlags(saved.payload, mcpServer);
       const before = retypesEnv ? { ...stored, env: undefined } : stored;
       const remote = changedKeys({ ...(retry?.source ?? mcpServer) }, { ...latest }).filter((k) => k !== "status");
-      const refresh = { opened: retry?.form ?? mcpServer, latest: retry && !remote.length ? retry.server : latest };
+      const older = retry && Date.parse(latest.updated_at) < Date.parse(retry.server.updated_at);
+      const current = retry && (!remote.length || older) ? retry.server : latest;
+      const refresh = { opened: retry?.form ?? mcpServer, latest: current };
       const payload = changesToSend(built.payload, retry?.form ?? before, editable, refresh);
-      const reauthorize = identity(latest) !== identity(retry?.source ?? mcpServer);
+      const reauthorize = identity(current) !== identity(retry?.expected ?? mcpServer);
       const conflict = t("mcpServers.serverEdit.toasts.conflict");
       if (payload === "conflict" || (oauthTokenResponse?.access_token && reauthorize)) return toast.error(conflict);
       const expected = { ...(retry?.expected ?? mcpServer), ...payload };
 
-      const updated = payload === null ? refresh.latest : await updateMCPServer(accessToken, payload);
+      const updated = payload === null ? current : await updateMCPServer(accessToken, payload);
 
       // Persist the token staged via "Authorize & Fetch" (mirrors the create flow's
       // commit-on-submit): OBO writes the per-user token to the DB; legacy passthrough and the

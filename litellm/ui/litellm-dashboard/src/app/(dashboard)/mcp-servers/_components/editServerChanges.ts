@@ -57,8 +57,7 @@ const infoChanges = (next: Payload, saved: Payload, editable: ReadonlySet<EditGr
   if (newer.some((key) => changed.includes(key) && editable.has(groupOfInfo(key)))) return null;
   const info: Readonly<Record<string, unknown>> = { ...next.mcp_info };
   if (editable.has("proxy_admin")) {
-    const current = latest ?? { server_name: next.mcp_info.server_name };
-    return { mcp_info: { ...current, ...pick(info, changed) } };
+    return { mcp_info: { ...(latest ?? { server_name: next.mcp_info.server_name }), ...pick(info, changed) } };
   }
   const sent = changed.filter((key) => editable.has(groupOfInfo(key))).map((key) => [key, info[key] ?? null]);
   return sent.length > 0 ? { mcp_info: Object.fromEntries(sent) } : {};
