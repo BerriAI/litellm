@@ -161,6 +161,8 @@ describe("dataUtils", () => {
     it("should show sub-cent rates without rounding them to zero", () => {
       expect(formatPerSecondCost(0.015)).toBe("$0.015/s");
       expect(formatPerSecondCost(0.000025)).toBe("$0.000025/s");
+      expect(formatPerSecondCost(0.0000075)).toBe("$0.0000075/s");
+      expect(formatPerSecondCost(0.000003378)).toBe("$0.000003378/s");
     });
   });
 

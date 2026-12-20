@@ -6,7 +6,7 @@ import { formatPerSecondCost } from "@/utils/dataUtils";
 
 type PricingFields = Pick<
   ModelData,
-  "input_cost" | "output_cost" | "output_cost_per_second" | "output_cost_per_second_tiers"
+  "input_cost" | "output_cost" | "input_cost_per_second" | "output_cost_per_second" | "output_cost_per_second_tiers"
 > & { model_info?: Pick<ModelInfo, "pricing_overrides"> };
 
 function PricingSource({ overrides }: { overrides: string[] | undefined }) {
@@ -27,8 +27,9 @@ function PricingSource({ overrides }: { overrides: string[] | undefined }) {
 
 export function ModelPricingSummary({ model }: { model: PricingFields }) {
   const { t } = useTranslation();
+  const inputPerSecond = model.input_cost_per_second;
   const perSecond = model.output_cost_per_second;
-  const hasPerSecond = perSecond != null;
+  const hasPerSecond = inputPerSecond != null || perSecond != null;
   const showInput = model.input_cost != null && (!hasPerSecond || Number(model.input_cost) > 0);
   const showOutput = model.output_cost != null && (!hasPerSecond || Number(model.output_cost) > 0);
 
@@ -42,7 +43,12 @@ export function ModelPricingSummary({ model }: { model: PricingFields }) {
       {showOutput && (
         <p className="text-sm">{t("modelPricingSummary.outputPerMillion", { cost: model.output_cost })}</p>
       )}
-      {hasPerSecond && (
+      {inputPerSecond != null && (
+        <p className="text-sm">
+          {t("modelPricingSummary.inputPerSecond", { cost: formatPerSecondCost(inputPerSecond) })}
+        </p>
+      )}
+      {perSecond != null && (
         <p className="text-sm">{t("modelPricingSummary.outputPerSecond", { cost: formatPerSecondCost(perSecond) })}</p>
       )}
       {(model.output_cost_per_second_tiers ?? []).map(({ resolution, cost }) => (

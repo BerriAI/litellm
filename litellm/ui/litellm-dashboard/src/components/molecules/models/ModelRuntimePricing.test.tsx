@@ -116,6 +116,8 @@ describe("formatRuntimePrice", () => {
   });
 });
 
+const noRates = { input_cost: null, output_cost: null, input_cost_per_second: null, output_cost_per_second: null };
+
 describe("runtimePricingSummary", () => {
   it("leaves out a rate the billing row does not carry", () => {
     expect(
@@ -123,7 +125,16 @@ describe("runtimePricingSummary", () => {
         ...deploymentPriced,
         prices: [{ field: "input_cost_per_token", value: 0.001, source: "litellm_params" }],
       }),
-    ).toEqual({ input_cost: "1000", output_cost: null, output_cost_per_second: null });
+    ).toEqual({ ...noRates, input_cost: "1000" });
+  });
+
+  it("carries the input per-second rate of a model billed per second of audio", () => {
+    expect(
+      runtimePricingSummary({
+        ...deploymentPriced,
+        prices: [{ field: "input_cost_per_second", value: 0.000075, source: "litellm_params" }],
+      }),
+    ).toMatchObject({ input_cost_per_second: 0.000075, output_cost_per_second: null });
   });
 });
 
@@ -145,11 +156,7 @@ describe("pricingCardModel", () => {
 
   it("shows no prices or source for a deployment billing a flat PTU cost", () => {
     const flat = { ...costMapPriced, ptu: { ...ptuConfig, bills_flat_cost: true } };
-    expect(pricingCardModel(flat, model)).toEqual({
-      input_cost: null,
-      output_cost: null,
-      output_cost_per_second: null,
-    });
+    expect(pricingCardModel(flat, model)).toEqual(noRates);
   });
 });
 
@@ -189,10 +196,6 @@ describe("headlineFirst", () => {
 
   it("drops the per-token summary for a model that bills a flat PTU cost", () => {
     const ptu = { ...ptuConfig, bills_flat_cost: true };
-    expect(runtimePricingSummary({ ...deploymentPriced, ptu })).toEqual({
-      input_cost: null,
-      output_cost: null,
-      output_cost_per_second: null,
-    });
+    expect(runtimePricingSummary({ ...deploymentPriced, ptu })).toEqual(noRates);
   });
 });

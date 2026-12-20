@@ -63,7 +63,7 @@ export const getSpendString = (value: number | null | undefined, decimals: numbe
 };
 
 export const formatPerSecondCost = (cost: number): string =>
-  `$${cost.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 })}/s`;
+  `$${cost.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 12 })}/s`;
 
 export const copyToClipboard = async (
   text: string | null | undefined,

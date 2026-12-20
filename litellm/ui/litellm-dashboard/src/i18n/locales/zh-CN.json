@@ -21396,6 +21396,7 @@
     "overridesCostMap": "覆盖模型定价表中的 {{fields}}",
     "inputPerMillion": "输入：{{cost}} 美元/百万 Token",
     "outputPerMillion": "输出：{{cost}} 美元/百万 Token",
+    "inputPerSecond": "输入：{{cost}}",
     "outputPerSecond": "输出：{{cost}}",
     "outputPerSecondTier": "输出（{{resolution}}）：{{cost}}"
   },
