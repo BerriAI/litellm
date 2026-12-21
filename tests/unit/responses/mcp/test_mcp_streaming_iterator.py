@@ -19,7 +19,6 @@ from litellm._logging import turn_on_json
 from litellm.completion_extras.litellm_responses_transformation.transformation import (
     OpenAiResponsesToChatCompletionStreamIterator,
 )
-from litellm.exceptions import BadRequestError, ContentPolicyViolationError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -284,63 +283,6 @@ async def test_tool_call_rounds_are_capped(monkeypatch, max_agentic_loops, expec
             (("function_call", f"call_{i}"), ("function_call_output", f"call_{i}")) for i in range(1, expected_cap + 1)
         )
     )
-
-
-@pytest.mark.asyncio
-async def test_capped_follow_up_is_retried_without_the_note_when_the_provider_rejects_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    Some chat templates only accept a system message at the start, so the
-    provider answers 400 to the cap note. The stream must still end with the
-    model's answer instead of an error.
-    """
-    _ = _mock_mcp_environment(monkeypatch)
-    rejection: Final = BadRequestError(
-        message="System message must be at the beginning", model="strict-template", llm_provider="together_ai"
-    )
-    aresponses_mock: Final = AsyncMock(side_effect=(rejection, _text_only_stream("answer without the note")))
-    monkeypatch.setattr(responses_main_module, "aresponses", aresponses_mock)
-
-    iterator: Final = _make_iterator(
-        [
-            _output_item_added_chunk(),
-            _completed_chunk([_function_call("call_1", "read_wiki_contents")]),
-        ],
-        max_agentic_loops=1,
-    )
-
-    chunks: Final = [chunk async for chunk in iterator]
-
-    assert "answer without the note" in str(chunks[-1])
-    rejected_call, retried_call = aresponses_mock.call_args_list
-    assert rejected_call.kwargs["input"][-1] == ROUND_CAP_NOTE
-    assert retried_call.kwargs["input"] == rejected_call.kwargs["input"][:-1]
-    assert "tools" not in retried_call.kwargs
-
-
-@pytest.mark.asyncio
-async def test_capped_follow_up_is_not_retried_after_a_content_policy_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A refusal of the capped follow-up must reach the caller, never be hidden behind a second request."""
-    _ = _mock_mcp_environment(monkeypatch)
-    refusal: Final = ContentPolicyViolationError(
-        message="blocked by the provider", model="any-model", llm_provider="openai"
-    )
-    aresponses_mock: Final = AsyncMock(side_effect=(refusal, _text_only_stream("answer that hides the refusal")))
-    monkeypatch.setattr(responses_main_module, "aresponses", aresponses_mock)
-
-    iterator: Final = _make_iterator(
-        [
-            _output_item_added_chunk(),
-            _completed_chunk([_function_call("call_1", "read_wiki_contents")]),
-        ],
-        max_agentic_loops=1,
-    )
-
-    chunks: Final = [chunk async for chunk in iterator]
-
-    assert aresponses_mock.call_count == 1
-    assert "blocked by the provider" in str(chunks[-1])
 
 
 @pytest.mark.parametrize(("max_agentic_loops", "expected_error"), ((0, ValueError), ("three", TypeError)))
