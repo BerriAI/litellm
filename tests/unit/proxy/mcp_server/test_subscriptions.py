@@ -313,10 +313,10 @@ async def test_partial_legacy_resource_setup_only_unsubscribes_accepted_resource
     ]
 
 
-@pytest.mark.parametrize(("code", "lost"), [(INVALID_REQUEST, True), (REQUEST_TIMEOUT, False)])
+@pytest.mark.parametrize("code", [INVALID_REQUEST, REQUEST_TIMEOUT])
 @pytest.mark.asyncio
 async def test_idle_legacy_listener_reports_a_forgotten_upstream_session_as_lost(
-    monkeypatch: pytest.MonkeyPatch, code: int, lost: bool
+    monkeypatch: pytest.MonkeyPatch, code: int
 ) -> None:
     import anyio
 
@@ -326,10 +326,9 @@ async def test_idle_legacy_listener_reports_a_forgotten_upstream_session_as_lost
     deadline: Final = anyio.move_on_after
     monkeypatch.setattr(subscriptions.anyio, "move_on_after", lambda seconds, **kw: deadline(0.001, **kw))
     events: Final = subscriptions.LegacyNotifications()
-    with pytest.raises(MCPError, match="Ping failed") as raised:
+    with pytest.raises(subscriptions.UpstreamSessionLost, match="Ping failed"):
         async with events.listen(session, SubscriptionFilter()) as listener:
             await anext(listener)
-    assert isinstance(raised.value, subscriptions.UpstreamSessionLost) is lost
 
 
 @pytest.mark.asyncio

@@ -26,7 +26,6 @@ from mcp.shared.subscriptions import (
     event_to_notification,
 )
 from mcp.types import (
-    REQUEST_TIMEOUT,
     EmptyResult,
     ListPromptsRequest,
     ListPromptsResult,
@@ -155,8 +154,6 @@ class LegacyNotifications:
                 try:
                     await self._session.send_ping()
                 except MCPError as error:
-                    if error.error.code == REQUEST_TIMEOUT:
-                        raise
                     raise UpstreamSessionLost(code=error.error.code, message=error.error.message) from error
 
     @asynccontextmanager
