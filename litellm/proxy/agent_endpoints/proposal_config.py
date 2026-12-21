@@ -1,4 +1,6 @@
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Iterator, Mapping
+from itertools import groupby
 from types import MappingProxyType
 from typing import Annotated, Final, Protocol, TypeAlias
 
@@ -74,126 +76,161 @@ _KINDS: Final[Mapping[ParamKind, _Kind]] = MappingProxyType(
 )
 
 
-class _Invalid(Exception):
-    def __init__(self, path: str, *, admin_only: bool = False) -> None:
-        super().__init__(path)
-        self.refusal: Final = Refused(
-            "forbidden_field" if admin_only else "invalid_field", "Check the proposed field and submit again.", path
-        )
+def _invalid(path: str, *, admin_only: bool = False) -> Refused:
+    return Refused(
+        "forbidden_field" if admin_only else "invalid_field", "Check the proposed field and submit again.", path
+    )
 
 
-def _check(kind: _Kind, value: object, path: str) -> None:
+def _check(kind: _Kind, value: object, path: str) -> Refused | None:
     try:
         kind.validate_python(value, strict=True)
     except ValidationError:
-        raise _Invalid(path) from None
+        return _invalid(path)
+    return None
 
 
-def _object(value: object, path: str) -> Mapping[str, object]:
-    _check(_MAP, value, path)
-    return _MAP.validate_python(value)
+def _object(value: object, path: str) -> Mapping[str, object] | Refused:
+    try:
+        return _MAP.validate_python(value, strict=True)
+    except ValidationError:
+        return _invalid(path)
 
 
-def _check_names(given: Mapping[str, object], allowed: frozenset[str], admin_only: frozenset[str], prefix: str) -> None:
-    for name in sorted(given.keys() - allowed):
-        raise _Invalid(f"{prefix}{name}", admin_only=name in admin_only)
+def _check_names(
+    given: Mapping[str, object], allowed: frozenset[str], admin_only: frozenset[str], prefix: str
+) -> Refused | None:
+    name: Final = min(given.keys() - allowed, default=None)
+    return None if name is None else _invalid(f"{prefix}{name}", admin_only=name in admin_only)
 
 
-def _check_params(value: object, kinds: Mapping[str, ParamKind], path: str) -> None:
+def _check_params(value: object, kinds: Mapping[str, ParamKind], path: str) -> Refused | None:
     params: Final = _object(value, path)
-    _check_names(params, frozenset(kinds), _ADMIN_ONLY | ADMIN_PARAMS, f"{path}.")
+    if isinstance(params, Refused):
+        return params
+    if bad_name := _check_names(params, frozenset(kinds), _ADMIN_ONLY | ADMIN_PARAMS, f"{path}."):
+        return bad_name
     for name, item in params.items():
         if item is None:
             continue
-        _check(_KINDS[kinds[name]], item, f"{path}.{name}")
-        if kinds[name] == "oauth":
-            _check_params(item, OAUTH_PARAMS, f"{path}.{name}")
+        kind = kinds[name]
+        field = f"{path}.{name}"
+        error = _check_params(item, OAUTH_PARAMS, field) if kind == "oauth" else _check(_KINDS[kind], item, field)
+        if error:
+            return error
+    return None
 
 
-def _check_card(value: object, live: AgentSnapshot | None) -> None:
+def _check_card(value: object, live: AgentSnapshot | None) -> Refused | None:
     path: Final = "agent_card_params"
     if value is None and live is None:
-        return
+        return None
     card: Final = _object(value, path)
-    _check_names(card, CARD_FIELDS if live is None else _EDITABLE_CARD, CARD_FIELDS, f"{path}.")
+    if isinstance(card, Refused):
+        return card
+    if bad_name := _check_names(card, CARD_FIELDS if live is None else _EDITABLE_CARD, CARD_FIELDS, f"{path}."):
+        return bad_name
     if not card or (live is not None and not live.agent_card_params):
-        raise _Invalid(path)
+        return _invalid(path)
     if live is None and not card.keys() >= _REQUIRED_CARD:
-        raise _Invalid(path)
+        return _invalid(path)
     if "protocolVersion" in card and normalize_protocol_version(card["protocolVersion"]) is None:
-        raise _Invalid(f"{path}.protocolVersion")
+        return _invalid(f"{path}.protocolVersion")
     if "supportedInterfaces" in card:
-        _check(_INTERFACES, card["supportedInterfaces"], f"{path}.supportedInterfaces")
+        if bad_interfaces := _check(_INTERFACES, card["supportedInterfaces"], f"{path}.supportedInterfaces"):
+            return bad_interfaces
         for interface in _INTERFACES.validate_python(card["supportedInterfaces"]):
             if not isinstance(interface.get("url"), str) or interface.keys() - _INTERFACE:
-                raise _Invalid(f"{path}.supportedInterfaces")
-    _check(_CARD, card, path)
+                return _invalid(f"{path}.supportedInterfaces")
+    if bad_field := _check(_CARD, card, path):
+        return bad_field
     validated: Final = _CARD.validate_python(card)
     if any(not _REQUIRED_SKILL.issubset(skill) for skill in validated.get("skills", ())):
-        raise _Invalid(f"{path}.skills")
+        return _invalid(f"{path}.skills")
     provider: Final = validated.get("provider")
     if provider is not None and not _REQUIRED_PROVIDER.issubset(provider):
-        raise _Invalid(f"{path}.provider")
+        return _invalid(f"{path}.provider")
     # Validation drops the fields a card does not define, at any depth.
-    for name, known in validated.items():
-        if known != card[name]:
-            raise _Invalid(f"{path}.{name}")
+    return next((_invalid(f"{path}.{name}") for name, known in validated.items() if known != card[name]), None)
 
 
-def _check_change(change: Mapping[str, object], live: AgentSnapshot | None) -> None:
+def _check_change(change: Mapping[str, object], live: AgentSnapshot | None) -> Refused | None:
     if not change:
-        raise _Invalid("change")
-    _check_names(change, _EDITABLE if live else _EDITABLE | {"agent_name"}, _ADMIN_ONLY, "")
-    if live is None:
-        _check(_NAME, change.get("agent_name"), "agent_name")
-    if "agent_card_params" in change:
-        _check_card(change["agent_card_params"], live)
+        return _invalid("change")
+    if bad_name := _check_names(change, _EDITABLE if live else _EDITABLE | {"agent_name"}, _ADMIN_ONLY, ""):
+        return bad_name
+    if live is None and (bad_agent := _check(_NAME, change.get("agent_name"), "agent_name")):
+        return bad_agent
+    if "agent_card_params" in change and (bad_card := _check_card(change["agent_card_params"], live)):
+        return bad_card
     if change.get("litellm_params") is not None:
-        _check_params(change["litellm_params"], PARAMS, "litellm_params")
+        if bad_params := _check_params(change["litellm_params"], PARAMS, "litellm_params"):
+            return bad_params
     elif "litellm_params" in change and live:
         current: Final = live.litellm_params
         if current and current.keys() - PARAMS.keys():
-            raise _Invalid("litellm_params", admin_only=True)
-    if change.get("static_headers") is not None:
-        _check(_HEADERS, change["static_headers"], "static_headers")
-    if change.get("extra_headers") is not None:
-        _check(_NAMES, change["extra_headers"], "extra_headers")
+            return _invalid("litellm_params", admin_only=True)
+    if change.get("static_headers") is not None and (
+        bad_headers := _check(_HEADERS, change["static_headers"], "static_headers")
+    ):
+        return bad_headers
+    if change.get("extra_headers") is not None and (
+        bad_forwarded := _check(_NAMES, change["extra_headers"], "extra_headers")
+    ):
+        return bad_forwarded
+    return None
 
 
-def _text(value: str, previous: FrozenJsonValue, path: str) -> FrozenJsonValue:
+def _text(value: str, previous: FrozenJsonValue, path: str) -> FrozenJsonValue | Refused:
     if value == REDACTED_BY_LITELM_STRING and previous not in (None, value):
         return previous
     if REDACTED_BY_LITELM_STRING in value or "\x00" in value or value.strip().startswith(_SECRET_REFERENCES):
-        raise _Invalid(path)
+        return _invalid(path)
     return value
+
+
+def _values(items: Iterator[FrozenJsonValue | Refused]) -> tuple[FrozenJsonValue, ...] | Refused:
+    groups: Final = groupby(items, lambda item: item if isinstance(item, Refused) else None)
+    first, valid = next(groups, (None, ()))
+    if first:
+        return first
+    values: Final = tuple(item for item in valid if not isinstance(item, Refused))
+    failure, _ = next(groups, (None, ()))
+    return failure or values
 
 
 def _merged(
     value: object, previous: FrozenJsonValue, path: str, *, depth: int = 0, whole: bool = False
-) -> FrozenJsonValue:
+) -> FrozenJsonValue | Refused:
     """Apply a change to the value it edits: objects merge, null removes, and a marker keeps what it stands for.
 
     A list is replaced ``whole``, so a null inside one is a value like any other.
     """
     if depth > _MAX_DEPTH:
-        raise _Invalid(path)
+        return _invalid(path)
     given: Final = as_str_mapping(value)
     if given is not None:
         old: Final[Mapping[str, FrozenJsonValue]] = previous if isinstance(previous, Mapping) else {}
         new: Final = _object(given, path)
+        if isinstance(new, Refused):
+            return new
         for name in new:
-            _text(name, None, path)
+            checked = _text(name, None, path)
+            if isinstance(checked, Refused):
+                return checked
+        names: Final = tuple(name for name, item in new.items() if whole or item is not None)
+        edits: Final = _values(
+            _merged(new[name], old.get(name), f"{path}.{name}", depth=depth + 1, whole=whole) for name in names
+        )
+        if isinstance(edits, Refused):
+            return edits
         return {
             **{name: item for name, item in old.items() if name not in new and not whole},
-            **{
-                name: _merged(item, old.get(name), f"{path}.{name}", depth=depth + 1, whole=whole)
-                for name, item in new.items()
-                if whole or item is not None
-            },
+            **dict(zip(names, edits, strict=True)),
         }
     if isinstance(value, list):
         items: Final = previous if isinstance(previous, tuple) else ()
-        return tuple(
+        return _values(
             _merged(item, items[i] if i < len(items) else None, f"{path}[{i}]", depth=depth + 1, whole=True)
             for i, item in enumerate(_LIST.validate_python(value))
         )
@@ -201,28 +238,43 @@ def _merged(
         return _text(value, previous, path)
     if value is None or isinstance(value, (int, float)):
         return value
-    raise _Invalid(path)
+    return _invalid(path)
 
 
 def _respelled(headers: object, live: FrozenJsonValue, path: str) -> object:
     """``headers`` by the names the agent already uses, since HTTP ignores their case."""
+    stored: Final[frozenset[str]] = (
+        frozenset(name for name in live if isinstance(name, str)) if isinstance(live, (Mapping, tuple)) else frozenset()
+    )
+    counts: Final = Counter(name.lower() for name in stored)
+    known: Final = {name.lower(): name for name in stored}
+
     given: Final = as_str_mapping(headers)
+    names: Final = _NAMES.validate_python(headers) if isinstance(headers, list) else tuple(given or ())
+    if any(name not in stored and counts[name.lower()] > 1 for name in names):
+        return _invalid(path)
+
+    def spelling(name: str) -> str:
+        return name if name in stored else known.get(name.lower(), name)
+
+    if isinstance(headers, list):
+        return [spelling(name) for name in names]
     if given is None:
         return headers
     if len({name.lower() for name in given}) < len(given):
-        raise _Invalid(path)
-    known: Final = {name.lower(): name for name in live} if isinstance(live, Mapping) else {}
-    return {known.get(name.lower(), name): value for name, value in given.items()}
+        return _invalid(path)
+    return {spelling(name): value for name, value in given.items()}
 
 
 def _with_known_headers(column: str, value: object, live: FrozenJsonValue) -> object:
-    if column == "static_headers":
+    if column in ("static_headers", "extra_headers"):
         return _respelled(value, live, column)
     params: Final = as_str_mapping(value) if column == "litellm_params" else None
     if params is None or "extra_headers" not in params:
         return value
     stored: Final = live.get("extra_headers") if isinstance(live, Mapping) else None
-    return {**params, "extra_headers": _respelled(params["extra_headers"], stored, "litellm_params.extra_headers")}
+    headers: Final = _respelled(params["extra_headers"], stored, "litellm_params.extra_headers")
+    return headers if isinstance(headers, Refused) else {**params, "extra_headers": headers}
 
 
 def _in_stored_terms(change: Mapping[str, object], served_at: str) -> Mapping[str, object]:
@@ -235,20 +287,30 @@ def _in_stored_terms(change: Mapping[str, object], served_at: str) -> Mapping[st
     return {**others, "agent_card_params": rest} if rest else others
 
 
-def _proposed(change: Mapping[str, object], live: AgentSnapshot | None) -> AgentSnapshot:
-    _check_change(change, live)
-    base: Final = live or AgentSnapshot(str(_merged(change["agent_name"], None, "agent_name")))
-    current: Final = base.columns()
-    edits: Final = {
-        name: _merged(_with_known_headers(name, change[name], current[name]), current[name], name)
-        for name in _EDITABLE & change.keys()
-    }
+def _proposed(change: Mapping[str, object], live: AgentSnapshot | None) -> AgentSnapshot | Refused:
+    if error := _check_change(change, live):
+        return error
+    name: Final = live.agent_name if live else _merged(change["agent_name"], None, "agent_name")
+    if isinstance(name, Refused):
+        return name
+    current: Final = (live or AgentSnapshot(str(name))).columns()
+
+    def edit(column: str) -> FrozenJsonValue | Refused:
+        value: Final = _with_known_headers(column, change[column], current[column])
+        return value if isinstance(value, Refused) else _merged(value, current[column], column)
+
+    columns: Final = tuple(_EDITABLE & change.keys())
+    edits: Final = _values(edit(column) for column in columns)
+    if isinstance(edits, Refused):
+        return edits
     try:
-        candidate: Final = AgentSnapshot.from_mapping({**current, **edits}).normalized()
+        candidate: Final = AgentSnapshot.from_mapping(
+            {**current, **dict(zip(columns, edits, strict=True))}
+        ).normalized()
         # Not every Python number can be written as JSON, so a candidate counts only once it has been.
         canonical_json_bytes(candidate)
     except (TypeError, ValueError):
-        raise _Invalid("change") from None
+        return _invalid("change")
     return candidate
 
 
@@ -262,18 +324,15 @@ def edited(
     live: AgentSnapshot, change: Mapping[str, object], *, agent_id: str, proxy_url: str
 ) -> AgentSnapshot | Refused:
     """The agent as it would be after ``change``, or why its author may not propose that."""
-    try:
-        return _accepted(live, _proposed(_in_stored_terms(change, f"{proxy_url}/a2a/{agent_id}"), live))
-    except _Invalid as exc:
-        return exc.refusal
+    candidate: Final = _proposed(_in_stored_terms(change, f"{proxy_url}/a2a/{agent_id}"), live)
+    return candidate if isinstance(candidate, Refused) else _accepted(live, candidate)
 
 
 def created(change: Mapping[str, object], *, agent_id: str, proxy_url: str) -> AgentSnapshot | Refused:
     """The new agent ``change`` describes, with the card the proxy will serve for it under ``agent_id``."""
-    try:
-        new: Final = _proposed(change, None)
-    except _Invalid as exc:
-        return exc.refusal
+    new: Final = _proposed(change, None)
+    if isinstance(new, Refused):
+        return new
     card: Final = _MAP.validate_json(canonical_json_bytes(new.agent_card_params or {}))
     served: Final = (
         merge_agent_card(
