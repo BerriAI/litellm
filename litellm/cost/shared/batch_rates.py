@@ -1,4 +1,5 @@
-"""The batch rates of a row that sets none of its own, as fields of the row"""
+"""The batch rates of a row that sets none of its own, as fields of the row. A cost map row of a provider LiteLLM runs
+batches on carries them in the cost map itself; this derives them for every other row, a custom priced deployment first"""
 
 from collections.abc import Mapping
 from types import MappingProxyType
@@ -16,11 +17,33 @@ _CACHE_WRITE: Final = "cache_creation_input_token_cost"
 _AUDIO_INPUT: Final = "input_cost_per_audio_token"
 _CACHED_MODALITIES: Final = ("cache_read_input_audio_token_cost", "cache_read_input_image_token_cost")
 _OUTPUT_IMAGE: Final = "output_cost_per_image_token"
+_BATCH_PROVIDERS: Final = frozenset(
+    {
+        "openai",
+        "text-completion-openai",
+        "azure",
+        "azure_text",
+        "anthropic",
+        "bedrock",
+        "bedrock_converse",
+        "bedrock_mantle",
+        "gemini",
+        "mistral",
+        "xai",
+    }
+)
+_BATCH_PROVIDER_PREFIX: Final = "vertex_ai"
 
 
 class DerivedRate(NamedTuple):
     rate: float
     discounted_field: str
+
+
+def takes_batches(row: Mapping[str, object]) -> bool:
+    """Whether ``row`` is a cost map row of a provider LiteLLM runs batches on, so it carries its own batch rates"""
+    provider: Final = row.get("litellm_provider")
+    return isinstance(provider, str) and (provider in _BATCH_PROVIDERS or provider.startswith(_BATCH_PROVIDER_PREFIX))
 
 
 def _rate(row: Mapping[str, object], field: str) -> float | None:

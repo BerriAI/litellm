@@ -1,10 +1,12 @@
+import json
 from typing import Final
 
 import pytest
 
 import litellm
 from litellm.cost.batch.calculator import batch_cost_calculator
-from litellm.cost.shared.batch_rates import BATCH_DISCOUNT, derived_batch_rates, with_batch_rates
+from litellm.cost.shared.batch_rates import BATCH_DISCOUNT, derived_batch_rates, takes_batches, with_batch_rates
+from litellm.scripts.ci_cd.fill_cost_map_batch_rates import COST_MAP_PATHS, filled, missing_batch_rates
 from litellm.types.utils import ModelInfo, PromptTokensDetailsWrapper, Usage
 
 INPUT: Final = 4e-6
@@ -184,3 +186,100 @@ def test_get_model_info_cache_info_counts_the_lookups_get_model_info_serves() ->
 
     info: Final = litellm.get_model_info.cache_info()
     assert (info.hits, info.misses) == (1, 1)
+
+
+def _cost_map_rows() -> dict[str, dict[str, object]]:
+    rows: Final = json.loads(COST_MAP_PATHS[0].read_text(encoding="utf-8"))
+    return {key: row for key, row in rows.items() if isinstance(row, dict)}
+
+
+def test_every_cost_map_row_that_takes_batches_carries_each_batch_rate_a_batch_on_it_bills() -> None:
+    unfilled: Final = {key: sorted(missing) for key, row in _cost_map_rows().items() if (missing := missing_batch_rates(row))}
+
+    assert not unfilled, "run litellm/scripts/ci_cd/fill_cost_map_batch_rates.py to write these batch rates"
+
+
+def test_no_cost_map_row_bills_cached_batch_tokens_as_free_once_it_prices_cached_tokens() -> None:
+    stale: Final = sorted(
+        key
+        for key, row in _cost_map_rows().items()
+        if row.get("cache_read_input_token_cost_batches") == 0 and row.get("cache_read_input_token_cost")
+    )
+
+    assert not stale, "these rows price cached tokens, so their free batch cache read rate is out of date"
+
+
+def test_a_batch_on_a_cost_map_row_bills_the_batch_rates_written_on_it() -> None:
+    row: Final = _cost_map_rows()["gpt-3.5-turbo"]
+
+    billed: Final = sum(batch_cost_calculator(usage=_batch_usage(), model="gpt-3.5-turbo", custom_llm_provider="openai"))
+
+    assert row["input_cost_per_token_batches"] == pytest.approx(row["input_cost_per_token"] * BATCH_DISCOUNT)
+    assert billed == pytest.approx(
+600 * row["input_cost_per_token_batches"]
+        + 400 * row["cache_read_input_token_cost_batches"]
+        + 100 * row["output_cost_per_token_batches"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("provider", "takes"),
+    [
+        ("openai", True),
+        ("azure", True),
+        ("bedrock_converse", True),
+        ("vertex_ai-anthropic_models", True),
+        ("fireworks_ai", False),
+        ("azure_ai", False),
+        (None, False),
+    ],
+)
+def test_only_rows_of_providers_litellm_runs_batches_on_take_batches(provider: str | None, takes: bool) -> None:
+    assert takes_batches({"litellm_provider": provider}) is takes
+
+
+_LEFT_AS_WRITTEN: Final = ("acme-set", "acme-long-context", "acme-elsewhere")
+_UNFILLED: Final = """{
+    "acme-chat": {
+        "input_cost_per_token": 4e-06,
+        "litellm_provider": "openai",
+        "token_count_model": {"model":"acme","litellm_provider":"openai"},
+        "output_cost_per_token": 8e-06
+    },
+    "acme-set": {
+        "input_cost_per_token": 4e-06,
+        "input_cost_per_token_batches": 3e-06,
+        "litellm_provider": "openai",
+        "output_cost_per_token": 8e-06,
+        "output_cost_per_token_batches": 5e-06
+    },
+    "acme-long-context": {
+        "input_cost_per_token": 4e-06,
+        "input_cost_per_token_above_272k_tokens": 8e-06,
+        "litellm_provider": "openai",
+        "output_cost_per_token": 8e-06
+    },
+    "acme-elsewhere": {
+        "input_cost_per_token": 4e-06,
+        "litellm_provider": "fireworks_ai",
+        "output_cost_per_token": 8e-06
+    }
+}
+"""
+
+
+def test_filling_a_cost_map_writes_only_the_batch_rates_its_batch_rows_leave_unset() -> None:
+    once: Final = filled(_UNFILLED)
+    rows: Final = json.loads(once)
+
+    assert rows["acme-chat"] == {
+        **json.loads(_UNFILLED)["acme-chat"],
+        "input_cost_per_token_batches": 2e-06,
+        "cache_read_input_token_cost_batches": 0.0,
+        "output_cost_per_token_batches": 4e-06,
+    }
+    assert {key: rows[key] for key in _LEFT_AS_WRITTEN} == {
+        key: json.loads(_UNFILLED)[key] for key in _LEFT_AS_WRITTEN
+    }
+    assert '"token_count_model": {"model":"acme","litellm_provider":"openai"},' in once
+    assert filled(once) == once
