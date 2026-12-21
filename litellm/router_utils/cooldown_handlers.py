@@ -27,6 +27,7 @@ from litellm.constants import (
     SINGLE_DEPLOYMENT_TRAFFIC_FAILURE_THRESHOLD,
 )
 from litellm.exceptions import (
+    GuardrailRaisedException,
     MidStreamFallbackError,
     MissingMessageRoleError,
     UnresolvablePreviousResponseError,
@@ -149,7 +150,7 @@ def mark_deployment_selection_failure(exception: BaseException) -> None:
 def is_failure_outside_selected_deployment(exception: BaseException | None) -> bool:
     return (
         is_advisor_orchestration_failure(exception)
-        or isinstance(exception, (MissingMessageRoleError, UnresolvablePreviousResponseError))
+        or isinstance(exception, (MissingMessageRoleError, UnresolvablePreviousResponseError, GuardrailRaisedException))
         or is_previous_response_rejected(exception)
         or is_answer_without_an_image(exception)
         or bool(getattr(exception, _DEPLOYMENT_SELECTION_FAILURE_ATTR, False))

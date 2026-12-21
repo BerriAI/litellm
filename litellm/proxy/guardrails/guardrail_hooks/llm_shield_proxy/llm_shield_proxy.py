@@ -17,7 +17,7 @@ from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict, Unpack
 
 from litellm._logging import verbose_proxy_logger
-from litellm.exceptions import GuardrailRaisedException
+from litellm.exceptions import GuardrailRaisedException, Timeout
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
@@ -241,12 +241,17 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
+    def _shield_unavailable(self, message: str) -> GuardrailRaisedException:
+        return GuardrailRaisedException(guardrail_name=self.guardrail_name, message=message, status_code=503)
+
     async def _call_shield(self, path: str, session_id: str, payload: JsonBody) -> Mapping[str, object]:
         """Posts to LLM Shield Proxy, failing closed on any transport or status error.
 
         A redaction guardrail that fails open sends the very data it exists to
         protect to a third-party provider, so an unreachable or erroring shield
-        blocks the request instead of passing it through.
+        blocks the request instead of passing it through. A failure that can pass
+        on its own is a 503 so clients retry it, and a request the shield refused
+        is a 400.
         """
         try:
             response: Final = await self.async_handler.post(
@@ -259,18 +264,21 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
             return _SHIELD_BODY.validate_python(response.json(), strict=True)
         except httpx.HTTPStatusError as exc:
             verbose_proxy_logger.exception("LLM Shield Proxy returned %s for %s", exc.response.status_code, path)
-            blocked: Final = f"LLM Shield Proxy returned {exc.response.status_code}; blocking the request."
+            shield_status: Final = exc.response.status_code
+            blocked: Final = f"LLM Shield Proxy returned {shield_status}; blocking the request."
             reason: Final = _shield_error_message(exc.response)
-            raise GuardrailRaisedException(
-                guardrail_name=self.guardrail_name,
-                message=blocked if reason is None else f"{blocked} {reason}",
+            message: Final = blocked if reason is None else f"{blocked} {reason}"
+            if shield_status == 429 or shield_status >= 500:
+                raise self._shield_unavailable(message) from exc
+            raise GuardrailRaisedException(guardrail_name=self.guardrail_name, message=message) from exc
+        except Timeout as exc:
+            verbose_proxy_logger.exception("LLM Shield Proxy call to %s timed out", path)
+            raise self._shield_unavailable(
+                f"LLM Shield Proxy did not answer within {self.timeout:g} seconds; blocking the request."
             ) from exc
         except Exception as exc:
             verbose_proxy_logger.exception("LLM Shield Proxy call to %s failed", path)
-            raise GuardrailRaisedException(
-                guardrail_name=self.guardrail_name,
-                message="LLM Shield Proxy is unreachable; blocking the request.",
-            ) from exc
+            raise self._shield_unavailable("LLM Shield Proxy is unreachable; blocking the request.") from exc
 
     async def _redact(self, texts: Sequence[str], session_id: str) -> Sequence[str]:
         payload: Final[JsonBody] = {"texts": list(texts)}
@@ -287,9 +295,8 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
         entries: Final = as_array(returned)
         texts: Final = tuple(entry for entry in entries or () if isinstance(entry, str))
         if entries is None or len(entries) != len(sent) or len(texts) != len(entries):
-            raise GuardrailRaisedException(
-                guardrail_name=self.guardrail_name,
-                message=f"LLM Shield Proxy {operation} returned an unexpected payload; blocking the request.",
+            raise self._shield_unavailable(
+                f"LLM Shield Proxy {operation} returned an unexpected payload; blocking the request."
             )
         return texts
 
@@ -745,10 +752,7 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
         emitted: Final = body.get("text")
         remaining: Final = body.get("carry")
         if not isinstance(emitted, str) or not isinstance(remaining, str):
-            raise GuardrailRaisedException(
-                guardrail_name=self.guardrail_name,
-                message="LLM Shield Proxy stream rehydration returned an unexpected payload.",
-            )
+            raise self._shield_unavailable("LLM Shield Proxy stream rehydration returned an unexpected payload.")
         return emitted, remaining
 
     @log_guardrail_information
