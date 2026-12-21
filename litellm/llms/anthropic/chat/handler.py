@@ -571,7 +571,9 @@ class AnthropicChatCompletion(BaseLLM):
         from litellm.llms.claude_subscription import ClaudeSubscriptionConfig
 
         auth_config: Final = (
-            ClaudeSubscriptionConfig() if custom_llm_provider == "claude_subscription" else AnthropicConfig()
+            ClaudeSubscriptionConfig()
+            if _STR_KEYED_MAPPING.validate_python(litellm_params).get("anthropic_auth_type") == "claude_subscription"
+            else AnthropicConfig()
         )
         headers = auth_config.validate_environment(
             api_key=api_key,

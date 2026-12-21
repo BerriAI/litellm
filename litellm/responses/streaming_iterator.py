@@ -55,6 +55,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     callable_of,
     error_status_code,
+    get_provider_response_headers_from_hidden_params,
     int_of,
     process_response_headers,
     provider_reported_usage_cost,
@@ -1001,6 +1002,9 @@ class BaseResponsesAPIStreamingIterator:
 
         return None
 
+    def _response_for_cache(self, response_obj: ResponsesAPIResponse) -> ResponsesAPIResponse:
+        return response_obj
+
     def _persist_completed_response_to_cache(self, *, is_async: bool) -> None:
         if self._completed_response_cached:
             return
@@ -1053,7 +1057,7 @@ class BaseResponsesAPIStreamingIterator:
         if cache is None:
             return
 
-        cached_response: Final = _dump_json_safely(response_obj)
+        cached_response: Final = _dump_json_safely(self._response_for_cache(response_obj))
         if cached_response is None:
             return
         if is_async:
@@ -1828,9 +1832,21 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             transformed=transformed,
             logging_obj=logging_obj,
             chunk_size=self.CHUNK_SIZE,
+            provider_headers=get_provider_response_headers_from_hidden_params(transformed),
         )
         self._idx = 0
         self.completed_response = self._events[-1]
+
+    def _response_for_cache(self, response_obj: ResponsesAPIResponse) -> ResponsesAPIResponse:
+        """The cache keeps the upstream's usage, so a replay that cannot read the served model from provider
+        headers does not show litellm's bill for the first request as a cost the upstream reported."""
+        hidden: Final = as_str_mapping(getattr(response_obj, "_hidden_params", None))
+        usage: Final = response_obj.usage
+        if hidden is None or UPSTREAM_USAGE_COST not in hidden or hidden[UPSTREAM_USAGE_COST] is not None:
+            return response_obj
+        if not isinstance(usage, ResponseAPIUsage):
+            return response_obj
+        return response_obj.model_copy(update={"usage": usage.model_copy(update={"cost": None})})
 
     def __aiter__(self):
         return self
@@ -2458,9 +2474,10 @@ def build_synthetic_response_events(
     transformed: ResponsesAPIResponse,
     logging_obj: LiteLLMLoggingObj | None,
     chunk_size: int,
+    provider_headers: Mapping[str, str] | None = None,
 ) -> list[ResponsesAPIStreamingResponse]:
     openai_types: Final = get_openai_response_types()
-    stamp_responses_usage_cost(transformed, logging_obj)
+    stamp_responses_usage_cost(transformed, logging_obj, provider_headers)
 
     events: Final[list[ResponsesAPIStreamingResponse]] = [
         _build_response_status_event(openai_types.ResponsesAPIStreamEvents.RESPONSE_CREATED, transformed),

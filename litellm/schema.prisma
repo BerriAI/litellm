@@ -543,6 +543,7 @@ model LiteLLM_UserTable {
     invitations_user    LiteLLM_InvitationLink[] @relation("UserId")
     artifacts LiteLLM_ArtifactTable[]
     artifact_shares LiteLLM_ArtifactShareTable[]
+    artifact_comments LiteLLM_ArtifactCommentTable[]
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
     role_assignments LiteLLM_RoleAssignment[]
 }
@@ -2055,6 +2056,11 @@ model LiteLLM_ClaudeCodePluginUpload {
 // `user_id` / `team_id` stamp ownership for visibility filtering, but do NOT
 // participate in the unique constraint.
 model LiteLLM_MemoryTable {
+  vector_key      String?
+  embedding_model String?
+  embedding       Float[] @default([])
+  scope       String?
+  scope_id    String?
   memory_id   String   @id @default(uuid())
   key         String   @unique
   value       String
@@ -2066,6 +2072,7 @@ model LiteLLM_MemoryTable {
   updated_at  DateTime @default(now()) @updatedAt
   updated_by  String?
 
+  @@index([scope, scope_id, updated_at])
   @@index([user_id])
   @@index([team_id])
 }
@@ -2088,6 +2095,7 @@ model LiteLLM_ArtifactTable {
   team   LiteLLM_TeamTable?           @relation(fields: [team_id], references: [team_id], onDelete: SetNull)
   shares LiteLLM_ArtifactShareTable[]
   pages  LiteLLM_ArtifactPageTable[]
+  comments LiteLLM_ArtifactCommentTable[]
 
   @@index([user_id])
   @@index([team_id])
@@ -2111,6 +2119,29 @@ model LiteLLM_ArtifactShareTable {
   user     LiteLLM_UserTable     @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
 
   @@id([artifact_id, user_id])
+  @@index([user_id])
+}
+
+model LiteLLM_ArtifactCommentTable {
+  artifact_id String
+  comment_id  String   @default(uuid())
+  user_id     String?
+  parent_id   String?
+  body        String?
+  content_hash String?
+  quote_start Int?
+  quote_end   Int?
+  quote       String?
+  resolved    Boolean  @default(false)
+  created_at  DateTime @default(now())
+
+  artifact LiteLLM_ArtifactTable @relation(fields: [artifact_id], references: [artifact_id], onDelete: Cascade)
+  author   LiteLLM_UserTable? @relation(fields: [user_id], references: [user_id], onDelete: SetNull)
+  parent   LiteLLM_ArtifactCommentTable? @relation("Replies", fields: [artifact_id, parent_id], references: [artifact_id, comment_id], onDelete: NoAction, onUpdate: NoAction)
+  replies  LiteLLM_ArtifactCommentTable[] @relation("Replies")
+
+  @@id([artifact_id, comment_id])
+  @@index([artifact_id, parent_id, created_at], map: "artifact_comment_thread_idx")
   @@index([user_id])
 }
 
