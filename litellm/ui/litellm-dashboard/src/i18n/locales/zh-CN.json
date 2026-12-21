@@ -13735,6 +13735,8 @@
     },
     "serverEdit": {
       "toasts": {
+        "unconfirmed": "无法确认是否已保存。请复制你的更改，然后重新加载页面以查看已保存的设置。",
+        "conflict": "你编辑的设置已被其他人更改。请重新打开服务器，查看最新设置后再保存。",
         "noChanges": "没有需要保存的更改",
         "browserTokenHeld": "令牌仅保留在当前浏览器会话中，现可加载和配置工具，不会保存到 LiteLLM。",
         "oauthAuthorized": "OAuth 授权成功！请点击“更新 MCP 服务器”以保存凭据。",
