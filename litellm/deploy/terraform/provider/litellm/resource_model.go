@@ -121,7 +121,7 @@ func resourceLiteLLMModel() *schema.Resource {
 				Optional:    true,
 				Computed:    true,
 				Elem:        &schema.Schema{Type: schema.TypeString},
-				Description: "Model access groups this model belongs to (model_info.access_groups). A key or team whose models list contains a group name can use every model tagged with it. When set, it is the full list, so groups added another way are removed on the next apply, and [] removes them all. When omitted, groups already on the model are left untouched with no diff. Do not also target this model from a litellm_access_group, because the two resources keep removing each other's groups.",
+				Description: "Model access groups this model belongs to (model_info.access_groups). A key or team whose models list contains a group name can use every model tagged with it. When set, it is the full list, so groups added another way are removed on the next apply, and [] removes them all. When omitted, groups already on the model are left untouched with no diff. Do not combine with a litellm_access_group that targets this model or manages a group named here, because the two resources keep removing each other's changes.",
 			},
 			"mode": {
 				Type:     schema.TypeString,
