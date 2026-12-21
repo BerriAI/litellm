@@ -233,8 +233,8 @@
         "thinking": {
           "type": "adaptive"
         },
-        "retried": true,
-        "stripped": true
+        "retried": false,
+        "stripped": false
       },
       {
         "name": "caller_pinned_binding",
@@ -247,7 +247,7 @@
           }
         },
         "retried": false,
-        "stripped": true
+        "stripped": false
       },
       {
         "name": "caller_pinned_binding_other_signature_error",
@@ -1663,7 +1663,7 @@
         },
         "drops_unsupported_params": true,
         "retried": true,
-        "stripped": true,
+        "stripped": false,
         "strict_dropped": true
       },
       {
@@ -1678,7 +1678,7 @@
         },
         "drops_unsupported_params": false,
         "retried": false,
-        "stripped": true,
+        "stripped": false,
         "strict_dropped": true
       }
     ]

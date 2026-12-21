@@ -2,7 +2,8 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import cache, partial
+from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
@@ -354,6 +355,24 @@ def validate_router_connection(model: str, provider: str | None, request: Mappin
         raise litellm.BadRequestError(message=str(error), model=model, llm_provider=provider) from error
 
 
+@cache
+def _provider_request_fields() -> tuple[str, ...]:
+    return tuple(
+        sorted(
+            frozenset(
+                chain.from_iterable(
+                    get_decisions_provider_config("", provider).provider_request_fields
+                    for provider in supported_decisions_providers()
+                )
+            )
+        )
+    )
+
+
+def _sent_provider_fields(kwargs: Mapping[str, object], names: Sequence[str]) -> Mapping[str, object]:
+    return MappingProxyType({name: kwargs[name] for name in names if kwargs.get(name) is not None})
+
+
 class _UserConfigDeployment(BaseModel):
     model_config = ConfigDict(frozen=True)
     model_name: str | None = None
@@ -412,15 +431,21 @@ def _validate_deployment_connection(litellm_params: Mapping[str, object]) -> Non
 
 
 def _ir_request(
-    request: DecisionsRequestFormat, safety_identifier: str | None, drop_params: bool
+    request: DecisionsRequestFormat,
+    safety_identifier: str | None,
+    drop_params: bool,
+    provider_fields: Mapping[str, object],
 ) -> DecisionsIRRequest:
     match request:
         case DecisionsRequestBody():
             return replace(
-                systemone_request_to_ir(request), safety_identifier=safety_identifier, drop_params=drop_params
+                systemone_request_to_ir(request),
+                safety_identifier=safety_identifier,
+                drop_params=drop_params,
+                provider_fields=provider_fields,
             )
         case OpenAIDecisionRequestBody():
-            return replace(openai_request_to_ir(request), drop_params=drop_params)
+            return replace(openai_request_to_ir(request), drop_params=drop_params, provider_fields=provider_fields)
         case _:
             assert_never(request)
 
@@ -802,10 +827,14 @@ def _jsonable_fallback(value: object) -> object:
     return dict(_LOGGED_FIELDS_ADAPTER.validate_python(value)) if isinstance(value, Mapping) else str(value)
 
 
-def _logged_request_message(caller_request: object) -> ChatCompletionUserMessage:
-    caller_fields: Final = _LOGGED_FIELDS_ADAPTER.validate_python(
-        to_jsonable_python(caller_request, fallback=_jsonable_fallback, bytes_mode="base64")
+def _jsonable_fields(fields: object) -> Mapping[str, object]:
+    return _LOGGED_FIELDS_ADAPTER.validate_python(
+        to_jsonable_python(fields, fallback=_jsonable_fallback, bytes_mode="base64")
     )
+
+
+def _logged_request_message(caller_request: object, provider_fields: Mapping[str, object]) -> ChatCompletionUserMessage:
+    caller_fields: Final = {**_jsonable_fields(caller_request), **_jsonable_fields(dict(provider_fields))}
     sent_fields: Final = json.dumps(
         dict((name, value) for name, value in caller_fields.items() if value not in (None, [], {}))
     )
@@ -816,7 +845,9 @@ def log_caller_request(kwargs: Mapping[str, object], caller_request: object) -> 
     """Record every request field the caller sent as the logged `messages`, before any validation."""
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     if isinstance(logging_obj, LiteLLMLoggingObj):
-        logging_obj.update_messages([_logged_request_message(caller_request)])
+        logging_obj.update_messages(
+            [_logged_request_message(caller_request, _sent_provider_fields(kwargs, _provider_request_fields()))]
+        )
 
 
 def _config_for_shape(provider_config: BaseDecisionsConfig, fields: RequestFields) -> BaseDecisionsConfig:
@@ -900,7 +931,13 @@ def prepare_call(
 
     caller_ir_request: Final = _without_malformed_images(
         _without_unsupported_breakpoints(
-            _ir_request(request, request_safety_identifier, _caller_drops_params(kwargs)), provider_config
+            _ir_request(
+                request,
+                request_safety_identifier,
+                _caller_drops_params(kwargs),
+                _sent_provider_fields(kwargs, provider_config.provider_request_fields),
+            ),
+            provider_config,
         ),
         _drops_params(kwargs),
     )
@@ -1081,7 +1118,7 @@ def _checked_image_types(call: DecisionsCall) -> DecisionsCall:
 
 def _checked_image_count(call: DecisionsCall) -> DecisionsCall:
     max_images: Final = call.provider_config.max_images
-    image_count: Final = len(input_images(call.ir_request.input))
+    image_count: Final = len(input_images(call.ir_request.input)) + len(call.ir_request.assets)
     if max_images is None or image_count <= max_images:
         return call
     raise litellm.BadRequestError(
@@ -1091,11 +1128,22 @@ def _checked_image_count(call: DecisionsCall) -> DecisionsCall:
     )
 
 
+def _decoded_base64_bytes(data: str) -> int:
+    return len(data.rstrip("=")) * 3 // 4
+
+
 def _decoded_image_bytes(image: DecisionsImage) -> int:
     if isinstance(image, DecisionsBase64Image):
-        return len(image.base64.rstrip("=")) * 3 // 4
+        return _decoded_base64_bytes(image.base64)
     marker_at: Final = image.lower().find(_BASE64_MARKER)
-    return 0 if marker_at < 0 else len(image[marker_at + len(_BASE64_MARKER) :].rstrip("=")) * 3 // 4
+    return 0 if marker_at < 0 else _decoded_base64_bytes(image[marker_at + len(_BASE64_MARKER) :])
+
+
+def _image_sizes(request: DecisionsIRRequest) -> tuple[int, ...]:
+    return (
+        *(_decoded_image_bytes(image) for image in input_images(request.input)),
+        *(_decoded_base64_bytes(asset.data_base64) for asset in request.assets.values()),
+    )
 
 
 def _byte_limit(limit: int) -> str:
@@ -1103,7 +1151,7 @@ def _byte_limit(limit: int) -> str:
 
 
 def _image_size_error(call: DecisionsCall) -> str | None:
-    sizes: Final = tuple(_decoded_image_bytes(image) for image in input_images(call.ir_request.input))
+    sizes: Final = _image_sizes(call.ir_request)
     largest: Final = max(sizes, default=0)
     per_image: Final = call.provider_config.max_image_bytes
     total: Final = call.provider_config.max_total_image_bytes
