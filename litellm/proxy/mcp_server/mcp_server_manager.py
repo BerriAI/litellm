@@ -118,7 +118,12 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401 
     is_mcp_admitted_user_subject,
 )
 from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server, verify_profile_token
-from litellm.proxy.mcp_server.catalog import _configuration_identity, _DiscoveryCache, _DiscoveryKey
+from litellm.proxy.mcp_server.catalog import (
+    _configuration_identity,
+    _DiscoveryCache,
+    _DiscoveryKey,
+    prepare_tool_listing_headers,
+)
 from litellm.proxy.mcp_server.contracts import OperationContext
 from litellm.proxy.mcp_server.elicitation_handler import (
     MCP_ELICITATION_AVAILABLE,
@@ -2861,17 +2866,56 @@ class MCPServerManager:
         if raw and str(raw).strip() and not server.uses_auth_profile:
             self._upstream_initialize_instructions_by_server_id[server.server_id] = str(raw).strip()
 
-    async def ensure_upstream_initialize_instructions_cached(self, server: MCPServer) -> None:
+    def _initialize_probe_needs_caller_credentials(self, server: MCPServer) -> bool:
+        return (
+            server.requires_per_user_auth
+            or self._references_per_user_env_var(server)
+            or bool(
+                server.auth_type
+                and server.auth_type != MCPAuth.none
+                and server.auth_type != MCPAuth.aws_sigv4
+                and not server.authentication_token
+            )
+        )
+
+    async def _list_tools_as_initialize_caller(
+        self, server: MCPServer, caller: OperationContext, scope_servers: Sequence[MCPServer]
+    ) -> None:
+        auth_header, headers, catalog_auth_header = await prepare_tool_listing_headers(
+            server, caller, scope_servers, None
+        )
+        user_api_key_auth, _, _, _, oauth2_headers, raw_headers, client_ip = caller.legacy_auth()
+        await self.get_tools_page(
+            server,
+            mcp_auth_header=dict(auth_header) if isinstance(auth_header, Mapping) else auth_header,
+            extra_headers=dict(headers) if headers is not None else None,
+            raw_headers=raw_headers,
+            user_api_key_auth=user_api_key_auth,
+            oauth2_headers=oauth2_headers,
+            client_ip=client_ip,
+            catalog_auth_header=(
+                dict(catalog_auth_header) if isinstance(catalog_auth_header, Mapping) else catalog_auth_header
+            ),
+        )
+
+    async def ensure_upstream_initialize_instructions_cached(
+        self,
+        server: MCPServer,
+        *,
+        caller: OperationContext | None = None,
+        scope_servers: Sequence[MCPServer] = (),
+    ) -> None:
         """
         Open one upstream session and cache InitializeResult.instructions if missing.
+
+        A server that only the caller's credentials can reach is listed as `caller`, the way
+        tools/list does, so its instructions reach the first gateway initialize. Without a
+        `caller` it is skipped, matching health_check_server's skip rules.
 
         No-op when:
           - YAML/DB instructions are set on the server record,
           - server is OpenAPI (spec_path),
           - non-empty upstream instructions are already cached,
-          - auth preconditions match health_check_server's skip rules
-            (per-user auth / missing static auth token / static headers that
-            reference a per-user env var),
           - a prior probe attempt for this server is within
             MCP_HEALTH_CHECK_TIMEOUT seconds (the probe is a health-check-shaped
             op and already uses this knob for its inner call timeout; reusing it
@@ -2884,16 +2928,8 @@ class MCPServerManager:
             return
         if self._upstream_initialize_instructions_by_server_id.get(server.server_id):
             return
-        if server.requires_per_user_auth:
-            return
-        if self._references_per_user_env_var(server):
-            return
-        if (
-            server.auth_type
-            and server.auth_type != MCPAuth.none
-            and server.auth_type != MCPAuth.aws_sigv4
-            and not server.authentication_token
-        ):
+        needs_caller_credentials: Final = self._initialize_probe_needs_caller_credentials(server)
+        if needs_caller_credentials and caller is None:
             return
 
         last_probed_at: Final = self._upstream_initialize_instructions_probed_at.get(server.server_id)
@@ -2905,6 +2941,16 @@ class MCPServerManager:
         self._upstream_initialize_instructions_probed_at[server.server_id] = time.monotonic()
 
         try:
+            if needs_caller_credentials and caller is not None:
+                try:
+                    await asyncio.wait_for(
+                        self._list_tools_as_initialize_caller(server, caller, scope_servers),
+                        timeout=MCP_HEALTH_CHECK_TIMEOUT,
+                    )
+                except MCPUpstreamAuthError:
+                    # The upstream refused this caller, not the server, so the next caller probes at once.
+                    self._upstream_initialize_instructions_probed_at.pop(server.server_id, None)
+                return
             resolved_static_headers: Final = await self._resolve_static_headers_with_env_vars(
                 server=server,
                 user_api_key_auth=None,

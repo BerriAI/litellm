@@ -9,6 +9,7 @@ from typing import Final
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
+import httpx2
 import pytest
 from fastapi import HTTPException
 from mcp.types import CallToolResult, ListToolsResult, TextContent
@@ -3273,6 +3274,39 @@ async def test_gateway_initialize_never_serves_a_profile_caller_the_instructions
     served: Final = await _gateway_initialize_instructions("bots")
 
     assert (cached_by_a_default_caller, served) == ("instructions for default_credential", None)
+
+
+class _UpstreamKnowingOneCaller(ProfileUpstream):
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        if request.headers.get("authorization") != "Bearer caller-credential":
+            return httpx2.Response(401)
+        return super().__call__(request)
+
+
+async def _gateway_initialize_instructions_forwarding(authorization: str) -> str | None:
+    from litellm.proxy.mcp_server import server as mcp_server
+
+    caller: Final = caller_granted(None)
+    mcp_server.set_auth_context(caller, raw_headers={"authorization": authorization})
+    async with mcp_server._gateway_initialize_instructions_request_scope(caller, None, None, is_initialize=True):
+        return mcp_server.mcp_gateway_initialize_instructions.get()
+
+
+@pytest.mark.asyncio
+async def test_gateway_initialize_serves_the_instructions_of_a_server_only_the_callers_credential_can_reach(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = _UpstreamKnowingOneCaller()
+    forwards_caller_authorization: Final = plain_server().model_copy(
+        update={"auth_type": MCPAuth.none, "extra_headers": ["authorization"]}
+    )
+    install_profile_manager(monkeypatch, profile_manager(forwards_caller_authorization, upstream))
+
+    to_a_rejected_caller: Final = await _gateway_initialize_instructions_forwarding("Bearer stranger")
+    to_the_next_caller: Final = await _gateway_initialize_instructions_forwarding("Bearer caller-credential")
+
+    assert (to_a_rejected_caller, to_the_next_caller) == (None, "instructions for caller_credential")
+    assert {authorization for _, authorization in upstream.requests} == {"Bearer caller-credential"}
 
 
 def _oauth_scope() -> dict[str, object]:
