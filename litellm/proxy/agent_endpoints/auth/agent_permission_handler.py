@@ -828,18 +828,52 @@ ResolveAgentAccess: TypeAlias = Callable[[UserAPIKeyAuth], Awaitable[AgentAccess
 EffectiveAuthContexts: TypeAlias = Callable[[UserAPIKeyAuth], Awaitable[Sequence[UserAPIKeyAuth]]]
 
 
+async def _team_creations(team_ids: tuple[str, ...], user_id: str | None) -> frozenset[str]:
+    from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+    from litellm.proxy.proxy_server import prisma_client
+
+    if not team_ids or not user_id or prisma_client is None:
+        return frozenset()
+    if not change_requests_enabled() or agent_access_default_deny():
+        return frozenset()
+    # A team's first explicit allowlist would revoke its access to every other agent.
+    # Its deployed creation already records the team and its generation atomically.
+    rows: Final = await prisma_client.writer_db.query_raw(
+        """SELECT r.resource_id
+             FROM "LiteLLM_AgentRevision" r JOIN "LiteLLM_TeamTable" t
+               ON t.team_id = r.team_id AND t.created_at AT TIME ZONE 'UTC' = r.team_created_at
+             LEFT JOIN "LiteLLM_ObjectPermissionTable" p ON t.object_permission_id = p.object_permission_id
+            WHERE r.team_id = ANY($1::text[]) AND r.kind = 'proposal_create' AND r.status = 'deployed'
+              AND NOT t.blocked AND t.members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $2::text))
+              AND COALESCE(cardinality(t.access_group_ids), 0) = 0
+              AND COALESCE(cardinality(p.agents), 0) = 0 AND COALESCE(cardinality(p.agent_access_groups), 0) = 0""",
+        list(team_ids),
+        user_id,
+    )
+    return frozenset(str(row["resource_id"]) for row in rows)
+
+
 async def _granted_agent_ids(
     user_api_key_auth: UserAPIKeyAuth,
     resolve_access: ResolveAgentAccess,
     effective_contexts: EffectiveAuthContexts,
+    *,
+    include_creations: bool = False,
 ) -> frozenset[str]:
     """Union of the explicit grants reachable from the key, its team, or (for a dashboard session)
     the user's real teams and user row. No grant anywhere yields the empty set, unlike the
     open-by-default ``resolve_agent_access`` that guards direct access."""
-    accesses: Final = await asyncio.gather(
-        *(resolve_access(auth_context) for auth_context in await effective_contexts(user_api_key_auth))
+    contexts: Final = await effective_contexts(user_api_key_auth)
+    accesses: Final = await asyncio.gather(*(resolve_access(context) for context in contexts))
+    explicit: Final = frozenset[str]().union(*(_granted_ids(access) for access in accesses))
+    if not include_creations:
+        return explicit
+    open_teams: Final = tuple(
+        ctx.team_id
+        for ctx, access in zip(contexts, accesses, strict=True)
+        if isinstance(access, UnrestrictedAgentAccess) and ctx.team_id and ctx.team_id != UI_TEAM_ID
     )
-    return frozenset[str]().union(*(_granted_ids(access) for access in accesses))
+    return explicit | await _team_creations(open_teams, user_api_key_auth.user_id)
 
 
 async def accessible_agents(
@@ -858,6 +892,7 @@ async def accessible_agents(
         user_api_key_auth,
         AgentRequestHandler.resolve_agent_access if resolve_access is None else resolve_access,
         effective_contexts,
+        include_creations=True,
     )
     allowed: Final = await asyncio.gather(
         *(

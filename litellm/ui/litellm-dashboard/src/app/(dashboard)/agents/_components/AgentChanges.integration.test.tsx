@@ -10,6 +10,11 @@ import type { ChangeDetail, ManagedAgent } from "./changeRequests";
 const session = vi.hoisted(() => ({ userId: "admin", userRole: "Admin", isViewOnly: false, accessToken: "token" }));
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: () => session }));
 
+const control = vi.hoisted(() => ({ selected: "" }));
+vi.mock("@/contexts/ControlPlaneContext", () => ({
+  useControlPlane: () => (control.selected ? control : null),
+}));
+
 const agent: ManagedAgent = {
   agent_name: "Catalog",
   agent_id: "a",
@@ -121,6 +126,7 @@ beforeEach(() => {
 afterEach(() => {
   registerAuthTokenGetter(() => null);
   registerBaseUrlGetter(() => "");
+  control.selected = "";
   vi.unstubAllGlobals();
   requested.mockReset();
   testQueryClient.clear();
@@ -136,6 +142,15 @@ describe("agent change requests", () => {
     await waitFor(() => expect(testQueryClient.isFetching()).toBe(0));
     expect(container).toBeEmptyDOMElement();
     expect(requested).not.toHaveBeenCalled();
+  });
+
+  it("shows a control plane writer their personal queue on a member dataplane", async () => {
+    control.selected = "east";
+    requested.mockImplementationOnce(() => Response.json({ user_id: "member", user_role: "internal_user" }));
+    renderWithProviders(ui);
+    expect(await screen.findByRole("button", { name: "My proposals" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Version history" })).not.toBeInTheDocument();
+    expect(requested).toHaveBeenCalledWith("GET", "/management/v1/users/me", null);
   });
 
   it("distinguishes failure from empty, then follows the cursor without losing the filter", async () => {
