@@ -3436,12 +3436,19 @@ if MCP_AVAILABLE:
             f in payload_fields_set for f in ADMIN_CONFIGURED_OAUTH_URL_FIELDS
         )
 
-        # try to update the mcp server
+        # Only the row locked by the write can establish which changes belong to this actor.
+        audit_before: LiteLLM_MCPServerTable | None = None  # rebind-ok: supplied inside the transaction
+
+        def remember_before(stored: LiteLLM_MCPServerTable | None) -> None:
+            nonlocal audit_before
+            audit_before = stored  # rebind-ok: see declaration
+
         mcp_server_record_updated: Final = await update_mcp_server(
             prisma_client,
             payload,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             fields_set=payload_fields_set,
+            snapshot_before=remember_before if is_audit_logging_enabled() else None,
             stamp_oauth_urls=url_fields_updated or "mcp_info" in payload_fields_set,
         )
 
@@ -3457,7 +3464,7 @@ if MCP_AVAILABLE:
             "updated",
             payload.server_id,
             user_api_key_dict,
-            before=old_server_record,
+            before=audit_before,
             after=mcp_server_record_updated,
             changed_by=litellm_changed_by,
         )
