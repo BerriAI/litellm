@@ -1148,6 +1148,67 @@ def test_plugin_path_holding_a_nul_character_fails_its_guardrail_closed(tmp_path
         assert applied.status_code == 500, (applied.status_code, applied.text)
 
 
+LINKED_PLUGIN: Final = (
+    "import re\nfrom pathlib import Path\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+    "class LinkedDetector(RegexBasedDetector):\n    secret_type = 'Own Token'\n"
+    "    denylist = (re.compile((Path(__file__).parent / 'pattern.txt').read_text().strip()),)\n"
+)
+
+
+@pytest.mark.parametrize("layout", ("data-beside-the-link", "target-without-py-suffix"))
+def test_own_plugin_file_given_as_a_link_loads_from_the_path_it_gives(tmp_path: Path, layout: str) -> None:
+    store: Final = tmp_path / "store"
+    store.mkdir()
+    plugins: Final = tmp_path / "plugins"
+    plugins.mkdir()
+    target: Final = store / ("linked.py" if layout == "data-beside-the-link" else "sha256-0123abcd")
+    target.write_text(LINKED_PLUGIN)
+    (store / "pattern.txt").write_text("unused_[0-9a-f]{20}")
+    (plugins / "pattern.txt").write_text("owntok_[0-9a-f]{20}")
+    (plugins / "linked.py").symlink_to(target)
+    linked: Final = Variant(
+        "hs-linked",
+        {"plugins_used": [{"name": "LinkedDetector", "path": f"file://{plugins}/linked.py"}]},
+        frozenset(TOKENS),
+    )
+    calls: Final = _calls_carrying(linked.guardrail, f"own {OWN_TOKEN}")
+    with tool_rig(tmp_path, _peer, configure=_configure((_guardrail(linked),))) as rig:
+        rig.wire.drain()
+        _assert_redacted(rig, calls, linked.guardrail, {"Own Token": OWN_TOKEN}, exact=True)
+
+
+def test_proxy_without_detect_secrets_installed_starts_and_fails_only_hide_secrets_scans(tmp_path: Path) -> None:
+    package: Final = tmp_path / "site-without-detect-secrets" / "detect_secrets"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(
+        "raise ModuleNotFoundError(\"No module named 'detect_secrets'\", name='detect_secrets')\n"
+    )
+    product_root: Final = Path(os.environ.get("INTEGRATION_PROXY_ROOT") or Path(__file__).resolve().parents[3])
+    without_package: Final = {
+        "PYTHONPATH": os.pathsep.join(
+            (
+                str(package.parent),
+                str(product_root / "litellm" / "enterprise"),
+                str(product_root),
+                os.environ.get("PYTHONPATH", ""),
+            )
+        )
+    }
+    named: Final = Variant("hs-named", None, frozenset(TOKENS))
+    logged: Final = Variant("hs-logged", None, frozenset(TOKENS))
+    configure: Final = _configure((_guardrail(named), _guardrail(logged, default_on=True, mode="logging_only")))
+    closed: Final = _calls_carrying(named.guardrail, f"own {OWN_TOKEN}")
+    served: Final = _default_on_calls(len(closed))
+    with tool_rig(tmp_path, _peer, configure=configure, environment=without_package) as rig:
+        rig.wire.drain()
+        _assert_failed_closed(rig, closed, served)
+        eventually(
+            lambda: _log_lines(rig, f"Guardrail {logged.guardrail}: logging_only scan raised"),
+            lambda lines: len(lines) > 0,
+            seconds=30,
+        )
+
+
 PLAIN_NAME_PLUGINS: Final = {
     "plugins-used": Variant("hs-plain-names", {"plugins_used": ["AWSKeyDetector"]}, frozenset()),
     "plugins-used-and-removed": Variant(

@@ -1413,6 +1413,63 @@ def test_guardrail_whose_plugin_path_holds_a_nul_character_builds_and_fails_its_
         guardrail.redact_text("nothing sensitive here")
 
 
+@pytest.mark.parametrize("with_own_plugin_file", [False, True], ids=["defaults", "own_plugin_file"])
+def test_guardrail_builds_without_detect_secrets_installed_and_fails_its_scan(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, with_own_plugin_file: bool
+) -> None:
+    detect_secrets_config: Final = (
+        {"plugins_used": [{"name": "OwnDetector", "path": _own_plugin_file(tmp_path, "MyDetector", "Mine")}]}
+        if with_own_plugin_file
+        else None
+    )
+    for module in ["detect_secrets", *(name for name in sys.modules if name.startswith("detect_secrets."))]:
+        monkeypatch.setitem(sys.modules, module, None)
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="without-detect-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config=detect_secrets_config,
+    )
+
+    with pytest.raises(ModuleNotFoundError, match="detect_secrets"):
+        guardrail.redact_text("own_12345678")
+
+
+def _linked_plugin_file(tmp_path: Path, layout: str) -> Path:
+    plugin: Final = (
+        "import re\nfrom pathlib import Path\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+        "class LinkedDetector(RegexBasedDetector):\n"
+        "    secret_type = 'Linked'\n"
+        "    denylist = [re.compile((Path(__file__).parent / 'pattern.txt').read_text().strip())]\n"
+    )
+    store: Final = tmp_path / "store"
+    store.mkdir()
+    plugins: Final = tmp_path / "plugins"
+    plugins.mkdir()
+    (plugins / "pattern.txt").write_text("lnk_[0-9]{8}")
+    target: Final = store / ("linked_plugins.py" if layout == "data_beside_the_link" else "sha256-0123abcd")
+    target.write_text(plugin)
+    (store / "pattern.txt").write_text("unused_[0-9]{8}")
+    link: Final = plugins / "linked_plugins.py"
+    link.symlink_to(target)
+    return link
+
+
+@pytest.mark.parametrize("layout", ["data_beside_the_link", "target_without_py_suffix"])
+def test_guardrail_imports_a_linked_plugin_file_from_the_path_it_gives(tmp_path: Path, layout: str) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="linked-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [{"name": "LinkedDetector", "path": f"file://{_linked_plugin_file(tmp_path, layout)}"}]
+        },
+    )
+
+    assert guardrail.redact_text("lnk_12345678") == "[REDACTED]"
+
+
 def test_guardrail_scans_as_in_a_fresh_worker_after_one_listing_its_plugin_files_in_reverse_order(
     tmp_path: Path,
 ) -> None:
