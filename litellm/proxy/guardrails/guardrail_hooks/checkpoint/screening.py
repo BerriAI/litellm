@@ -40,8 +40,8 @@ class Verdict(BaseModel):
     action: Literal["allow", "monitor", "block", "mitigate"]
     screening_id: str | None = None
     breakdown: tuple[Mapping[str, JsonValue], ...] | None = None
-    request: Mapping[str, JsonValue] | None = None
-    response: Mapping[str, JsonValue] | None = None
+    llm_request: Mapping[str, JsonValue] | None = None
+    llm_response: Mapping[str, JsonValue] | None = None
 
 
 def screening_request(
@@ -58,11 +58,11 @@ def screening_request(
 ) -> Mapping[str, object]:
     optional: Final = {
         "project_id": project_id,
-        "response": response,
+        "llm_response": response,
         "headers": forwarded_headers(client_headers(data), extra_headers),
         "metadata": {**labels, **caller_metadata(data, metadata, guardrail_name)},
     }
-    return {"api": api, "gateway": _GATEWAY, "request": request} | {k: v for k, v in optional.items() if v}
+    return {"api": api, "gateway": _GATEWAY, "llm_request": request} | {k: v for k, v in optional.items() if v}
 
 
 def client_headers(data: Mapping[str, object]) -> Mapping[str, str]:
