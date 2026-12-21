@@ -630,7 +630,7 @@ _MODEL_BLOCKED_REFUSED: Final[tuple[int, JsonValue]] = (
             "message": "litellm.PermissionDeniedError: Model is blocked",
             "type": "permission_error",
             "param": None,
-            "code": "403",
+            "code": "model_blocked",
         }
     },
 )
