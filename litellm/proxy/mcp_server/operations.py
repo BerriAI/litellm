@@ -162,6 +162,7 @@ from litellm.proxy.mcp_server.result_conversion import (
     url_elicitation_as_error_result,
 )
 from litellm.proxy.mcp_server.stdio_gate import is_mcp_stdio_blocked
+from litellm.proxy.mcp_server.tool_catalog_guard import record_mcp_guardrail_evaluations
 from litellm.proxy.mcp_server.tool_registry import (
     global_mcp_tool_registry,
 )
@@ -2964,10 +2965,14 @@ async def _run_post_mcp_call_guardrails(
             if litellm_logging_obj is not None
             else {**request_data, MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails)}
         )
-        return await proxy_logging_obj.post_mcp_call_hook(
-            response=result,
-            request_data=request_data_for_hook,
-            user_api_key_dict=post_auth,
+        return await _recording_guardrail_evaluations(
+            proxy_logging_obj.post_mcp_call_hook(
+                response=result,
+                request_data=request_data_for_hook,
+                user_api_key_dict=post_auth,
+            ),
+            request_data_for_hook,
+            litellm_logging_obj,
         )
     from litellm.proxy.litellm_pre_call_utils import add_guardrails_from_auth_metadata
 
@@ -3036,11 +3041,26 @@ async def _run_post_mcp_call_guardrails(
         },
         MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails),
     }
-    return await proxy_logging_obj.post_mcp_call_hook(
-        response=result,
-        request_data=guardrail_request_data,
-        user_api_key_dict=post_auth,
+    return await _recording_guardrail_evaluations(
+        proxy_logging_obj.post_mcp_call_hook(
+            response=result,
+            request_data=guardrail_request_data,
+            user_api_key_dict=post_auth,
+        ),
+        guardrail_request_data,
+        litellm_logging_obj,
     )
+
+
+async def _recording_guardrail_evaluations(
+    hook: Awaitable[CallToolResult],
+    request_data: dict[str, object],  # mutable-ok: the hook's own request dict, which guardrails record into
+    litellm_logging_obj: LiteLLMLoggingObj | None,
+) -> CallToolResult:
+    try:
+        return await hook
+    finally:
+        record_mcp_guardrail_evaluations(request_data, litellm_logging_obj)
 
 
 def _guardrails_from_metadata(metadata: Mapping[str, object] | None) -> tuple[object, ...]:

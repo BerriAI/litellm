@@ -15,13 +15,23 @@ the bridge (which native guardrails depend on), including on the block path.
 
 import asyncio
 import datetime
-from typing import Any
+from typing import Any, Literal
 from unittest import mock
 
 import pytest
+from mcp.types import CallToolResult, TextContent
 
+import litellm
+from litellm.caching.caching import DualCache
 from litellm.exceptions import GuardrailRaisedException
+from litellm.integrations.custom_guardrail import CustomGuardrail, log_guardrail_information
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.mcp_server import mcp_server_manager as MOD
+from litellm.proxy.mcp_server import operations
+from litellm.proxy.utils import ProxyLogging
+from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.utils import GenericGuardrailAPIInputs
 
 
 class _FakeLoggingObj:
@@ -310,3 +320,84 @@ async def test_call_tool_threads_logging_obj_into_both_hooks():
         )
 
     assert seen == {"pre_call": logging_obj, "during_call": logging_obj}
+
+
+POST_GUARDRAIL = "post-mcp-guardrail"
+
+
+class _ToolResultGuardrail(CustomGuardrail):
+    def __init__(self, *, blocks: bool) -> None:
+        super().__init__(guardrail_name=POST_GUARDRAIL, event_hook=GuardrailEventHooks.post_mcp_call, default_on=False)
+        self.blocks = blocks
+
+    @log_guardrail_information
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if self.blocks:
+            raise GuardrailRaisedException(guardrail_name=POST_GUARDRAIL, message="tool result blocked")
+        return inputs
+
+
+def _tool_call_logger() -> Logging:
+    logging_obj = Logging(
+        model="MCP: tickets-get_ticket",
+        messages=[{"role": "user", "content": "tool call"}],
+        stream=False,
+        call_type="call_mcp_tool",
+        start_time=datetime.datetime(2026, 7, 14),
+        litellm_call_id="post-mcp-call",
+        function_id="post-mcp-call-fn",
+    )
+    logging_obj.update_environment_variables(litellm_params={"metadata": {}}, optional_params={})
+    return logging_obj
+
+
+def _logged_runs(logging_obj: Logging) -> list[tuple[str, str, str]]:
+    metadata = logging_obj.model_call_details["litellm_params"]["metadata"]
+    return [
+        (entry["guardrail_name"], entry["guardrail_mode"], entry["guardrail_status"])
+        for entry in metadata.get("standard_logging_guardrail_information", [])
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("blocks", "status"), [(False, "success"), (True, "guardrail_intervened")], ids=["passes", "blocks"])
+@pytest.mark.parametrize("selected_by", ["key", "server"])
+async def test_post_mcp_call_evaluation_is_recorded_on_the_tool_call_logger(
+    monkeypatch: pytest.MonkeyPatch, blocks: bool, status: str, selected_by: str
+) -> None:
+    """``post_mcp_call`` guardrails also run against a request dict the tool call is not
+    logged from, so their record has to be bridged onto the tool call's logger like the
+    pre and during records, on the block path too. A guardrail the key selects runs on
+    the merged-auth request dict, and one the server lists runs on the logger's own
+    ``model_call_details``."""
+    monkeypatch.setattr(litellm, "callbacks", [_ToolResultGuardrail(blocks=blocks)])
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    ProxyLogging._callback_capabilities_cache.clear()
+    logging_obj = _tool_call_logger()
+    caller = UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-1", metadata={"guardrails": [POST_GUARDRAIL]})
+    run = operations._run_post_mcp_call_guardrails(
+        result=CallToolResult(content=[TextContent(type="text", text="tool output")]),
+        litellm_logging_obj=logging_obj,
+        original_auth=caller,
+        guardrail_auth=caller.model_copy() if selected_by == "key" else None,
+        request_data={},
+        server_guardrails=(POST_GUARDRAIL,) if selected_by == "server" else (),
+    )
+
+    try:
+        if blocks:
+            with pytest.raises(GuardrailRaisedException):
+                await run
+        else:
+            await run
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert _logged_runs(logging_obj) == [(POST_GUARDRAIL, "post_mcp_call", status)]
