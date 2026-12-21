@@ -80,7 +80,7 @@ describe("SearchTools edit payload", () => {
     vi.mocked(roles.isAdminRole).mockReturnValue(true);
   });
 
-  it("submits the bound fields only and never forwards api_base, timeout or max_retries", async () => {
+  it("keeps the stored api_base, timeout and max_retries the edit form does not show", async () => {
     const user = userEvent.setup();
     renderPage();
     await openEditModal(user);
@@ -96,13 +96,13 @@ describe("SearchTools edit payload", () => {
       litellm_params: {
         search_provider: "perplexity",
         api_key: "sk-test-key",
+        api_base: "https://api.example.com",
+        timeout: 30,
+        max_retries: 2,
         input_cost_per_query: 0.05,
       },
       search_tool_info: { description: "Test description" },
     });
-    expect(JSON.stringify(payload)).toBe(
-      '{"search_tool_name":"Perplexity Search","litellm_params":{"search_provider":"perplexity","api_key":"sk-test-key","input_cost_per_query":0.05},"search_tool_info":{"description":"Test description"}}',
-    );
   });
 
   it("shows the stored cost per query in the edit form and sends the new value typed into it", async () => {
@@ -144,7 +144,7 @@ describe("SearchTools edit payload", () => {
 
     await waitFor(() => expect(networking.updateSearchTool).toHaveBeenCalledTimes(1));
     expect(JSON.stringify(vi.mocked(networking.updateSearchTool).mock.calls[0][2])).toBe(
-      '{"search_tool_name":"Perplexity Search","litellm_params":{"search_provider":"perplexity","api_key":"sk-test-key","input_cost_per_query":null},"search_tool_info":{"description":"Test description"}}',
+      '{"search_tool_name":"Perplexity Search","litellm_params":{"search_provider":"perplexity","api_key":"sk-test-key","api_base":"https://api.example.com","timeout":30,"max_retries":2,"input_cost_per_query":null},"search_tool_info":{"description":"Test description"}}',
     );
   });
 
@@ -190,6 +190,9 @@ describe("SearchTools edit payload", () => {
       litellm_params: {
         search_provider: "perplexity",
         api_key: "sk-test-key",
+        api_base: "https://api.example.com",
+        timeout: 30,
+        max_retries: 2,
         input_cost_per_query: 0.05,
       },
       search_tool_info: undefined,

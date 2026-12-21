@@ -20,8 +20,8 @@ use crate::{
     arithmetic::{OutputCapFacts, output_cap},
     batch::{self, BatchFacts},
     builder::{AuthMetadata, BuildError, Lookups, Request, RequestFacts},
-    descriptor::{Descriptor, PROJECT_ITPM, PROJECT_OTPM, PTU_TEAM},
-    engine::{Ctx, Engine, Now, Op, Policy, Settlement, SlotAcquisition, Unverifiable},
+    descriptor::{Descriptor, ITPM_KEYS, OTPM_KEYS, PTU_TEAM},
+    engine::{Ctx, Engine, Now, Op, Policy, ReservedIo, Settlement, SlotAcquisition, Unverifiable},
     enqueued::{EnqueuedOutcome, EnqueuedTokens, process_monotonic},
     hosted::Reservation,
     ptu::{Ceiling, Usage, settlement_tokens},
@@ -33,7 +33,7 @@ use crate::{
 
 pub const NAME: &str = "parallel_request_limiter_v3";
 
-const PER_MODEL_KEYS: [&str; 7] = [
+const PER_MODEL_KEYS: [&str; 11] = [
     "model_per_key",
     "model_per_team",
     "model_per_end_user",
@@ -41,6 +41,10 @@ const PER_MODEL_KEYS: [&str; 7] = [
     "model_per_project",
     "model_per_project_itpm",
     "model_per_project_otpm",
+    "model_per_key_itpm",
+    "model_per_key_otpm",
+    "model_per_team_itpm",
+    "model_per_team_otpm",
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +92,8 @@ pub struct PreCallFacts {
     pub counts_unpriced_media: bool,
     #[serde(default)]
     pub reuses_request_slot: bool,
+    #[serde(default)]
+    pub nested_tool_call: bool,
     #[serde(default)]
     pub prior_response: Option<PriorResponse>,
     #[serde(default)]
@@ -300,6 +306,22 @@ pub struct PostCallFailureInputs {
     pub token_rate_limit_type: Value,
 }
 
+/// The smallest token limit a reservation's output floor is sized against: every token window but
+/// the input and output ones, with the team PTU share read as the raw output it allows.
+pub(crate) fn min_tpm_limit(descriptors: &[Descriptor], ceiling: Option<&Ceiling>) -> Option<i64> {
+    descriptors
+        .iter()
+        .filter(|descriptor| !descriptor.is_io())
+        .filter_map(|descriptor| {
+            let limit = descriptor.limits().tokens_per_unit?;
+            Some(match ceiling {
+                Some(ceiling) if descriptor.key == PTU_TEAM => ceiling.raw_output_token_limit(),
+                _ => limit,
+            })
+        })
+        .min()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Plan {
     pub reserves: bool,
@@ -337,7 +359,7 @@ fn non_empty(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-fn failed(hook: Hook, what: &str, error: impl std::fmt::Display) -> CallbackError {
+fn decode_error(hook: Hook, what: &str, error: impl std::fmt::Display) -> CallbackError {
     CallbackError::Failed(format!("the {hook:?} {what} do not decode: {error}"))
 }
 
@@ -348,7 +370,7 @@ fn record_members<T: Serialize>(record: Option<T>) -> Result<Map<String, Value>,
             .map(|(name, member)| (name, crate::python::scalar_member(member)))
             .collect()),
         Ok(_) => Ok(Map::new()),
-        Err(error) => Err(failed(Hook::PreCall, "key records", error)),
+        Err(error) => Err(decode_error(Hook::PreCall, "key records", error)),
     }
 }
 
@@ -357,7 +379,7 @@ fn scalar_value(scalar: Option<&Scalar>) -> Result<Value, CallbackError> {
         .map(serde_json::to_value)
         .transpose()
         .map(|value| value.map_or(Value::Null, crate::python::scalar_member))
-        .map_err(|error| failed(Hook::PreCall, "key records", error))
+        .map_err(|error| decode_error(Hook::PreCall, "key records", error))
 }
 
 pub(crate) fn agent_policy(
@@ -410,7 +432,7 @@ pub(crate) fn customer_scopes(
     )
 }
 
-fn raised(error_type: Option<String>, error_text: Option<String>) -> Option<(String, String)> {
+fn error_pair(error_type: Option<String>, error_text: Option<String>) -> Option<(String, String)> {
     error_type.map(|error_type| (error_type, error_text.unwrap_or_default()))
 }
 
@@ -428,12 +450,12 @@ pub(crate) fn request_facts(
             .map(Value::String)
             .collect(),
         resolved_agent_id: scalar_value(request.resolved_agent_id.as_ref())?,
-        resolved_agent_error: raised(
+        resolved_agent_error: error_pair(
             request.resolved_agent_id_error_type,
             request.resolved_agent_id_error_text,
         ),
         session_id: request.session_id,
-        session_error: raised(request.session_id_error_type, request.session_id_error_text),
+        session_error: error_pair(request.session_id_error_type, request.session_id_error_text),
     })
 }
 
@@ -460,7 +482,7 @@ pub fn prior_response(input: &HookInput) -> Result<Option<PriorResponse>, Callba
     }
     serde_json::from_value(Value::Object(statuses))
         .map(Some)
-        .map_err(|error| failed(input.hook, "rate limit statuses", error))
+        .map_err(|error| decode_error(input.hook, "rate limit statuses", error))
 }
 
 fn cap_decision(input: &HookInput, call: &CallFacts) -> Result<CapDecision, CallbackError> {
@@ -491,18 +513,18 @@ fn cap_decision(input: &HookInput, call: &CallFacts) -> Result<CapDecision, Call
     })
 }
 
-fn scopes_keyed(descriptors: &[Descriptor], key: &str) -> BTreeSet<(String, String)> {
+fn scopes_keyed(descriptors: &[Descriptor], keys: &[&str]) -> BTreeSet<(String, String)> {
     descriptors
         .iter()
-        .filter(|descriptor| descriptor.key == key)
+        .filter(|descriptor| keys.contains(&descriptor.key.as_str()))
         .map(|descriptor| (descriptor.key.clone(), descriptor.value.clone()))
         .collect()
 }
 
-fn windows_keyed(windows: &[WindowIdentity], key: &str) -> Vec<WindowIdentity> {
+fn windows_keyed(windows: &[WindowIdentity], keys: &[&str]) -> Vec<WindowIdentity> {
     windows
         .iter()
-        .filter(|identity| identity.counter.scope.descriptor == key)
+        .filter(|identity| keys.contains(&identity.counter.scope.descriptor.as_str()))
         .cloned()
         .collect()
 }
@@ -528,7 +550,7 @@ pub struct ParallelRequestLimiter {
     cap: CapSettings,
 }
 
-fn truthy(value: &Option<String>) -> Option<&str> {
+fn non_empty_str(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|value| !value.is_empty())
 }
 
@@ -536,7 +558,7 @@ pub fn manifest() -> Manifest {
     Manifest {
         selection: Selection {
             activation: Activation::Required,
-            ..Selection::named(NAME)
+            ..Selection::with_name(NAME)
         },
         subscriptions: vec![
             Subscription {
@@ -579,7 +601,7 @@ impl ParallelRequestLimiter {
     }
 
     pub fn with_monotonic(engine: Engine, monotonic: Now) -> Self {
-        let enqueued = EnqueuedTokens::new(Arc::clone(engine.store()), monotonic);
+        let enqueued = EnqueuedTokens::new(Arc::clone(engine.store()), engine.clock(), monotonic);
         Self {
             manifest: manifest(),
             engine,
@@ -640,6 +662,29 @@ impl ParallelRequestLimiter {
         if facts.phase == Phase::FirstPass || !state.stash().first_pass_admitted {
             return Ok(None);
         }
+        if !facts.nested_tool_call {
+            return self.reserve(state, facts, ctx).await;
+        }
+        let held = LimiterState::default();
+        held.stash().owned = true;
+        let reserved = self.reserve(&held, facts, ctx).await;
+        self.give_back_tool_call_reservation(
+            state,
+            facts,
+            &held,
+            matches!(reserved, Ok(Some(_))),
+            ctx,
+        )
+        .await;
+        reserved
+    }
+
+    async fn reserve(
+        &self,
+        state: &LimiterState,
+        facts: &PreCallFacts,
+        ctx: Ctx<'_>,
+    ) -> Result<Option<Abort>, Unverifiable> {
         if let Some(abort) = self.reserve_tokens(state, facts, ctx).await? {
             return Ok(Some(abort));
         }
@@ -647,10 +692,25 @@ impl ParallelRequestLimiter {
             .await
     }
 
+    pub(crate) async fn give_back_tool_call_reservation(
+        &self,
+        state: &LimiterState,
+        facts: &PreCallFacts,
+        held: &LimiterState,
+        refused: bool,
+        ctx: Ctx<'_>,
+    ) {
+        self.settle_failure(held, FailureFacts::default(), None)
+            .await;
+        if refused {
+            self.release_unless_reused(state, facts, ctx).await;
+        }
+    }
+
     fn reserves_tokens(&self, facts: &PreCallFacts) -> bool {
         self.engine.settings().tpm_reservation_enabled
             && facts.descriptors.iter().any(|descriptor| {
-                !descriptor.is_project_io() && descriptor.limits().tokens_per_unit.is_some()
+                !descriptor.is_io() && descriptor.limits().tokens_per_unit.is_some()
             })
     }
 
@@ -675,7 +735,9 @@ impl ParallelRequestLimiter {
             stash.owned = true;
             stash.first_pass_admitted = false;
             stash.ptu_ceiling = facts.ptu_ceiling.clone();
-            stash.rate_limit_response = facts.prior_response.clone().map(Response::from);
+            if !facts.nested_tool_call {
+                stash.rate_limit_response = facts.prior_response.clone().map(Response::from);
+            }
             if let Some(call_id) = &facts.call_id {
                 stash.owner_call_id = Some(call_id.clone());
             }
@@ -716,7 +778,7 @@ impl ParallelRequestLimiter {
         } else {
             descriptors
                 .iter()
-                .filter(|descriptor| !descriptor.is_project_io())
+                .filter(|descriptor| !descriptor.is_io())
                 .cloned()
                 .collect()
         };
@@ -737,7 +799,7 @@ impl ParallelRequestLimiter {
         {
             let mut stash = state.stash();
             stash.first_pass_admitted = true;
-            if !reuse {
+            if !reuse && !facts.nested_tool_call {
                 stash.rate_limit_response = Some(response);
             }
             if let Some(slot_id) = slot_id {
@@ -757,11 +819,13 @@ impl ParallelRequestLimiter {
         if self.reserves_tokens(facts) {
             let estimated = self.reservation_amount(facts);
             let needed = match (&facts.ptu_ceiling, facts.ptu_exact) {
-                (Some(ceiling), Some((input, output))) => Some(ceiling.needed(input, output)),
+                (Some(ceiling), Some((input, output))) => {
+                    Some(ceiling.needed_tokens(input, output))
+                }
                 _ => None,
             };
             let ptu_estimated = match (&facts.ptu_ceiling, facts.ptu_estimate, needed) {
-                (Some(_), _, Some(needed)) => crate::ptu::saturated(needed),
+                (Some(_), _, Some(needed)) => crate::ptu::saturate_to_i64(needed),
                 (Some(ceiling), Some(estimate), None) => {
                     ceiling.estimate(estimate.input_tokens, estimate.output_tokens)
                 }
@@ -790,13 +854,13 @@ impl ParallelRequestLimiter {
             stash.reserved_tokens = estimated;
             stash.reservation_counts_unpriced_media = facts.counts_unpriced_media;
             stash.ptu_reserved_tokens = ptu_estimated;
-            stash.ptu_windows = windows_keyed(tpm_response.windows(), PTU_TEAM);
+            stash.ptu_windows = windows_keyed(tpm_response.windows(), &[PTU_TEAM]);
             stash.reserved_windows = tpm_response.windows().to_vec();
             stash.reserved_model = facts.reserved_model.clone();
             stash.reserved_scopes = descriptors
                 .iter()
                 .filter(|descriptor| {
-                    !descriptor.is_project_io() && descriptor.limits().tokens_per_unit.is_some()
+                    !descriptor.is_io() && descriptor.limits().tokens_per_unit.is_some()
                 })
                 .map(|descriptor| (descriptor.key.clone(), descriptor.value.clone()))
                 .collect();
@@ -902,7 +966,7 @@ impl ParallelRequestLimiter {
         let descriptors: Vec<Descriptor> = facts
             .descriptors
             .iter()
-            .filter(|descriptor| descriptor.is_project_io())
+            .filter(|descriptor| descriptor.is_io())
             .cloned()
             .collect();
         if descriptors.is_empty() {
@@ -915,7 +979,11 @@ impl ParallelRequestLimiter {
         } else {
             estimate.output_tokens.max(1)
         };
-        let (response, itpm_reserved, otpm_reserved) = self
+        let ReservedIo {
+            response,
+            input_tokens: itpm_reserved,
+            output_tokens: otpm_reserved,
+        } = self
             .engine
             .reserve_io_tokens(&descriptors, input_tokens, output_tokens, ctx)
             .await?;
@@ -951,15 +1019,15 @@ impl ParallelRequestLimiter {
         if itpm_reserved > 0 {
             stash.itpm = IoReservation {
                 tokens: itpm_reserved,
-                scopes: scopes_keyed(&descriptors, PROJECT_ITPM),
-                windows: windows_keyed(response.windows(), PROJECT_ITPM),
+                scopes: scopes_keyed(&descriptors, &ITPM_KEYS),
+                windows: windows_keyed(response.windows(), &ITPM_KEYS),
             };
         }
         if otpm_reserved > 0 {
             stash.otpm = IoReservation {
                 tokens: otpm_reserved,
-                scopes: scopes_keyed(&descriptors, PROJECT_OTPM),
-                windows: windows_keyed(response.windows(), PROJECT_OTPM),
+                scopes: scopes_keyed(&descriptors, &OTPM_KEYS),
+                windows: windows_keyed(response.windows(), &OTPM_KEYS),
             };
         }
         match stash.rate_limit_response.as_mut() {
@@ -1089,15 +1157,15 @@ impl ParallelRequestLimiter {
         self.refund_batch_reservations(state, ctx).await;
         let settlements = {
             let mut stash = state.stash();
-            let (reserved, itpm, otpm) = Self::open_reservations(&stash);
-            if reserved <= 0 && itpm <= 0 && otpm <= 0 {
+            let open = Self::open_reservations(&stash);
+            if !open.any() {
                 return;
             }
             let settlements = self.failure_settlements(
                 &stash,
                 (facts.tpm_actual, facts.cached_tokens_left_out),
                 facts.partial_usage.as_ref(),
-                (reserved, itpm, otpm),
+                open,
             );
             stash.mark_reservation_released();
             settlements
@@ -1123,26 +1191,25 @@ impl ParallelRequestLimiter {
     }
 
     /// Frees a closed WebSocket's slot and settles its admission reservation by how it closed.
-    /// A socket refused at open, or whose relay failed, relayed nothing and gives back everything.
-    /// One whose turns all finished gives back its token windows but keeps the team PTU estimate,
-    /// since its turns never charge the PTU share. A turn cut before its terminal event charged
-    /// nothing, so its socket keeps every reservation until the windows end. A socket that logs
-    /// as one row under its own call id is settled by that row.
+    /// A socket refused at open, or whose relay failed, relayed nothing, and one whose turns all
+    /// finished already charged each turn's own usage, so each gives back its whole reservation,
+    /// team PTU estimate included. A turn cut before its terminal event charged nothing, so its
+    /// socket keeps every reservation until the windows end. A socket that logs as one row under
+    /// its own call id is settled by that row.
     pub async fn close_socket(&self, state: &LimiterState, close: SocketClose) {
         if close == SocketClose::TurnUnfinished {
             state.stash().mark_reservation_released();
         }
         self.release_on_disconnect(state).await;
         match close {
-            SocketClose::RefusedAtOpen | SocketClose::RelayFailed => {
-                self.refund_socket_reservation(state, true).await;
+            SocketClose::RefusedAtOpen | SocketClose::RelayFailed | SocketClose::TurnsFinished => {
+                self.refund_socket_reservation(state).await;
             }
-            SocketClose::TurnsFinished => self.refund_socket_reservation(state, false).await,
             SocketClose::TurnUnfinished | SocketClose::SettledByItsLog => {}
         }
     }
 
-    async fn refund_socket_reservation(&self, state: &LimiterState, refunds_ptu: bool) {
+    async fn refund_socket_reservation(&self, state: &LimiterState) {
         if !state.stash().owned {
             return;
         }
@@ -1153,10 +1220,15 @@ impl ParallelRequestLimiter {
         self.refund_batch_reservations(state, ctx).await;
         let settlements = {
             let mut stash = state.stash();
-            let (reserved, itpm, otpm) = Self::open_reservations(&stash);
-            if reserved <= 0 && itpm <= 0 && otpm <= 0 {
+            let open = Self::open_reservations(&stash);
+            if !open.any() {
                 return;
             }
+            let OpenReservations {
+                reserved,
+                itpm,
+                otpm,
+            } = open;
             let targets: Vec<(String, String)> = stash
                 .reserved_scopes
                 .iter()
@@ -1174,7 +1246,7 @@ impl ParallelRequestLimiter {
             } else {
                 Vec::new()
             };
-            let ptu = if refunds_ptu && reserved > 0 {
+            let ptu = if reserved > 0 {
                 self.ptu_failure_ops(&stash, 0, None, stash.ptu_reserved_tokens)
             } else {
                 Vec::new()
@@ -1193,7 +1265,7 @@ impl ParallelRequestLimiter {
         }
     }
 
-    fn open_reservations(stash: &Stash) -> (i64, i64, i64) {
+    fn open_reservations(stash: &Stash) -> OpenReservations {
         let reserved = if stash.reservation_released {
             0
         } else {
@@ -1204,7 +1276,11 @@ impl ParallelRequestLimiter {
         } else {
             (stash.itpm.tokens, stash.otpm.tokens)
         };
-        (reserved, itpm, otpm)
+        OpenReservations {
+            reserved,
+            itpm,
+            otpm,
+        }
     }
 
     fn tpm_settlement_targets(stash: &Stash) -> (Scopes, Scopes) {
@@ -1221,7 +1297,11 @@ impl ParallelRequestLimiter {
         stash: &Stash,
         (tpm_actual, cached_tokens_left_out): (i64, i64),
         partial_usage: Option<&Usage>,
-        (reserved, itpm, otpm): (i64, i64, i64),
+        OpenReservations {
+            reserved,
+            itpm,
+            otpm,
+        }: OpenReservations,
     ) -> Vec<Settlement> {
         let combined = if reserved > 0 {
             let (with_cached, targets) = Self::tpm_settlement_targets(stash);
@@ -1364,7 +1444,7 @@ impl ParallelRequestLimiter {
                 facts.partial_usage.as_ref(),
                 open,
             );
-            if open.0 > 0 || open.1 > 0 || open.2 > 0 {
+            if open.any() {
                 stash.mark_reservation_released();
             }
             settlements
@@ -1558,7 +1638,7 @@ impl ParallelRequestLimiter {
                 self.settle_failure(state, call.failure_facts(kind), request)
                     .await;
             }
-            _ if !turn || call.recovered(kind).0 <= 0 => {}
+            _ if !turn || call.post_call_failure_facts(kind).tpm_actual <= 0 => {}
             Some(connection) => {
                 let facts = call.success_facts(resolved, kind, true);
                 self.settle_turn(connection, facts, request).await;
@@ -1784,7 +1864,7 @@ impl ParallelRequestLimiter {
             ));
             return operations;
         }
-        let team = truthy(&facts.targets.user_api_key_team_id);
+        let team = non_empty_str(&facts.targets.user_api_key_team_id);
         let ptu = match (&stash.ptu_ceiling, team, reconcile) {
             (Some(ceiling), Some(team), Some(_)) => Some((
                 format!("{team}:{}", ceiling.model_group),
@@ -1840,7 +1920,8 @@ impl ParallelRequestLimiter {
         match input.hook {
             Hook::PreCall => {
                 let inputs: PreCallInputs = port_inputs(input.hook, inputs)?;
-                let facts = match self.pre_call_facts(state, input, inputs)? {
+                let held = LimiterState::default();
+                let facts = match self.pre_call_facts(state, &held, input, inputs)? {
                     Ok(Some(facts)) => facts,
                     Ok(None) => return Ok(None),
                     Err(raised) => {
@@ -1871,7 +1952,7 @@ impl ParallelRequestLimiter {
                         .and_then(|limits| limits.estimated_output_tokens.as_ref()),
                 };
                 Ok(
-                    Box::pin(self.pre_call_hosted(state, facts, ctx, reservation))
+                    Box::pin(self.pre_call_hosted(state, &held, facts, ctx, reservation))
                         .await?
                         .map(Verdict::Abort),
                 )
@@ -1907,6 +1988,7 @@ impl ParallelRequestLimiter {
     fn pre_call_facts(
         &self,
         state: &LimiterState,
+        held: &LimiterState,
         input: &HookInput,
         inputs: PreCallInputs,
     ) -> Result<Result<Option<PreCallFacts>, Abort>, CallbackError> {
@@ -1914,9 +1996,8 @@ impl ParallelRequestLimiter {
         let call_id = inputs.call_id.clone();
         let requested_model = non_empty(&call.target.model);
         let cap = cap_decision(input, &call)?;
-        let reuses_request_slot = call.kind.call_type == MCP_TOOL_CALL_TYPE
-            && inputs.nested
-            && state.stash().parallel_slot.is_some();
+        let nested_tool_call = call.kind.call_type == MCP_TOOL_CALL_TYPE && inputs.nested;
+        let reuses_request_slot = nested_tool_call && state.stash().parallel_slot.is_some();
         let base = PreCallFacts {
             identity: inputs.identity.clone(),
             call_id,
@@ -1988,7 +2069,7 @@ impl ParallelRequestLimiter {
                             Some((exception, raised)) => {
                                 Ok(Err(refusal::python_error(exception, raised)))
                             }
-                            None => Err(failed(input.hook, "descriptors", message)),
+                            None => Err(decode_error(input.hook, "descriptors", message)),
                         };
                     }
                 };
@@ -2001,13 +2082,18 @@ impl ParallelRequestLimiter {
                     requested_model,
                     ptu_ceiling: built.ptu_ceiling.or(inputs.held_ptu_ceiling),
                     reuses_request_slot,
+                    nested_tool_call,
                     ..base
                 },
                 built.cached_counting_scopes,
             )
         };
         {
-            let mut stash = state.stash();
+            let mut stash = if facts.nested_tool_call {
+                held.stash()
+            } else {
+                state.stash()
+            };
             stash.cap = cap;
             stash.cached_counting_scopes = cached_counting_scopes;
             stash.pre_call = Some(facts.clone());
@@ -2021,26 +2107,16 @@ impl ParallelRequestLimiter {
         let (descriptors, ceiling) = stash.pre_call.as_ref().map_or((&empty, None), |facts| {
             (&facts.descriptors, facts.ptu_ceiling.as_ref())
         });
-        let tpm_limits: Vec<i64> = descriptors
-            .iter()
-            .filter(|descriptor| !descriptor.is_project_io())
-            .filter_map(|descriptor| {
-                let limit = descriptor.limits().tokens_per_unit?;
-                Some(match ceiling {
-                    Some(ceiling) if descriptor.key == PTU_TEAM => ceiling.raw_output_token_limit(),
-                    _ => limit,
-                })
-            })
-            .collect();
+        let min_tpm_limit = min_tpm_limit(descriptors, ceiling);
         Plan {
-            reserves: !tpm_limits.is_empty() && self.engine.settings().tpm_reservation_enabled,
-            min_tpm_limit: tpm_limits.iter().min().copied(),
+            reserves: min_tpm_limit.is_some() && self.engine.settings().tpm_reservation_enabled,
+            min_tpm_limit,
             min_otpm_limit: descriptors
                 .iter()
-                .filter(|descriptor| descriptor.key == PROJECT_OTPM)
+                .filter(|descriptor| descriptor.is_otpm())
                 .filter_map(|descriptor| descriptor.limits().tokens_per_unit)
                 .min(),
-            has_io: descriptors.iter().any(Descriptor::is_project_io),
+            has_io: descriptors.iter().any(Descriptor::is_io),
             ptu: ceiling.is_some(),
         }
     }
@@ -2163,7 +2239,7 @@ pub(crate) fn python_int_error(message: &str) -> Option<(&'static str, &str)> {
 }
 
 fn port_inputs<T: DeserializeOwned>(hook: Hook, inputs: Value) -> Result<T, CallbackError> {
-    serde_json::from_value(inputs).map_err(|error| failed(hook, "port inputs", error))
+    serde_json::from_value(inputs).map_err(|error| decode_error(hook, "port inputs", error))
 }
 
 fn token_count(count: Option<&Scalar>) -> i64 {
@@ -2231,14 +2307,14 @@ fn collect_targets(
     model_groups: &[String],
     tags: &BTreeSet<String>,
 ) -> Vec<(String, String)> {
-    let key = truthy(&facts.user_api_key_hash);
-    let user = truthy(&facts.user_api_key_user_id);
-    let team = truthy(&facts.user_api_key_team_id);
-    let organization = truthy(&facts.user_api_key_org_id);
-    let project = truthy(&facts.user_api_key_project_id);
-    let end_user = truthy(&facts.end_user_id);
-    let agent = truthy(&facts.agent_id);
-    let session = truthy(&facts.session_id);
+    let key = non_empty_str(&facts.user_api_key_hash);
+    let user = non_empty_str(&facts.user_api_key_user_id);
+    let team = non_empty_str(&facts.user_api_key_team_id);
+    let organization = non_empty_str(&facts.user_api_key_org_id);
+    let project = non_empty_str(&facts.user_api_key_project_id);
+    let end_user = non_empty_str(&facts.end_user_id);
+    let agent = non_empty_str(&facts.agent_id);
+    let session = non_empty_str(&facts.session_id);
     let mut targets: Vec<(String, String)> = Vec::new();
     let mut push = |key: &str, value: String| targets.push((key.to_owned(), value));
     if let Some(key) = key {
@@ -2259,23 +2335,23 @@ fn collect_targets(
     if let Some(organization) = organization {
         push("organization", organization.to_owned());
     }
-    let app_org = truthy(&facts.app_id)
-        .zip(truthy(&facts.customer_org_id))
+    let app_org = non_empty_str(&facts.app_id)
+        .zip(non_empty_str(&facts.customer_org_id))
         .map(|(app, customer)| format!("{app}:{customer}"));
-    let app_member = truthy(&facts.app_id)
-        .zip(truthy(&facts.customer_member_id))
+    let app_member = non_empty_str(&facts.app_id)
+        .zip(non_empty_str(&facts.customer_member_id))
         .map(|(app, customer)| format!("{app}:{customer}"));
-    let group_org = truthy(&facts.app_group_id)
-        .zip(truthy(&facts.customer_org_id))
+    let group_org = non_empty_str(&facts.app_group_id)
+        .zip(non_empty_str(&facts.customer_org_id))
         .map(|(group, customer)| format!("{group}:{customer}"));
     let customers = [
-        ("customer_org", truthy(&facts.customer_org_id)),
-        ("customer_team", truthy(&facts.customer_team_id)),
-        ("customer_member", truthy(&facts.customer_member_id)),
-        ("app", truthy(&facts.app_id)),
+        ("customer_org", non_empty_str(&facts.customer_org_id)),
+        ("customer_team", non_empty_str(&facts.customer_team_id)),
+        ("customer_member", non_empty_str(&facts.customer_member_id)),
+        ("app", non_empty_str(&facts.app_id)),
         ("app_customer_org", app_org.as_deref()),
         ("app_customer_member", app_member.as_deref()),
-        ("app_group", truthy(&facts.app_group_id)),
+        ("app_group", non_empty_str(&facts.app_group_id)),
         ("app_group_customer_org", group_org.as_deref()),
     ];
     for (scope, owner) in customers {
@@ -2355,6 +2431,21 @@ impl Callback for ParallelRequestLimiter {
         host: Host,
     ) -> BoxFuture<'a, HookOutput> {
         Box::pin(self.handle_hosted_with(input, state, Value::Null, None, host))
+    }
+}
+
+/// The tokens a call still holds reserved: the combined TPM reservation and the input and output
+/// token reservations, each 0 once released.
+#[derive(Clone, Copy, Debug)]
+struct OpenReservations {
+    reserved: i64,
+    itpm: i64,
+    otpm: i64,
+}
+
+impl OpenReservations {
+    fn any(&self) -> bool {
+        self.reserved > 0 || self.itpm > 0 || self.otpm > 0
     }
 }
 

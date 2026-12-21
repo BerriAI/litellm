@@ -12,6 +12,7 @@ from litellm.types.router import GenericLiteLLMParams
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
     from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
     LiteLLMLoggingObj = _LiteLLMLoggingObj
@@ -108,6 +109,9 @@ class BaseAnthropicMessagesConfig(ABC):
     ) -> AnthropicMessagesResponse:
         pass
 
+    def get_anthropic_messages_logging_config(self) -> "AnthropicConfig | None":
+        return None
+
     def sign_request(
         self,
         headers: dict,
@@ -196,22 +200,31 @@ class BaseAnthropicMessagesConfig(ABC):
         retry (e.g. strip invalid encrypted thinking signatures after a deployment or
         credential change).
         """
-        return 2
+        return 4
 
     def should_retry_anthropic_messages_on_http_error(
-        self, e: httpx.HTTPStatusError, litellm_params: Mapping[str, object], request_body: object = None
+        self,
+        e: httpx.HTTPStatusError,
+        litellm_params: Mapping[str, object],
+        request_body: object = None,
+        caller_messages: Sequence[object] = (),
     ) -> bool:
         """
         When True, async_anthropic_messages_handler will transform the request body
         and issue one more attempt (bounded by max_retry_on_anthropic_messages_http_error).
-        A binding-mismatch 400 is not retried when the body's ``thinking.block_binding``
-        asked for it, since the retry would strip the very blocks the caller pinned.
+        A binding-mismatch 400 is never retried, so the caller sees it and drops its own stale thinking.
+        A final turn that must open with thinking is retried only when LiteLLM stripped
+        unsigned thinking from that turn of ``caller_messages``, since otherwise the caller
+        sent it that way.
         """
         from litellm.llms.anthropic.common_utils import (
-            anthropic_request_errors_on_thinking_binding_mismatch,
-            is_anthropic_invalid_thinking_block_error,
-            is_anthropic_thinking_binding_mismatch_error,
+            is_anthropic_missing_leading_thinking_error,
+            is_anthropic_thinking_strip_error,
+            is_anthropic_tool_use_id_pattern_error,
             is_claude_strict_tools_rejection,
+            messages_with_renamed_tool_use_ids,
+            stripped_the_unsigned_thinking_that_opened_the_final_turn,
+            strips_thinking_from_anthropic_messages_request,
             tools_without_strict,
             validated_object_mapping,
         )
@@ -220,6 +233,12 @@ class BaseAnthropicMessagesConfig(ABC):
             return False
         error_text: Final[str] = e.response.text
         body: Final = validated_object_mapping(request_body)
+        if (
+            is_anthropic_tool_use_id_pattern_error(error_text)
+            and body is not None
+            and messages_with_renamed_tool_use_ids(body.get("messages")) is not None
+        ):
+            return True
         drops_rejected_strict_tools: Final = (
             drops_unsupported_params(litellm_params.get("drop_params"))
             and is_claude_strict_tools_rejection(e.response.status_code, error_text)
@@ -228,10 +247,18 @@ class BaseAnthropicMessagesConfig(ABC):
         )
         if drops_rejected_strict_tools:
             return True
-        caller_asked_for_this_error: Final = anthropic_request_errors_on_thinking_binding_mismatch(
-            request_body
-        ) and is_anthropic_thinking_binding_mismatch_error(error_text)
-        return not caller_asked_for_this_error and is_anthropic_invalid_thinking_block_error(error_text)
+        lost_leading_thinking_to_the_strip: Final = (
+            is_anthropic_missing_leading_thinking_error(error_text)
+            and body is not None
+            and "thinking" in body
+            and stripped_the_unsigned_thinking_that_opened_the_final_turn(caller_messages, body.get("messages"))
+        )
+        strips_an_invalid_thinking_block: Final = (
+            is_anthropic_thinking_strip_error(error_text)
+            and body is not None
+            and strips_thinking_from_anthropic_messages_request(body)
+        )
+        return strips_an_invalid_thinking_block or lost_leading_thinking_to_the_strip
 
     def transform_anthropic_messages_request_on_http_error(
         self, e: httpx.HTTPStatusError, request_data: dict[str, object]
@@ -240,15 +267,33 @@ class BaseAnthropicMessagesConfig(ABC):
         Mutates request_data in place when retrying after a recoverable HTTP error.
         """
         from litellm.llms.anthropic.common_utils import (
-            is_anthropic_invalid_thinking_block_error,
+            drop_clear_thinking_edits,
+            is_anthropic_missing_leading_thinking_error,
+            is_anthropic_thinking_strip_error,
+            is_anthropic_tool_use_id_pattern_error,
             is_claude_strict_tools_rejection,
+            messages_with_renamed_tool_use_ids,
             strip_thinking_blocks_from_anthropic_messages_request_dict,
             tools_without_strict,
             warn_claude_strict_tools_dropped,
         )
 
-        if e.response.status_code == 400 and is_anthropic_invalid_thinking_block_error(e.response.text):
+        lost_leading_thinking: Final = e.response.status_code == 400 and is_anthropic_missing_leading_thinking_error(
+            e.response.text
+        )
+        if lost_leading_thinking:
+            drop_clear_thinking_edits(request_data)
+        if lost_leading_thinking or (
+            e.response.status_code == 400 and is_anthropic_thinking_strip_error(e.response.text)
+        ):
             strip_thinking_blocks_from_anthropic_messages_request_dict(request_data)
+        renamed_messages: Final = (
+            messages_with_renamed_tool_use_ids(request_data.get("messages"))
+            if e.response.status_code == 400 and is_anthropic_tool_use_id_pattern_error(e.response.text)
+            else None
+        )
+        if renamed_messages is not None:
+            request_data["messages"] = list(renamed_messages)  # rebind-ok: the retry loop re-signs this same dict
         without_strict: Final = (
             tools_without_strict(request_data.get("tools"))
             if is_claude_strict_tools_rejection(e.response.status_code, e.response.text)

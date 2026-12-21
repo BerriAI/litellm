@@ -35,7 +35,7 @@ from litellm.proxy.auth import core
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.host.facts import EndUserRow
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.rust_bridge._native import RustAuthSettings, RustIdentity
+from litellm.rust_bridge._rust import RustAuthSettings, RustIdentity
 from litellm.types.proxy.agent_identity import ManagedAgentContext
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 
@@ -297,6 +297,15 @@ def test_jwt_result_carries_every_row_the_identity_names(
         result["end_user_object"],
     ) == ("jwt", team, membership, org, end_user)
     assert proxy_jwt.auth_from_result(result).team_tpm_limit == 9
+
+
+def test_only_direct_jwt_admission_proves_the_calling_agent(jwt_identity: Callable[..., RustIdentity.Jwt]) -> None:
+    from litellm.proxy.memory.scoped import has_identity
+
+    token: Final = proxy_jwt.auth_from_result(proxy_jwt.jwt_result(jwt_identity(agent_id="a"), "jwt"))
+    assert has_identity(token)
+    assert not has_identity(type(token).model_validate({**token.model_dump(), "jwt_agent_id": "a"}))
+    assert not has_identity(token.model_copy(update={"agent_id": "b"}))
 
 
 def test_delegated_managed_agent_carries_its_one_shot_proof(

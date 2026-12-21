@@ -3781,3 +3781,52 @@ async def test_a_caller_who_turns_server_side_tools_off_caches_functions_without
     assert {key for tool in created["tools"] for key in tool} == {"function_declarations"}
     assert "toolConfig" not in created
     assert "toolConfig" not in generated
+
+
+
+@pytest.mark.parametrize(
+    ("model", "catalog_flag", "creates_cache"),
+    [
+        ("gemini-4-carbon", None, False),
+        ("gemini-4-not-in-the-catalog-yet", None, False),
+        ("gemini-4-carbon", True, True),
+        ("gemini-2.5-flash", False, False),
+        ("gemini-2.5-flash", None, True),
+    ],
+    ids=[
+        "gemini-4-in-the-catalog",
+        "gemini-4-missing-from-the-catalog",
+        "catalog-row-opts-a-gemini-4-model-back-in",
+        "catalog-row-opts-an-older-model-out",
+        "older-model-left-alone",
+    ],
+)
+@pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_model_the_catalog_marks_as_implicit_caching_only_never_asks_google_to_create_a_cache(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    catalog_flag: bool | None,
+    creates_cache: bool,
+    provider: Literal["gemini", "vertex_ai"],
+    use_async: bool,
+) -> None:
+    if catalog_flag is not None:
+        row: Final = f"{provider}/{model}"
+        monkeypatch.setitem(
+            litellm.model_cost,
+            row,
+            {**litellm.model_cost.get(row, {}), "supports_explicit_context_caching": catalog_flag},
+        )
+    messages: Final = _conversation_cached_through_notes()
+
+    if provider == "vertex_ai":
+        (sent_messages, _, cache_name), calls = await _vertex_cache_check(messages, {}, model, use_async)
+        assert (sent_messages == messages) is not creates_cache
+        assert (cache_name is None) is not creates_cache
+    else:
+        calls = await _gemini_calls(messages, use_async, f"gemini/{model}")
+        assert ("Background notes. " * 3000 in json.dumps(_last_generated_contents(calls))) is not creates_cache
+
+    assert any(call.url.path.endswith("/cachedContents") for call in calls) is creates_cache

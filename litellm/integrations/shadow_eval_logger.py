@@ -11,6 +11,7 @@ across pods or stop races; the hook reads active jobs through a short-TTL cache.
 
 import asyncio
 import hashlib
+import io
 import json
 import os
 import random
@@ -39,6 +40,7 @@ from litellm.litellm_core_utils.llm_judge import (
     judge_acompletion,
     parse_json_verdict,
 )
+from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
@@ -100,8 +102,19 @@ def _proxy_wire_body(kwargs: Mapping[str, object]) -> Mapping[str, object]:
 def _chat_request_from_chat(
     kwargs: Mapping[str, object], model_parameters: Mapping[str, object]
 ) -> Mapping[str, object]:
-    """Chat requests are already chat-shaped: the logged model_parameters forward as-is."""
-    return MappingProxyType({**model_parameters, "messages": _chat_messages(kwargs)})
+    """Chat requests are already chat-shaped: the logged model_parameters forward as-is,
+    minus image settings, which a text arm rejects and the text-only judge never sees."""
+    image_only_params: Final = ModelParamHelper.get_image_only_llm_api_params()
+    return MappingProxyType(
+        {
+            **{
+                k: v
+                for k, v in model_parameters.items()
+                if k not in image_only_params and not ModelParamHelper.is_image_config_form_field(k)
+            },
+            "messages": _chat_messages(kwargs),
+        }
+    )
 
 
 # Anthropic params the adapter copies through untranslated; the translatable set comes
@@ -127,7 +140,7 @@ def _chat_request_from_anthropic_messages(
     system: Final = kwargs.get("system") or wire_body.get("system")
     param_keys: Final = (
         frozenset(adapter.translatable_anthropic_params()) | _ANTHROPIC_SAMPLING_PARAM_KEYS
-    ) - frozenset(("messages", "system"))
+    ) - frozenset(("messages", "system", "service_tier"))
     request: Final = MappingProxyType(
         dict(
             (
@@ -354,6 +367,14 @@ def request_guardrail_fingerprint(request_metadata: Mapping[str, object]) -> str
     return hashlib.sha256(serialized.encode()).hexdigest()
 
 
+_FILE_LIST: Final = TypeAdapter(Sequence[object])
+
+
+def _is_uploaded_file(value: object) -> bool:
+    files: Final = _FILE_LIST.validate_python(value) if type(value) in (list, tuple) else (value,)
+    return bool(files) and all(isinstance(file, io.IOBase) for file in files)
+
+
 @dataclass(frozen=True, slots=True)
 class GuardrailRequestSnapshot:
     body: Mapping[str, object]
@@ -367,7 +388,16 @@ class GuardrailRequestSnapshot:
         if fingerprint is None:
             return None
         return GuardrailRequestSnapshot(
-            body=MappingProxyType(_CHAT_REQUEST_ADAPTER.validate_python(independent_snapshot(dict(body)))),
+            body=MappingProxyType(
+                _CHAT_REQUEST_ADAPTER.validate_python(
+                    {
+                        **body,
+                        **independent_snapshot(
+                            {key: value for key, value in body.items() if not _is_uploaded_file(value)}
+                        ),
+                    }
+                )
+            ),
             fingerprint=fingerprint,
         )
 

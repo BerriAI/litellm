@@ -7,6 +7,7 @@
 
 import asyncio
 import contextvars
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -67,8 +68,8 @@ from litellm.types.llms.anthropic_messages.anthropic_response import (
     AnthropicMessagesResponse,
 )
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import CallTypes, LlmProviders, LlmProvidersSet
-from litellm.utils import ProviderConfigManager, client
+from litellm.types.utils import CallTypes, LlmProvidersSet
+from litellm.utils import client
 
 from ..adapters.handler import (
     LiteLLMMessagesToCompletionTransformationHandler,
@@ -91,7 +92,11 @@ from ..safeguards import (
     proxy_serves_safeguards,
     with_safeguard_results,
 )
-from ..utils import RESPONSES_API_PROVIDERS
+from ..utils import (
+    RESPONSES_API_PROVIDERS,
+    current_messages_key_hash_stamp,
+    messages_with_valid_roles,
+)
 from .interceptors import get_messages_interceptors
 from .utils import (
     AnthropicMessagesRequestUtils,
@@ -101,6 +106,7 @@ from .utils import (
     message_thread_unsupported_body,
     mock_response,
     prepare_native_messages,
+    provider_messages_config,
 )
 
 __all__ = ("anthropic_messages", "anthropic_messages_handler")
@@ -108,6 +114,10 @@ __all__ = ("anthropic_messages", "anthropic_messages_handler")
 _SAFEGUARD_KWARGS: Final = TypeAdapter(Mapping[str, object])
 _SAFEGUARD_MESSAGES: Final = TypeAdapter(Sequence[Mapping[str, object]])
 _DROP_PATHS: Final = TypeAdapter(list[object])
+_FORWARDED_KWARGS: Final = TypeAdapter(dict[str, object])
+
+
+_STAMPED_IDENTITY_DROP_PATH: Final = re.compile(r"\.*metadata(?:\.+user_id)?\.*")
 
 
 def additional_drop_paths(kwargs: Mapping[str, object]) -> tuple[str, ...]:
@@ -115,7 +125,10 @@ def additional_drop_paths(kwargs: Mapping[str, object]) -> tuple[str, ...]:
         configured: Final = _DROP_PATHS.validate_python(kwargs.get("additional_drop_params"))
     except ValidationError:
         return ()
-    return tuple(path for path in configured if isinstance(path, str))
+    paths: Final = tuple(path for path in configured if isinstance(path, str))
+    if current_messages_key_hash_stamp() is None:
+        return paths
+    return tuple(path for path in paths if _STAMPED_IDENTITY_DROP_PATH.fullmatch(path) is None)
 
 
 def _bridges_to_responses_api(model: str, custom_llm_provider: str, deployment_model_info: object) -> bool:
@@ -349,31 +362,33 @@ def _deployment_supports_cache_control_ttl(model_info: object) -> bool:
     return isinstance(model_info, dict) and model_info.get("cache_control_ttl") is True
 
 
-def _provider_messages_config(
-    model: str, custom_llm_provider: str | None, api_base: str | None
-) -> BaseAnthropicMessagesConfig | None:
-    provider_config: Final = (
-        ProviderConfigManager.get_provider_anthropic_messages_config(
-            model=model,
-            provider=litellm.LlmProviders(custom_llm_provider),
-        )
-        if custom_llm_provider is not None and custom_llm_provider in [provider.value for provider in LlmProviders]
-        else None
-    )
-    return provider_config if provider_config is not None and provider_config.serves_api_base(model, api_base) else None
+_DEPLOYMENT_THINKING_CAPABILITIES: Final = (
+    "thinking_always_on",
+    "supports_between_tools_thinking",
+    "supports_adaptive_thinking",
+)
+
+
+def _deployment_thinking_capabilities(model_info: object) -> frozenset[str]:
+    flags: Final = as_str_mapping(model_info) or {}
+    declared: Final = frozenset(flag for flag in _DEPLOYMENT_THINKING_CAPABILITIES if flags.get(flag) is True)
+    return declared if "thinking_always_on" in declared else declared - {"supports_between_tools_thinking"}
 
 
 def _native_messages_config(
     model: str, custom_llm_provider: str | None, model_info: object, api_base: str | None
 ) -> BaseAnthropicMessagesConfig | None:
-    native_config: Final = _provider_messages_config(model, custom_llm_provider, api_base)
+    native_config: Final = provider_messages_config(model, custom_llm_provider, api_base)
     if native_config is not None or not _deployment_passes_through_anthropic_messages(model_info):
         return native_config
     from litellm.llms.openai_like.messages.transformation import (
         OpenAILikeAnthropicMessagesConfig,
     )
 
-    return OpenAILikeAnthropicMessagesConfig(cache_control_ttl=_deployment_supports_cache_control_ttl(model_info))
+    return OpenAILikeAnthropicMessagesConfig(
+        cache_control_ttl=_deployment_supports_cache_control_ttl(model_info),
+        thinking_capabilities=_deployment_thinking_capabilities(model_info),
+    )
 
 
 async def _proxy_classifies(model: str, safeguards: object, native_config: BaseAnthropicMessagesConfig | None) -> bool:
@@ -615,7 +630,7 @@ async def anthropic_messages(
     api_base: str | None = None,
     client: AsyncHTTPHandler | None = None,
     custom_llm_provider: str | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> AnthropicMessagesResponse | Iterator[bytes] | AsyncIterator[object]:
     """
     Async: Make llm api request in Anthropic /messages API spec.
@@ -626,7 +641,7 @@ async def anthropic_messages(
         messages, system, kwargs, model=model, custom_llm_provider=custom_llm_provider, tools=tools, api_base=api_base
     )
 
-    original_stream: Final = stream or kwargs.get("_websearch_interception_converted_stream", False)
+    original_stream: Final = stream or bool(kwargs.get("_websearch_interception_converted_stream", False))
 
     # Execute pre-request hooks to allow CustomLoggers to modify request.
     # tool_choice is forwarded explicitly (it is a named param, not in kwargs)
@@ -892,11 +907,16 @@ def anthropic_messages_handler(
             api_base=bridge.api_base,
             client=client,
             custom_llm_provider=custom_llm_provider,
-            **kwargs,
+            **_FORWARDED_KWARGS.validate_python(kwargs),
         )
 
-    anthropic_messages_provider_config: Final = _native_messages_config(
-        model, custom_llm_provider, kwargs.get("model_info"), api_base
+    from litellm.llms.claude_subscription import ClaudeSubscriptionMessagesConfig
+
+    deployment_model_info: Final = as_str_mapping(kwargs.get("model_info"))
+    anthropic_messages_provider_config: Final = (
+        ClaudeSubscriptionMessagesConfig()
+        if custom_llm_provider == "anthropic" and litellm_params.anthropic_auth_type == "claude_subscription"
+        else _native_messages_config(model, custom_llm_provider, deployment_model_info, api_base)
     )
     thread: Final[object] = kwargs.get("thread")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # **kwargs of the handler is untyped
     if thread is not None and (
@@ -936,7 +956,6 @@ def anthropic_messages_handler(
         if refusal is not None:
             raise refusal
         kwargs.pop("diagnostics")  # pyright: ignore[reportUnknownMemberType]  # **kwargs of the handler is untyped
-    deployment_model_info: Final = as_str_mapping(kwargs.get("model_info"))
     drops_deferred_tools_setting: Final = drops_unsupported_params(litellm_params.drop_params)
     _refuse_deferred_tools(unknown_deferred_tools_refusal(deployment_model_info), drops_deferred_tools_setting)
     if anthropic_messages_provider_config is None:
@@ -954,7 +973,12 @@ def anthropic_messages_handler(
         _refuse_deferred_tools(
             native_stop_sequences_refusal(deferred_tools, stop_sequences, request_tools), drops_deferred_tools_setting
         )
-        request_messages: Final = cast("list[dict[str, object]]", messages)  # cast-ok: the handler takes untyped dicts
+        request_messages: Final = messages_with_valid_roles(
+            cast("list[dict[str, object]]", messages),  # cast-ok: the handler takes untyped dicts
+            original_model,
+            custom_llm_provider,
+            litellm_params.drop_params,
+        )
         from ..deferred_tool_emulation import deferred_tool_emulation, deferred_tools_messages
 
         emulation: Final = deferred_tool_emulation(

@@ -109,7 +109,7 @@ _DEPLOYMENT_COUNTERS: Final = tuple(_counter(d, kind) for kind in ("tpm", "rpm")
 @dataclass
 class _FakeUsageHandle:
     """A connected usage store whose ``usage`` reads land on the request's fake native batch, or alone for
-    ``NativeSend.Now()``, recording what each read asked for and under which service target."""
+    ``RustSend.Now()``, recording what each read asked for and under which service target."""
 
     counts: dict[UsageCounter, float]
     fail: Exception | None = None

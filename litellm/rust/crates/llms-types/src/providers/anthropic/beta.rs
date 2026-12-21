@@ -156,6 +156,8 @@ pub enum AnthropicBeta {
     ManagedAgents20260401,
     #[strum(serialize = "mcp-client-2026-09-15")]
     McpClient20260915,
+    #[strum(serialize = "mcp-client-2026-11-21")]
+    McpClient20261121,
     #[strum(serialize = "mcp-tunnels-2026-06-22")]
     McpTunnels20260622,
     #[strum(serialize = "message-batches-2024-09-24")]
@@ -203,7 +205,7 @@ pub enum AnthropicBeta {
 }
 
 impl AnthropicBeta {
-    pub const KNOWN: [Self; 77] = [
+    pub const KNOWN: [Self; 78] = [
         Self::Oauth20250420,
         Self::WebFetch20250910,
         Self::WebSearch20250305,
@@ -260,6 +262,7 @@ impl AnthropicBeta {
         Self::FallbackCredit20260701,
         Self::ManagedAgents20260401,
         Self::McpClient20260915,
+        Self::McpClient20261121,
         Self::McpTunnels20260622,
         Self::MessageBatches20240924,
         Self::MessageThreads20260812,
@@ -325,7 +328,6 @@ impl AnthropicBeta {
             | Self::ExtendedCacheTtl20250411
             | Self::FallbackCredit20260601
             | Self::FallbackCredit20260701
-            | Self::InlineTools20260915
             | Self::ManagedAgents20260401
             | Self::McpTunnels20260622
             | Self::MidConversationSystemClearAt20260821
@@ -367,6 +369,7 @@ impl AnthropicBeta {
             | Self::McpClient20250404
             | Self::McpClient20251120
             | Self::McpClient20260915
+            | Self::McpClient20261121
             | Self::MessageBatches20240924
             | Self::MessageThreads20260812
             | Self::Output300k20260324
@@ -403,6 +406,7 @@ impl AnthropicBeta {
             | Self::TokenEfficientTools20250219
             | Self::WebSearch20250305 => &[BetaProvider::BedrockConverse, BetaProvider::Bedrock],
             Self::Compact20260904
+            | Self::InlineTools20260915
             | Self::MidConversationOutputConfig20260701
             | Self::MidConversationToolChanges20260701 => &[
                 BetaProvider::BedrockConverse,
@@ -579,6 +583,7 @@ mod tests {
             AnthropicBeta::FallbackCredit20260701,
             AnthropicBeta::ManagedAgents20260401,
             AnthropicBeta::McpClient20260915,
+            AnthropicBeta::McpClient20261121,
             AnthropicBeta::McpTunnels20260622,
             AnthropicBeta::MessageBatches20240924,
             AnthropicBeta::MessageThreads20260812,

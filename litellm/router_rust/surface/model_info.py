@@ -35,7 +35,7 @@ from typing_extensions import overload
 import litellm
 from litellm._logging import verbose_router_logger
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.cost_calculator import unpriced_bedrock_arn
+from litellm.cost.shared.model_resolution import unpriced_bedrock_arn
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     apply_quality_router_decision_headers,
     apply_remaining_usage_headers,
@@ -55,7 +55,6 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
 )
 from litellm.litellm_core_utils.routing_common_utils import team_may_use_deployment
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo
-from litellm.llms.bedrock.common_utils import get_bedrock_base_model
 from litellm.redis.stores.router_usage import RouterUsage, UsageCounter
 from litellm.router_python_host import python_host
 from litellm.router_utils.model_group_pricing import deployment_pricing
@@ -76,7 +75,7 @@ from litellm.utils import get_utc_datetime, is_generalized_model_info
 
 if TYPE_CHECKING:
     from litellm.router_rust.surface.registry import GroupCounters
-    from litellm.rust_bridge._native import (
+    from litellm.rust_bridge._rust import (
         RouterCall,
         RouterCoreHandle,
         _ModelInfoSteps,  # pyright: ignore[reportPrivateUsage]  # the stub's step shapes
@@ -157,6 +156,17 @@ def _configured_model_info(deployment: Mapping[str, object]) -> Mapping[str, obj
 def _configured_deployment_id(deployment: Mapping[str, object]) -> str | None:
     deployment_id: Final = _configured_model_info(deployment).get("id")
     return deployment_id if isinstance(deployment_id, str) else None
+
+
+def _mode_of_a_deployment_without_one(key: object) -> Mapping[str, str | None]:
+    if not isinstance(key, str):
+        return {}
+    try:
+        resolved: Final = as_str_mapping(litellm.get_model_info(key))
+    except Exception:  # noqa: BLE001  # an unmapped model has no mode
+        return {"mode": None}
+    mode: Final = resolved.get("mode") if resolved is not None else None
+    return {"mode": mode if isinstance(mode, str) else None}
 
 
 def _widest_limit(model_infos: Sequence[Mapping[str, object]], field: str) -> int | None:
@@ -445,7 +455,16 @@ class HostModelInfo:
             case "group_seed":
                 entry: Final[object] = wire.from_wire(step["info"])
                 seed: Final = cast(dict[str, Any], entry)  # cast-ok: the first deployment's entry
-                group.info = ModelGroupInfo(**seed)  # rebind-ok: the merge's state, built from the first deployment
+                mode: Final = seed.get("mode")
+                fields: Final = (
+                    seed
+                    if mode is None or isinstance(mode, str)
+                    else {
+                        **{name: value for name, value in seed.items() if name != "mode"},
+                        **_mode_of_a_deployment_without_one(seed.get("key")),
+                    }
+                )
+                group.info = ModelGroupInfo(**fields)  # rebind-ok: the merge's state, built from the first deployment
                 return group.info.model_dump(mode="json", include=set(_GROUP_COMPARED_FIELDS))
             case "reasoning_intersect":
                 current: Final = cast("Sequence[str] | None", step["current"])  # cast-ok: plain JSON efforts
@@ -655,14 +674,8 @@ class HostModelInfo:
                 )
             case "pattern_models":
                 return self._pattern_models(str(step["name"]), wire)
-            case "bedrock_base":
-                return get_bedrock_base_model(str(step["model_id"]))
             case "discovered":
                 return wire.to_wire(dict(self._core_get_discovered_model_info(wire.from_wire(step["id"]), model)))  # pyright: ignore[reportArgumentType]  # the deployment's id, as configured
-            case "log":
-                log: Final = verbose_router_logger.error if step["level"] == "error" else verbose_router_logger.debug
-                log("%s", step["message"])
-                return None
             case other:
                 raise ValueError(f"router-core asked an unknown model-info lookup {other!r}")
 

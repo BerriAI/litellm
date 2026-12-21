@@ -15,7 +15,7 @@ from types import MappingProxyType
 from typing import Final
 
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.llms.anthropic.messages.native.utils import filtered_safeguard_results, redacted_stop_details
 from litellm.llms.anthropic.messages.stream_assembly import (
     AnthropicSseFrame,
@@ -129,6 +129,13 @@ def _rewritten_message_delta_fields(
     )
 
 
+def _delta_with_rewritten_fields(
+    delta: Mapping[str, object], unchanged_tool_use_ids: frozenset[str], keep_explanations: bool
+) -> Mapping[str, object]:
+    fields: Final = _rewritten_message_delta_fields(delta, unchanged_tool_use_ids, keep_explanations)
+    return {key: fields.get(key, value) for key, value in delta.items() if fields.get(key, "") is not None}
+
+
 _MESSAGE_END_EVENT_TYPES: Final = frozenset({"message_delta", "message_stop"})
 
 
@@ -202,17 +209,239 @@ def _reads_as_scanned(chunks: Sequence[object]) -> bool:
     return anthropic_sse_reads_alike(chunks) and anthropic_sse_assembles_every_tool_input(chunks)
 
 
+def _adds_to_its_block(event: Mapping[str, object]) -> bool:
+    return event.get("type") == "content_block_delta" and event.get("delta") != {"type": "text_delta", "text": ""}
+
+
+def _finished_empty_text_blocks(frames_as_read: Sequence[object]) -> frozenset[int]:
+    unfinished: Final = anthropic_sse_unfinished_blocks(frames_as_read)
+    filled: Final = frozenset(
+        frame.event.get("index") for frame in anthropic_sse_frames(frames_as_read) if _adds_to_its_block(frame.event)
+    )
+    return frozenset(
+        index
+        for index, block in anthropic_sse_started_blocks(frames_as_read).items()
+        if block.get("type") == "text" and not block.get("text") and index not in unfinished and index not in filled
+    )
+
+
+def _frame_without_blocks(frame: AnthropicSseFrame, dropped: frozenset[int]) -> Iterator[str]:
+    index: Final = frame.event.get("index")
+    match frame.event.get("type"):
+        case "content_block_start" | "content_block_delta" | "content_block_stop" if isinstance(index, int):
+            yield from _block_frame_without(frame, index, dropped)
+        case _:
+            yield frame.raw
+
+
+def _without_blocks(frames_as_read: Sequence[object], dropped: frozenset[int]) -> tuple[bytes, ...]:
+    frames: Final = anthropic_sse_frames(frames_as_read)
+    return anthropic_sse_chunks_of_events(
+        tuple(chain.from_iterable(_frame_without_blocks(frame, dropped) for frame in frames))
+    )
+
+
 def anthropic_sse_chunks_as_scanned(scanned: ModelResponse, source_chunks: Sequence[object]) -> Sequence[object]:
     """What goes out for a stream a guardrail scanned and left as it was: the upstream's own frames when every
-    client reads them as the guardrail did, else only what the guardrail read."""
-    if anthropic_sse_error_events(source_chunks):
-        return anthropic_sse_chunks_from_response(scanned, source_chunks, keep_explanations=True)
-    if _reads_as_scanned(source_chunks):
+    client reads them as the guardrail did, else only what the guardrail read, which for a stream an upstream error
+    ended is what came before the failure, minus any finished text block with no text, and then that error, since
+    Claude Code does not retry a stream that shows a finished block."""
+    error_events: Final = anthropic_sse_error_events(source_chunks)
+    if not error_events and _reads_as_scanned(source_chunks):
         return source_chunks
-    frames_as_scanned: Final = anthropic_sse_frames_as_read(source_chunks)
+    frames_as_read: Final = anthropic_sse_frames_as_read(source_chunks)
+    frames_as_scanned: Final = (
+        _without_blocks(frames_as_read, _finished_empty_text_blocks(frames_as_read)) if error_events else frames_as_read
+    )
     if _reads_as_scanned(frames_as_scanned):
         return frames_as_scanned
     return anthropic_sse_chunks_from_response(scanned, source_chunks, keep_explanations=True)
+
+
+@dataclass(frozen=True, slots=True)
+class _CallReplacement:
+    denial: str
+    dropped: frozenset[int]
+    dropped_urls: frozenset[str]
+    drops_a_document: bool
+    kept_tool_use_ids: frozenset[str]
+    tool_use_left: bool
+
+
+def _result_urls(block: Mapping[str, object]) -> Iterator[str]:
+    content: Final = block.get("content")
+    items: Final = as_object_list(content) or (content,)
+    return (url for item in items if isinstance(url := (as_str_mapping(item) or {}).get("url"), str))
+
+
+def _holds_a_document(block: Mapping[str, object]) -> bool:
+    result: Final = as_str_mapping(block.get("content")) or {}
+    return (as_str_mapping(result.get("content")) or {}).get("type") == "document"
+
+
+def _caller_id(block: Mapping[str, object]) -> str | None:
+    caller_id: Final = (as_str_mapping(block.get("caller")) or {}).get("tool_id")
+    return caller_id if isinstance(caller_id, str) else None
+
+
+def _ids_that_go(blocks: Sequence[Mapping[str, object]], denied_ids: frozenset[str]) -> frozenset[str]:
+    runs_that_made_a_denied_call: Final = frozenset(
+        caller_id for block in blocks if block.get("id") in denied_ids and (caller_id := _caller_id(block)) is not None
+    )
+    runs: Final = denied_ids | runs_that_made_a_denied_call
+    calls_those_runs_made: Final = frozenset(
+        block_id for block in blocks if _caller_id(block) in runs and isinstance(block_id := block.get("id"), str)
+    )
+    return runs | calls_those_runs_made
+
+
+def _call_replacement(
+    started: Mapping[int, Mapping[str, object]], replacement_texts: Mapping[str, str]
+) -> _CallReplacement | None:
+    call_ids: Final = MappingProxyType(
+        {
+            index: block_id
+            for index, block in sorted(started.items())
+            if isinstance(block_id := block.get("id"), str) and block_id in replacement_texts
+        }
+    )
+    if frozenset(call_ids.values()) != frozenset(replacement_texts):
+        return None
+    ids_that_go: Final = _ids_that_go(tuple(started.values()), frozenset(replacement_texts))
+    calls: Final = frozenset(index for index, block in started.items() if block.get("id") in ids_that_go)
+    results: Final = frozenset(index for index, block in started.items() if block.get("tool_use_id") in ids_that_go)
+    dropped: Final = results | calls
+    kept: Final = tuple(block for index, block in started.items() if index not in dropped)
+    dropped_results: Final = tuple(started[index] for index in results)
+    kept_urls: Final = frozenset(chain.from_iterable(_result_urls(block) for block in kept))
+    return _CallReplacement(
+        denial="\n".join(replacement_texts[call_id] for call_id in call_ids.values()),
+        dropped=dropped,
+        dropped_urls=frozenset(chain.from_iterable(_result_urls(block) for block in dropped_results)) - kept_urls,
+        drops_a_document=any(_holds_a_document(block) for block in dropped_results),
+        kept_tool_use_ids=frozenset(kept_id for block in kept if isinstance(kept_id := block.get("id"), str)),
+        tool_use_left=any(block.get("type") == "tool_use" for block in kept),
+    )
+
+
+def _message_delta_with_calls_replaced(frame: AnthropicSseFrame, replacement: _CallReplacement) -> str:
+    delta: Final = as_str_mapping(frame.event.get("delta")) or {}
+    kept: Final = _delta_with_rewritten_fields(delta, replacement.kept_tool_use_ids, keep_explanations=True)
+    ends_the_turn: Final = kept.get("stop_reason") == "tool_use" and not replacement.tool_use_left
+    rewritten: Final = {**kept, "stop_reason": "end_turn"} if ends_the_turn else kept
+    return frame.raw if rewritten == delta else _sse_event({**frame.event, "delta": rewritten})
+
+
+def _moved_index(index: int, dropped: frozenset[int]) -> int:
+    return index - sum(1 for dropped_index in dropped if dropped_index < index)
+
+
+def _cites_a_dropped_result(event: Mapping[str, object], replacement: _CallReplacement) -> bool:
+    delta: Final = as_str_mapping(event.get("delta")) or {}
+    citation: Final = as_str_mapping(delta.get("citation")) or {}
+    url: Final = citation.get("url")
+    if isinstance(url, str):
+        return url in replacement.dropped_urls
+    return replacement.drops_a_document and "document_index" in citation
+
+
+def _block_frame_without(frame: AnthropicSseFrame, index: int, dropped: frozenset[int]) -> Iterator[str]:
+    if index in dropped:
+        return
+    new_index: Final = _moved_index(index, dropped)
+    yield frame.raw if new_index == index else _sse_event({**frame.event, "index": new_index})
+
+
+def _block_frame_with_calls_replaced(
+    frame: AnthropicSseFrame, index: int, replacement: _CallReplacement
+) -> Iterator[str]:
+    if _cites_a_dropped_result(frame.event, replacement):
+        return
+    yield from _block_frame_without(frame, index, replacement.dropped)
+
+
+def _frame_with_calls_replaced(frame: AnthropicSseFrame, replacement: _CallReplacement) -> Iterator[str]:
+    index: Final = frame.event.get("index")
+    match frame.event.get("type"):
+        case "message_delta":
+            yield _message_delta_with_calls_replaced(frame, replacement)
+        case "content_block_start" | "content_block_delta" | "content_block_stop" if isinstance(index, int):
+            yield from _block_frame_with_calls_replaced(frame, index, replacement)
+        case _:
+            yield frame.raw
+
+
+def _ends_the_content(frame: AnthropicSseFrame) -> bool:
+    return frame.error_data is not None or frame.event.get("type") in ("message_delta", "message_stop")
+
+
+def _denial_block(index: int, denial: str) -> tuple[str, ...]:
+    return (
+        _sse_event({"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}}),
+        _block_delta(index, {"type": "text_delta", "text": denial}),
+        _sse_event({"type": "content_block_stop", "index": index}),
+    )
+
+
+def _denial_frames(
+    frames_as_read: Sequence[object], started: Mapping[int, Mapping[str, object]], replacement: _CallReplacement
+) -> tuple[str, ...]:
+    text_left_open: Final = next(
+        (
+            index
+            for index, block in anthropic_sse_unfinished_blocks(frames_as_read).items()
+            if block.get("type") == "text"
+        ),
+        None,
+    )
+    if text_left_open is not None:
+        return (
+            _block_delta(
+                _moved_index(text_left_open, replacement.dropped),
+                {"type": "text_delta", "text": f"\n\n{replacement.denial}"},
+            ),
+        )
+    kept_indexes: Final = (
+        _moved_index(index, replacement.dropped) for index in started if index not in replacement.dropped
+    )
+    return _denial_block(max(kept_indexes, default=-1) + 1, replacement.denial)
+
+
+def anthropic_sse_chunks_with_calls_replaced(
+    source_chunks: Sequence[object], replacement_texts: Mapping[str, str]
+) -> tuple[bytes, ...] | None:
+    """The stream as its guardrail read it, without the tool calls ``replacement_texts`` names by id and with one
+    text block joining their texts after the content, where a non-streamed reply puts it. When an upstream error cut
+    off a text block, the texts go at the end of that block instead, which stays open, so a client that retries a
+    stream with no finished block still does.
+
+    Every other frame keeps every field the upstream sent, so the client still reads the upstream message id, usage,
+    null keys, each call's ``caller`` and block types assembly has no slot for. A removed server tool call's result
+    block goes with it, and so does every citation of a page no kept result holds, or of a document by its index
+    when the result held a fetched document, since the indexes no longer match. A call made from inside a removed
+    code run goes with that run, and a removed call made from inside a code run takes the run and its other calls,
+    since the next turn is refused for a call whose run is gone or a run left without its result. The blocks after
+    it move up, ``message_delta`` keeps only the verdicts on calls the client still gets, and a ``tool_use`` stop
+    reason becomes ``end_turn`` once no ``tool_use`` block is left. None when some named call is not in the stream
+    or some client would read the result differently from the guardrail.
+    """
+    frames_as_read: Final = anthropic_sse_frames_as_read(source_chunks)
+    started: Final = anthropic_sse_started_blocks(frames_as_read)
+    replacement: Final = _call_replacement(started, replacement_texts)
+    if replacement is None:
+        return None
+    frames: Final = anthropic_sse_frames(frames_as_read)
+    content_end: Final = next(
+        (position for position, frame in enumerate(frames) if _ends_the_content(frame)), len(frames)
+    )
+    replaced: Final = anthropic_sse_chunks_of_events(
+        (
+            *chain.from_iterable(_frame_with_calls_replaced(frame, replacement) for frame in frames[:content_end]),
+            *_denial_frames(frames_as_read, started, replacement),
+            *chain.from_iterable(_frame_with_calls_replaced(frame, replacement) for frame in frames[content_end:]),
+        )
+    )
+    return replaced if _reads_as_scanned(replaced) else None
 
 
 def _rebuilt_sse_chunks(
@@ -361,8 +590,7 @@ def _rewritten_delta(frame: AnthropicSseFrame, block: AnthropicSseBlock | None, 
 
 def _rewritten_message_delta(frame: AnthropicSseFrame, rewrite: _SseRewrite) -> str:
     delta: Final = as_str_mapping(frame.event.get("delta")) or {}
-    fields: Final = _rewritten_message_delta_fields(delta, rewrite.unchanged_tool_use_ids, keep_explanations=False)
-    kept: Final = {key: fields.get(key, value) for key, value in delta.items() if fields.get(key, "") is not None}
+    kept: Final = _delta_with_rewritten_fields(delta, rewrite.unchanged_tool_use_ids, keep_explanations=False)
     return frame.raw if kept == delta else _replaced_event(frame, {**frame.event, "delta": kept})
 
 

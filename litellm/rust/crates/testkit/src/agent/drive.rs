@@ -37,7 +37,7 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    pub fn succeeded(&self) -> bool {
+    pub fn is_success(&self) -> bool {
         self.exit_code == Some(0) && self.errors.is_empty()
     }
 }

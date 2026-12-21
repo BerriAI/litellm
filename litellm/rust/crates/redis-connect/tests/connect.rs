@@ -1,5 +1,10 @@
-use litellm_redis_client::commands;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use litellm_circuit_breaker::{State, Transition};
+use litellm_redis_client::{CallEvent, RedisEvents, commands};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use litellm_redis_connect::{
     CredentialSource, Error, Expiring, HostServices, SourceFuture, connect,
@@ -46,6 +51,102 @@ impl CredentialSource for HostPassword {
 
 fn port(url: &str) -> u16 {
     url.rsplit(':').next().unwrap().parse().unwrap()
+}
+
+fn reaching(server: &RedisDeployment) -> serde_json::Value {
+    match server {
+        RedisDeployment::Standalone(server) => serde_json::json!({
+            "host": "127.0.0.1",
+            "port": port(server.url()),
+            "socket_timeout": 2,
+        }),
+        RedisDeployment::Cluster(cluster) => serde_json::json!({
+            "startup_nodes": cluster.nodes().map(|(host, port)| serde_json::json!({
+                "host": host,
+                "port": port,
+            })).collect::<Vec<_>>(),
+            "socket_timeout": 2,
+        }),
+    }
+}
+
+#[derive(Default)]
+struct Calls(Mutex<Vec<CallEvent>>);
+
+impl RedisEvents for Calls {
+    fn call(&self, event: &CallEvent) {
+        self.0.lock().unwrap().push(*event);
+    }
+
+    fn breaker(&self, _transition: &Transition<State>) {}
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_client_built_on_a_runtime_asks_for_the_version_before_any_call(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let server = RedisDeployment::start(topology).await.unwrap();
+    server
+        .cli_on_every_node(&["CONFIG", "SET", "slowlog-log-slower-than", "0"])
+        .await
+        .unwrap();
+    let calls = Arc::new(Calls::default());
+
+    let client = connect(
+        resolved(reaching(&server)),
+        HostServices {
+            events: Some(calls.clone()),
+            ..services()
+        },
+        None,
+    )
+    .unwrap();
+    eventually(async || asked_for_the_version(&server).await.then_some(())).await;
+
+    assert!(client.server_version().await.unwrap().is_some());
+    assert!(calls.0.lock().unwrap().is_empty());
+    eventually(async || {
+        let last = server.last_commands().await.unwrap();
+        (!last.iter().any(|command| command == "info")).then_some(())
+    })
+    .await;
+}
+
+/// Whether a node logged an `INFO server`, with its slowlog set to log every command.
+async fn asked_for_the_version(server: &RedisDeployment) -> bool {
+    let logs = match server {
+        RedisDeployment::Standalone(server) => {
+            vec![server.cli(&["SLOWLOG", "GET", "-1"]).await.unwrap()]
+        }
+        RedisDeployment::Cluster(cluster) => cluster
+            .cli_outputs(&["SLOWLOG", "GET", "-1"])
+            .await
+            .unwrap(),
+    };
+    logs.iter().any(|log| {
+        log.lines()
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|pair| pair == ["INFO", "server"])
+    })
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_sentinel_client_reads_the_version_its_master_reports() {
+    let sentinel = RedisSentinel::start().await.unwrap();
+    let (host, sentinel_port) = sentinel.sentinel();
+    let kwargs = serde_json::json!({
+        "sentinel_nodes": [[host, sentinel_port]],
+        "service_name": SERVICE_NAME,
+        "socket_timeout": 1,
+    });
+
+    let client = connect(resolved(kwargs), services(), None).unwrap();
+
+    assert!(client.server_version().await.unwrap().is_some());
 }
 
 #[rstest]
