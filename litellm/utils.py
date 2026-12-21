@@ -12604,12 +12604,12 @@ class ProviderConfigManager:
             )
 
             return LiteLLMProxyImageEditConfig()
-        elif LlmProviders.DASHSCOPE == provider:
+        elif provider in (             LlmProviders.DASHSCOPE,             LlmProviders.QWENCLOUD,             LlmProviders.QWEN_AI_PLATFORM,         ):
             from litellm.llms.dashscope.common_utils import (
-                DashScopeImageEditConfig,
+                get_dashscope_family_image_edit_config,
             )
 
-            return DashScopeImageEditConfig()
+            return get_dashscope_family_image_edit_config(provider.value)
         elif LlmProviders.MINIMAX == provider:
             from litellm.llms.minimax.image_edit import MinimaxImageEditConfig
 
