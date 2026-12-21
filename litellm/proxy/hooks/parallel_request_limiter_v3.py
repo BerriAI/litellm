@@ -9,8 +9,8 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -873,6 +873,8 @@ class RequestRateLimiterStash:
         default_factory=lambda: MappingProxyType({})
     )
     native_state: "ParallelRequestLimiterState | None" = None
+    slot_lender: "ParallelRequestLimiterState | None" = None
+    keeps_own_limiter_state: bool = False
     native_capacity_state: "ModelCapacityState | None" = None
 
     def native_capacity(self, create: Callable[[], "ModelCapacityState"]) -> "ModelCapacityState":
@@ -939,6 +941,19 @@ def get_or_create_request_stash() -> RequestRateLimiterStash:
         stash = RequestRateLimiterStash()
         _request_stash.set(stash)
     return stash
+
+
+@contextmanager
+def borrowing_request_slot(lender: RequestRateLimiterStash | None) -> Generator[None]:
+    token: Final = _request_stash.set(
+        RequestRateLimiterStash(
+            slot_lender=None if lender is None else lender.native_state, keeps_own_limiter_state=True
+        )
+    )
+    try:
+        yield
+    finally:
+        _request_stash.reset(token)
 
 
 def claim_request_stash_for_data(data: Mapping[str, object]) -> RequestRateLimiterStash:

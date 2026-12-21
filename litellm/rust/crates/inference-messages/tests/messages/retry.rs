@@ -95,7 +95,6 @@ fn observed_retries(host: &RecordingCall<Messages>) -> Vec<RetriedRequest> {
     "messages.1.content.0.thinking.signature.str: Input should be a valid string"
 )]
 #[case::empty_thinking("messages.1.content.0.thinking: each thinking block must contain thinking")]
-#[case::unpinned_binding_mismatch(BOUND_ELSEWHERE)]
 #[tokio::test]
 async fn a_rejected_thinking_replay_is_sent_once_more_without_thinking(
     call: MessagesCall,
@@ -209,6 +208,7 @@ async fn a_second_rejection_is_the_error_the_caller_sees(
 #[case::not_a_400(429, INVALID_SIGNATURE, json!({"type": "adaptive"}))]
 #[case::unrelated_400(400, "max_tokens: 4096 > 64000", json!({"type": "adaptive"}))]
 #[case::signature_without_thinking(400, "Invalid `signature` in `tool_use` block", json!({"type": "adaptive"}))]
+#[case::unpinned_binding_mismatch(400, BOUND_ELSEWHERE, json!({"type": "adaptive"}))]
 #[case::caller_pinned_binding(
     400,
     BOUND_ELSEWHERE,

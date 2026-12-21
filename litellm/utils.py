@@ -878,13 +878,37 @@ def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, obje
         return MappingProxyType({})
     credential: Final = credential_accessor.find_credential(credential_name)
     if credential is None:
+        from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+
+        model: Final = kwargs.get("model")
+        provider: Final = kwargs.get("custom_llm_provider") or inferred_provider(
+            model if isinstance(model, str) else None
+        )
+        if provider == "anthropic":
+            raise BadRequestError(
+                message="The named Anthropic credential is unavailable.",
+                model=model if isinstance(model, str) else None,
+                llm_provider="anthropic",
+            )
         return None
+    mode: Final = credential.credential_values.get("anthropic_auth_type")
+    if (
+        "claude_subscription" in (mode, kwargs.get("anthropic_auth_type"))
+        and kwargs.get("anthropic_auth_type", mode) != mode
+    ):
+        raise BadRequestError(
+            message="The Anthropic auth type must match the named credential.", model=None, llm_provider="anthropic"
+        )
+    # Resolve only the saved subscription's explicit environment reference.
+    values: Final = credential_api_key_secret_reference(credential.credential_values)
+    token: Final = values.get("api_key")
+    resolved: Final = (
+        {**values, "api_key": os.environ.get(token.removeprefix("os.environ/"))}
+        if mode == "claude_subscription" and isinstance(token, str) and token.startswith("os.environ/")
+        else values
+    )
     return MappingProxyType(
-        {
-            key: value
-            for key, value in credential_api_key_secret_reference(credential.credential_values).items()
-            if key not in kwargs and key != "github_copilot_app_private_key"
-        }
+        {key: value for key, value in resolved.items() if key not in kwargs and key != "github_copilot_app_private_key"}
     )
 
 
@@ -4989,7 +5013,43 @@ def model_cost_registration_write(
     return AliasedCostEntry({**(current or {}), **entry}, names, registered_fields)
 
 
-_replaying_onto_a_fresh_table: Final[ContextVar[bool]] = ContextVar("_replaying_onto_a_fresh_table", default=False)
+@dataclass(slots=True)
+class _RegistrationBatch:
+    name_index_is_current: bool
+
+    def keeps_the_name_index_current_for(self, entries: Mapping[str, Mapping[str, object]]) -> bool:
+        if entries and not self.name_index_is_current:
+            model_cost_inputs.invalidate()
+            self.name_index_is_current = True
+        return self.name_index_is_current
+
+
+_registration_batch: Final[ContextVar[_RegistrationBatch | None]] = ContextVar("_registration_batch", default=None)
+
+
+@contextmanager
+def model_cost_registration_batch() -> Generator[None]:
+    """Register many entries as one batch, as a router registering its deployments does.
+
+    A registration drops the name index over ``litellm.model_cost`` so it heals a key changed by hand
+    in a way the dict's stamp missed, and the next lookup rebuilds it by scanning every key. Only the
+    first registration of a batch that has entries drops it and each later one keeps it current as it writes, so
+    registering N deployments scans the table once instead of N times, and a batch that registers
+    nothing scans nothing. A key changed by hand after that first registration, in a way the stamp
+    cannot see, is found by the first registration after the batch."""
+    if _registration_batch.get() is not None:
+        yield
+        return
+    batching: Final = _registration_batch.set(_RegistrationBatch(name_index_is_current=False))
+    try:
+        yield
+    finally:
+        _registration_batch.reset(batching)
+
+
+def _trusts_the_name_index(entries: Mapping[str, Mapping[str, object]]) -> bool:
+    batch: Final = _registration_batch.get()
+    return batch is not None and batch.keeps_the_name_index_current_for(entries)
 
 
 def _register_on_current_map(
@@ -4999,12 +5059,12 @@ def _register_on_current_map(
     for _ in range(_REGISTRATION_ATTEMPTS - 1):
         live = litellm.model_cost
         written = model_cost_inputs.register(
-            live, entries, persist, custom_llm_provider, _replaying_onto_a_fresh_table.get()
+            live, entries, persist, custom_llm_provider, _trusts_the_name_index(entries)
         )
         if isinstance(written, RustRegistered) and litellm.model_cost is live:
             return written.unmatched
     last: Final = model_cost_inputs.register(
-        None, entries, persist, custom_llm_provider, _replaying_onto_a_fresh_table.get()
+        None, entries, persist, custom_llm_provider, _trusts_the_name_index(entries)
     )
     return last.unmatched if isinstance(last, RustRegistered) else {}
 
@@ -5125,14 +5185,14 @@ def reapply_runtime_model_cost_registrations() -> None:
     have no such owner are recorded and replayed, and a registration describing
     a single request opts out of even that.
     """
-    replaying: Final = _replaying_onto_a_fresh_table.set(True)
+    replaying: Final = _registration_batch.set(_RegistrationBatch(name_index_is_current=True))
     try:
         if _LiveDeploymentReplay.callback is not None:
             _LiveDeploymentReplay.callback()
         for extra_replay in _LiveDeploymentReplay.extra:
             extra_replay()
     finally:
-        _replaying_onto_a_fresh_table.reset(replaying)
+        _registration_batch.reset(replaying)
     reapplied: Final = model_cost_inputs.reapply(litellm.model_cost)
     if isinstance(reapplied, RustRegistered):
         _warn_unpriced_cache(reapplied.unmatched, None)
@@ -10890,14 +10950,11 @@ class ProviderConfigManager:
         Returns a dict mapping provider to (factory_function, needs_model_parameter).
         This avoids expensive inspect.signature() calls at runtime.
         """
-        from litellm.llms.claude_subscription import ClaudeSubscriptionConfig
-
         return {
             # Most common providers first for readability
             # Format: (factory_function, needs_model_parameter: bool)
             LlmProviders.OPENAI: (lambda: litellm.OpenAIGPTConfig(), False),
             LlmProviders.ANTHROPIC: (lambda: litellm.AnthropicConfig(), False),
-            LlmProviders.CLAUDE_SUBSCRIPTION: (ClaudeSubscriptionConfig, False),
             LlmProviders.ANTHROPIC_GOOGLE_CLOUD: (lambda: litellm.AnthropicGoogleCloudConfig(), False),
             # AZURE is handled as a special case in get_provider_chat_config()
             # so that base_model can be threaded through for model-type detection.
@@ -11431,6 +11488,7 @@ class ProviderConfigManager:
         if provider == LlmProviders.BESPOKE:
             return litellm.BespokeDecisionsConfig()
         if provider in (
+            LlmProviders.BIVIA,
             LlmProviders.EMPIRIOLABS,
             LlmProviders.OPENAI,
             LlmProviders.AZURE,
@@ -11441,6 +11499,7 @@ class ProviderConfigManager:
             LlmProviders.LITELLM_PROXY,
         ):
             configs: Final = {
+                LlmProviders.BIVIA: litellm.BiviaDecisionsConfig,
                 LlmProviders.EMPIRIOLABS: litellm.EmpirioLabsDecisionsConfig,
                 LlmProviders.OPENAI: litellm.OpenAIDecisionsConfig,
                 LlmProviders.AZURE: litellm.AzureDecisionsConfig,
@@ -11482,10 +11541,6 @@ class ProviderConfigManager:
 
             return OpenCodeGoMessagesConfig() if go_endpoint(model) == "/v1/messages" else None
         model_lower: Final = model.lower()
-        if provider == LlmProviders.CLAUDE_SUBSCRIPTION:
-            from litellm.llms.claude_subscription import ClaudeSubscriptionMessagesConfig
-
-            return ClaudeSubscriptionMessagesConfig()
         if litellm.LlmProviders.ANTHROPIC == provider:
             return litellm.AnthropicMessagesConfig()
         if litellm.LlmProviders.ANTHROPIC_GOOGLE_CLOUD == provider:

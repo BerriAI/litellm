@@ -2707,8 +2707,14 @@ if MCP_AVAILABLE:
 
         touched_access_group_ids: tuple[str, ...] = ()  # rebind-ok: set on the delete transaction, read after commit
 
+        deleted_view: LiteLLM_MCPServerTable | None = None  # rebind-ok: take the snapshot inside the delete transaction
+
         async def drop_access_group_grants(tx: RawExecutor, deleted: LiteLLM_MCPServerTable) -> None:
-            nonlocal touched_access_group_ids
+            nonlocal touched_access_group_ids, deleted_view
+            try:
+                deleted_view = readable_mcp_server(deleted)  # pyright: ignore[reportArgumentType]  # rebind-ok: transactional snapshot of a Prisma row
+            except ValueError:
+                verbose_proxy_logger.warning("Cannot read deleted MCP server %s for audit", server_id)
             touched_access_group_ids = await drop_mcp_server_from_access_groups(  # rebind-ok: see declaration
                 tx, _identifiers_only_this_server_answers_to(deleted)
             )
@@ -2729,7 +2735,7 @@ if MCP_AVAILABLE:
             "deleted",
             server_id,
             user_api_key_dict,
-            before=readable_mcp_server(mcp_server_record_deleted),  # pyright: ignore[reportArgumentType]  # a Prisma row behind the pin
+            before=deleted_view,
             changed_by=litellm_changed_by,
         )
         global_mcp_server_manager.remove_server(mcp_server_record_deleted)
@@ -3691,6 +3697,7 @@ if MCP_AVAILABLE:
         update_mcp_toolset,
     )
     from litellm.types.mcp_server.mcp_toolset import (
+        MCPToolset,
         NewMCPToolsetRequest,
         UpdateMCPToolsetRequest,
     )
@@ -3807,11 +3814,19 @@ if MCP_AVAILABLE:
             )
             or LITELLM_PROXY_ADMIN_NAME
         )
-        replaced: Final = (
-            await get_mcp_toolset(prisma_client, payload.toolset_id) if is_audit_logging_enabled() else None
-        )
+        replaced: MCPToolset | None = None  # rebind-ok: captured under the toolset write lock
+
+        def remember_before(stored: MCPToolset) -> None:
+            nonlocal replaced
+            replaced = stored  # rebind-ok: see declaration
+
         try:
-            result: Final = await update_mcp_toolset(prisma_client, payload, touched_by)
+            result: Final = await update_mcp_toolset(
+                prisma_client,
+                payload,
+                touched_by,
+                snapshot_before=remember_before if is_audit_logging_enabled() else None,
+            )
         except UniqueViolationError:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
