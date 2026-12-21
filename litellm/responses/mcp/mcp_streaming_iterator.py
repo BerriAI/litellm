@@ -76,7 +76,9 @@ async def _capped_follow_up(
 
     try:
         return await aresponses(**request_with_note)
-    except BadRequestError:
+    except BadRequestError as rejection:
+        if type(rejection) is not BadRequestError:
+            raise
         # Some chat templates reject a system message after the first turn.
         verbose_logger.warning("The provider rejected the round cap note; retrying the follow-up without it.")
         return await aresponses(**request_without_note)
