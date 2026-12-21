@@ -3552,19 +3552,26 @@ def _accepts_cache_control(block: object) -> bool:
             return True
 
 
+def _with_breakpoint(block: _Replayed, source: Mapping[str, object]) -> _Replayed:
+    fields: Final = _dict_block(block)
+    if fields is None:
+        return block
+    return cast(  # cast-ok: a copy of the same block with cache_control added
+        _Replayed,
+        add_cache_control_to_content(anthropic_content_element=dict(fields), original_content_element=source),
+    )
+
+
 def _final_assistant_blocks(blocks: Sequence[_Replayed]) -> tuple[_Replayed, ...]:
     kept: Final = _without_trailing_empty_text(blocks)
     dropped_breakpoint: Final = next(
         (fields for fields in map(_dict_block, reversed(blocks[len(kept) :])) if _cache_control_of(fields) is not None),
         None,
     )
-    cacheable: Final = next((block for block in reversed(kept) if _accepts_cache_control(block)), None)
-    if dropped_breakpoint is not None and _cache_control_of(cacheable) is None and isinstance(cacheable, dict):
-        add_cache_control_to_content(
-            anthropic_content_element=cast("dict[str, object]", cacheable),  # cast-ok: narrowed by isinstance
-            original_content_element=dropped_breakpoint,
-        )
-    return kept
+    target: Final = next((index for index in reversed(range(len(kept))) if _accepts_cache_control(kept[index])), None)
+    if dropped_breakpoint is None or target is None or _cache_control_of(kept[target]) is not None:
+        return kept
+    return (*kept[:target], _with_breakpoint(kept[target], dropped_breakpoint), *kept[target + 1 :])
 
 
 def _interleave(

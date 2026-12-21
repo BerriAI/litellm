@@ -10632,6 +10632,38 @@ def test_anthropic_messages_pt_keeps_the_cache_breakpoint_when_a_final_recorded_
     assert content[-1]["type"] == ("thinking" if ends_on_thinking else "text")
 
 
+def test_anthropic_messages_pt_moves_a_dropped_breakpoint_onto_a_copy_of_the_recorded_search_result():
+    turn: Final = _recorded_search_turn(
+        content="Plan first. The answer is 42.\n\n",
+        cache_control={"type": "ephemeral"},
+        thinking_blocks=_recorded_search_turn()["thinking_blocks"][:2],
+    )
+    fields: Final = turn["provider_specific_fields"]
+    messages: Final = [
+        {"role": "user", "content": "What is the answer?"},
+        {
+            **turn,
+            "provider_specific_fields": {
+                **fields,
+                "content_block_order": [
+                    {"type": "thinking"},
+                    {"type": "text", "length": 29},
+                    {"type": "thinking"},
+                    {"type": "server_tool_use", "id": "srvtoolu_01ONLY"},
+                    {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_01ONLY"},
+                    {"type": "text", "length": 2},
+                ],
+            },
+        },
+    ]
+    original: Final = deepcopy(messages)
+
+    replayed: Final = anthropic_messages_pt(messages, model="claude-opus-5-5", llm_provider="anthropic")
+
+    assert replayed[-1]["content"][-1] == {**fields["web_search_results"][0], "cache_control": {"type": "ephemeral"}}
+    assert messages == original
+
+
 def test_anthropic_messages_pt_adds_tool_calls_missing_from_the_block_order_at_the_end():
     turn: Final = _recorded_search_turn()
     weather_call: Final = {
