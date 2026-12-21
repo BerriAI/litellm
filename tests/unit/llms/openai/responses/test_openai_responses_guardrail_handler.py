@@ -2618,7 +2618,7 @@ class TestOpenAIResponsesHandlerStreamingOutputProcessing:
             ) -> GenericGuardrailAPIInputs:
                 texts = inputs.get("texts", [])
                 if in_place:
-                    texts[0] = texts[0].replace("world", "[MASKED]")
+                    texts[0] = texts[0].replace("world", "[MASKED]")  # rebind-ok: exercise a guardrail that mutates the input list in place
                     return inputs
                 return {**inputs, "texts": [t.replace("world", "[MASKED]") for t in texts]}
 
