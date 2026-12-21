@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import MCPServerEdit, { EDIT_OAUTH_UI_STATE_KEY } from "./mcp_server_edit";
 import { setSecureItem } from "@/utils/secureStorage";
 import * as networking from "@/components/networking";
+import { ApiError } from "@/lib/http/client";
 import { toast } from "@/lib/toast";
 import { selectOption } from "./testUtils";
 
@@ -98,6 +99,9 @@ vi.mock("./mcp_tool_configuration", () => ({
         }}
       >
         Set tool overrides
+      </button>
+      <button type="button" onClick={() => onToolNameToDescriptionChange({})}>
+        Clear tool descriptions
       </button>
       <button
         type="button"
@@ -1503,6 +1507,308 @@ describe("MCPServerEdit (OAuth token persistence on save)", () => {
       );
     });
     expect(mockSetToken).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { url: "https://moved.example.com/mcp" },
+    { issuer: "https://changed.example.com" },
+    { url: null },
+    { delegate_auth_to_upstream: true },
+    { token_url: "https://changed.example.com/token" },
+    { credentials: { scopes: ["changed"] } },
+  ])("does not store a staged token when the saved identity changes by %j", async (change) => {
+    mockOauth.tokenResponse = { access_token: "obo-tok", expires_in: 3600, token_type: "Bearer" };
+    const server = { ...interactiveOAuthServer, rpm: 10 };
+    const moved = { ...server, ...change, rpm: 7 };
+    vi.mocked(networking.updateMCPServer).mockResolvedValueOnce(moved);
+    const props = { accessToken: "access-token", userID: "user-1", onCancel: vi.fn(), onSuccess: vi.fn() };
+    render(<MCPServerEdit {...props} mcpServer={server} availableAccessGroups={[]} />);
+    editRpm();
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(expect.stringContaining("Reopen the server")));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("Reopen the server")));
+    expect(networking.updateMCPServer).toHaveBeenCalledTimes(1);
+    expect(networking.storeMCPOAuthUserCredential).not.toHaveBeenCalled();
+    expect(props.onSuccess).not.toHaveBeenCalled();
+  });
+
+  it("requires reopening instead of retrying a staged token for a different upstream", async () => {
+    mockOauth.tokenResponse = { access_token: "obo-tok", expires_in: 3600, token_type: "Bearer" };
+    const server = { ...interactiveOAuthServer, rpm: 10 };
+    const moved = { ...server, url: "https://moved.example.com/mcp", rpm: 7 };
+    vi.mocked(networking.updateMCPServer).mockResolvedValueOnce({ ...server, rpm: 7 });
+    vi.mocked(networking.storeMCPOAuthUserCredential).mockRejectedValueOnce(new Error("write failed"));
+    const props = { accessToken: "access-token", userID: "user-1", onCancel: vi.fn(), onSuccess: vi.fn() };
+    const editor = (row: typeof server) => <MCPServerEdit {...props} mcpServer={row} availableAccessGroups={[]} />;
+    const { rerender } = render(editor(server));
+    editRpm();
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(expect.stringContaining("write failed")));
+    rerender(editor(moved));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("Reopen the server")));
+    expect(networking.updateMCPServer).toHaveBeenCalledTimes(1);
+    expect(networking.storeMCPOAuthUserCredential).toHaveBeenCalledTimes(1);
+    expect(props.onSuccess).not.toHaveBeenCalled();
+  });
+
+  it("keeps the draft open if a lost reply makes the original rate limit uncertain", async () => {
+    const server = { ...interactiveOAuthServer, rpm: 30 };
+    vi.mocked(networking.updateMCPServer).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    const props = { accessToken: "access-token", userID: "user-1", onCancel: vi.fn(), onSuccess: vi.fn() };
+    render(<MCPServerEdit {...props} mcpServer={server} availableAccessGroups={[]} />);
+    editRpm();
+    const save = screen.getAllByRole("button", { name: "Save Changes" })[0];
+    fireEvent.click(save);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("reload the page")));
+    fireEvent.change(screen.getByPlaceholderText("e.g. 60"), { target: { value: "30" } });
+    fireEvent.click(save);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(2));
+    expect(networking.updateMCPServer).toHaveBeenCalledTimes(1);
+    expect(props.onSuccess).not.toHaveBeenCalled();
+    expect(toast.info).not.toHaveBeenCalled();
+  });
+
+  it("accepts a correction after the proxy rejected the first update", async () => {
+    const server = { ...interactiveOAuthServer, rpm: 30 };
+    vi.mocked(networking.updateMCPServer)
+      .mockRejectedValueOnce(new ApiError("Invalid limit", 422, { detail: "Invalid limit" }))
+      .mockResolvedValueOnce({ ...server, rpm: 20 });
+    const props = { accessToken: "access-token", userID: "user-1", onCancel: vi.fn(), onSuccess: vi.fn() };
+    render(<MCPServerEdit {...props} mcpServer={server} availableAccessGroups={[]} />);
+    editRpm();
+    const save = screen.getAllByRole("button", { name: "Save Changes" })[0];
+    fireEvent.click(save);
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalled());
+    fireEvent.change(screen.getByPlaceholderText("e.g. 60"), { target: { value: "20" } });
+    fireEvent.click(save);
+    await waitFor(() => expect(props.onSuccess).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.updateMCPServer).mock.calls[1][1]).toMatchObject({ rpm: 20 });
+  });
+
+  it("locks both save paths until the first response arrives", async () => {
+    const server = { ...interactiveOAuthServer, rpm: 10 };
+    const saved = { ...server, rpm: 7 };
+    let finish!: (response: typeof saved) => void;
+    const pending = new Promise<typeof saved>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(networking.updateMCPServer).mockReturnValueOnce(pending);
+    const props = { accessToken: "access-token", userID: "user-1", onCancel: vi.fn(), onSuccess: vi.fn() };
+    render(<MCPServerEdit {...props} mcpServer={server} availableAccessGroups={[]} />);
+    editRpm();
+    const buttons = screen.getAllByText("Save Changes").map((node) => node.closest("button"));
+    expect(buttons).toHaveLength(2);
+    fireEvent.click(buttons[0]!);
+    await waitFor(() => expect(networking.updateMCPServer).toHaveBeenCalledTimes(1));
+    for (const button of buttons) expect(button).toBeDisabled();
+    expect(screen.getByPlaceholderText("e.g. 60").closest("[inert]")).toHaveAttribute("aria-busy", "true");
+    fireEvent.submit(screen.getByPlaceholderText("e.g. 60").closest("form")!);
+    expect(props.onSuccess).not.toHaveBeenCalled();
+    await act(async () => finish(saved));
+    await waitFor(() => expect(props.onSuccess).toHaveBeenCalledTimes(1));
+    expect(networking.updateMCPServer).toHaveBeenCalledTimes(1);
+    for (const button of buttons) expect(button).toBeEnabled();
+  });
+
+  it("accepts the proxy default alias after a partial save", async () => {
+    mockOauth.tokenResponse = { access_token: "obo-tok", expires_in: 3600, token_type: "Bearer" };
+    const server = { ...interactiveOAuthServer, alias: "find" };
+    const saved = { ...server, alias: server.server_name };
+    vi.mocked(networking.updateMCPServer)
+      .mockResolvedValueOnce(saved)
+      .mockResolvedValueOnce({ ...saved, alias: "next_alias" });
+    vi.mocked(networking.storeMCPOAuthUserCredential).mockRejectedValueOnce(new Error("write failed"));
+    const props = { accessToken: "access-token", userID: "user-1", onCancel: vi.fn(), onSuccess: vi.fn() };
+    render(<MCPServerEdit {...props} mcpServer={server} availableAccessGroups={[]} />);
+    const alias = screen.getByDisplayValue("find");
+    fireEvent.change(alias, { target: { value: "" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(expect.stringContaining("write failed")));
+    fireEvent.change(alias, { target: { value: "next_alias" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(props.onSuccess).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.updateMCPServer).mock.calls[1][1]).toMatchObject({ alias: "next_alias" });
+    expect(networking.storeMCPOAuthUserCredential).toHaveBeenCalledTimes(2);
+  });
+
+  it("allows a first tool restriction on retry when the saved server has an empty tool list", async () => {
+    mockOauth.tokenResponse = { access_token: "obo-tok", expires_in: 3600, token_type: "Bearer" };
+    const info = { server_name: "OAuthServer", tool_allowlist_enforced: false };
+    const server = { ...interactiveOAuthServer, rpm: 10, allowed_tools: [], mcp_info: info };
+    const saved = { ...server, rpm: 7 };
+    vi.mocked(networking.updateMCPServer)
+      .mockResolvedValueOnce(saved)
+      .mockResolvedValueOnce({ ...saved, mcp_info: { ...info, tool_allowlist_enforced: true } });
+    vi.mocked(networking.storeMCPOAuthUserCredential).mockRejectedValueOnce(new Error("write failed"));
+    const props = { accessToken: "access-token", userID: "user-1", onCancel: vi.fn(), onSuccess: vi.fn() };
+    render(<MCPServerEdit {...props} mcpServer={server} availableAccessGroups={[]} />);
+    editRpm();
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(expect.stringContaining("write failed")));
+    fireEvent.click(screen.getByRole("button", { name: "Disable all tools" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(props.onSuccess).toHaveBeenCalledTimes(1));
+    expect(networking.storeMCPOAuthUserCredential).toHaveBeenCalledTimes(2);
+    const update = vi.mocked(networking.updateMCPServer).mock.calls[1][1];
+    expect(update).toMatchObject({ allowed_tools: [], mcp_info: { tool_allowlist_enforced: true } });
+    expect(update).not.toHaveProperty("rpm");
+  });
+
+  it("preserves an absent enforcement flag after a description save and permits disabling all tools on retry", async () => {
+    mockOauth.tokenResponse = { access_token: "obo-tok", expires_in: 3600, token_type: "Bearer" };
+    const info = { server_name: "OAuthServer" };
+    const server = { ...interactiveOAuthServer, rpm: 10, allowed_tools: [], mcp_info: info };
+    const saved = { ...server, description: "new text", mcp_info: { ...info, description: "new text" } };
+    vi.mocked(networking.updateMCPServer)
+      .mockResolvedValueOnce(saved)
+      .mockResolvedValueOnce({ ...saved, mcp_info: { ...saved.mcp_info, tool_allowlist_enforced: true } });
+    vi.mocked(networking.storeMCPOAuthUserCredential).mockRejectedValueOnce(new Error("write failed"));
+    const props = { accessToken: "access-token", userID: "user-1", onCancel: vi.fn(), onSuccess: vi.fn() };
+    render(<MCPServerEdit {...props} mcpServer={server} availableAccessGroups={[]} />);
+    fireEvent.change(screen.getByDisplayValue(server.description), { target: { value: "new text" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(expect.stringContaining("write failed")));
+    fireEvent.click(screen.getByRole("button", { name: "Disable all tools" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(props.onSuccess).toHaveBeenCalledTimes(1));
+    expect(networking.storeMCPOAuthUserCredential).toHaveBeenCalledTimes(2);
+    const update = vi.mocked(networking.updateMCPServer).mock.calls[1][1];
+    expect(update).toMatchObject({ allowed_tools: [], mcp_info: { tool_allowlist_enforced: true } });
+    expect(update).not.toHaveProperty("description");
+  });
+
+  it("allows restoring an override after the proxy normalizes a cleared map", async () => {
+    mockOauth.tokenResponse = { access_token: "obo-tok", expires_in: 3600, token_type: "Bearer" };
+    const server = { ...interactiveOAuthServer, tool_name_to_description: { read_user: "previous" } };
+    const saved = { ...server, tool_name_to_description: {} };
+    vi.mocked(networking.updateMCPServer)
+      .mockResolvedValueOnce(saved)
+      .mockResolvedValueOnce({ ...saved, tool_name_to_description: { read_user: "Reads users" } });
+    vi.mocked(networking.storeMCPOAuthUserCredential).mockRejectedValueOnce(new Error("write failed"));
+    const props = { accessToken: "access-token", userID: "user-1", onCancel: vi.fn(), onSuccess: vi.fn() };
+    render(<MCPServerEdit {...props} mcpServer={server} availableAccessGroups={[]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Clear tool descriptions" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(expect.stringContaining("write failed")));
+    fireEvent.click(screen.getByRole("button", { name: "Set tool overrides" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(props.onSuccess).toHaveBeenCalledTimes(1));
+    expect(networking.storeMCPOAuthUserCredential).toHaveBeenCalledTimes(2);
+    const update = vi.mocked(networking.updateMCPServer).mock.calls[1][1];
+    expect(vi.mocked(networking.updateMCPServer).mock.calls[0][1].tool_name_to_description).toBeNull();
+    expect(update.tool_name_to_description).toEqual({ read_user: "Reads users" });
+    expect(update).not.toHaveProperty("rpm");
+  });
+
+  it("omits refreshed tool overrides when changing RPM on a token retry", async () => {
+    mockOauth.tokenResponse = { access_token: "obo-tok", expires_in: 3600, token_type: "Bearer" };
+    const server = { ...interactiveOAuthServer, rpm: 10, tool_name_to_description: { alpha: "initial" } };
+    const latest = { ...server, tool_name_to_description: { alpha: "initial", beta: "new" } };
+    const healthy = { ...latest, status: "healthy" as const };
+    vi.mocked(networking.updateMCPServer)
+      .mockResolvedValueOnce({ ...latest, rpm: 7 })
+      .mockResolvedValueOnce(latest);
+    vi.mocked(networking.storeMCPOAuthUserCredential).mockRejectedValueOnce(new Error("write failed"));
+    const props = { accessToken: "access-token", userID: "user-1", onCancel: vi.fn(), onSuccess: vi.fn() };
+    const editor = (row: typeof server) => <MCPServerEdit {...props} mcpServer={row} availableAccessGroups={[]} />;
+    const { rerender } = render(editor(server));
+    editRpm();
+    rerender(editor(latest));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(expect.stringContaining("write failed")));
+    rerender(editor(healthy));
+    fireEvent.change(screen.getByPlaceholderText("e.g. 60"), { target: { value: "10" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(props.onSuccess).toHaveBeenCalledTimes(1));
+    expect(networking.storeMCPOAuthUserCredential).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(networking.updateMCPServer).mock.calls[1][1]).toEqual({ server_id: server.server_id, rpm: 10 });
+  });
+
+  it("keeps the price returned by the save through a delayed refetch when retrying a description edit", async () => {
+    mockOauth.tokenResponse = { access_token: "obo-tok", expires_in: 3600, token_type: "Bearer" };
+    const costs = (rate: number) => ({
+      server_name: "OAuthServer",
+      description: interactiveOAuthServer.description,
+      mcp_server_cost_info: { default_cost_per_query: rate },
+    });
+    const server = { ...interactiveOAuthServer, mcp_info: costs(1) };
+    const healthy = { ...server, status: "healthy" as const, updated_at: "2026-01-01T00:00:01Z" };
+    const response = { ...server, rpm: 7, mcp_info: costs(3), updated_at: "2026-01-01T00:00:02Z" };
+    vi.mocked(networking.updateMCPServer)
+      .mockResolvedValueOnce(response)
+      .mockResolvedValueOnce({ ...response, description: "new text" });
+    vi.mocked(networking.storeMCPOAuthUserCredential).mockRejectedValueOnce(new Error("write failed"));
+    const props = { accessToken: "access-token", userID: "user-1", onCancel: vi.fn(), onSuccess: vi.fn() };
+    const editor = (row: typeof server) => <MCPServerEdit {...props} mcpServer={row} availableAccessGroups={[]} />;
+    const { rerender } = render(editor(server));
+    editRpm();
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(expect.stringContaining("write failed")));
+    rerender(editor(healthy));
+    fireEvent.change(screen.getByDisplayValue(server.description), { target: { value: "new text" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(props.onSuccess).toHaveBeenCalledTimes(1));
+    expect(networking.storeMCPOAuthUserCredential).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(networking.updateMCPServer).mock.calls[1][1]).toMatchObject({
+      mcp_info: { ...costs(3), description: "new text" },
+    });
+  });
+
+  it("retries only token storage after a refetch and a successful settings update", async () => {
+    mockOauth.tokenResponse = { access_token: "obo-tok", expires_in: 3600, token_type: "Bearer" };
+    const latest = { ...interactiveOAuthServer, description: "edited elsewhere" };
+    vi.mocked(networking.updateMCPServer).mockResolvedValueOnce({ ...latest, rpm: 7 });
+    vi.mocked(networking.storeMCPOAuthUserCredential).mockRejectedValueOnce(new Error("write failed"));
+    const onSuccess = vi.fn();
+    const props = { accessToken: "access-token", userID: "user-1", onCancel: vi.fn(), onSuccess };
+    const editor = (server: typeof interactiveOAuthServer) => (
+      <MCPServerEdit {...props} mcpServer={server} availableAccessGroups={[]} />
+    );
+    const { rerender } = render(editor(interactiveOAuthServer));
+    editRpm();
+    rerender(editor(latest));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(expect.stringContaining("write failed")));
+    const refetched = { ...latest, updated_at: "2026-01-01T00:00:01Z", rpm: 7 };
+    rerender(editor(refetched));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1));
+    expect(networking.storeMCPOAuthUserCredential).toHaveBeenCalledTimes(2);
+    expect(networking.updateMCPServer).toHaveBeenCalledTimes(1);
+  });
+
+  it("compares a retry with the saved configuration after OAuth token storage fails", async () => {
+    mockOauth.tokenResponse = { access_token: "obo-tok", expires_in: 3600, token_type: "Bearer" };
+    const server = { ...interactiveOAuthServer, rpm: 10 };
+    vi.mocked(networking.updateMCPServer)
+      .mockResolvedValueOnce({ ...server, rpm: 7 })
+      .mockResolvedValueOnce(server);
+    vi.mocked(networking.storeMCPOAuthUserCredential).mockRejectedValueOnce(new Error("write failed"));
+    const onSuccess = vi.fn();
+    render(
+      <MCPServerEdit
+        mcpServer={server}
+        accessToken="access-token"
+        userID="user-1"
+        onCancel={vi.fn()}
+        onSuccess={onSuccess}
+        availableAccessGroups={[]}
+      />,
+    );
+
+    editRpm();
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(expect.stringContaining("write failed")));
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(vi.mocked(networking.updateMCPServer).mock.calls[0][1]).toMatchObject({ rpm: 7 });
+
+    fireEvent.change(screen.getByPlaceholderText("e.g. 60"), { target: { value: "10" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.updateMCPServer).mock.calls[1][1]).toMatchObject({ rpm: 10 });
+    expect(networking.storeMCPOAuthUserCredential).toHaveBeenCalledTimes(2);
   });
 
   it("does not show success when OBO token persistence fails after update", async () => {
