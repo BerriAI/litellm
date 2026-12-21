@@ -70,9 +70,7 @@ export function extractGuidedClaudeControls(config: Record<string, unknown>): Gu
   const env = isRecord(claude.env) ? claude.env : {};
 
   const allowedMcpRaw = Array.isArray(claude.allowedMcpServers) ? claude.allowedMcpServers : [];
-  const allowedMcpGatewayServers = allowedMcpRaw
-    .filter(isGuidedServerUrlEntry)
-    .map((entry) => entry.serverUrl);
+  const allowedMcpGatewayServers = allowedMcpRaw.filter(isGuidedServerUrlEntry).map((entry) => entry.serverUrl);
 
   const blockLocalMcps = claude.allowManagedMcpServersOnly === true;
 
@@ -92,7 +90,8 @@ export function extractGuidedClaudeControls(config: Record<string, unknown>): Gu
     disableBypassMode: permissions.disableBypassPermissionsMode === "disable",
     allowManagedHooksOnly: claude.allowManagedHooksOnly === true,
     deniedTools,
-    defaultSonnetModel: typeof env.ANTHROPIC_DEFAULT_SONNET_MODEL === "string" ? env.ANTHROPIC_DEFAULT_SONNET_MODEL : "",
+    defaultSonnetModel:
+      typeof env.ANTHROPIC_DEFAULT_SONNET_MODEL === "string" ? env.ANTHROPIC_DEFAULT_SONNET_MODEL : "",
     defaultOpusModel: typeof env.ANTHROPIC_DEFAULT_OPUS_MODEL === "string" ? env.ANTHROPIC_DEFAULT_OPUS_MODEL : "",
     enabledPlugins,
   };

@@ -15,12 +15,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 
 import type { AgentPolicyHarness, EffectiveAgentPolicyResponse } from "./agentPolicyApi";
-import {
-  GUIDED_LOCK_PATHS,
-  parseLineList,
-  type GuidedClaudeControls,
-  type ProvenanceRow,
-} from "./agentPolicyHelpers";
+import { GUIDED_LOCK_PATHS, parseLineList, type GuidedClaudeControls, type ProvenanceRow } from "./agentPolicyHelpers";
 
 export type TextFieldKey = "allowedMcp" | "deniedTools" | "enabledPlugins" | "lockedKeys";
 
@@ -159,10 +154,10 @@ export default function AgentPolicyTabs(props: AgentPolicyTabsProps) {
                 placeholder={t("agentPolicies.mcp.allowedPlaceholder")}
                 value={allowedMcpValue}
                 onChange={(e) =>
-                  onUpdateGuided(
-                    { allowedMcpGatewayServers: parseLineList(e.target.value) },
-                    ["allowedMcp", e.target.value],
-                  )
+                  onUpdateGuided({ allowedMcpGatewayServers: parseLineList(e.target.value) }, [
+                    "allowedMcp",
+                    e.target.value,
+                  ])
                 }
               />
             </div>
@@ -318,10 +313,7 @@ export default function AgentPolicyTabs(props: AgentPolicyTabsProps) {
                 placeholder={t("agentPolicies.spend.pluginsPlaceholder")}
                 value={enabledPluginsValue}
                 onChange={(e) =>
-                  onUpdateGuided(
-                    { enabledPlugins: parseLineList(e.target.value) },
-                    ["enabledPlugins", e.target.value],
-                  )
+                  onUpdateGuided({ enabledPlugins: parseLineList(e.target.value) }, ["enabledPlugins", e.target.value])
                 }
               />
             </div>
@@ -407,7 +399,9 @@ export default function AgentPolicyTabs(props: AgentPolicyTabsProps) {
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-medium text-muted-foreground">{t("agentPolicies.effective.layersApplied")}</span>
+              <span className="text-xs font-medium text-muted-foreground">
+                {t("agentPolicies.effective.layersApplied")}
+              </span>
               {effective && effective.layers_applied.length > 0 ? (
                 effective.layers_applied.map((layer) => (
                   <Badge key={layer} variant="secondary">

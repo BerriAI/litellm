@@ -28,9 +28,9 @@ vi.mock("@/app/(dashboard)/hooks/useCan", () => ({
 
 vi.mock("@/components/networking", () => ({
   getProxyBaseUrl: () => "http://localhost:4000",
-  teamListCall: vi.fn().mockResolvedValue([
-    { team_id: "team-payments", team_alias: "Payments", organization_id: "org-fintech" },
-  ]),
+  teamListCall: vi
+    .fn()
+    .mockResolvedValue([{ team_id: "team-payments", team_alias: "Payments", organization_id: "org-fintech" }]),
 }));
 
 const mockListAgentPolicies = vi.fn();

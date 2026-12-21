@@ -318,8 +318,7 @@ export default function AgentPoliciesView() {
   );
   const rawJsonText = useMemo(
     () =>
-      activeDraft?.rawJsonByHarness[activeHarness] ??
-      JSON.stringify(getHarnessSection(config, activeHarness), null, 2),
+      activeDraft?.rawJsonByHarness[activeHarness] ?? JSON.stringify(getHarnessSection(config, activeHarness), null, 2),
     [activeDraft, config, activeHarness],
   );
   const rawJsonError = activeDraft?.rawJsonErrorByHarness[activeHarness] ?? null;
