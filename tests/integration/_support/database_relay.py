@@ -367,7 +367,7 @@ class StatementFaultRelay:
         self._faults: tuple[StatementFault, ...] = ()
         self._seen = 0
         self._gate: asyncio.Event | None = None
-        self.fired: Final = threading.Semaphore(0)
+        self.fired = threading.Semaphore(0)
 
     def start(self) -> None:
         self._server.start()
@@ -380,6 +380,7 @@ class StatementFaultRelay:
         with self._lock:
             self._faults = faults
             self._seen = 0
+            self.fired = threading.Semaphore(0)
 
     def wait(self, seconds: float = 10) -> None:
         assert self.fired.acquire(timeout=seconds), "The proxy never sent the awaited statement"
@@ -390,18 +391,6 @@ class StatementFaultRelay:
             self._gate = None
             self._server.loop.call_soon_threadsafe(gate.set)
 
-    def _due(self, query: bytes) -> StatementFault | None:
-        with self._lock:
-            if not self._faults or self._faults[0].steps[self._seen] not in query:
-                return None
-            fault: Final = self._faults[0]
-            self._seen += 1
-            if self._seen < len(fault.steps):
-                return None
-            self._faults = self._faults[1:]
-            self._seen = 0
-            return fault
-
     async def _apply(self, message: bytes) -> bytes:
         if message[:1] == b"P":
             start: Final = message.index(b"\x00", 5) + 1
@@ -409,15 +398,22 @@ class StatementFaultRelay:
             start = 5
         else:
             return message
-        fault: Final = self._due(message[start : message.index(b"\x00", start)])
-        if fault is None:
-            return message
-        if not fault.hold:
+        query: Final = message[start : message.index(b"\x00", start)]
+        with self._lock:
+            if not self._faults or self._faults[0].steps[self._seen] not in query:
+                return message
+            fault: Final = self._faults[0]
+            self._seen += 1
+            if self._seen < len(fault.steps):
+                return message
+            self._faults = self._faults[1:]
+            self._seen = 0
+            if not fault.hold:
+                self.fired.release()
+                return message[:start] + b"~" + message[start + 1 :]
+            gate: Final = asyncio.Event()
+            self._gate = gate
             self.fired.release()
-            return message[:start] + b"~" + message[start + 1 :]
-        gate: Final = asyncio.Event()
-        self._gate = gate
-        self.fired.release()
         await gate.wait()
         return message
 

@@ -115,6 +115,18 @@ def _while_held(
         return before, pending.result(timeout=20)
 
 
+def test_a_new_hold_does_not_consume_an_unclaimed_fault(booted: Fleet) -> None:
+    with world(booted) as people:
+        booted.relay.arm(StatementFault((TRANSACTION,)))
+        response: Final = people.send(
+            "reviewer", "POST", f"/v1/agents/{people.agent}/rollback", {"version": 2, "expected_version": 3}
+        )
+        assert (response.status_code, _code(response)) == (503, "store_unavailable")
+        booted.relay.arm(StatementFault((BUMP,), hold=True))
+        with pytest.raises(AssertionError, match="never sent"):
+            booted.relay.wait(seconds=0)
+
+
 def _sized(world: World, create: bool, size: int) -> dict[str, JsonValue]:
     def change(description: str) -> dict[str, JsonValue]:
         return (
@@ -824,7 +836,7 @@ def _fill_queue(world: World) -> None:
         )
         assert inserted == copies
     world.execute(
-        "UPDATE \"LiteLLM_AgentRevision\" SET created_at=date_trunc('second', now()) WHERE status='proposed' AND team_id=%s",
+        "UPDATE \"LiteLLM_AgentRevision\" SET created_at=now() WHERE status='proposed' AND team_id=%s",
         world.team,
     )
 
@@ -1015,7 +1027,8 @@ def _proposed(world: World, case: Case, row: Row, body: Mapping[str, JsonValue])
     if not create:
         assert object_value(config["litellm_params"])["api_key"] == world.marker
         assert object_value(object_value(config["litellm_params"])["extra_body"])["password"] == world.marker
-        assert object_value(config["static_headers"])["X-Protected"] == world.marker
+        expected_headers: Final = {"X-Added": "public"} if case.text("variation") == "header_add" else {}
+        assert config["static_headers"] == {"X-Protected": world.marker, **expected_headers}
         assert (config["rpm_limit"], config["extra_headers"]) == (500, ["x-forwarded"])
     expected_cost: Final = {"zero_cost": 0, "fractional_cost": 0.125}.get(case.text("variation") or "")
     if expected_cost is not None:
@@ -1095,7 +1108,9 @@ def _saved(world: World, case: Case, seen: Seen, agent: tuple[Row, Row], added: 
             return "both_patches"
         assert kept == seen.competitors and new["rpm_limit"] == 601
         return "competitors_only"
-    assert last["version"] == new["version"] == body["version"]
+    previous: Final = old["version"]
+    assert isinstance(previous, int)
+    assert last["version"] == new["version"] == body["version"] == previous + 1
     actor: Final = world.people[case.text("actor") or "reviewer"].user_id
     assert new["updated_by"] == last["created_by"] == actor
     if last["kind"] == "rollback":
@@ -1110,6 +1125,8 @@ def _saved(world: World, case: Case, seen: Seen, agent: tuple[Row, Row], added: 
         assert config["static_headers"] == {"X-Protected": secret}
         return f"restore{new['version']}"
     assert last["kind"] == "admin_edit" and new["tpm_limit"] == 77
+    if case.operation == "admin_put":
+        assert object_value(new["agent_card_params"])["description"] == "saved"
     _assert_baseline(world, old, added)
     return f"{case.operation}_{'legacy' if old['version'] == 0 else 'current'}"
 
@@ -1153,7 +1170,8 @@ def _reading(world: World, case: Case, seen: Seen) -> str:
     return f"page_{len(list_value(body['items']))}"
 
 
-def _walk(world: World, actor: str, history: bool, page: Mapping[str, JsonValue]) -> Iterator[str]:
+def _walk(world: World, actor: str, history: bool, first: Mapping[str, JsonValue]) -> Iterator[str]:
+    page: Mapping[str, JsonValue] = first  # rebind-ok: each cursor advances to the next page
     filters: Final[dict[str, str]] = {"status": "deployed", "resource_id": world.agent} if history else {}
     while True:
         items = _ITEMS.validate_python(page["items"])
