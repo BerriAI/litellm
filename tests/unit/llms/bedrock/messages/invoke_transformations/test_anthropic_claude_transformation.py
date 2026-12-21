@@ -1839,10 +1839,7 @@ def test_bedrock_invoke_transform_keeps_mid_conversation_system_role_in_place(lo
     )
 
     assert result["messages"] == messages
-    assert result["system"] == [
-        {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.205;"},
-        {"type": "text", "text": "Base.", "cache_control": {"type": "ephemeral"}},
-    ]
+    assert result["system"] == [{"type": "text", "text": "Base.", "cache_control": {"type": "ephemeral"}}]
 
 
 def test_bedrock_invoke_transform_hoists_only_leading_system_run(local_model_cost_map):

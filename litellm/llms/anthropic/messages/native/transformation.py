@@ -57,6 +57,7 @@ from ...common_utils import (
     disables_thinking,
     drop_clear_thinking_edits_for_model,
     is_claude_model_target,
+    is_malformed_billing_header,
     merge_anthropic_beta_headers,
     optionally_handle_anthropic_oauth,
     requests_thinking,
@@ -275,6 +276,21 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         """
         return False
 
+    def should_strip_malformed_billing_metadata(self) -> bool:
+        """
+        Whether to drop system blocks that carry the billing prefix without Claude Code's fields.
+
+        Hosts that keep Claude Code's block and answer 400 to any other use of the prefix override this to True.
+        """
+        return False
+
+    def _system_without_stripped_billing_metadata(self, system_param):
+        if self.should_strip_billing_metadata():
+            return self._filter_billing_headers_from_system(system_param)
+        if self.should_strip_malformed_billing_metadata():
+            return self._filter_billing_headers_from_system(system_param, only_malformed=True)
+        return system_param
+
     def hoists_wrapped_defer_loading(self, model: str) -> bool:
         return is_claude_model_target(self._resolved_provider, model)
 
@@ -286,19 +302,25 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         )
 
     @staticmethod
-    def _filter_billing_headers_from_system(system_param):
+    def _filter_billing_headers_from_system(system_param, only_malformed: bool = False):
         """
         Filter out x-anthropic-billing-header metadata from system parameter.
 
         Args:
             system_param: Can be a string or a list of system message content blocks
+            only_malformed: Keep Claude Code's own billing header and drop other text with the prefix
 
         Returns:
             Filtered system parameter (string or list), or None if all content was filtered
         """
+        is_dropped: Final = (
+            is_malformed_billing_header
+            if only_malformed
+            else lambda text: text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+        )
         if isinstance(system_param, str):
             # If it's a string and starts with billing header, filter it out
-            if system_param.startswith(ANTHROPIC_BILLING_METADATA_PREFIX):
+            if is_dropped(system_param):
                 return None
             return system_param
         elif isinstance(system_param, list):
@@ -309,11 +331,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                     text = content_block.get("text", "")
                     content_type = content_block.get("type", "")
                     # Skip text blocks that start with billing header
-                    if (
-                        content_type == "text"
-                        and isinstance(text, str)
-                        and text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
-                    ):
+                    if content_type == "text" and isinstance(text, str) and is_dropped(text):
                         continue
                     filtered_list.append(content_block)
                 else:
@@ -404,11 +422,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             )
             for block in as_system_content_blocks(source)
         ]
-        filtered_system: Final = (
-            self._filter_billing_headers_from_system(system_content)
-            if self.should_strip_billing_metadata()
-            else system_content
-        )
+        filtered_system: Final = self._system_without_stripped_billing_metadata(system_content)
         if filtered_system:
             anthropic_messages_request["system"] = filtered_system
         else:
@@ -898,8 +912,8 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             raise dropped_sampling_params
 
         system_param: Final = anthropic_messages_optional_request_params.get("system")
-        if self.should_strip_billing_metadata() and system_param is not None:
-            filtered_system: Final = self._filter_billing_headers_from_system(system_param)
+        if system_param is not None:
+            filtered_system: Final = self._system_without_stripped_billing_metadata(system_param)
             if filtered_system is not None and len(filtered_system) > 0:
                 anthropic_messages_optional_request_params["system"] = filtered_system
             else:
