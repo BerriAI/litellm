@@ -341,7 +341,8 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
   const slackForm = useZodForm(slackSchema, { defaultValues: { activeAlerts: [] } });
   const { setValue: setSlackValue } = slackForm;
   const activeAlerts = slackForm.watch("activeAlerts");
-  const [savedAlerts, setSavedAlerts] = useState<readonly AlertType[]>([]);
+  const [savedAlerts, setSavedAlerts] = useState<readonly AlertType[] | null>(null);
+  const { isSubmitting: isSavingAlerts } = slackForm.formState;
 
   const [showAddCallbacksModal, setShowAddCallbacksModal] = useState(false);
   const [callbackConfigs, setCallbackConfigs] = useState<any[]>([]);
@@ -446,12 +447,12 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
 
             let active_alerts = _alert_info.active_alerts ?? [];
             setSlackValue("activeAlerts", active_alerts);
-            setSavedAlerts(active_alerts);
             setCatchAllWebhookURL(catch_all_webhook);
             setAlertToWebhooks(_alert_info.alerts_to_webhook);
           }
         }
 
+        setSavedAlerts(alerts_data?.[0]?.active_alerts ?? []);
         setAlerts(alerts_data);
       } finally {
         setIsLoadingCallbacks(false);
@@ -569,7 +570,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
   };
 
   const handleSaveAlerts = async (values: SlackFormValues) => {
-    if (!accessToken) {
+    if (!accessToken || savedAlerts === null || isSavingAlerts) {
       return;
     }
 
@@ -731,7 +732,12 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
                   ))}
                 </TableBody>
               </Table>
-              <Button size="xs" className="mt-2" onClick={slackForm.handleSubmit(handleSaveAlerts)}>
+              <Button
+                size="xs"
+                className="mt-2"
+                disabled={savedAlerts === null || isSavingAlerts}
+                onClick={slackForm.handleSubmit(handleSaveAlerts)}
+              >
                 {t("loggingAndAlerts.alertTypes.saveChanges")}
               </Button>
 
