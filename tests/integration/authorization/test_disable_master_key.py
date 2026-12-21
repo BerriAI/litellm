@@ -3,6 +3,7 @@ import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 import pytest
@@ -38,7 +39,13 @@ def _reply(request: Request) -> Reply:
     )
 
 
-def _config(directory: Path, wire: Wire, models: tuple[str, ...], general: Mapping[str, JsonValue]) -> Path:
+def _config(
+    directory: Path,
+    wire: Wire,
+    models: tuple[str, ...],
+    general: Mapping[str, JsonValue],
+    settings: Mapping[str, JsonValue] = MappingProxyType({}),
+) -> Path:
     path: Final = directory / f"disable-master-key-{uuid.uuid4().hex}.yaml"
     path.write_text(
         yaml.safe_dump(
@@ -55,7 +62,7 @@ def _config(directory: Path, wire: Wire, models: tuple[str, ...], general: Mappi
                     for name in models
                 ],
                 "general_settings": {"store_model_in_db": False, **general},
-                "litellm_settings": {"cache": False},
+                "litellm_settings": {"cache": False, **settings},
                 "router_settings": {"num_retries": 0},
             }
         )
@@ -146,7 +153,13 @@ def test_disabled_master_key_boots_and_authorizes_like_a_proxy_with_one(
     prepared, with_master_key = setup
     assert with_master_key["chat by a user key"] == 200
     assert with_master_key["chat by an unknown key"] == 401
-    config: Final = _config(tmp_path, prepared.wire, (prepared.allowed, prepared.other), {"disable_master_key": True})
+    config: Final = _config(
+        tmp_path,
+        prepared.wire,
+        (prepared.allowed, prepared.other),
+        {"disable_master_key": True},
+        {"default_internal_user_params": {"teams": [{"team_id": uuid.uuid4().hex, "max_budget_in_team": 10}]}},
+    )
     removed: Final = (*_REMOVED, *(("LITELLM_MASTER_KEY",) if environment == "removed" else ()))
 
     with owned_proxy(

@@ -64,6 +64,7 @@ from litellm.proxy._types import (
     ProxyException,
     TokenCountRequest,
     UserAPIKeyAuth,
+    hash_token,
 )
 from litellm.proxy.auth.login_throttle import LoginThrottle
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -2538,6 +2539,31 @@ async def test_proxy_startup_refuses_the_disabled_master_key_without_a_salt_key(
     with pytest.raises(ValueError, match="LITELLM_SALT_KEY"):
         async with proxy_startup_event(FastAPI()):
             pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "token"),
+    [("<MASTER_KEY>", hash_token("<MASTER_KEY>")), (None, None)],
+    ids=["master-key-set", "no-master-key"],
+)
+async def test_the_default_team_budget_job_runs_with_and_without_a_master_key(
+    monkeypatch: pytest.MonkeyPatch, configured: str | None, token: str | None
+) -> None:
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+
+    update: Final = AsyncMock()
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", configured)
+    monkeypatch.setattr("litellm.default_internal_user_params", {"teams": [{"team_id": "t1", "max_budget_in_team": 5}]})
+    monkeypatch.setattr(
+        "litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints.update_default_team_member_budget", update
+    )
+
+    await ProxyStartupEvent.update_default_team_member_budget()
+
+    update.assert_awaited_once()
+    assert [team.team_id for team in update.await_args.kwargs["teams"]] == ["t1"]
+    assert update.await_args.kwargs["user_api_key_dict"].token == token
 
 
 @pytest.mark.asyncio

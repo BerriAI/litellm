@@ -11561,7 +11561,7 @@ class ProxyStartupEvent:
             teams_pydantic_obj: Final = [NewUserRequestTeam(**team) for team in _teams]
             await update_default_team_member_budget(
                 teams=teams_pydantic_obj,
-                user_api_key_dict=UserAPIKeyAuth(token=hash_token(master_key)),
+                user_api_key_dict=UserAPIKeyAuth(token=None if master_key is None else hash_token(master_key)),
             )
 
     _update_default_team_member_budget = update_default_team_member_budget
