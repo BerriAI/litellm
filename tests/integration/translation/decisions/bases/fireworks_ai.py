@@ -66,7 +66,7 @@ RUNE_TEST_CASE: Final = TranslationTestCase(
         "usage": {"input_tokens": 384, "cached_input_tokens": 0, "output_tokens": 0},
     },
     expected_litellm_response={
-        "model": "accounts/fireworks/routers/rune",
+        "model": "fireworks_ai/accounts/fireworks/routers/rune",
         "answers": [
             {"type": "predicate", "name": "defect", "probability": 0.9902915235185259},
             {
@@ -152,7 +152,7 @@ RUNE_SYSTEMONE_TEST_CASE: Final = TranslationTestCase(
         "usage": {"input_tokens": 384, "cached_input_tokens": 0, "output_tokens": 0},
     },
     expected_litellm_response={
-        "model": "accounts/fireworks/routers/rune",
+        "model": "fireworks_ai/accounts/fireworks/routers/rune",
         "answers": {
             "defect": {"type": "noul", "noul": 0.9902915235185259},
             "severity": {

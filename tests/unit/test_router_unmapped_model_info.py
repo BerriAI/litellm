@@ -8,10 +8,19 @@ import pytest
 
 import litellm
 from litellm import Router
+from litellm.exceptions import ModelNotMappedError
 from litellm.router_strategy.complexity_router.context_compaction import _budget
 
 
-def test_router_model_info_unmapped_model_with_user_model_info():
+@pytest.mark.parametrize(
+    "miss",
+    [
+        ModelNotMappedError("unknown"),
+        Exception("This model isn't mapped yet. model=custom, custom_llm_provider=ollama_chat."),
+        None,
+    ],
+)
+def test_router_model_info_unmapped_model_with_user_model_info(monkeypatch, miss):
     """Ensure router_model_info gracefully falls back to user-configured model_info
 
     when the model is not present in litellm's static pricing/context window catalog.
@@ -39,7 +48,11 @@ def test_router_model_info_unmapped_model_with_user_model_info():
     deployment = router.get_available_deployment("custom-unmapped-model")
     assert deployment is not None
 
-    # router_model_info must succeed without raising ModelNotMappedError
+    def missing(model: str, **kwargs: object) -> None:
+        if miss is not None:
+            raise miss
+
+    monkeypatch.setattr(litellm, "get_model_info", missing)
     info = router.registry().router_model_info(deployment=deployment, received_model_name="custom-unmapped-model")
 
     assert info is not None
@@ -124,8 +137,9 @@ def test_router_model_info_does_not_mutate_cached_model_info(monkeypatch):
 
 def test_router_model_info_propagates_non_mapping_errors(monkeypatch):
     """Ensure unexpected non-mapping exceptions (e.g. host bugs or RuntimeError) are not swallowed."""
+
     def fail_with_unexpected_error(model, **kwargs):
-        raise RuntimeError("Internal host failure")
+        raise RuntimeError("Internal host failure for mapped model")
 
     monkeypatch.setattr(litellm, "get_model_info", fail_with_unexpected_error)
 
@@ -144,5 +158,5 @@ def test_router_model_info_propagates_non_mapping_errors(monkeypatch):
     deployment = router.get_available_deployment("failing-model")
     assert deployment is not None
 
-    with pytest.raises(RuntimeError, match="Internal host failure"):
+    with pytest.raises(RuntimeError, match="Internal host failure for mapped model"):
         router.registry().router_model_info(deployment=deployment, received_model_name="failing-model")
