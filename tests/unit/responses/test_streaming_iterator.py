@@ -1358,6 +1358,48 @@ def test_streamed_usage_cost_prices_an_unpriced_azure_deployment_from_the_served
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True])
+@pytest.mark.parametrize("status", ["completed", "incomplete"])
+@pytest.mark.parametrize("served", [True, False], ids=["served_model", "missing_header"])
+async def test_faked_azure_stream_reports_the_served_model_charge(
+    monkeypatch: pytest.MonkeyPatch, sync: bool, status: str, served: bool
+) -> None:
+    from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
+
+    deployment: Final = "team-suffixed-deployment"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "azure/served-stream-cost-2026-01-01",
+        {"input_cost_per_token": 3e-6, "output_cost_per_token": 5e-6, "litellm_provider": "azure", "mode": "responses"},
+    )
+    recorder: Final = _SuccessRecordingLogger()
+    logging_obj: Final = _real_logging_obj(callbacks=(recorder,))
+    logging_obj.update_environment_variables(
+        litellm_params={"aresponses": True},
+        optional_params={},
+        model=f"azure/{deployment}",
+        custom_llm_provider="azure",
+    )
+    body: Final = {**_responses_api_response_with_usage().model_dump(), "model": deployment, "status": status}
+    headers: Final = {"x-ms-served-model": "served-stream-cost-2026-01-01"} if served else {}
+    stream: Final = MockResponsesAPIStreamingIterator(
+        response=httpx.Response(200, json=body, headers=headers),
+        model=deployment,
+        responses_api_provider_config=AzureOpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        custom_llm_provider="azure",
+    )
+
+    events: Final = list(stream) if sync else [event async for event in stream]
+    await _wait_until(lambda: len(recorder.logged_payloads) == 1)
+
+    expected: Final = 20 * 3e-6 + 60 * 5e-6 if served else 0.0
+    assert _billed(recorder.logged_payloads[0]) == (20, 60, 80, pytest.approx(expected))
+    assert events[-1].type == f"response.{status}"
+    assert events[-1].response.usage.cost == (pytest.approx(expected) if served else None)
+
+
 def test_stamp_responses_usage_cost_stamps_computed_cost():
     from litellm.responses.streaming_iterator import stamp_responses_usage_cost
 

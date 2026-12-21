@@ -146,7 +146,7 @@ from litellm.litellm_core_utils.mock_functions import (
     mock_embedding,
     mock_image_generation,
 )
-from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
+from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response as get_content_from_model_response,  # noqa: PLC0414  # public re-export
 )
@@ -2846,7 +2846,8 @@ def _complete_replicate(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
 def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     from litellm.llms.claude_subscription import ClaudeCodeSubscriptionClient, subscription_url
 
-    if ctx.custom_llm_provider == "claude_subscription" and isinstance(ctx.client, ClaudeCodeSubscriptionClient):
+    subscription: Final = ctx.litellm_params.get("anthropic_auth_type") == "claude_subscription"
+    if subscription and isinstance(ctx.client, ClaudeCodeSubscriptionClient):
         return ctx.client.completion(ctx)
 
     acompletion: Final = ctx.acompletion
@@ -2867,7 +2868,7 @@ def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
 
     api_key = (
         ctx.api_key
-        if custom_llm_provider == "claude_subscription"
+        if subscription
         else api_key or litellm.anthropic_key or litellm.api_key or os.environ.get("ANTHROPIC_API_KEY")
     )
     custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
@@ -2876,7 +2877,7 @@ def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
     api_base = cast(
         str | None,
         subscription_url(ctx.api_base, model)
-        if custom_llm_provider == "claude_subscription"
+        if subscription
         else (
             api_base
             or litellm.api_base
@@ -4538,7 +4539,6 @@ _OPENAI_CHAT_ROUTE_PROVIDERS: Final = frozenset(
 _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
     _exact_routes(
         {
-            "claude_subscription": _complete_anthropic,
             "azure": _complete_azure,
             "azure_text": _complete_azure_text,
             "deepseek": _complete_with_provider_config,
@@ -5064,6 +5064,10 @@ def completion(
             litellm_params=supplemental_params.params,
             azure_chat_has_explicit_entra=has_explicit_azure_entra_credentials(supplemental_params.params),
         )
+        if kwargs.get("anthropic_auth_type") is not None:
+            from litellm.llms.claude_subscription import validate_anthropic_auth_type
+
+            validate_anthropic_auth_type(kwargs["anthropic_auth_type"], model, custom_llm_provider)
         _record_agentic_loop_params(
             logging_obj=logging,
             requested_model=requested_model,
@@ -5156,7 +5160,9 @@ def completion(
                 "aws_region_name", None
             )  # support region-based pricing for bedrock
 
-        logging.set_per_call_pricing(per_call_model_info(model, custom_llm_provider, kwargs, "chat"))
+        logging.set_per_call_pricing(
+            per_call_model_info(model, custom_llm_provider, kwargs, "chat"), request_set_prices(kwargs)
+        )
         ### BUILD CUSTOM PROMPT TEMPLATE -- IF GIVEN ###
         custom_prompt_dict: dict[str, dict[str, object]] = {}  # mutable-ok: filled in per template field below
         if initial_prompt_value or roles or final_prompt_value or bos_token or eos_token:
@@ -5468,6 +5474,7 @@ def completion(
                         *OAUTH_TOKEN_EXCHANGE_KWARGS_KEYS,
                         *provider_oauth_litellm_params,
                         *AGENTIC_LOOP_CONTROL_KWARGS_KEYS,
+                        "anthropic_auth_type",
                         "github_copilot_auth_type",
                         "litellm_credential_name",
                         "github_copilot_host",
@@ -5705,7 +5712,12 @@ def completion(
             top_p=top_p,
             unnarrowed_optional_params=chat_optional_params,
         )
-        route: Final = _completion_route(model, custom_llm_provider, kwargs.get("text_completion") is True)
+        route: Final = (
+            _complete_anthropic
+            if custom_llm_provider == "anthropic"
+            and _dispatch_ctx.litellm_params.get("anthropic_auth_type") == "claude_subscription"
+            else _completion_route(model, custom_llm_provider, kwargs.get("text_completion") is True)
+        )
         if route is None:
             raise LiteLLMUnknownProvider(model=model, custom_llm_provider=custom_llm_provider)
         response: Final = cast(  # cast-ok: every route answers with a response, a stream, or a coroutine of either
@@ -6134,7 +6146,9 @@ def embedding(
     )
 
     logging: Final[LiteLLMLoggingObj] = litellm_logging_obj
-    logging.set_per_call_pricing(per_call_model_info(model, custom_llm_provider, request_kwargs, "embedding"))
+    logging.set_per_call_pricing(
+        per_call_model_info(model, custom_llm_provider, request_kwargs, "embedding"), request_set_prices(request_kwargs)
+    )
     logging.update_environment_variables(
         model=model,
         user=user,

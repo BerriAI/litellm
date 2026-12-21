@@ -39,9 +39,6 @@ class VertexAIPartnerModelsAnthropicMessagesConfig(AnthropicMessagesConfig, Vert
     def custom_llm_provider(self) -> str | None:
         return "vertex_ai"
 
-    def should_strip_billing_metadata(self) -> bool:
-        return True
-
     def supports_diagnostics(self) -> bool:
         return False
 

@@ -588,6 +588,7 @@ class ModelInfo(ModelInfoBase, CostMapCapabilityInfo, total=False):
     """
 
     supported_openai_params: Required[list[str] | None]
+    batch_pricing_from_base_model: ReadOnly[bool]
 
 
 class GenericStreamingChunk(TypedDict, total=False):
@@ -4723,7 +4724,7 @@ server_owned_wif_litellm_params: Final = (
     + oauth_token_exchange_litellm_params
     + github_copilot_oauth_litellm_params
     + provider_oauth_litellm_params
-    + ("chatgpt_auth_file",)
+    + ("anthropic_auth_type", "chatgpt_auth_file")
 )
 secret_bearing_wif_litellm_params: Final = tuple(
     sorted(
@@ -4801,7 +4802,6 @@ class LlmProviders(str, Enum):
     COHERE_CHAT = "cohere_chat"
     CLARIFAI = "clarifai"
     ANTHROPIC = "anthropic"
-    CLAUDE_SUBSCRIPTION = "claude_subscription"
     ANTHROPIC_TEXT = "anthropic_text"
     ANTHROPIC_GOOGLE_CLOUD = "anthropic_google_cloud"
     BYTEZ = "bytez"
@@ -4845,6 +4845,7 @@ class LlmProviders(str, Enum):
     STRANDS_DECIDER = "strands_decider"
     LAYA = "laya"
     BESPOKE = "bespoke"
+    BIVIA = "bivia"
     EMPIRIOLABS = "empiriolabs"
     EU_JEV = "eu_jev"
     MISTRAL = "mistral"

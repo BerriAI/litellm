@@ -1161,7 +1161,7 @@ mod tests {
     }
 
     #[rstest]
-    fn leading_system_roles_are_hoisted_billing_blocks_drop_and_scope_is_stripped() {
+    fn leading_system_roles_are_hoisted_billing_blocks_stay_and_scope_is_stripped() {
         let body = transformed(
             json!({
                 "model": "claude-sonnet-4-5",
@@ -1185,7 +1185,9 @@ mod tests {
         assert_eq!(
             body["system"],
             json!([
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=1"},
                 {"type": "text", "text": "be terse", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2"},
                 {"type": "text", "text": "leading system"}
             ])
         );
