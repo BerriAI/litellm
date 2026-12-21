@@ -1,7 +1,10 @@
 import asyncio
 import json
 import logging
+import math
+import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final
 
@@ -321,6 +324,68 @@ async def test_a_failed_batch_stops_the_async_batches_after_it() -> None:
 
     assert [len(json.loads(request.content)["texts"]) for request in captured] == [32]
 
+
+
+_SLOW_REPLY_SECONDS: Final = 1.05
+
+
+def _signed_at(request: httpx.Request) -> float:
+    return datetime.strptime(request.headers["x-amz-date"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc).timestamp()
+
+
+def test_each_sync_batch_is_signed_after_the_previous_reply_so_slow_batches_keep_a_valid_signature() -> None:
+    documents: Final = _batched_documents()[:33]
+    captured: Final[list[httpx.Request]] = []
+    score: Final = _scoring_endpoint(captured, documents)
+    replied_at: Final[list[float]] = []
+
+    def score_slowly(request: httpx.Request) -> httpx.Response:
+        time.sleep(_SLOW_REPLY_SECONDS)
+        replied_at.append(time.time())
+        return score(request)
+
+    litellm.rerank(
+        model="sagemaker/bge-reranker",
+        query=_QUERY,
+        documents=list(documents),
+        aws_region_name="eu-west-1",
+        aws_access_key_id=_ACCESS_KEY,
+        aws_secret_access_key=_SECRET_KEY,
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(score_slowly))),
+    )
+
+    first, second = captured
+    assert _signed_at(second) >= math.floor(replied_at[0]) > _signed_at(first)
+    assert _verified_sigv4_scope(second) == "eu-west-1/sagemaker"
+
+
+@pytest.mark.asyncio
+async def test_each_async_batch_is_signed_after_the_previous_reply_so_slow_batches_keep_a_valid_signature() -> None:
+    documents: Final = _batched_documents()[:33]
+    captured: Final[list[httpx.Request]] = []
+    score: Final = _scoring_endpoint(captured, documents)
+    replied_at: Final[list[float]] = []
+
+    async def score_slowly(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(_SLOW_REPLY_SECONDS)
+        replied_at.append(time.time())
+        return score(request)
+
+    async_client: Final = httpx.AsyncClient(transport=httpx.MockTransport(score_slowly))
+    await litellm.arerank(
+        model="sagemaker/bge-reranker",
+        query=_QUERY,
+        documents=list(documents),
+        aws_region_name="eu-west-1",
+        aws_access_key_id=_ACCESS_KEY,
+        aws_secret_access_key=_SECRET_KEY,
+        client=AsyncHTTPHandler(client=async_client),
+    )
+    await async_client.aclose()
+
+    first, second = captured
+    assert _signed_at(second) >= math.floor(replied_at[0]) > _signed_at(first)
+    assert _verified_sigv4_scope(second) == "eu-west-1/sagemaker"
 
 def test_tei_options_the_caller_sets_reach_every_batch() -> None:
     documents: Final = _batched_documents()[:40]
