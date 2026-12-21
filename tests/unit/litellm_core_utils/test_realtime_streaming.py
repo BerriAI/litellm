@@ -5687,12 +5687,16 @@ async def _relay_dialogue(
     typing_pause_seconds: float = 0.0,
     keepalive_seconds: float = 5.0,
     max_idle_seconds: float = 300.0,
+    drop_params: bool = False,
 ) -> tuple[list[str], MagicMock]:
     from tests.unit.llms.elevenlabs.realtime.test_elevenlabs_realtime_backend import FakeUpstream, RecordingConnect
 
     upstream: Final = FakeUpstream()
     config: Final = ElevenLabsDialogueConfig(
-        connect=RecordingConnect(upstream), keepalive_seconds=keepalive_seconds, max_idle_seconds=max_idle_seconds
+        connect=RecordingConnect(upstream),
+        keepalive_seconds=keepalive_seconds,
+        max_idle_seconds=max_idle_seconds,
+        drop_params=drop_params,
     )
     backend: Final = await config.open_backend("wss://example.test", {})
     client: Final = _client_ws_that_never_sends()
@@ -5749,9 +5753,18 @@ async def test_a_guardrail_blocked_dialogue_turn_is_refused_and_the_next_turn_is
     assert upstream_frames.count('{"flush":true}') == 1
 
 
-@pytest.mark.parametrize("between_lines", ((), ('{"keep_alive":true}',)), ids=("adjacent", "around_a_keep_alive"))
+@pytest.mark.parametrize(
+    ("between_lines", "refused_events"),
+    (
+        ((), 0),
+        (('{"keep_alive":true}',), 0),
+        (('{"type":"response.create","response":{"instructions":"Speak slowly"}}',), 1),
+        (('{"type":"response.create","response":"now"}',), 1),
+    ),
+    ids=("adjacent", "around_a_keep_alive", "around_a_refused_response_create", "around_a_malformed_response_create"),
+)
 async def test_a_masking_guardrail_masks_text_split_across_dialogue_lines(
-    phrase_guardrail: None, between_lines: tuple[str, ...]
+    phrase_guardrail: None, between_lines: tuple[str, ...], refused_events: int
 ) -> None:
     upstream_frames, client = await _relay_dialogue(
         (
@@ -5764,6 +5777,22 @@ async def test_a_masking_guardrail_masks_text_split_across_dialogue_lines(
 
     assert _spoken_texts(upstream_frames) == ["Write to [EMAIL] today"]
     assert upstream_frames[-1] == '{"close_socket":true}'
+    assert len(_error_events_sent_to(client)) == refused_events
+
+
+async def test_a_response_create_applied_under_drop_params_speaks_the_held_text(phrase_guardrail: None) -> None:
+    upstream_frames, client = await _relay_dialogue(
+        (
+            _dialogue_line("Write to test@"),
+            '{"type":"response.create","response":{"instructions":"Speak slowly"}}',
+            _dialogue_line("example.com today"),
+            '{"type":"session.close"}',
+        ),
+        drop_params=True,
+    )
+
+    assert _spoken_texts(upstream_frames) == ["Write to test@", "example.com today"]
+    assert upstream_frames.count('{"flush":true}') == 1
     assert _error_events_sent_to(client) == []
 
 

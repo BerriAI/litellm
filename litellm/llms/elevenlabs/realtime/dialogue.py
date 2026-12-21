@@ -9,7 +9,7 @@ from types import MappingProxyType
 from typing import Final, Literal
 from urllib.parse import urlencode
 
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import Self
 from websockets.exceptions import ConnectionClosed
 from websockets.frames import Close
@@ -19,6 +19,7 @@ from litellm._uuid import uuid
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.realtime_guardrails import RealtimeMessageText, realtime_guarded_item
 from litellm.llms.base_llm.realtime.transcription_protocol import (
+    RealtimeTranscriptionProtocolError,
     build_realtime_wss_url,
     error_event,
     json_mapping,
@@ -68,6 +69,7 @@ _PATH: Final = "/v1/text-to-dialogue/stream-input"
 _GENERATION_MIN_CHARACTERS: Final = 40
 _GENERATION_MIN_WORDS: Final = 8
 _MAX_INPUT_CHARACTERS: Final = 2000
+_JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _INPUT_CHUNK: Final = re.compile(
     rf".{{1,{_MAX_INPUT_CHARACTERS - 1}}}(?:\s|\Z)|.{{1,{_MAX_INPUT_CHARACTERS}}}", re.DOTALL
 )
@@ -352,12 +354,24 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
 
     def client_event_ends_turn(self, client_event: Mapping[str, object]) -> bool:
         match client_event:
-            case {"type": "response.create" | "session.close"}:
+            case {"type": "response.create"}:
+                return self._applies_response_options(client_event.get("response"))
+            case {"type": "session.close"}:
                 return True
             case {"flush": True} | {"close_socket": True} if len(client_event) == 1:
                 return True
             case _:
                 return False
+
+    def _applies_response_options(self, response: object) -> bool:
+        try:
+            ignored: Final = self._ignored_response_options(_JSON_VALUE.validate_python(response))
+        except (ValidationError, RealtimeTranscriptionProtocolError):
+            return False
+        return self._drop_params or not ignored
+
+    def _ignored_response_options(self, response: JsonValue | None) -> tuple[str, ...]:
+        return _ignored_response_settings(json_mapping(response, "response"), self._options.output_format, self._voice)
 
     def has_assistant_turn(self) -> bool:
         return False
@@ -398,10 +412,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
                 )
                 return (*self._setup(), *(json.dumps({"inputs": frame}) for frame in frames))
             case {"type": "response.create"}:
-                response: Final = json_mapping(event.get("response"), "response")
-                refusal: Final = self._refused_settings(
-                    _ignored_response_settings(response, self._options.output_format, self._voice)
-                )
+                refusal: Final = self._refused_settings(self._ignored_response_options(event.get("response")))
                 if refusal is not None:
                     raise ElevenLabsProtocolError(refusal)
                 if not self._characters:
