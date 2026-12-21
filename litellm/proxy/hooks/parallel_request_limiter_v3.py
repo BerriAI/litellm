@@ -9,10 +9,10 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import (
@@ -36,7 +36,7 @@ import litellm
 from litellm import DualCache
 from litellm._internal_context import reporting_nested_tool_call_failure, with_service_target
 from litellm._logging import verbose_proxy_logger
-from litellm.caching.redis_batch import Batch
+from litellm.caching.redis_batch import Batch, flush_post_call_redis_batches
 from litellm.caching.redis_cache import log_redis_failure
 from litellm.constants import (
     DYNAMIC_RATE_LIMIT_ERROR_THRESHOLD_PER_MINUTE,
@@ -44,7 +44,7 @@ from litellm.constants import (
     NO_MAX_TOKENS_TPM_RESERVATION_FRACTION,
     RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY,
 )
-from litellm.exceptions import ServiceUnavailableError
+from litellm.exceptions import ServiceUnavailableError, is_stream_ttft_expiry
 from litellm.google_genai.adapters.transformation import (
     generate_content_body_to_completion,
     google_genai_config_field,
@@ -56,25 +56,38 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     response_has_hidden_params,
 )
 from litellm.litellm_core_utils.attempt_settlement import release_in_background
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.deployment_pricing import provider_qualified_model
+from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_TPM_RESERVATION_ID_KEY
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
+    embedding_media_source_images,
+    instruction_text,
     split_media_for_tpm,
 )
 from litellm.litellm_core_utils.ptu_pricing import is_ptu_cost_attribution_enabled
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
+from litellm.litellm_core_utils.socket_logging import (
+    claim_turn_reservation,
+    forget_turn_give_backs,
+    register_turn_give_back,
+    wait_for_earlier_socket_turns_settled,
+)
 from litellm.litellm_core_utils.token_counter import (
     count_embedding_input_tokens,
     estimate_media_block_tokens,
+    offload_token_count,
     split_embedding_input_tokens,
 )
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
+from litellm.llms.vertex_ai.gemini.web_search_calls import without_gemini_web_search_calls
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import (
+    get_estimated_output_tokens,
     get_key_own_model_rate_limit,
     get_model_rate_limit_from_metadata,
     team_models_counting_cached_tokens,
@@ -110,6 +123,7 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
 from litellm.types.proxy.auth.customer_hierarchy import CustomerScopeAuth
+from litellm.types.responses.streaming_websocket import ResponsesWsTurnHistory, ResponsesWsTurnTokenReservation
 from litellm.types.utils import (
     CallTypes,
     Usage,
@@ -161,7 +175,7 @@ def dynamic_rate_limiter_covers(model_group: str) -> bool:
 
     if llm_router is None:
         return False
-    group: Final = llm_router.registry().group(model_group)
+    group: Final = llm_router.registry().group(model_group, field="cached_info")
     if group is None or (group.tpm is None and group.rpm is None):
         return False
     return any(
@@ -352,10 +366,23 @@ def model_limit_borrowers(user_api_key_dict: UserAPIKeyAuth, model: RateLimitedM
     return tuple(borrower for borrower in candidates if borrower.limits != NO_BORROWING)
 
 
+def _media_model_of(entry: Mapping[str, object]) -> str:
+    from litellm.router_rust.surface.registry import cost_map_backend_model
+    from litellm.types.router import Deployment
+
+    deployment: Final = Deployment.model_validate(entry)
+    return provider_qualified_model(
+        cost_map_backend_model(deployment),
+        deployment.litellm_params.model,
+        deployment.litellm_params.custom_llm_provider,
+    )
+
+
 def _resolve_media_models(router: "Router | None", model: str, team_id: str | None) -> tuple[str, ...]:
     if router is None:
         return (model,)
-    return tuple(dict.fromkeys(router.registry().names(model, kind="litellm_base_models", team_id=team_id))) or (model,)
+    listed: Final = router.registry().deployments(model, team_id=team_id) or ()
+    return tuple(dict.fromkeys(filter(None, map(_media_model_of, listed)))) or (model,)
 
 
 def _media_models(
@@ -370,7 +397,24 @@ def _resolve_media_models_via_proxy_router(model: str, team_id: str | None) -> t
     return _resolve_media_models(llm_router, model, team_id)
 
 
-def _resolve_model_group_alias_via_proxy_router(model: str) -> str | None:
+def resolve_deployment_id_group(router: "Router | None", model: str) -> str | None:
+    """The model group of the deployment ``model`` names by id, or None when ``model`` is a group name or unknown."""
+    if router is None:
+        return None
+    registry: Final = router.registry()
+    if model in registry.names(kind="group_set") or not registry.has_deployment(model):
+        return None
+    deployment: Final = registry.deployment(model)
+    return None if deployment is None else deployment.model_name
+
+
+def _resolve_deployment_id_group_via_proxy_router(model: str) -> str | None:
+    from litellm.proxy.proxy_server import llm_router
+
+    return resolve_deployment_id_group(llm_router, model)
+
+
+def resolve_model_group_alias_via_proxy_router(model: str) -> str | None:
     from litellm.proxy.proxy_server import llm_router
 
     if llm_router is None:
@@ -411,14 +455,12 @@ class RateLimitUnverifiableError(HTTPException):
 
 class PTUShareExceededError(HTTPException):
     def __init__(self, ceiling: PTUTeamCeiling, needed_tokens: int) -> None:
-        super().__init__(
-            status_code=HTTP_400_BAD_REQUEST,
-            detail={
-                "error": f"This request needs {needed_tokens} normalized tokens, more than your team's PTU share "
-                f"of {ceiling.model_group} allows in a minute ({ceiling.tpm_limit}), so it can never be admitted. "
-                "Lower max_tokens or shorten the prompt."
-            },
+        self.message: Final = (
+            f"This request needs {needed_tokens} normalized tokens, more than your team's PTU share "
+            f"of {ceiling.model_group} allows in a minute ({ceiling.tpm_limit}), so it can never be admitted. "
+            "Lower max_tokens or shorten the prompt."
         )
+        super().__init__(status_code=HTTP_400_BAD_REQUEST, detail={"error": self.message})
 
 
 _FAIL_CLOSED_RATE_LIMIT_ENFORCEMENT_FLAG: Final[TypeAdapter[bool | None]] = TypeAdapter(bool | None)
@@ -466,6 +508,7 @@ TEXT_COMPLETION_API_CALL_TYPES: Final = ("atext_completion", "text_completion")
 RERANK_API_CALL_TYPES: Final = (CallTypes.rerank.value, CallTypes.arerank.value)
 EXTRACTION_API_CALL_TYPES: Final = (CallTypes.extraction.value, CallTypes.aextraction.value)
 REALTIME_API_CALL_TYPES: Final = (CallTypes.arealtime.value,)
+SOCKET_OPEN_CALL_TYPES: Final = (*REALTIME_API_CALL_TYPES, CallTypes.aresponses_websocket.value)
 GOOGLE_GENAI_NATIVE_CALL_TYPES: Final = (
     CallTypes.generate_content.value,
     CallTypes.agenerate_content.value,
@@ -473,12 +516,8 @@ GOOGLE_GENAI_NATIVE_CALL_TYPES: Final = (
     CallTypes.agenerate_content_stream.value,
 )
 RESPONSES_API_MIN_OUTPUT_TOKENS: Final = 16
-# litellm.token_counter has no per-type handling for "input_audio" content
-# blocks (unlike images, which use use_default_image_token_count) -- it
-# silently contributes 0 tokens for them. When the block carries a base64
-# payload, the estimate is derived from the decoded byte count; when the
-# block is a reference without a payload (or the payload is missing), this
-# flat per-block floor is used instead.
+# The reservation for an "input_audio" block without a base64 payload. A block
+# with one is reserved by its decoded byte count instead.
 DEFAULT_AUDIO_TOKEN_ESTIMATE: Final = 300
 # Conservative bytes-per-token assumption for size-based audio estimation:
 # equivalent to 8 kHz mono PCM-16 (16 000 bytes/s) at 10 tokens/s. Choosing
@@ -492,7 +531,6 @@ PROJECT_ITPM_DESCRIPTOR_KEY: Final = "model_per_project_itpm"
 PROJECT_OTPM_DESCRIPTOR_KEY: Final = "model_per_project_otpm"
 ITPM_DESCRIPTOR_KEYS: Final = frozenset({PROJECT_ITPM_DESCRIPTOR_KEY, "model_per_key_itpm", "model_per_team_itpm"})
 OTPM_DESCRIPTOR_KEYS: Final = frozenset({PROJECT_OTPM_DESCRIPTOR_KEY, "model_per_key_otpm", "model_per_team_otpm"})
-PTU_TEAM_DESCRIPTOR_KEY: Final = "model_per_team_ptu"
 # How long an acquired slot counts toward the in-flight total before it is
 # considered leaked (worker crashed without any release callback firing) and
 # pruned. Also the longest request duration the gauge can track: a request
@@ -626,6 +664,10 @@ class _NativeIo(TypedDict):
 _NativeOp: TypeAlias = tuple[
     str, str, CounterKind, int | float, int | None, str | None, Literal["redis", "local"] | None
 ]
+
+
+_NATIVE_OPS: Final = TypeAdapter(tuple[_NativeOp, ...])
+_OPTIONAL_LIMIT: Final[TypeAdapter[int | None]] = TypeAdapter(int | None)
 
 
 def reservation_operation(op: _NativeOp) -> ReservationOperation:
@@ -800,6 +842,7 @@ class RequestRateLimiterStash:
     rate_limit_response: RateLimitResponse | None = None
     parallel_slot: ParallelSlotAcquisition | None = None
     parallel_slot_reused_at: datetime | None = None
+    parallel_slot_passes_to_realtime_session: bool = False
     parallel_slot_release_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
     reserved_tokens: int = 0
     reserved_model: RateLimitedModel | None = None
@@ -827,13 +870,30 @@ class RequestRateLimiterStash:
     tpm_limited_tags: frozenset[str] = field(default_factory=frozenset)
     socket_agent_windows: tuple[RateLimitDescriptor, ...] = ()
     socket_turn_owner: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    socket_turn_reservations: Mapping[str, tuple[ReservationOperation, ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
     native_state: "ParallelRequestLimiterState | None" = None
+    slot_lender: "ParallelRequestLimiterState | None" = None
+    keeps_own_limiter_state: bool = False
     native_capacity_state: "ModelCapacityState | None" = None
 
     def native_capacity(self, create: Callable[[], "ModelCapacityState"]) -> "ModelCapacityState":
         if self.native_capacity_state is None:
             self.native_capacity_state = create()
         return self.native_capacity_state
+
+    def hold_socket_turn_reservation(self, refund: tuple[ReservationOperation, ...]) -> str:
+        reservation_id: Final = uuid.uuid4().hex
+        self.socket_turn_reservations = MappingProxyType({**self.socket_turn_reservations, reservation_id: refund})
+        return reservation_id
+
+    def claim_socket_turn_reservation(self, reservation_id: str) -> tuple[ReservationOperation, ...]:
+        refund: Final = self.socket_turn_reservations.get(reservation_id, ())
+        self.socket_turn_reservations = MappingProxyType(
+            {held_id: held for held_id, held in self.socket_turn_reservations.items() if held_id != reservation_id}
+        )
+        return refund
 
 
 @dataclass(frozen=True, slots=True)
@@ -884,6 +944,19 @@ def get_or_create_request_stash() -> RequestRateLimiterStash:
     return stash
 
 
+@contextmanager
+def borrowing_request_slot(lender: RequestRateLimiterStash | None) -> Generator[None]:
+    token: Final = _request_stash.set(
+        RequestRateLimiterStash(
+            slot_lender=None if lender is None else lender.native_state, keeps_own_limiter_state=True
+        )
+    )
+    try:
+        yield
+    finally:
+        _request_stash.reset(token)
+
+
 def claim_request_stash_for_data(data: Mapping[str, object]) -> RequestRateLimiterStash:
     stash: Final = get_or_create_request_stash()
     owner_call_id: Final = data.get("litellm_call_id")
@@ -896,6 +969,13 @@ def mark_parallel_slot_reused_by_tool_calls() -> None:
     stash: Final = get_request_stash()
     if stash is not None:
         stash.parallel_slot_reused_at = datetime.now()  # noqa: DTZ005  # naive like the logged end_time it is compared with
+
+
+def pass_parallel_slot_to_realtime_session() -> None:
+    """Let the realtime session the request starts next keep the request's slot instead of taking a second one."""
+    stash: Final = get_request_stash()
+    if stash is not None:
+        stash.parallel_slot_passes_to_realtime_session = True
 
 
 def _ended_before_slot_reuse(ended_at: datetime | None, reused_at: datetime | None) -> bool:
@@ -969,26 +1049,6 @@ def request_stash_for_callback(kwargs: Mapping[str, object]) -> RequestRateLimit
     if call_stash is not None:
         return call_stash
     return get_request_stash() if _is_socket_turn(kwargs) else None
-
-
-_SOCKET_TURN_UNCOUNTED_DESCRIPTOR_KEYS: Final = frozenset(
-    {*ITPM_DESCRIPTOR_KEYS, *OTPM_DESCRIPTOR_KEYS, PTU_TEAM_DESCRIPTOR_KEY}
-)
-
-
-def socket_turn_tpm_windows(descriptors: Sequence[RateLimitDescriptor]) -> tuple[RateLimitDescriptor, ...]:
-    return tuple(
-        RateLimitDescriptor(
-            key=descriptor["key"],
-            value=descriptor["value"],
-            rate_limit=RateLimitDescriptorRateLimitObject(
-                tokens_per_unit=tokens_per_unit, window_size=(descriptor.get("rate_limit") or {}).get("window_size")
-            ),
-        )
-        for descriptor in descriptors
-        if descriptor["key"] not in _SOCKET_TURN_UNCOUNTED_DESCRIPTOR_KEYS
-        and (tokens_per_unit := (descriptor.get("rate_limit") or {}).get("tokens_per_unit")) is not None
-    )
 
 
 def _mcp_scope(user_api_key_dict: UserAPIKeyAuth | None, server: MCPServer) -> Mapping[str, object]:
@@ -1108,17 +1168,13 @@ def _embedding_input_type(request: Mapping[str, object] | None) -> str | None:
 
 
 def _instruction_text(request: Mapping[str, object], call_type: str | None) -> str:
-    instructions: Final = (
+    return instruction_text(
         request.get("system")
         if call_type in ANTHROPIC_MESSAGES_CALL_TYPES
         else request.get("instructions")
         if call_type in RESPONSES_API_CALL_TYPES
         else None
     )
-    if isinstance(instructions, str):
-        return instructions
-    texts: Final = (as_str_mapping(block) for block in as_object_list(instructions) or ())
-    return "".join(text for block in texts if block is not None and isinstance(text := block.get("text"), str))
 
 
 def _with_system_message(messages: object, system: str) -> object:
@@ -1147,10 +1203,11 @@ def _merge_ratelimit_statuses_into_additional_headers(
     """
     Return ``additional_headers`` extended with
     ``x-ratelimit-{descriptor_key}-{remaining|limit}-{rate_limit_type}``
-    entries. Non-mutating so callers pick their own target dict.
+    entries, the tightest remaining allowance winning when several counters share
+    a header. Non-mutating so callers pick their own target dict.
     """
     merged: Final[dict[str, object]] = dict(additional_headers)
-    for status in statuses:
+    for status in sorted(statuses, key=lambda status: status["limit_remaining"], reverse=True):
         prefix = f"x-ratelimit-{status['descriptor_key']}"
         merged[f"{prefix}-remaining-{status['rate_limit_type']}"] = status["limit_remaining"]
         merged[f"{prefix}-limit-{status['rate_limit_type']}"] = status["current_limit"]
@@ -1188,7 +1245,8 @@ class ParallelRequestLimiterHook(CustomLogger):
         internal_usage_cache: InternalUsageCache,
         time_provider: Callable[[], datetime] | None = None,
         tag_rate_limit_resolver: TagRateLimitResolver = resolve_tag_rate_limits_from_db,
-        model_group_resolver: Callable[[str], str | None] = _resolve_model_group_alias_via_proxy_router,
+        model_group_resolver: Callable[[str], str | None] = resolve_model_group_alias_via_proxy_router,
+        deployment_id_group_resolver: Callable[[str], str | None] = _resolve_deployment_id_group_via_proxy_router,
         counted_models_resolver: Callable[[str, str | None], Sequence[str]] = _resolve_counted_models_via_proxy_router,
         media_model_resolver: Callable[[str, str | None], tuple[str, ...]] = _resolve_media_models_via_proxy_router,
         ptu_team_ceiling_resolver: Callable[
@@ -1202,6 +1260,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         self.time_provider = time_provider or datetime.now
         self.tag_rate_limit_resolver = tag_rate_limit_resolver
         self.model_group_resolver = model_group_resolver
+        self.deployment_id_group_resolver = deployment_id_group_resolver
         self.counted_models_resolver = counted_models_resolver
         self.media_model_resolver = media_model_resolver
         self.ptu_team_ceiling_resolver = ptu_team_ceiling_resolver
@@ -1329,6 +1388,96 @@ class ParallelRequestLimiterHook(CustomLogger):
             handle_rate_limit_error(self, response, scoped.descriptors, requested_model)
 
     @with_service_target(RATE_LIMITS_TARGET)
+    async def reserve_token_limits_for_turn(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        requested_model: str | None,
+        turn: Mapping[str, object],
+        history: ResponsesWsTurnHistory,
+    ) -> ResponsesWsTurnTokenReservation | None:
+        connection_stash: Final = get_request_stash()
+        if not self.tpm_reservation_enabled or connection_stash is None:
+            await self.enforce_token_limits_for_frame(user_api_key_dict, requested_model)
+            return None
+        from litellm.proxy.hooks.parallel_request_limiter_v3_native import scoped_inputs
+
+        selection: Final = {
+            "kind": "socket_turn",
+            "agent_windows": [dict(window) for window in connection_stash.socket_agent_windows],
+            "project_io": False,
+        }
+        try:
+            inputs: Final = await scoped_inputs(
+                self,
+                user_api_key_dict,
+                MappingProxyType(
+                    {"model": requested_model, "metadata": {"tags": sorted(connection_stash.tpm_limited_tags)}}
+                ),
+                CallTypes.aresponses_websocket.value,
+            )
+            built: Final = await run_scoped_action(self, inputs, selection, {"kind": "build"})
+            if not built.descriptors:
+                return None
+            estimate: Final = await self._socket_turn_token_estimate(
+                user_api_key_dict, requested_model, turn, _OPTIONAL_LIMIT.validate_python(built.reply["min_tpm_limit"])
+            )
+            await wait_for_earlier_socket_turns_settled()
+            reserved: Final = await run_scoped_action(
+                self,
+                inputs,
+                selection,
+                {
+                    "kind": "reserve_socket_turn",
+                    "input_tokens": estimate.input_tokens,
+                    "output_tokens": estimate.output_tokens,
+                    "history_tokens": history.uncached_tokens,
+                    "history_tokens_with_cached": history.tokens_with_cached,
+                },
+            )
+            response: Final = _native_reply(reserved.reply)
+        except RateLimitUnverifiableError as unverifiable:
+            raise ServiceUnavailableError(
+                message=RATE_LIMIT_UNVERIFIABLE_MESSAGE, llm_provider="litellm_proxy", model=requested_model or ""
+            ) from unverifiable
+        if response["overall_code"] == "OVER_LIMIT":
+            handle_rate_limit_error(self, response, reserved.descriptors, requested_model)
+        reservation_id: Final = connection_stash.hold_socket_turn_reservation(
+            tuple(map(reservation_operation, _NATIVE_OPS.validate_python(reserved.reply["refunds"])))
+        )
+
+        async def refund() -> None:
+            forget_turn_give_backs((reservation_id,))
+            await increment_reservation_aware_tokens(
+                self,
+                connection_stash.claim_socket_turn_reservation(reservation_id),
+                user_api_key_dict.parent_otel_span,
+            )
+
+        register_turn_give_back(reservation_id, refund)
+        return ResponsesWsTurnTokenReservation(
+            metadata=MappingProxyType({SOCKET_TURN_TPM_RESERVATION_ID_KEY: reservation_id}), refund=refund
+        )
+
+    async def _socket_turn_token_estimate(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        requested_model: str | None,
+        turn: Mapping[str, object],
+        min_tpm_limit: int | None,
+    ) -> RequestTokenEstimate:
+        estimate: Final = await offload_token_count(estimate_tokens_and_unpriced_media)(
+            data={"model": requested_model, **turn},
+            min_configured_tpm_limit=min_tpm_limit,
+            call_type=CallTypes.aresponses.value,
+            configured_output_tokens=get_estimated_output_tokens(
+                user_api_key_dict=user_api_key_dict, model_name=requested_model
+            ),
+            team_id=user_api_key_dict.team_id,
+            media_model_resolver=self.media_model_resolver,
+        )
+        return socket_turn_estimate(estimate, turn)
+
+    @with_service_target(RATE_LIMITS_TARGET)
     async def charge_realtime_turn_usage(
         self, user_api_key_dict: UserAPIKeyAuth, requested_model: str | None, usage: Usage
     ) -> None:
@@ -1406,18 +1555,22 @@ class ParallelRequestLimiterHook(CustomLogger):
             callback_kwargs: Final = _callback_kwargs_mapping(kwargs)
             stash: Final = get_request_stash_for_call(_call_id_from_callback_kwargs(callback_kwargs))
             turn: Final = stash is None and _is_socket_turn(callback_kwargs)
-            native_state = _native_state(self, get_request_stash() if turn else stash)
-            await self.native_companion.log_success(
-                native_state,
-                callback_kwargs,
-                response_obj,  # pyright: ignore[reportUnknownArgumentType]  # hook arguments are unannotated
-                end_time,  # pyright: ignore[reportUnknownArgumentType]  # hook arguments are unannotated
-                None if stash is None else stash.parallel_slot_reused_at,
-                _settlement_resolved(self, callback_kwargs, native_state),
-                token_rate_limit_type(),
-                request=post_call_request() if self.rate_limits.has_redis else None,
-                turn=turn,
-            )
+            turn_reservation: Final = _claimed_socket_turn_reservation(callback_kwargs) if turn else ()
+            try:
+                native_state = _native_state(self, get_request_stash() if turn else stash)
+                await self.native_companion.log_success(
+                    native_state,
+                    callback_kwargs,
+                    response_obj,  # pyright: ignore[reportUnknownArgumentType]  # hook arguments are unannotated
+                    end_time,  # pyright: ignore[reportUnknownArgumentType]  # hook arguments are unannotated
+                    None if stash is None else stash.parallel_slot_reused_at,
+                    _settlement_resolved(self, callback_kwargs, native_state),
+                    token_rate_limit_type(),
+                    request=post_call_request() if self.rate_limits.has_redis else None,
+                    turn=turn,
+                )
+            finally:
+                await _refund_turn_reservation_after_its_usage(self, turn_reservation)
         except Exception as e:
             verbose_proxy_logger.exception("Error in rate limit success event: %s", e)
             if native_state is not None:
@@ -1454,27 +1607,35 @@ class ParallelRequestLimiterHook(CustomLogger):
         """
         On failure: release max_parallel_requests and refund the upfront TPM reservation, in the native
         limiter, only against the scopes the reservation actually charged. A failed stream whose partial
-        usage was recovered settles the reservation at that usage instead of refunding it.
+        usage was recovered settles the reservation at that usage instead of refunding it. An attempt cut by
+        stream_ttft_timeout keeps both, since the request goes on to its fallback and its own end settles them.
         """
         from litellm.proxy.hooks.parallel_request_limiter_v3_native import post_call_request
 
         try:
             failed_call: Final = _callback_kwargs_mapping(kwargs)
             stash: Final = get_request_stash_for_call(_call_id_from_callback_kwargs(failed_call))
+            exception: Final = failed_call.get("exception")
+            if stash is not None and isinstance(exception, BaseException) and is_stream_ttft_expiry(exception):
+                return
             turn: Final = stash is None and _is_socket_turn(failed_call)
             native_state: Final = _native_state(self, get_request_stash() if turn else stash)
             if native_state is None and not turn:
                 return
-            provider_billed: Final = is_answer_without_an_image(failed_call.get("exception"))
-            await self.native_companion.log_failure(
-                native_state,
-                failed_call,
-                _settlement_resolved(self, failed_call, native_state) if turn or provider_billed else {},
-                token_rate_limit_type(),
-                request=post_call_request() if self.rate_limits.has_redis else None,
-                turn=turn,
-                provider_billed=provider_billed,
-            )
+            turn_reservation: Final = _claimed_socket_turn_reservation(failed_call) if turn else ()
+            provider_billed: Final = is_answer_without_an_image(exception)
+            try:
+                await self.native_companion.log_failure(
+                    native_state,
+                    failed_call,
+                    _settlement_resolved(self, failed_call, native_state) if turn or provider_billed else {},
+                    token_rate_limit_type(),
+                    request=post_call_request() if self.rate_limits.has_redis else None,
+                    turn=turn,
+                    provider_billed=provider_billed,
+                )
+            finally:
+                await _refund_turn_reservation_after_its_usage(self, turn_reservation)
         except Exception as e:
             verbose_proxy_logger.exception("Error in rate limit failure event: %s", e)
 
@@ -1533,6 +1694,9 @@ class ParallelRequestLimiterHook(CustomLogger):
         key object's current max_parallel_requests configuration, which can change mid-request) decides
         whether there is anything to release.
         """
+        await self.async_release_request_parallel_slot()
+
+    async def release_realtime_session_slot(self, user_api_key_dict: UserAPIKeyAuth) -> None:
         await self.async_release_request_parallel_slot()
 
     @with_service_target(RATE_LIMITS_TARGET)
@@ -1928,6 +2092,13 @@ def rate_limited_model(limiter: ParallelRequestLimiterHook, requested_model: str
     )
 
 
+def rate_limit_candidates(limiter: ParallelRequestLimiterHook, model: str) -> tuple[str, ...]:
+    """Every name ``model`` is rate limited under: itself, its ``-latest`` target, and its model group when it is a deployment id."""
+    latest: Final = expand_model_latest_alias(model)
+    group: Final = limiter.deployment_id_group_resolver(model) if model else None
+    return latest if not group or group in latest else (*latest, group)
+
+
 def _rate_limited_models(
     limiter: ParallelRequestLimiterHook, model: RateLimitedModel | None
 ) -> tuple[RateLimitedModel, ...]:
@@ -1937,7 +2108,7 @@ def _rate_limited_models(
         model,
         *(
             target
-            for candidate in expand_model_latest_alias(model.requested)[1:]
+            for candidate in rate_limit_candidates(limiter, model.requested)[1:]
             if (target := rate_limited_model(limiter, candidate)) is not None
         ),
     )
@@ -2151,12 +2322,8 @@ def _estimate_audio_content_tokens(messages: object) -> int:
 
 def _strip_audio_content_blocks(messages: object) -> object:
     """
-    Drop ``input_audio`` content blocks before passing ``messages`` to
-    ``token_counter``, which raises ``ValueError`` on them (no per-type
-    handling, unlike images). The audio contribution is added back
-    separately via ``DEFAULT_AUDIO_TOKEN_ESTIMATE`` so the rest of the
-    message (text/images/tools) still gets counted accurately instead of
-    the whole call falling back to the cheap char-count estimate.
+    Drop ``input_audio`` content blocks before ``token_counter`` counts the rest, since the reservation prices
+    audio by its decoded size through ``_estimate_audio_content_tokens`` instead of the counter's duration estimate.
     """
     if not isinstance(messages, list):
         return messages
@@ -2274,6 +2441,7 @@ def estimate_precise_input_tokens(
             lambda: limiter.media_model_resolver(model or "", team_id),
             model,
             _embedding_input_type(request),
+            embedding_media_source_images(request, _embedding_input_type(request)),
         )
         if is_embedding_request
         else (None, 0)
@@ -2362,14 +2530,33 @@ async def run_scoped(
 ) -> _ScopedReply:
     """Build an entry point's descriptors with the native pre-call's builder from the same typed key
     records and lookups, then run ``action`` on them. A Python error the builder reproduces is raised."""
+    from litellm.proxy.hooks.parallel_request_limiter_v3_native import scoped_inputs
+
+    return await run_scoped_action(
+        limiter,
+        await scoped_inputs(limiter, user_api_key_dict, data, call_type, lookups=lookups),
+        selection,
+        action,
+        state=state,
+        batched=batched,
+    )
+
+
+async def run_scoped_action(
+    limiter: ParallelRequestLimiterHook,
+    inputs: Mapping[str, object],
+    selection: Mapping[str, object],
+    action: Mapping[str, object],
+    *,
+    state: "ParallelRequestLimiterState | None" = None,
+    batched: bool = True,
+) -> _ScopedReply:
     from litellm.proxy.hooks.parallel_request_limiter_v3_native import (
         _descriptors,  # pyright: ignore[reportPrivateUsage]  # the native's own descriptor shape
         pre_call_request,
         raise_wire_abort,
-        scoped_inputs,
     )
 
-    inputs: Final = await scoped_inputs(limiter, user_api_key_dict, data, call_type, lookups=lookups)
     reply: Final = await limiter.native_companion.run_scoped(
         {**inputs, "selection": selection, "action": action},
         state=state,
@@ -2493,6 +2680,57 @@ async def _release_request_capacity_when_admitted(
         )
 
 
+async def replacement_model_allowed(limiter: ParallelRequestLimiterHook, caller: UserAPIKeyAuth, model: str) -> bool:
+    """Reserve only model limits the pre-call hook did not already charge, including when aliases share a group."""
+    stash: Final = get_request_stash()
+    admitted: Final = stash.rate_limit_response if stash is not None else None
+    statuses: Final = admitted["statuses"] if admitted is not None else ()
+    usage: Final = {
+        (s["descriptor_key"], s.get("descriptor_value"), s["rate_limit_type"]): s["current_limit"]
+        - s["limit_remaining"]
+        for s in statuses
+    }
+    target: Final = await run_scoped(
+        limiter, caller, {"model": model}, {"kind": "fallback_target"}, {"kind": "build"}, call_type="aembedding"
+    )
+
+    def outstanding(descriptor: RateLimitDescriptor) -> RateLimitDescriptor | None:
+        limits: Final = descriptor["rate_limit"] or RateLimitDescriptorRateLimitObject()
+        identity: Final = descriptor["key"], descriptor["value"]
+        requests: Final = usage.get((*identity, "requests"))
+        tokens: Final = usage.get((*identity, "tokens"))
+        rpm: Final = limits.get("requests_per_unit")
+        tpm: Final = limits.get("tokens_per_unit")
+        if requests is not None and rpm is not None and requests > rpm:
+            return None
+        if tokens is not None and tpm is not None and tokens > tpm:
+            return None
+        return RateLimitDescriptor(
+            key=descriptor["key"],
+            value=descriptor["value"],
+            rate_limit=RateLimitDescriptorRateLimitObject(
+                requests_per_unit=rpm if requests is None else None,
+                tokens_per_unit=tpm if tokens is None else None,
+                window_size=limits.get("window_size"),
+            ),
+        )
+
+    checked: Final = tuple(outstanding(d) for d in target.descriptors)
+    if None in checked:
+        return False
+    remaining: Final = tuple(
+        d
+        for d in checked
+        if d is not None
+        and d["rate_limit"]
+        and (d["rate_limit"].get("requests_per_unit") is not None or d["rate_limit"].get("tokens_per_unit") is not None)
+    )
+    if not remaining:
+        return True
+    response: Final = await should_rate_limit(limiter, remaining, skip_parallel_check=True)
+    return response["overall_code"] != "OVER_LIMIT"
+
+
 async def fallback_target_allowed(
     limiter: ParallelRequestLimiterHook,
     user_api_key_dict: UserAPIKeyAuth,
@@ -2584,6 +2822,21 @@ def _project_io_refund_operations(
     )
 
 
+def socket_turn_reservation_id(kwargs: Mapping[str, object], key: str) -> str | None:
+    litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or MappingProxyType({})
+    buckets: Final = (as_str_mapping(litellm_params.get(bucket)) for bucket in ("metadata", "litellm_metadata"))
+    reservation_ids: Final = (bucket.get(key) for bucket in buckets if bucket)
+    return next((held for held in reservation_ids if isinstance(held, str)), None)
+
+
+def _claimed_socket_turn_reservation(kwargs: Mapping[str, object]) -> tuple[ReservationOperation, ...]:
+    connection_stash: Final = get_request_stash()
+    reservation_id: Final = socket_turn_reservation_id(kwargs, SOCKET_TURN_TPM_RESERVATION_ID_KEY)
+    if connection_stash is None or reservation_id is None or not claim_turn_reservation(reservation_id):
+        return ()
+    return connection_stash.claim_socket_turn_reservation(reservation_id)
+
+
 def _native_operation(operation: ReservationOperation) -> _NativeOp:
     if isinstance(operation, CounterIncrement):
         scope: Final = operation.counter.scope
@@ -2621,6 +2874,15 @@ async def increment_reservation_aware_tokens(
     await limiter.native_companion.reservation_aware(
         [_native_operation(operation) for operation in pipeline_operations]
     )
+
+
+async def _refund_turn_reservation_after_its_usage(
+    limiter: ParallelRequestLimiterHook, turn_reservation: Sequence[ReservationOperation]
+) -> None:
+    if not turn_reservation:
+        return
+    await flush_post_call_redis_batches()
+    await increment_reservation_aware_tokens(limiter, turn_reservation)
 
 
 def _team_counts_cached_tokens_from_request_metadata(
@@ -2821,7 +3083,9 @@ def estimate_tokens_and_unpriced_media(
     )
     messages, prompt, raw_input = selected_fields
     original_input: Final = (
-        billable_input_since_newest_compaction(raw_input) if call_type in RESPONSES_API_CALL_TYPES else raw_input
+        without_gemini_web_search_calls(billable_input_since_newest_compaction(raw_input))
+        if call_type in RESPONSES_API_CALL_TYPES
+        else raw_input
     )
 
     media_source: Final = messages if messages is not None else original_input
@@ -2841,6 +3105,7 @@ def estimate_tokens_and_unpriced_media(
             lambda: _media_models(media_model_resolver, fallback_model or "", team_id),
             fallback_model,
             _embedding_input_type(estimable_data),
+            embedding_media_source_images(estimable_data, _embedding_input_type(estimable_data)),
         )
         if include_media and is_embedding_call
         else (original_input, 0, False)
@@ -2872,7 +3137,7 @@ def estimate_tokens_and_unpriced_media(
     generates_no_output: Final = (
         _is_embedding_request(request_data, call_type)
         or call_type in EXTRACTION_API_CALL_TYPES
-        or call_type in REALTIME_API_CALL_TYPES
+        or call_type in SOCKET_OPEN_CALL_TYPES
     )
 
     base_output_floor: Final = no_max_tokens_output_floor(min_configured_tpm_limit)
@@ -2962,6 +3227,10 @@ def request_token_estimate(
     )
 
 
+def socket_turn_estimate(estimate: RequestTokenEstimate, turn: Mapping[str, object]) -> RequestTokenEstimate:
+    return replace(estimate, output_tokens=0) if turn.get("generate") is False else estimate
+
+
 def dispatched_token_estimate(
     data: object,
     min_configured_tpm_limit: int,
@@ -2995,7 +3264,7 @@ def token_rate_limit_type() -> Literal["output", "input", "total"]:
 
 def resolve_rate_limited_model(
     requested_model: str | None,
-    model_group_resolver: Callable[[str], str | None] = _resolve_model_group_alias_via_proxy_router,
+    model_group_resolver: Callable[[str], str | None] = resolve_model_group_alias_via_proxy_router,
 ) -> RateLimitedModel | None:
     if not requested_model:
         return None

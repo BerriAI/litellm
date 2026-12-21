@@ -11,10 +11,6 @@
 //!
 //! The flush runs as a [`crate::periodic::PeriodicJob`] every `PROXY_BATCH_WRITE_AT` seconds and
 //! once more on shutdown, as `update_gateway_requests_job` does.
-//!
-//! Accepted differences: the proxy's `use_redis_transaction_buffer` path, which pushes snapshots
-//! to Redis for one lock-holding pod to write, is not ported, because a config that sets it is
-//! answered by Python.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -100,6 +96,32 @@ impl GatewayRequests {
             .collect();
         lines.sort();
         lines.join("\n")
+    }
+
+    /// `flush_gateway_requests` over a Redis buffer: appends the drained snapshot to the list the
+    /// Python writer drains, and keeps it for the next flush when Redis refuses it.
+    pub(crate) async fn flush_buffer(
+        &self,
+        buffer: &litellm_redis_store::transaction_buffer::TransactionBuffer,
+    ) {
+        let snapshot = self.drain();
+        let counts: Vec<_> = snapshot
+            .iter()
+            .map(|(key, count)| {
+                (
+                    key.date.clone(),
+                    <&str>::from(key.category).to_owned(),
+                    key.route.to_owned(),
+                    Some(i32::from(key.status_code)),
+                    count.successful,
+                    count.failed,
+                )
+            })
+            .collect();
+        if let Err(error) = buffer.gateway_counts(&counts).await {
+            tracing::warn!(%error, "Redis gateway count push failed");
+            self.restore(snapshot);
+        }
     }
 
     fn drain(&self) -> Snapshot {

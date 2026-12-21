@@ -13,7 +13,7 @@ interface ChatShellContextValue {
   userRole: string;
   premiumUser: boolean;
   selectedMCPServers: string[];
-  setSelectedMCPServers: (servers: string[]) => void;
+  setSelectedMCPServers: React.Dispatch<React.SetStateAction<string[]>>;
   conversations: Conversation[];
   activeConversation: Conversation | null;
   activeConversationId: string | null;

@@ -5,7 +5,7 @@ import pytest
 from prometheus_client.metrics import MetricWrapperBase
 
 from litellm.accounting import metrics
-from litellm.accounting.metrics import Cadence, record_backlog, record_storage
+from litellm.accounting.metrics import Cadence, record_backlog, record_deferred, record_storage
 from litellm.repositories.accounting_delivery_repository import DeliveryBacklog, DeliveryStorage
 
 _BACKLOG = DeliveryBacklog(pending_count=4, parked_count=1, oldest_pending_seconds=-3.0)
@@ -35,6 +35,17 @@ def test_delivery_metrics_publish_backlog_and_clamp_clock_skew() -> None:
     assert _sample(instruments.batch_time, "_count") == batches_before + 1
 
 
+def test_deferred_deliveries_add_up_across_flushes() -> None:
+    instruments = metrics._instruments()
+    assert instruments is not None
+    before = _sample(instruments.deferred, "_total")
+
+    record_deferred(3)
+    record_deferred(2)
+
+    assert _sample(instruments.deferred, "_total") == before + 5
+
+
 def test_importing_metrics_defers_prometheus_client_import(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -62,6 +73,7 @@ def test_delivery_metrics_are_skipped_when_prometheus_client_is_not_installed(
 
     assert module.record_backlog(_BACKLOG, 0.5) is None
     assert module.record_storage(_STORAGE) is None
+    assert module.record_deferred(2) is None
 
 
 def test_cadence_is_due_once_per_interval() -> None:

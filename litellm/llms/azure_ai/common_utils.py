@@ -10,6 +10,8 @@ from urllib.parse import urlparse
 import httpx
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import SupportsGet
+from litellm.llms.azure.common_utils import has_explicit_azure_entra_credentials
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
 from litellm.secret_managers.main import get_secret_str
@@ -374,8 +376,15 @@ class AzureFoundryModelInfo(BaseLLMModelInfo):
         return api_base or litellm.api_base or get_secret_str("AZURE_AI_API_BASE")
 
     @staticmethod
-    def get_api_key(api_key: str | None = None) -> str | None:
-        return api_key or litellm.api_key or get_secret_str("AZURE_AI_API_KEY")
+    def get_api_key(
+        api_key: str | None = None,
+        litellm_params: SupportsGet | None = None,
+    ) -> str | None:
+        if api_key:
+            return api_key
+        if has_explicit_azure_entra_credentials(litellm_params):
+            return None
+        return litellm.api_key or get_secret_str("AZURE_AI_API_KEY")
 
     @staticmethod
     def get_api_version(api_version: str | None = None) -> str | None:

@@ -291,6 +291,9 @@ pub(crate) enum HostCall {
         model: String,
         fallback_depth: u32,
         retry: u32,
+        excluded_ids: Vec<String>,
+        skipped_ids: Vec<String>,
+        target_order: Option<i64>,
     },
     Cache(CacheCall),
     /// The deployment build's `os.environ/` references: answered with one value per ref.
@@ -342,6 +345,7 @@ pub(crate) enum HostCallResponse {
     /// host reports when it ends (`deferred`), with its tokens.
     Served {
         total_tokens: u64,
+        cached_tokens: u64,
         blocked: Option<Blocked>,
         deferred: bool,
         tracks_usage: Option<bool>,
@@ -888,18 +892,26 @@ impl RouterHost for PythonRouterHost {
             refused_ids: attempt.refused_ids.clone(),
             provider_refused_window: attempt.provider_refused_window,
         };
-        let (result, blocked, deferred, tracks_usage) = match call_host(call).await {
-            HostCallResponse::Attempt(result) => (result, None, false, None),
+        let (result, cached_tokens, blocked, deferred, tracks_usage) = match call_host(call).await {
+            HostCallResponse::Attempt(result) => (result, 0, None, false, None),
             HostCallResponse::Served {
                 total_tokens,
+                cached_tokens,
                 blocked,
                 deferred,
                 tracks_usage,
-            } => (Ok(total_tokens), blocked, deferred, tracks_usage),
+            } => (
+                Ok(total_tokens),
+                cached_tokens,
+                blocked,
+                deferred,
+                tracks_usage,
+            ),
             _ => unreachable!("{CHECKED}"),
         };
         result
             .map(|total_tokens| Served {
+                cached_tokens,
                 blocked,
                 deferred,
                 tracks_usage,
@@ -957,6 +969,9 @@ impl RouterHost for PythonRouterHost {
             model: pre.name.to_owned(),
             fallback_depth: pre.fallback_depth,
             retry: pre.retry,
+            excluded_ids: pre.excluded_ids.to_vec(),
+            skipped_ids: pre.skipped_ids.to_vec(),
+            target_order: pre.target_order,
         };
         let HostCallResponse::PreRoute(routed) = raised_as_error(call_host(call).await)? else {
             unreachable!("{CHECKED}");
@@ -1030,7 +1045,7 @@ impl RouterHost for PythonRouterHost {
         &self,
         ctx: &RoutingContext<'_>,
         candidates: Vec<Arc<Deployment>>,
-    ) -> Result<CallbackFiltered, Error> {
+    ) -> Result<CallbackFiltered, AttemptError> {
         let (scope, group) = ctx.scope.wire();
         let joined = |own: &[String], walked: &[String]| [own, walked].concat();
         let call = HostCall::Select {
@@ -1049,7 +1064,7 @@ impl RouterHost for PythonRouterHost {
         let HostCallResponse::Filtered(result) = call_host(call).await else {
             unreachable!("{CHECKED}");
         };
-        let (ids, preferred) = result.map_err(Error::from)?;
+        let (ids, preferred) = result?;
         Ok(CallbackFiltered {
             kept: candidates_in_id_order(&candidates, &ids),
             preferred,

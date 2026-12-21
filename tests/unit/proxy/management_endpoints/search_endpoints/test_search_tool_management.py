@@ -7,10 +7,12 @@ from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import respx
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 # Import proxy_server module first to ensure it's initialized
+import litellm
 import litellm.proxy.proxy_server as ps
 from litellm.proxy._types import (
     LiteLLM_ObjectPermissionTable,
@@ -28,6 +30,16 @@ from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stub
 client = TestClient(app)
 
 
+def test_dashboard_discovers_seltz_with_its_display_name() -> None:
+    with _override_auth(UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)):
+        response: Final = client.get("/search_tools/ui/available_providers")
+
+    assert response.status_code == 200, response.text
+    assert [provider for provider in response.json()["providers"] if provider["provider_name"] == "seltz"] == [
+        {"provider_name": "seltz", "ui_friendly_name": "Seltz"}
+    ]
+
+
 def test_dashboard_discovers_webiq_with_its_display_name() -> None:
     with _override_auth(UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)):
         response: Final = client.get("/search_tools/ui/available_providers")
@@ -36,6 +48,16 @@ def test_dashboard_discovers_webiq_with_its_display_name() -> None:
     assert [provider for provider in response.json()["providers"] if provider["provider_name"] == "webiq"] == [
         {"provider_name": "webiq", "ui_friendly_name": "Microsoft Web IQ"}
     ]
+
+
+def test_dashboard_omits_the_litellm_proxy_provider_its_form_cannot_configure() -> None:
+    with _override_auth(UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)):
+        response: Final = client.get("/search_tools/ui/available_providers")
+
+    assert response.status_code == 200, response.text
+    provider_names: Final = [provider["provider_name"] for provider in response.json()["providers"]]
+    assert "tavily" in provider_names
+    assert "litellm_proxy" not in provider_names
 
 
 @pytest.mark.asyncio
@@ -973,10 +995,11 @@ def _fake_registry(db_rows: list) -> MagicMock:
         return row
 
     async def _update(search_tool_id, search_tool, **_):
-        row = _search_tool_row(
-            search_tool["search_tool_name"],
-            provider=search_tool.get("litellm_params", {}).get("search_provider", "tavily"),
-        )
+        row = {
+            **_search_tool_row(search_tool["search_tool_name"]),
+            "search_tool_id": search_tool_id,
+            "litellm_params": dict(search_tool["litellm_params"]),
+        }
         db_rows[:] = [row if existing["search_tool_id"] == search_tool_id else existing for existing in db_rows]
         return row
 
@@ -1069,6 +1092,61 @@ async def test_update_search_tool_reaches_the_router_before_the_response():
 
     assert response.status_code == 200
     assert router.settings().search_tools[0]["litellm_params"]["search_provider"] == "exa_ai"
+
+
+@pytest.mark.parametrize(
+    ("sent_api_key", "expected_api_key"),
+    [(None, "tvly-stored-secret"), ("tvly-replacement", "tvly-replacement")],
+    ids=["masked-key-sent-back", "new-key-typed"],
+)
+def test_update_search_tool_keeps_the_stored_key_the_dashboard_sends_back_masked(
+    sent_api_key: str | None, expected_api_key: str
+) -> None:
+    stored_row: Final = {
+        **_search_tool_row("web"),
+        "litellm_params": {"search_provider": "tavily", "api_key": "tvly-stored-secret"},
+    }
+    with _live_router_and_db([stored_row]) as router:
+        client: Final = TestClient(app)
+        shown_params: Final = client.get("/search_tools/web-id").json()["litellm_params"]
+        sent_params: Final = {**shown_params, "api_key": sent_api_key or shown_params["api_key"]}
+        response: Final = client.put(
+            "/search_tools/web-id",
+            json={
+                "search_tool": {
+                    "search_tool_name": "web",
+                    "litellm_params": sent_params,
+                    "search_tool_info": {"description": "edited"},
+                }
+            },
+        )
+
+    assert response.status_code == 200
+    assert shown_params["api_key"] != "tvly-stored-secret"
+    assert response.json()["litellm_params"]["api_key"] == sent_params["api_key"]
+    assert router.settings().search_tools[0]["litellm_params"]["api_key"] == expected_api_key
+
+
+@pytest.mark.parametrize(
+    "endpoint_change",
+    [{"search_provider": "exa_ai"}, {"api_base": "https://search.other-host.example"}],
+    ids=["provider-switched", "api-base-changed"],
+)
+def test_update_search_tool_never_sends_the_stored_key_to_a_new_endpoint(endpoint_change: dict[str, str]) -> None:
+    stored_row: Final = {
+        **_search_tool_row("web"),
+        "litellm_params": {"search_provider": "tavily", "api_key": "tvly-stored-secret"},
+    }
+    with _live_router_and_db([stored_row]) as router:
+        client: Final = TestClient(app)
+        shown_params: Final = client.get("/search_tools/web-id").json()["litellm_params"]
+        response: Final = client.put(
+            "/search_tools/web-id",
+            json={"search_tool": {"search_tool_name": "web", "litellm_params": {**shown_params, **endpoint_change}}},
+        )
+
+    assert response.status_code == 200
+    assert router.settings().search_tools[0]["litellm_params"]["api_key"] == shown_params["api_key"]
 
 
 @pytest.mark.asyncio
@@ -1613,3 +1691,69 @@ async def test_list_and_info_show_the_loaded_tool_when_db_params_do_not_decrypt(
     assert info.json()["litellm_params"]["api_base"] == listed_params[0]["api_base"] != rewritten_params["api_base"]
     assert "pplx-loaded-key" not in listed.text + info.text
     assert info.json()["created_at"] == listed.json()["search_tools"][0]["created_at"] == "2026-09-01T00:00:00"
+
+
+@pytest.mark.asyncio
+async def test_a_proxy_search_tool_created_through_the_api_keeps_its_downstream_tool_name(salt_key):
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    proxy_config: Final = ProxyConfig()
+    proxy_config.update_config_state({})
+    router: Final = Router(model_list=[], search_tools=[])
+    prisma_client: Final = _prisma_client_over(_InMemorySearchToolsTable())
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin_user"
+    )
+    try:
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", prisma_client),  # test-quality-ok: proxy globals are the only seam
+            patch("litellm.proxy.proxy_server.proxy_config", proxy_config),  # test-quality-ok: proxy globals are the only seam
+            patch("litellm.proxy.proxy_server.llm_router", router),  # test-quality-ok: proxy globals are the only seam
+        ):
+            response: Final = TestClient(app).post(
+                "/search_tools",
+                json={
+                    "search_tool": {
+                        "search_tool_name": "proxy-alias",
+                        "litellm_params": {
+                            "search_provider": "litellm_proxy",
+                            "api_base": "https://proxy.example.com",
+                            "search_tool_name": "remote-tavily",
+                        },
+                    }
+                },
+            )
+    finally:
+        app.dependency_overrides.pop(user_api_key_auth, None)
+
+    assert response.status_code == 200, response.text
+    assert [
+        (tool["search_tool_name"], tool["litellm_params"].get("search_tool_name"))
+        for tool in router.settings().search_tools
+    ] == [("proxy-alias", "remote-tavily")]
+
+
+def test_test_connection_on_a_proxy_search_tool_calls_the_downstream_tool_it_names(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://proxy.example.com/search/remote-tavily").respond(
+        json={"object": "search", "results": [{"title": "t", "url": "https://result.invalid", "snippet": "s"}]}
+    )
+    with _override_auth(UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin_user")):
+        response: Final = TestClient(app).post(
+            "/search_tools/test_connection",
+            json={
+                "litellm_params": {
+                    "search_provider": "litellm_proxy",
+                    "api_base": "https://proxy.example.com",
+                    "api_key": "sk-downstream",
+                    "search_tool_name": "remote-tavily",
+                }
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert (response.json()["status"], response.json()["results_count"]) == ("success", 1)
+    assert route.call_count == 1

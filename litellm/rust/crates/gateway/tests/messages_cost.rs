@@ -89,10 +89,15 @@ async fn the_setting_or_the_calls_header_puts_the_cost_on_an_admitted_messages_s
             .to_string(),
         ))
         .unwrap();
-    let admitted = Arc::new(Admit::new(&config, &state, StoredConfig::Unused))
-        .admit(request)
-        .await
-        .unwrap_or_else(|_| panic!("the request should be admitted"));
+    let admitted = Arc::new(Admit::new(
+        &config,
+        &state,
+        StoredConfig::Unused,
+        litellm_gateway::Companion::Python,
+    ))
+    .admit(request)
+    .await
+    .unwrap_or_else(|_| panic!("the request should be admitted"));
 
     let response = litellm_gateway::router(state, &config)
         .oneshot(admitted)

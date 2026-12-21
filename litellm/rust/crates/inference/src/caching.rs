@@ -54,6 +54,21 @@ impl CacheRequest {
             identity,
         }
     }
+
+    /// The request as signed by `signer`, an identity its wire headers do not carry, so requests
+    /// signed as two identities never share an entry. An unsigned request keeps its key.
+    pub fn signed_as(self, signer: Option<&str>) -> Self {
+        let input = match (signer, self.input) {
+            (Some(signer), Value::Object(fields)) => Value::Object(
+                fields
+                    .into_iter()
+                    .chain([("signer".to_owned(), Value::from(signer))])
+                    .collect(),
+            ),
+            (_, input) => input,
+        };
+        Self { input, ..self }
+    }
 }
 
 pub trait StreamCachable: Cachable {
@@ -236,19 +251,6 @@ pub struct CallCache<P> {
 }
 
 impl<P: StreamCachable> CallCache<P> {
-    pub fn from_wire(
-        cache: Option<&ScopedCache>,
-        policy: CachePolicy,
-        identity: &ProviderIdentity,
-        wire: &WireRequest,
-    ) -> Self {
-        Self::new(
-            cache,
-            policy,
-            CacheRequest::from_wire(identity.clone(), Some(wire)),
-        )
-    }
-
     pub fn new(cache: Option<&ScopedCache>, policy: CachePolicy, request: CacheRequest) -> Self {
         let session = cache.and_then(|cache| {
             if !policy.is_enabled() {

@@ -5,6 +5,7 @@ from typing import Final
 
 import pytest
 
+import litellm
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
@@ -17,6 +18,7 @@ from litellm.llms.anthropic.messages.native.transformation import (
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
+from litellm.types.router import GenericLiteLLMParams
 
 
 @pytest.mark.parametrize(
@@ -395,7 +397,7 @@ def test_legacy_thinking_translates_to_adaptive_for_opus_48(
     [
         ("claude-sonnet-5", "xhigh"),
         ("claude-opus-5", "xhigh"),
-        ("claude-newfamily-6", "high"),
+        ("claude-newfamily-6", "xhigh"),
     ],
 )
 def test_legacy_thinking_translates_to_adaptive_for_5_and_future_models(
@@ -403,8 +405,7 @@ def test_legacy_thinking_translates_to_adaptive_for_5_and_future_models(
 ):
     """The 5 families reject ``thinking.type=enabled``, so the adaptive translation
     stays the safe default for every adaptive model not flagged
-    ``supports_legacy_thinking``, unmapped future ids included. An unmapped id
-    cannot prove ``xhigh`` support, so its high-budget bucket clamps to ``high``."""
+    ``supports_legacy_thinking``, unmapped future ids included."""
     config = AnthropicMessagesConfig()
     optional_params = {
         "max_tokens": 1024,
@@ -421,6 +422,26 @@ def test_legacy_thinking_translates_to_adaptive_for_5_and_future_models(
 
     assert result.get("thinking") == {"type": "adaptive"}
     assert result.get("output_config") == {"effort": expected_effort}
+
+
+def test_legacy_thinking_clamps_the_xhigh_budget_to_high_where_the_map_does_not_grant_xhigh(
+    local_model_cost_map: None,
+) -> None:
+    model: Final = "claude-newfamily-4-7"
+    assert model not in litellm.model_cost
+    result: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 1024,
+            "thinking": {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET},
+        },
+        litellm_params={},
+        headers={},
+    )
+
+    assert result.get("thinking") == {"type": "adaptive"}
+    assert result.get("output_config") == {"effort": "high"}
 
 
 @pytest.mark.parametrize(
@@ -517,30 +538,25 @@ def test_legacy_thinking_left_untouched_on_non_adaptive_model():
 
 
 @pytest.mark.parametrize(
-    "model, expected_dropped",
+    "model, expected",
     [
-        ("claude-fable-5", True),
-        ("claude-opus-5", False),
-        ("claude-sonnet-4-5", False),
+        ("claude-fable-5", None),
+        ("claude-opus-5-5", None),
+        ("claude-sonnet-5-5", {"type": "between_tools"}),
+        ("claude-opus-5", {"type": "disabled"}),
+        ("claude-sonnet-4-5", {"type": "disabled"}),
     ],
 )
-def test_disabled_thinking_omitted_for_always_on_models_messages(
-    local_model_cost_map, model, expected_dropped
+def test_disabled_thinking_becomes_between_tools_or_is_omitted_messages(
+    local_model_cost_map, model, expected, monkeypatch
 ):
-    """/v1/messages: ``thinking={"type": "disabled"}`` is omitted for always-on-thinking
-    models and forwarded verbatim for models that accept it."""
-    config = AnthropicMessagesConfig()
-    optional_params = {"max_tokens": 64, "thinking": {"type": "disabled"}}
-
-    result = config.transform_anthropic_messages_request(
+    monkeypatch.setattr(litellm, "drop_params", False)
+    result = AnthropicMessagesConfig().transform_anthropic_messages_request(
         model=model,
         messages=[{"role": "user", "content": "Hello"}],
-        anthropic_messages_optional_request_params=optional_params,
-        litellm_params={},
+        anthropic_messages_optional_request_params={"max_tokens": 64, "thinking": {"type": "disabled"}},
+        litellm_params=GenericLiteLLMParams(),
         headers={},
     )
 
-    if expected_dropped:
-        assert "thinking" not in result
-    else:
-        assert result["thinking"] == {"type": "disabled"}
+    assert result.get("thinking") == expected

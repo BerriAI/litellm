@@ -33,6 +33,8 @@ pub struct ObjectPermission {
     #[serde_as(as = "serde_with::DefaultOnNull")]
     pub search_tools: Vec<String>,
     pub mcp_tool_search_enabled: Option<bool>,
+    pub mcp_tool_search_ranking: Option<String>,
+    pub mcp_tool_search_embedding_model: Option<String>,
     #[serde_as(as = "serde_with::DefaultOnNull")]
     pub skills: Vec<String>,
     pub mcp_auth_profiles: Option<RawJson>,
@@ -99,9 +101,10 @@ mod tests {
             INSERT INTO "LiteLLM_ObjectPermissionTable"
                 (object_permission_id, mcp_servers, mcp_access_groups, mcp_tool_permissions, vector_stores,
                  agents, agent_access_groups, models, blocked_tools, mcp_toolsets, search_tools,
-                 mcp_tool_search_enabled, skills, mcp_auth_profiles)
+                 mcp_tool_search_enabled, mcp_tool_search_ranking, mcp_tool_search_embedding_model, skills,
+                 mcp_auth_profiles)
             VALUES ('perm-full', '{s1,s2}', '{g1}', '{"s1": ["t1"]}', '{v1}', '{a1}', '{ag1}', '{m1}', '{bt}',
-                    '{ts}', '{st}', true, '{sk}', '{"s1":"Build"}')
+                    '{ts}', '{st}', true, 'embedding', 'emb', '{sk}', '{"s1":"Build"}')
             "#,
         )
         .execute(&mut *tx)
@@ -126,6 +129,8 @@ mod tests {
                 "mcp_toolsets": ["ts"],
                 "search_tools": ["st"],
                 "mcp_tool_search_enabled": true,
+                "mcp_tool_search_ranking": "embedding",
+                "mcp_tool_search_embedding_model": "emb",
                 "skills": ["sk"],
                 "mcp_auth_profiles": {"s1": "Build"},
             })

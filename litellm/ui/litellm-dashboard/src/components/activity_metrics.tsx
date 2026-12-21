@@ -385,6 +385,7 @@ export const ModelSection = ({
               colors={[BRAND]}
               valueFormatter={formatResponseTime}
               customTooltip={ResponseTimeTooltip}
+              showDots={metrics.daily_data.filter((day) => day.metrics.avg_response_time_ms != null).length === 1}
               connectNulls={true}
               showLegend={false}
             />

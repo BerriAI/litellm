@@ -1,21 +1,25 @@
 import json
+import os
 import queue
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Literal
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+import psycopg
 import pytest
-from integration._support.client import Gateway, Scenario, eventually
-from integration._support.database import read_rows
+import yaml
+from integration._support.client import Gateway, Scenario, eventually, until_asserted
+from integration._support.database import read_rows, write_rows
 from integration._support.mcp import McpPeer, call_tool, mcp_peer, register_mcp, tool_names
 from integration._support.oauth_server import oauth_server
-from integration._support.process import owned_proxy
+from integration._support.process import OwnedState, owned_proxy
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import TypeAdapter
 
@@ -27,6 +31,111 @@ CLIENT_REDIRECT: Final = "http://127.0.0.1:9/cb"
 
 def _response_object(response: httpx.Response) -> dict[str, object]:
     return TypeAdapter(dict[str, object]).validate_python(response.json())
+
+
+def _stored_metadata(identity: str) -> object:
+    value: Final = read_rows('SELECT mcp_info FROM "LiteLLM_MCPServerTable" WHERE server_id = %s', (identity,))[0][
+        "mcp_info"
+    ]
+    return TypeAdapter(dict[str, object]).validate_json(value) if isinstance(value, str) else value
+
+
+@pytest.mark.parametrize(
+    ("extra_fields", "description"),
+    (
+        ({}, "concurrent edit"),
+        ({"description": "first save"}, "concurrent edit"),
+        ({"mcp_info": {"description": "first save"}}, "first save"),
+    ),
+    ids=("url-only", "url-and-description", "url-and-mcp-info"),
+)
+def test_oauth_url_edit_preserves_concurrent_metadata(
+    gateway: Gateway, extra_fields: dict[str, object], description: str
+) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        identity: Final = register_mcp(scenario, peer, "race" + uuid.uuid4().hex[:10])
+        initial_token: Final = f"{peer.url}/initial"
+        registration: Final = f"{peer.url}/register"
+        token: Final = f"{peer.url}/token"
+        concurrent_info: Final = {
+            "description": "concurrent edit",
+            "_admin_configured_oauth_urls": {"token_url": initial_token, "registration_url": registration},
+        }
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with psycopg.connect(os.environ["DATABASE_URL"]) as writer:
+                writer.execute(
+                    'UPDATE "LiteLLM_MCPServerTable" SET mcp_info = %s::jsonb WHERE server_id = %s',
+                    (json.dumps(concurrent_info), identity),
+                )
+                editing: Final = executor.submit(
+                    gateway.request,
+                    "PUT",
+                    "/v1/mcp/server",
+                    {"server_id": identity, "token_url": token, **extra_fields},
+                )
+                eventually(
+                    lambda: read_rows(
+                        "SELECT pid FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
+                        (str(writer.info.backend_pid),),
+                    ),
+                    bool,
+                    seconds=4,
+                )
+            edited: Final = editing.result(timeout=10)
+        assert edited.status_code == 202, edited.text
+        assert _stored_metadata(identity) == {
+            "description": description,
+            "_admin_configured_oauth_urls": {"token_url": token, "registration_url": registration},
+        }, edited.text
+
+
+def _legacy_oauth_server(
+    scenario: Scenario,
+    peer: McpPeer,
+    token_url: str,
+    endpoint_field: Literal["token_url", "token_exchange_endpoint"] = "token_url",
+) -> str:
+    identity: Final = register_mcp(
+        scenario,
+        peer,
+        "legacy" + uuid.uuid4().hex[:10],
+        auth_type="oauth2" if endpoint_field == "token_url" else "oauth2_token_exchange",
+        credentials={"client_id": "test-client", "client_secret": "test-token"},
+        **(
+            {"oauth2_flow": "client_credentials", "token_url": token_url}
+            if endpoint_field == "token_url"
+            else {"token_exchange_endpoint": token_url, "audience": "urn:integration:peer"}
+        ),
+    )
+    write_rows(
+        'UPDATE "LiteLLM_MCPServerTable" SET mcp_info = %s::jsonb WHERE server_id = %s',
+        (json.dumps({"description": "legacy row"}), identity),
+    )
+    return identity
+
+
+@pytest.mark.parametrize("endpoint_field", ("token_url", "token_exchange_endpoint"))
+def test_tools_list_challenge_names_a_refused_oauth_endpoint(
+    gateway: Gateway,
+    tmp_path: Path,
+    endpoint_field: Literal["token_url", "token_exchange_endpoint"],
+) -> None:
+    with mcp_peer() as peer, oauth_server() as auth, gateway.scenario() as scenario:
+        token: Final = f"{auth.issuer}/token"
+        identity: Final = _legacy_oauth_server(scenario, peer, token, endpoint_field)
+        with owned_proxy(gateway, tmp_path, {}) as proxy:
+            response: Final = proxy.client.get(
+                "/mcp-rest/tools/list",
+                params={"server_id": identity},
+                headers={"x-litellm-api-key": proxy.key, "Authorization": "Bearer test-token-2"},
+            )
+        assert response.status_code == 401, response.text
+        assert auth.token_requests() == (), response.text
+        challenge: Final = response.headers["www-authenticate"]
+        assert challenge.startswith("Bearer "), challenge
+        assert endpoint_field in challenge, challenge
+        assert urlsplit(token).netloc not in challenge, challenge
+        assert "verify the saved URL" in challenge and "user_url_allowed_hosts" in challenge, challenge
 
 
 def _start_callback_flow(
@@ -177,8 +286,17 @@ def test_callback_forwards_the_code_only_for_the_sealed_issuer_and_relays_idp_er
         ), missing.text
 
 
+@contextmanager
+def _discovery_proxy(gateway: Gateway, directory: Path, wire: Wire, *, on_startup: bool = False) -> Iterator[Gateway]:
+    config: Final = directory / "proxy.yaml"
+    config.write_text(yaml.safe_dump({"litellm_settings": {"user_url_allowed_hosts": [urlsplit(wire.url).netloc]}}))
+    overrides: Final = {"LITELLM_MCP_OAUTH_DISCOVERY_ON_STARTUP": "true"} if on_startup else {}
+    with owned_proxy(gateway, directory, overrides, config=config, state=OwnedState.PRIVATE) as proxy:
+        yield proxy
+
+
 def test_callback_refuses_a_response_without_iss_when_the_authorization_server_advertises_iss_support(
-    gateway: Gateway,
+    session_gateway: Gateway, tmp_path: Path
 ) -> None:
     wire_holder: Final[list[Wire]] = []
 
@@ -206,7 +324,12 @@ def test_callback_refuses_a_response_without_iss_when_the_authorization_server_a
             )
         return Reply(status=404, body=json.dumps({"error": "not_found"}).encode())
 
-    with wire_server(respond) as wire, mcp_peer() as peer, gateway.scenario() as scenario:
+    with (
+        wire_server(respond) as wire,
+        _discovery_proxy(session_gateway, tmp_path, wire) as gateway,
+        mcp_peer() as peer,
+        gateway.scenario() as scenario,
+    ):
         wire_holder.append(wire)
         alias: Final = "rt5" + uuid.uuid4().hex[:10]
         identity: Final = register_mcp(
@@ -272,8 +395,9 @@ def test_callback_refuses_a_response_without_iss_when_the_authorization_server_a
 
 @pytest.mark.covers("other.mcp.oauth.discovery_cannot_erase_configured_authorization_endpoint")
 def test_partial_discovery_and_unrelated_edit_keep_actual_authorization_destination(
-    gateway: Gateway, tmp_path: Path
+    session_gateway: Gateway, tmp_path: Path
 ) -> None:
+
     def discovery(request: Request) -> Reply:
         if request.target.startswith("/configured-authorize"):
             return Reply(body=b'{"synthetic_authorization_endpoint":true}')
@@ -303,10 +427,9 @@ def test_partial_discovery_and_unrelated_edit_keep_actual_authorization_destinat
 
     with (
         wire_server(discovery) as wire,
-        owned_proxy(gateway, tmp_path, {"LITELLM_MCP_OAUTH_DISCOVERY_ON_STARTUP": "true"}) as candidate,
-        candidate.scenario() as scenario,
+        _discovery_proxy(session_gateway, tmp_path, wire, on_startup=True) as gateway,
+        gateway.scenario() as scenario,
     ):
-        gateway = candidate
         alias: Final = "integration" + uuid.uuid4().hex
         endpoint: Final = wire.url + "/configured-authorize"
         identity: Final = register_mcp(
@@ -327,7 +450,7 @@ def test_partial_discovery_and_unrelated_edit_keep_actual_authorization_destinat
 
         assert eventually(observed, bool, seconds=10)
         for generation in range(2):
-            rows: Final = read_rows(
+            rows: Final = gateway.rows(
                 'SELECT authorization_url FROM "LiteLLM_MCPServerTable" WHERE server_id=%s', (identity,)
             )
             assert rows == [{"authorization_url": endpoint}]
@@ -457,11 +580,14 @@ def test_peer_worker_stops_advertising_the_old_idp_after_a_save_on_another_worke
         _eventually_advertises(peer, alias, wire.url + "/idp-after")
 
 
-def test_metadata_fetched_before_a_save_cannot_repopulate_the_cache_after_it(gateway: Gateway) -> None:
+def test_metadata_fetched_before_a_save_cannot_repopulate_the_cache_after_it(
+    session_gateway: Gateway, tmp_path: Path
+) -> None:
     moved: Final = threading.Event()
     hold: Final = _Hold()
     with (
         wire_server(_idp_upstream(lambda: wire.url, moved, hold)) as wire,
+        _discovery_proxy(session_gateway, tmp_path, wire) as gateway,
         gateway.scenario() as scenario,
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
@@ -565,3 +691,134 @@ def test_same_url_oauth_credentials_and_revocation_are_isolated_by_user_and_serv
                 )
                 assert changed.status_code == 200, changed.text
                 assert changed.json()["has_credential"] is (transition == "expire"), changed.text
+
+
+def test_identity_binding_round_trips_and_validates_partial_updates(gateway: Gateway) -> None:
+    with mcp_peer() as peer, oauth_server() as auth, gateway.scenario() as scenario:
+        binding: Final = {"mode": "enforce", "issuer": auth.issuer, "audiences": ["integration"]}
+        server_id: Final = register_mcp(
+            scenario,
+            peer,
+            "bound" + uuid.uuid4().hex[:10],
+            auth_type="oauth2",
+            authorization_url=auth.issuer + "/authorize",
+            token_url=auth.issuer + "/token",
+            oauth_identity_binding=binding,
+        )
+        path: Final = f"/v1/mcp/server/{server_id}"
+        saved: Final = until_asserted(lambda: gateway.get(path))
+        configured: Final = saved.get("oauth_identity_binding")
+        assert isinstance(configured, dict) and all(configured.get(key) == value for key, value in binding.items())
+        listed: Final = gateway.request("GET", "/v1/mcp/server")
+        assert listed.status_code == 200, listed.text
+        assert (
+            next(row for row in listed.json() if row["server_id"] == server_id)["oauth_identity_binding"] == configured
+        )
+        for routes in ([], ["/v1/mcp/server", path]):
+            viewer: Final = scenario.key(object_permission={"mcp_servers": [server_id]}, allowed_routes=routes)
+            detail: Final = gateway.request("GET", path, key=viewer)
+            assert detail.status_code == 200 and detail.json().get("oauth_identity_binding") is None
+            listing: Final = gateway.request("GET", "/v1/mcp/server", key=viewer)
+            assert listing.status_code == 200, listing.text
+            visible: Final = next(row for row in listing.json() if row["server_id"] == server_id)
+            assert visible.get("oauth_identity_binding") is None
+        unrelated: Final = gateway.request("PUT", "/v1/mcp/server", {"server_id": server_id, "instructions": "read"})
+        assert unrelated.status_code == 202, unrelated.text
+        assert _response_object(unrelated)["oauth_identity_binding"] == configured
+        invalid: Final = gateway.request(
+            "PUT", "/v1/mcp/server", {"server_id": server_id, "oauth2_flow": "client_credentials"}
+        )
+        assert invalid.status_code == 400, invalid.text
+        after_rejection: Final = gateway.get(path)
+        assert after_rejection["oauth_identity_binding"] == configured
+        assert after_rejection["oauth2_flow"] == saved["oauth2_flow"]
+        cleared: Final = gateway.request(
+            "PUT", "/v1/mcp/server", {"server_id": server_id, "oauth_identity_binding": None}
+        )
+        assert cleared.status_code == 202, cleared.text
+        after_clear: Final = _response_object(cleared)
+        assert after_clear["oauth_identity_binding"] is None
+        assert after_clear["updated_by"] == saved["created_by"] and after_clear["updated_by"]
+        assert after_clear["updated_at"] != saved["updated_at"]
+        eventually(lambda: gateway.get(path), lambda row: row["oauth_identity_binding"] is None)
+        with ThreadPoolExecutor(max_workers=2) as editors:
+            enable: Final = editors.submit(
+                gateway.request, "PUT", "/v1/mcp/server", {"server_id": server_id, "oauth_identity_binding": binding}
+            )
+            delegate: Final = editors.submit(
+                gateway.request, "PUT", "/v1/mcp/server", {"server_id": server_id, "delegate_auth_to_upstream": True}
+            )
+            assert sorted((enable.result().status_code, delegate.result().status_code)) == [202, 400]
+        eventually(
+            lambda: gateway.get(path),
+            lambda row: (row["oauth_identity_binding"] == configured) != row["delegate_auth_to_upstream"],
+        )
+
+
+def test_incompatible_binding_is_rejected_before_create_commits(gateway: Gateway) -> None:
+    with mcp_peer() as peer, oauth_server() as auth:
+        server_id: Final = str(uuid.uuid4())
+        created: Final = gateway.request(
+            "POST",
+            "/v1/mcp/server",
+            {
+                **peer.registration(),
+                "server_id": server_id,
+                "server_name": "bound" + uuid.uuid4().hex[:10],
+                "auth_type": "oauth2",
+                "oauth2_flow": "client_credentials",
+                "oauth_identity_binding": {"mode": "audit", "issuer": auth.issuer, "audiences": ["integration"]},
+            },
+        )
+        assert created.status_code == 400, created.text
+        assert gateway.request("GET", f"/v1/mcp/server/{server_id}").status_code == 404
+
+
+def test_identity_binding_uses_the_effective_flow_on_an_unstamped_record(gateway: Gateway) -> None:
+    with mcp_peer() as peer, oauth_server() as auth, gateway.scenario() as scenario:
+        server_id: Final = register_mcp(
+            scenario,
+            peer,
+            "legacy" + uuid.uuid4().hex[:10],
+            auth_type="oauth2",
+            token_url=auth.issuer + "/token",
+            credentials={"client_id": "integration", "client_secret": "test"},
+        )
+        write_rows('UPDATE "LiteLLM_MCPServerTable" SET oauth2_flow=NULL WHERE server_id=%s', (server_id,))
+        binding: Final = {"issuer": auth.issuer, "audiences": ["integration"]}
+        for mode, status in (("enforce", 400), ("disabled", 202)):
+            changed: Final = gateway.request(
+                "PUT", "/v1/mcp/server", {"server_id": server_id, "oauth_identity_binding": {**binding, "mode": mode}}
+            )
+            assert changed.status_code == status, changed.text
+
+
+@pytest.mark.parametrize("field", ("credentials", "authorization_url", "token_url"))
+def test_enforced_binding_rolls_back_an_edit_that_changes_the_inferred_grant(
+    gateway: Gateway, field: Literal["credentials", "authorization_url", "token_url"]
+) -> None:
+    with mcp_peer() as peer, oauth_server() as auth, gateway.scenario() as scenario:
+        client: Final = {"client_id": "integration", "client_secret": "test"}
+        token_url: Final = auth.issuer + "/token"
+        server_id: Final = register_mcp(
+            scenario,
+            peer,
+            "legacy" + uuid.uuid4().hex[:10],
+            auth_type="oauth2",
+            oauth2_flow="authorization_code",
+            authorization_url=auth.issuer + "/authorize" if field == "authorization_url" else None,
+            token_url=None if field == "token_url" else token_url,
+            credentials={"client_id": client["client_id"]} if field == "credentials" else client,
+            oauth_identity_binding={"mode": "enforce", "issuer": auth.issuer, "audiences": ["integration"]},
+        )
+        write_rows('UPDATE "LiteLLM_MCPServerTable" SET oauth2_flow=NULL WHERE server_id=%s', (server_id,))
+        snapshot: Final = (
+            'SELECT md5(to_jsonb(s)::text) AS row_digest FROM "LiteLLM_MCPServerTable" s WHERE server_id=%s'
+        )
+        before: Final = read_rows(snapshot, (server_id,))
+        assert len(before) == 1
+        edit: Final = {"credentials": client, "authorization_url": None, "token_url": token_url}
+        result: Final = gateway.request("PUT", "/v1/mcp/server", {"server_id": server_id, field: edit[field]})
+        assert result.status_code == 400, result.text
+        assert "oauth_identity_binding" in result.json()["detail"]
+        assert read_rows(snapshot, (server_id,)) == before

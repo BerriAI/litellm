@@ -29,7 +29,7 @@ impl RustModelAccessGroupRepository {
         )
     }
 
-    /// `(access_group_name, spend, max_budget, has_budget_windows)` for each of `names` with a budget row.
+    /// `(access_group_name, spend, max_budget, soft_budget, has_budget_windows)` for each of `names` with a budget row.
     fn find_budgets<'py>(
         &self,
         py: Python<'py>,
@@ -47,6 +47,7 @@ impl RustModelAccessGroupRepository {
                             budget.access_group_name,
                             budget.spend,
                             budget.max_budget,
+                            budget.soft_budget,
                             budget.has_budget_windows,
                         )
                     })

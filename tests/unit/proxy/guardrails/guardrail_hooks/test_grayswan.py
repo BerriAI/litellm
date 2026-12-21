@@ -194,44 +194,6 @@ def test_prepare_payload_ignores_logging_obj_without_model_call_details(
     assert "litellm_metadata" not in payload
 
 
-def test_process_response_does_not_block_under_threshold(
-    grayswan_guardrail: GraySwanGuardrail,
-) -> None:
-    grayswan_guardrail._process_grayswan_response({"violation": 0.3, "violated_rules": []})
-
-
-def test_process_response_blocks_when_threshold_exceeded() -> None:
-    guardrail = GraySwanGuardrail(
-        guardrail_name="grayswan-block",
-        api_key="test-key",
-        on_flagged_action="block",
-        violation_threshold=0.2,
-        event_hook=GuardrailEventHooks.pre_call,
-    )
-
-    # Test block mode with input violation (pre_call)
-    with pytest.raises(HTTPException) as exc:
-        guardrail._process_grayswan_response(
-            {"violation": 0.5, "violated_rules": [1]},
-            hook_type=GuardrailEventHooks.pre_call,
-        )
-
-    assert exc.value.status_code == 400
-    assert exc.value.detail["violation"] == 0.5
-    assert exc.value.detail["violation_location"] == "input"
-
-    # Test block mode with output violation (post_call)
-    with pytest.raises(HTTPException) as exc:
-        guardrail._process_grayswan_response(
-            {"violation": 0.5, "violated_rules": [1]},
-            hook_type=GuardrailEventHooks.post_call,
-        )
-
-    assert exc.value.status_code == 400
-    assert exc.value.detail["violation"] == 0.5
-    assert exc.value.detail["violation_location"] == "output"
-
-
 class _DummyResponse:
     def __init__(self, payload: dict):
         self._payload = payload
@@ -241,56 +203,6 @@ class _DummyResponse:
 
     def json(self) -> dict:
         return self._payload
-
-
-class _DummyClient:
-    def __init__(self, payload: dict):
-        self.payload = payload
-        self.calls: list[dict] = []
-
-    async def post(self, *, url: str, headers: dict, json: dict, timeout: float):
-        self.calls.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
-        return _DummyResponse(self.payload)
-
-
-@pytest.mark.asyncio
-async def test_run_guardrail_posts_payload(monkeypatch, grayswan_guardrail: GraySwanGuardrail) -> None:
-    dummy_client = _DummyClient({"violation": 0.1})
-    grayswan_guardrail.async_handler = dummy_client
-
-    captured = {}
-
-    def fake_process(
-        response_json: dict,
-        data: dict[str, object] | None = None,
-        hook_type: GuardrailEventHooks | None = None,
-    ) -> None:
-        captured["response"] = response_json
-
-    monkeypatch.setattr(grayswan_guardrail, "_process_grayswan_response", fake_process)
-
-    payload = {"messages": [{"role": "user", "content": "test"}]}
-
-    await grayswan_guardrail.run_grayswan_guardrail(payload)
-
-    assert dummy_client.calls[0]["json"] == payload
-    assert captured["response"] == {"violation": 0.1}
-
-
-@pytest.mark.asyncio
-async def test_run_guardrail_raises_api_error(
-    grayswan_guardrail: GraySwanGuardrail,
-) -> None:
-    class _FailingClient:
-        async def post(self, **_kwargs):
-            raise RuntimeError("boom")
-
-    grayswan_guardrail.async_handler = _FailingClient()
-
-    payload = {"messages": [{"role": "user", "content": "test"}]}
-
-    with pytest.raises(GraySwanGuardrailAPIError):
-        await grayswan_guardrail.run_grayswan_guardrail(payload)
 
 
 @pytest.mark.asyncio
@@ -404,118 +316,6 @@ async def test_apply_guardrail_non_grayswan_http_exception_fail_open_false(
             request_data={"model": "gpt-4"},
             input_type="request",
         )
-
-
-def test_process_response_passthrough_raises_exception_in_pre_call() -> None:
-    """Test that passthrough mode raises ModifyResponseException in pre_call hook."""
-    guardrail = GraySwanGuardrail(
-        guardrail_name="grayswan-passthrough",
-        api_key="test-key",
-        on_flagged_action="passthrough",
-        violation_threshold=0.2,
-        event_hook=GuardrailEventHooks.pre_call,
-    )
-
-    data = {"messages": [{"role": "user", "content": "test"}], "model": "gpt-4"}
-    response_json = {
-        "violation": 0.8,
-        "violated_rules": [1, 2],
-        "mutation": True,
-        "ipi": False,
-    }
-
-    # Should raise ModifyResponseException
-    with pytest.raises(ModifyResponseException) as exc:
-        guardrail._process_grayswan_response(response_json, data, GuardrailEventHooks.pre_call)
-
-    assert "Gray Swan Cygnal Guardrail" in exc.value.message
-    assert exc.value.model == "gpt-4"
-    assert exc.value.detection_info["violation_score"] == 0.8
-    assert exc.value.detection_info["violated_rules"] == [1, 2]
-
-
-def test_process_response_passthrough_raises_exception_in_during_call() -> None:
-    """Test that passthrough mode raises ModifyResponseException in during_call hook."""
-    guardrail = GraySwanGuardrail(
-        guardrail_name="grayswan-passthrough",
-        api_key="test-key",
-        on_flagged_action="passthrough",
-        violation_threshold=0.2,
-        event_hook=GuardrailEventHooks.during_call,
-    )
-
-    data = {"messages": [{"role": "user", "content": "test"}], "model": "gpt-4"}
-    response_json = {
-        "violation": 0.8,
-        "violated_rules": [1, 2],
-        "mutation": True,
-        "ipi": False,
-    }
-
-    # Should raise ModifyResponseException
-    with pytest.raises(ModifyResponseException) as exc:
-        guardrail._process_grayswan_response(response_json, data, GuardrailEventHooks.during_call)
-
-    assert "Gray Swan Cygnal Guardrail" in exc.value.message
-    assert exc.value.model == "gpt-4"
-
-
-def test_process_response_passthrough_stores_detection_info_in_post_call() -> None:
-    """Test that passthrough mode stores detection info in post_call hook (not exception)."""
-    guardrail = GraySwanGuardrail(
-        guardrail_name="grayswan-passthrough",
-        api_key="test-key",
-        on_flagged_action="passthrough",
-        violation_threshold=0.2,
-        event_hook=GuardrailEventHooks.post_call,
-    )
-
-    data = {"messages": [{"role": "user", "content": "test"}]}
-    response_json = {
-        "violation": 0.8,
-        "violated_rules": [1, 2],
-        "mutation": True,
-        "ipi": False,
-    }
-
-    # Should NOT raise an exception in post_call
-    guardrail._process_grayswan_response(response_json, data, GuardrailEventHooks.post_call)
-
-    # Verify detection info was stored in metadata
-    assert "metadata" in data
-    assert "guardrail_detections" in data["metadata"]
-    assert len(data["metadata"]["guardrail_detections"]) == 1
-
-    detection = data["metadata"]["guardrail_detections"][0]
-    assert detection["guardrail"] == "grayswan"
-    assert detection["flagged"] is True
-    assert detection["violation_score"] == 0.8
-    assert detection["violated_rules"] == [1, 2]
-    assert detection["mutation"] is True
-    assert detection["ipi"] is False
-
-
-def test_process_response_passthrough_does_not_raise_if_under_threshold() -> None:
-    """Test that passthrough mode doesn't raise exception if violation is under threshold."""
-    guardrail = GraySwanGuardrail(
-        guardrail_name="grayswan-passthrough",
-        api_key="test-key",
-        on_flagged_action="passthrough",
-        violation_threshold=0.5,
-        event_hook=GuardrailEventHooks.pre_call,
-    )
-
-    data = {"messages": [{"role": "user", "content": "test"}], "model": "gpt-4"}
-    response_json = {
-        "violation": 0.3,
-        "violated_rules": [],
-    }
-
-    # Should not raise an exception since under threshold
-    guardrail._process_grayswan_response(response_json, data, GuardrailEventHooks.pre_call)
-
-    # Should not have any detection info since it didn't exceed threshold
-    assert "guardrail_detections" not in data.get("metadata", {})
 
 
 def test_format_violation_message() -> None:
@@ -998,15 +798,6 @@ async def test_invalid_decisions_are_errors(payload: bytes) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("payload", _INVALID_REPLIES)
-async def test_invalid_decisions_are_errors_on_the_legacy_entrypoint(payload: bytes) -> None:
-    guardrail: Final = _guardrail_answering(payload)
-
-    with pytest.raises(GraySwanGuardrailAPIError):
-        await guardrail.run_grayswan_guardrail({"messages": [{"role": "user", "content": "hello"}]})
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("score", [0, 0.49, 0.5, 1])
 async def test_valid_decisions_keep_threshold_semantics(score: float) -> None:
     guardrail: Final = _guardrail_answering(
@@ -1107,3 +898,80 @@ async def test_passthrough_replaces_only_the_flagged_responses_reasoning_text() 
     masked, kept = (part["text"] for part in response["output"][0]["summary"])
     assert "Gray Swan" in masked and "exfiltrate" not in masked
     assert kept == "I will answer briefly"
+
+
+_FLAGGED_DECISION: Final = {
+    "violation": 0.8,
+    "violated_rule_descriptions": [{"rule": 1, "description": "no exfiltration"}],
+    "mutation": True,
+    "ipi": False,
+}
+
+
+def _flagging_guardrail(on_flagged_action: str, decision: Mapping[str, object] = _FLAGGED_DECISION) -> GraySwanGuardrail:
+    guardrail: Final = GraySwanGuardrail(
+        guardrail_name=f"grayswan-{on_flagged_action}",
+        api_key="test-key",
+        on_flagged_action=on_flagged_action,
+        violation_threshold=0.5,
+        event_hook=GuardrailEventHooks.pre_call,
+    )
+    guardrail.async_handler = AsyncHTTPHandler(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=decision))
+    )
+    return guardrail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("input_type", "location"), [("request", "input"), ("response", "output")])
+async def test_block_reports_where_the_violation_was_found(
+    input_type: Literal["request", "response"], location: str
+) -> None:
+    guardrail: Final = _flagging_guardrail("block")
+
+    with pytest.raises(HTTPException) as exc:
+        await guardrail.apply_guardrail({"texts": ["bad"]}, {"model": "gpt-4"}, input_type)
+
+    assert exc.value.status_code == 400
+    assert exc.value.detail["violation_location"] == location
+    assert exc.value.detail["violation"] == 0.8
+    assert exc.value.detail["violated_rules"] == _FLAGGED_DECISION["violated_rule_descriptions"]
+    assert exc.value.detail["mutation"] is True
+    assert exc.value.detail["ipi"] is False
+
+
+@pytest.mark.asyncio
+async def test_passthrough_short_circuits_a_flagged_request_with_the_violation_message() -> None:
+    guardrail: Final = _flagging_guardrail("passthrough")
+
+    with pytest.raises(ModifyResponseException) as exc:
+        await guardrail.apply_guardrail({"texts": ["bad"]}, {"model": "gpt-4"}, "request")
+
+    assert "Gray Swan Cygnal Guardrail" in exc.value.message
+    assert exc.value.model == "gpt-4"
+    assert exc.value.detection_info["violation_score"] == 0.8
+    assert exc.value.detection_info["violated_rules"] == _FLAGGED_DECISION["violated_rule_descriptions"]
+
+
+@pytest.mark.asyncio
+async def test_passthrough_replaces_a_flagged_response_with_the_violation_message() -> None:
+    guardrail: Final = _flagging_guardrail("passthrough")
+
+    result: Final = await guardrail.apply_guardrail({"texts": ["bad"]}, {"model": "gpt-4"}, "response")
+
+    (replacement,) = result["texts"]
+    assert "Gray Swan Cygnal Guardrail" in replacement
+    assert "bad" not in replacement
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("input_type", ["request", "response"])
+async def test_passthrough_leaves_content_under_the_threshold_alone(
+    input_type: Literal["request", "response"],
+) -> None:
+    guardrail: Final = _flagging_guardrail("passthrough", {"violation": 0.3, "violated_rule_descriptions": []})
+    inputs: Final[GenericGuardrailAPIInputs] = {"texts": ["fine"]}
+    request_data: Final[dict[str, object]] = {"model": "gpt-4"}
+
+    assert await guardrail.apply_guardrail(inputs, request_data, input_type) == {"texts": ["fine"]}
+    assert "metadata" not in request_data

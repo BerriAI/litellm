@@ -113,7 +113,7 @@ def test_wally_api_base_autodetects_provider(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.parametrize("model", WALLY_MODELS)
 def test_wally_model_cost_and_capabilities(model: str):
-    from litellm.cost_calculator import cost_per_token
+    from litellm.cost.dispatch import cost_per_token
     from litellm.utils import (
         supports_function_calling,
         supports_prompt_caching,

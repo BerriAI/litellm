@@ -28,7 +28,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from openai.types.responses import ResponseItemList
 from openai.types.responses.response_create_params import ResponseInputParam
-from pydantic import BeforeValidator, ConfigDict, TypeAdapter, ValidationError, with_config
+from pydantic import BeforeValidator, ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
@@ -37,19 +37,28 @@ from litellm._logging import verbose_proxy_logger
 from litellm.anthropic_interface.exceptions.exception_mapping_utils import AnthropicExceptionMapping
 from litellm.caching.dual_cache import DualCache
 from litellm.constants import (
+    AGENT_ATTRIBUTION_METADATA_KEYS,
     CALLER_SESSION_ID_METADATA_KEY,
     EMPTY_MAPPING,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
+    SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     TERMINAL_RESPONSE_STATUSES,
 )
+from litellm.cost.shared.response_usage import requested_background_options
 from litellm.exceptions import EndpointNotSupportedByModelError, RateLimitError
 from litellm.integrations.custom_guardrail import (
     ModifyResponseException,
     guardrail_request_data_with_streaming,
     without_server_streaming_classification,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_metadata_variable_name_from_kwargs
+from litellm.litellm_core_utils.attempt_settlement import release_in_background
+from litellm.litellm_core_utils.core_helpers import (
+    UPSTREAM_USAGE_COST,
+    apply_best_effort_alias,
+    as_str_mapping,
+    get_metadata_variable_name_from_kwargs,
+)
 from litellm.litellm_core_utils.internal_call_metadata import is_background_response, requests_background
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
@@ -425,6 +434,7 @@ async def responses_api(
     ```
     """
     from litellm.proxy.proxy_server import (
+        background_responses_input_error,
         general_settings,
         llm_router,
         native_background_mode,
@@ -474,7 +484,7 @@ async def responses_api(
         # Run pre-call checks (rate limits, guardrails, budget) BEFORE creating
         # polling ID. This ensures rate-limited requests get a synchronous 429
         # instead of a polling ID that immediately fails in the background task.
-        processor = ProxyBaseLLMRequestProcessing(data=data)
+        processor = ProxyBaseLLMRequestProcessing(data=data, route_type="aresponses")
         try:
             # A background request runs after its polling id is returned, so a total_timeout it
             # cannot apply is refused (or a header one dropped) before the id is handed out.
@@ -495,7 +505,11 @@ async def responses_api(
                 route_type="aresponses",
                 llm_router=llm_router,
             )
-            raise_if_required_body_param_missing(route_type="aresponses", data=data, llm_router=llm_router)
+            responses_request: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(data)
+            raise_if_required_body_param_missing(route_type="aresponses", data=responses_request, llm_router=llm_router)
+            refused_input: Final = background_responses_input_error(responses_request)
+            if refused_input is not None:
+                raise refused_input
         except Exception as e:
             raise await processor.handle_llm_api_exception(
                 e=e,
@@ -589,14 +603,15 @@ async def responses_api(
                             response.id,
                         )
                         raise Exception("No model_id found in response hidden params")
+                    request_data: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(processor.data)
                     await managed_files_obj.store_unified_object_id(
                         unified_object_id=response.id,
-                        file_object=response,
+                        file_object=_with_requested_background_options(response, request_data),
                         litellm_parent_otel_span=None,
                         model_object_id=decrypted_response_id(response.id),
                         file_purpose="response",
                         user_api_key_dict=user_api_key_dict,
-                        request_tags=_background_response_spend_tags(processor.data),
+                        request_tags=_background_response_spend_tags(request_data),
                         persist_attribution=True,
                     )
 
@@ -732,7 +747,7 @@ async def cursor_chat_completions(
         user_temperature,
         version,
     )
-    from litellm.types.llms.openai import ResponsesAPIResponse
+    from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
     from litellm.types.utils import ModelResponse
 
     raw_body: Final = await read_request_body(request=request)
@@ -846,9 +861,17 @@ async def cursor_chat_completions(
         # Transform non-streaming Responses API response to chat completions format
         if isinstance(response, ResponsesAPIResponse):
             logging_obj: Final = _DECODED_JSON.validate_python(processor.data.get("litellm_logging_obj"))
+            hidden_params: Final = response.hidden_params
+            chat_source: Final = (
+                response.model_copy(
+                    update={"usage": response.usage.model_copy(update={"cost": hidden_params[UPSTREAM_USAGE_COST]})}
+                )
+                if isinstance(response.usage, ResponseAPIUsage) and UPSTREAM_USAGE_COST in hidden_params
+                else response
+            )
             transformed_response: Final = responses_api_bridge.transformation_handler.transform_response(
                 model=processor.data.get("model", ""),
-                raw_response=response,
+                raw_response=chat_source,
                 model_response=ModelResponse(),
                 logging_obj=logging_obj,
                 request_data=processor.data,
@@ -1226,6 +1249,17 @@ def _without_managed_background_marker(request_data: Mapping[str, object]) -> Ma
     }
 
 
+def _with_requested_background_options(
+    response: ResponsesAPIResponse, data: Mapping[str, object]
+) -> ResponsesAPIResponse:
+    """The response as it is stored for billing. The provider does not report the completion window back, and it
+    picks the rate the finished response is billed at."""
+    background_options: Final = requested_background_options(data)
+    if background_options is None:
+        return response
+    return response.model_copy(update={"background_options": dict(background_options)})
+
+
 def _streamed_background_data_generator(
     select_data_generator: Callable[..., AsyncIterator[str | bytes]],
     proxy_logging_obj: "ProxyLogging",
@@ -1240,11 +1274,16 @@ def _streamed_background_data_generator(
     managed_files_hook: Final = _managed_files_hook(proxy_logging_obj)
     if managed_files_hook is None:
         return chunks
-    track_untracked: Final = partial(
-        managed_files_hook.track_untracked_background_response,
-        user_api_key_dict=user_api_key_dict,
-        request_tags=_background_response_spend_tags(request_data),
-    )
+    request_tags: Final = _background_response_spend_tags(request_data)
+
+    async def track_untracked(response_id: str, completed: ResponsesAPIResponse) -> bool:
+        return await managed_files_hook.track_untracked_background_response(
+            response_id,
+            _with_requested_background_options(completed, request_data),
+            user_api_key_dict=user_api_key_dict,
+            request_tags=request_tags,
+        )
+
     return _bill_streamed_background_response(
         response, chunks, partial(_bill_finished_stream, track_untracked=track_untracked)
     )
@@ -1607,6 +1646,7 @@ class _TokenCountPayload(TypedDict):
     messages: ReadOnly[tuple[Mapping[str, object], ...]]
     tools: ReadOnly[object]
     tool_choice: ReadOnly[object]
+    response_format: ReadOnly[object]
 
 
 class _TokenCounter(Protocol):
@@ -1810,6 +1850,14 @@ def _missing_responses_param_response(param: str, body_call_id: str | None) -> J
     )
 
 
+def _responses_text_format_as_response_format(request_params: Mapping[str, object]) -> object:
+    from litellm.responses.litellm_completion_transformation.transformation import (
+        LiteLLMCompletionResponsesConfig,
+    )
+
+    return LiteLLMCompletionResponsesConfig.transform_text_format_to_response_format(request_params.get("text"))
+
+
 def _responses_input_as_token_count_messages(
     input_value: str | ResponseInputParam,
     request_params: Mapping[str, object],
@@ -1902,7 +1950,9 @@ async def _responses_input_tokens(
     general_settings: Mapping[str, object],
 ) -> JSONResponse | _ResponsesInputTokensResult:
     body_call_id: Final = error_body_call_id(general_settings, litellm_call_id)
-    data: Final = await read_request_body(request=request)
+    request_data: Final[Mapping[str, JsonValue]] = await read_request_body(request=request)
+    data: Final = {**request_data}
+    apply_best_effort_alias(data)
     model_name: Final = data.get("model")
     input_value: Final = data.get("input")
     if not isinstance(model_name, str) or not model_name:
@@ -1936,12 +1986,14 @@ async def _responses_input_tokens(
             model_name,
         )
 
+    request_fields: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(data)
     try:
         payload: Final[_TokenCountPayload] = {
             "model": model_name,
             "messages": _responses_input_as_token_count_messages(input_value=input_value, request_params=data),
             "tools": token_fields.get("tools"),
             "tool_choice": token_fields.get("tool_choice"),
+            "response_format": _responses_text_format_as_response_format(request_fields),
         }
         token_request: Final = TokenCountRequest.model_validate(payload)
     except ValidationError as e:
@@ -1955,6 +2007,14 @@ async def _responses_input_tokens(
             litellm_call_id,
             model_name,
         )
+    except litellm.BadRequestError as e:
+        return rejected_token_count(
+            _responses_invalid_request_response(
+                message=str(e.message), param=e.param, code=None, body_call_id=body_call_id
+            ),
+            litellm_call_id,
+            model_name,
+        )
     except Exception as e:
         return rejected_token_count(
             _responses_invalid_request_response(
@@ -1964,7 +2024,6 @@ async def _responses_input_tokens(
             model_name,
         )
 
-    request_fields: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(data)
     left_out_fields: Final = counted_fields.keys() | client_pricing_fields_stripped_for(user_api_key_dict)
     try:
         responses_request: Final = await _with_managed_file_id_mapping(
@@ -2302,13 +2361,9 @@ _UNTRUSTED_TURN_FIELDS: Final = frozenset(
     (*_UNTRUSTED_ROOT_CONTROL_FIELDS, "standard_callback_dynamic_params", "litellm_params")
 )
 _SOCKET_ATTRIBUTION_METADATA_FIELDS: Final = (
-    "agent_id",
-    "actor_agent_id",
-    "target_agent_id",
-    "billing_agent_id",
-    "agent_execution_mode",
-    "verified_human_user_id",
+    *AGENT_ATTRIBUTION_METADATA_KEYS,
     "session_id",
+    SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     CALLER_SESSION_ID_METADATA_KEY,
 )
@@ -2851,6 +2906,7 @@ async def _responses_websocket_session(
         "method": "POST",
         "path": "/v1/responses",
         "headers": headers_list,
+        "client": websocket.scope.get("client"),
     }
     request: Final = Request(scope=scope)
     request._url = websocket.url  # pyright: ignore[reportPrivateUsage]  # Starlette WebSocket URL storage
@@ -2970,6 +3026,7 @@ async def _responses_websocket_session(
         try:
             failure_row: Final = await relay_and_bill_failure()
         finally:
+            _ = release_in_background(socket_logging.give_back_unclaimed())
             await proxy_logging_obj.arelease_responses_websocket_slot(
                 user_api_key_dict,
                 "turn_unfinished"
