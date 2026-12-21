@@ -11,12 +11,20 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from itertools import chain
 from pathlib import Path
 from typing import Final, Literal
 
 import pytest
 import yaml
-from integration._support.client import Gateway, Scenario, eventually, gateway_from_environment, object_value
+from integration._support.client import (
+    Gateway,
+    Scenario,
+    eventually,
+    gateway_from_environment,
+    list_value,
+    object_value,
+)
 from integration._support.database import read_rows
 from integration._support.mcp import McpCaller, McpPeer, ScriptedTool, register_mcp, scripted_peer
 from integration._support.process import owned_proxy_process
@@ -31,6 +39,11 @@ VENDOR_SECONDS: Final = 0.3
 BLOCK_MARK: Final = "synthetic-post-mcp-call-block"
 BLOCK_REASON: Final = "synthetic post_mcp_call block"
 TOOL_ROWS: Final = 'SELECT call_type, status, metadata FROM "LiteLLM_SpendLogs" WHERE api_key = %s ORDER BY "startTime"'
+
+
+def _guardrail_runs(row: dict[str, JsonValue]) -> list[tuple[str, str, dict[str, JsonValue]]]:
+    logged: Final = list_value(object_value(row["metadata"]).get("guardrail_information") or [])
+    return [(str(row["call_type"]), str(row["status"]), object_value(entry)) for entry in logged]
 
 
 def _vendor(request: Request) -> Reply:
@@ -172,12 +185,8 @@ class Rig:
             lambda found: logged <= {row["call_type"] for row in found},
             seconds=70,
         )
-        return [
-            (str(row["call_type"]), str(row["status"]), object_value(entry))
-            for row in rows
-            for entry in (object_value(row["metadata"]).get("guardrail_information") or [])
-            if object_value(entry).get("guardrail_name") == guardrail
-        ]
+        runs: Final = chain.from_iterable(_guardrail_runs(row) for row in rows)
+        return [run for run in runs if run[2].get("guardrail_name") == guardrail]
 
     def guardrail_id(self, name: str) -> str:
         listed: Final = self.proxy.get("/v2/guardrails/list")["guardrails"]

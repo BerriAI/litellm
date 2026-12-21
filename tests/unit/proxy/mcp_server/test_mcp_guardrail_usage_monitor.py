@@ -15,7 +15,7 @@ the bridge (which native guardrails depend on), including on the block path.
 
 import asyncio
 import datetime
-from typing import Any, Literal
+from typing import Any, Final, Literal
 from unittest import mock
 
 import pytest
@@ -344,7 +344,7 @@ class _ToolResultGuardrail(CustomGuardrail):
 
 
 def _tool_call_logger() -> Logging:
-    logging_obj = Logging(
+    logging_obj: Final = Logging(
         model="MCP: tickets-get_ticket",
         messages=[{"role": "user", "content": "tool call"}],
         stream=False,
@@ -358,7 +358,7 @@ def _tool_call_logger() -> Logging:
 
 
 def _logged_runs(logging_obj: Logging) -> list[tuple[str, str, str]]:
-    metadata = logging_obj.model_call_details["litellm_params"]["metadata"]
+    metadata: Final = logging_obj.model_call_details["litellm_params"]["metadata"]
     return [
         (entry["guardrail_name"], entry["guardrail_mode"], entry["guardrail_status"])
         for entry in metadata.get("standard_logging_guardrail_information", [])
@@ -382,9 +382,9 @@ async def test_post_mcp_call_evaluation_is_recorded_on_the_tool_call_logger(
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
     monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
     ProxyLogging._callback_capabilities_cache.clear()
-    logging_obj = _tool_call_logger()
-    caller = UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-1", metadata={"guardrails": [POST_GUARDRAIL]})
-    run = operations._run_post_mcp_call_guardrails(
+    logging_obj: Final = _tool_call_logger()
+    caller: Final = UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-1", metadata={"guardrails": [POST_GUARDRAIL]})
+    run: Final = operations._run_post_mcp_call_guardrails(
         result=CallToolResult(content=[TextContent(type="text", text="tool output")]),
         litellm_logging_obj=logging_obj,
         original_auth=caller,
