@@ -2996,18 +2996,12 @@ class TestMCPDelegateAuthToUpstream:
     @staticmethod
     @contextlib.contextmanager
     def _token_table(database: TokenDatabase) -> Iterator[None]:
-        """The proxy's stores: this token table, and a key table that holds no key."""
+        """The proxy's stores: this token table, next to the ``rust_auth_stores`` key table, which holds no key."""
         from litellm.proxy import proxy_server
-        from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
 
         with (
             patch.object(proxy_server, "prisma_client", database),
             patch.object(proxy_server, "user_api_key_cache", UserApiKeyCache()),
-            patch(
-                "litellm.proxy.auth.resolvers.store.IdentityStore.resolve",
-                new_callable=AsyncMock,
-                side_effect=KeyNotFoundError("hashed-token"),
-            ),
         ):
             yield
 
@@ -3025,6 +3019,7 @@ class TestMCPDelegateAuthToUpstream:
         )
         return secret
 
+    @pytest.mark.usefixtures("rust_auth_stores")
     @pytest.mark.parametrize("token_table_fails", [False, True], ids=["token-held", "lookup-fault"])
     async def test_delegate_personal_access_token_takes_normal_admission_and_its_refusal_propagates(
         self, token_table_fails: bool
@@ -3049,6 +3044,7 @@ class TestMCPDelegateAuthToUpstream:
 
         assert exc_info.value is refusal
 
+    @pytest.mark.usefixtures("rust_auth_stores")
     async def test_delegate_forwards_a_token_shaped_bearer_no_table_holds_like_any_unknown_sk_bearer(self) -> None:
         """Its prefix alone decides nothing: a revoked or made-up token is the upstream's to judge, as an
         unknown sk- string is, and the token table is asked once."""
@@ -3070,6 +3066,7 @@ class TestMCPDelegateAuthToUpstream:
         admission.assert_not_awaited()
         assert database.table.finds == 1
 
+    @pytest.mark.usefixtures("rust_auth_stores")
     async def test_the_bearer_classifier_counts_a_stored_personal_access_token_only_when_it_may_look_tables_up(
         self,
     ) -> None:
