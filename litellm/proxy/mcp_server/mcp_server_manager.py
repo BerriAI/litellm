@@ -9,7 +9,6 @@ This is a Proxy
 import asyncio
 import datetime
 import hashlib
-import itertools
 import json
 import math
 import os
@@ -2402,6 +2401,7 @@ class MCPServerManager:
         """
         self._listed_tools_by_server_id: dict[str, _ListedToolsByCaller] = {}  # mutable-ok: refreshed per tools/list
         self._listed_tools_generations: dict[str, int] = {}  # mutable-ok: bumped per server save
+        self._known_tool_prefixes_of: tuple[Mapping[str, MCPServer], frozenset[str]] | None = None
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
         # Per-server monotonic timestamp of last upstream prefetch attempt (success,
         # empty result, or failure). Used to throttle re-probes for servers that do
@@ -2919,6 +2919,21 @@ class MCPServerManager:
             )
 
     _ensure_upstream_initialize_instructions_cached = ensure_upstream_initialize_instructions_cached
+
+    def _known_server_tool_prefixes(self) -> frozenset[str]:
+        """Every tool name prefix a registered server answers to, built once per registry snapshot so a
+        listing fan-out does not rebuild it for each server."""
+        registry: Final = self.get_registry()
+        cached: Final = self._known_tool_prefixes_of
+        if cached is not None and cached[0] is registry:
+            return cached[1]
+        prefixes: Final = frozenset(
+            normalize_server_name(prefix)
+            for registered in registry.values()
+            for prefix in iter_known_server_prefixes(registered)
+        )
+        self._known_tool_prefixes_of = (registry, prefixes)
+        return prefixes
 
     def get_registry(self) -> Mapping[str, MCPServer]:
         """
@@ -5176,13 +5191,7 @@ class MCPServerManager:
                         raw_headers=raw_headers,
                         server_guardrails=server.guardrails or (),
                         server_tool_prefixes=tuple(iter_known_server_prefixes(server)),
-                        other_server_tool_prefixes=tuple(
-                            itertools.chain.from_iterable(
-                                iter_known_server_prefixes(registered)
-                                for registered in self.get_registry().values()
-                                if registered.server_id != server.server_id
-                            )
-                        ),
+                        known_server_tool_prefixes=self._known_server_tool_prefixes(),
                     )
 
             stdio_env: Final = self.build_stdio_env(server, raw_headers)
