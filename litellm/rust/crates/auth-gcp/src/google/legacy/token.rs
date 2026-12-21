@@ -3,17 +3,15 @@
 //! token it answers, and that token kept until shortly before it expires. It exists only for them:
 //! delete it when both are gone.
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 
 use google_cloud_auth::credentials::{
     CacheableResource, Credentials, CredentialsProvider, EntityTag, impersonated,
 };
 use google_cloud_auth::errors::CredentialsError;
 use http::{Extensions, HeaderMap, HeaderValue};
-use litellm_auth_types::{Error, ErrorDetail};
+use litellm_auth_types::{Error, ErrorDetail, ResolvedCredential};
+use litellm_credential_refresh::{Holder, Policy};
 use litellm_secret_value::SecretValue;
 use serde::Deserialize;
 
@@ -24,8 +22,8 @@ use crate::google::{
 };
 use crate::{GcpAuthFuture, GcpTokenSource, identity::SdkCredentials};
 
-/// How long before its expiry a held token is fetched anew, as Google's Rust SDK refreshes.
-const REFRESH_SLACK: Duration = Duration::from_secs(240);
+/// A held token is refreshed from 240 seconds before its expiry, as Google's Rust SDK refreshes.
+const REFRESH: Policy = Policy::before_expiry(Duration::from_secs(240));
 
 /// A token endpoint's answer to a grant.
 #[derive(Deserialize, veil::Redact)]
@@ -59,29 +57,42 @@ pub(crate) async fn exchange(
     })
 }
 
-/// The token a backwards-compat login fetched last and when it stops being usable.
-#[derive(Default)]
-pub(crate) struct HeldToken(tokio::sync::Mutex<Option<(SecretValue, Option<Instant>)>>);
+/// The token a backwards-compat login fetched last, refreshed as [`REFRESH`] says.
+pub(crate) struct HeldToken(Holder<(), ResolvedCredential>);
+
+impl Default for HeldToken {
+    fn default() -> Self {
+        Self(Holder::new(REFRESH, 1))
+    }
+}
 
 impl HeldToken {
     /// The held token while it is usable, else the one `fetch` grants.
-    pub(crate) async fn get_or_fetch(
+    pub(crate) async fn get_or_fetch<F, Fut>(
         &self,
-        fetch: impl Future<Output = Result<Granted, GoogleLoginFailure>>,
-    ) -> Result<SecretValue, GoogleLoginFailure> {
-        let mut held = self.0.lock().await;
-        if let Some((token, until)) = held.as_ref()
-            && until.is_none_or(|until| Instant::now() < until)
-        {
-            return Ok(token.clone());
+        fetch: F,
+    ) -> Result<SecretValue, GoogleLoginFailure>
+    where
+        F: Fn() -> Fut + Sync,
+        Fut: Future<Output = Result<Granted, GoogleLoginFailure>> + Send,
+    {
+        let granted = || async {
+            let granted = fetch().await?;
+            Ok(ResolvedCredential::AccessToken {
+                token: SecretValue::new(granted.access_token),
+                expires_on: granted
+                    .expires_in
+                    .map(|seconds| self.0.now() + Duration::from_secs(seconds)),
+            })
+        };
+        match self.0.get(&(), &granted).await {
+            Ok(credential) => Ok(credential.secret().clone()),
+            Err(litellm_credential_refresh::Error::Source(failure)) => Err(failure),
+            Err(litellm_credential_refresh::Error::Expired) => Err(GoogleLoginFailure::new(
+                PythonException::Refresh,
+                "The token endpoint answered a token that has already expired.",
+            )),
         }
-        let granted = fetch.await?;
-        let token = SecretValue::new(granted.access_token);
-        let until = granted.expires_in.map(|seconds| {
-            Instant::now() + Duration::from_secs(seconds).saturating_sub(REFRESH_SLACK)
-        });
-        *held = Some((token.clone(), until));
-        Ok(token)
     }
 }
 
@@ -155,4 +166,72 @@ pub(crate) fn impersonating<T: CompatLogin>(
         Some(seconds) => builder.with_lifetime(Duration::from_secs(seconds)),
         None => builder,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use litellm_credential_refresh_testing::{Case, Refused, Reply, Script, Subject, check};
+    use rstest::rstest;
+
+    use super::*;
+
+    struct Login {
+        held: HeldToken,
+        script: Script,
+    }
+
+    impl Subject for Login {
+        async fn get(&self) -> Result<u32, Refused> {
+            let grant = || async {
+                match self.script.fetch().await {
+                    Reply::Granted { serial, expires_at } => Ok(Granted {
+                        access_token: serial.to_string(),
+                        expires_in: expires_at.map(|expires_at| {
+                            expires_at
+                                .duration_since(self.held.0.now())
+                                .unwrap_or_default()
+                                .as_secs()
+                        }),
+                        refresh_token: None,
+                    }),
+                    Reply::Failed => Err(GoogleLoginFailure::new(
+                        PythonException::Transport,
+                        "the token endpoint is down",
+                    )),
+                }
+            };
+            match self.held.get_or_fetch(grant).await {
+                Ok(token) => Ok(token.expose().parse().unwrap()),
+                Err(failure) if failure.exception == PythonException::Refresh => {
+                    Err(Refused::Expired)
+                }
+                Err(_) => Err(Refused::Source),
+            }
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_held_token_keeps_the_shared_refresh_rules(
+        #[values(
+            Case::Fresh,
+            Case::StaleFresherFetch,
+            Case::StaleSameFetch,
+            Case::StaleFailedFetch,
+            Case::StaleExpiredFetch,
+            Case::StaleBurst,
+            Case::ExpiredFreshFetch,
+            Case::ExpiredExpiredFetch,
+            Case::ExpiredFailedFetch,
+            Case::Undated,
+            Case::ConcurrentCold
+        )]
+        case: Case,
+    ) {
+        check(case, REFRESH, |script, clock| Login {
+            held: HeldToken(Holder::new(REFRESH, 1).with_clock(clock)),
+            script,
+        })
+        .await;
+    }
 }

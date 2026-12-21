@@ -7,6 +7,7 @@ repository.workspace = true
 
 [dependencies]
 litellm-call-scope.workspace = true
+litellm-credential-refresh.workspace = true
 litellm-env.workspace = true
 litellm-auth-aws.workspace = true
 litellm-auth-azure.workspace = true
@@ -30,6 +31,7 @@ tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tracing.workspace = true
 
 [dev-dependencies]
+litellm-credential-refresh-testing.workspace = true
 litellm-redis-resolve.workspace = true
 litellm-http = { workspace = true, features = ["test-support"] }
 litellm-redis-testing.workspace = true

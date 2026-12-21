@@ -30,6 +30,8 @@ pub enum Error {
     },
     #[error("HashiCorp Vault login returned HTTP {status}")]
     LoginStatus { status: u16 },
+    #[error("HashiCorp Vault login returned a token whose lease has already ended")]
+    ExpiredLogin,
     #[error("HashiCorp Vault login response is malformed")]
     MalformedLogin(
         #[source]
@@ -69,6 +71,7 @@ impl Error {
             | Self::Transport(_)
             | Self::ClientSettings(_)
             | Self::TlsIdentity { .. }
+            | Self::ExpiredLogin
             | Self::MalformedLogin(_)
             | Self::NoAuthConfigured
             | Self::Status { .. }
@@ -92,6 +95,7 @@ impl Error {
             | Self::ClientSettings(_)
             | Self::TlsIdentity { .. }
             | Self::LoginStatus { .. }
+            | Self::ExpiredLogin
             | Self::MalformedLogin(_)
             | Self::NoAuthConfigured
             | Self::Status { .. }
@@ -101,6 +105,15 @@ impl Error {
             | Self::CasVersionOverflow(_)
             | Self::Timeout
             | Self::RefreshInterval(_) => false,
+        }
+    }
+}
+
+impl From<litellm_credential_refresh::Error<Error>> for Error {
+    fn from(error: litellm_credential_refresh::Error<Error>) -> Self {
+        match error {
+            litellm_credential_refresh::Error::Expired => Self::ExpiredLogin,
+            litellm_credential_refresh::Error::Source(error) => error,
         }
     }
 }
