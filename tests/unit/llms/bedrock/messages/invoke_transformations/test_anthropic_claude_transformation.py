@@ -34,6 +34,7 @@ from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_trans
     AmazonAnthropicClaudeMessagesConfig,
 )
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from tests.unit.conftest import write_cost_map_field
 
 REASONING_BODY_ADAPTER: Final = TypeAdapter(dict[str, object])
 
@@ -1838,7 +1839,10 @@ def test_bedrock_invoke_transform_keeps_mid_conversation_system_role_in_place(lo
     )
 
     assert result["messages"] == messages
-    assert result["system"] == [{"type": "text", "text": "Base.", "cache_control": {"type": "ephemeral"}}]
+    assert result["system"] == [
+        {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.205;"},
+        {"type": "text", "text": "Base.", "cache_control": {"type": "ephemeral"}},
+    ]
 
 
 def test_bedrock_invoke_transform_hoists_only_leading_system_run(local_model_cost_map):
@@ -2716,7 +2720,7 @@ def test_bedrock_messages_thinking_shape_follows_exact_bedrock_entry_flag(local_
     assert result.get("thinking") == {"type": "adaptive", "display": "summarized"}
     assert result.get("output_config") == {"effort": "medium"}
 
-    monkeypatch.setitem(litellm.model_cost[model], "supports_adaptive_thinking", False)
+    write_cost_map_field(monkeypatch, model, "supports_adaptive_thinking", False)
     litellm.get_model_info.cache_clear()
 
     flipped = transform()

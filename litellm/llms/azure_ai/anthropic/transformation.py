@@ -72,9 +72,6 @@ class AzureAnthropicConfig(AnthropicConfig):
     def custom_llm_provider(self) -> str | None:
         return "azure_ai"
 
-    def should_strip_billing_metadata(self) -> bool:
-        return True
-
     def validate_environment(
         self,
         headers: dict,

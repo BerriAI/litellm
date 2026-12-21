@@ -301,6 +301,35 @@ class TestNomaV2Configuration:
 
         assert payload["request_data"]["litellm_logging_obj"] is None
 
+    def test_build_scan_payload_survives_logging_write_during_build(self, noma_v2_guardrail):
+        class _DetailsWrittenWhileRead(dict):
+            def items(self):
+                for index, item in enumerate(super().items()):
+                    if index == 0:
+                        self["written_by_logging_thread"] = True
+                    yield item
+
+        class _LoggingObj:
+            def __init__(self) -> None:
+                self.model_call_details = _DetailsWrittenWhileRead(
+                    model="gpt-4.1-mini",
+                    messages=[{"role": "user", "content": "hello"}],
+                    litellm_call_id="call-id-1",
+                )
+
+        payload = noma_v2_guardrail._build_scan_payload(
+            inputs={"texts": ["hello"]},
+            request_data={"litellm_call_id": "call-id-1"},
+            input_type="request",
+            logging_obj=_LoggingObj(),
+            application_id="test-app",
+        )
+
+        assert payload["request_data"]["litellm_logging_obj"] == {
+            "model": "gpt-4.1-mini",
+            "litellm_call_id": "call-id-1",
+        }
+
     @pytest.mark.asyncio
     async def test_call_noma_scan_sanitizes_response_model_dump_object(
         self, noma_v2_guardrail

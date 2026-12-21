@@ -565,11 +565,13 @@ class KeyManagementEventHooks:
     @staticmethod
     async def send_key_created_email(response: GenerateKeyResponse, *, await_delivery: bool = False) -> bool:
         return await KeyManagementEventHooks._send_key_created_email(
-            response.model_dump(exclude_none=True), await_delivery=await_delivery
+            response.model_dump(exclude_none=True), await_delivery=await_delivery, virtual_key=response.key
         )
 
     @staticmethod
-    async def _send_key_created_email(response: dict, *, await_delivery: bool = False) -> bool:
+    async def _send_key_created_email(
+        response: dict, *, await_delivery: bool = False, virtual_key: str | None = None
+    ) -> bool:
         """
         Send key created email if email sending is enabled.
 
@@ -650,6 +652,7 @@ class KeyManagementEventHooks:
             # If user configured email alerting - send an Email letting their end-user know the key was created
             delivery: Final = proxy_logging_obj.slack_alerting_instance.send_key_created_or_user_invited_email(
                 webhook_event=event,
+                virtual_key=virtual_key,
             )
             if not await_delivery:
                 asyncio.create_task(delivery)

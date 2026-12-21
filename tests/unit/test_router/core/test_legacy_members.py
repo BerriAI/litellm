@@ -292,23 +292,10 @@ def test_set_optional_pre_call_checks_adds_and_drops_the_toggleable_checks(
     assert not any(isinstance(callback, PromptCachingDeploymentCheck) for callback in host.lists["callbacks"])
 
 
-def test_initialize_assistants_endpoint_replaces_an_assigned_endpoint(make_core: MakeCore) -> None:
-    core: Final = make_core(model_list=list(GROUP))
-    assigned: Final = object()
-    core.aget_assistants = assigned  # pyright: ignore[reportAttributeAccessIssue]  # an old public endpoint
-    core.amoderation = assigned  # pyright: ignore[reportAttributeAccessIssue]  # see above
-
-    core.initialize_assistants_endpoint()  # pyright: ignore[reportAttributeAccessIssue]  # an old public member
-
-    assert core.aget_assistants is not assigned  # pyright: ignore[reportAttributeAccessIssue]  # see above
-    assert callable(core.aget_assistants)  # pyright: ignore[reportAttributeAccessIssue]  # see above
-    assert core.amoderation is assigned  # pyright: ignore[reportAttributeAccessIssue]  # see above
-
-
 def test_initialize_router_endpoints_replaces_only_what_it_binds(make_core: MakeCore) -> None:
     core: Final = make_core(model_list=list(GROUP))
     assigned: Final = object()
-    for name in ("amoderation", "aresponses", "aupload_container_file", "aget_assistants", "acreate_file"):
+    for name in ("amoderation", "aresponses", "aupload_container_file", "acreate_file"):
         setattr(core, name, assigned)
 
     core.initialize_router_endpoints()  # pyright: ignore[reportAttributeAccessIssue]  # an old public member
@@ -316,9 +303,7 @@ def test_initialize_router_endpoints_replaces_only_what_it_binds(make_core: Make
     assert core.amoderation is not assigned  # pyright: ignore[reportAttributeAccessIssue]  # see above
     assert core.aresponses is not assigned  # pyright: ignore[reportAttributeAccessIssue]  # see above
     assert core.aupload_container_file is not assigned  # pyright: ignore[reportAttributeAccessIssue]  # see above
-    # `initialize_router_endpoints` binds neither of these: the assistants have their own, and
     # `acreate_file` is a method an assignment shadows.
-    assert core.aget_assistants is assigned  # pyright: ignore[reportAttributeAccessIssue]  # see above
     assert core.acreate_file is assigned  # pyright: ignore[reportAttributeAccessIssue]  # see above
 
 

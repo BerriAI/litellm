@@ -9,7 +9,6 @@ import { Badge } from "@/components/ui/badge";
 import { getProviderLogoAndName } from "@/components/provider_info_helpers";
 import { PUBLIC_MODEL_HUB_SORTABLE_FIELDS } from "@/components/publicModelHub/publicModelHubFilters";
 import i18n from "@/i18n/i18n";
-import { displayMode } from "@/lib/decisionModels";
 import type { ModelCustomMetadataValue } from "@/components/AIHub/ModelCustomMetadata";
 import { formatModelModeLabel, ProviderLogo } from "@/components/AIHub/ModelHubProviders";
 import type { DeploymentPricing } from "@/components/molecules/models/deploymentPricing";
@@ -261,7 +260,7 @@ export const getPublicModelHubColumns = ({
           <span>
             {showProviderLogos
               ? formatModelModeLabel(row.original.mode)
-              : displayMode(row.original.mode) ?? i18n.t("aiHub.publicModelHubColumns.chatMode")}
+              : row.original.mode ?? i18n.t("aiHub.publicModelHubColumns.chatMode")}
           </span>
         </span>
       ),
