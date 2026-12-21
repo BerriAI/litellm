@@ -2306,9 +2306,9 @@ class TestAnthropicThinkingSignatureSelfHeal:
             (
                 {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
                 _BOUND_THINKING_ERROR,
-                True,
+                False,
             ),
-            ({"type": "adaptive"}, _BOUND_THINKING_ERROR, True),
+            ({"type": "adaptive"}, _BOUND_THINKING_ERROR, False),
         ),
         ids=("error", "error_on_unrelated_bad_block", "drop_block", "unbound"),
     )

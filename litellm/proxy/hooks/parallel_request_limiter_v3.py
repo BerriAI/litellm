@@ -9,8 +9,8 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -842,6 +842,7 @@ class RequestRateLimiterStash:
     rate_limit_response: RateLimitResponse | None = None
     parallel_slot: ParallelSlotAcquisition | None = None
     parallel_slot_reused_at: datetime | None = None
+    parallel_slot_passes_to_realtime_session: bool = False
     parallel_slot_release_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
     reserved_tokens: int = 0
     reserved_model: RateLimitedModel | None = None
@@ -873,6 +874,8 @@ class RequestRateLimiterStash:
         default_factory=lambda: MappingProxyType({})
     )
     native_state: "ParallelRequestLimiterState | None" = None
+    slot_lender: "ParallelRequestLimiterState | None" = None
+    keeps_own_limiter_state: bool = False
     native_capacity_state: "ModelCapacityState | None" = None
 
     def native_capacity(self, create: Callable[[], "ModelCapacityState"]) -> "ModelCapacityState":
@@ -941,6 +944,19 @@ def get_or_create_request_stash() -> RequestRateLimiterStash:
     return stash
 
 
+@contextmanager
+def borrowing_request_slot(lender: RequestRateLimiterStash | None) -> Generator[None]:
+    token: Final = _request_stash.set(
+        RequestRateLimiterStash(
+            slot_lender=None if lender is None else lender.native_state, keeps_own_limiter_state=True
+        )
+    )
+    try:
+        yield
+    finally:
+        _request_stash.reset(token)
+
+
 def claim_request_stash_for_data(data: Mapping[str, object]) -> RequestRateLimiterStash:
     stash: Final = get_or_create_request_stash()
     owner_call_id: Final = data.get("litellm_call_id")
@@ -953,6 +969,13 @@ def mark_parallel_slot_reused_by_tool_calls() -> None:
     stash: Final = get_request_stash()
     if stash is not None:
         stash.parallel_slot_reused_at = datetime.now()  # noqa: DTZ005  # naive like the logged end_time it is compared with
+
+
+def pass_parallel_slot_to_realtime_session() -> None:
+    """Let the realtime session the request starts next keep the request's slot instead of taking a second one."""
+    stash: Final = get_request_stash()
+    if stash is not None:
+        stash.parallel_slot_passes_to_realtime_session = True
 
 
 def _ended_before_slot_reuse(ended_at: datetime | None, reused_at: datetime | None) -> bool:
@@ -2655,6 +2678,57 @@ async def _release_request_capacity_when_admitted(
             ),
             user_api_key_dict.parent_otel_span,
         )
+
+
+async def replacement_model_allowed(limiter: ParallelRequestLimiterHook, caller: UserAPIKeyAuth, model: str) -> bool:
+    """Reserve only model limits the pre-call hook did not already charge, including when aliases share a group."""
+    stash: Final = get_request_stash()
+    admitted: Final = stash.rate_limit_response if stash is not None else None
+    statuses: Final = admitted["statuses"] if admitted is not None else ()
+    usage: Final = {
+        (s["descriptor_key"], s.get("descriptor_value"), s["rate_limit_type"]): s["current_limit"]
+        - s["limit_remaining"]
+        for s in statuses
+    }
+    target: Final = await run_scoped(
+        limiter, caller, {"model": model}, {"kind": "fallback_target"}, {"kind": "build"}, call_type="aembedding"
+    )
+
+    def outstanding(descriptor: RateLimitDescriptor) -> RateLimitDescriptor | None:
+        limits: Final = descriptor["rate_limit"] or RateLimitDescriptorRateLimitObject()
+        identity: Final = descriptor["key"], descriptor["value"]
+        requests: Final = usage.get((*identity, "requests"))
+        tokens: Final = usage.get((*identity, "tokens"))
+        rpm: Final = limits.get("requests_per_unit")
+        tpm: Final = limits.get("tokens_per_unit")
+        if requests is not None and rpm is not None and requests > rpm:
+            return None
+        if tokens is not None and tpm is not None and tokens > tpm:
+            return None
+        return RateLimitDescriptor(
+            key=descriptor["key"],
+            value=descriptor["value"],
+            rate_limit=RateLimitDescriptorRateLimitObject(
+                requests_per_unit=rpm if requests is None else None,
+                tokens_per_unit=tpm if tokens is None else None,
+                window_size=limits.get("window_size"),
+            ),
+        )
+
+    checked: Final = tuple(outstanding(d) for d in target.descriptors)
+    if None in checked:
+        return False
+    remaining: Final = tuple(
+        d
+        for d in checked
+        if d is not None
+        and d["rate_limit"]
+        and (d["rate_limit"].get("requests_per_unit") is not None or d["rate_limit"].get("tokens_per_unit") is not None)
+    )
+    if not remaining:
+        return True
+    response: Final = await should_rate_limit(limiter, remaining, skip_parallel_check=True)
+    return response["overall_code"] != "OVER_LIMIT"
 
 
 async def fallback_target_allowed(
