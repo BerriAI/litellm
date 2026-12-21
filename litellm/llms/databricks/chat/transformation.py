@@ -301,6 +301,14 @@ def _json_checked_start(messages: Sequence[AllMessageValues], model: str) -> int
     return max(len(messages) - len(trailing) - last_sent_offset, 0)
 
 
+def _message_mapping(message: AllMessageValues) -> AllMessageValues:
+    return (
+        cast(AllMessageValues, message.model_dump(exclude_none=True))  # cast-ok: SDK history holds message objects
+        if isinstance(message, BaseModel)
+        else message
+    )
+
+
 def _is_reasoning_only_assistant_turn(message: Mapping[str, object]) -> bool:
     sanitized: Final = {**message}
     _sanitize_empty_content(sanitized)
@@ -322,7 +330,7 @@ def _json_object_ready_messages(
 ) -> list[AllMessageValues]:  # mutable-ok: inherited transform_request contract
     match response_format:
         case {"type": "json_object"} if "claude" not in model and model.startswith(DATABRICKS_HOSTED_MODEL_PREFIXES):
-            sendable: Final = _without_trailing_reasoning_only_turns(messages)
+            sendable: Final = _without_trailing_reasoning_only_turns(tuple(map(_message_mapping, messages)))
             checked_start: Final = _json_checked_start(sendable, model)
             return [
                 *sendable[:checked_start],

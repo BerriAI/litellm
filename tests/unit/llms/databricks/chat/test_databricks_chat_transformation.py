@@ -737,6 +737,37 @@ def test_transform_request_accepts_an_openai_message_object_in_history() -> None
     assert [message.get("content") for message in outgoing] == ["Earlier question", "Earlier answer", "Next question"]
 
 
+@pytest.mark.parametrize(
+    "trailing_turns",
+    [
+        pytest.param([], id="message-object-is-the-last-message"),
+        pytest.param(
+            [{"role": "assistant", "content": "", "reasoning_content": "Plan."}],
+            id="message-object-is-exposed-by-a-dropped-reasoning-turn",
+        ),
+    ],
+)
+def test_transform_request_json_object_accepts_an_openai_message_object_in_history(
+    trailing_turns: list[AllMessageValues],
+) -> None:
+    earlier_answer: Final = ChatCompletionMessage(role="assistant", content="Earlier answer in JSON")
+
+    outgoing: Final = _outgoing_messages(
+        "databricks-gpt-oss-120b",
+        [
+            {"role": "user", "content": "Earlier question"},
+            cast(AllMessageValues, earlier_answer),  # cast-ok: SDK callers pass response messages back as history
+            *trailing_turns,
+        ],
+        _JSON_OBJECT,
+    )
+
+    assert outgoing == [
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": "Earlier answer in JSON"},
+    ]
+
+
 def test_transform_request_json_object_keeps_earlier_turns_as_sent() -> None:
     earlier_turn: Final[AllMessageValues] = {
         "role": "user",
