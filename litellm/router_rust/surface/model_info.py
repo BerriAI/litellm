@@ -36,6 +36,7 @@ import litellm
 from litellm._logging import verbose_router_logger
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
 from litellm.cost.shared.model_resolution import unpriced_bedrock_arn
+from litellm.exceptions import ModelNotMappedError
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     apply_quality_router_decision_headers,
     apply_remaining_usage_headers,
@@ -549,7 +550,7 @@ class HostModelInfo:
         - ModelInfo - If found -> typed dict with max tokens, input cost, etc.
 
         Raises:
-        - ValueError -> If model is not mapped yet
+        - ValueError if the deployment is missing or has invalid parameters.
         """
         if id is not None:
             _deployment: Final = self._core_get_deployment(model_id=id)
@@ -613,6 +614,8 @@ class HostModelInfo:
                 return [_model, custom_llm_provider]
             if step["lookup"] == "user_model_info":
                 return read_user_model_info()
+            if step["lookup"] == "model_info" and not step["tolerate"] and not step["exact"]:
+                return self._router_catalog_row(str(step["model"]), wire, step)
             return self._answer_model_info_lookup(step, wire, routed_model)
 
         query: Final = {
@@ -630,7 +633,41 @@ class HostModelInfo:
         # The deployment's own values are its objects, as the Python router merges them.
         for key in cast(list[str], done["user_keys"]):  # cast-ok: router-core's key list
             merged[key] = user_model_info[key]
+        if merged.get("mode") is None:
+            merged["mode"] = "chat"
         return merged  # pyright: ignore[reportReturnType]  # the merged map, as the core builds it
+
+    def _router_catalog_row(self, model: str, wire: _Wire, step: Mapping[str, object]) -> object:
+        """Supply defaults for a missing catalog row before the core merges deployment overrides."""
+        try:
+            row = self._model_info_row(model, wire, step)
+        except ModelNotMappedError:
+            row = None
+        except Exception as exc:
+            if type(exc) is not Exception or not str(exc).startswith("This model isn't mapped yet. model="):
+                raise
+            row = None
+        if row is not None:
+            return row
+
+        provider, _, name = model.partition("/")
+        return wire.to_wire(
+            {
+                "key": model,
+                "max_tokens": None,
+                "max_input_tokens": None,
+                "max_output_tokens": None,
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+                "litellm_provider": provider,
+                "mode": "chat",
+                "supported_openai_params": self._host.invoke("get_supported_openai_params")(
+                    model=name, custom_llm_provider=provider
+                )
+                or [],
+                "supports_system_messages": None,
+            }
+        )
 
     def _core_get_deployment_model_info(self, model_id: str, model_name: str) -> ModelInfo | None:
         """
