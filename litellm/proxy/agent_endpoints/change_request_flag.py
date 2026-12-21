@@ -7,7 +7,7 @@ from fastapi import HTTPException, Request, Response
 from fastapi.routing import APIRoute
 from pydantic import TypeAdapter, ValidationError
 from starlette.routing import BaseRoute, Match
-from starlette.types import Scope
+from starlette.types import Message, Scope
 
 from litellm.proxy._types import ProxyException
 from litellm.proxy.common_utils.http_parsing_utils import is_form_content_type
@@ -52,11 +52,21 @@ class ChangeRequestGatedRoute(APIRoute):
         handler: Final = super().get_route_handler()
 
         async def handle(request: Request) -> Response:
-            # Auth parses a form straight from the stream, and the handler still needs the bytes that were sent.
-            if request.method == "POST" and is_form_content_type(request.headers.get("content-type", "")):
-                await request.body()
             try:
-                return await handler(request)
+                if request.method != "POST" or not is_form_content_type(request.headers.get("content-type", "")):
+                    return await handler(request)
+
+                async def empty_only() -> Message:
+                    message: Final = await request.receive()
+                    if message.get("body"):
+                        raise HTTPException(
+                            400, detail={"code": "invalid_body", "message": "Send a JSON object.", "field": "body"}
+                        )
+                    return message
+
+                checked: Final = Request(request.scope, receive=empty_only)
+                await checked.body()
+                return await handler(checked)
             except ProxyException as exc:
                 if exc.code == "404" and exc.param == "change_request":
                     raise generic_not_found_exception() from exc

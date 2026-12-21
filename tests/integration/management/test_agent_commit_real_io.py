@@ -374,12 +374,31 @@ async def test_a_proxy_without_a_key_saves_agents_and_history_starts_once_it_has
         saved: Final = await registry.add_agent_to_db({"agent_name": "keyless"}, client, "alice")
         patched: Final = await registry.patch_agent_in_db(saved.agent_id, {"rpm_limit": 5}, client, "bob")
         assert patched.rpm_limit == 5
+        with psycopg.connect(agent_database) as observer:
+            edited_at: Final = observer.execute(
+                """SELECT updated_at AT TIME ZONE 'UTC' FROM "LiteLLM_AgentsTable" WHERE agent_id=%s""",
+                (saved.agent_id,),
+            ).fetchone()
+        monkeypatch.setenv("LITELLM_SALT_KEY", "  ")
+        created: Final = await registry.add_agent_to_db({"agent_name": "new-keyless"}, client, "alice")
         gone: Final = await registry.add_agent_to_db({"agent_name": "keyless-gone"}, client, "alice")
         await registry.delete_agent_from_db(gone.agent_id, client, "alice")
         monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
         await registry.patch_agent_in_db(saved.agent_id, {"rpm_limit": 6}, client, "carol")
+        await registry.patch_agent_in_db(created.agent_id, {"rpm_limit": 3}, client, "carol")
     with psycopg.connect(agent_database) as observer:
         assert observer.execute(_HISTORY, (gone.agent_id,)).fetchall() == []
+        assert (
+            observer.execute(
+                'SELECT created_at FROM "LiteLLM_AgentRevision" WHERE resource_id=%s AND version=2',
+                (saved.agent_id,),
+            ).fetchone()
+            == edited_at
+        )
+        assert observer.execute(
+            'SELECT kind, made_from, created_by FROM "LiteLLM_AgentRevision" WHERE resource_id=%s AND version=1',
+            (created.agent_id,),
+        ).fetchone() == ("baseline", None, "alice")
         rows: Final = observer.execute(
             'SELECT version, kind, created_by, config FROM "LiteLLM_AgentRevision" WHERE resource_id=%s '
             "ORDER BY version",

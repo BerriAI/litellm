@@ -6279,6 +6279,22 @@
                 "title": "Top K",
                 "type": "integer"
               }
+            },
+            {
+              "in": "query",
+              "name": "proposal_team_id",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Proposal Team Id"
+              }
             }
           ],
           "responses": {
