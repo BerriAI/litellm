@@ -20,7 +20,8 @@ PARAMS: Final[Mapping[str, ParamKind]] = MappingProxyType(
             "text",
         ),
         **dict.fromkeys(
-            "custom_llm_provider api_version aws_region_name vertex_project vertex_location tenant_id".split(), "name"
+            "custom_llm_provider api_version aws_region_name vertex_project vertex_location tenant_id qualifier".split(),
+            "name",
         ),
         "agent_card_path": "path",
         **dict.fromkeys("api_base base_url workspace_url cp4d_host".split(), "url"),
