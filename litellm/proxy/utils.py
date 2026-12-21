@@ -3120,17 +3120,13 @@ class ProxyLogging:
     @contextlib.asynccontextmanager
     async def alert_if_hanging(self, model: str, user_api_key_dict: UserAPIKeyAuth | None) -> AsyncGenerator[None]:
         call_id: Final = str(uuid.uuid4())
-        self._init_response_taking_too_long_task(
-            data={"litellm_call_id": call_id, "model": model}, user_api_key_dict=user_api_key_dict
-        )
         try:
+            await self.slack_alerting_instance.response_taking_too_long(
+                request_data={"litellm_call_id": call_id, "model": model}, user_api_key_dict=user_api_key_dict
+            )
             yield
         finally:
-            await asyncio.shield(
-                self.update_request_status(
-                    litellm_call_id=call_id, status="success" if sys.exc_info()[1] is None else "fail"
-                )
-            )
+            self.slack_alerting_instance.hanging_request_check.hanging_request_cache.delete_cache(key=call_id)
 
     async def update_request_status(self, litellm_call_id: object, status: Literal["success", "fail"]):
         # only use this if slack alerting is being used

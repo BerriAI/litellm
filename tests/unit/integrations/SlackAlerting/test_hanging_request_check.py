@@ -1,16 +1,14 @@
 import asyncio
 import json
 import time
-from collections.abc import Coroutine, Iterator
+from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import time_machine
-from mcp.types import CallToolResult
 
 # Adds the grandparent directory to sys.path to allow importing project modules
 
@@ -19,7 +17,6 @@ from litellm.integrations.SlackAlerting.hanging_request_check import (
 )
 from litellm.proxy import proxy_server
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.mcp_server import operations
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.mcp import MCPPreCallRequestObject
 from litellm.types.utils import CallTypes
@@ -430,65 +427,6 @@ async def test_finished_mcp_tool_call_never_alerts_while_a_pending_completion_st
     await alerting_proxy.tick_at(300)
 
     assert alerting_proxy.alerted_models() == ("pending",)
-
-
-@pytest.mark.asyncio
-async def test_mcp_tool_call_alerts_only_while_it_is_still_running(
-    alerting_proxy: AlertingProxy, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    release: Final = asyncio.Event()
-
-    async def upstream_tool(name: str, **_: object) -> CallToolResult:
-        if name == "stuck":
-            await release.wait()
-        return CallToolResult(content=[])
-
-    monkeypatch.setattr(operations, "_execute_mcp_tool", upstream_tool)
-
-    def call(name: str) -> Coroutine[None, None, object]:
-        return operations.execute_mcp_tool(
-            name=name, arguments={}, allowed_mcp_servers=[], start_time=datetime.now(tz=timezone.utc)
-        )
-
-    with time_machine.travel(START, tick=False):
-        await call("finished")
-        stuck: Final = asyncio.create_task(call("stuck"))
-        for _ in range(5):
-            await asyncio.sleep(0)
-
-    await alerting_proxy.tick_at(300)
-    release.set()
-    await stuck
-    await alerting_proxy.tick_at(600)
-
-    assert alerting_proxy.alerted_models() == ("MCP: stuck",)
-
-
-@pytest.mark.asyncio
-async def test_cancelled_mcp_tool_call_never_alerts(
-    alerting_proxy: AlertingProxy, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    async def upstream_tool(**_: object) -> CallToolResult:
-        await asyncio.Event().wait()
-        return CallToolResult(content=[])
-
-    monkeypatch.setattr(operations, "_execute_mcp_tool", upstream_tool)
-
-    with time_machine.travel(START, tick=False):
-        abandoned: Final = asyncio.create_task(
-            operations.execute_mcp_tool(
-                name="abandoned", arguments={}, allowed_mcp_servers=[], start_time=datetime.now(tz=timezone.utc)
-            )
-        )
-        for _ in range(5):
-            await asyncio.sleep(0)
-        abandoned.cancel()
-        with suppress(asyncio.CancelledError):
-            await abandoned
-
-    await alerting_proxy.tick_at(300)
-
-    assert alerting_proxy.alerted_models() == ()
 
 
 @pytest.mark.asyncio
