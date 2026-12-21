@@ -7057,7 +7057,7 @@ def test_completion_cost_prefers_a_direct_row_over_the_together_size_bucket(monk
 @pytest.mark.parametrize(
     ("model", "size_bucket"),
     [
-        ("together_ai/microsoft/phi-3-mini-3.8b-instruct", "together-ai-up-to-4b"),
+        ("together_ai/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", "together-ai-up-to-4b"),
         ("together_ai/upstage/SOLAR-10.7B-Instruct-v1.0", "together-ai-8.1b-21b"),
     ],
 )
