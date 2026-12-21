@@ -85,11 +85,9 @@ function Changes(props: Props) {
                 <ChangeReview key={changeId} id={changeId} />
               </>
             ) : (
-              <>
-                <ChangeFilters admin={props.admin} status={status} onChange={update} onRefresh={refresh} />
-                <ChangeList status={status} onSelect={(id) => void update({ changeId: id })} />
-              </>
+              <ChangeFilters admin={props.admin} status={status} onChange={update} onRefresh={refresh} />
             )}
+            <ChangeList hidden={Boolean(changeId)} status={status} onSelect={(id) => void update({ changeId: id })} />
           </fieldset>
         </DialogContent>
       </Dialog>

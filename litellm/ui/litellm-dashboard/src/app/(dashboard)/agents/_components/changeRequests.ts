@@ -15,8 +15,8 @@ const pageOptions = {
   getNextPageParam: (page: components["schemas"]["AgentChangePage"]) => page.next_cursor,
 };
 
-export function useChanges(status?: ChangeSummary["status"]) {
-  const options = { ...pageOptions, queryKey: ["agentChanges", status] };
+export function useChanges(status?: ChangeSummary["status"], enabled = true) {
+  const options = { ...pageOptions, enabled, queryKey: ["agentChanges", status] };
   return useInfiniteQuery({
     ...options,
     queryFn: async ({ pageParam, signal }) => {

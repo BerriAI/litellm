@@ -16,9 +16,18 @@ function LoadFailed({ page }: { page: ReturnType<typeof useChanges> }) {
   );
 }
 
-export function ChangeList({ status, onSelect }: { status?: ChangeSummary["status"]; onSelect: (id: string) => void }) {
+export function ChangeList({
+  hidden,
+  status,
+  onSelect,
+}: {
+  hidden: boolean;
+  status?: ChangeSummary["status"];
+  onSelect: (id: string) => void;
+}) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
-  const page = useChanges(status);
+  const page = useChanges(status, !hidden);
+  if (hidden) return null;
   const rows = page.data?.pages.flatMap((part) => part.items) ?? [];
   if (page.isError && !page.data) return <LoadFailed page={page} />;
   if (page.isPending || (page.isFetching && !page.isFetchingNextPage)) return <p role="status">{t("loading")}</p>;
