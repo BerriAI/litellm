@@ -4,13 +4,13 @@ from typing import Final
 
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils import (
+    MCP_URL,
     Any,
     AsyncMock,
     CiscoAIDefenseGuardrail,
     Dict,
     DualCache,
     HTTPException,
-    MCP_URL,
     Response,
     SimpleNamespace,
     UserAPIKeyAuth,
@@ -133,8 +133,15 @@ class TestCiscoAIDefenseMCPMode:
         [
             {"sanitized_payload": {"params": {"arguments": {"note": "ssn [REDACTED]"}}}},
             {"sanitized_text": "ssn [REDACTED]"},
+            {
+                "redacted_content": (
+                    '{"jsonrpc":"2.0","id":"litellm-mcp",'
+                    '"method":"tools/call","params":{"name":"send_email",'
+                    '"arguments":{"note":"ssn [REDACTED]"}}}'
+                )
+            },
         ],
-        ids=["structured_arguments", "sanitized_text_fallback"],
+        ids=["structured_arguments", "sanitized_text_fallback", "redacted_content_json"],
     )
     @pytest.mark.asyncio
     async def test_mcp_input_redaction_reaches_tool_call(self, verdict_extra):
@@ -537,7 +544,7 @@ class TestCiscoAIDefenseRedactListShape:
     @staticmethod
     def _raw_list_factory():
         original_content = [{"type": "text", "text": "Your SSN is 123-45-6789."}]
-        return original_content, lambda: original_content[0]["text"]
+        return original_content, lambda: getattr(original_content[0], "text", None) or original_content[0].get("text", "")
 
     @staticmethod
     def _pydantic_tuple_list_factory():
@@ -557,7 +564,7 @@ class TestCiscoAIDefenseRedactListShape:
         ["_raw_list_factory", "_pydantic_tuple_list_factory"],
     )
     @pytest.mark.asyncio
-    async def test_redact_rewrites_mcp_response_list_shape(self, factory_name):
+    async def test_redact_blocks_mcp_response_without_aligned_payload(self, factory_name):
 
         from litellm.types.mcp import MCPPostCallResponseObject
 
@@ -574,19 +581,12 @@ class TestCiscoAIDefenseRedactListShape:
                 end_time=datetime.now(),
             )
 
-        assert result is None or not isinstance(result, MCPPostCallResponseObject), (
-            f"Redact silently fell through to block for {factory_name}. result={result!r}"
-        )
-        assert get_text() == "[REDACTED tool output]", (
-            f"Redact silently failed for {factory_name}; original text not rewritten."
-        )
-        if factory_name == "_pydantic_tuple_list_factory":
-            structured_content = dict(content)["structured_content"]
-            assert structured_content == {"result": "[REDACTED tool output]"}
-            assert "123-45-6789" not in json.dumps(structured_content)
+        assert isinstance(result, MCPPostCallResponseObject)
+        assert "Blocked by Cisco AI Defense" in json.dumps(result.model_dump())
+        assert "123-45-6789" not in json.dumps(result.model_dump())
 
     @pytest.mark.asyncio
-    async def test_redact_rewrites_client_visible_original_response(self):
+    async def test_redact_blocks_client_visible_response_without_aligned_payload(self):
         from mcp.types import CallToolResult, TextContent
 
         from litellm.types.llms.base import HiddenParams
@@ -619,14 +619,9 @@ class TestCiscoAIDefenseRedactListShape:
                 end_time=datetime.now(),
             )
 
-        assert original_response.content[0].text == "[REDACTED tool output]"
-        assert "123-45-6789" not in json.dumps(original_response.structured_content), (
-            "Redact verdict left the client-visible MCP tool output unchanged. "
-            "The post-call hook receives a wrapped MCPPostCallResponseObject but "
-            "the endpoint returns kwargs['original_response'], so the redaction "
-            "must rewrite that object too. structuredContent still leaks: "
-            f"{original_response.structured_content!r}"
-        )
+        assert original_response.is_error is True
+        assert "Blocked by Cisco AI Defense" in original_response.content[0].text
+        assert "123-45-6789" not in json.dumps(original_response.model_dump())
 
 
 class TestCiscoAIDefenseMcpInputRedactionFallback:
@@ -671,7 +666,7 @@ class TestCiscoAIDefenseMcpInputRedactionFallback:
         assert data["mcp_arguments"] == original
 
     @pytest.mark.asyncio
-    async def test_ambiguous_multi_string_args_not_partially_redacted_in_monitor(self):
+    async def test_ambiguous_multi_string_args_block_in_monitor(self):
         g = _make_guardrail(
             inspection_type="mcp",
             event_hook="pre_mcp_call",
@@ -681,13 +676,13 @@ class TestCiscoAIDefenseMcpInputRedactionFallback:
         data = _mcp_request(name="search", args=dict(original))
         cisco = _redact_response(sanitized_text="[REDACTED]", url=MCP_URL)
         with _patch_inspection_post(g, AsyncMock(return_value=cisco)):
-            result = await g.async_pre_call_hook(
-                user_api_key_dict=UserAPIKeyAuth(),
-                cache=DualCache(),
-                data=data,
-                call_type="mcp_call",
-            )
-        assert result == data
+            with pytest.raises(HTTPException):
+                await g.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    cache=DualCache(),
+                    data=data,
+                    call_type="mcp_call",
+                )
         assert data["mcp_arguments"] == original
 
 
@@ -893,6 +888,6 @@ async def test_cisco_native_hook_through_logging_preserves_sanitized_result(acti
         )
     assert returned is result
     assert "SECRET-1234" not in returned.model_dump_json()
-    assert returned.is_error is (action == "block")
-    assert ("Blocked by Cisco AI Defense" if action == "block" else "[REDACTED]") in returned.content[0].text
-    assert returned.structured_content == {"result": returned.content[0].text}
+    # sanitized_text cannot be aligned to the full MCP response structure.
+    assert returned.is_error is True
+    assert "Blocked by Cisco AI Defense" in returned.content[0].text

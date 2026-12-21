@@ -1,14 +1,23 @@
+from typing import Final
+
+from openai.types.responses import ResponseFunctionWebSearch
+from openai.types.responses.response_function_web_search import (
+    Action,
+    ActionOpenPage,
+    ActionSearch,
+)
+
 from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils import (
+    CHAT_URL,
+    MCP_URL,
     Any,
     AsyncMock,
-    CHAT_URL,
     Choices,
     CiscoAIDefenseGuardrail,
     CiscoAIDefenseGuardrailMissingSecrets,
     Delta,
     DualCache,
     HTTPException,
-    MCP_URL,
     Message,
     ModelResponse,
     ModelResponseStream,
@@ -39,14 +48,6 @@ from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils im
     os,
     patch,
     pytest,
-)
-from typing import Final
-
-from openai.types.responses import ResponseFunctionWebSearch
-from openai.types.responses.response_function_web_search import (
-    Action,
-    ActionOpenPage,
-    ActionSearch,
 )
 
 
@@ -625,20 +626,17 @@ class TestCiscoAIDefenseResponsesAPIOutputRedaction:
 
     @pytest.mark.parametrize("action", _CLAUDE_HOSTED_WEB_ACTIONS)
     @pytest.mark.asyncio
-    async def test_redact_clears_claude_hosted_web_call(self, action: Action) -> None:
+    async def test_redact_blocks_when_hosted_web_payload_cannot_be_rewritten(self, action: Action) -> None:
         g: Final = _make_guardrail(event_hook="post_call", on_flagged_action="monitor")
         cisco_resp: Final = _redact_response(sanitized_text="[REDACTED]")
 
         with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
-            result: Final = await g.async_post_call_success_hook(
-                data={"input": [{"role": "user", "content": "look it up"}]},
-                user_api_key_dict=UserAPIKeyAuth(),
-                response=_claude_hosted_web_call_response(action),
-            )
-
-        call: Final = result.output[0]
-        assert (call.id, call.action.type) == ("ws_srvtoolu_01", action.type)
-        assert "123-45-6789" not in call.action.model_dump_json()
+            with pytest.raises(HTTPException):
+                await g.async_post_call_success_hook(
+                    data={"input": [{"role": "user", "content": "look it up"}]},
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    response=_claude_hosted_web_call_response(action),
+                )
 
 
 class TestCiscoAIDefenseResponsesAPIInputRedaction:
@@ -896,7 +894,7 @@ class TestCiscoAIDefenseRedactionEdgeCases:
         ],
     )
     @pytest.mark.asyncio
-    async def test_redact_clears_output_arguments(
+    async def test_redact_blocks_when_output_arguments_cannot_be_rewritten(
         self, response_shape, unsafe_fragment, data, rule_name
     ):
         g = _make_guardrail(event_hook="post_call", on_flagged_action="monitor")
@@ -967,20 +965,17 @@ class TestCiscoAIDefenseRedactionEdgeCases:
             }
         )
         with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
-            result = await g.async_post_call_success_hook(
-                data=data,
-                user_api_key_dict=UserAPIKeyAuth(),
-                response=response,
-            )
+            with pytest.raises(HTTPException):
+                await g.async_post_call_success_hook(
+                    data=data,
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    response=response,
+                )
 
-        args = get_args(result)
-        assert unsafe_fragment not in args, (
-            f"{response_shape} output arguments still contain the original "
-            f"unsafe payload after redact: {args!r}"
-        )
+        assert unsafe_fragment in get_args(response)
 
     @pytest.mark.asyncio
-    async def test_redact_applies_to_all_choices_for_n_gt_1(self):
+    async def test_redact_blocks_when_choices_include_unmappable_tool_calls(self):
         from litellm.types.utils import ChatCompletionMessageToolCall, Function
 
         g = _make_guardrail(event_hook="post_call", on_flagged_action="monitor")
@@ -1035,26 +1030,17 @@ class TestCiscoAIDefenseRedactionEdgeCases:
             },
         )
         with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
-            result = await g.async_post_call_success_hook(
-                data=data,
-                user_api_key_dict=UserAPIKeyAuth(),
-                response=response,
-            )
-
-        for i, choice in enumerate(result.choices):
-            assert "123-45-6789" not in (choice.message.content or ""), (
-                f"choice[{i}].message.content still contains the original "
-                f"unsafe text after redact: {choice.message.content!r}"
-            )
-            for tc in choice.message.tool_calls or []:
-                args = tc.function.arguments
-                assert "123-45-6789" not in args and "4111" not in args, (
-                    f"choice[{i}].tool_calls args still contain the "
-                    f"original unsafe payload after redact: {args!r}"
+            with pytest.raises(HTTPException):
+                await g.async_post_call_success_hook(
+                    data=data,
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    response=response,
                 )
+        assert "123-45-6789" in repr(response)
+        assert "4111-1111-1111-1111" in repr(response)
 
     @pytest.mark.asyncio
-    async def test_redact_sanitized_messages_clears_extra_choices(self):
+    async def test_redact_sanitized_messages_blocks_when_choices_are_unaligned(self):
         from litellm.types.utils import ChatCompletionMessageToolCall, Function
 
         g = _make_guardrail(event_hook="post_call", on_flagged_action="monitor")
@@ -1100,21 +1086,13 @@ class TestCiscoAIDefenseRedactionEdgeCases:
             },
         )
         with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
-            result = await g.async_post_call_success_hook(
-                data=data,
-                user_api_key_dict=UserAPIKeyAuth(),
-                response=response,
-            )
-
-        assert "[REDACTED]" in result.choices[0].message.content
-        c1_content = result.choices[1].message.content or ""
-        assert "4111-1111-1111-1111" not in c1_content, (
-            f"choice[1] retained the original unsafe content after a "
-            f"sanitized_messages redact with fewer replacements than "
-            f"choices. Got: {c1_content!r}"
-        )
-        for tc in result.choices[1].message.tool_calls or []:
-            assert "4111-1111-1111-1111" not in tc.function.arguments
+            with pytest.raises(HTTPException):
+                await g.async_post_call_success_hook(
+                    data=data,
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    response=response,
+                )
+        assert "4111-1111-1111-1111" in repr(response)
 
     @pytest.mark.parametrize(
         "response_shape,unsafe_fragment,data,rule_name",
@@ -1242,6 +1220,7 @@ class TestCiscoAIDefenseRedactionEdgeCases:
     @pytest.mark.asyncio
     async def test_block_payload_canonical(self, surface, direction, transport):
         import json as _json
+
         from litellm.types.mcp import MCPPostCallResponseObject
 
         url = MCP_URL if surface == "mcp" else CHAT_URL
@@ -1549,6 +1528,20 @@ class TestCiscoAIDefenseEdgeCases:
             f"{description!r}"
         )
 
+    def test_config_model_supports_skip_system_message_override(self):
+        from litellm.types.proxy.guardrails.guardrail_hooks.cisco_ai_defense import (
+            CiscoAIDefenseGuardrailConfigModelOptionalParams,
+        )
+
+        optional_params = CiscoAIDefenseGuardrailConfigModelOptionalParams(
+            skip_system_message_in_guardrail=False
+        )
+        assert optional_params.skip_system_message_in_guardrail is False
+        assert (
+            CiscoAIDefenseGuardrailConfigModelOptionalParams().skip_system_message_in_guardrail
+            is None
+        )
+
     @pytest.mark.asyncio
     async def test_mcp_response_scan_runs_with_pre_mcp_call_only(self):
         g = _make_guardrail(inspection_type="mcp", event_hook="pre_mcp_call")
@@ -1843,23 +1836,24 @@ class TestCiscoAIDefenseToolCallBypass:
         ],
     )
     @pytest.mark.asyncio
-    async def test_redact_clears_request_tool_call_arguments(self, data):
+    async def test_redact_blocks_when_tool_call_arguments_cannot_be_rewritten(self, data):
         g = _make_guardrail(event_hook="pre_call", on_flagged_action="block")
         cisco_resp = _redact_response(sanitized_text="redacted")
 
         with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
-            await g.async_pre_call_hook(
-                user_api_key_dict=UserAPIKeyAuth(),
-                cache=DualCache(),
-                data=data,
-                call_type="completion",
-            )
+            with pytest.raises(HTTPException):
+                await g.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    cache=DualCache(),
+                    data=data,
+                    call_type="completion",
+                )
 
         message = data["messages"][0]
         if "tool_calls" in message:
-            assert message["tool_calls"][0]["function"]["arguments"] == "{}"
+            assert "123-45-6789" in message["tool_calls"][0]["function"]["arguments"] or "4111-1111-1111-1111" in message["tool_calls"][0]["function"]["arguments"]
         if "function_call" in message:
-            assert message["function_call"]["arguments"] == "{}"
+            assert "123-45-6789" in message["function_call"]["arguments"] or "4111-1111-1111-1111" in message["function_call"]["arguments"]
 
     @pytest.mark.parametrize(
         "message_kwargs,expected_text_in_scan",
@@ -2005,24 +1999,17 @@ class TestCiscoAIDefenseToolCallBypass:
         ]
 
     @pytest.mark.asyncio
-    async def test_post_call_redact_clears_server_tool_call_arguments(self):
+    async def test_post_call_redact_blocks_when_server_tool_arguments_cannot_be_rewritten(self):
         g: Final = _make_guardrail(event_hook="post_call", on_flagged_action="monitor")
         cisco_resp: Final = _redact_response(sanitized_text="[REDACTED]")
 
         with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
-            result: Final = await g.async_post_call_success_hook(
-                data={"messages": [{"role": "user", "content": "look up persimmon"}]},
-                user_api_key_dict=UserAPIKeyAuth(),
-                response=self._server_tool_call_response(),
-            )
-
-        message: Final = result.choices[0].message
-        assert message.provider_specific_fields == {
-            "server_tool_calls": [
-                {"id": "srvtoolu_01", "type": "function", "function": {"name": "web_search", "arguments": "{}"}}
-            ]
-        }
-        assert message.tool_calls[0].function.arguments == "{}"
+            with pytest.raises(HTTPException):
+                await g.async_post_call_success_hook(
+                    data={"messages": [{"role": "user", "content": "look up persimmon"}]},
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    response=self._server_tool_call_response(),
+                )
 
 
 class TestCiscoAIDefenseToolDefinitions:
@@ -2184,7 +2171,7 @@ class TestCiscoAIDefenseTextCompletionOutputBypass:
 class TestCiscoAIDefenseReasoningOutputBypass:
 
     @pytest.mark.asyncio
-    async def test_post_call_scans_and_redacts_reasoning_fields(self):
+    async def test_post_call_blocks_redaction_when_reasoning_fields_cannot_be_mapped(self):
         g = _make_guardrail(event_hook="post_call", on_flagged_action="monitor")
         response = ModelResponse(
             choices=[
@@ -2210,22 +2197,19 @@ class TestCiscoAIDefenseReasoningOutputBypass:
         )
 
         with _patch_inspection_post(g, post_mock):
-            result = await g.async_post_call_success_hook(
-                data={"messages": [{"role": "user", "content": "think"}]},
-                user_api_key_dict=UserAPIKeyAuth(),
-                response=response,
-            )
+            with pytest.raises(HTTPException):
+                await g.async_post_call_success_hook(
+                    data={"messages": [{"role": "user", "content": "think"}]},
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    response=response,
+                )
 
         sent = post_mock.call_args.kwargs["json"]
         joined = " ".join(m.get("content", "") for m in sent.get("messages", []))
         assert "123-45-6789" in joined
         assert "4111-1111-1111-1111" in joined
-        message = result.choices[0].message
-        assert message.content == "[REDACTED]"
-        assert getattr(message, "reasoning_content", None) is None
-        assert getattr(message, "thinking_blocks", None) is None
-        assert "123-45-6789" not in repr(result)
-        assert "4111-1111-1111-1111" not in repr(result)
+        assert "123-45-6789" in repr(response)
+        assert "4111-1111-1111-1111" in repr(response)
 
 
 class TestCiscoAIDefenseStreamingBypass:
@@ -2436,7 +2420,7 @@ class TestCiscoAIDefenseStreamingBypass:
         assert "123-45-6789" not in repr(received)
 
     @pytest.mark.asyncio
-    async def test_streaming_redact_does_not_replay_reasoning_fields(self):
+    async def test_streaming_redact_blocks_when_reasoning_fields_cannot_be_mapped(self):
         g = _make_guardrail(
             event_hook=["pre_call", "post_call"], on_flagged_action="monitor"
         )
@@ -2490,9 +2474,7 @@ class TestCiscoAIDefenseStreamingBypass:
         assert "123-45-6789" in joined
         assert "4111-1111-1111-1111" in joined
         assert "123-45-6789" in repr(chunks)
-        assert "123-45-6789" not in repr(received)
-        assert "4111-1111-1111-1111" not in repr(received)
-        assert "[REDACTED]" in repr(received)
+        assert "Blocked by Cisco AI Defense" in repr(received)
 
     @pytest.mark.asyncio
     async def test_streaming_skipped_for_mcp_mode_guardrail(self):
@@ -2795,7 +2777,7 @@ class TestCiscoAIDefenseRedactAction:
         return _mock_inspect_response(body, url=url)
 
     @pytest.mark.asyncio
-    async def test_chat_request_redact_rewrites_last_user_message(self):
+    async def test_chat_request_redact_rewrites_messages_with_aligned_roles(self):
         g = _make_guardrail(name="cisco-chat")
         data = {
             "messages": [
@@ -2807,7 +2789,10 @@ class TestCiscoAIDefenseRedactAction:
             g,
             AsyncMock(
                 return_value=self._redact_response(
-                    sanitized_text="my email is [REDACTED]"
+                    sanitized_messages=[
+                        {"role": "system", "content": "be helpful"},
+                        {"role": "user", "content": "my email is [REDACTED]"},
+                    ]
                 )
             ),
         ):
@@ -2841,6 +2826,53 @@ class TestCiscoAIDefenseRedactAction:
                 call_type="completion",
             )
         assert data["messages"] == [{"role": "user", "content": "leak [REDACTED]"}]
+
+    @pytest.mark.asyncio
+    async def test_chat_request_redact_parses_redacted_content_json(self):
+        g = _make_guardrail(name="cisco-chat")
+        data = {"messages": [{"role": "user", "content": "my email is alice@example.com"}]}
+        cisco_response = _mock_inspect_response(
+            {
+                "is_safe": False,
+                "classifications": ["PRIVACY_VIOLATION"],
+                "action": "redact",
+                "redacted_content": '[{"role":"user","content":"my email is [EMAIL]"}]',
+            }
+        )
+        with _patch_inspection_post(g, AsyncMock(return_value=cisco_response)):
+            await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="completion",
+            )
+        assert data["messages"] == [{"role": "user", "content": "my email is [EMAIL]"}]
+
+    @pytest.mark.asyncio
+    async def test_skip_system_message_excludes_only_guardrail_input(self, monkeypatch):
+        monkeypatch.setattr(litellm, "skip_system_message_in_guardrail", True, raising=False)
+        g = _make_guardrail(name="cisco-chat")
+        data = {
+            "messages": [
+                {"role": "system", "content": "private system instruction"},
+                {"role": "user", "content": "hello"},
+            ]
+        }
+        post_mock = AsyncMock(return_value=_safe_response())
+
+        with _patch_inspection_post(g, post_mock):
+            result = await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="completion",
+            )
+
+        assert result == data
+        assert data["messages"][0]["content"] == "private system instruction"
+        assert post_mock.call_args.kwargs["json"]["messages"] == [
+            {"role": "user", "content": "hello"}
+        ]
 
     @pytest.mark.asyncio
     async def test_chat_response_redact_rewrites_assistant_content(self):

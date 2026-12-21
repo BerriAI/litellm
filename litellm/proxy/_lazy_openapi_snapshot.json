@@ -19210,8 +19210,20 @@
                 }
               ],
               "default": "block",
-              "description": "Action to take when Cisco AI Defense flags content. 'block' raises an HTTPException; 'monitor' logs the detection and lets the request continue.",
+              "description": "Action to take when Cisco AI Defense flags content. 'block' raises an HTTPException; 'monitor' logs the detection and lets the request continue. Redact verdicts are applied when a safe rewrite is available; otherwise the request is blocked.",
               "title": "On Flagged Action"
+            },
+            "skip_system_message_in_guardrail": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Whether to omit system messages from Cisco AI Defense chat inspection. When unset, follows LiteLLM's global litellm_settings.skip_system_message_in_guardrail setting. The complete request is still sent to the model.",
+              "title": "Skip System Message In Guardrail"
             },
             "timeout": {
               "anyOf": [

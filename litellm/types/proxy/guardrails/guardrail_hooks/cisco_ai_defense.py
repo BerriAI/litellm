@@ -99,7 +99,8 @@ class CiscoAIDefenseGuardrailConfigModelOptionalParams(LiteLLMBaseModel):
         description=(
             "Action to take when Cisco AI Defense flags content. 'block' raises "
             "an HTTPException; 'monitor' logs the detection and lets the "
-            "request continue."
+            "request continue. Redact verdicts are applied when a safe rewrite "
+            "is available; otherwise the request is blocked."
         ),
     )
     fallback_on_error: Literal["allow", "block"] | None = Field(
@@ -108,6 +109,15 @@ class CiscoAIDefenseGuardrailConfigModelOptionalParams(LiteLLMBaseModel):
             "Behaviour when the Cisco AI Defense API is unavailable: 'allow' "
             "proceeds without scanning (high availability), 'block' rejects "
             "the request (maximum security)."
+        ),
+    )
+    skip_system_message_in_guardrail: bool | None = Field(
+        default=None,
+        description=(
+            "Whether to omit system messages from Cisco AI Defense chat inspection. "
+            "When unset, follows LiteLLM's global "
+            "litellm_settings.skip_system_message_in_guardrail setting. "
+            "The complete request is still sent to the model."
         ),
     )
     timeout: float | None = Field(
