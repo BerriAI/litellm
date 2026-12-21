@@ -111,15 +111,6 @@ class CiscoAIDefenseGuardrailConfigModelOptionalParams(LiteLLMBaseModel):
             "the request (maximum security)."
         ),
     )
-    skip_system_message_in_guardrail: bool | None = Field(
-        default=None,
-        description=(
-            "Whether to omit system messages from Cisco AI Defense chat inspection. "
-            "When unset, follows LiteLLM's global "
-            "litellm_settings.skip_system_message_in_guardrail setting. "
-            "The complete request is still sent to the model."
-        ),
-    )
     timeout: float | None = Field(
         default=10.0,
         ge=1.0,
