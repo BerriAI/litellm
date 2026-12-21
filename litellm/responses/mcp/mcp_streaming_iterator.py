@@ -53,10 +53,12 @@ ROUND_CAP_NOTE: Final = EasyInputMessageParam(
     role="developer",
     content=(
         "The tool call limit for this turn has been reached, so no more tools can run. "
-        "Do not call tools and do not write tool calls as text. Answer the user now in plain language. "
-        "Say that the tool call limit was reached, report what each completed tool call returned, "
-        "including anything it created or changed and any call that failed, "
-        "and name the requested steps that were not run."
+        "Do not call tools and do not write tool calls as text. "
+        "Answer the user now in plain language, using only the tool results above. "
+        "If any requested step was not run, say that the tool call limit was reached, "
+        "report what each completed tool call returned, including anything it created or changed "
+        "and any call that failed, and name the requested steps that were not run. "
+        "If every requested step was completed, answer normally and do not mention the limit."
     ),
 )
 
