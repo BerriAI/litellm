@@ -1,15 +1,18 @@
-import json
 import asyncio
 import base64
-import io
-import math
 import datetime
+import io
+import json
+import math
+import os
+import threading
 import time
 import wave
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Literal, NoReturn, cast
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -19,37 +22,38 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm import TranscriptionResponse, model_cost
-from litellm.constants import REALTIME_METERED_USAGE_KEY, REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY, ZOOM_AI_BYOL_LLM_KEY
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
-from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
-from litellm.cost.realtime.calculator import RealtimeAPITokenUsageProcessor
-from litellm.cost.realtime.calculator import ResponsesWebSocketTokenUsageProcessor
+from litellm.constants import REALTIME_METERED_USAGE_KEY, REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY, ZOOM_AI_BYOL_LLM_KEY
 from litellm.cost.batch.calculator import batch_cost_calculator
-from litellm.cost.entry import completion_cost
-from litellm.cost.image.dispatch import CostCalculatorUtils
+from litellm.cost.chat.providers.fireworks_ai import get_base_model_for_pricing
+from litellm.cost.chat.providers.together_ai import get_model_params_and_category
 from litellm.cost.dispatch import cost_per_token
-from litellm.cost.realtime.calculator import handle_realtime_stream_cost_calculation
-from litellm.cost.entry import response_cost_calculator
+from litellm.cost.entry import completion_cost, response_cost_calculator
+from litellm.cost.image.dispatch import CostCalculatorUtils
+from litellm.cost.realtime.calculator import (
+    BaseTokenUsageProcessor,
+    RealtimeAPITokenUsageProcessor,
+    ResponsesWebSocketTokenUsageProcessor,
+    handle_realtime_stream_cost_calculation,
+)
 from litellm.cost.shared.token_details import parse_prompt_tokens_details
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.fallback_generalizations import (
     get_fallback_generalization_rules,
     set_fallback_generalizations,
 )
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.litellm_core_utils.llm_response_utils.response_metadata import update_response_metadata
-from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_model
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     convert_to_model_response_object,
 )
+from litellm.litellm_core_utils.llm_response_utils.response_metadata import update_response_metadata
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.litellm_core_utils.model_cost_table import publish, published
+from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_model
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
 from litellm.llms.base_llm.search.transformation import SearchResponse, SearchResult
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
-from litellm.cost.chat.providers.fireworks_ai import get_base_model_for_pricing
-from litellm.cost.chat.providers.together_ai import get_model_params_and_category
 from litellm.llms.xai.common_utils import USD_TICKS_PER_DOLLAR
 from litellm.proxy.common_request_processing import cost_headers, stream_response_cost_header_value
 from litellm.types.agents import LiteLLMSendMessageResponse
@@ -66,6 +70,7 @@ from litellm.types.rerank import RerankResponse
 from litellm.types.utils import (
     CacheCreationTokenDetails,
     CallTypes,
+    CallTypesLiteral,
     Choices,
     CompletionTokensDetailsWrapper,
     CostPerToken,
@@ -86,10 +91,6 @@ from litellm.types.utils import (
 )
 from litellm.types.videos.main import VideoObject
 from litellm.utils import cached_get_model_info_helper, supports_prompt_caching
-from litellm.litellm_core_utils.model_cost_table import publish
-import os
-import threading
-from unittest.mock import MagicMock, patch
 
 
 class ResponseCostCapture(CustomLogger):
@@ -6481,7 +6482,12 @@ _WINDOWED_ROW: Final = MappingProxyType(
 _WINDOWED_STANDARD_COST: Final = 1_000 * 4e-6 + 2_000 * 1e-6 + 3_000 * 5e-6 + 500 * 8e-6
 
 
-def _windowed_responses_cost(optional_params: Mapping[str, object], data_residency: str | None = None) -> float:
+def _windowed_responses_cost(
+    optional_params: Mapping[str, object],
+    data_residency: str | None = None,
+    call_type: CallTypesLiteral = "aresponses",
+    background: bool = True,
+) -> float:
     return completion_cost(
         completion_response=ResponsesAPIResponse(
             id="resp_windowed",
@@ -6500,8 +6506,8 @@ def _windowed_responses_cost(optional_params: Mapping[str, object], data_residen
         ),
         model="openai/windowed-test",
         custom_llm_provider="openai",
-        call_type="aresponses",
-        optional_params=dict(optional_params),
+        call_type=call_type,
+        optional_params={**({"background": True} if background else {}), **optional_params},
         data_residency=data_residency,
     )
 
@@ -6515,6 +6521,25 @@ def _windowed_responses_cost(optional_params: Mapping[str, object], data_residen
             {"background_options": {"completion_window": "2h"}, "service_tier": "default"},
             0.75,
             id="2h_default_tier",
+        ),
+        pytest.param({"extra_body": {"background_options": {"completion_window": "8h"}}}, 0.5, id="8h_in_extra_body"),
+        pytest.param(
+            {"background": False, "extra_body": {"background": True, "background_options": {"completion_window": "8h"}}},
+            0.5,
+            id="background_in_extra_body",
+        ),
+        pytest.param(
+            {
+                "background_options": {"completion_window": "8h"},
+                "extra_body": {"background_options": {"completion_window": "soonest"}},
+            },
+            1.0,
+            id="extra_body_soonest_replaces_top_level_8h",
+        ),
+        pytest.param(
+            {"background_options": {"completion_window": "8h"}, "extra_body": {"background_options": {}}},
+            1.0,
+            id="empty_extra_body_options_replace_top_level_8h",
         ),
         pytest.param({"background_options": {"completion_window": "soonest"}}, 1.0, id="soonest"),
         pytest.param({"background_options": {"completion_window": "24h"}}, 1.0, id="unknown_window"),
@@ -6562,6 +6587,28 @@ def test_a_row_without_completion_window_discounts_bills_a_windowed_call_at_stan
     )
 
     cost: Final = _windowed_responses_cost({"background_options": {"completion_window": "8h"}})
+
+    assert cost == pytest.approx(_WINDOWED_STANDARD_COST)
+
+
+@pytest.mark.parametrize(
+    ("call_type", "background"),
+    [
+        pytest.param("aresponses", False, id="foreground_create"),
+        pytest.param("acompact_responses", True, id="compact"),
+        pytest.param("acompletion", True, id="chat_completion"),
+    ],
+)
+def test_a_completion_window_only_discounts_a_call_the_provider_ran_in_the_background(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, call_type: CallTypesLiteral, background: bool
+) -> None:
+    """A caller can name a window on a call the provider never runs in the background, and that call is billed at
+    Standard, so naming one cannot lower the spend a key is charged."""
+    monkeypatch.setitem(litellm.model_cost, "openai/windowed-test", dict(_WINDOWED_ROW))
+
+    cost: Final = _windowed_responses_cost(
+        {"background_options": {"completion_window": "8h"}}, call_type=call_type, background=background
+    )
 
     assert cost == pytest.approx(_WINDOWED_STANDARD_COST)
 
@@ -13011,7 +13058,7 @@ def test_completion_cost_model_response_cost(response_model, custom_llm_provider
 
 def test_select_model_name_for_cost_calc():
     from litellm.cost.shared.model_resolution import select_model_name_for_cost_calc
-    from litellm.types.utils import ModelResponse, Choices, Usage, Message
+    from litellm.types.utils import Choices, Message, ModelResponse, Usage
 
     args = {
         "model": "Mistral-large-nmefg",

@@ -877,6 +877,19 @@ async def test_a_cache_polled_background_stream_is_priced_by_its_own_stream():
     ("requested", "stored"),
     [
         pytest.param({"background_options": {"completion_window": "8h"}}, {"completion_window": "8h"}, id="8h"),
+        pytest.param(
+            {"extra_body": {"background_options": {"completion_window": "2h"}}},
+            {"completion_window": "2h"},
+            id="extra_body",
+        ),
+        pytest.param(
+            {
+                "background_options": {"completion_window": "8h"},
+                "extra_body": {"background_options": {"completion_window": "2h"}},
+            },
+            {"completion_window": "2h"},
+            id="extra_body_wins_over_top_level",
+        ),
         pytest.param({}, None, id="no_options"),
     ],
 )
@@ -1776,7 +1789,7 @@ async def test_a_streamed_background_create_bills_its_finished_response_once_und
             proxy_logging,
             stream,
             UserAPIKeyAuth(api_key="sk-creator"),
-            {"litellm_metadata": {"tags": ["nightly"]}},
+            {"litellm_metadata": {"tags": ["nightly"]}, "background_options": {"completion_window": "2h"}},
         ):
             billed_before_each_event.append(len(table.rows))
         await _bill_finished_background_response(
@@ -1792,6 +1805,7 @@ async def test_a_streamed_background_create_bills_its_finished_response_once_und
     (billed,) = spend_events.payloads
     assert billed["metadata"]["user_api_key_hash"] == hash_token("sk-creator")
     assert billed["request_tags"] == ["nightly"]
+    assert [row.file_object.get("background_options") for row in table.rows] == [{"completion_window": "2h"}]
 
 
 @pytest.mark.asyncio

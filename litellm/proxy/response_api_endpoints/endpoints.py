@@ -45,6 +45,7 @@ from litellm.constants import (
     SESSION_ID_OMITTED_METADATA_KEY,
     TERMINAL_RESPONSE_STATUSES,
 )
+from litellm.cost.shared.response_usage import requested_background_options
 from litellm.exceptions import EndpointNotSupportedByModelError, RateLimitError
 from litellm.integrations.custom_guardrail import (
     ModifyResponseException,
@@ -1253,10 +1254,10 @@ def _with_requested_background_options(
 ) -> ResponsesAPIResponse:
     """The response as it is stored for billing. The provider does not report the completion window back, and it
     picks the rate the finished response is billed at."""
-    background_options: Final = data.get("background_options")
-    if not isinstance(background_options, dict):
+    background_options: Final = requested_background_options(data)
+    if background_options is None:
         return response
-    return response.model_copy(update={"background_options": background_options})
+    return response.model_copy(update={"background_options": dict(background_options)})
 
 
 def _streamed_background_data_generator(
@@ -1273,11 +1274,16 @@ def _streamed_background_data_generator(
     managed_files_hook: Final = _managed_files_hook(proxy_logging_obj)
     if managed_files_hook is None:
         return chunks
-    track_untracked: Final = partial(
-        managed_files_hook.track_untracked_background_response,
-        user_api_key_dict=user_api_key_dict,
-        request_tags=_background_response_spend_tags(request_data),
-    )
+    request_tags: Final = _background_response_spend_tags(request_data)
+
+    async def track_untracked(response_id: str, completed: ResponsesAPIResponse) -> bool:
+        return await managed_files_hook.track_untracked_background_response(
+            response_id,
+            _with_requested_background_options(completed, request_data),
+            user_api_key_dict=user_api_key_dict,
+            request_tags=request_tags,
+        )
+
     return _bill_streamed_background_response(
         response, chunks, partial(_bill_finished_stream, track_untracked=track_untracked)
     )

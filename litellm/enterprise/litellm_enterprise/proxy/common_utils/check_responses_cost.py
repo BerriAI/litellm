@@ -198,7 +198,9 @@ async def log_billed_background_response(billed: BilledBackgroundResponse) -> Bi
     logging_obj.update_environment_variables(
         litellm_params={**billed.litellm_params, "metadata": dict(billed.metadata)},
         optional_params=(
-            {"background_options": dict(billed.background_options)} if billed.background_options is not None else {}
+            {"background": True, "background_options": dict(billed.background_options)}
+            if billed.background_options is not None
+            else {}
         ),
         custom_llm_provider=billed.custom_llm_provider,
     )
