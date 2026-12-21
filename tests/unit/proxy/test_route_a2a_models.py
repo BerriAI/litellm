@@ -170,12 +170,15 @@ async def test_route_a2a_model_read_through_recovers_agent_created_on_sibling_re
 
     agent_name = "a2a-sibling-replica-agent"
     prisma_client = Mock()
-    prisma_client.db.litellm_agentstable.find_unique = AsyncMock(
-        side_effect=[None, _DbAgentRow("a2a-sibling-replica-agent-id", agent_name)]
-    )
-    prisma_client.writer_db.litellm_agentstable.find_unique = AsyncMock(
-        return_value=_DbAgentRow("a2a-sibling-replica-agent-id", agent_name)
-    )
+    sibling: Final = _DbAgentRow("a2a-sibling-replica-agent-id", agent_name)
+
+    async def find_agent(*, where: Mapping[str, str], include: Mapping[str, bool]) -> _DbAgentRow | None:
+        if where == {"agent_id": sibling.agent_id} or where == {"agent_name": sibling.agent_name}:
+            return sibling
+        return None
+
+    prisma_client.db.litellm_agentstable.find_unique = AsyncMock(return_value=None)
+    prisma_client.writer_db.litellm_agentstable.find_unique = AsyncMock(side_effect=find_agent)
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
     monkeypatch.setattr(proxy_server, "store_model_in_db", True)
 
@@ -206,7 +209,7 @@ async def test_route_a2a_model_read_through_recovers_agent_created_on_sibling_re
     call_kwargs = mock_acompletion.call_args.kwargs
     assert call_kwargs["model"] == f"a2a/{agent_name}"
     assert call_kwargs["api_base"] == "http://sibling-db-agent.example.com"
-    prisma_client.db.litellm_agentstable.find_unique.assert_awaited()
+    prisma_client.writer_db.litellm_agentstable.find_unique.assert_awaited()
 
 
 WORKSPACE = "https://adb-1.azuredatabricks.net"
