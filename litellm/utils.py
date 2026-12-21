@@ -8498,6 +8498,12 @@ def _look_up_model_info(
                     "regional_processing_uplift_multiplier_us", None
                 ),
                 fedramp_uplift_multiplier=_model_info.get("fedramp_uplift_multiplier", None),
+                background_completion_window_discount_multiplier_2h=_model_info.get(
+                    "background_completion_window_discount_multiplier_2h", None
+                ),
+                background_completion_window_discount_multiplier_8h=_model_info.get(
+                    "background_completion_window_discount_multiplier_8h", None
+                ),
                 regional_endpoint_uplift_multiplier=_model_info.get("regional_endpoint_uplift_multiplier", None),
                 output_cost_per_audio_token=_model_info.get("output_cost_per_audio_token", None),
                 output_cost_per_character=_model_info.get("output_cost_per_character", None),
