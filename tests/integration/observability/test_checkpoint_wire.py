@@ -52,7 +52,7 @@ def _masking_screen(request: Request) -> Reply:
     assert request.target == _SCREEN_PATH
     assert request.headers["authorization"] == f"Bearer {_SCREEN_KEY}"
     body: Final = _JSON_OBJECT.validate_json(request.body)
-    assert body["api"] == "openai.chat_completions"
+    assert body["api"] == "openai.v1.chat_completions"
     assert body["gateway"] == "litellm"
     part: Final = "llm_response" if "llm_response" in body else "llm_request"
     if part == "llm_request":

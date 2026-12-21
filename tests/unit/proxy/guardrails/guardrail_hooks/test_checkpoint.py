@@ -292,7 +292,7 @@ async def test_allowed_call_screens_request_then_response_with_context(env: Env,
     assert answer_text(route, result.json()) == ANSWER
     request_screening, response_screening = screen.calls
     expected_messages: Final = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Mail?"}]
-    assert request_screening["api"] == "openai.chat_completions"
+    assert request_screening["api"] == "openai.v1.chat_completions"
     assert request_screening["llm_request"]["messages"] == expected_messages
     assert request_screening["headers"]["chkp-agent-id"] == "agent-7"
     assert "authorization" not in request_screening["headers"]

@@ -51,7 +51,7 @@ if TYPE_CHECKING:
 _PROVIDER: Final = SupportedGuardrailIntegrations.CHECKPOINT.value
 _DEFAULT_TIMEOUT_SECONDS: Final = 60.0
 _DEFAULT_API_BASE: Final = "https://api.lakera.ai"
-_API: Final = "openai.chat_completions"
+_API: Final = "openai.v1.chat_completions"
 _BLOCK_MESSAGE: Final = "Violated Check Point guardrail policy"
 _SKIP_FLAGS: Final = ("skip_system_message_in_guardrail", "skip_tool_message_in_guardrail", "scan_only_tool_results")
 # Guardrail settings LiteLLM's translations read to decide what goes into a request view.
