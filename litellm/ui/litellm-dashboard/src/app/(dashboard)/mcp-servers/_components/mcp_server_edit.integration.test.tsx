@@ -197,7 +197,8 @@ describe("MCPServerEdit saves only what was edited", () => {
 
   it("uses the completed server with the same ID as the baseline when reopening", async () => {
     vi.mocked(networking.updateMCPServer).mockResolvedValue(BASE as never);
-    const { rerender } = render(editor({ ...BASE, transport: null, url: null, description: "" }));
+    const partialServer = { ...BASE, transport: null, url: null, description: "" };
+    const { rerender } = render(editor(partialServer));
     rerender(editor(BASE));
     expect(screen.getByLabelText("Description")).toHaveValue(BASE.description);
     fireEvent.change(screen.getByPlaceholderText("e.g. 60"), { target: { value: "7" } });
