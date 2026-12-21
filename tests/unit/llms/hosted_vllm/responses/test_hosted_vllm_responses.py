@@ -525,7 +525,7 @@ class TestConvertAgentMessages:
         )
         assert result["input"] == "tell me something"
 
-    def test_image_in_agent_message_reaches_vllm_as_input_image_block(self):
+    def test_image_blocks_in_agent_message_are_dropped_text_survives(self):
         config: Final = HostedVLLMResponsesAPIConfig()
         params: Final = GenericLiteLLMParams(convert_agent_messages=True)
         agent_msg: Final = {
@@ -546,10 +546,10 @@ class TestConvertAgentMessages:
         assert isinstance(sent_input, list)
         content: Final = sent_input[0]["content"]
         assert isinstance(content, tuple)
+        assert len(content) == 1
         assert content[0] == {"type": "output_text", "text": "Look at this:"}
-        assert content[1] == {"type": "input_image", "image_url": "https://example.com/img.png", "detail": "high"}
 
-    def test_file_id_image_in_agent_message_reaches_vllm(self):
+    def test_image_only_agent_message_is_dropped_entirely(self):
         config: Final = HostedVLLMResponsesAPIConfig()
         params: Final = GenericLiteLLMParams(convert_agent_messages=True)
         agent_msg: Final = {
@@ -565,4 +565,5 @@ class TestConvertAgentMessages:
         )
         sent_input: Final = result["input"]
         assert isinstance(sent_input, list)
-        assert sent_input[0]["content"] == ({"type": "input_image", "file_id": "file-abc123"},)
+        assert len(sent_input) == 1
+        assert sent_input[0] == self._USER_MSG

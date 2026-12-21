@@ -66,7 +66,7 @@ class TestAgentMessage:
         assert out == [USER]
         assert types == ("agent_message",)
 
-    def test_image_block_is_preserved_in_responses_format(self):
+    def test_image_blocks_are_dropped_because_input_image_is_invalid_in_assistant_role(self):
         item = {
             "type": "agent_message",
             "content": [
@@ -79,33 +79,13 @@ class TestAgentMessage:
         assert out[0] == {
             "type": "message",
             "role": "assistant",
-            "content": (
-                {"type": "output_text", "text": "Look at this:"},
-                {"type": "input_image", "image_url": "https://example.com/img.png"},
-            ),
+            "content": ({"type": "output_text", "text": "Look at this:"},),
         }
 
-    def test_image_detail_is_preserved(self):
+    def test_image_only_agent_message_is_dropped_because_no_text_survives(self):
         item = {
             "type": "agent_message",
-            "content": [{"type": "input_image", "image_url": "https://example.com/img.png", "detail": "high"}],
-        }
-        out, _ = normalize([item, USER])
-        assert out[0]["content"] == ({"type": "input_image", "image_url": "https://example.com/img.png", "detail": "high"},)
-
-    def test_file_id_only_image_is_preserved(self):
-        item = {
-            "type": "agent_message",
-            "content": [{"type": "input_image", "file_id": "file-abc123"}],
-        }
-        out, types = normalize([item, USER])
-        assert types == ("agent_message",)
-        assert out[0]["content"] == ({"type": "input_image", "file_id": "file-abc123"},)
-
-    def test_input_image_block_with_no_url_or_file_id_is_dropped(self):
-        item = {
-            "type": "agent_message",
-            "content": [{"type": "input_image", "image_url": ""}],
+            "content": [{"type": "input_image", "image_url": "https://example.com/img.png"}],
         }
         out, types = normalize([item, USER])
         assert out == [USER]
