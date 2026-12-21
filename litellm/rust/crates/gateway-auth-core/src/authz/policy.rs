@@ -69,7 +69,7 @@ impl<'a> RoutePolicy<'a> {
     pub(crate) fn team_eligibility(&self, target: &Target<'a>) -> TeamEligibility<'a> {
         TeamEligibility {
             route_allowed: target.auth_enforced_pass_through
-                || self.jwt.team_routes().permits(target.route),
+                || self.jwt.team_routes().lists_for_team(target.route),
             passthrough: PassthroughRequest {
                 route: target.route,
                 auth_enforced: target.auth_enforced_pass_through,

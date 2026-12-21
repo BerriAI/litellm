@@ -14,6 +14,7 @@ import { EDIT_OAUTH_UI_STATE_KEY } from "./mcp_server_edit";
 
 vi.mock("@/components/networking", () => ({
   fetchMCPServers: vi.fn(),
+  updateMCPServer: vi.fn(),
   fetchMCPServerHealth: vi.fn(),
   deleteMCPServer: vi.fn(),
   getProxyBaseUrl: vi.fn().mockReturnValue("http://localhost:4000"),
@@ -273,6 +274,26 @@ describe("MCPServers URL state", () => {
 
     expect(await screen.findByTestId("mcp-servers-grid")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Back to All Servers/ })).not.toBeInTheDocument();
+  });
+
+  it("reopens the saved limit before the server list finishes refreshing", async () => {
+    const server = { ...urlServers[0], alias: "alpha_alias", available_on_public_internet: true, allowed_tools: [] };
+    const refresh = Promise.withResolvers<MCPServer[]>();
+    vi.mocked(networking.fetchMCPServers).mockResolvedValueOnce([server]).mockReturnValue(refresh.promise);
+    vi.mocked(networking.updateMCPServer).mockResolvedValue({ ...server, rpm: 7 });
+    const openSettings = async () => {
+      await screen.findByTestId("mcp-servers-grid");
+      await userEvent.click(cardFor("Alpha"));
+      await userEvent.click(await screen.findByRole("tab", { name: "Settings" }));
+      return screen.findByRole("spinbutton", { name: "RPM limit (all callers)" });
+    };
+    renderPage("");
+    fireEvent.change(await openSettings(), { target: { value: "7" } });
+    await userEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    const limit = await openSettings();
+    expect(networking.updateMCPServer).toHaveBeenCalledWith(urlProps.accessToken, { server_id: "alpha", rpm: 7 });
+    expect(limit).toHaveValue(7);
+    refresh.resolve([{ ...server, rpm: 7 }]);
   });
 
   it("leaves a bare URL untouched until the user opens a server", async () => {
