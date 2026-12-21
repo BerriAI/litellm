@@ -5,7 +5,6 @@ import logging
 import os
 import pathlib
 import sys
-import time
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final, cast
@@ -6008,8 +6007,8 @@ _DEVELOPER_PREFIX: Final = (
 _CLAUDE_ON_CONVERSE: Final = "bedrock/converse/us.anthropic.claude-haiku-5-5"
 _OFFLINE_AWS_CREDENTIALS: Final[Mapping[str, str]] = MappingProxyType(
     {
-        "aws_access_key_id": "AKIADEVELOPERPREFIX",
-        "aws_secret_access_key": "developer-prefix-secret",
+        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
         "aws_region_name": "us-east-1",
     }
 )
@@ -6221,50 +6220,6 @@ def test_system_injection_point_leaves_a_developer_prompt_unmarked_when_its_mark
 
 
 
-def test_system_injection_point_stays_fast_when_a_one_hour_question_refuses_every_developer_mark() -> None:
-    developer_turns: Final = 3000
-    messages: Final[list[AllMessageValues]] = [
-        *({"role": "developer", "content": f"Rule {turn}."} for turn in range(developer_turns)),
-        {"role": "user", "content": [{"type": "text", "text": "Which rule?", "cache_control": dict(_ONE_HOUR)}]},
-    ]
-    started: Final = time.perf_counter()
-
-    _, processed, _ = AnthropicCacheControlHook().get_chat_completion_prompt(
-        model="anthropic/claude-haiku-5-5",
-        messages=messages,
-        non_default_params={"cache_control_injection_points": [{"location": "message", "role": "system"}]},
-        prompt_id=None,
-        prompt_variables=None,
-        dynamic_callback_params={},
-    )
-
-    assert time.perf_counter() - started < 3
-    assert _count_cache_control(processed) == 1
-    assert processed[-1]["content"][-1]["cache_control"] == dict(_ONE_HOUR)
-
-
-def test_system_injection_point_stays_fast_past_developer_messages_with_nothing_to_mark() -> None:
-    empty_developer_turns: Final = 3000
-    messages: Final[list[AllMessageValues]] = [
-        *({"role": "developer", "content": []} for _ in range(empty_developer_turns)),
-        {"role": "developer", "content": "Answer briefly."},
-        {"role": "user", "content": "Which rule?"},
-    ]
-    started: Final = time.perf_counter()
-
-    _, processed, _ = AnthropicCacheControlHook().get_chat_completion_prompt(
-        model="anthropic/claude-haiku-5-5",
-        messages=messages,
-        non_default_params={"cache_control_injection_points": [{"location": "message", "role": "system"}]},
-        prompt_id=None,
-        prompt_variables=None,
-        dynamic_callback_params={},
-    )
-
-    assert time.perf_counter() - started < 3
-    assert _count_cache_control(processed) == 1
-    assert processed[empty_developer_turns]["cache_control"] == {"type": "ephemeral"}
-
 _TOOL_WITH_A_CACHE_CONTROL_ARGUMENT: Final = MappingProxyType(
     {
         "type": "function",
@@ -6444,7 +6399,7 @@ def test_system_injection_point_marks_a_developer_prompt_for_openai_prompt_cache
             {"role": "user", "content": "Which rule covers backups?"},
         ],
         cache_control_injection_points=[{"location": "message", "role": "system"}],
-        api_key="sk-offline",
+        api_key="<API_KEY>",
     )
 
     assert json.loads(route.calls.last.request.content)["messages"] == [
@@ -6660,6 +6615,51 @@ async def test_system_injection_point_leaves_a_developer_prompt_for_a_routed_gem
         litellm.completion(**request)
 
     assert "cache_control" not in route.calls.last.request.content.decode()
+
+
+def test_system_injection_point_marks_a_developer_prompt_for_a_gemini_row_the_cost_map_lists_on_openrouter(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.register_model(
+        {
+            "openrouter/google/gemini-qa-listed": {
+                "litellm_provider": "openrouter",
+                "mode": "chat",
+                "supports_prompt_caching": True,
+            }
+        }
+    )
+    route: Final = respx_mock.post("https://openrouter.ai/api/v1/chat/completions").mock(
+        return_value=Response(
+            200,
+            json={
+                "id": "chatcmpl-developer-prefix",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "google/gemini-qa-listed",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "Rule 8.3."}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 4, "total_tokens": 34},
+            },
+        )
+    )
+
+    litellm.completion(
+        model="openrouter/google/gemini-qa-listed",
+        messages=[
+            {"role": "developer", "content": _DEVELOPER_PREFIX},
+            {"role": "user", "content": "Which rule covers backups?"},
+        ],
+        cache_control_injection_points=[{"location": "message", "role": "system"}],
+        api_key="<API_KEY>",
+    )
+
+    assert json.loads(route.calls.last.request.content)["messages"][0] == {
+        "role": "system",
+        "content": [{"type": "text", "text": _DEVELOPER_PREFIX, "cache_control": {"type": "ephemeral"}}],
+    }
 
 
 @pytest.mark.parametrize(

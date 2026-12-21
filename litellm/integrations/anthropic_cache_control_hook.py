@@ -870,20 +870,25 @@ def _serves_gemini(model: str, custom_llm_provider: str | None) -> bool:
     from litellm.types.utils import LlmProviders
     from litellm.utils import ProviderConfigManager
 
-    if "gemini" in model.lower():
-        return True
-    if declared_authenticating_provider(model, custom_llm_provider) is not None:
-        return False
+    declared: Final = declared_authenticating_provider(model, custom_llm_provider)
+    if declared is not None:
+        return _names_gemini_off_the_cost_map(model, model.removeprefix(f"{declared}/"), declared)
     try:
         served_model, provider, _, _ = get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
         chat_config: Final = ProviderConfigManager.get_provider_chat_config(
             model=served_model, provider=LlmProviders(provider)
         )
     except (BadRequestError, ValueError):
-        return False
+        return "gemini" in model.lower()
     if provider in (LlmProviders.VERTEX_AI.value, LlmProviders.VERTEX_AI_BETA.value):
         return uses_vertex_gemini_api(served_model)
-    return isinstance(chat_config, VertexGeminiConfig)
+    return isinstance(chat_config, VertexGeminiConfig) or _names_gemini_off_the_cost_map(model, served_model, provider)
+
+
+def _names_gemini_off_the_cost_map(model: str, served_model: str, provider: str) -> bool:
+    return "gemini" in model.lower() and not _cost_map_lists_model_for_provider(
+        served_model, provider, routed_cost_map()
+    )
 
 
 def _serves_gemini_or_names_a_gemini_base_model(
