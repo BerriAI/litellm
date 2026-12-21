@@ -39,7 +39,7 @@ def _parse_posix_weekday_numbers(base: str, *, step: int, has_step: bool) -> tup
             raise ValueError(f"Invalid day_of_week range: {base!r}")
         return range(start, end + 1, step)
     single: Final = _parse_posix_weekday(base, allow_sunday_seven=False)
-    return range(single % 7, 7, step) if has_step else (single % 7,)
+    return range(single, max(7, single + 1), step) if has_step else (single % 7,)
 
 
 def _parse_posix_weekday_part(part: str) -> tuple[str, ...]:
