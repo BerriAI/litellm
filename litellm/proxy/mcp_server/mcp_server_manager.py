@@ -9,6 +9,7 @@ This is a Proxy
 import asyncio
 import datetime
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -2105,6 +2106,15 @@ def _deserialize_json_list(data: object) -> _EnvVarList | None:
     return [item.model_dump(mode="json") if hasattr(item, "model_dump") else item for item in data]
 
 
+def _config_description_as_text(raw_description: object) -> str | None:
+    """Return a config file ``description`` as text.
+
+    YAML parses unquoted values like ``2024``, ``true`` or a date as
+    non-string types, which ``MCPServer`` rejects.
+    """
+    return None if raw_description is None else str(raw_description)
+
+
 def _normalize_mcp_server_cost_info(mcp_info: MCPInfo) -> None:
     """Coerce ``mcp_server_cost_info`` numeric fields to ``float`` at ingest.
 
@@ -2409,6 +2419,7 @@ class MCPServerManager:
         """
         self._listed_tools_by_server_id: dict[str, _ListedToolsByCaller] = {}  # mutable-ok: refreshed per tools/list
         self._listed_tools_generations: dict[str, int] = {}  # mutable-ok: bumped per server save
+        self._known_tool_prefixes_of: tuple[Mapping[str, MCPServer], frozenset[str]] | None = None
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
         # Per-server monotonic timestamp of last upstream prefetch attempt (success,
         # empty result, or failure). Used to throttle re-probes for servers that do
@@ -2930,6 +2941,22 @@ class MCPServerManager:
 
     _ensure_upstream_initialize_instructions_cached = ensure_upstream_initialize_instructions_cached
 
+    def _known_server_tool_prefixes(self) -> frozenset[str]:
+        """Every tool name prefix a registered server answers to, built once per registry snapshot so a
+        listing fan-out does not rebuild it for each server."""
+        registry: Final = self.get_registry()
+        cached: Final = self._known_tool_prefixes_of
+        if cached is not None and cached[0] is registry:
+            return cached[1]
+        prefixes: Final = frozenset(
+            map(
+                normalize_server_name,
+                itertools.chain.from_iterable(map(iter_known_server_prefixes, registry.values())),
+            )
+        )
+        self._known_tool_prefixes_of = (registry, prefixes)
+        return prefixes
+
     def get_registry(self) -> Mapping[str, MCPServer]:
         """
         Get the registered MCP Servers from the registry and union with the config MCP Servers
@@ -3072,8 +3099,9 @@ class MCPServerManager:
             # Set default values for core fields if not present
             if "server_name" not in mcp_info:
                 mcp_info["server_name"] = server_name
-            if "description" not in mcp_info and server_config.get("description"):
-                mcp_info["description"] = server_config.get("description")
+            config_description: str | None = _config_description_as_text(server_config.get("description"))
+            if "description" not in mcp_info and config_description:
+                mcp_info["description"] = config_description
             _normalize_mcp_server_cost_info(mcp_info)
 
             # Use alias for name if present, else server_name
@@ -3315,7 +3343,7 @@ class MCPServerManager:
                 authentication_token=server_config.get("authentication_token", server_config.get("auth_value", None)),
                 mcp_info=mcp_info,
                 config_disabled_override=config_disabled_override,
-                description=server_config.get("description"),
+                description=config_description,
                 extra_headers=server_config.get("extra_headers", None),
                 allowed_tools=server_config.get("allowed_tools", None),
                 disallowed_tools=server_config.get("disallowed_tools", None),
@@ -5193,6 +5221,8 @@ class MCPServerManager:
                         extra_headers=extra_headers,
                         raw_headers=raw_headers,
                         server_guardrails=server.guardrails or (),
+                        server_tool_prefixes=tuple(iter_known_server_prefixes(server)),
+                        known_server_tool_prefixes=self._known_server_tool_prefixes(),
                     )
 
             stdio_env: Final = self.build_stdio_env(server, raw_headers)
