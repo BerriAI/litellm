@@ -4175,7 +4175,9 @@ class ProxyLogging:
             raise ValueError("guardrails_only and skip_guardrails are mutually exclusive")
 
         if not guardrails_only:
-            self._init_response_taking_too_long_task(data=data, user_api_key_dict=user_api_key_dict)
+            self._init_response_taking_too_long_task(
+                data=data, user_api_key_dict=user_api_key_dict, call_type=call_type
+            )
 
         if data is None:
             return None
@@ -7133,7 +7135,10 @@ class ProxyLogging:
         await _enforce_mcp_server_rate_limits(limiter, user_api_key_dict, server)
 
     def _init_response_taking_too_long_task(
-        self, data: dict[str, object] | None = None, user_api_key_dict: UserAPIKeyAuth | None = None
+        self,
+        data: dict[str, object] | None = None,
+        user_api_key_dict: UserAPIKeyAuth | None = None,
+        call_type: str | None = None,
     ):
         """
         Initialize the response taking too long task if user is using slack alerting
@@ -7143,6 +7148,8 @@ class ProxyLogging:
         This handles checking for if a request is hanging for too long
         """
         ## ALERTING ###
+        if call_type == CallTypes.call_mcp_tool.value and not (data or {}).get("litellm_call_id"):
+            return
         if self.slack_alerting_instance and self.slack_alerting_instance.alerting is not None:
             asyncio.create_task(
                 self.slack_alerting_instance.response_taking_too_long(
