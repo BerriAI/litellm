@@ -522,6 +522,35 @@ async def test_a_plain_response_id_without_a_model_fails_with_type_error(make_co
     assert host.calls == []
 
 
+@pytest.mark.parametrize("endpoint", ["aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"])
+@pytest.mark.parametrize("response_id", ["resp_00000000000000000000000000000000", "invalid-response-id-xyz"])
+async def test_a_response_id_that_names_no_deployment_is_not_found(
+    make_core: MakeCore, host: EndpointHost, endpoint: str, response_id: str
+):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS)
+    with pytest.raises(litellm.NotFoundError) as raised:
+        await _call(core, endpoint, {"response_id": response_id, "model": None})
+    assert raised.value.status_code == 404
+    assert response_id in raised.value.message
+    assert host.calls == []
+
+
+async def test_a_plain_response_id_still_reaches_the_default_fallback(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS, default_fallbacks=["g"])
+    await core.aget_responses(response_id="resp_plain", model=None)
+    assert len(host.deployments_called()) == 1, host.calls
+
+
+async def test_a_bad_request_from_the_provider_behind_a_default_fallback_stays_a_bad_request(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS, default_fallbacks=["g"], num_retries=0)
+    host.answer("openai/d1", litellm.BadRequestError(message="bad include", llm_provider="openai", model="d1"))
+    host.answer("openai/d2", litellm.BadRequestError(message="bad include", llm_provider="openai", model="d2"))
+    with pytest.raises(litellm.BadRequestError, match="bad include"):
+        await core.aget_responses(response_id="resp_plain", model=None)
+
+
 @pytest.mark.parametrize("retrieval_query_param", ["retrievalQuery", "retrieval_query"])
 @pytest.mark.parametrize("endpoint", ["avector_store_search", "vector_store_search"])
 async def test_a_deployments_raw_retrieval_query_never_reaches_a_routed_vector_store_search(

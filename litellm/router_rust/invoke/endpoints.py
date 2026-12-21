@@ -2158,14 +2158,26 @@ class RustEndpoints:
         if name in _CONTAINER_ENDPOINTS:
             return await self._containers(plan, custom_llm_provider, kwargs)
         if name in _RESPONSE_ID_ENDPOINTS:
+            from litellm.exceptions import BadRequestError, NotFoundError
             from litellm.responses.utils import ResponsesAPIRequestUtils
+            from litellm.types.router import RouterErrors
 
             model_id: Final = ResponsesAPIRequestUtils.get_model_id_from_response_id(kwargs.get("response_id"))  # pyright: ignore[reportArgumentType]  # any id the caller sends
             if model_id is not None:
                 kwargs[  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
                     "model"
                 ] = model_id
-            return await self._ageneric(plan, kwargs)
+            try:
+                return await self._ageneric(plan, kwargs)
+            except BadRequestError as error:
+                names_no_deployment: Final = kwargs.get("model") is None and not error.llm_provider
+                if not names_no_deployment or RouterErrors.no_healthy_deployments.value not in error.message:
+                    raise
+                raise NotFoundError(
+                    message=f"Response '{kwargs.get('response_id')}' not found. Its id names no deployment on this router",
+                    model=None,
+                    llm_provider=custom_llm_provider,
+                ) from error
         if name in _VECTOR_STORE_ENDPOINTS:
             return await self._vector_stores(name, plan, custom_llm_provider, kwargs)
         if name in _INTERACTION_ENDPOINTS or name == "create_interaction":
