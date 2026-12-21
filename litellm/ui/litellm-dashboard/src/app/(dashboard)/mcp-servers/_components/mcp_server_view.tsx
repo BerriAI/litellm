@@ -54,6 +54,24 @@ function isReturningFromEditOAuth(isProxyAdmin: boolean, serverId: string): bool
   }
 }
 
+function savedListRow(current: MCPServer, saved: MCPServer, submitted?: MCPServer): MCPServer {
+  if (current.server_id !== saved.server_id) return current;
+  const savedTime = Date.parse(saved.updated_at);
+  const currentTime = Date.parse(current.updated_at);
+  if (savedTime < currentTime) return current;
+  // Legacy rows can lack a timestamp. Only replace a different snapshot when the save is provably newer.
+  if (current !== submitted && !(savedTime > currentTime)) return current;
+  const keptByok = current.is_byok && saved.is_byok;
+  return {
+    ...saved,
+    teams: current.teams ?? saved.teams,
+    status: current.status ?? saved.status,
+    last_health_check: current.last_health_check ?? saved.last_health_check,
+    health_check_error: current.health_check_error ?? saved.health_check_error,
+    has_user_credential: saved.has_user_credential ?? (keptByok ? current.has_user_credential : null),
+  };
+}
+
 export const MCPServerView: React.FC<MCPServerViewProps> = ({
   mcpServer,
   onBack,
@@ -88,12 +106,9 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
   const sameSession = captureProxySession();
   const handleSuccess = (updated: MCPServer) => {
     if (sameSession() && updated.server_id === mcpServer.server_id) {
+      const submitted = existingServers?.find((server) => server.server_id === updated.server_id);
       queryClient.setQueryData<MCPServer[]>(mcpServersKeys.list(), (servers) =>
-        servers?.map((server) =>
-          server.server_id === updated.server_id && Date.parse(updated.updated_at) >= Date.parse(server.updated_at)
-            ? updated
-            : server,
-        ),
+        servers?.map((server) => savedListRow(server, updated, submitted)),
       );
     }
     void queryClient.invalidateQueries({ queryKey: mcpServersKeys.all });
