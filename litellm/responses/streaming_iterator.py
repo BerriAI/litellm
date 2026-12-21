@@ -55,6 +55,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     callable_of,
     error_status_code,
+    get_provider_response_headers_from_hidden_params,
     int_of,
     process_response_headers,
     provider_reported_usage_cost,
@@ -1828,6 +1829,7 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             transformed=transformed,
             logging_obj=logging_obj,
             chunk_size=self.CHUNK_SIZE,
+            provider_headers=get_provider_response_headers_from_hidden_params(transformed),
         )
         self._idx = 0
         self.completed_response = self._events[-1]
@@ -2458,9 +2460,10 @@ def build_synthetic_response_events(
     transformed: ResponsesAPIResponse,
     logging_obj: LiteLLMLoggingObj | None,
     chunk_size: int,
+    provider_headers: Mapping[str, str] | None = None,
 ) -> list[ResponsesAPIStreamingResponse]:
     openai_types: Final = get_openai_response_types()
-    stamp_responses_usage_cost(transformed, logging_obj)
+    stamp_responses_usage_cost(transformed, logging_obj, provider_headers)
 
     events: Final[list[ResponsesAPIStreamingResponse]] = [
         _build_response_status_event(openai_types.ResponsesAPIStreamEvents.RESPONSE_CREATED, transformed),

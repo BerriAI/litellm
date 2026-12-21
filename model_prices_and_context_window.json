@@ -91516,6 +91516,34 @@
         "supports_box_questions": true,
         "supports_vision": true
     },
+    "bivia/dec-1": {
+        "input_cost_per_token": 4.2e-08,
+        "litellm_provider": "bivia",
+        "mode": "decisions",
+        "output_cost_per_token": 0.0,
+        "source": "https://www.articul8.ai/bivia",
+        "supported_endpoints": [
+            "/v1/decisions",
+            "/v1/systemone"
+        ],
+        "supports_audio_input": true,
+        "supports_box_questions": true,
+        "supports_vision": true
+    },
+    "bivia/bivia": {
+        "input_cost_per_token": 4.2e-08,
+        "litellm_provider": "bivia",
+        "mode": "decisions",
+        "output_cost_per_token": 0.0,
+        "source": "https://www.articul8.ai/bivia",
+        "supported_endpoints": [
+            "/v1/decisions",
+            "/v1/systemone"
+        ],
+        "supports_audio_input": true,
+        "supports_box_questions": true,
+        "supports_vision": true
+    },
     "typesafe/jev-preview": {
         "input_cost_per_token": 2.1e-08,
         "litellm_provider": "typesafe",
@@ -148605,6 +148633,22 @@
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "supports_vision": true
+    },
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-flash-ultrafast": {
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 1.5e-07,
+        "litellm_provider": "fireworks_ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 5e-07,
+        "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
+        "supports_function_calling": true,
+        "supports_mid_conversation_system": true,
+        "supports_prompt_caching": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
         "supports_vision": true
     }
 }
