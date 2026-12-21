@@ -52,7 +52,7 @@ class AlertingHangingRequestCheck:
 
     async def add_request_to_hanging_request_check(
         self,
-        request_data: dict[str, object] | None = None,
+        request_data: dict | None = None,
         user_api_key_dict: UserAPIKeyAuth | None = None,
     ):
         """
@@ -61,11 +61,7 @@ class AlertingHangingRequestCheck:
         if request_data is None:
             return
 
-        request_id: Final = request_data.get("litellm_call_id")
-        if not isinstance(request_id, str) or not request_id:
-            return
-
-        model: Final = str(request_data.get("model") or "")
+        model: Final = request_data.get("model", "")
         api_base: str | None = None
 
         if request_data.get("deployment", None) is not None and isinstance(request_data["deployment"], dict):
@@ -75,7 +71,7 @@ class AlertingHangingRequestCheck:
             )
 
         hanging_request_data: Final = HangingRequestData(
-            request_id=request_id,
+            request_id=request_data.get("litellm_call_id", ""),
             model=model,
             api_base=api_base,
             key_alias=(user_api_key_dict.key_alias if user_api_key_dict else None) or "",
