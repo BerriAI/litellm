@@ -9414,26 +9414,20 @@ class TestGatewaySessionAdmission:
         assert auth_result.user_tpm_limit == 1000
         assert auth_result.user_rpm_limit == 50
 
-    async def test_a_session_caller_refused_by_live_policy_is_still_named_as_the_requests_caller(self):
+    async def test_a_session_caller_refused_by_live_policy_is_still_named_as_the_requests_caller(self, monkeypatch):
+        monkeypatch.setenv("DISABLE_LLM_API_ENDPOINTS", "true")
         token = self._access_token(user_id="blocked-user")
         slot = RequestAuthSlot()
         with (
             patch("litellm.proxy.proxy_server.master_key", self._MASTER_KEY),
-            patch(
-                "litellm.proxy.mcp_server.auth.user_api_key_auth_mcp.user_api_key_auth",
-                new_callable=AsyncMock,
-            ),
-            patch(
-                "litellm.proxy.mcp_server.auth.user_api_key_auth_mcp.run_centralized_common_checks",
-                new=AsyncMock(side_effect=HTTPException(status_code=403, detail="team blocked")),
-            ),
+            patch("litellm.proxy.proxy_server.premium_user", True),
             self._patch_user_reload(user_id="blocked-user", organization_id="org-123"),
             capture_request_auth(slot),
         ):
             with pytest.raises(HTTPException) as exc_info:
                 await MCPRequestHandler.process_mcp_request(self._scope(token))
 
-        assert exc_info.value.status_code == 403
+        assert (exc_info.value.status_code, exc_info.value.detail) == (403, "LLM API routes are disabled for this instance.")
         assert slot.auth is not None
         assert (slot.auth.user_id, slot.auth.org_id) == ("blocked-user", "org-123")
 
