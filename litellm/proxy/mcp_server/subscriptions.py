@@ -50,7 +50,7 @@ from mcp.types import (
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import MCP_TOOL_LISTING_MAX_PAGES, MCP_TOOL_LISTING_TIMEOUT
-from litellm.mcp_client.client import MCPClient
+from litellm.mcp_client.client import MCPClient, as_mcp_read_timeout
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.mcp_server import operations
@@ -154,6 +154,8 @@ class LegacyNotifications:
                 try:
                     await self._session.send_ping()
                 except MCPError as error:
+                    if as_mcp_read_timeout(error) is not None:
+                        raise
                     raise UpstreamSessionLost(code=error.error.code, message=error.error.message) from error
 
     @asynccontextmanager

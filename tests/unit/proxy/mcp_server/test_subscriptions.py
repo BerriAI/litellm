@@ -332,6 +332,28 @@ async def test_idle_legacy_listener_reports_a_forgotten_upstream_session_as_lost
 
 
 @pytest.mark.asyncio
+async def test_idle_legacy_listener_keeps_its_own_ping_timeout_fatal(monkeypatch: pytest.MonkeyPatch) -> None:
+    import anyio
+
+    async def time_out() -> None:
+        try:
+            raise TimeoutError
+        except TimeoutError:
+            raise MCPError(code=REQUEST_TIMEOUT, message="Ping timed out")  # noqa: B904
+
+    session: Final = Mock()
+    session.server_capabilities = None
+    session.send_ping = time_out
+    deadline: Final = anyio.move_on_after
+    monkeypatch.setattr(subscriptions.anyio, "move_on_after", lambda seconds, **kw: deadline(0.001, **kw))
+    events: Final = subscriptions.LegacyNotifications()
+    with pytest.raises(MCPError, match="Ping timed out") as raised:
+        async with events.listen(session, SubscriptionFilter()) as listener:
+            await anext(listener)
+    assert not subscriptions._upstream_is_lost(raised.value, session_opened=True)
+
+
+@pytest.mark.asyncio
 async def test_legacy_initialization_waiters_are_session_local_and_released_on_failure() -> None:
     import anyio
 
