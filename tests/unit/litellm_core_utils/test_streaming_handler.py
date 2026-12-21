@@ -3041,8 +3041,11 @@ def test_finish_reason_sent_with_the_last_content_delta_reaches_the_caller_as_an
     assert streamed == [(" loop", None), (None, expected)]
 
 
-@pytest.mark.parametrize(("upstream_finish_reason", "expected"), [("repetition", "stop"), ("stop", "tool_calls")])
-def test_tool_call_cut_off_by_a_vendor_finish_reason_is_not_reported_as_a_completed_tool_call(
+@pytest.mark.parametrize(
+    ("upstream_finish_reason", "expected"),
+    [("stop", "tool_calls"), ("eos", "tool_calls"), ("repetition", "tool_calls"), ("max_tokens", "length")],
+)
+def test_finish_reason_sent_with_the_last_tool_call_delta_reaches_the_caller_as_an_openai_value(
     logging_obj: Logging, upstream_finish_reason: str, expected: str
 ) -> None:
     logging_obj.model_call_details["custom_llm_provider"] = "openai"
