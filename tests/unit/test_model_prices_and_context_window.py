@@ -375,6 +375,50 @@ def test_no_row_carries_the_retired_max_tokens_field(prices: dict) -> None:
     assert _rows_carrying_legacy_max_tokens(prices) == ()
 
 
+GOOGLE_PROVIDER_ROOTS: Final = ("gemini", "vertex_ai")
+GOOGLE_EARLY_ACCESS_ID: Final = re.compile(r"-eap(?:$|[@:])")
+
+
+def google_early_access_rows(rows: Mapping[str, object]) -> list[str]:
+    return sorted(
+        name
+        for name, entry in rows.items()
+        if GOOGLE_EARLY_ACCESS_ID.search(name)
+        and (
+            name.startswith(tuple(f"{root}/" for root in GOOGLE_PROVIDER_ROOTS))
+            or (
+                isinstance(entry, dict)
+                and str(entry.get("litellm_provider", "")).split("-", 1)[0] in GOOGLE_PROVIDER_ROOTS
+            )
+        )
+    )
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_google_early_access_ids_have_no_catalog_row(path: Path) -> None:
+    assert google_early_access_rows(json.loads(path.read_text())) == [], (
+        f"{path.name} carries a Google id ending in -eap. Google hands those ids out under a confidential early "
+        "access program and they are not public models, so they get no catalog row, with or without a price "
+        "(Kerry, 2026-12-18). Add the row under the public id once Google launches the model"
+    )
+
+
+def test_google_early_access_guard_flags_only_google_eap_ids() -> None:
+    rows: Final = {
+        "gemini/gemini-4-example-eap": {"litellm_provider": "gemini", "mode": "chat"},
+        "gemini/gemini-4-example-eap-preview": {"litellm_provider": "gemini", "mode": "chat"},
+        "gemini/gemini-4-example": {"alias_of": "gemini/gemini-example"},
+        "gemini-4-example-eap": {"litellm_provider": "vertex_ai-language-models", "mode": "chat"},
+        "vertex_ai/gemini-4-example-eap@001": {"alias_of": "gemini-4-example-eap"},
+        "other_provider/model-eap": {"litellm_provider": "other_provider", "mode": "chat"},
+    }
+    assert google_early_access_rows(rows) == [
+        "gemini-4-example-eap",
+        "gemini/gemini-4-example-eap",
+        "vertex_ai/gemini-4-example-eap@001",
+    ]
+
+
 def test_github_copilot_backup_rows_match_the_main_catalog() -> None:
     assert _github_copilot_catalog_rows(PRICES_PATH) == _github_copilot_catalog_rows(BACKUP_PRICES_PATH)
 
@@ -872,6 +916,14 @@ def test_chat_latest_declares_the_one_effort_openai_accepts(prices: dict):
     with no declared levels resolves to None, which lets /model_group/info and the dashboard offer
     levels the upstream will 400 on."""
     assert resolve_supported_reasoning_efforts(prices["chat-latest"], deployment_is_mapped=True) == ("medium",)
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_azure_luna_advertises_decisions(path: Path) -> None:
+    """https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/decisions (2026-12-18)."""
+    prices: Final = TypeAdapter(CostMap).validate_json(path.read_bytes())
+    endpoints: Final = prices["azure/gpt-6-luna"]["supported_endpoints"]
+    assert isinstance(endpoints, list) and "/v1/decisions" in endpoints
 
 
 @pytest.mark.parametrize("key", ["azure/gpt-chat-latest", "azure/chat-latest", "azure/us/gpt-chat-latest"])

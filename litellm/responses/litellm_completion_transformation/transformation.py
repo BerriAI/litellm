@@ -4562,14 +4562,16 @@ class LiteLLMCompletionResponsesConfig:
     ) -> list[GenericResponseOutputItem | OutputImageGenerationCall]:
         message_output_items: Final[list[GenericResponseOutputItem | OutputImageGenerationCall]] = []
         for choice in choices:
-            # Check if message has images (image generation)
             if hasattr(choice.message, "images") and choice.message.images:
-                # Extract image generation output
                 image_generation_items = LiteLLMCompletionResponsesConfig._extract_image_generation_output_items(
                     choice=choice,
                 )
                 message_output_items.extend(image_generation_items)
-            elif content := LiteLLMCompletionResponsesConfig._message_output_content(choice.message):
+                if not choice.message.content:
+                    continue
+                if (get_hidden_params(chat_completion_response) or {}).get("custom_llm_provider") != "databricks":
+                    continue
+            if content := LiteLLMCompletionResponsesConfig._message_output_content(choice.message):
                 message_output_items.append(
                     GenericResponseOutputItem(
                         type="message",

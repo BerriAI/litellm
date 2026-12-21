@@ -64,6 +64,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     update_responses_input_with_model_file_ids,
     update_responses_tools_with_model_file_ids,
@@ -974,6 +975,16 @@ _PROVIDERS_ADDRESSING_STORED_RESPONSES_BY_MODEL: Final = frozenset({litellm.LlmP
 _PROVIDERS_WITHOUT_STORED_INPUT_ITEMS: Final = frozenset(
     {litellm.LlmProviders.BEDROCK.value, litellm.LlmProviders.BEDROCK_MANTLE.value}
 )
+
+
+def _raise_unsupported_responses_operation(operation: str, custom_llm_provider: str, model: str | None) -> NoReturn:
+    message: Final = f"{operation} is not supported for {custom_llm_provider}"
+    raise litellm.UnsupportedEndpointError(
+        message=message,
+        model=model,
+        llm_provider=custom_llm_provider,
+        body={"message": message, "type": "invalid_request_error"},
+    )
 
 
 def _stored_response_provider_config(
@@ -2171,6 +2182,10 @@ def responses(
         if not _is_router_deployment(deployment_model_info):
             litellm_logging_obj.custom_cost_per_token = _per_call_cost_per_token(litellm_params)
             litellm_logging_obj.custom_cost_per_second = litellm_params.cost_per_second
+        elif custom_llm_provider is not None and request_set_prices(request_kwargs):
+            litellm_logging_obj.set_per_call_pricing(
+                per_call_model_info(model, custom_llm_provider, request_kwargs, "chat"), True
+            )
         # Decode any litellm-encoded encrypted-content item IDs back to their original IDs
         input = with_compaction_items_as_summaries(
             with_compaction_items_as_params(
@@ -2344,7 +2359,7 @@ def delete_responses(
         )
 
         if responses_api_provider_config is None:
-            raise ValueError(f"DELETE responses is not supported for {custom_llm_provider}")
+            _raise_unsupported_responses_operation("DELETE responses", custom_llm_provider, str_param(kwargs, "model"))
 
         local_vars.update(kwargs)
 
@@ -2574,7 +2589,7 @@ def get_responses(
         )
 
         if responses_api_provider_config is None:
-            raise ValueError(f"GET responses is not supported for {custom_llm_provider}")
+            _raise_unsupported_responses_operation("GET responses", custom_llm_provider, str_param(kwargs, "model"))
 
         stream_query: Final = _supported_retrieve_stream_query(
             requested=_requested_retrieve_stream_query(
@@ -2769,7 +2784,7 @@ def list_input_items(
         )
 
         if responses_api_provider_config is None:
-            raise ValueError(f"list_input_items is not supported for {custom_llm_provider}")
+            _raise_unsupported_responses_operation("list_input_items", custom_llm_provider, str_param(kwargs, "model"))
 
         local_vars.update(kwargs)
 
@@ -2932,7 +2947,7 @@ def cancel_responses(
         )
 
         if responses_api_provider_config is None:
-            raise ValueError(f"CANCEL responses is not supported for {custom_llm_provider}")
+            _raise_unsupported_responses_operation("CANCEL responses", custom_llm_provider, str_param(kwargs, "model"))
 
         local_vars.update(kwargs)
 
@@ -3117,7 +3132,7 @@ def compact_responses(
         )
 
         if responses_api_provider_config is None:
-            raise ValueError(f"COMPACT responses is not supported for {custom_llm_provider}")
+            _raise_unsupported_responses_operation("COMPACT responses", custom_llm_provider, model)
 
         local_vars.update(kwargs)
 
