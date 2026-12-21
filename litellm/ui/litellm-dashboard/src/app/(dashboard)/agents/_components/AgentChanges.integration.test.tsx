@@ -120,6 +120,13 @@ beforeEach(() => {
     const request = new Request(url instanceof Request ? url : new URL(String(url), window.location.origin), init);
     const { pathname, search } = new URL(request.url);
     const body = await request.text();
+    if (
+      control.selected &&
+      pathname.endsWith("/team/list") &&
+      new URL(request.url).searchParams.get("user_id") !== "member"
+    ) {
+      return Response.json({}, { status: 403 });
+    }
     await server.ready;
     return surroundings(pathname) ?? requested(request.method, pathname + search, body ? JSON.parse(body) : null);
   });
@@ -155,6 +162,8 @@ describe("agent change requests", () => {
     expect(await screen.findByRole("button", { name: "My proposals" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Version history" })).not.toBeInTheDocument();
     expect(requested).toHaveBeenCalledWith("GET", "/management/v1/users/me", null);
+    await userEvent.click(screen.getByRole("button", { name: "Propose a change" }));
+    expect(await screen.findByRole("option", { name: "Engineers" })).toHaveValue("t");
   });
 
   it("keeps the second page and the status filter when returning from a review", async () => {

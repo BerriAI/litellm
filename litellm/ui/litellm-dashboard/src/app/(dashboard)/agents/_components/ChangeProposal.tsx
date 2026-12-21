@@ -1,13 +1,13 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { Button } from "@/components/ui/button";
+import { useProposalTeams } from "./changeRequests";
 import { ProposalEditor, type ProposalProps } from "./ProposalEditor";
 
 export function ChangeProposal(props: ProposalProps & { userId: string }) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const { userId } = props;
-  const teams = useTeams();
+  const teams = useProposalTeams(userId);
   const [team, setTeam] = useState("");
   const available = teams.data?.filter(
     (row) => !row.blocked && row.members_with_roles?.some((m) => m.user_id === userId),
