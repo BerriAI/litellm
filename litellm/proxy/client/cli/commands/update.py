@@ -354,7 +354,7 @@ def background_update(
     environ: Mapping[str, str] = os.environ,
     installed: str = litellm_version,
     fetch_latest: Callable[[], str | None] = _fetch_latest_version,
-    run: Callable[[tuple[str, ...], Mapping[str, str]], int] = _run_quietly,
+    run: Callable[[tuple[str, ...], Mapping[str, str], Path], int] = _run_quietly,
     which: Callable[[str], str | None] = shutil.which,
 ) -> None:
     """Record the latest release, then upgrade an unpinned uv tool install when one is newer and no `lite autoroute`
@@ -366,12 +366,14 @@ def background_update(
     command: Final = upgrade_command(prefix, which) if auto_update else None
     if command is None or (latest is not None and newer_version(installed, latest) is None):
         return
-    with upgrade_lock(state_path.parent):
-        if proxy_running() or run(command, package_manager_env(environ, prefix)) != 0:
+    state_dir: Final = state_path.parent
+    with upgrade_lock(state_dir):
+        if proxy_running() or run(command, package_manager_env(environ, prefix), state_dir) != 0:
             return
         compile_files: Final = compile_command(prefix, environ)
         if compile_files is not None:
-            run(compile_files, _without_proxy_credentials(environ))
+            ensure_private_dir(state_dir)
+            run(compile_files, _without_proxy_credentials(environ), state_dir)
 
 
 @click.command()

@@ -95,7 +95,7 @@ def _background(
     ran: Final[list[tuple[str, ...]]] = []
     state_path: Final = tmp_path / "state" / "update_check.json"
 
-    def run(command: tuple[str, ...], env: Mapping[str, str]) -> int:
+    def run(command: tuple[str, ...], env: Mapping[str, str], cwd: Path) -> int:
         ran.append(command)
         return returncode
 
@@ -192,7 +192,7 @@ def test_lite_waits_on_the_lock_the_background_upgrade_holds_while_uv_runs_and_t
     home_lock: Final = tmp_path / UPGRADE_LOCK
     held_while_running: Final[list[bool]] = []
 
-    def run(command: tuple[str, ...], env: Mapping[str, str]) -> int:
+    def run(command: tuple[str, ...], env: Mapping[str, str], cwd: Path) -> int:
         try:
             with FileLock(str(home_lock), timeout=0):
                 held_while_running.append(False)
@@ -454,7 +454,7 @@ def test_background_update_upgrades_the_install_lite_runs_from_without_the_proxy
     (tool_dir / "litellm").mkdir(parents=True)
     envs: Final[list[Mapping[str, str]]] = []
 
-    def run(command: tuple[str, ...], env: Mapping[str, str]) -> int:
+    def run(command: tuple[str, ...], env: Mapping[str, str], cwd: Path) -> int:
         envs.append(env)
         return 0
 

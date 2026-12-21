@@ -21,6 +21,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from litellm.proxy.client.cli import cli
 from litellm.proxy.client.cli.commands.update import (
     UpdateState,
+    background_update,
     read_state,
     spawn_background_update,
     update_state_path,
@@ -327,6 +328,29 @@ def test_lite_update_succeeds_and_writes_bytecode_when_its_folder_is_removed_dur
     monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
     monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
     assert CliRunner().invoke(cli, ["update"]).exit_code == 0
+    assert list(site_packages.rglob("upgraded_module.*.pyc"))
+
+
+def test_the_background_updater_writes_bytecode_when_its_folder_is_removed_during_the_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _, bin_dir, _ = _uv_tool_install_with_a_recording_uv(tmp_path, monkeypatch)
+    state_dir: Final = tmp_path / "home" / ".litellm"
+    (bin_dir / "uv").write_text(f'#!/bin/sh\nrm -rf "{state_dir}"\n', encoding="utf-8")
+    site_packages: Final = _site_packages_with_an_upgraded_module()
+    state_dir.mkdir(parents=True)
+    monkeypatch.chdir(state_dir)
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
+    background_update(
+        state_path=state_dir / "update_check.json",
+        prefix=Path(sys.prefix),
+        auto_update=True,
+        proxy_running=lambda: False,
+        environ=os.environ,
+        installed="1.110.0",
+        fetch_latest=lambda: "1.111.0",
+    )
     assert list(site_packages.rglob("upgraded_module.*.pyc"))
 
 
