@@ -397,8 +397,9 @@ def _request_without_rejected_strict_tools(
 ) -> Mapping[str, object] | None:
     """
     Claude compiles strict tools on its side, and no local check predicts every schema or pattern it turns down, so
-    a request it rejects for its strict tools goes out once more without the ``strict`` litellm forwarded from an
-    OpenAI tool. ``strict`` the caller wrote on an Anthropic tool stays, and so does Claude's rejection of it.
+    under ``drop_params`` a request it rejects for its strict tools goes out once more without the ``strict`` litellm
+    forwarded from an OpenAI tool. ``strict`` the caller wrote on an Anthropic tool stays, and so does Claude's
+    rejection of it. Without ``drop_params`` no tool name is passed in, and Claude's rejection reaches the caller.
     """
     message: Final[object] = error.message
     error_text: Final = message.decode(errors="replace") if isinstance(message, bytes) else str(message)
@@ -418,7 +419,7 @@ def _request_without_rejected_strict_tools(
     ):
         return None
     verbose_logger.warning(
-        "Claude rejected the request's strict tools, so litellm sent it again without the `strict` it forwarded from "
+        "Claude rejected the request's strict tools, so under drop_params litellm sent it again without the `strict` it forwarded from "
         "%d OpenAI tools and the provider does not enforce their schemas. Claude said: %s",
         sum(forwarded),
         error_text,
@@ -673,14 +674,12 @@ class AnthropicChatCompletion(BaseLLM):
 
         transform_params: Final = {**optional_params, "is_vertex_request": is_vertex_request}
 
-        def strict_forwarded_names_as_sent() -> frozenset[str]:
+        def strict_tool_names_drop_params_may_drop() -> frozenset[str]:
             """``transform_request`` rewrites tool names Anthropic does not accept, after strict was forwarded."""
-            sent_to_original: Final = (
-                object_mapping(
-                    _STR_KEYED_MAPPING.validate_python(litellm_params).get(ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY)
-                )
-                or {}
-            )
+            params: Final = _STR_KEYED_MAPPING.validate_python(litellm_params)
+            if not (litellm.drop_params or params.get("drop_params") is True):
+                return frozenset()
+            sent_to_original: Final = object_mapping(params.get(ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY)) or {}
             return strict_forwarded_tool_names | frozenset(
                 sent for sent, original in sent_to_original.items() if original in strict_forwarded_tool_names
             )
@@ -736,7 +735,7 @@ class AnthropicChatCompletion(BaseLLM):
                     headers=headers,
                 )
             )
-            return await _asend_renaming_rejected_tool_use_ids(asend, request, strict_forwarded_names_as_sent())
+            return await _asend_renaming_rejected_tool_use_ids(asend, request, strict_tool_names_drop_params_may_drop())
 
         async def asend(request: Mapping[str, object]) -> "ModelResponse | CustomStreamWrapper":
             request_headers, data = finish_request(dict(request))
@@ -876,7 +875,7 @@ class AnthropicChatCompletion(BaseLLM):
                 headers=headers,
             )
         )
-        return _send_renaming_rejected_tool_use_ids(send, request, strict_forwarded_names_as_sent())
+        return _send_renaming_rejected_tool_use_ids(send, request, strict_tool_names_drop_params_may_drop())
 
     def embedding(self):
         # logic for parsing in - calling - parsing out model embedding calls

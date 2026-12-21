@@ -5159,7 +5159,7 @@ _CLAUDE_STRICT_TOOL_REJECTIONS: Final = (
 
 
 @pytest.mark.parametrize("rejection", _CLAUDE_STRICT_TOOL_REJECTIONS)
-def test_a_strict_tool_claude_rejects_is_sent_again_without_strict(rejection: str):
+def test_a_strict_tool_claude_rejects_is_sent_again_without_strict_under_drop_params(rejection: str):
     strict_flags_sent: Final[list[tuple[object, ...]]] = []
     client: Final = HTTPHandler()
     client.client = httpx.Client(
@@ -5172,6 +5172,7 @@ def test_a_strict_tool_claude_rejects_is_sent_again_without_strict(rejection: st
         tools=[_strict_tool_with_pattern(r"\bfoo\b")],
         api_key="anthropic-key",
         client=client,
+        drop_params=True,
     )
 
     assert strict_flags_sent == [(True,), (None,)]
@@ -5194,6 +5195,7 @@ async def test_a_strict_tool_claude_rejects_is_sent_again_without_strict_on_the_
         tools=[_strict_tool_with_pattern(r"\bfoo\b")],
         api_key="anthropic-key",
         client=client,
+        drop_params=True,
     )
 
     assert strict_flags_sent == [(True,), (None,)]
@@ -5278,6 +5280,7 @@ async def test_a_request_claude_rejects_for_tool_use_ids_and_then_for_strict_too
         "api_base": "http://gateway.test",
         "api_key": "anthropic-key",
         "client": client,
+        "drop_params": True,
     }
 
     response: Final = await litellm.acompletion(**request) if is_async else litellm.completion(**request)
@@ -5303,6 +5306,36 @@ def test_a_rejected_strict_tool_whose_name_anthropic_does_not_accept_is_sent_aga
         tools=[{**tool, "function": {**tool["function"], "name": "files/save"}}],
         api_key="anthropic-key",
         client=client,
+        drop_params=True,
     )
 
     assert strict_flags_sent == [(True,), (None,)]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_a_strict_tool_claude_rejects_is_raised_without_a_second_request_when_drop_params_is_off(
+    is_async: bool, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    strict_flags_sent: Final[list[tuple[object, ...]]] = []
+    reply: Final = _claude_rejecting_strict_tools(_CLAUDE_STRICT_TOOL_REJECTIONS[0], strict_flags_sent)
+    client: Final = AsyncHTTPHandler() if is_async else HTTPHandler()
+    client.client = (
+        httpx.AsyncClient(transport=httpx.MockTransport(reply))
+        if is_async
+        else httpx.Client(transport=httpx.MockTransport(reply))
+    )
+    tool: Final = _strict_tool_with_pattern(r"\bfoo\b")
+    request: Final = {
+        "model": "anthropic/claude-opus-5",
+        "messages": [{"role": "user", "content": "save foo"}],
+        "tools": [tool, {**tool, "function": {**tool["function"], "name": "files/save"}}],
+        "api_key": "anthropic-key",
+        "client": client,
+    }
+
+    with pytest.raises(litellm.BadRequestError, match="Unsupported regex feature"):
+        _ = await litellm.acompletion(**request) if is_async else litellm.completion(**request)
+
+    assert strict_flags_sent == [(True, True)]
