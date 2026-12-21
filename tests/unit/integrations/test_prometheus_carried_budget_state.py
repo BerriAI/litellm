@@ -21,6 +21,7 @@ from litellm.caching.redis_batch import (
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
+    UI_TEAM_ID,
     LiteLLM_BudgetTable,
     LiteLLM_OrganizationTable,
     LiteLLM_TeamTable,
@@ -182,9 +183,9 @@ def _stub_gauges(prometheus_logger: PrometheusLogger) -> None:
         setattr(prometheus_logger, name, MagicMock())
 
 
-async def _emit(prometheus_logger: PrometheusLogger, metadata: dict) -> None:
+async def _emit(prometheus_logger: PrometheusLogger, metadata: dict, team: str | None = "t1") -> None:
     await prometheus_logger._increment_remaining_budget_metrics(
-        user_api_team="t1",
+        user_api_team=team,
         user_api_team_alias="team-alias",
         user_api_key="hashed",
         user_api_key_alias="key-alias",
@@ -603,6 +604,39 @@ async def test_a_budget_hold_on_the_enforcement_counters_never_shows_in_the_gaug
         "user": pytest.approx(40.0),
         "org": pytest.approx(438.0),
     }
+
+
+@pytest.mark.parametrize(
+    ("exclude", "team", "user_remaining"),
+    [(True, "t1", 45.0), (False, "t1", 43.0), (True, None, 43.0), (True, UI_TEAM_ID, 43.0)],
+)
+@pytest.mark.asyncio
+async def test_user_gauge_leaves_out_the_cost_only_of_a_team_request_when_team_spend_is_excluded(
+    prometheus_logger, getters, monkeypatch, exclude, team, user_remaining
+):
+    _stub_gauges(prometheus_logger)
+    monkeypatch.setitem(proxy_server.general_settings, "exclude_team_spend_from_user_spend", exclude)
+
+    await _emit(prometheus_logger, _request_metadata(_authed_token()), team=team)
+
+    remaining_user_budget: Final = prometheus_logger.litellm_remaining_user_budget_metric.labels().set.call_args[0][0]
+    assert remaining_user_budget == pytest.approx(user_remaining), "the user is at 5.0 of 50.0 and the request cost 2.0"
+
+
+@pytest.mark.parametrize(("user_committed_now", "user_remaining"), [(9.0, 41.0), (11.0, 39.0)])
+@pytest.mark.asyncio
+async def test_user_gauge_keeps_every_committed_user_charge_when_this_team_request_was_excluded_from_them(
+    prometheus_logger, getters, spend_counters, monkeypatch, user_committed_now, user_remaining
+):
+    _stub_gauges(prometheus_logger)
+    monkeypatch.setitem(proxy_server.general_settings, "exclude_team_spend_from_user_spend", True)
+    _store_committed(spend_counters, key=5.0, team=32.0, user=user_committed_now, org=62.0)
+
+    await _emit(prometheus_logger, _request_metadata(_token_committed_at_auth()))
+
+    assert _remaining(prometheus_logger)["user"] == pytest.approx(user_remaining), (
+        f"the user counter went from 8.0 at auth to {user_committed_now} through personal requests only"
+    )
 
 
 def _failed_request(metadata: dict, response_cost: float = 0.0) -> dict:

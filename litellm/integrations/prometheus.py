@@ -538,31 +538,35 @@ def _own_charge() -> OwnCharge:
 
 
 def _committed_spend_before_request(
-    at_auth: CommittedBudgetSpend, now: CommittedBudgetSpend, response_cost: float, own_charge: OwnCharge
+    at_auth: CommittedBudgetSpend,
+    now: CommittedBudgetSpend,
+    response_cost: float,
+    user_cost: float,
+    own_charge: OwnCharge,
 ) -> CommittedBudgetSpend:
-    def before(at_auth_spend: float | None, now_spend: float | None) -> float | None:
+    def before(at_auth_spend: float | None, now_spend: float | None, cost: float) -> float | None:
         if now_spend is None:
             return at_auth_spend
         match own_charge:
             case "pending":
                 return now_spend
             case "counted":
-                without_own_charge: Final = now_spend - response_cost
+                without_own_charge: Final = now_spend - cost
                 return without_own_charge if at_auth_spend is None else max(at_auth_spend, without_own_charge)
             case "unknown":
                 if at_auth_spend is None:
-                    return now_spend - response_cost
-                own_charge_counted: Final = now_spend - at_auth_spend >= response_cost * _OWN_CHARGE_MATCH_RATIO
-                return max(at_auth_spend, now_spend - response_cost) if own_charge_counted else now_spend
+                    return now_spend - cost
+                own_charge_counted: Final = now_spend - at_auth_spend >= cost * _OWN_CHARGE_MATCH_RATIO
+                return max(at_auth_spend, now_spend - cost) if own_charge_counted else now_spend
             case _:
                 assert_never(own_charge)
 
     return CommittedBudgetSpend(
-        key=before(at_auth.key, now.key),
-        team=before(at_auth.team, now.team),
-        user=before(at_auth.user, now.user),
-        org=before(at_auth.org, now.org),
-        end_user=before(at_auth.end_user, now.end_user),
+        key=before(at_auth.key, now.key, response_cost),
+        team=before(at_auth.team, now.team, response_cost),
+        user=before(at_auth.user, now.user, user_cost),
+        org=before(at_auth.org, now.org, response_cost),
+        end_user=before(at_auth.end_user, now.end_user, response_cost),
     )
 
 
@@ -570,13 +574,18 @@ async def _committed_spend_without_own_charge(
     counter_keys: EntitySpendCounterKeys,
     at_auth: CommittedBudgetSpend | None,
     response_cost: float,
+    user_cost: float,
     read_timeout: float,
 ) -> CommittedBudgetSpend:
     own_charge_before_read: Final = _own_charge()
     now: Final = await _committed_spend_now(counter_keys, read_timeout)
     own_charge: Final = own_charge_before_read if _own_charge() == own_charge_before_read else "unknown"
     return _committed_spend_before_request(
-        at_auth=now if at_auth is None else at_auth, now=now, response_cost=response_cost, own_charge=own_charge
+        at_auth=now if at_auth is None else at_auth,
+        now=now,
+        response_cost=response_cost,
+        user_cost=user_cost,
+        own_charge=own_charge,
     )
 
 
@@ -2721,6 +2730,9 @@ class PrometheusLogger(CustomLogger):
         _committed_at_auth: Final = committed_budget_spend_of_row(
             _carried_metadata, _REQUEST_METADATA_ADAPTER.validate_python(litellm_params)
         )
+        from litellm.proxy.spend_tracking.spend_counter_batch import excludes_team_spend_from_user
+
+        user_cost: Final = 0.0 if excludes_team_spend_from_user(user_api_team) else response_cost
 
         # Bound the per-request budget-metric emission so that slow Redis/DB
         # lookups under load cannot consume the whole LoggingWorker watchdog
@@ -2745,6 +2757,7 @@ class PrometheusLogger(CustomLogger):
                 ),
                 at_auth=_committed_at_auth,
                 response_cost=response_cost,
+                user_cost=user_cost,
                 read_timeout=committed_read_timeout,
             )
             return await asyncio.gather(
@@ -2768,7 +2781,7 @@ class PrometheusLogger(CustomLogger):
                     user_id=user_id,
                     user_spend=_committed_floor(_stored_spend(_user_spend), committed.user),
                     user_max_budget=_user_max_budget,
-                    response_cost=response_cost,
+                    response_cost=user_cost,
                     carried=UserBudgetSnapshot.from_metadata(_carried_metadata),
                     user_email=_user_email if isinstance(_user_email, str) else None,
                 ),
@@ -3343,6 +3356,7 @@ class PrometheusLogger(CustomLogger):
                 )
                 or CommittedBudgetSpend(),
                 response_cost=failure_cost,
+                user_cost=failure_cost,
                 read_timeout=_get_budget_metrics_per_request_timeout(),
             )
             await self._set_org_budget_metrics_after_api_request(
