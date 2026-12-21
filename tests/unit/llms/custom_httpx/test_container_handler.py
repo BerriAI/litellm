@@ -131,7 +131,7 @@ def test_json_endpoint_sends_the_configured_route_and_parses_its_response_model(
     assert response.deleted is True
 
 
-def test_an_endpoint_without_query_params_keeps_the_query_string_of_the_api_base():
+def test_an_endpoint_without_query_params_keeps_the_query_string_of_the_api_base() -> None:
     """httpx drops the query string of the URL when it is given params={}, which cost Azure its api-version."""
     handler: Final = HTTPHandler()
     handler.client = httpx.Client(

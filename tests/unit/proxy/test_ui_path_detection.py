@@ -1,6 +1,7 @@
 """Which directory the Admin UI is served from, and when an export already has its routes laid out."""
 
 from pathlib import Path
+from typing import Final
 
 import pytest
 
@@ -16,7 +17,7 @@ def _export(directory: Path, marker: str) -> Path:
 
 @pytest.fixture
 def packaged_ui(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    packaged = _export(tmp_path / "packaged", "packaged")
+    packaged: Final = _export(tmp_path / "packaged", "packaged")
     monkeypatch.setattr(ui_static, "_PACKAGED_UI_PATH", str(packaged))
     monkeypatch.delenv("LITELLM_NON_ROOT", raising=False)
     monkeypatch.delenv("LITELLM_UI_PATH", raising=False)
@@ -30,7 +31,7 @@ def test_the_packaged_ui_is_served_by_default(packaged_ui: Path) -> None:
 def test_a_populated_custom_path_is_served_as_is(
     packaged_ui: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    custom = _export(tmp_path / "custom", "custom")
+    custom: Final = _export(tmp_path / "custom", "custom")
     monkeypatch.setenv("LITELLM_UI_PATH", str(custom))
 
     assert ui_static._select_ui_path() == str(custom)
@@ -40,7 +41,7 @@ def test_a_populated_custom_path_is_served_as_is(
 def test_an_empty_custom_path_is_filled_from_the_packaged_ui(
     packaged_ui: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    custom = tmp_path / "custom"
+    custom: Final = tmp_path / "custom"
     monkeypatch.setenv("LITELLM_UI_PATH", str(custom))
 
     assert ui_static._select_ui_path() == str(custom)
@@ -50,7 +51,7 @@ def test_an_empty_custom_path_is_filled_from_the_packaged_ui(
 def test_a_custom_path_that_cannot_be_created_falls_back_to_the_packaged_ui(
     packaged_ui: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    blocker = tmp_path / "file"
+    blocker: Final = tmp_path / "file"
     blocker.write_text("")
     monkeypatch.setenv("LITELLM_UI_PATH", str(blocker / "ui"))
 
@@ -71,7 +72,7 @@ def test_an_export_counts_as_restructured_only_with_its_routes_in_place(
     tmp_path: Path, files: list[str], expected: bool
 ) -> None:
     for name in files:
-        path = tmp_path / name
+        path: Final = tmp_path / name
         path.parent.mkdir(exist_ok=True)
         path.write_text("")
 

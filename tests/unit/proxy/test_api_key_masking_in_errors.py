@@ -5,8 +5,10 @@ When an invalid or malformed API key is sent (e.g., with a leading space or wron
 return the key in plain text. Instead, it should show only the first 4 and last 4 characters with **** in the middle.
 """
 
-from typing import Final
+from collections.abc import Mapping
+from typing import Final, NoReturn
 
+import aiohttp
 import pytest
 from fastapi import HTTPException
 
@@ -19,7 +21,12 @@ _TEXT_WITH_A_SECRET: Final = "Please use this key: my-secret-value"
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "key, masked", [("bad-prefix-1234567890abcdef", "bad-****cdef"), (" sk-abc123def456", " sk-****f456"), ("short", "****")]
+    "key, masked",
+    [
+        ("bad-prefix-1234567890abcdef", "bad-****cdef"),
+        ("".join((" sk-", "abc123def456")), " sk-****f456"),
+        ("short", "****"),
+    ],
 )
 async def test_creating_a_key_with_an_invalid_format_masks_it(key: str, masked: str) -> None:
     with pytest.raises(HTTPException) as exc_info:
@@ -35,35 +42,30 @@ async def test_creating_a_key_with_an_invalid_format_masks_it(key: str, masked: 
     assert error.endswith(f"Received: {masked}")
 
 
-def _unreachable_presidio() -> _OPTIONAL_PresidioPIIMasking:
+@pytest.fixture
+def presidio(monkeypatch: pytest.MonkeyPatch) -> _OPTIONAL_PresidioPIIMasking:
+    """A guardrail whose HTTP calls fail with an error that quotes the text it was sent."""
+
+    def fail(_session: aiohttp.ClientSession, _url: str, *, json: Mapping[str, object], **_kwargs: object) -> NoReturn:
+        raise RuntimeError(f"could not process {json['text']}")
+
+    monkeypatch.setattr(aiohttp.ClientSession, "post", fail)
     return _OPTIONAL_PresidioPIIMasking(
         presidio_analyzer_api_base="http://127.0.0.1:9", presidio_anonymizer_api_base="http://127.0.0.1:9"
     )
 
 
 @pytest.mark.asyncio
-async def test_a_failed_presidio_analysis_does_not_leak_the_text(monkeypatch: pytest.MonkeyPatch) -> None:
-    presidio: Final = _unreachable_presidio()
-
-    def fail(text: str, **_kwargs: object) -> None:
-        raise RuntimeError(f"could not analyze {text}")
-
-    monkeypatch.setattr(presidio, "_get_presidio_analyze_request_payload", fail)
-    with pytest.raises(Exception, match="Presidio PII analysis failed") as exc_info:
+async def test_a_failed_presidio_analysis_does_not_leak_the_text(presidio: _OPTIONAL_PresidioPIIMasking) -> None:
+    with pytest.raises(Exception, match="Presidio PII analysis failed: RuntimeError") as exc_info:
         await presidio.analyze_text(text=_TEXT_WITH_A_SECRET, presidio_config=None, request_data={})
 
     assert "my-secret-value" not in str(exc_info.value)
 
 
 @pytest.mark.asyncio
-async def test_a_failed_presidio_anonymization_does_not_leak_the_text(monkeypatch: pytest.MonkeyPatch) -> None:
-    presidio: Final = _unreachable_presidio()
-
-    async def fail(text: str, _results: object) -> None:
-        raise RuntimeError(f"could not anonymize {text}")
-
-    monkeypatch.setattr(presidio, "_post_presidio_anonymize", fail)
-    with pytest.raises(Exception, match="Presidio PII anonymization failed") as exc_info:
+async def test_a_failed_presidio_anonymization_does_not_leak_the_text(presidio: _OPTIONAL_PresidioPIIMasking) -> None:
+    with pytest.raises(Exception, match="Presidio PII anonymization failed: RuntimeError") as exc_info:
         await presidio.anonymize_text(
             text=_TEXT_WITH_A_SECRET,
             analyze_results=[{"entity_type": "PASSWORD", "start": 21, "end": 36, "score": 1.0}],

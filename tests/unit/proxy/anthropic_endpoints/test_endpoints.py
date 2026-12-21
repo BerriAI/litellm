@@ -45,8 +45,8 @@ from litellm.types.utils import ModelResponseStream, TokenCountResponse
 
 
 @pytest.mark.asyncio
-async def test_sse_data_generator_frames_dict_chunks_and_passes_text_through():
-    async def upstream():
+async def test_sse_data_generator_frames_dict_chunks_and_passes_text_through() -> None:
+    async def upstream() -> AsyncIterator[dict[str, object] | str]:
         for chunk in (
             {"type": "message_start", "message": {"id": "msg_123"}},
             "text chunk data",
