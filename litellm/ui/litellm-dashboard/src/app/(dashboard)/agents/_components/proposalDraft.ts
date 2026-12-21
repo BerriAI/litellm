@@ -24,6 +24,7 @@ export function proposalDraft(agent?: ManagedAgent, earlier?: ChangeDetail) {
     description: text(card.description ?? agent?.agent_card_params.description),
     // Members see the proxy URL, not the upstream. Send a URL only when explicitly entered.
     url: text(card.url),
+    streaming: String(record(card.capabilities).streaming === true),
     skills: pretty(card.skills ?? agent?.agent_card_params.skills),
     model: text(model === undefined ? agent?.litellm_params?.model : model),
     cost: cost == null ? "" : pretty(cost),
@@ -54,22 +55,27 @@ function parse<T>(input: string, schema: z.ZodType<T>) {
 
 function cardChanges(draft: Draft, original: Draft, creating: boolean, suggested: unknown): Section {
   const card = record(suggested);
-  const skillsChanged = draft.skills.trim() !== "" && (draft.skills !== original.skills || "skills" in card);
+  const skillsChanged = draft.skills.trim() !== "" && draft.skills !== original.skills;
   const skills = skillsChanged ? parse(draft.skills, z.array(object)) : undefined;
   if (skillsChanged && !skills) return { invalid: "skills" };
-  const descriptionChanged = draft.description !== original.description || "description" in card;
-  const needsCard = descriptionChanged || skillsChanged || draft.url !== "";
+  const descriptionChanged = draft.description !== original.description;
+  const needsCard = descriptionChanged || skillsChanged || draft.url !== "" || draft.streaming === "true";
   if (!needsCard) return { fields: {} };
   if (creating && !draft.url.trim()) return { invalid: "url" };
   const agent_card_params = {
     ...(creating && {
       version: "1.0.0",
       description: draft.description,
-      capabilities: {},
       defaultInputModes: ["text"],
       defaultOutputModes: ["text"],
       skills: [],
       ...card,
+      capabilities: {
+        ...record(card.capabilities),
+        ...(draft.streaming === "true" || "streaming" in record(card.capabilities)
+          ? { streaming: draft.streaming === "true" }
+          : {}),
+      },
       ...(!draft.skills.trim() && { skills: [] }),
       name: draft.name,
     }),
@@ -80,8 +86,7 @@ function cardChanges(draft: Draft, original: Draft, creating: boolean, suggested
   return { fields: { agent_card_params } };
 }
 
-function parameterChanges(draft: Draft, original: Draft, suggested: unknown): Section {
-  const params = record(suggested);
+function parameterChanges(draft: Draft, original: Draft): Section {
   const options = draft.options.trim() ? parse(draft.options, object) : {};
   if (!options || ["identity", "make_public", "is_public", "cost_per_query", "model"].some((key) => key in options)) {
     return { invalid: "options" };
@@ -90,8 +95,8 @@ function parameterChanges(draft: Draft, original: Draft, suggested: unknown): Se
   if (cost === undefined) return { invalid: "cost" };
   const litellm_params = {
     ...options,
-    ...((draft.model !== original.model || "model" in params) && { model: draft.model || null }),
-    ...((draft.cost !== original.cost || "cost_per_query" in params) && { cost_per_query: cost }),
+    ...(draft.model !== original.model && { model: draft.model || null }),
+    ...(draft.cost !== original.cost && { cost_per_query: cost }),
   };
   return { fields: Object.keys(litellm_params).length ? { litellm_params } : {} };
 }
@@ -119,7 +124,7 @@ export function buildProposal(
   const suggestion = earlier?.suggested_change;
   const card = cardChanges(draft, original, !agent, suggestion?.agent_card_params);
   if ("invalid" in card) return card;
-  const params = parameterChanges(draft, original, suggestion?.litellm_params);
+  const params = parameterChanges(draft, original);
   if ("invalid" in params) return params;
   const headers = headerChanges(draft);
   if ("invalid" in headers) return headers;
@@ -129,7 +134,12 @@ export function buildProposal(
     ...params.fields,
     ...headers.fields,
   };
-  if (!agent && !("agent_card_params" in change || "litellm_params" in change)) return { invalid: "url" };
+  if (
+    !agent &&
+    !("agent_card_params" in change) &&
+    !text(record(params.fields.litellm_params).custom_llm_provider).trim()
+  )
+    return { invalid: "url" };
   if (!Object.keys(change).length) return { invalid: "empty" };
   return {
     body: {

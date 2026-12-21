@@ -648,7 +648,7 @@
       "reject": "Reject",
       "deploy": "Deploy",
       "withdraw": "Withdraw proposal",
-      "restoreHint": "Restore v{{source}} as a new version after v{{expected}}. Current credentials, headers, access, limits, and runtime settings stay in place.",
+      "restoreHint": "Restore v{{source}} as a new version after v{{expected}}. The saved upstream URL can change where requests go. Current credentials, headers, access, and limits stay in place.",
       "restore": "Restore version",
       "confirmRestore": "Confirm restore",
       "cancel": "Cancel",

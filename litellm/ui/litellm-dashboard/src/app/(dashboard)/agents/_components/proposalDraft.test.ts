@@ -121,6 +121,13 @@ describe("proposal drafts", () => {
     });
   });
 
+  it("rejects a revision after the author restores every live value", () => {
+    const earlier = {
+      suggested_change: { agent_card_params: { description: "new" }, litellm_params: { cost_per_query: 7 } },
+    } as unknown as ChangeDetail;
+    expect(buildProposal(proposalDraft(agent), "team", agent, earlier)).toEqual({ invalid: "empty" });
+  });
+
   it("renames a revised new agent everywhere, and keeps its other suggested values", () => {
     const card = { name: "old name", description: "find items", url: "https://catalog.example", version: "2.0.0" };
     const suggested_change = { agent_name: "old name", agent_card_params: card };
@@ -135,7 +142,19 @@ describe("proposal drafts", () => {
     const named = { ...proposalDraft(), name: "new agent" };
     expect(buildProposal(named, "team")).toEqual({ invalid: "url" });
     expect(buildProposal({ ...named, headers: '{"X-Project":"a"}' }, "team")).toEqual({ invalid: "url" });
-    expect(buildProposal({ ...named, model: "bedrock/agentcore/example" }, "team")).toHaveProperty("body");
+    expect(buildProposal({ ...named, model: "gpt-5" }, "team")).toEqual({ invalid: "url" });
+    expect(
+      buildProposal(
+        { ...named, model: "bedrock/agentcore/example", options: '{"custom_llm_provider":"bedrock"}' },
+        "team",
+      ),
+    ).toHaveProperty("body");
+  });
+
+  it("requires a card URL instead of discarding a provider agent's streaming capability", () => {
+    const options = '{"custom_llm_provider":"bedrock"}';
+    const draft = { ...proposalDraft(), name: "new agent", options, streaming: "true" };
+    expect(buildProposal(draft, "team")).toEqual({ invalid: "url" });
   });
 
   it("drops the skills a revised new agent no longer lists", () => {
