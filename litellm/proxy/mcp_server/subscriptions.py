@@ -47,6 +47,7 @@ from mcp.types import (
     UnsubscribeRequestParams,
 )
 
+from litellm._logging import verbose_proxy_logger
 from litellm.constants import MCP_TOOL_LISTING_MAX_PAGES, MCP_TOOL_LISTING_TIMEOUT
 from litellm.mcp_client.client import MCPClient
 from litellm.proxy._types import UserAPIKeyAuth
@@ -223,10 +224,12 @@ async def _targets(context: OperationContext, *, allow_partial_refusal: bool = T
         )
         if resolutions.left_out:
             raise_unusable_profile(resolutions.left_out[0][1])
-        from litellm.proxy.mcp_server.artifact_tools import BuiltinArtifactsServer
+        from litellm.types.mcp_server.mcp_server_manager import BuiltinToolServer
 
         allowed: Final = tuple(
-            server for server in resolutions.usable if not isinstance(server, BuiltinArtifactsServer)
+            server
+            for server in resolutions.usable
+            if not isinstance(server, BuiltinToolServer) and not server.spec_path
         )
 
         async def prepare(server: MCPServer) -> SubscriptionTarget | MCPUpstreamAuthError:
@@ -591,6 +594,12 @@ class GatewaySubscriptions:
 
         async def relay(target: SubscriptionTarget, *, task_status: TaskStatus[SubscriptionFilter]) -> None:
             await admit(context, target.server)
+            started = False
+
+            def mark_started(honored: SubscriptionFilter) -> None:
+                nonlocal started
+                started = True
+                task_status.started(honored)
 
             legacy: Final = LegacyNotifications()
 
@@ -601,7 +610,7 @@ class GatewaySubscriptions:
                     .model_dump()
                     .values()
                 ):
-                    task_status.started(SubscriptionFilter())
+                    mark_started(SubscriptionFilter())
                     return
                 requested_events: Final = tuple(
                     event
@@ -630,7 +639,7 @@ class GatewaySubscriptions:
                     catalog._drop_listed_tools(target.server.server_id)  # pyright: ignore[reportPrivateUsage]  # refresh the setup snapshot through the same catalog owner as event delivery
                     previous: Final = {event: await _listing(event, setup_context) for event in events}
                     setup_changes: Final = tuple(event for event in events if baseline[event] != previous[event])
-                    task_status.started(subscription.honored)
+                    mark_started(subscription.honored)
                     await bus.ready.wait()
                     for event in setup_changes:
                         await bus.publish(event)
@@ -653,6 +662,13 @@ class GatewaySubscriptions:
                 raise MCPError(code=-32603, message="Upstream subscription limit reached") from error
             try:
                 await target.client.run_with_session(connected, on_notification=legacy.receive)
+            except Exception as error:  # noqa: BLE001  # one unreachable upstream must not end relaying for the rest
+                if started:
+                    raise
+                verbose_proxy_logger.warning(
+                    "MCP subscription relay for server %s failed to start: %s", target.server.server_id, error
+                )
+                mark_started(SubscriptionFilter())
             finally:
                 self._upstream_slots.release()
 
