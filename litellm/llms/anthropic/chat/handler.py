@@ -79,6 +79,7 @@ from litellm.types.utils import (
 
 from ...base import BaseLLM
 from ..common_utils import (
+    ANTHROPIC_ERROR_STATUS_CODE_MAP,
     AnthropicError,
     is_anthropic_tool_use_id_pattern_error,
     messages_with_renamed_tool_use_ids,
@@ -1347,12 +1348,12 @@ class ModelResponseIterator:
                 """
                 {"type":"error","error":{"details":null,"type":"api_error","message":"Internal server error"}      }
                 """
-                _error_dict: Final = chunk.get("error", {}) or {}
-                message: Final = _error_dict.get("message", None) or str(chunk)
-                raise AnthropicError(
-                    message=message,
-                    status_code=500,  # it looks like Anthropic API does not return a status code in the chunk error - default to 500
+                error_body: Final = chunk.get("error")
+                error_type: Final = error_body.get("type") if is_str_keyed_dict(error_body) else None
+                status_code: Final = (
+                    ANTHROPIC_ERROR_STATUS_CODE_MAP.get(error_type, 500) if isinstance(error_type, str) else 500
                 )
+                raise AnthropicError(message=json.dumps(chunk), status_code=status_code)
 
             text, tool_use = self._handle_json_mode_chunk(
                 text=text + self._settle_held_prose(tool_use), tool_use=tool_use
