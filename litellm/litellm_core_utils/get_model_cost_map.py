@@ -83,14 +83,21 @@ def _is_uwsgi_process() -> bool:
 _PROXY_ENTRYPOINT_NAMES: Final = frozenset({"litellm", "uvicorn", "gunicorn", "hypercorn"})
 
 
-def _catalog_user_agent() -> str:
+def _litellm_version() -> str:
     try:
-        from litellm._version import version as litellm_version
-    except Exception:  # noqa: BLE001
-        litellm_version = "unknown"
-    is_proxy = "litellm.proxy.proxy_server" in sys.modules or Path(sys.argv[0]).stem in _PROXY_ENTRYPOINT_NAMES
-    surface = "litellm-proxy" if is_proxy else "litellm-sdk"
-    return f"{surface}/{litellm_version}"
+        from litellm._version import version
+    except ImportError:
+        return "unknown"
+    return version
+
+
+def _catalog_user_agent() -> str:
+    is_proxy: Final[bool] = (
+        "litellm.proxy.proxy_server" in sys.modules
+        or Path(sys.argv[0]).stem in _PROXY_ENTRYPOINT_NAMES
+    )
+    surface: Final[str] = "litellm-proxy" if is_proxy else "litellm-sdk"
+    return f"{surface}/{_litellm_version()}"
 
 
 def _remote(url: str, use_http_settings: bool) -> CostMapSource | None:
