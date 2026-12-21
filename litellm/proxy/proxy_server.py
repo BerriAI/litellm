@@ -11,7 +11,6 @@ import os
 import random
 import re
 import secrets
-import shutil
 import socket
 import subprocess
 import sys
@@ -26,6 +25,7 @@ from collections.abc import (
     Callable,
     Collection,
     Container,
+    Coroutine,
     Iterable,
     Mapping,
     MutableMapping,
@@ -48,6 +48,7 @@ from typing import (
     NoReturn,
     Optional,
     Protocol,
+    TextIO,
     TypeAlias,
     TypeVar,
     Union,
@@ -55,6 +56,7 @@ from typing import (
     get_args,
     get_origin,
     get_type_hints,
+    overload,
 )
 from urllib.parse import urlparse
 
@@ -66,8 +68,8 @@ from openai.types.audio import TranscriptionStreamEvent
 from pydantic import BaseModel, ConfigDict, Json, JsonValue, TypeAdapter, ValidationError, with_config
 from pydantic.fields import PydanticUndefined
 from pydantic.main import IncEx
-from pydantic_core import PydanticSerializationError, to_jsonable_python
-from typing_extensions import NotRequired, ReadOnly, TypedDict, assert_never
+from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
+from typing_extensions import Never, NotRequired, ReadOnly, TypedDict, assert_never
 
 from litellm._uuid import uuid
 from litellm.constants import (
@@ -85,10 +87,12 @@ from litellm.constants import (
     DEFAULT_SHARED_HEALTH_CHECK_LOCK_TTL,
     DEFAULT_SHARED_HEALTH_CHECK_TTL,
     DEFAULT_SLACK_ALERTING_THRESHOLD,
+    DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS,
     GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS,
     INTERNAL_CALLBACK_NAMES,
     LANGFUSE_SHUTDOWN_FLUSH_TIMEOUT_MILLIS,
     LITELLM_EMBEDDING_PROVIDERS_SUPPORTING_INPUT_ARRAY_OF_TOKENS,
+    LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     LITELLM_SETTINGS_SAFE_DB_OVERRIDES,
     LITELLM_UI_ALLOW_HEADERS,
     LITELLM_UI_SESSION_DURATION,
@@ -97,7 +101,7 @@ from litellm.constants import (
     SPEND_LOG_QUEUE_MAX_BACKOFF_SECONDS,
     VLLM_CHOICE_FIELDS,
 )
-from litellm.cost_calculator import base_model_for_pricing
+from litellm.cost.shared.model_resolution import base_model_for_pricing
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     get_fallback_errors_from_headers,
@@ -119,6 +123,7 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     ChatTemplateToolSection,
     chat_template_tool_choice_tokens,
     chat_template_tool_section,
+    served_by_xai,
 )
 from litellm.litellm_core_utils.routing_common_utils import (
     deployments_the_caller_may_use,
@@ -126,9 +131,10 @@ from litellm.litellm_core_utils.routing_common_utils import (
 )
 from litellm.litellm_core_utils.routing_groups import parse_routing_groups
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
+from litellm.litellm_core_utils.safe_json_loads import safe_json_loads_value
 from litellm.litellm_core_utils.token_counter import (
     UnsupportedContentTypeError,
+    chat_template_tool_choice_count,
     deployment_openai_model,
     offload_token_count,
     sends_function_tools,
@@ -186,7 +192,6 @@ from litellm.proxy.common_utils.callback_utils import (
     process_callback,
 )
 from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401, RUF100  # legacy module exports
-    _realtime_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     realtime_request_body,
 )
 from litellm.proxy.common_utils.token_count_settings import (
@@ -200,6 +205,12 @@ from litellm.proxy.common_utils.token_count_settings import (
 )
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
+from litellm.proxy.management_helpers.model_runtime_pricing import (
+    RUNTIME_PRICING_KEY,
+    listed_row_runtime_pricing,
+    runtime_pricing,
+    with_billed_prices,
+)
 from litellm.proxy.management_helpers.utils import management_endpoint_span_wrapper
 from litellm.repositories import database as database_runtime
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
@@ -217,6 +228,7 @@ from litellm.router_strategy.auto_router.auto_router_tuning_baseline import (
     tuning_limit_violation,
 )
 from litellm.rust_bridge.catalog import NATIVE_MESSAGES_TARGETS, Target
+from litellm.types.caching import EXACT_CACHE_SCOPE_PARAM, ExactCacheScope
 from litellm.types.utils import (
     PRICING_OVERRIDES_KEY,
     CallTypes,
@@ -226,6 +238,7 @@ from litellm.types.utils import (
     Message,
     ModelResponse,
     ModelResponseStream,
+    StreamingChoices,
     TextCompletionResponse,
     TokenCountMessagesFormat,
     TokenCountResponse,
@@ -238,6 +251,7 @@ from litellm.utils import (
     HuggingFaceTokenizerKind,
     acredential_updates,
     cost_map_omits_token_price,
+    model_cost_registration_batch,
     native_structured_output_support,
     with_named_credential,
 )
@@ -266,7 +280,14 @@ REALTIME_REQUEST_SCOPE_TEMPLATE: Final[dict[str, object]] = {
 }
 
 
-def showwarning(message, category, filename, lineno, file=None, line=None):
+def showwarning(
+    message: Warning | str,
+    category: type[Warning],
+    filename: str,
+    lineno: int,
+    file: TextIO | None = None,
+    line: str | None = None,
+) -> None:
     traceback_info: Final = f"{filename}:{lineno}: {category.__name__}: {message}\n"
     if file is not None:
         file.write(traceback_info)
@@ -286,10 +307,13 @@ try:
 
     import backoff
     import fastapi
-    import orjson
+    import meteorjson
     import yaml
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
     from apscheduler.schedulers.base import STATE_STOPPED
+    from apscheduler.triggers.cron import (
+        CronTrigger,  # pyright: ignore[reportUnknownVariableType]  # apscheduler ships no type information
+    )
 except ImportError as e:
     raise ImportError(f"Missing dependency {e}. Run `pip install 'litellm[proxy]'`")
 
@@ -344,7 +368,9 @@ import litellm._redis
 from litellm import Router
 from litellm._internal_context import service_target, with_service_target
 from litellm._logging import (
+    RUST_LOG_DRAIN_TIMEOUT_SECONDS,
     STARTUP_OUTPUT_SETTINGS,
+    drain_rust_log_lines,
     print_startup_message,
     redact_internal_details_from_client_message,
     redact_string,
@@ -388,12 +414,15 @@ from litellm.constants import (
     WEEKLY_SPEND_REPORT_JOB_ID,
     XAI_API_BASE,
 )
-from litellm.exceptions import RejectedRequestError
+from litellm.exceptions import MissingResponsesMessageRoleError, RejectedRequestError
 from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
 from litellm.integrations.lens.proxy.adapter import router as lens_router
+from litellm.integrations.lens.proxy.collection_endpoints import router as lens_collection_router
 from litellm.integrations.lens.proxy.pages import router as lens_pages_router
+from litellm.integrations.lens.proxy.privacy_endpoints import router as lens_privacy_router
+from litellm.integrations.otel.runtime import background_job_span, traced_background_job
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.litellm_core_utils.agentic_loop_settings import (
     validated_max_agentic_loops,
@@ -405,19 +434,22 @@ from litellm.litellm_core_utils.audio_utils.transcription_streaming import (
 )
 from litellm.litellm_core_utils.audio_utils.utils import resolve_speech_media_type
 from litellm.litellm_core_utils.core_helpers import (
+    apply_best_effort_alias,
     as_object_list,
     as_str_mapping,
     attribute_or_none,
+    canonical_drop_params,
     dict_from_pairs,
-    drop_params_flag,
     finite_cost,
     get_litellm_metadata_from_kwargs,
     get_parent_otel_span_from_kwargs,
     has_attributes,
+    http_response_status,
     iter_items,
     json_contains,
     normalize_drop_params,
     require_attributes,
+    sum_of,
     unpackable_mapping,
     without,
 )
@@ -442,9 +474,13 @@ from litellm.llms.anthropic.messages.context_management.inference_view import (
 )
 from litellm.llms.anthropic.messages.convertible_blocks import (
     deployment_drops_params,
-    drop_non_string_tool_result_texts,
-    malformed_tool_result_count_error,
+    emptied_messages_error,
+    malformed_text_count_error,
+    non_string_system_text_error,
+    non_string_user_text_error,
+    without_non_string_system_texts,
 )
+from litellm.llms.anthropic.messages.native.utils import native_messages_to_send
 from litellm.llms.custom_httpx.aiohttp_pool_diagnostics import build_pool_wait_trace_config
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, exclude_rsa_key_exchange_and_chacha20
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler as JwksHTTPHandler
@@ -464,6 +500,7 @@ from litellm.proxy.analytics_endpoints.analytics_endpoints import (
     router as analytics_router,
 )
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload
+from litellm.proxy.artifacts.endpoints import router as artifacts_router
 from litellm.proxy.auth.auth_checks import (
     ROLE_BASED_PERMISSIONS_ADAPTER,
     ExperimentalUIJWTToken,
@@ -480,6 +517,7 @@ from litellm.proxy.auth.auth_utils import (
     is_request_body_safe,
     log_model_access_denial,
     log_once_if_budget_reservation_disabled,
+    model_name_holds_a_newline,
     warn_once_if_custom_auth_skips_common_checks,
 )
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck, router_fallback_budget_check
@@ -518,7 +556,6 @@ from litellm.proxy.auth.model_checks import (
 )
 from litellm.proxy.auth.password_policy import validate_password_not_breached, validate_password_policy
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401, RUF100  # legacy module exports
-    _fetch_global_spend_with_event_coordination,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     fetch_global_spend_with_event_coordination,
     user_api_key_auth,
     user_api_key_auth_accepted_websocket_for_model,
@@ -531,11 +568,13 @@ from litellm.proxy.bug_report_config import build_proxy_bug_report
 
 ## Import All Misc routes here ##
 from litellm.proxy.caching_routes import router as caching_router
+from litellm.proxy.chat_endpoints import CHAT_PREFIX, require_new_chat_ui
+from litellm.proxy.chat_endpoints import router as chat_router
 from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # legacy module exports
     KNOWN_PROXY_ROUTES,
     ProxyBaseLLMRequestProcessing,
-    _is_azure_model_router_request,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    _should_return_raw_model_name,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    arm_disconnect_drain,
+    bill_detached_stream_drains_on_shutdown,
     close_guarded_stream,
     create_response,
     is_azure_model_router_request,
@@ -582,7 +621,8 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     encrypt_value_helper,
 )
 from litellm.proxy.common_utils.error_body_call_id import JSON_OBJECT, error_body_call_id, with_call_id
-from litellm.proxy.common_utils.fips import enforce_fips_mode, fips_mode_setting
+from litellm.proxy.common_utils.fips import enforce_fips_mode
+from litellm.proxy.common_utils.fips_sigv4 import compute_sigv4_hmac_in_fips_provider, fips_build
 from litellm.proxy.common_utils.healthy_model_filter import (
     get_hidden_unhealthy_model_names,
     is_healthy_only_listing_default,
@@ -590,10 +630,12 @@ from litellm.proxy.common_utils.healthy_model_filter import (
 from litellm.proxy.common_utils.hook_cache import HookCache
 from litellm.proxy.common_utils.html_forms.default_credentials_hint import should_hide_default_credentials_hint
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF100  # legacy module exports
-    _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     check_file_size_under_limit,
+    decode_form_fallbacks,
+    dispatches_url_model,
     get_form_data,
+    parse_json_route_body,
+    read_json_route_body,
     read_request_body,
     resolve_inference_model,
     safe_get_request_headers,
@@ -602,6 +644,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
 )
 from litellm.proxy.common_utils.load_config_utils import get_config_from_bucket
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
 from litellm.proxy.common_utils.model_listing_utils import (
     CallerAliases,
@@ -612,6 +655,7 @@ from litellm.proxy.common_utils.model_listing_utils import (
     alias_target,
     caller_alias_maps,
     claude_code_view_ids,
+    configured_descriptions,
     configured_display_names,
     dispatched_model,
     label_entries,
@@ -622,14 +666,17 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
 )
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
+    ProxyHeadersHTTPException,
     attribute_of,
     error_status_code,
-    headers_with_litellm_call_id,
     litellm_call_id_headers,
     openai_error_param,
     openai_error_type,
     proxy_exception_for,
+    relayable_headers,
     route_failure_proxy_exception,
+    sendable_headers,
+    under_caller_headers,
     with_litellm_call_id,
 )
 from litellm.proxy.common_utils.periodic_reload_schedule import (
@@ -664,6 +711,11 @@ from litellm.proxy.common_utils.token_count_log import (
     deployment_model_id,
     logged_token_count,
     rejected_token_count,
+)
+from litellm.proxy.common_utils.ui_theme_asset_store import (
+    ThemeAssetStore,
+    is_theme_asset_reference,
+    theme_asset_store,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, get_management_object_ttl
 from litellm.proxy.common_utils.validation_error_body import public_validation_errors
@@ -706,9 +758,12 @@ from litellm.proxy.db.db_transaction_queue.spend_log_cleanup import (
     SPEND_LOG_RETENTION_JOB,
     SPEND_LOG_SIZE_CHECK_JOB,
 )
+from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 from litellm.proxy.db.exception_handler import (
     PrismaDBExceptionHandler,
     call_with_db_reconnect_retry,
+    db_write_never_sent,
+    db_write_refused,
 )
 from litellm.proxy.db.gateway_request_tracking import (
     GatewayRequestAccumulator,
@@ -717,6 +772,7 @@ from litellm.proxy.db.gateway_request_tracking import (
 )
 from litellm.proxy.db.master_key_migration import (
     count_values_encrypted_with_or_none,
+    migrate_from_salt_key_if_requested,
     migrate_if_requested,
 )
 from litellm.proxy.db.proxy_worker_heartbeat import (
@@ -736,6 +792,7 @@ from litellm.proxy.discovery_endpoints import (
 )
 from litellm.proxy.fine_tuning_endpoints.endpoints import router as fine_tuning_router
 from litellm.proxy.fine_tuning_endpoints.endpoints import set_fine_tuning_config
+from litellm.proxy.google_endpoints.endpoints import google_token_count_request
 from litellm.proxy.google_endpoints.endpoints import router as google_router
 from litellm.proxy.guardrails.init_guardrails import (
     init_guardrails_v2,
@@ -754,16 +811,14 @@ from litellm.proxy.health_endpoints._health_endpoints import router as health_ro
 from litellm.proxy.health_endpoints.deployment_warning_endpoints import router as deployment_warning_router
 from litellm.proxy.hooks.model_max_budget_limiter import (  # noqa: F401, RUF100  # legacy module exports
     PROXY_VirtualKeyModelMaxBudgetLimiter,
-    _PROXY_VirtualKeyModelMaxBudgetLimiter,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
 )
 from litellm.proxy.hooks.parallel_request_limiter_v3 import fail_closed_rate_limit_enforcement_enabled
 from litellm.proxy.hooks.prompt_injection_detection import (  # noqa: F401, RUF100  # legacy module exports
     OPTIONAL_PromptInjectionDetection,
-    _OPTIONAL_PromptInjectionDetection,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
 )
 from litellm.proxy.hooks.proxy_track_cost_callback import (  # noqa: F401, RUF100  # legacy module exports
+    HealthProbeFailureBiller,
     ProxyDBLogger,
-    _ProxyDBLogger,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     run_spend_event,
 )
 from litellm.proxy.image_endpoints.endpoints import router as image_router
@@ -776,6 +831,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     SCHEDULER_PRIORITY_HEADER,
     LiteLLMProxyRequestSetup,
     add_litellm_data_to_request,
+    parse_litellm_settings_drop_params,
     request_routing_metadata,
     request_served_model,
     sanitize_for_log,
@@ -796,8 +852,6 @@ from litellm.proxy.management_endpoints.callback_management_endpoints import (
     router as callback_management_endpoints_router,
 )
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401, RUF100  # legacy module exports
-    _user_has_admin_privileges,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     admin_can_invite_user,
     user_api_key_has_admin_view,
     user_has_admin_privileges,
@@ -847,9 +901,6 @@ from litellm.proxy.management_endpoints.model_access_group_management_endpoints 
     router as model_access_group_management_router,
 )
 from litellm.proxy.management_endpoints.model_management_endpoints import (  # noqa: F401, RUF100  # legacy module exports
-    _add_model_to_db,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    _add_team_model_to_db,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    _deduplicate_litellm_router_models,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     add_model_to_db,
     add_team_model_to_db,
     deduplicate_litellm_router_models,
@@ -915,6 +966,7 @@ from litellm.proxy.mcp_server.byok_credential_cache import byok_credential_cache
 from litellm.proxy.mcp_server.catalog import public_catalog_operation
 from litellm.proxy.mcp_server.stdio_gate import MCP_STDIO_ENABLED_ENV_VAR, is_mcp_stdio_flag_key
 from litellm.proxy.memory.memory_endpoints import router as memory_router
+from litellm.proxy.memory.memory_endpoints import settings_router as memory_settings_router
 from litellm.proxy.middleware.billable_request_metrics_middleware import (
     BillableRequestMetricsMiddleware,
     BillingRecorder,
@@ -932,6 +984,7 @@ from litellm.proxy.plugin_routes import (
 )
 from litellm.proxy.realtime_endpoints.live_delegation import authorize_live_delegation, live_client_frame
 from litellm.proxy.realtime_endpoints.sideband import SESSION_NOT_ADMITTED_CODE
+from litellm.proxy.route_metadata import RouteCategory, include_router, route_category
 from litellm.proxy.spend_tracking.spend_event_producer import (
     CollectorSettings,
     SpendEventProducer,
@@ -948,6 +1001,7 @@ from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import (
     SPEND_COUNTERS_TARGET,
     SpendCounterStore,
+    is_rejected,
     is_unavailable,
 )
 from litellm.router import router_arguments
@@ -969,9 +1023,10 @@ except ImportError:
 from fastapi.exception_handlers import http_exception_handler
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import Receive, Scope, Send
 from starlette.websockets import WebSocketState
 
-from litellm.integrations.lens.config import is_lens_tracing_enabled
+from litellm.integrations.lens.config import LensController
 from litellm.integrations.lens.proxy import tracing_endpoints
 from litellm.integrations.lens.proxy.tracing_runtime import manage_tracing
 from litellm.litellm_core_utils.on_end_byte_stream import OnEndAsyncByteStream
@@ -989,9 +1044,11 @@ from litellm.proxy.middleware.per_request_root_path_middleware import (
     get_server_root_paths,
 )
 from litellm.proxy.middleware.prometheus_auth_middleware import PrometheusAuthMiddleware
+from litellm.proxy.middleware.relative_slash_redirect_middleware import RelativeSlashRedirectMiddleware
 from litellm.proxy.middleware.request_body_decompression_middleware import RequestBodyDecompressionMiddleware
 from litellm.proxy.middleware.request_size_limit_middleware import (
     RequestSizeLimitMiddleware,
+    max_request_size_bytes,
 )
 from litellm.proxy.middleware.security_headers_middleware import (
     SecurityHeadersMiddleware,
@@ -1004,6 +1061,9 @@ from litellm.proxy.openai_files_endpoints.files_endpoints import (
 from litellm.proxy.openai_files_endpoints.files_endpoints import (
     set_files_config,
 )
+from litellm.proxy.pass_through_endpoints.llm_provider_handlers.openai_agents_turn_billing import (
+    openai_agents_turn_biller,
+)
 from litellm.proxy.pass_through_endpoints.openai_passthrough_endpoints import (
     router as openai_passthrough_router,
 )
@@ -1013,7 +1073,7 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     router as pass_through_router,
 )
-from litellm.proxy.prometheus_cleanup import mark_dead_workers, mark_worker_exit
+from litellm.proxy.prometheus_cleanup import mark_dead_workers, mark_worker_exit, remove_created_directories
 from litellm.proxy.public_endpoints import router as public_endpoints_router
 from litellm.proxy.public_endpoints.public_v1 import router as public_v1_router
 from litellm.proxy.rag_endpoints.endpoints import router as rag_router
@@ -1037,6 +1097,10 @@ from litellm.proxy.spend_tracking.budget_reservation import (
     customer_window_counters,
     release_cancelled_budget_reservation,
     release_unbound_budget_reservation,
+)
+from litellm.proxy.spend_tracking.experimental_cost_features import (
+    prompt_cache_alerts_flag_enabled,
+    spend_reconciliation_flag_enabled,
 )
 from litellm.proxy.spend_tracking.rust_spend_counters import charge_spend_counters
 from litellm.proxy.spend_tracking.spend_capture_rate import (
@@ -1076,13 +1140,6 @@ from litellm.proxy.utils import (  # noqa: F401, RUF100  # legacy module exports
     PrismaClient,
     ProxyLogging,
     ProxyUpdateSpend,
-    _cache_user_row,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    _get_docs_url,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    _get_openapi_url,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    _get_projected_spend_over_limit,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    _get_redoc_url,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    _is_projected_spend_over_limit,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    _is_valid_team_configs,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     cache_user_row,
     evict_config_param,
     get_config_param,
@@ -1091,8 +1148,8 @@ from litellm.proxy.utils import (  # noqa: F401, RUF100  # legacy module exports
     get_error_message_str,
     get_openapi_url,
     get_projected_spend_over_limit,
-    get_redoc_url,
     get_server_root_path,
+    get_swagger_url,
     handle_exception_on_proxy,
     hash_password,
     hash_token,
@@ -1114,7 +1171,6 @@ from litellm.repositories.prisma_protocols import TableActions
 from litellm.responses.main import provider_stores_the_conversation
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.router import (
-    AssistantsTypedDict,
     Deployment,
     LiteLLM_Params,
     ModelGroupInfo,
@@ -1189,6 +1245,7 @@ from litellm.types.secret_managers.main import (
     KeyManagementSystem,
 )
 from litellm.types.utils import (
+    COST_MAP_LOOKUP_KEY,
     CredentialItem,
     CustomHuggingfaceTokenizer,
     RawRequestTypedDict,
@@ -1218,26 +1275,26 @@ from fastapi import (
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
-    applications,
     status,
 )
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
     JSONResponse,
-    ORJSONResponse,
+    PlainTextResponse,
     RedirectResponse,
     StreamingResponse,
 )
 from fastapi.routing import APIRouter
 from fastapi.security import OAuth2PasswordBearer
 from fastapi.security.api_key import APIKeyHeader
-from fastapi.staticfiles import StaticFiles
+
+from litellm.proxy.scalar_reference import mount_api_references
+from litellm.proxy.ui_static import mount_admin_ui
 
 # import enterprise folder
 enterprise_router = APIRouter()
@@ -1303,8 +1360,16 @@ _EXTRA_SECRET_GENERAL_SETTINGS_FIELDS: Final = frozenset(
         "database_extra_connection_params",
         "pass_through_endpoints",
         "alert_to_webhook_url",
+        "skill_hub_refresh_tokens",
     }
 )
+
+
+def _worker_config_or_bucket_object_key() -> str | bool | None:
+    worker_config: Final = get_secret("WORKER_CONFIG")
+    if worker_config is None and os.environ.get("LITELLM_CONFIG_BUCKET_NAME") is not None:
+        return os.path.basename(os.environ.get("LITELLM_CONFIG_BUCKET_OBJECT_KEY", ""))
+    return worker_config
 
 
 def _redact_worker_config_for_logging(worker_config: str | dict[str, JsonValue] | None) -> JsonValue:
@@ -1322,8 +1387,8 @@ def _redact_worker_config_for_logging(worker_config: str | dict[str, JsonValue] 
         return None
     if isinstance(worker_config, dict):
         return _redact_secret_values_in_obj(worker_config)
-    parsed: Final[JsonValue] = safe_json_loads(worker_config, default=None)
-    if isinstance(parsed, dict):
+    parsed: Final = as_str_mapping(safe_json_loads_value(worker_config))
+    if parsed is not None:
         return safe_dumps(_redact_secret_values_in_obj(parsed))
     return worker_config
 
@@ -1349,10 +1414,6 @@ ui_message += "\n\n💸 [```LiteLLM Model Cost Map```](https://models.litellm.ai
 
 ui_message += f"\n\n🔎 [```LiteLLM Model Hub```]({model_hub_link}). See available models on the proxy. [**Docs**](https://docs.litellm.ai/docs/proxy/ai_hub)"
 
-custom_swagger_message: Final = (
-    "[**Customize Swagger Docs**](https://docs.litellm.ai/docs/enterprise#operations--branding)"
-)
-
 ### CUSTOM BRANDING [ENTERPRISE FEATURE] ###
 title: Final = os.getenv("DOCS_TITLE", "LiteLLM API") if premium_user else "LiteLLM API"
 
@@ -1360,10 +1421,10 @@ _title: Final = title
 _description: Final = (
     os.getenv(
         "DOCS_DESCRIPTION",
-        f"Enterprise Edition \n\nProxy Server to call 100+ LLMs in the OpenAI format. {custom_swagger_message}\n\n{ui_message}",
+        f"Enterprise Edition \n\nProxy Server to call 100+ LLMs in the OpenAI format.\n\n{ui_message}",
     )
     if premium_user
-    else f"Proxy Server to call 100+ LLMs in the OpenAI format. {custom_swagger_message}\n\n{ui_message}"
+    else f"Proxy Server to call 100+ LLMs in the OpenAI format.\n\n{ui_message}"
 )
 
 
@@ -1437,10 +1498,11 @@ async def _flush_spend_logs_queue_on_shutdown() -> None:
 async def _flush_spend_on_shutdown() -> None:
     from litellm.proxy.utils import update_daily_tag_spend
 
-    await flush_spend_counters_on_shutdown()
-    if prisma_client is not None:
-        await update_daily_tag_spend(prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj)
-    await _flush_spend_logs_queue_on_shutdown()
+    with background_job_span("shutdown_spend_flush"):
+        await flush_spend_counters_on_shutdown()
+        if prisma_client is not None:
+            await update_daily_tag_spend(prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj)
+        await _flush_spend_logs_queue_on_shutdown()
 
 
 async def flush_rust_callbacks_on_shutdown() -> None:
@@ -1470,6 +1532,7 @@ async def _flush_spend_around_logging_drain_on_shutdown(
     worker: LoggingWorker = GLOBAL_LOGGING_WORKER,
     clock: Callable[[], float] = time.monotonic,
     drain_tasks: Callable[[float], Awaitable[None]] = drain_logging_tasks,
+    drain_deferred_rows: Callable[[float], Awaitable[None]] = openai_agents_turn_biller.drain,
 ) -> None:
     await flush_spend()
     remaining: Final = GracefulShutdownManager.remaining(clock=clock)
@@ -1481,6 +1544,7 @@ async def _flush_spend_around_logging_drain_on_shutdown(
     )
 
     async def drain_callbacks() -> None:
+        await drain_deferred_rows(callback_timeout)
         await drain_tasks(callback_timeout)
         await worker.flush()
 
@@ -1493,6 +1557,7 @@ async def _flush_spend_around_logging_drain_on_shutdown(
         )
     finally:
         await worker.stop(discard_pending=True, timeout=GracefulShutdownManager.remaining(2.0, clock=clock))
+    await drain_deferred_rows(GracefulShutdownManager.remaining(5.0, clock=clock))
     await drain_tasks(GracefulShutdownManager.remaining(5.0, clock=clock))
     _ = await asyncio.gather(
         flush_spend(), _bounded_rust_flush(flush_rust, GracefulShutdownManager.remaining(clock=clock))
@@ -1553,6 +1618,8 @@ async def proxy_shutdown_event(worker_heartbeat: ProxyWorkerHeartbeat | None = N
         except Exception as e:  # noqa: BLE001  # shutdown must continue even if the flush fails
             verbose_proxy_logger.exception("Error flushing Langfuse export channels on shutdown: %s", e)
 
+    await drain_rust_log_lines(GracefulShutdownManager.remaining(RUST_LOG_DRAIN_TIMEOUT_SECONDS))
+
     ## RESET CUSTOM VARIABLES ##
     cleanup_router_config_variables()
 
@@ -1600,6 +1667,10 @@ _WEBSEARCH_INTERCEPTION_LITELLM_SETTINGS: Final = TypeAdapter(_WebsearchIntercep
 _UNTYPED_VALUE: Final = TypeAdapter(object)
 
 
+class _CacheConstructorKwargs(TypedDict, total=False, extra_items=object):
+    pass
+
+
 class _AiohttpConnectorKwargs(TypedDict, total=False):
     keepalive_timeout: float
     ttl_dns_cache: int
@@ -1609,7 +1680,7 @@ class _AiohttpConnectorKwargs(TypedDict, total=False):
     socket_factory: Callable[[_AiohttpAddrInfo], socket.socket]
 
 
-async def initialize_shared_aiohttp_session() -> "ClientSession | None":
+async def initialize_shared_aiohttp_session(keepalive_timeout: float | None = None) -> "ClientSession | None":
     """Initialize shared aiohttp session for connection reuse with connection limits."""
     try:
         from aiohttp import ClientSession, DummyCookieJar, TCPConnector
@@ -1618,8 +1689,11 @@ async def initialize_shared_aiohttp_session() -> "ClientSession | None":
             build_aiohttp_keepalive_socket_factory,
         )
 
+        effective_keepalive_timeout: Final[float] = float(
+            AIOHTTP_KEEPALIVE_TIMEOUT if keepalive_timeout is None else keepalive_timeout
+        )
         connector_kwargs: Final[_AiohttpConnectorKwargs] = {
-            "keepalive_timeout": AIOHTTP_KEEPALIVE_TIMEOUT,
+            "keepalive_timeout": effective_keepalive_timeout,
             "ttl_dns_cache": AIOHTTP_TTL_DNS_CACHE,
         }
         if AIOHTTP_NEEDS_CLEANUP_CLOSED:
@@ -1640,8 +1714,10 @@ async def initialize_shared_aiohttp_session() -> "ClientSession | None":
         )
 
         verbose_proxy_logger.info(
-            "SESSION REUSE: Created shared aiohttp session for connection pooling (ID: %s, limit=%s, limit_per_host=%s)",
+            "SESSION REUSE: Created shared aiohttp session for connection pooling "
+            "(ID: %s, keepalive_timeout=%s, limit=%s, limit_per_host=%s)",
             id(session),
+            effective_keepalive_timeout,
             AIOHTTP_CONNECTOR_LIMIT,
             AIOHTTP_CONNECTOR_LIMIT_PER_HOST,
         )
@@ -1651,6 +1727,22 @@ async def initialize_shared_aiohttp_session() -> "ClientSession | None":
             "Failed to create shared aiohttp session: %s. Continuing without session reuse.", e
         )
         return None
+
+
+async def close_shared_aiohttp_sessions() -> None:
+    unique_sessions: Final[dict[int, ClientSession]] = {
+        id(session): session
+        for session in (*shared_aiohttp_sessions.values(), shared_aiohttp_session)
+        if session is not None
+    }
+    sessions_to_close: Final[tuple[ClientSession, ...]] = tuple(unique_sessions.values())
+    shared_aiohttp_sessions.clear()
+    for session in sessions_to_close:
+        try:
+            await session.close()
+            verbose_proxy_logger.info("SESSION REUSE: Closed shared aiohttp session (ID: %s)", id(session))
+        except Exception as e:
+            verbose_proxy_logger.error("Error closing shared aiohttp session: %s", e)
 
 
 _initialize_shared_aiohttp_session: Final = initialize_shared_aiohttp_session
@@ -1698,6 +1790,11 @@ async def _install_rust_spend_log_writer(resources: AsyncExitStack, database: da
         resources.push_async_callback(uninstall_rust_spend_log_writer, database.prisma)
 
 
+def _bind_lens_callback_loop(resources: AsyncExitStack, loop: asyncio.AbstractEventLoop) -> None:
+    app.state.lens_callback_loop = loop
+    resources.callback(delattr, app.state, "lens_callback_loop")
+
+
 def _forget_prisma_client() -> None:
     global prisma_client  # noqa: PLW0603  # routes still read this global until they move to DatabaseDep
     prisma_client = None  # rebind-ok: a closed client must not survive into the next lifespan entry
@@ -1710,15 +1807,16 @@ async def proxy_startup_event(app: FastAPI) -> AsyncGenerator[ProxyLifespanState
             yield state
 
 
-def register_prompt_cache_alerts(
+async def register_prompt_cache_alerts(
     settings: Mapping[str, object],
     prisma: PrismaClient | None,
     resources: AsyncExitStack,
 ) -> None:
-    """Off unless `general_settings.prompt_cache_alerts` is true and a database and a shared salt exist. The logger
+    """Needs a database, a shared salt and the experimental cost features flag. On when the saved switch is on, or
+    when nothing is saved and `general_settings.prompt_cache_alerts` is true. Each worker rereads the switch every minute, and the logger
     reads the shared Redis at each callback and leaves the callback lists when the lifespan ends.
     """
-    if settings.get("prompt_cache_alerts") is not True or prisma is None:
+    if prisma is None:
         return
     from litellm.proxy.common_utils.encrypt_decrypt_utils import get_salt_key
 
@@ -1726,11 +1824,30 @@ def register_prompt_cache_alerts(
     if not salt:
         return
     from litellm.integrations.prompt_cache_alerts.detector import prompt_cache_alert_logger
+    from litellm.integrations.prompt_cache_alerts.switch import PromptCacheAlertSwitch
     from litellm.repositories.alert_repository import AlertRepository
 
     logger: Final = prompt_cache_alert_logger(AlertRepository(prisma), lambda: redis_usage_cache, salt)
-    litellm.logging_callback_manager.add_litellm_callback(logger)
-    resources.callback(litellm.logging_callback_manager.remove_callback_from_all_lists, logger)
+    config: Final = ConfigRepository(prisma, use_writer=True)
+
+    async def enabled() -> bool:
+        if not prompt_cache_alerts_flag_enabled():
+            return False
+        saved: Final = await config.prompt_cache_alerts_enabled()
+        return settings.get("prompt_cache_alerts") is True if saved is None else saved
+
+    switch: Final = PromptCacheAlertSwitch(
+        enabled,
+        lambda: litellm.logging_callback_manager.add_litellm_callback(logger),
+        lambda: litellm.logging_callback_manager.remove_callback_from_all_lists(logger),
+    )
+    resources.callback(switch.release)
+    try:
+        await switch.sync()
+    except Exception as error:  # noqa: BLE001  # startup continues, and the watcher retries the read
+        verbose_proxy_logger.warning("prompt cache alert switch not read (%s)", type(error).__name__)
+    watcher: Final = asyncio.create_task(switch.watch())
+    resources.callback(watcher.cancel)
 
 
 @asynccontextmanager
@@ -1761,6 +1878,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     init_verbose_loggers()
 
     running_loop: Final = asyncio.get_running_loop()
+    _bind_lens_callback_loop(resources, running_loop)
     if isinstance(running_loop, asyncio.BaseEventLoop) and running_loop.get_debug():
         log_slow_gc_passes(threshold_seconds=running_loop.slow_callback_duration, log=verbose_proxy_logger.warning)
 
@@ -1802,7 +1920,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     ## CHECK MASTER KEY IN ENVIRONMENT ##
     master_key = get_secret_str("LITELLM_MASTER_KEY")
     ### LOAD CONFIG ###
-    worker_config: str | dict | None = get_secret("WORKER_CONFIG")
+    worker_config: str | dict | None = _worker_config_or_bucket_object_key()
     env_config_yaml: Final[str | None] = get_secret_str("CONFIG_FILE_PATH")
     verbose_proxy_logger.debug("worker_config: %s", _redact_worker_config_for_logging(worker_config))
     # check if it's a valid file path
@@ -1812,7 +1930,9 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                 llm_router,
                 llm_model_list,
                 general_settings,
-            ) = await proxy_config.load_config(router=llm_router, config_file_path=env_config_yaml)
+            ) = await proxy_config.load_config(
+                router=llm_router, config_file_path=env_config_yaml, attach_coordination_redis=False
+            )
     elif worker_config is not None:
         if (
             (
@@ -1827,17 +1947,26 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                 llm_router,
                 llm_model_list,
                 general_settings,
-            ) = await proxy_config.load_config(router=llm_router, config_file_path=worker_config)
+            ) = await proxy_config.load_config(
+                router=llm_router, config_file_path=worker_config, attach_coordination_redis=False
+            )
         elif isinstance(worker_config, dict):
-            await initialize_from_worker_config(worker_config)
+            await initialize_from_worker_config(worker_config, attach_coordination_redis=False)
         else:
             # if not, assume it's a json string
             decoded_worker_config: Final = as_str_mapping(_UNTYPED_VALUE.validate_python(json.loads(worker_config)))
             if decoded_worker_config is not None:
-                await initialize_from_worker_config(decoded_worker_config)
+                await initialize_from_worker_config(decoded_worker_config, attach_coordination_redis=False)
+
+    if LensController.is_lens_setup():
+        from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # MCP is loaded only when Lens is configured.
+            global_mcp_server_manager,
+        )
+
+        resources.enter_context(global_mcp_server_manager.lens_server())
 
     settings: Final = general_settings_view()
-    enforce_fips_mode(settings)
+    enforce_fips_mode()
     if configure_pool_budget_from_settings.get() and prisma_client is None:
         from litellm.proxy.db.rust_spend_log_writer import spend_log_writer_runs_in_rust
 
@@ -1881,15 +2010,20 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         )
 
     database: Final = existing_database or await _own_database(resources, prisma_client)
+    if get_secret_bool("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", False) is not True:
+        await database_runtime.refuse_unreachable(
+            database, raise_unless_tolerated=PrismaDBExceptionHandler.handle_db_exception
+        )
     await _install_rust_spend_log_writer(resources, database)
 
-    await migrate_if_requested(
-        environ=os.environ,
-        master_key=master_key,
-        connected_database=lambda: None if prisma_client is None else prisma_client.writer_db,
-        log=verbose_proxy_logger.warning,
-        raise_unless_tolerated=PrismaDBExceptionHandler.handle_db_exception,
-    )
+    for migrate_stored_values in (migrate_from_salt_key_if_requested, migrate_if_requested):
+        await migrate_stored_values(
+            environ=os.environ,
+            master_key=master_key,
+            connected_database=lambda: None if prisma_client is None else prisma_client.writer_db,
+            log=verbose_proxy_logger.warning,
+            raise_unless_tolerated=PrismaDBExceptionHandler.handle_db_exception,
+        )
 
     if prisma_client is not None:
         startup_prisma: Final = prisma_client
@@ -1943,14 +2077,23 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         )
 
     ## A coordination_redis block saved from the admin UI lives in the database,
-    ## which is only reachable once the prisma client exists. Apply it here, before
-    ## the coordination Redis is published to its consumers below.
+    ## which is only reachable once the prisma client exists. Config load above
+    ## resolved the file, cache, or REDIS_* Redis without attaching it, since a
+    ## consumer keeps the first Redis it is given. Attach exactly one here: the
+    ## saved block when there is one, else what config load resolved.
+    coordination_settings: Final = as_str_mapping(proxy_config.get_config_state().get("litellm_settings")) or {}
     db_coordination_redis_cache: Final = await ProxyStartupEvent.init_coordination_redis_from_db(
-        litellm_settings=proxy_config.get_config_state().get("litellm_settings") or {},
+        litellm_settings=coordination_settings,
         llm_router=llm_router,
     )
     if db_coordination_redis_cache is not None:
         _set_redis_usage_cache(db_coordination_redis_cache)
+    elif redis_usage_cache is not None:
+        _attach_coordination_redis(
+            redis_usage_cache,
+            litellm_settings=coordination_settings,
+            llm_router=llm_router,
+        )
 
     ## use_redis_transaction_buffer: fall back to a standalone Redis (REDIS_* env)
     ## when the proxy cache backend is not Redis ##
@@ -2049,7 +2192,15 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         fail_closed_rate_limit_enforcement=fail_closed_rate_limit_enforcement_enabled(general_settings),
         redis_usage_cache=redis_usage_cache,
     )
-    register_prompt_cache_alerts(general_settings_view(), prisma_client, resources)
+    await register_prompt_cache_alerts(general_settings_view(), prisma_client, resources)
+    from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_settings_on_latest_aliases
+
+    await warn_of_settings_on_latest_aliases(llm_router, attribute_or_none(prisma_client, "db"))
+
+    from litellm.proxy.common_utils.ldap_sync import ldap_sync_settings
+
+    if prisma_client is None and ldap_sync_settings(general_settings_view()) is not None:
+        raise ValueError("ldap_sync requires a database")
 
     ### START BATCH WRITING DB + CHECKING NEW MODELS###
     worker_heartbeat: Final = (
@@ -2072,6 +2223,28 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
 
         await install_background_interaction_settlement(
             prisma_client, router=lambda: llm_router, spend_logs_kept=lambda: disable_spend_logs is False
+        )
+        from litellm.cost.image.providers.fal_ai import fal_ai_queue_base
+        from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+            fal_ai_passthrough_poll_headers,
+            openai_passthrough_base_url,
+            openai_passthrough_poll_headers,
+        )
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import pass_through_endpoint_logging
+
+        await resources.enter_async_context(
+            database_runtime.background_task(
+                pass_through_endpoint_logging.sweep_background_response_polls_periodically(
+                    api_base=openai_passthrough_base_url(), poll_headers=openai_passthrough_poll_headers
+                )
+            )
+        )
+        await resources.enter_async_context(
+            database_runtime.background_task(
+                pass_through_endpoint_logging.sweep_fal_ai_jobs_periodically(
+                    api_base=fal_ai_queue_base(), poll_headers=fal_ai_passthrough_poll_headers
+                )
+            )
         )
 
     # Start background health checks AFTER models are loaded and index is built
@@ -2100,16 +2273,20 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     shared_aiohttp_session = (  # rebind-ok: pre-existing rebinding on a rename-only line
         await initialize_shared_aiohttp_session()
     )
+    if shared_aiohttp_session is not None:
+        shared_aiohttp_sessions[float(AIOHTTP_KEEPALIVE_TIMEOUT)] = shared_aiohttp_session
 
-    model_info_refresh_disabled: Final = (
-        "disable_model_info_refresh" in general_settings and general_settings["disable_model_info_refresh"] is True
-    )
+    model_info_refresh_disabled: Final = ProxyStartupEvent.model_info_refresh_disabled()
     model_info_scheduler: Final = (
-        None if model_info_refresh_disabled else scheduler if scheduler is not None else AsyncIOScheduler()
+        None
+        if model_info_refresh_disabled
+        else scheduler
+        if scheduler is not None
+        else AsyncIOScheduler(timezone=timezone.utc)
     )
     if model_info_scheduler is not None:
         model_info_scheduler.add_job(
-            ProxyStartupEvent.refresh_model_info,
+            traced_background_job("model_info_refresh", ProxyStartupEvent.refresh_model_info),
             "interval",
             seconds=MODEL_INFO_REFRESH_SECONDS,
             id="refresh_model_info",
@@ -2124,7 +2301,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         dict[str, object] | None,
         TypeAdapter(dict[str, object] | None).validate_python(general_settings.get("tracing")),
     )
-    tracing_enabled: Final = is_lens_tracing_enabled(tracing_settings)
+    tracing_enabled: Final = LensController.is_lens_setup(tracing_settings)
     async with manage_tracing(
         enabled=tracing_enabled,
         settings=tracing_settings,
@@ -2177,13 +2354,10 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                     GracefulShutdownManager.start_shutdown()
                     await GracefulShutdownManager.wait_for_drain()
         finally:
-            # Shutdown event - close shared aiohttp session
-            if shared_aiohttp_session is not None:
-                try:
-                    await shared_aiohttp_session.close()
-                    verbose_proxy_logger.info("SESSION REUSE: Closed shared aiohttp session")
-                except Exception as e:
-                    verbose_proxy_logger.error("Error closing shared aiohttp session: %s", e)
+            await bill_detached_stream_drains_on_shutdown(
+                max(DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS, GracefulShutdownManager.remaining(5.0))
+            )
+            await close_shared_aiohttp_sessions()
 
             await _drain_spend_event_producer_on_shutdown()
             if telemetry_start is not None:
@@ -2213,6 +2387,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
 
             if prometheus_multiproc_dir:
                 mark_worker_exit(os.getpid())
+                remove_created_directories()
 
 
 def _generate_stable_operation_id(route: "APIRoute") -> str:
@@ -2305,9 +2480,11 @@ def ensure_unique_openapi_operation_ids(
     return openapi_schema
 
 
+docs_url: Final = get_docs_url()
 app = FastAPI(
-    docs_url=get_docs_url(),
-    redoc_url=get_redoc_url(),
+    # FastAPI registers its Swagger handler during construction, before Scalar can claim the docs URL.
+    docs_url=None,
+    redoc_url=None,
     openapi_url=get_openapi_url(),
     title=title,
     description=_description,
@@ -2317,6 +2494,8 @@ app = FastAPI(
     generate_unique_id_function=_generate_stable_operation_id,
     strict_content_type=False,
 )
+
+mount_api_references(app, docs_url, get_swagger_url(), lazy_features=True)
 
 ## V2 OTEL: instrument the FastAPI app for server spans (gated by
 ## LITELLM_OTEL_V2). This MUST run at app-creation time — once the lifespan runs,
@@ -2330,7 +2509,14 @@ from litellm.integrations.otel.mount import (
     trace_response_headers,
 )
 
-instrument_fastapi_app(app)
+
+def _max_request_body_bytes(scope: Scope) -> int | None:
+    return max_request_size_bytes(
+        scope, configured_max_request_size_mb() if premium_user is True else None, _ROUTE_MAX_REQUEST_SIZE_MB
+    )
+
+
+instrument_fastapi_app(app, max_request_body_bytes=_max_request_body_bytes)
 
 vertex_live_passthrough_vertex_base: Final = VertexBase()
 
@@ -2511,14 +2697,17 @@ class UserAPIKeyCacheTTLEnum(enum.Enum):
 async def openai_exception_handler(request: Request, exc: ProxyException):
     # NOTE: DO NOT MODIFY THIS, its crucial to map to Openai exceptions
     log_model_access_denial(exc)
-    headers: Final = exc.headers
+    headers: Final = sendable_headers(exc.headers)
     if uses_anthropic_error_envelope(request):
         return anthropic_error_json_response(exc, request)
+    raised_status: Final = http_response_status(exc.code)
+    status_code: Final = raised_status or status.HTTP_500_INTERNAL_SERVER_ERROR
     error_dict: Final = with_call_id(
-        JSON_OBJECT.validate_python(exc.to_dict()),
+        JSON_OBJECT.validate_python(
+            exc.to_dict() if raised_status is not None else {**exc.to_dict(), "code": str(status_code)}
+        ),
         error_body_call_id(general_settings_view(), headers.get(LITELLM_CALL_ID_HEADER)),
     )
-    status_code: Final = int(exc.code) if exc.code else status.HTTP_500_INTERNAL_SERVER_ERROR
     _close_dangling_otel_server_span(request, status_code, exc=exc)
     otlp_response: Final = tracing_endpoints.otlp_error_response(request, status_code, headers)
     if otlp_response is not None:
@@ -2537,30 +2726,35 @@ async def aws_error_type_exception_handler(request: Request, exc: AwsErrorTypePr
     return JSONResponse(
         status_code=response.status_code,
         content={"message": exc.error.message, **JSON_OBJECT.validate_json(bytes(response.body))},
-        headers={**exc.error.headers, AWS_ERROR_TYPE_HEADER: exc.aws_error_type},
+        headers=under_caller_headers(sendable_headers(exc.error.headers), {AWS_ERROR_TYPE_HEADER: exc.aws_error_type}),
     )
 
 
 @app.exception_handler(StarletteHTTPException)
 async def otlp_http_exception_handler(connection: Request | WebSocket, exc: StarletteHTTPException) -> Response | None:
+    headers: Final = (
+        sendable_headers(exc.headers or {})
+        if isinstance(exc, ProxyHeadersHTTPException)
+        else relayable_headers(exc.headers or {})
+    )
     if isinstance(connection, WebSocket):
-        return await _websocket_http_exception_response(connection, exc)
-    response: Final = tracing_endpoints.otlp_error_response(connection, exc.status_code, exc.headers)
+        return await _websocket_http_exception_response(connection, exc, headers)
+    response: Final = tracing_endpoints.otlp_error_response(connection, exc.status_code, headers)
     if response is not None:
         _close_dangling_otel_server_span(connection, exc.status_code, exc=exc)
         return response
     if uses_anthropic_error_envelope(connection):
-        return anthropic_error_json_response(
-            proxy_exception_from_http_exception(exc, dict(exc.headers or {})), connection
-        )
-    return await http_exception_handler(connection, exc)
+        return anthropic_error_json_response(proxy_exception_from_http_exception(exc, headers), connection)
+    return await http_exception_handler(connection, StarletteHTTPException(exc.status_code, exc.detail, headers))
 
 
-async def _websocket_http_exception_response(websocket: WebSocket, exc: StarletteHTTPException) -> Response | None:
+async def _websocket_http_exception_response(
+    websocket: WebSocket, exc: StarletteHTTPException, headers: Mapping[str, str]
+) -> Response | None:
     state: Final = websocket.application_state
     match state:
         case WebSocketState.CONNECTING:
-            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=headers)
         case WebSocketState.CONNECTED:
             await websocket.close(code=_websocket_close_code(exc.status_code))
             return None
@@ -2637,6 +2831,11 @@ class _ConfigParamRow(Protocol):
 class _ConfigParamValueRow(Protocol):
     @property
     def param_value(self) -> object: ...
+
+
+class _LitellmSettingsConfigRow(Protocol):
+    @property
+    def param_value(self) -> str | _SemanticToolFilterLitellmSettings | None: ...
 
 
 class _ConfigOverridesRow(Protocol):
@@ -2753,7 +2952,7 @@ async def otel_unhandled_exception_handler(request: Request, exc: Exception):
 
 
 async def _unhandled_exception_response(request: Request, exc: Exception) -> Response:
-    if PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(exc):
+    if PrismaDBExceptionHandler.is_database_outage_in_chain(exc):
         verbose_proxy_logger.warning("Database unavailable during request: %s", type(exc).__name__)
         return await openai_exception_handler(
             request=request, exc=PrismaDBExceptionHandler.service_unavailable_proxy_exception(exc)
@@ -2830,306 +3029,7 @@ def _get_cors_config(
 origins, allow_cors_credentials = _get_cors_config()
 
 
-# get current directory
-try:
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    packaged_ui_path: Final = os.path.join(current_dir, "_experimental", "out")
-    ui_path = packaged_ui_path
-    litellm_asset_prefix: Final = "/litellm-asset-prefix"
-
-    def _dir_has_content(path: str) -> bool:
-        try:
-            return os.path.isdir(path) and any(os.scandir(path))
-        except FileNotFoundError:
-            return False
-
-    def _validate_ui_directory(ui_path: str) -> bool:
-        """
-        Verify UI directory has minimum required structure.
-
-        Checks for:
-        - Directory exists
-        - Has index.html (main entry point)
-        - Has _next directory (Next.js assets)
-
-        Returns True if UI directory appears valid and servable.
-        """
-        if not os.path.isdir(ui_path):
-            return False
-
-        # Must have main index.html
-        if not os.path.exists(os.path.join(ui_path, "index.html")):
-            return False
-
-        # Must have _next directory with Next.js assets
-        next_dir: Final = os.path.join(ui_path, "_next")
-        if not os.path.isdir(next_dir):
-            return False
-
-        return True
-
-    def _is_ui_pre_restructured(ui_dir: str) -> bool:
-        """
-        Detect if UI directory is already pre-restructured and ready to serve.
-
-        Returns True if:
-        1. Marker file .litellm_ui_ready exists (created by Dockerfile), OR
-        2. Restructuring pattern detected (subdirectories with index.html inside)
-
-        This allows skipping copy/restructure operations on read-only filesystems.
-        """
-        if not os.path.isdir(ui_dir):
-            return False
-
-        # Primary signal: marker file created by Dockerfile
-        marker_file: Final = os.path.join(ui_dir, ".litellm_ui_ready")
-        if os.path.exists(marker_file):
-            verbose_proxy_logger.debug("Found UI ready marker: %s", marker_file)
-            return True
-
-        # Fallback signal: Detect restructuring pattern
-        # After restructuring, routes exist as directories with index.html inside
-        # (e.g., login/index.html instead of login.html)
-        # Check for main index.html first (basic UI structure requirement)
-        if not os.path.exists(os.path.join(ui_dir, "index.html")):
-            return False
-
-        # Look for ANY subdirectory with index.html (proves restructuring happened)
-        # Ignore directories starting with _ (Next.js internals like _next)
-        try:
-            for entry in os.scandir(ui_dir):
-                if entry.is_dir() and not entry.name.startswith("_"):
-                    index_path = os.path.join(entry.path, "index.html")
-                    if os.path.exists(index_path):
-                        # Found at least one restructured route - this proves the pattern
-                        verbose_proxy_logger.debug(
-                            "Detected restructured UI via pattern: found %s/index.html", entry.name
-                        )
-                        return True
-        except (PermissionError, OSError) as e:
-            verbose_proxy_logger.debug("Could not scan %s for restructuring detection: %s", ui_dir, e)
-            return False
-
-        # No restructured routes found
-        return False
-
-    def _try_populate_ui_directory(source_path: str, target_path: str) -> tuple[bool, str]:
-        """
-        Attempt to populate target UI directory from source.
-
-        Returns: (success: bool, error_message: str)
-        """
-        try:
-            os.makedirs(target_path, exist_ok=True)
-            if not _dir_has_content(target_path) and _dir_has_content(source_path):
-                shutil.copytree(
-                    source_path,
-                    target_path,
-                    dirs_exist_ok=True,
-                )
-                verbose_proxy_logger.info("Successfully populated UI at %s", target_path)
-                return True, ""
-            else:
-                return False, "Source or target directory state invalid"
-        except (PermissionError, OSError) as e:
-            return False, str(e)
-
-    # Use a writable runtime UI directory whenever possible.
-    # This prevents mutating the packaged UI directory (e.g. site-packages or the repo checkout)
-    # and ensures extensionless routes like /ui/login work via <route>/index.html.
-    is_non_root: Final = os.getenv("LITELLM_NON_ROOT", "").lower() == "true"
-
-    # Determine runtime UI path
-    # Priority: LITELLM_UI_PATH env var > default path based on is_non_root
-    if is_non_root:
-        default_runtime_ui_path = "/var/lib/litellm/ui"
-    else:
-        default_runtime_ui_path = packaged_ui_path
-
-    runtime_ui_path: Final = os.getenv("LITELLM_UI_PATH", default_runtime_ui_path)
-
-    # Validate packaged UI before proceeding
-    if not _validate_ui_directory(packaged_ui_path):
-        verbose_proxy_logger.error(
-            "Packaged UI at %s is invalid or incomplete. UI may not function correctly.", packaged_ui_path
-        )
-
-    # Decision tree for UI path selection:
-    # 1. If runtime path == packaged path: use packaged UI directly
-    # 2. If runtime UI exists and is pre-restructured: use it
-    # 3. If runtime UI exists but not restructured: use it (will restructure later)
-    # 4. If runtime UI missing: try to populate from packaged UI
-    #    4a. If population succeeds: use runtime UI
-    #    4b. If population fails: fall back to packaged UI
-
-    should_use_runtime_path: Final = runtime_ui_path != packaged_ui_path
-
-    if should_use_runtime_path:
-        is_pre_restructured = _is_ui_pre_restructured(runtime_ui_path)
-        has_content: Final = _dir_has_content(runtime_ui_path)
-
-        # Case 2: Runtime UI exists and is ready
-        if has_content and is_pre_restructured:
-            verbose_proxy_logger.info("Using pre-restructured UI at %s", runtime_ui_path)
-            ui_path = runtime_ui_path
-
-        # Case 3: Runtime UI exists but needs restructuring
-        elif has_content and not is_pre_restructured:
-            verbose_proxy_logger.warning(
-                "UI at %s has content but is not properly restructured. Will attempt to restructure in place.",
-                runtime_ui_path,
-            )
-            ui_path = runtime_ui_path
-
-        # Case 4: Runtime UI missing - try to populate
-        else:
-            verbose_proxy_logger.info("UI not found at %s. Attempting to populate from packaged UI.", runtime_ui_path)
-
-            success, error = _try_populate_ui_directory(packaged_ui_path, runtime_ui_path)
-
-            if success:
-                # Case 4a: Population succeeded
-                ui_path = runtime_ui_path
-            else:
-                # Case 4b: Population failed - fall back to packaged UI
-                verbose_proxy_logger.warning(
-                    "Failed to populate UI at %s: %s. Falling back to packaged UI at %s. For read-only deployments, pre-build UI in Dockerfile or set LITELLM_UI_PATH to a writable emptyDir volume.",
-                    runtime_ui_path,
-                    error,
-                    packaged_ui_path,
-                )
-                ui_path = packaged_ui_path
-    else:
-        # Case 1: Using packaged UI directly (local development)
-        verbose_proxy_logger.info("Using packaged UI directory: %s", packaged_ui_path)
-        ui_path = packaged_ui_path
-
-    # Validate final UI path
-    if not _validate_ui_directory(ui_path):
-        verbose_proxy_logger.error("Selected UI path %s is invalid or incomplete. UI may not work correctly.", ui_path)
-
-    # Only modify files if a custom server root path is set AND filesystem is writable
-    if server_root_path and server_root_path != "/":
-        # Check if UI path is writable
-        is_writable = os.access(ui_path, os.W_OK)
-
-        if not is_writable:
-            verbose_proxy_logger.warning(
-                "Cannot apply server_root_path replacements to UI at %s: path is not writable. Ensure server_root_path is '/' or pre-process UI files in Dockerfile with custom server_root_path.",
-                ui_path,
-            )
-        else:
-            # Iterate through files in the UI directory
-            for root, dirs, files in os.walk(ui_path):
-                for filename in files:
-                    file_path = os.path.join(root, filename)
-                    # Skip binary files and files that don't need path replacement
-                    if filename.endswith(
-                        (
-                            ".png",
-                            ".jpg",
-                            ".jpeg",
-                            ".gif",
-                            ".ico",
-                            ".woff",
-                            ".woff2",
-                            ".ttf",
-                            ".eot",
-                        )
-                    ):
-                        continue
-                    try:
-                        with open(file_path, "r", encoding="utf-8") as f:
-                            content = f.read()
-
-                        # Replace the asset prefix with the server root path
-                        modified_content = content.replace(
-                            f"{litellm_asset_prefix}",
-                            f"{server_root_path}",
-                        )
-
-                        # Replace the /.well-known/litellm-ui-config with the server root path
-                        modified_content = modified_content.replace(
-                            "/litellm/.well-known/litellm-ui-config",
-                            f"{server_root_path}/.well-known/litellm-ui-config",
-                        )
-
-                        with open(file_path, "w", encoding="utf-8") as f:
-                            f.write(modified_content)
-                    except (UnicodeDecodeError, PermissionError, OSError):
-                        # Skip binary files or files we can't write to
-                        continue
-
-    # # Mount the _next directory at the root level
-    app.mount(
-        "/_next",
-        StaticFiles(directory=os.path.join(ui_path, "_next")),
-        name="next_static",
-    )
-    app.mount(
-        f"{litellm_asset_prefix}/_next",
-        StaticFiles(directory=os.path.join(ui_path, "_next")),
-        name="next_static",
-    )
-    # print(f"mounted _next at {server_root_path}/ui/_next")
-
-    app.mount("/ui", StaticFiles(directory=ui_path, html=True), name="ui")
-
-    def _restructure_ui_html_files(ui_root: str) -> None:
-        """Ensure each exported HTML route is available as <route>/index.html."""
-
-        for current_root, _, files in os.walk(ui_root):
-            rel_root = os.path.relpath(current_root, ui_root)
-            first_segment = "" if rel_root == "." else rel_root.split(os.sep)[0]
-
-            # Ignore Next.js asset directories
-            if first_segment in {"_next", "litellm-asset-prefix"}:
-                continue
-
-            for filename in files:
-                if not filename.endswith(".html") or filename == "index.html":
-                    continue
-
-                file_path = os.path.join(current_root, filename)
-                target_dir = os.path.splitext(file_path)[0]
-                target_path = os.path.join(target_dir, "index.html")
-
-                os.makedirs(target_dir, exist_ok=True)
-                try:
-                    os.replace(file_path, target_path)
-                except FileNotFoundError:
-                    # Another process may have already moved this file.
-                    continue
-
-    # Handle HTML file restructuring
-    # Only restructure if:
-    # 1. UI is not already pre-restructured
-    # 2. Filesystem is writable
-    try:
-        is_pre_restructured = _is_ui_pre_restructured(ui_path)
-        is_writable = os.access(ui_path, os.W_OK)
-
-        if is_pre_restructured:
-            verbose_proxy_logger.info("Skipping UI restructuring: %s is already pre-restructured", ui_path)
-        elif not is_writable:
-            verbose_proxy_logger.warning(
-                "Cannot restructure UI at %s: path is not writable. UI may not work correctly for extensionless routes. Pre-build and restructure UI in Dockerfile for read-only deployments.",
-                ui_path,
-            )
-        else:
-            _restructure_ui_html_files(ui_path)
-            verbose_proxy_logger.info("Restructured UI directory: %s", ui_path)
-    except PermissionError as e:
-        verbose_proxy_logger.exception("Permission error while restructuring UI directory %s: %s", ui_path, e)
-    except Exception as e:
-        verbose_proxy_logger.exception("Error while restructuring UI directory %s: %s", ui_path, e)
-
-except Exception:
-    pass
-current_dir = os.path.dirname(os.path.abspath(__file__))
-# ui_path = os.path.join(current_dir, "_experimental", "out")
-# # Mount this test directory instead
-# app.mount("/ui", StaticFiles(directory=ui_path, html=True), name="ui")
+ui_path: Final = mount_admin_ui(app)
 
 
 def configured_max_request_size_mb() -> int | float | None:
@@ -3140,8 +3040,10 @@ _ROUTE_MAX_REQUEST_SIZE_MB: Final[Mapping[tuple[str, str], float]] = MappingProx
     {
         ("POST", "/claude-code/plugins/upload"): 11,
         ("POST", "/skill-hub/skills/upload"): 11,
+        ("POST", "/skill-hub/skills/scan"): 11,
         ("PUT", "/skill-hub/skills/{name}/upload"): 11,
         ("PUT", "/skill-hub/submissions/{submission_id}/upload"): 11,
+        ("POST", "/antigravity/code-assist/v1internal:{method}"): 16,
     }
 )
 
@@ -3211,109 +3113,23 @@ app.add_middleware(RedisRequestBatchMiddleware)
 app.add_middleware(InFlightRequestsMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(GZipBufferedResponseMiddleware)
+app.add_middleware(RelativeSlashRedirectMiddleware)
 
 
-def mount_swagger_ui():
-    swagger_directory: Final = os.path.join(current_dir, "swagger")
-    swagger_path = "/" if server_root_path is None else server_root_path
-    if not swagger_path.endswith("/"):
-        swagger_path = swagger_path + "/"
-    custom_root_path_swagger_path: Final = swagger_path + "swagger"
-
-    app.mount("/swagger", StaticFiles(directory=swagger_directory), name="swagger")
-
-    # On dropdown expand: one-time fetch to the prefix (triggers lazy load),
-    # then spec re-download so real routes replace the stub. Raw JS (no
-    # <script> tag) since it's injected inside the existing inline script.
-    from fastapi.responses import HTMLResponse
-
-    from litellm.proxy._lazy_features import lazy_tag_to_prefix
-
-    _lazy_plugin_js: Final = (
-        "const TAG_TO_PREFIX = " + json.dumps(lazy_tag_to_prefix()) + ";"
-        "const warmedTags = new Set();"
-        "const LAZY_TAGS = new Set(Object.keys(TAG_TO_PREFIX));"
-        "const hideStubRows = () => {"
-        "document.querySelectorAll('.opblock').forEach(op => {"
-        "const d = op.querySelector('.opblock-summary-description');"
-        "if (d && LAZY_TAGS.has(d.textContent.trim())) op.style.display = 'none';"
-        "});};"
-        "const annotateLazyHeaders = () => {"
-        "document.querySelectorAll('.opblock-tag').forEach(tagEl => {"
-        "const m = (tagEl.id || '').match(/^operations-tag-(.+)$/);"
-        "if (!m || !LAZY_TAGS.has(m[1])) return;"
-        "const existing = tagEl.querySelector('.lazy-load-hint');"
-        "if (warmedTags.has(m[1])) { if (existing) existing.remove(); return; }"
-        "if (existing) return;"
-        "const hint = document.createElement('small');"
-        "hint.className = 'lazy-load-hint';"
-        "hint.textContent = ' (expand to load routes)';"
-        "hint.style.opacity = '0.6';"
-        "hint.style.marginLeft = '6px';"
-        "const target = tagEl.querySelector('a span') || tagEl.querySelector('span') || tagEl;"
-        "target.appendChild(hint);"
-        "});};"
-        "setInterval(() => { hideStubRows(); annotateLazyHeaders(); }, 200);"
-        "const LazyLoadPlugin = () => ({"
-        "afterLoad:function(system){setTimeout(()=>{"
-        "for(const tag of LAZY_TAGS)system.layoutActions.show(['operations-tag',tag],false);"
-        "},200);},"
-        "statePlugins:{layout:{wrapActions:{show:(ori,sys)=>(...args)=>{"
-        "const thing=args[0];const shown=args[1];let tag=null;"
-        "if(Array.isArray(thing)){for(const t of thing)if(TAG_TO_PREFIX[t])tag=t;}"
-        "if(shown!==false&&tag&&!warmedTags.has(tag)){warmedTags.add(tag);"
-        "fetch('/lazy/warm/'+tag,{method:'POST',credentials:'include'}).then(r=>r.json()).then(d=>{"
-        "if(!d.paths||Object.keys(d.paths).length===0)return;"
-        "const cur=sys.specSelectors.specJson().toJS();"
-        "const merged={};let inserted=false;"
-        "for(const k in (cur.paths||{})){"
-        "if(k===d.stub_path){for(const nk in d.paths)merged[nk]=d.paths[nk];inserted=true;}"
-        "else{merged[k]=cur.paths[k];}}"
-        "if(!inserted)Object.assign(merged,d.paths);"
-        "cur.paths=merged;"
-        "cur.components=cur.components||{};"
-        "cur.components.schemas=Object.assign(cur.components.schemas||{},(d.components||{}).schemas||{});"
-        "sys.specActions.updateSpec(JSON.stringify(cur));"
-        "}).catch(()=>{});}"
-        "return ori(...args);}}}}});"
-    )
-
-    def swagger_monkey_patch(*args, **kwargs):
-        response: Final = get_swagger_ui_html(
-            *args,
-            **kwargs,
-            swagger_js_url=f"{custom_root_path_swagger_path}/swagger-ui-bundle.js",
-            swagger_css_url=f"{custom_root_path_swagger_path}/swagger-ui.css",
-            swagger_favicon_url=f"{custom_root_path_swagger_path}/favicon.png",
-        )
-        body = response.body.decode("utf-8")
-        body = body.replace(
-            "const ui = SwaggerUIBundle({",
-            _lazy_plugin_js + 'const ui = SwaggerUIBundle({plugins:[LazyLoadPlugin],tagsSorter:"alpha",',
-            1,
-        )
-        return HTMLResponse(content=body)
-
-    applications.get_swagger_ui_html = swagger_monkey_patch
-
-
-mount_swagger_ui()
-
-docs_url: Final = get_docs_url()
 root_redirect_url: Final[str | None] = os.getenv("ROOT_REDIRECT_URL")
 if docs_url != "/" and root_redirect_url is not None:
 
-    @app.get("/", include_in_schema=False)
+    @app.get("/", include_in_schema=False, openapi_extra=route_category(RouteCategory.PUBLIC))
     async def root_redirect():
         return RedirectResponse(url=root_redirect_url)
 
 
-user_api_base = None
+user_api_base: str | None = None
 user_model = None
 user_debug = False
-user_max_tokens = None
-user_request_timeout = None
-user_temperature = None
+user_max_tokens: int | None = None
+user_request_timeout: float | None = None
+user_temperature: float | None = None
 user_config: Final = None
 user_headers = None
 user_config_file_path: str | None = None
@@ -3352,6 +3168,7 @@ master_key: str | None = None
 otel_logging = False
 prisma_client: PrismaClient | None = None
 shared_aiohttp_session: Optional["ClientSession"] = None  # Global shared session for connection reuse
+shared_aiohttp_sessions: Final[dict[float, "ClientSession"]] = {}  # mutable-ok: per-timeout shared aiohttp session pool
 user_api_key_cache: UserApiKeyCache = UserApiKeyCache(
     default_in_memory_ttl=UserAPIKeyCacheTTLEnum.in_memory_cache_ttl.value
 )
@@ -3478,18 +3295,18 @@ proxy_logging_obj: ProxyLogging = ProxyLogging(
 def _gateway_request_redis_buffer() -> GatewayRequestRedisBuffer | None:
     """Shares the spend writer's transaction-buffer Redis and pod lock when use_redis_transaction_buffer is on."""
     writer: Final = proxy_logging_obj.db_spend_update_writer
-    redis_cache: Final = writer.redis_update_buffer.redis_cache
-    if redis_cache is None or not writer.redis_update_buffer.should_commit_spend_updates_to_redis():
+    buffer: Final = writer.redis_update_buffer.buffer
+    if buffer is None or not writer.redis_update_buffer.should_commit_spend_updates_to_redis():
         return None
-    return GatewayRequestRedisBuffer(redis_cache=redis_cache, pod_lock_manager=writer.pod_lock_manager)
+    return GatewayRequestRedisBuffer(buffer=buffer, pod_lock_manager=writer.pod_lock_manager)
 
 
 def _request_error_redis_buffer() -> RequestErrorRedisBuffer | None:
     writer: Final = proxy_logging_obj.db_spend_update_writer
-    redis_cache: Final = writer.redis_update_buffer.redis_cache
-    if redis_cache is None or not writer.redis_update_buffer.should_commit_spend_updates_to_redis():
+    buffer: Final = writer.redis_update_buffer.buffer
+    if buffer is None or not writer.redis_update_buffer.should_commit_spend_updates_to_redis():
         return None
-    return RequestErrorRedisBuffer(redis_cache=redis_cache, pod_lock_manager=writer.pod_lock_manager)
+    return RequestErrorRedisBuffer(buffer=buffer, pod_lock_manager=writer.pod_lock_manager)
 
 
 ### REDIS QUEUE ###
@@ -3590,6 +3407,7 @@ def cost_tracking():
     if prisma_client is not None:
         from litellm.integrations.shadow_eval_logger import ShadowEvalLogger
 
+        litellm.logging_callback_manager.add_litellm_async_failure_callback(HealthProbeFailureBiller())
         if _register_rust_spend_loggers():
             litellm.logging_callback_manager.add_litellm_callback(ShadowEvalLogger())
             return
@@ -3717,7 +3535,7 @@ async def get_current_spend(
             if authoritative > current:
                 await _repair_stale_spend_counter(counter_key=counter_key, db_spend=authoritative)
                 return authoritative
-        elif fallback_spend > current:
+        elif fallback_spend > current and (verified or not _fail_closed_budget_enforcement()):
             # nothing to read (tag counters, an end user without a row or a DB client, a
             # failed read); fallback_spend is the authoritative recorded value loaded in auth.
             return fallback_spend
@@ -4094,7 +3912,11 @@ async def _accounting_scope_windows(
 ) -> tuple[Mapping[str, object], ...]:
     from litellm.proxy.spend_tracking.budget_reservation import fixed_budget_window
 
-    cached: Final[object] = _UNTYPED_VALUE.validate_python(await user_api_key_cache.async_get_cache(key=cache_key))
+    cached: Final[object] = (
+        await user_api_key_cache.get_team_fields(cache_key, ("budget_limits",))
+        if entity_type == Litellm_EntityType.TEAM
+        else _UNTYPED_VALUE.validate_python(await user_api_key_cache.async_get_cache(key=cache_key))
+    )
     limits: Final = (
         await _stored_budget_limits(entity_type, entity_id) if cached is None else _cached_budget_limits(cached)
     )
@@ -4161,7 +3983,7 @@ async def ensure_spend_counter_initialized(
             # DB unavailable - fall back to in-process cache (may be stale).
             base_spend: Final = await _get_source_cache_base_spend(source_cache_key=source_cache_key)
             if base_spend > 0:
-                await increment_spend_counter_cache(counter_key=counter_key, increment=base_spend)
+                await _seed_spend_counter_cache(counter_key=counter_key, spend=base_spend)
 
 
 _ensure_spend_counter_initialized: Final = ensure_spend_counter_initialized
@@ -4264,6 +4086,24 @@ async def increment_spend_counter_cache(counter_key: str, increment: float) -> f
 
 
 _increment_spend_counter_cache: Final = increment_spend_counter_cache
+
+
+@with_service_target(SPEND_COUNTERS_TARGET)
+async def _seed_spend_counter_cache(counter_key: str, spend: float) -> None:
+    try:
+        _ = await spend_counter_store.set_max(counter_key, spend)
+    except Exception as error:
+        if is_rejected(error):
+            # set_max is a Lua script; a Redis that refuses scripts still takes the plain increment.
+            await increment_spend_counter_cache(counter_key=counter_key, increment=spend)
+            return
+        # The script may have applied, so the counter is dropped everywhere, as a failed increment drops it.
+        await invalidate_spend_counter(counter_key)
+        raise
+    # The charge that follows is an INCRBYFLOAT, so the seed still ends with one: a counter that command cannot
+    # reach (a Redis Cluster slot mid-migration) fails here and is dropped on its own, as it was when the seed was
+    # that increment.
+    _ = await increment_spend_counter_cache(counter_key=counter_key, increment=0.0)
 
 
 @with_service_target(SPEND_COUNTERS_TARGET)
@@ -4372,21 +4212,6 @@ _CachedSpendObjectT = TypeVar(
 )
 
 
-def _add_spend_to_locally_cached_object(
-    cache: UserApiKeyCache, key: AuthObject, model_type: type[_CachedSpendObjectT], response_cost: float
-) -> None:
-    current: Final = cache.get_cache(key=key, local_only=True, model_type=model_type)
-    if current is None:
-        return
-    cache.set_cache(
-        key=key,
-        value=current.model_copy(update={"spend": (current.spend or 0.0) + response_cost}),
-        local_only=True,
-        model_type=model_type,
-        ttl=get_management_object_ttl(cache),
-    )
-
-
 async def _add_spend_to_shared_global_proxy_spend(cache: UserApiKeyCache, response_cost: float) -> float | None:
     try:
         return await cache.increment_if_present(AuthObject.global_proxy_spend(), response_cost)
@@ -4492,7 +4317,7 @@ async def update_cache(
 
     def _add_spend(key: AuthObject, model_type: type[_CachedSpendObjectT], cost: float) -> None:
         try:
-            _add_spend_to_locally_cached_object(target, key, model_type, cost)
+            target.add_local_spend(key, cost)
         except Exception as e:
             verbose_proxy_logger.warning(
                 "Spend tracking - failed to update %s spend in cache. "
@@ -4665,10 +4490,11 @@ def _schedule_background_health_check_db_save(
         start_time,
         checked_by=checked_by,
     )
-    asyncio.create_task(_window_gated_health_check_db_save(save, pod_lock_manager, lock_ttl))
+    save_job: Final = traced_background_job("health_check_db_save", _window_gated_health_check_db_save)
+    asyncio.create_task(save_job(save, pod_lock_manager, lock_ttl))
 
 
-def _get_endpoint_exception_status(endpoint: dict, exceptions: dict) -> int:
+def _get_endpoint_exception_status(endpoint: dict, exceptions: dict[str, object]) -> int:
     """Return the HTTP status code for an unhealthy endpoint.
 
     Prefers the live exception object in `exceptions` (direct health check path).
@@ -4855,23 +4681,26 @@ async def _run_background_health_check():
         cycle_id = f"bg-{background_health_check_cycle_seq}"
         cycle_start_time = time.monotonic()
 
-        # make 1 deep copy of llm_model_list on every health check iteration
-        _llm_model_list = copy.deepcopy(llm_model_list) or []
-        model_count_total = len(_llm_model_list)
-
-        # filter out models that have disabled background health checks
-        _llm_model_list = [
-            m for m in _llm_model_list if not m.get("model_info", {}).get("disable_background_health_check", False)
-        ]
+        deployments = as_object_list(copy.deepcopy(llm_model_list)) or ()
+        model_count_total = len(deployments)
+        probe_candidates = tuple(
+            deployment for entry in deployments if (deployment := as_str_mapping(entry)) is not None
+        )
         scoped_model_groups = (
             llm_router.settings().background_health_check_model_groups if llm_router is not None else None
         )
         wildcard_children, wildcard_child_ids = _public_wildcard_children(
             litellm.public_model_groups, llm_router, prisma_client is not None, scoped_model_groups
         )
+        skip_blocked = str(general_settings_view().get("health_check_skip_blocked_background_models")).lower() == "true"
+        scoped_deployments = filter_deployments_to_model_groups(probe_candidates, scoped_model_groups)
         _llm_model_list = [
-            *filter_deployments_to_model_groups(_llm_model_list, scoped_model_groups),
-            *wildcard_children,
+            deployment
+            for deployment in (*scoped_deployments, *wildcard_children)
+            if not (info := as_str_mapping(deployment.get("model_info")) or {}).get(
+                "disable_background_health_check", False
+            )
+            and (not skip_blocked or info.get("blocked") is not True)
         ]
         if scoped_model_groups is not None and not _llm_model_list:
             verbose_proxy_logger.warning(
@@ -5191,10 +5020,129 @@ def _set_redis_usage_cache(coordination_redis_cache: RedisCache | None) -> None:
 
 def _resolve_coordination_redis_env_refs(raw_params: Mapping[str, object]) -> dict[str, object]:
     """Resolve `os.environ/VAR` references in a coordination_redis block."""
+    return dict(
+        litellm._redis.resolve_secret_references(
+            raw_params,
+            kept_references=_kept_references(
+                raw_params.get("password_refresh"), litellm._redis.refreshed_reference_keys(raw_params)
+            ),
+        )
+    )
+
+
+_CACHE_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_REDIS_BLOCK_OF_SECTION: Final = MappingProxyType(
+    {"litellm_settings": "cache_params", "general_settings": "coordination_redis"}
+)
+
+
+def _str_keyed(value: object) -> Mapping[str, object] | None:
+    if not isinstance(value, Mapping):
+        return None
+    try:
+        return _CACHE_PARAMS.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _kept_references(setting: object, references: frozenset[str]) -> frozenset[str]:
+    return references if litellm._redis.password_refresh_enabled(setting) else frozenset()
+
+
+def _kept_raw_references(
+    resolved: Mapping[str, object], raw: Mapping[str, object], kept: frozenset[str]
+) -> Mapping[str, object]:
+    """The references `kept` as `raw` wrote them, each remembered with what config load resolved it to, so the Redis
+    clients built from it connect without reading the secret again."""
+    for key in kept:
+        litellm._redis.remember_kept_reference(raw[key], resolved.get(key))
+    return {key: raw[key] for key in kept}
+
+
+def _block_keeping_refreshed_reference(
+    resolved_block: Mapping[str, object], raw_block: Mapping[str, object], kept: frozenset[str]
+) -> Mapping[str, object] | None:
+    return {**resolved_block, **_kept_raw_references(resolved_block, raw_block, kept)} if kept else None
+
+
+def _router_settings_keeping_refreshed_reference(
+    resolved: Mapping[str, object], raw: Mapping[str, object], switch: object
+) -> Mapping[str, object] | None:
+    raw_cache_kwargs: Final = _str_keyed(raw.get("cache_kwargs")) or {}
+    setting: Final = raw_cache_kwargs.get("password_refresh")
+    refresh: Final = switch if setting is None else setting
+    kept: Final = _kept_references(refresh, litellm._redis.refreshed_reference_keys(raw, "redis_password", "redis_url"))
+    kept_cache_kwargs: Final = _block_keeping_refreshed_reference(
+        _str_keyed(resolved.get("cache_kwargs")) or {},
+        raw_cache_kwargs,
+        _kept_references(refresh, litellm._redis.refreshed_reference_keys(raw_cache_kwargs)),
+    )
+    if not kept and kept_cache_kwargs is None:
+        return None
     return {
-        key: (get_secret(value) if isinstance(value, str) and value.startswith("os.environ/") else value)
-        for key, value in raw_params.items()
+        **resolved,
+        **_kept_raw_references(resolved, raw, kept),
+        **({} if kept_cache_kwargs is None else {"cache_kwargs": kept_cache_kwargs}),
     }
+
+
+@lru_cache(maxsize=None)
+def _warn_password_refresh_unsupported(cache_type: str) -> None:
+    verbose_proxy_logger.warning(
+        "password_refresh only refreshes the redis cache type, so the %s cache keeps the password it read at startup",
+        cache_type,
+    )
+
+
+def _section_keeping_refreshed_password(section: str, settings: object, raw_settings: object, switch: object) -> object:
+    resolved_settings: Final = _str_keyed(settings)
+    raw: Final = _str_keyed(raw_settings)
+    if resolved_settings is None or raw is None:
+        return settings
+    if section == "router_settings":
+        return _router_settings_keeping_refreshed_reference(resolved_settings, raw, switch) or settings
+    block_name: Final = _REDIS_BLOCK_OF_SECTION.get(section)
+    resolved_block: Final = None if block_name is None else _str_keyed(resolved_settings.get(block_name))
+    raw_block: Final = None if block_name is None else _str_keyed(raw.get(block_name))
+    if block_name is None or resolved_block is None or raw_block is None:
+        return settings
+    setting: Final = raw_block.get("password_refresh")
+    if section == "litellm_settings" and resolved_block.get("type", "redis") != "redis":
+        if litellm._redis.password_refresh_enabled(setting if setting is not None else switch):
+            _warn_password_refresh_unsupported(str(resolved_block.get("type")))
+        return settings
+    kept_block: Final = _block_keeping_refreshed_reference(
+        resolved_block,
+        raw_block,
+        _kept_references(switch if setting is None else setting, litellm._redis.refreshed_reference_keys(raw_block)),
+    )
+    return settings if kept_block is None else {**resolved_settings, block_name: kept_block}
+
+
+def keeping_refreshed_redis_passwords(
+    resolved: Mapping[str, object], raw: Mapping[str, object]
+) -> Mapping[str, object]:
+    """`resolved` with the password of each Redis block that has password refresh on put back as the `os.environ/`
+    reference `raw` wrote, or its url when the url holds the password, because the refresh re-reads it by that name
+    on every new connection. A `REDIS_PASSWORD_REFRESH` in the config's `environment_variables` counts here, since
+    that block is applied to the process environment only after this runs."""
+    config_environment: Final = _str_keyed(raw.get("environment_variables")) or {}
+    switch: Final = config_environment.get("REDIS_PASSWORD_REFRESH")
+    return {
+        section: _section_keeping_refreshed_password(section, settings, raw.get(section), switch)
+        for section, settings in resolved.items()
+    }
+
+
+def _resolved_cache_params(cache_params: Mapping[str, object]) -> Mapping[str, object]:
+    """Resolve `os.environ/VAR` references in `cache_params`. A Redis cache with password refresh on keeps its
+    password as the reference the refresh re-reads."""
+    kept: Final[frozenset[str]] = (
+        _kept_references(cache_params.get("password_refresh"), litellm._redis.refreshed_reference_keys(cache_params))
+        if cache_params.get("type", "redis") == "redis"
+        else frozenset()
+    )
+    return litellm._redis.resolve_secret_references(cache_params, kept_references=kept)
 
 
 def build_redis_usage_cache(redis_params: Mapping[str, object]) -> RedisCache:
@@ -5238,6 +5186,9 @@ def environment_has_redis_connection_target() -> bool:
 _environment_has_redis_connection_target: Final = environment_has_redis_connection_target
 
 
+_REFRESHED_ENVIRONMENT_SETTINGS: Final = frozenset({"password", "url"})
+
+
 def _build_redis_usage_cache_from_environment() -> RedisCache | None:
     """
     Builds a standalone coordination Redis from REDIS_* environment variables.
@@ -5251,7 +5202,29 @@ def _build_redis_usage_cache_from_environment() -> RedisCache | None:
     """
     if not environment_has_redis_connection_target():
         return None
-    return build_redis_usage_cache(litellm._redis._redis_kwargs_from_environment())
+    from_environment: Final = litellm._redis._redis_kwargs_from_environment()
+    if not litellm._redis.password_refresh_enabled(None):
+        return build_redis_usage_cache(from_environment)
+    references: Final = {
+        key: f"os.environ/REDIS_{key.upper()}" for key in from_environment if key in _REFRESHED_ENVIRONMENT_SETTINGS
+    }
+    return build_redis_usage_cache(
+        {**from_environment, **_kept_raw_references(from_environment, references, frozenset(references))}
+    )
+
+
+def _attach_coordination_redis(
+    coordination_redis_cache: RedisCache,
+    litellm_settings: Mapping[str, object],
+    llm_router: Router | None,
+) -> None:
+    """Wires the coordination Redis into the proxy-level caches and into a router that names no Redis of its own."""
+    _attach_redis_usage_cache(
+        coordination_redis_cache,
+        enable_redis_auth_cache=litellm_settings.get("enable_redis_auth_cache", False) is True,
+    )
+    if llm_router is not None and llm_router.health().store.redis_cache is None:
+        llm_router.apply(ChangeSet(redis_cache=coordination_redis_cache))
 
 
 def _attach_redis_usage_cache(redis_cache: RedisCache, enable_redis_auth_cache: bool) -> None:
@@ -5499,6 +5472,52 @@ def resolve_classifier_plugin(
     return resolved
 
 
+def _exception_reason(error: Exception) -> str:
+    message: Final = str(error)
+    return f"{type(error).__name__}: {message}" if message else type(error).__name__
+
+
+def _db_write_not_applied(error: Exception) -> bool:
+    return db_write_never_sent(error) or db_write_refused(error)
+
+
+def _db_failure_status(error: Exception) -> int:
+    return 503 if PrismaDBExceptionHandler.is_database_outage_in_chain(error) else 500
+
+
+def _logged_db_failure(log_message: str, detail: str, error: Exception) -> HTTPException:
+    verbose_proxy_logger.exception("%s: %s", log_message, detail)
+    return HTTPException(status_code=_db_failure_status(error), detail=detail)
+
+
+def _reload_not_saved_detail(job: str, error: Exception, workers_outcome: str) -> str:
+    return (
+        f"The {job} reload was not saved to the database ({_exception_reason(error)}). "
+        f"{workers_outcome} Trying again is safe."
+    )
+
+
+def _beta_reload_not_saved_detail(error: Exception) -> str:
+    return _reload_not_saved_detail(
+        "anthropic beta headers",
+        error,
+        "The proxy worker that handled this request reloaded its beta headers configuration, and other workers and "
+        "pods keep their current one.",
+    )
+
+
+def _schedule_write_failure(job: str, action: Literal["schedule", "cancel"], error: Exception) -> HTTPException:
+    outcome: Final = "saved" if action == "schedule" else "cancelled"
+    detail: Final = (
+        f"The {job} reload schedule was not {outcome} ({_exception_reason(error)}). "
+        "Nothing changed, and trying again is safe."
+        if _db_write_not_applied(error)
+        else f"Could not confirm that the {job} reload schedule was {outcome} ({_exception_reason(error)}). "
+        "The change may still apply if the database write completes, and trying again is safe."
+    )
+    return _logged_db_failure(f"Failed to {action} {job} reload", detail, error)
+
+
 def _websearch_handler_params(stored: Mapping[str, object]) -> dict[str, object]:
     """
     Translate stored web search interception settings into handler kwargs.
@@ -5568,7 +5587,8 @@ class _EnvironmentVariablesConfigData(TypedDict):
 
 
 class _ConfigWithBaseline(dict[str, object]):
-    def __init__(self, config: Mapping[str, object]) -> None:
+    def __init__(self, config: Mapping[str, object], *, custom_guardrail_classes: tuple[str, ...] = ()) -> None:
+        self.custom_guardrail_classes: Final = custom_guardrail_classes
         super().__init__(config)
         self._baseline: Mapping[str, object] = MappingProxyType(
             {key: copy.deepcopy(value) for key, value in config.items()}
@@ -5582,9 +5602,14 @@ class _ConfigWithBaseline(dict[str, object]):
         self._baseline = MappingProxyType({key: copy.deepcopy(value) for key, value in config.items()})
 
 
+def _local_guardrail_classes(config: object) -> tuple[str, ...]:
+    return config.custom_guardrail_classes if isinstance(config, _ConfigWithBaseline) else ()
+
+
 _EMPTY_SETTINGS_MAPPING: Final[Mapping[str, SettingsJsonValue]] = MappingProxyType({})
 _SETTINGS_MAPPING: Final = TypeAdapter(dict[str, SettingsJsonValue])
 _SETTINGS_LIST: Final = TypeAdapter(list[SettingsJsonValue])
+_GUARDRAIL_CLASS_LIST: Final = TypeAdapter(tuple[str, ...])
 _ENDPOINT_DICTS: Final = TypeAdapter(list[dict[str, object]])
 
 
@@ -5673,21 +5698,30 @@ def _general_settings_row_is_readable(row: _ConfigParamValueRow | None) -> bool:
     return row is None or row.param_value is None or isinstance(row.param_value, Mapping)
 
 
+# The Rust gateway keeps a copy in litellm/rust/crates/config/src/db/settings/keys.rs, which
+# test_rust_gateway_copy_of_db_settings_keys_matches_python in tests/unit/proxy/test_proxy_server.py enforces.
 def _db_managed_general_settings_keys() -> frozenset[str]:
     return frozenset((*ConfigGeneralSettings.model_fields, *_CLEANUP_SCHEDULE_KEYS, "allowed_ips", "email_settings"))
 
 
-def _reject_required_customer_headers_update(fields: Iterable[str]) -> None:
-    if REQUIRED_CUSTOMER_HEADERS_SETTING in fields:
-        raise HTTPException(
-            status_code=400,
-            detail={"error": "general_settings.required_customer_headers can only be set in the YAML config file."},
-        )
+def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
+    for name in fields:
+        if name in (
+            REQUIRED_CUSTOMER_HEADERS_SETTING,
+            "agentcore_caller_token_runtime_arns",
+            CLAUDE_CODE_GATEWAY_SETTING,
+            "fail_startup_on_invalid_guardrail",
+            "skill_hub_refresh_tokens",
+        ):
+            raise HTTPException(
+                status_code=400, detail={"error": f"general_settings.{name} can only be set in the YAML config file."}
+            )
 
 
 def _bind_general_settings_store(settings: SettingsStore) -> None:
-    global general_settings
+    global general_settings, disable_spend_logs
     general_settings = settings  # pyright: ignore[reportAssignmentType]  # legacy global accepts mappings
+    disable_spend_logs = coerce_bool(settings.get("disable_spend_logs")) is True
 
 
 def current_general_settings() -> Mapping[str, object]:
@@ -5765,6 +5799,8 @@ def _log_ignored_cost_map_copy(model_id: str, fields: tuple[str, ...]) -> None:
     )
 
 
+# The Rust gateway keeps a copy in litellm/rust/crates/config/src/db/settings/keys.rs, which
+# test_rust_gateway_copy_of_db_settings_keys_matches_python in tests/unit/proxy/test_proxy_server.py enforces.
 _DB_CONFIG_CALLBACK_EVENT_TYPES: Final[Mapping[str, tuple[Literal["success", "failure"], ...]]] = MappingProxyType(
     {"success_callback": ("success",), "failure_callback": ("failure",), "callbacks": ("success", "failure")}
 )
@@ -5853,7 +5889,11 @@ class ProxyConfig:
     """
 
     def __init__(self) -> None:
+        self.agentcore_caller_token_runtime_arns: frozenset[str] = frozenset()
+        self.skill_hub_refresh_tokens: object = None
+        self.claude_code_gateway: ClaudeCodeGatewaySettings = ClaudeCodeGatewaySettings()
         self.config: Mapping[str, object] = MappingProxyType({})
+        self.exact_cache_scope: ExactCacheScope = ExactCacheScope.KEY
         self.auto_router_db_catalog: tuple[AutoRouterCatalogEntry, ...] | None = None
         self._last_semantic_filter_config: object = None
         self._last_websearch_interception_config: dict[str, object] | None = None
@@ -5904,6 +5944,17 @@ class ProxyConfig:
         yaml_settings: Final = as_str_mapping(config.get("general_settings"))
         if yaml_settings is not None and REQUIRED_CUSTOMER_HEADERS_SETTING in yaml_settings:
             REQUIRED_CUSTOMER_HEADERS_ADAPTER.validate_python(yaml_settings[REQUIRED_CUSTOMER_HEADERS_SETTING])
+        claude_gateway: Final = (yaml_settings or {}).get(CLAUDE_CODE_GATEWAY_SETTING)
+        self.claude_code_gateway = ClaudeCodeGatewaySettings.model_validate(
+            {} if claude_gateway is None else claude_gateway
+        )
+        from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import validate_runtime_arns
+
+        self.agentcore_caller_token_runtime_arns = validate_runtime_arns(
+            (yaml_settings or {}).get("agentcore_caller_token_runtime_arns", [])
+        )
+        self.skill_hub_refresh_tokens = (yaml_settings or {}).get("skill_hub_refresh_tokens")
+
         for section, store in self._settings_stores.items():
             _reload_settings_store(section, store, config.get(section))
 
@@ -5943,7 +5994,7 @@ class ProxyConfig:
         except Exception as e:
             raise Exception(f"Error loading yaml file {file_path}: {e}")
 
-    async def _get_config_from_file(self, config_file_path: str | None = None) -> dict:
+    async def _get_config_from_file(self, config_file_path: str | None = None) -> dict[str, object]:
         """
         Given a config file path, load the config from the file.
         Args:
@@ -5985,7 +6036,7 @@ class ProxyConfig:
             config=self._load_yaml_file(config_file_path), config_file_path=os.path.abspath(config_file_path)
         )
 
-    async def _process_includes(self, config: dict, config_file_path: str) -> dict:
+    async def _process_includes(self, config: dict, config_file_path: str) -> dict[str, object]:
         """
         Process includes by appending their contents to the main config
 
@@ -6115,7 +6166,7 @@ class ProxyConfig:
     def reject_config_owned_writes(self, *, section_name: str, changed_keys: Mapping[str, JsonValue]) -> None:
         """Refuse a write to a setting the config file owns, rather than storing a value that never applies."""
         if section_name == "general_settings":
-            _reject_required_customer_headers_update(changed_keys)
+            _reject_yaml_only_general_settings_update(changed_keys)
         store: Final = self._settings_stores.get(cast(Section, section_name))
         if store is None:
             return
@@ -6308,7 +6359,7 @@ class ProxyConfig:
             config_file_path=config_file_path,
         )
 
-    def _get_team_config(self, team_id: str, all_teams_config: list[dict]) -> dict:
+    def _get_team_config(self, team_id: str, all_teams_config: list[dict[str, object]]) -> dict:
         team_config: dict = {}
         for team in all_teams_config:
             if "team_id" not in team:
@@ -6338,7 +6389,7 @@ class ProxyConfig:
         team_config: Final = self._get_team_config(team_id=team_id, all_teams_config=all_teams_config)
         return team_config
 
-    def _init_coordination_redis(self, config: dict) -> RedisCache | None:
+    def _init_coordination_redis(self, config: dict, *, attach: bool = True) -> RedisCache | None:
         """
         Builds the coordination Redis from `general_settings.coordination_redis`
         when present, attaching it to the proxy-level caches. Runs before cache
@@ -6364,10 +6415,11 @@ class ProxyConfig:
             )
 
         coordination_redis_cache: Final = build_redis_usage_cache(coordination_params.model_dump(exclude_none=True))
-        _attach_redis_usage_cache(
-            coordination_redis_cache,
-            enable_redis_auth_cache=litellm_settings.get("enable_redis_auth_cache", False) is True,
-        )
+        if attach:
+            _attach_redis_usage_cache(
+                coordination_redis_cache,
+                enable_redis_auth_cache=litellm_settings.get("enable_redis_auth_cache", False) is True,
+            )
         verbose_proxy_logger.info(
             "coordination_redis: using a standalone Redis from general_settings "
             "for usage tracking, rate limiting, and cross-pod coordination."
@@ -6375,7 +6427,9 @@ class ProxyConfig:
         return coordination_redis_cache
 
     @staticmethod
-    async def _init_coordination_redis_env_fallback(litellm_settings: Mapping[str, object]) -> RedisCache | None:
+    async def _init_coordination_redis_env_fallback(
+        litellm_settings: Mapping[str, object], *, attach: bool = True
+    ) -> RedisCache | None:
         """
         Last-resort coordination Redis, tried after an explicit
         `general_settings.coordination_redis` block and `litellm_settings.cache`
@@ -6420,10 +6474,11 @@ class ProxyConfig:
             return None
         if not reachable:
             return None
-        _attach_redis_usage_cache(
-            env_coordination_redis_cache,
-            enable_redis_auth_cache=litellm_settings.get("enable_redis_auth_cache", False) is True,
-        )
+        if attach:
+            _attach_redis_usage_cache(
+                env_coordination_redis_cache,
+                enable_redis_auth_cache=litellm_settings.get("enable_redis_auth_cache", False) is True,
+            )
         verbose_proxy_logger.info(
             "coordination_redis: using a standalone Redis built from REDIS_* "
             "environment variables for usage tracking, rate limiting, and "
@@ -6435,6 +6490,8 @@ class ProxyConfig:
         self,
         cache_params: Mapping[str, Any],
         enable_redis_auth_cache: bool = False,
+        *,
+        attach: bool = True,
     ) -> RedisCache | None:
         """
         Initializes the response cache and resolves the coordination Redis.
@@ -6451,7 +6508,13 @@ class ProxyConfig:
         if "default_redis_ttl" in cache_params:
             litellm.default_redis_ttl = cache_params["default_redis_ttl"]
 
-        litellm.cache = Cache(**without(cache_params, "default_redis_ttl"))
+        cache_settings: Final[Mapping[str, object]] = cache_params
+        next_scope: Final = ExactCacheScope(cache_settings.get(EXACT_CACHE_SCOPE_PARAM, self.exact_cache_scope))
+        next_cache: Final = Cache(
+            **_CacheConstructorKwargs(**without(cache_settings, "default_redis_ttl", EXACT_CACHE_SCOPE_PARAM))
+        )
+        litellm.cache = next_cache
+        self.exact_cache_scope = next_scope
 
         resolved_usage_cache = redis_usage_cache
         cache_backend: Final = litellm.cache.cache if litellm.cache is not None else None
@@ -6469,11 +6532,11 @@ class ProxyConfig:
                         type(cache_backend).__name__,
                     )
 
-        if resolved_usage_cache is not None:
+        if resolved_usage_cache is not None and attach:
             # Note: PKCE verifier storage uses redis_usage_cache directly (not
             # user_api_key_cache) to avoid routing all API-key lookups through Redis.
             _attach_redis_usage_cache(resolved_usage_cache, enable_redis_auth_cache)
-        elif litellm_config_cache.redis_cache is None:
+        elif resolved_usage_cache is None and litellm_config_cache.redis_cache is None:
             verbose_proxy_logger.info("litellm_config_cache: no Redis configured; cluster-wide cache sharing disabled.")
         return resolved_usage_cache
 
@@ -6531,6 +6594,11 @@ class ProxyConfig:
 
             config = await self._get_config_from_file(config_file_path=config_file_path)
 
+        custom_guardrail_classes: Final = (
+            _GUARDRAIL_CLASS_LIST.validate_python(config.get("custom_guardrail_classes", ()))
+            if bucket_name is None
+            else ()
+        )
         self._load_yaml_settings_stores(config)
 
         ## UPDATE CONFIG WITH DB
@@ -6551,18 +6619,22 @@ class ProxyConfig:
         printed_yaml.pop("environment_variables", None)
 
         # Secret manager reads and the rest of config load make outbound TLS calls before enforce_fips_mode runs
-        raw_general_settings: Final = as_str_mapping(config.get("general_settings"))
-        if raw_general_settings is not None and fips_mode_setting(raw_general_settings) is True:
+        if fips_build():
             exclude_rsa_key_exchange_and_chacha20(True)
+            compute_sigv4_hmac_in_fips_provider(True)
 
         self._initialize_secret_manager_from_raw_config(config=config, config_file_path=config_file_path)
 
-        config = self._check_for_os_environ_vars(config=config)
+        config = dict(
+            keeping_refreshed_redis_passwords(
+                resolved=self._check_for_os_environ_vars(config=config), raw=_str_keyed(config) or {}
+            )
+        )
         self._apply_resolved_runtime_settings(config)
 
         self.update_config_state(config=config)
 
-        return _ConfigWithBaseline(config)
+        return _ConfigWithBaseline(config, custom_guardrail_classes=custom_guardrail_classes)
 
     def update_config_state(self, config: Mapping[str, object]) -> None:
         self.config = MappingProxyType({key: copy.deepcopy(value) for key, value in config.items()})
@@ -6725,9 +6797,14 @@ class ProxyConfig:
         )
         return misplaced_jwt_keys
 
-    async def load_config(self, router: litellm.Router | None, config_file_path: str):
+    async def load_config(
+        self, router: litellm.Router | None, config_file_path: str, *, attach_coordination_redis: bool = True
+    ):
         """
         Load config values into proxy global state
+
+        `attach_coordination_redis=False` resolves the coordination Redis without wiring it into its
+        consumers, for startup, which attaches one only after reading the block saved in the database.
         """
         global \
             master_key, \
@@ -6750,7 +6827,6 @@ class ProxyConfig:
             ui_access_mode, \
             litellm_master_key_hash, \
             proxy_batch_write_at, \
-            disable_spend_logs, \
             prompt_injection_detection_obj, \
             redis_usage_cache, \
             store_model_in_db, \
@@ -6773,7 +6849,7 @@ class ProxyConfig:
             _set_premium_user(_use_config_license(config_license, env_license_is_premium=premium_user))
 
         ## Coordination Redis (before cache init, so the explicit block wins)
-        coordination_redis_cache: Final = self._init_coordination_redis(config=config)
+        coordination_redis_cache: Final = self._init_coordination_redis(config=config, attach=attach_coordination_redis)
         if coordination_redis_cache is not None:
             _set_redis_usage_cache(coordination_redis_cache)
 
@@ -6791,9 +6867,10 @@ class ProxyConfig:
             # setting before processing callbacks so YAML key order cannot construct
             # the collectors with the default caller-identity mode, and so an invalid
             # value fails the boot instead of being swallowed by callback init.
-            from litellm.types.integrations.prometheus import validate_caller_identity_settings
+            from litellm.integrations.prometheus_helpers.metrics_export_mode import store_prometheus_startup_settings
 
-            validate_caller_identity_settings(litellm_settings)
+            apply_best_effort_alias(cast("dict[str, object]", litellm_settings))  # cast-ok: untyped config keys
+            store_prometheus_startup_settings(litellm_settings)
             if STARTUP_OUTPUT_SETTINGS.validate_python(litellm_settings).get("suppress_startup_output") is True:
                 litellm.suppress_startup_output = True
 
@@ -6815,10 +6892,11 @@ class ProxyConfig:
 
                     verbose_proxy_logger.debug("passed cache type=%s", cache_type)
 
-                    if (cache_type == "redis" or cache_type == "redis-semantic") and len(cache_params.keys()) == 0:
+                    if (cache_type == "redis" or cache_type == "redis-semantic") and not without(
+                        cache_params, EXACT_CACHE_SCOPE_PARAM, "password_refresh"
+                    ):
                         cache_host = get_secret("REDIS_HOST", None)
                         cache_port = get_secret("REDIS_PORT", None)
-                        cache_password = None
                         cache_params.update(
                             {
                                 "type": cache_type,
@@ -6827,15 +6905,21 @@ class ProxyConfig:
                             }
                         )
 
-                        if get_secret("REDIS_PASSWORD", None) is not None:
-                            cache_password = get_secret("REDIS_PASSWORD", None)
+                        if (
+                            not (
+                                cache_type == "redis"
+                                and litellm._redis.password_refresh_enabled(
+                                    _CACHE_PARAMS.validate_python(cache_params).get("password_refresh")
+                                )
+                            )
+                            and get_secret("REDIS_PASSWORD", None) is not None
+                        ):
                             cache_params.update(
                                 {
-                                    "password": cache_password,
+                                    "password": get_secret("REDIS_PASSWORD", None),
                                 }
                             )
 
-                        # Assuming cache_type, cache_host, cache_port, and cache_password are strings
                         verbose_proxy_logger.debug(
                             "%sCache Type:%s %s",
                             blue_color_code,
@@ -6854,23 +6938,19 @@ class ProxyConfig:
                             reset_color_code,
                             cache_port,
                         )
-                        verbose_proxy_logger.debug(
-                            "%sCache Password:%s %s",
-                            blue_color_code,
-                            reset_color_code,
-                            cache_password,
-                        )
 
                     # users can pass os.environ/ variables on the proxy - we should read them from the env
-                    for key, value in cache_params.items():
-                        if isinstance(value, str) and value.startswith("os.environ/"):
-                            cache_params[key] = get_secret(value)
+                    cache_params = {
+                        **cache_params,
+                        **_resolved_cache_params(_CACHE_PARAMS.validate_python(cache_params)),
+                    }
 
                     ## to pass a complete url, or set ssl=True, etc. just set it as `os.environ[REDIS_URL] = <your-redis-url>`, _redis.py checks for REDIS specific environment variables
                     _set_redis_usage_cache(
                         self.init_cache(
                             cache_params=cache_params,
                             enable_redis_auth_cache=litellm_settings.get("enable_redis_auth_cache", False) is True,
+                            attach=attach_coordination_redis,
                         )
                     )
                     if litellm.cache is not None:
@@ -6973,7 +7053,7 @@ class ProxyConfig:
                     litellm.success_callback = []
 
                     # initialize success callbacks
-                    for callback in value:
+                    for callback in value if isinstance(value, list) else [value]:
                         # user passed custom_callbacks.async_on_succes_logger. They need us to import a function
                         if "." in callback:
                             litellm.logging_callback_manager.add_litellm_success_callback(
@@ -7002,7 +7082,7 @@ class ProxyConfig:
                     litellm.failure_callback = []
 
                     # initialize success callbacks
-                    for callback in value:
+                    for callback in value if isinstance(value, list) else [value]:
                         # user passed custom_callbacks.async_on_succes_logger. They need us to import a function
                         if "." in callback:
                             litellm.logging_callback_manager.add_litellm_failure_callback(
@@ -7022,13 +7102,14 @@ class ProxyConfig:
                 elif key == "audit_log_callbacks":
                     from litellm.proxy.management_helpers.audit_logs import (
                         is_audit_logging_enabled,
+                        known_audit_log_callback_names,
                         reset_audit_log_callback_cache,
                     )
 
                     reset_audit_log_callback_cache()
                     litellm.audit_log_callbacks = []
 
-                    for callback in value:
+                    for callback in value if isinstance(value, list) else [value]:
                         if "." in callback:
                             litellm.audit_log_callbacks.append(
                                 _UNTYPED_VALUE.validate_python(
@@ -7038,8 +7119,14 @@ class ProxyConfig:
                                     )
                                 )
                             )
-                        else:
+                        elif callback in known_audit_log_callback_names():
                             litellm.audit_log_callbacks.append(callback)
+                        else:
+                            verbose_proxy_logger.error(
+                                "Unknown audit_log_callbacks name %r, ignoring it. Names are case sensitive. Valid names: %s",
+                                callback,  # pyright: ignore[reportUnknownArgumentType]  # YAML config value is untyped
+                                known_audit_log_callback_names(),
+                            )
 
                     _store_audit_logs = litellm_settings.get("store_audit_logs", litellm.store_audit_logs)
                     if is_audit_logging_enabled(store_audit_logs=_store_audit_logs):
@@ -7109,7 +7196,7 @@ class ProxyConfig:
                     parse_budget_reset_time(value)
                     setattr(litellm, key, value)
                 elif key == "drop_params":
-                    litellm.drop_params = drop_params_flag(value, "litellm_settings.drop_params", verbose_proxy_logger)
+                    litellm.drop_params = parse_litellm_settings_drop_params(value)
                 elif key == "suppress_startup_output":
                     continue
                 elif key == "model_fallbacks":
@@ -7141,7 +7228,7 @@ class ProxyConfig:
 
         if redis_usage_cache is None:
             env_coordination_redis_cache: Final = await self._init_coordination_redis_env_fallback(
-                litellm_settings=litellm_settings
+                litellm_settings=litellm_settings, attach=attach_coordination_redis
             )
             if env_coordination_redis_cache is not None:
                 _set_redis_usage_cache(env_coordination_redis_cache)
@@ -7155,7 +7242,7 @@ class ProxyConfig:
             initialize_sentry()
 
         typed_general_settings: Final = _GENERAL_SETTINGS_VIEW.validate_python(general_settings)
-        ConfigGeneralSettings.model_validate(
+        validated_general_settings: Final = ConfigGeneralSettings.model_validate(
             MappingProxyType(
                 {
                     name: typed_general_settings[name]
@@ -7168,6 +7255,7 @@ class ProxyConfig:
                         "access_group_rules",
                         "customer_org_alias_header",
                         "customer_member_id_header",
+                        "fail_startup_on_invalid_guardrail",
                     )
                     if name in typed_general_settings
                 }
@@ -7383,8 +7471,6 @@ class ProxyConfig:
             proxy_config_reload_interval_seconds = general_settings.get(
                 "proxy_config_reload_interval_seconds", proxy_config_reload_interval_seconds
             )
-            ## DISABLE SPEND LOGS ## - gives a perf improvement
-            disable_spend_logs = general_settings.get("disable_spend_logs", disable_spend_logs)
             ### BACKGROUND HEALTH CHECKS ###
             # Enable background health checks
             use_background_health_checks = general_settings.get("background_health_checks", False)
@@ -7460,16 +7546,12 @@ class ProxyConfig:
                 if "ollama" in litellm_model_name and litellm_model_api_base is None:
                     run_ollama_serve()
 
-        ## ASSISTANT SETTINGS
-        assistants_config: AssistantsTypedDict | None = None
-        assistant_settings: Final = config.get("assistant_settings", None)
-        if assistant_settings:
-            for k, v in assistant_settings["litellm_params"].items():
-                if isinstance(v, str) and v.startswith("os.environ/"):
-                    _v = v.replace("os.environ/", "")
-                    v = os.getenv(_v)
-                    assistant_settings["litellm_params"][k] = v
-            assistants_config = AssistantsTypedDict(**assistant_settings)
+        if config.get("assistant_settings"):
+            verbose_proxy_logger.warning(
+                "assistant_settings is set in the config but is ignored, because the /assistants and /threads routes "
+                "were removed. Use /v1/responses, or the /openai pass-through for a server that still serves the "
+                "Assistants API."
+            )
 
         ## SEARCH TOOLS SETTINGS
         search_tools: Final[list[SearchToolTypedDict] | None] = self.parse_search_tools(config)
@@ -7529,7 +7611,6 @@ class ProxyConfig:
             build_router_config(
                 router_arguments(
                     **router_params,
-                    assistants_config=assistants_config,
                     search_tools=search_tools,
                     router_general_settings=RouterGeneralSettings(
                         async_only_mode=True  # only init async clients
@@ -7539,6 +7620,7 @@ class ProxyConfig:
                     fallback_budget_check=RouterFallbackBudgetCheck(
                         is_enforced=router_fallback_budget_check.is_enforced,
                         team_member_model_budget_limiter=model_max_budget_limiter,
+                        scope_model_budget_limiter=model_max_budget_limiter,
                     ),
                     fallback_rate_limit_check=RouterFallbackRateLimitCheck(
                         limiter=lambda: proxy_logging_obj.get_proxy_hook("parallel_request_limiter"),
@@ -7548,8 +7630,12 @@ class ProxyConfig:
             )
         )
 
-        if redis_usage_cache is not None and router.health().store.redis_cache is None:
+        if attach_coordination_redis and redis_usage_cache is not None and router.health().store.redis_cache is None:
             router.apply(ChangeSet(redis_cache=redis_usage_cache))
+
+        from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
+
+        IN_MEMORY_GUARDRAIL_HANDLER.register_mounted_classes(_local_guardrail_classes(config), config_file_path)
 
         # Guardrail settings
         guardrails_v2: list[dict] | None = None
@@ -7561,6 +7647,7 @@ class ProxyConfig:
                 all_guardrails=guardrails_v2,
                 config_file_path=config_file_path,
                 llm_router=router,
+                fail_on_invalid_guardrail=validated_general_settings.fail_startup_on_invalid_guardrail,
             )
 
         # Policy Engine settings
@@ -7784,7 +7871,7 @@ class ProxyConfig:
             if litellm.secret_manager_client is not previous_client:
                 capture_secret_manager(litellm.secret_manager_client, key_management_system)
 
-    def get_model_info_with_id(self, model, db_model=False) -> RouterModelInfo:
+    def get_model_info_with_id(self, model, db_model: bool = False) -> RouterModelInfo:
         """
         Common logic across add + delete router models
         Parameters:
@@ -7935,39 +8022,46 @@ class ProxyConfig:
 
         added_models = 0
         ## ADD MODEL LOGIC
-        for m in db_models:
-            _litellm_params = m.litellm_params
-            if isinstance(_litellm_params, dict):
-                # decrypt values
-                for k, v in _litellm_params.items():
-                    _litellm_params[k] = self._resolve_db_litellm_param(key=k, value=v)
-                _litellm_params = LiteLLM_Params.model_validate(_litellm_params)
+        with model_cost_registration_batch():
+            for m in db_models:
+                _litellm_params = m.litellm_params
+                if isinstance(_litellm_params, dict):
+                    # decrypt values
+                    for k, v in _litellm_params.items():
+                        _litellm_params[k] = self._resolve_db_litellm_param(key=k, value=v)
+                    _litellm_params = LiteLLM_Params.model_validate(_litellm_params)
 
-            else:
-                verbose_proxy_logger.error(
-                    "Invalid model added to proxy db. Invalid litellm params. litellm_params=%s", _litellm_params
-                )
-                continue  # skip to next model
-            _model_info = self.get_model_info_with_id(model=m, db_model=True)  ## 👈 FLAG = True for db_models
+                else:
+                    verbose_proxy_logger.error(
+                        "Invalid model added to proxy db. Invalid litellm params. litellm_params=%s", _litellm_params
+                    )
+                    continue  # skip to next model
+                _model_info = self.get_model_info_with_id(model=m, db_model=True)  ## 👈 FLAG = True for db_models
 
-            added = llm_router.apply(
-                ChangeSet(
-                    upsert=[
-                        Deployment(
-                            model_name=m.model_name,
-                            litellm_params=_litellm_params,
-                            model_info=_model_info,
-                        )
-                    ]
-                )
-            ).upserted[0]
+                added = llm_router.apply(
+                    ChangeSet(
+                        upsert=[
+                            Deployment(
+                                model_name=m.model_name,
+                                litellm_params=_litellm_params,
+                                model_info=_model_info,
+                            )
+                        ]
+                    )
+                ).upserted[0]
 
-            if added is not None:
-                added_models += 1
+                if added is not None:
+                    added_models += 1
         return added_models
 
+    def add_deployments_and_refresh_model_info(self, db_models: Sequence[_ProxyModelRow]) -> int:
+        added: Final = self._add_deployment(db_models=list(db_models))
+        if added > 0:
+            ProxyStartupEvent.schedule_model_info_refresh()
+        return added
+
     def decrypt_model_list_from_db(self, new_models: list) -> list:
-        _model_list: Final[list] = []
+        _model_list: Final[list[object]] = []
         for m in new_models:
             _litellm_params = m.litellm_params
             if isinstance(_litellm_params, BaseModel):
@@ -8048,6 +8142,7 @@ class ProxyConfig:
                                 fallback_budget_check=RouterFallbackBudgetCheck(
                                     is_enforced=router_fallback_budget_check.is_enforced,
                                     team_member_model_budget_limiter=model_max_budget_limiter,
+                                    scope_model_budget_limiter=model_max_budget_limiter,
                                 ),
                                 fallback_rate_limit_check=RouterFallbackRateLimitCheck(
                                     limiter=lambda: proxy_logging_obj.get_proxy_hook("parallel_request_limiter"),
@@ -8057,6 +8152,7 @@ class ProxyConfig:
                         )
                     )
                     verbose_proxy_logger.debug("updated llm_router: %s", llm_router)
+                    ProxyStartupEvent.schedule_model_info_refresh()
             else:
                 verbose_proxy_logger.debug("len new_models: %s", len(models_list))
                 if search_tools is not None and llm_router is not None:
@@ -8065,7 +8161,7 @@ class ProxyConfig:
                 still_desired_ids = await self._delete_deployment(db_models=models_list)
 
                 ## ADD MODEL LOGIC
-                self._add_deployment(db_models=models_list)
+                self.add_deployments_and_refresh_model_info(db_models=models_list)
 
         except Exception as e:
             verbose_proxy_logger.exception("Error adding/deleting model to llm_router: %s", e)
@@ -8150,7 +8246,7 @@ class ProxyConfig:
 
     def decrypt_and_set_db_env_variables(
         self, environment_variables: dict, return_original_value: bool = False
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Decrypts a dictionary of environment variables and then sets them in the environment
 
@@ -8215,7 +8311,7 @@ class ProxyConfig:
     _encrypt_env_variables_for_db = encrypt_env_variables_for_db
 
     @staticmethod
-    def _parse_router_settings_value(value: object) -> dict | None:
+    def _parse_router_settings_value(value: object) -> dict[str, object] | None:
         """
         Parse a router_settings value that may be a dict or a JSON/YAML string.
 
@@ -8255,7 +8351,7 @@ class ProxyConfig:
         user_api_key_dict: Optional["UserAPIKeyAuth"],
         prisma_client: PrismaClient | None,
         proxy_logging_obj: Optional["ProxyLogging"] = None,
-    ) -> dict | None:
+    ) -> dict[str, object] | None:
         """
         Get router_settings in priority order: Key > Team
 
@@ -8286,6 +8382,7 @@ class ProxyConfig:
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,
                     proxy_logging_obj=proxy_logging_obj,
+                    for_auth=True,
                 )
                 team_settings: Final = self._parse_router_settings_value(getattr(team_obj, "router_settings", None))
                 if team_settings is not None:
@@ -8464,6 +8561,7 @@ class ProxyConfig:
     async def _apply_boolean_settings(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         for key in (
             "store_prompts_in_spend_logs",
+            "disable_error_logs",
             "disable_auto_add_proxy_admin_to_teams",
             "apply_user_budget_to_team_keys",
         ):
@@ -8554,7 +8652,7 @@ class ProxyConfig:
     async def _update_config_from_db(
         self,
         prisma_client: PrismaClient,
-        config: dict,
+        config: dict[str, object],
         store_model_in_db: bool | None,
     ):
         if store_model_in_db is not True:
@@ -8704,12 +8802,13 @@ class ProxyConfig:
         )
         applied: Final = {**decrypted, **{key.upper(): decrypted_value for key, decrypted_value in decrypted.items()}}
         os.environ.update(applied)
+        previous_keys: Final = self._db_environment_keys
         if revision is None or revision == applied_revision:
             self._db_environment_keys = self._db_environment_keys | frozenset(applied)
         else:
             stored: Final = frozenset(key for key, stored_value in row.items() if stored_value is not None)
             still_stored: Final = stored | frozenset(key.upper() for key in stored)
-            removed: Final = self._db_environment_keys - still_stored
+            removed: Final = previous_keys - still_stored
             _restore_environment(removed - _SSO_ENVIRONMENT_VARIABLES, environment_before_db)
             self._sso_environment_removals = (
                 self._sso_environment_removals | (removed & _SSO_ENVIRONMENT_VARIABLES)
@@ -8717,6 +8816,30 @@ class ProxyConfig:
             self._db_environment_keys = (self._db_environment_keys & still_stored) | frozenset(applied)
             self._db_environment_revision = revision
         self.environment_variables.apply_db_row("environment_variables", _as_settings_mapping(applied))
+        self._apply_otel_background_service_spans(applied, previous_keys - self._db_environment_keys)
+
+    @staticmethod
+    def _apply_otel_background_service_spans(environment: Mapping[str, str], removed: frozenset[str]) -> None:
+        if open_telemetry_logger is None:
+            return
+        from litellm.integrations.otel.logger import OpenTelemetryV2
+        from litellm.integrations.otel.model.config import (
+            EMIT_BACKGROUND_SERVICE_SPANS_ENV,
+            background_service_spans_from_yaml,
+            parse_background_service_spans_setting,
+        )
+
+        if not isinstance(open_telemetry_logger, OpenTelemetryV2):
+            return
+        yaml_setting: Final = background_service_spans_from_yaml((litellm.callback_settings or {}).get("otel"))
+        if yaml_setting is None and EMIT_BACKGROUND_SERVICE_SPANS_ENV in removed:
+            restored: Final = parse_background_service_spans_setting(os.getenv(EMIT_BACKGROUND_SERVICE_SPANS_ENV))
+            open_telemetry_logger.restore_background_service_spans_setting(restored)
+        open_telemetry_logger.background_service_spans_db_override = (
+            None
+            if yaml_setting is not None
+            else parse_background_service_spans_setting(environment.get(EMIT_BACKGROUND_SERVICE_SPANS_ENV))
+        )
 
     def _restore_sso_environment_removals(self, sso_table_keys: frozenset[str]) -> None:
         _restore_environment(
@@ -8781,6 +8904,7 @@ class ProxyConfig:
         proxy_logging_obj: ProxyLogging,
         *,
         ui_settings_already_synced: bool = False,
+        skip_unchanged_mcp_catalog: bool = False,
     ) -> ReconcileOutcome:
         """
         - Check db for new models
@@ -8807,12 +8931,18 @@ class ProxyConfig:
             await sync_ui_settings_to_general_settings(prisma_client)
 
         async with DB_RECONCILE_LOCK:
-            return await self.add_deployment_locked(prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj)
+            return await self.add_deployment_locked(
+                prisma_client=prisma_client,
+                proxy_logging_obj=proxy_logging_obj,
+                skip_unchanged_mcp_catalog=skip_unchanged_mcp_catalog,
+            )
 
     async def add_deployment_locked(
         self,
         prisma_client: PrismaClient,
         proxy_logging_obj: ProxyLogging,
+        *,
+        skip_unchanged_mcp_catalog: bool = False,
     ) -> ReconcileOutcome:
         """add_deployment's body, minus the locking. DB_RECONCILE_LOCK MUST already
         be held. Split out for clear_cache, which already holds the lock and would
@@ -8856,6 +8986,7 @@ class ProxyConfig:
             await self._init_non_llm_objects_in_db(
                 prisma_client=prisma_client,
                 refresh_pass_through_endpoints=_general_settings_row_is_readable(db_general_settings),
+                skip_unchanged_mcp_catalog=skip_unchanged_mcp_catalog,
             )
 
         except Exception as e:
@@ -8937,7 +9068,11 @@ class ProxyConfig:
         channel.stop()
 
     async def _init_non_llm_objects_in_db(
-        self, prisma_client: PrismaClient, *, refresh_pass_through_endpoints: bool = True
+        self,
+        prisma_client: PrismaClient,
+        *,
+        refresh_pass_through_endpoints: bool = True,
+        skip_unchanged_mcp_catalog: bool = False,
     ):
         """
         Use this to read non-llm objects from the db and initialize them
@@ -8957,7 +9092,7 @@ class ProxyConfig:
             await self._init_vector_store_indexes_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="mcp"):
-            await self._init_mcp_servers_in_db()
+            await self._init_mcp_servers_in_db(skip_unchanged=skip_unchanged_mcp_catalog)
 
         if self._should_load_db_object(object_type="agents"):
             await self._init_agents_in_db(prisma_client=prisma_client)
@@ -9019,7 +9154,9 @@ class ProxyConfig:
         from litellm.proxy.hooks.mcp_semantic_filter import SemanticToolFilterHook
 
         try:
-            config_record: Final = await get_config_param(prisma_client, "litellm_settings")
+            config_record: Final[_LitellmSettingsConfigRow | None] = await get_config_param(
+                prisma_client, "litellm_settings"
+            )
 
             if config_record is None:
                 return
@@ -9299,6 +9436,14 @@ class ProxyConfig:
         if self._should_load_db_object(object_type="model_cost_map"):
             await self._check_and_reload_model_cost_map(prisma_client=prisma_client)
 
+    async def refresh_cached_skills_when_due(self, prisma_client: PrismaClient) -> None:
+        """Runs on its own job, so a slow Git host cannot hold up the model cost map reload"""
+        from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (  # noqa: PLC0415  # lazy: optional Skills Hub feature
+            run_scheduled_skill_refresh,
+        )
+
+        await run_scheduled_skill_refresh(prisma_client)
+
     async def _check_and_reload_model_cost_map(self, prisma_client: PrismaClient):
         """
         Check if model cost map needs to be reloaded based on database configuration.
@@ -9521,8 +9666,8 @@ class ProxyConfig:
                 guardrails_in_db: Final[list[Guardrail]] = await GuardrailRegistry.get_all_guardrails_from_db(
                     prisma_client=prisma_client
                 )
-                verbose_proxy_logger.debug("guardrails from the DB %s", str(guardrails_in_db))
-                db_guardrail_ids: Final[set] = set()
+                verbose_proxy_logger.debug("Loaded %d guardrails from the DB", len(guardrails_in_db))
+                db_guardrail_ids: Final[set[str]] = set()
                 for guardrail in guardrails_in_db:
                     guardrail_id = guardrail.get("guardrail_id")
                     if guardrail_id:
@@ -9628,7 +9773,7 @@ class ProxyConfig:
                 "litellm.proxy.proxy_server.py::ProxyConfig:_init_vector_stores_in_db - %s", e
             )
 
-    async def _init_mcp_servers_in_db(self):
+    async def _init_mcp_servers_in_db(self, *, skip_unchanged: bool = False) -> None:
         from litellm.proxy.mcp_server.utils import is_mcp_available
 
         if not is_mcp_available():
@@ -9662,7 +9807,7 @@ class ProxyConfig:
             )
 
         try:
-            await global_mcp_server_manager.reload_servers_from_database()
+            await global_mcp_server_manager.reload_servers_from_database(skip_unchanged=skip_unchanged)
         except Exception as e:
             verbose_proxy_logger.exception("litellm.proxy.proxy_server.py::ProxyConfig:_init_mcp_servers_in_db - %s", e)
 
@@ -9858,7 +10003,7 @@ class ProxyConfig:
 proxy_config = ProxyConfig()
 
 
-def save_worker_config(**data):
+def save_worker_config(**data: object) -> None:
     import json
 
     os.environ["WORKER_CONFIG"] = json.dumps(data)
@@ -9867,9 +10012,11 @@ def save_worker_config(**data):
 LEGACY_WORKER_CONFIG_KEYS: Final = frozenset({"telemetry"})
 
 
-async def initialize_from_worker_config(worker_config: Mapping[str, object]) -> None:
+async def initialize_from_worker_config(
+    worker_config: Mapping[str, object], *, attach_coordination_redis: bool = True
+) -> None:
     supported: Final = MappingProxyType({k: v for k, v in worker_config.items() if k not in LEGACY_WORKER_CONFIG_KEYS})
-    await initialize(**supported)
+    await initialize(**supported, attach_coordination_redis=attach_coordination_redis)
 
 
 async def initialize(
@@ -9877,18 +10024,19 @@ async def initialize(
     alias=None,
     api_base=None,
     api_version=None,
-    debug=False,
-    detailed_debug=False,
+    debug: object = False,
+    detailed_debug: object = False,
     temperature=None,
     max_tokens=None,
     request_timeout=600,
     max_budget=None,
-    drop_params=True,
-    add_function_to_prompt=True,
+    drop_params: object = True,
+    add_function_to_prompt: object = True,
     headers=None,
-    save=False,
-    use_queue=False,
+    save: object = False,
+    use_queue: object = False,
     config=None,
+    attach_coordination_redis: bool = True,
 ):
     global \
         user_model, \
@@ -9906,9 +10054,9 @@ async def initialize(
         master_key, \
         user_custom_auth, \
         prisma_client
-    from litellm.proxy.common_utils.banner import LITELLM_BANNER
+    from litellm.proxy.common_utils.banner import LITELLM_BANNER, LITELLM_BANNER_ASCII
 
-    print_startup_message(f"\n{LITELLM_BANNER}\n")
+    print_startup_message(f"\n{LITELLM_BANNER}\n", unencodable_fallback=f"\n{LITELLM_BANNER_ASCII}\n")
     if os.getenv("LITELLM_DONT_SHOW_FEEDBACK_BOX", "").lower() != "true":
         generate_feedback_box()
     user_model = model
@@ -9974,7 +10122,9 @@ async def initialize(
             llm_router,
             llm_model_list,
             general_settings,
-        ) = await proxy_config.load_config(router=llm_router, config_file_path=config)
+        ) = await proxy_config.load_config(
+            router=llm_router, config_file_path=config, attach_coordination_redis=attach_coordination_redis
+        )
     if headers:  # model-specific param
         user_headers = headers
         dynamic_config[user_model]["headers"] = headers
@@ -10017,58 +10167,7 @@ def data_generator(response):
             yield f"data: {json.dumps(chunk)}\n\n"
 
 
-async def async_assistants_data_generator(response, user_api_key_dict: UserAPIKeyAuth, request_data: dict):
-    verbose_proxy_logger.debug("inside generator")
-    try:
-        time.time()
-        async with response as chunk:
-            ### CALL HOOKS ### - modify outgoing data
-            chunk = await proxy_logging_obj.async_post_call_streaming_hook(
-                user_api_key_dict=user_api_key_dict,
-                response=chunk,
-                data=request_data,
-            )
-
-            # chunk = chunk.model_dump_json(exclude_none=True)
-            async for c in chunk:
-                c = c.model_dump_json(exclude_none=True)
-                try:
-                    yield f"data: {c}\n\n"
-                except Exception as e:
-                    yield f"data: {e}\n\n"
-
-        # Streaming is done, yield the [DONE] chunk
-        done_message: Final = "[DONE]"
-        yield f"data: {done_message}\n\n"
-    except Exception as e:
-        verbose_proxy_logger.exception(
-            "litellm.proxy.proxy_server.async_assistants_data_generator(): Exception occured - %s", e
-        )
-        await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict,
-            original_exception=e,
-            request_data=request_data,
-        )
-        verbose_proxy_logger.debug(
-            "An error occurred: %s",
-            e,
-        )
-        if isinstance(e, HTTPException):
-            raise e
-        else:
-            # Only include the error message, not the traceback.
-            # The traceback is already logged above via verbose_proxy_logger.exception().
-            # Including it in the SSE response leaks internal details to clients.
-            error_msg: Final = str(e)
-
-        proxy_exception: Final = route_failure_proxy_exception(
-            e, str(attribute_of(e, "message", error_msg)), status.HTTP_500_INTERNAL_SERVER_ERROR
-        )
-        error_returned: Final = json.dumps({"error": proxy_exception.to_dict()})
-        yield f"data: {error_returned}\n\n"
-
-
-def _get_client_requested_model_for_streaming(request_data: dict) -> str:
+def _get_client_requested_model_for_streaming(request_data: dict[str, object]) -> str:
     """
     Prefer the original client-requested model (pre-alias mapping) when available.
 
@@ -10153,9 +10252,17 @@ def _restamp_streaming_chunk_model(
     model_mismatch_logged: bool,
     fallback_was_attempted: bool = False,
     fallback_model_from_metadata: str | None = None,
+    response_model_settings: Mapping[str, object] | None = None,
 ) -> tuple[object, bool]:
-    if should_return_raw_model_name(request_data):
-        return chunk, model_mismatch_logged
+    if should_return_raw_model_name(request_data, response_model_settings):
+        strips_recorded_prefix: Final = (
+            response_model_settings is not None and response_model_settings.get("return_raw_model_name") is True
+        )
+        return (
+            _without_recorded_model_prefix(chunk, request_data.get("litellm_logging_obj"))
+            if strips_recorded_prefix
+            else chunk
+        ), model_mismatch_logged
 
     target_model: Final = fallback_model_from_metadata if fallback_was_attempted else requested_model_from_client
     # Always return the client-requested model name (not provider-prefixed internal identifiers)
@@ -10228,6 +10335,25 @@ def _restamp_streaming_chunk_model(
     return restamped_chunk, model_mismatch_logged
 
 
+def _without_recorded_model_prefix(chunk: object, logging_obj: object) -> object:
+    if not isinstance(chunk, BaseModel):
+        return chunk
+    nested_response: Final = _nested_response_of(chunk)
+    model_carrier: Final = chunk if nested_response is None else nested_response
+    prefix: Final = get_hidden_params_dict(model_carrier).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+    model: Final = getattr(model_carrier, "model", None)
+    if not isinstance(prefix, str) or not isinstance(model, str) or not model.startswith(prefix):
+        return chunk
+    served_model: Final = model.removeprefix(prefix)
+    if not served_model:
+        return chunk
+    if isinstance(logging_obj, LiteLLMLoggingObj):
+        logging_obj.client_facing_stream_model = served_model
+    if nested_response is None:
+        return chunk.model_copy(update={"model": served_model})
+    return _restamp_nested_response_model(chunk, served_model)
+
+
 def _nested_response_of(chunk: BaseModel) -> object:
     if isinstance(
         chunk,
@@ -10275,6 +10401,8 @@ _SSE_NESTED_RESPONSE_MARKER: Final = b'"response"'
 _SSE_EVENT_OBJECT: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _JSON_OBJECT: Final = TypeAdapter(dict[object, object])
 _JSON_ARRAY: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+_NULLABLE_CHAT_CHOICE_FIELDS: Final = ("finish_reason", *VLLM_CHOICE_FIELDS)
+_JSON_OBJECTS: Final = TypeAdapter(tuple[dict[str, object], ...])
 
 
 def _restamp_nested_response_model_in_sse_frame(frame: bytes, target_model: str) -> bytes:
@@ -10344,73 +10472,78 @@ def _unencodable_indexes(items: Iterable[tuple[int, object]], lineage: frozenset
     return {index: _unencodable_part(item, lineage) for index, item in items if not _json_encodes(item)}
 
 
-def _serialize_chat_chunk_leniently(chunk: ModelResponseStream) -> bytes:
-    exclude: Final = _unencodable_keys(iter(chunk), frozenset({id(chunk)}))
-    if exclude:
-        verbose_proxy_logger.warning("Dropping streamed chunk fields that JSON cannot encode: %s", exclude)
-    jsonable: Final = chunk.model_dump(mode="json", exclude_none=True, exclude_unset=True, exclude=exclude)
-    return json.dumps(jsonable, ensure_ascii=True, separators=(",", ":")).encode()
-
-
 def _serialize_chat_chunk(chunk: ModelResponseStream) -> bytes:
+    null_choice_fields: Final = tuple(_null_chat_choice_fields(choice) for choice in chunk.choices)
     try:
-        return chunk.model_dump_json(exclude_none=True, exclude_unset=True).encode()
-    except PydanticSerializationError:
-        return _serialize_chat_chunk_leniently(chunk)
+        return _serialize_keeping_null_choice_fields(chunk, null_choice_fields)
+    except ValueError:
+        return _json_bytes(_with_null_choice_fields(_dump_encodable_fields(chunk), null_choice_fields))
 
 
 def _serialize_streaming_chunk(chunk: BaseModel) -> bytes:
-    choices: Final = _streaming_chunk_choices(chunk)
-    null_choice_fields: Final = tuple(_null_vllm_choice_fields(choice) for choice in choices)
-    if any(null_choice_fields):
-        serialized_chunk: Final = _serialize_keeping_null_choice_fields(chunk, choices, null_choice_fields)
-        if serialized_chunk is not None:
-            return serialized_chunk
-    if isinstance(chunk, ModelResponseStream):
-        return _serialize_chat_chunk(chunk)
-    return chunk.model_dump_json(exclude_none=True, exclude_unset=True).encode()
-
-
-def _serialize_keeping_null_choice_fields(
-    chunk: BaseModel, choices: Sequence[BaseModel], null_choice_fields: Sequence[Mapping[str, None]]
-) -> bytes | None:
-    try:
-        return json.dumps(
-            {
-                **_dump_set_fields(chunk, exclude=frozenset({"choices"})),
-                "choices": [
-                    {**_dump_set_fields(choice), **nulls}
-                    for choice, nulls in zip(choices, null_choice_fields, strict=True)
-                ],
-            },
-            separators=(",", ":"),
-            ensure_ascii=False,
-        ).encode()
-    except ValueError:
-        return None
-
-
-def _streaming_chunk_choices(chunk: BaseModel) -> Sequence[BaseModel]:
     match chunk:
-        case ModelResponseStream() | TextCompletionResponse():
-            return chunk.choices
+        case ModelResponseStream():
+            return _serialize_chat_chunk(chunk)
+        case TextCompletionResponse():
+            null_choice_fields: Final = tuple(_null_vllm_choice_fields(choice) for choice in chunk.choices)
+            return _serialize_keeping_null_choice_fields(chunk, null_choice_fields)
         case _:
-            return ()
+            return chunk.model_dump_json(exclude_none=True, exclude_unset=True).encode()
+
+
+def _serialize_keeping_null_choice_fields(chunk: BaseModel, null_choice_fields: Sequence[Mapping[str, None]]) -> bytes:
+    if not any(null_choice_fields):
+        return chunk.model_dump_json(exclude_none=True, exclude_unset=True).encode()
+    payload: Final = chunk.model_dump(mode="json", exclude_none=True, exclude_unset=True)
+    return _json_bytes(_with_null_choice_fields(payload, null_choice_fields))
+
+
+def _with_null_choice_fields(
+    payload: Mapping[str, object], null_choice_fields: Sequence[Mapping[str, None]]
+) -> Mapping[str, object]:
+    choices: Final = _JSON_OBJECTS.validate_python(payload.get("choices", ()))
+    return {
+        **payload,
+        "choices": [{**choice, **nulls} for choice, nulls in zip(choices, null_choice_fields, strict=True)],
+    }
+
+
+def _json_bytes(payload: Mapping[str, object]) -> bytes:
+    try:
+        return to_json(payload, inf_nan_mode="null")
+    except PydanticSerializationError:
+        return json.dumps(
+            to_jsonable_python(payload, inf_nan_mode="null"), ensure_ascii=True, separators=(",", ":")
+        ).encode()
+
+
+def _null_chat_choice_fields(choice: StreamingChoices) -> Mapping[str, None]:
+    choice_extras: Final = choice.model_extra or {}
+    return MappingProxyType(
+        {
+            field: None
+            for field in _NULLABLE_CHAT_CHOICE_FIELDS
+            if field in choice_extras and choice_extras[field] is None
+        }
+    )
 
 
 def _null_vllm_choice_fields(choice: BaseModel) -> Mapping[str, None]:
     return MappingProxyType({field: None for field, value in _vllm_choice_fields(choice).items() if value is None})
 
 
-def _dump_set_fields(model: BaseModel, exclude: AbstractSet[str] = frozenset()) -> Mapping[str, object]:
-    return model.model_dump(mode="json", exclude_none=True, exclude_unset=True, exclude=set(exclude))
+def _dump_encodable_fields(chunk: ModelResponseStream) -> Mapping[str, object]:
+    exclude: Final = _unencodable_keys(iter(chunk), frozenset({id(chunk)}))
+    if exclude:
+        verbose_proxy_logger.warning("Dropping streamed chunk fields that JSON cannot encode: %s", exclude)
+    return chunk.model_dump(mode="json", exclude_none=True, exclude_unset=True, exclude=exclude)
 
 
 async def _apply_streaming_chunk_hooks(
     *,
-    chunk: Any,
+    chunk: object,
     user_api_key_dict: UserAPIKeyAuth,
-    request_data: dict,
+    request_data: dict[str, object],
     str_so_far: str,
 ) -> tuple[object, str]:
     chunk = await proxy_logging_obj.async_post_call_streaming_hook(
@@ -10668,7 +10801,7 @@ def _make_keepalive_resolver(request_data: Mapping[str, object]) -> Callable[[ob
     return _resolve
 
 
-def _transcription_sse_error_frame(client_error: Exception) -> str:
+def openai_sse_error_frame(client_error: Exception) -> str:
     status_code: Final = error_status_code(client_error, 500)
     error_returned: Final = json.dumps(
         {
@@ -10691,7 +10824,7 @@ def _transcription_sse_error_frame(client_error: Exception) -> str:
 async def async_data_generator(
     response,
     user_api_key_dict: UserAPIKeyAuth,
-    request_data: dict,
+    request_data: dict[str, object],
     request: Request | None = None,
     *,
     responses_stream_errors: bool = False,
@@ -10700,6 +10833,7 @@ async def async_data_generator(
     verbose_proxy_logger.debug("inside generator")
     stream_completed = False
     client_disconnected = False
+    arm_disconnect_drain(response)
     error_state: Final = ResponsesStreamErrorState() if responses_stream_errors else None
     ends_with_openai_done: Final = not responses_stream_errors and not request_data.get(
         "_litellm_skip_openai_stream_done"
@@ -10716,7 +10850,7 @@ async def async_data_generator(
     )
     stream_source: AsyncIterator[object] | None = None  # rebind-ok: bound once the keepalive policy resolves
     stream_started: bool = False  # rebind-ok: set once a ping or a hook-cleared chunk is sent, then errors go in-band
-    provider_output_started: bool = False  # rebind-ok: set on the first provider chunk, which partial billing settles
+    provider_answered = False  # rebind-ok: set once the provider's first chunk arrives
     try:
         error_message: str | None = None
         requested_model_from_client: Final = _get_client_requested_model_for_streaming(request_data=request_data)
@@ -10728,7 +10862,8 @@ async def async_data_generator(
         model_mismatch_logged = False
         fallback_metadata_event_sent = False
         include_fallback_errors: Final = _should_include_fallback_errors(request_data)
-        return_raw_model_name: Final = should_return_raw_model_name(request_data)
+        response_model_settings: Final = current_general_settings()
+        return_raw_model_name: Final = should_return_raw_model_name(request_data, response_model_settings)
         # Use a running string instead of list + join to avoid O(n^2) overhead.
         # Previously "".join(str_so_far_parts) was called every chunk, re-joining
         # the entire accumulated response. String += is O(n) amortized total.
@@ -10780,7 +10915,7 @@ async def async_data_generator(
                 yield ": ping\n\n"
                 continue
             chunk = item
-            provider_output_started = True
+            provider_answered = True
             chunk_received_at = time.perf_counter()
             if needs_per_chunk_hook:
                 ### CALL HOOKS ### - modify outgoing data
@@ -10820,6 +10955,7 @@ async def async_data_generator(
                 model_mismatch_logged=model_mismatch_logged,
                 fallback_was_attempted=fallback_was_attempted,
                 fallback_model_from_metadata=fallback_model_from_metadata,
+                response_model_settings=response_model_settings,
             )
 
             if strip_stream_usage and is_injected_stream_usage_artifact(chunk):
@@ -10925,11 +11061,14 @@ async def async_data_generator(
         raise
     except Exception as e:  # noqa: BLE001  # stream boundary: any failure must end the SSE body as an error event
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.async_data_generator(): Exception occured - %s", e)
-        replacement: Final = await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict,
-            original_exception=e,
-            request_data=request_data,
-            dispatched_call_type=dispatched_call_type,
+        replacement: Final = await ProxyLogging.shield_refused_stream_failure_report(
+            proxy_logging_obj.post_call_failure_hook(
+                user_api_key_dict=user_api_key_dict,
+                original_exception=e,
+                request_data=request_data,
+                dispatched_call_type=dispatched_call_type,
+            ),
+            request_data.get("litellm_logging_obj"),
         )
         client_error: Final[Exception] = e if replacement is None else replacement
         verbose_proxy_logger.debug(
@@ -10939,7 +11078,11 @@ async def async_data_generator(
 
         if error_state is not None:
             stream_completed = True
-            error_frame: Final = error_state.format_failure(client_error)
+            error_frame: Final = (
+                error_state.format_error(sse_error_payload(client_error)[1])
+                if error_state.terminal_emitted and isinstance(client_error, HTTPException)
+                else error_state.format_failure(client_error)
+            )
             if error_frame is not None:
                 yield error_frame
             if ends_with_openai_done:
@@ -10953,7 +11096,9 @@ async def async_data_generator(
                 if isinstance(client_error, HTTPException)
                 else route_failure_proxy_exception(
                     client_error,
-                    str(attribute_of(client_error, "message", client_error)),
+                    redact_internal_details_from_client_message(
+                        str(attribute_of(client_error, "message", client_error))
+                    ),
                     status.HTTP_500_INTERNAL_SERVER_ERROR,
                 ).to_dict()
             },
@@ -10973,15 +11118,17 @@ async def async_data_generator(
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
             release_reservation_if_unbilled=client_disconnected
-            and not provider_output_started
+            and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),
+            left_before_provider_output=client_disconnected
+            and not provider_answered
             and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),
         )
 
 
 def select_data_generator(
-    response,
+    response: object,
     user_api_key_dict: UserAPIKeyAuth,
-    request_data: dict,
+    request_data: dict[str, object],
     request: Request | None = None,
     *,
     responses_stream_errors: bool = False,
@@ -11021,12 +11168,12 @@ def get_litellm_model_info(model: dict = {}) -> Mapping[str, object]:
         return {}
 
 
-def on_backoff(details):
+def on_backoff(details: Mapping[str, object]) -> None:
     # The 'tries' key in the details dictionary contains the number of completed tries
     verbose_proxy_logger.debug("Backing off... this was attempt # %s", details["tries"])
 
 
-def giveup(e):
+def giveup(e: object) -> bool:
     result: Final = not (
         isinstance(e, ProxyException)
         and getattr(e, "message", None) is not None
@@ -11055,6 +11202,15 @@ class ProxyStartupEvent:
     async def refresh_model_info() -> None:
         if llm_router is not None:
             await llm_router.aapply(ChangeSet(refresh_model_info=True))
+
+    @staticmethod
+    def model_info_refresh_disabled() -> bool:
+        return general_settings.get("disable_model_info_refresh") is True
+
+    @staticmethod
+    def schedule_model_info_refresh() -> None:
+        if not ProxyStartupEvent.model_info_refresh_disabled():
+            asyncio.create_task(ProxyStartupEvent.refresh_model_info())
 
     @staticmethod
     def warn_budget_without_db(max_budget: float | None, prisma_client: PrismaClient | None) -> None:
@@ -11197,12 +11353,7 @@ class ProxyStartupEvent:
             return None
 
         coordination_redis_cache: Final = build_redis_usage_cache(coordination_params.model_dump(exclude_none=True))
-        _attach_redis_usage_cache(
-            coordination_redis_cache,
-            enable_redis_auth_cache=litellm_settings.get("enable_redis_auth_cache", False) is True,
-        )
-        if llm_router is not None and llm_router.health().store.redis_cache is None:
-            llm_router.apply(ChangeSet(redis_cache=coordination_redis_cache))
+        _attach_coordination_redis(coordination_redis_cache, litellm_settings=litellm_settings, llm_router=llm_router)
         verbose_proxy_logger.info(
             "coordination_redis: using the standalone Redis saved in the database "
             "for usage tracking, rate limiting, and cross-pod coordination."
@@ -11489,7 +11640,7 @@ class ProxyStartupEvent:
     @classmethod
     async def initialize_scheduled_background_jobs(
         cls,
-        general_settings: dict,
+        general_settings: dict[str, object],
         prisma_client: PrismaClient,
         proxy_budget_rescheduler_min_time: int,
         proxy_budget_rescheduler_max_time: int,
@@ -11523,8 +11674,9 @@ class ProxyStartupEvent:
             executors={
                 "default": scheduler_executor,
             },
-            # Disable timezone awareness to reduce computation
-            timezone=None,
+            # APScheduler times each sleep by wall clock in this zone, so a zone with DST would
+            # stretch the sleep that spans a spring-forward by an hour
+            timezone=timezone.utc,
         )
 
         # Use fixed intervals with small random offset instead of jitter
@@ -11546,8 +11698,14 @@ class ProxyStartupEvent:
         ### PROXY WORKER HEARTBEAT ###
         worker_heartbeat: Final = ProxyWorkerHeartbeat(prisma_client=prisma_client)
         await worker_heartbeat.beat()
+        await destructive_migration_runner.tick(prisma_client)
+
+        async def beat_then_migrate() -> None:
+            await worker_heartbeat.beat()
+            await destructive_migration_runner.tick(prisma_client)
+
         scheduler.add_job(
-            worker_heartbeat.beat,
+            traced_background_job("worker_heartbeat", beat_then_migrate),
             "interval",
             seconds=PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS,
             id="proxy_worker_heartbeat_job",
@@ -11565,7 +11723,7 @@ class ProxyStartupEvent:
             )
 
             scheduler.add_job(
-                budget_reset_job.reset_budget,
+                traced_background_job("budget_reset", budget_reset_job.reset_budget),
                 "interval",
                 seconds=budget_interval,
                 # REMOVED jitter parameter - major cause of memory leak
@@ -11576,7 +11734,7 @@ class ProxyStartupEvent:
 
         ### UPDATE SPEND ###
         scheduler.add_job(
-            update_spend,
+            traced_background_job("update_spend", update_spend),
             "interval",
             seconds=batch_writing_interval,
             # REMOVED jitter parameter - major cause of memory leak
@@ -11590,7 +11748,7 @@ class ProxyStartupEvent:
         from litellm.proxy.utils import commit_tool_discoveries
 
         scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # apscheduler is untyped
-            commit_tool_discoveries,
+            traced_background_job("commit_tool_discoveries", commit_tool_discoveries),
             "interval",
             seconds=batch_writing_interval,
             args=[prisma_client, proxy_logging_obj],
@@ -11605,7 +11763,7 @@ class ProxyStartupEvent:
         from litellm.proxy.utils import update_daily_tag_spend
 
         scheduler.add_job(
-            update_daily_tag_spend,
+            traced_background_job("update_daily_tag_spend", update_daily_tag_spend),
             "interval",
             seconds=tag_spend_update_interval,
             args=[prisma_client, proxy_logging_obj],
@@ -11620,7 +11778,7 @@ class ProxyStartupEvent:
 
         ### UPDATE GATEWAY REQUEST COUNTS (SGR) ###
         scheduler.add_job(
-            flush_gateway_requests,
+            traced_background_job("flush_gateway_requests", flush_gateway_requests),
             "interval",
             seconds=batch_writing_interval,
             args=(prisma_client, gateway_request_accumulator, _gateway_request_redis_buffer()),
@@ -11631,7 +11789,7 @@ class ProxyStartupEvent:
 
         ### UPDATE FAILED REQUEST COUNTS BY CALLER AND STATUS ###
         scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # apscheduler is untyped
-            flush_request_errors,
+            traced_background_job("flush_request_errors", flush_request_errors),
             "interval",
             seconds=batch_writing_interval,
             args=(prisma_client, request_error_accumulator, _request_error_redis_buffer()),
@@ -11682,12 +11840,22 @@ class ProxyStartupEvent:
 
         ### PERIODIC RELOADS (model cost map, anthropic beta headers) ###
         scheduler.add_job(
-            proxy_config.check_periodic_reloads,
+            traced_background_job("periodic_config_reload", proxy_config.check_periodic_reloads),
             "interval",
             seconds=config_reload_interval_seconds,
             args=[prisma_client],
             id="periodic_reload_job",
             replace_existing=True,
+            misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
+        )
+        scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # apscheduler is untyped
+            traced_background_job("skill_hub_refresh", proxy_config.refresh_cached_skills_when_due),
+            "interval",
+            seconds=config_reload_interval_seconds,
+            args=[prisma_client],
+            id="skill_hub_refresh_job",
+            replace_existing=True,
+            max_instances=1,
             misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
         )
 
@@ -11700,11 +11868,12 @@ class ProxyStartupEvent:
             # MEMORY LEAK FIX: Increase interval from 10s to 30s minimum
             # Frequent polling was causing excessive memory allocations
             scheduler.add_job(
-                proxy_config.add_deployment,
+                traced_background_job("deployment_reload", proxy_config.add_deployment),
                 "interval",
                 seconds=config_reload_interval_seconds,
                 # REMOVED jitter parameter - major cause of memory leak
                 args=[prisma_client, proxy_logging_obj],
+                kwargs={"skip_unchanged_mcp_catalog": True},
                 id="add_deployment_job",
                 replace_existing=True,
                 misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
@@ -11725,14 +11894,26 @@ class ProxyStartupEvent:
             # the add_deployment job that carries it in store_model_in_db=True mode is not scheduled.
             await proxy_config.reload_search_tools_from_db()
             if prisma_client is not None:
-                scheduler.add_job(
-                    proxy_config.reload_search_tools_from_db,
-                    "interval",
-                    seconds=config_reload_interval_seconds,
-                    id="reload_search_tools_job",
-                    replace_existing=True,
-                    misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
-                )
+                for job_id, job in (
+                    (
+                        "reload_search_tools_job",
+                        traced_background_job("search_tools_reload", proxy_config.reload_search_tools_from_db),
+                    ),
+                    (
+                        "sync_ui_settings_job",
+                        traced_background_job(
+                            "ui_settings_sync", partial(sync_ui_settings_to_general_settings, prisma_client)
+                        ),
+                    ),
+                ):
+                    scheduler.add_job(
+                        job,
+                        "interval",
+                        seconds=config_reload_interval_seconds,
+                        id=job_id,
+                        replace_existing=True,
+                        misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
+                    )
                 # DB-backed MCP servers are live objects in every mode, so the registry refresh that
                 # store_model_in_db=True deployments get via the add_deployment job must run here
                 # too; without it, a server whose OAuth discovery failed at startup is rebuilt only
@@ -11741,7 +11922,7 @@ class ProxyStartupEvent:
                 if not isinstance(mcp_reload_interval_seconds, int) or mcp_reload_interval_seconds <= 0:
                     mcp_reload_interval_seconds = 30
                 scheduler.add_job(
-                    proxy_config.reload_mcp_servers_from_db,
+                    traced_background_job("mcp_servers_reload", proxy_config.reload_mcp_servers_from_db),
                     "interval",
                     seconds=mcp_reload_interval_seconds,
                     id="reload_mcp_servers_job",
@@ -11764,6 +11945,33 @@ class ProxyStartupEvent:
 
         await cls._initialize_spend_tracking_background_jobs(scheduler=scheduler)
 
+        alerting: Final = as_object_list(general_settings.get("alerting")) or ()
+        if "email" in alerting and proxy_logging_obj.email_logging_instance is not None:
+            from litellm.proxy.spend_tracking.organization_budget_alerts import retry_organization_budget_alerts
+
+            scheduler.add_job(
+                traced_background_job("organization_budget_email_retry", retry_organization_budget_alerts),
+                "interval",
+                args=(prisma_client, proxy_logging_obj),
+                seconds=5,
+                id="organization_budget_email_retry",
+                replace_existing=True,
+                max_instances=1,
+            )
+
+        from litellm.proxy.common_utils.ldap_sync import initialize_ldap_sync, ldap_sync_settings
+
+        ldap_settings: Final = ldap_sync_settings(general_settings_view())
+        if ldap_settings is not None:
+            initialize_ldap_sync(
+                scheduler=scheduler,
+                settings=ldap_settings,
+                prisma_client=prisma_client,
+                pod_lock_manager=proxy_logging_obj.db_spend_update_writer.pod_lock_manager,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+            )
+
         cls._initialize_spend_capture_rate_check_job(
             scheduler=scheduler,
             proxy_logging_obj=proxy_logging_obj,
@@ -11779,7 +11987,7 @@ class ProxyStartupEvent:
                 await run_performance_alerts(PerformanceAlertRepository(prisma_client, enterprise=premium_user is True))
 
         scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # APScheduler does not provide typed job methods
-            run_performance_alerts_job,
+            traced_background_job("performance_alerts", run_performance_alerts_job),
             "interval",
             seconds=RUN_INTERVAL.total_seconds(),
             id="performance_alerts",
@@ -11795,7 +12003,7 @@ class ProxyStartupEvent:
 
             slack: Final = proxy_logging_obj.slack_alerting_instance
             email_connected: Final = bool(os.getenv("SMTP_HOST") and os.getenv("SMTP_SENDER_EMAIL"))
-            if not email_connected and not slack.performance_alert_webhooks():
+            if not email_connected and not slack.alert_summary_webhooks():
                 return
             if current_general_settings().get("performance_alerts_enabled", True) is not True:
                 return
@@ -11808,7 +12016,7 @@ class ProxyStartupEvent:
             ).run(slack)
 
         scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # APScheduler does not provide typed job methods
-            send_performance_alert_summaries,
+            traced_background_job("performance_alert_summaries", send_performance_alert_summaries),
             "interval",
             minutes=5,
             next_run_time=datetime.now(timezone.utc),
@@ -11847,7 +12055,7 @@ class ProxyStartupEvent:
                 )
 
             scheduler.add_job(
-                _scheduled_ptu_rollup,
+                traced_background_job("ptu_rollup", _scheduled_ptu_rollup),
                 "cron",
                 hour=0,
                 minute=15,
@@ -12059,7 +12267,7 @@ class ProxyStartupEvent:
                         LITELLM_KEY_ROTATION_CHECK_INTERVAL_SECONDS,
                     )
                     scheduler.add_job(
-                        key_rotation_manager.process_rotations,
+                        traced_background_job("key_rotation", key_rotation_manager.process_rotations),
                         "interval",
                         seconds=LITELLM_KEY_ROTATION_CHECK_INTERVAL_SECONDS,
                         id="key_rotation_job",
@@ -12076,7 +12284,7 @@ class ProxyStartupEvent:
             from litellm.constants import LITELLM_KEY_EXPIRY_ALERT_CHECK_INTERVAL_SECONDS
 
             scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # APScheduler stubs are incomplete
-                expiry_alert_manager.process_alerts,
+                traced_background_job("key_expiry_alerts", expiry_alert_manager.process_alerts),
                 "interval",
                 seconds=LITELLM_KEY_EXPIRY_ALERT_CHECK_INTERVAL_SECONDS,
                 id="key_expiry_alert_job",
@@ -12164,7 +12372,10 @@ class ProxyStartupEvent:
                         LITELLM_EXPIRED_UI_SESSION_KEY_CLEANUP_INTERVAL_SECONDS,
                     )
                     scheduler.add_job(
-                        expired_ui_session_key_cleanup_manager.cleanup_expired_keys,
+                        traced_background_job(
+                            "expired_ui_session_key_cleanup",
+                            expired_ui_session_key_cleanup_manager.cleanup_expired_keys,
+                        ),
                         "interval",
                         seconds=LITELLM_EXPIRED_UI_SESSION_KEY_CLEANUP_INTERVAL_SECONDS,
                         id=EXPIRED_UI_SESSION_KEY_CLEANUP_JOB_NAME,
@@ -12189,7 +12400,8 @@ class ProxyStartupEvent:
         prisma_client: PrismaClient,
         read_general_settings: Callable[[], Mapping[str, object]],
     ) -> None:
-        """The job always runs and re-reads ``spend_capture_rate_check`` each run; an absent setting clears the gauge."""
+        """The job always runs and re-reads ``spend_capture_rate_check`` each run; an absent setting, or the
+        experimental cost features flag being off, clears the gauge."""
         cls._spend_capture_rate_check_settings(read_general_settings())
 
         async def alert(message: str) -> None:
@@ -12208,7 +12420,7 @@ class ProxyStartupEvent:
 
         async def check() -> None:
             settings: Final = cls._spend_capture_rate_check_settings(read_general_settings())
-            if settings is None:
+            if settings is None or not spend_reconciliation_flag_enabled():
                 providers: Final[tuple[SpendCaptureProvider, ...]] = get_args(SpendCaptureProvider)
                 for provider in providers:
                     publish(provider, None)
@@ -12222,7 +12434,7 @@ class ProxyStartupEvent:
             )
 
         scheduler.add_job(
-            check,
+            traced_background_job("budget_alerts", check),
             "cron",
             hour=1,
             minute=15,
@@ -12288,7 +12500,7 @@ class ProxyStartupEvent:
                 await proxy_logging_obj.slack_alerting_instance.send_monthly_spend_report()
 
             scheduler.add_job(
-                _scheduled_weekly_spend_report,
+                traced_background_job("weekly_spend_report", _scheduled_weekly_spend_report),
                 "interval",
                 days=days,
                 next_run_time=datetime.now(timezone.utc) + timedelta(seconds=10 + random.randint(0, 300)),
@@ -12297,10 +12509,10 @@ class ProxyStartupEvent:
                 misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
             )
 
+            # a trigger built without a zone keeps the host's, and the report reads the host's local date
             scheduler.add_job(
-                _scheduled_monthly_spend_report,
-                "cron",
-                day=1,
+                traced_background_job("monthly_spend_report", _scheduled_monthly_spend_report),
+                CronTrigger(day=1),
                 id=MONTHLY_SPEND_REPORT_JOB_ID,
                 replace_existing=True,
             )
@@ -12325,7 +12537,7 @@ class ProxyStartupEvent:
                 await proxy_logging_obj.slack_alerting_instance.send_user_spend_alerts()
 
             scheduler.add_job(
-                _scheduled_user_spend_alerts,
+                traced_background_job("user_spend_alerts", _scheduled_user_spend_alerts),
                 "interval",
                 seconds=user_spend_check_interval,
                 next_run_time=datetime.now(timezone.utc) + timedelta(seconds=10 + random.randint(0, 60)),
@@ -12348,7 +12560,7 @@ class ProxyStartupEvent:
                     await proxy_logging_obj.slack_alerting_instance.send_fallback_stats_from_prometheus()
 
                 scheduler.add_job(
-                    _scheduled_fallback_stats,
+                    traced_background_job("fallback_stats", _scheduled_fallback_stats),
                     "cron",
                     hour=PROMETHEUS_FALLBACK_STATS_SEND_TIME_HOURS,
                     minute=0,
@@ -12400,10 +12612,6 @@ class ProxyStartupEvent:
 
             if hasattr(prisma_client, "start_db_health_watchdog_task"):
                 await prisma_client.start_db_health_watchdog_task()
-
-            # run a health check to ensure the DB is ready
-            if get_secret_bool("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", False) is not True:
-                await prisma_client.health_check()
 
             return prisma_client
         except Exception as e:
@@ -12655,7 +12863,7 @@ class _KeyModelListing:
 
 
 def _listed_model_info(
-    response_id: str, lookup_id: str, include_metadata: bool, fallback_type: str | None
+    response_id: str, lookup_id: str, include_metadata: bool, fallback_type: str | None, team_id: str | None
 ) -> "ModelInfoResponse":
     from litellm.proxy.utils import create_model_info_response
 
@@ -12665,6 +12873,7 @@ def _listed_model_info(
         include_metadata=include_metadata,
         fallback_type=fallback_type,
         llm_router=llm_router,
+        team_id=team_id,
     )
     model_info["id"] = response_id
     return model_info
@@ -12725,7 +12934,9 @@ async def _key_model_listing(
     )
     return _KeyModelListing(
         rows=tuple(
-            _listed_model_info(response_id, lookup_id, include_metadata, fallback_type)
+            _listed_model_info(
+                response_id, lookup_id, include_metadata, fallback_type, team_id or user_api_key_dict.team_id
+            )
             for response_id, lookup_id in entries
         ),
         entries=entries,
@@ -12841,9 +13052,10 @@ async def model_list(
     )
     client_headers: Final[Mapping[str, str]] = http_request.headers if http_request is not None else _EMPTY_HEADERS
     caller_aliases: Final = await request_caller_aliases(user_api_key_dict, team_id)
+    effective_team_id: Final = team_id or user_api_key_dict.team_id
     routing_names: Final = ClaudeCodeRoutingNames(
         llm_router,
-        team_id or user_api_key_dict.team_id,
+        effective_team_id,
         (*caller_aliases.rewrite, caller_aliases.router),
     )
 
@@ -12868,12 +13080,6 @@ async def model_list(
 
     hidden_names: Final = await _listing_hidden_names(healthy_only)
 
-    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import typesafe_allowlist_model_names
-
-    asks_for_allowlist_names: Final = (
-        include_model_access_groups is True and return_wildcard_routes is True and only_model_access_groups is not True
-    )
-
     # If scope=expand and user has admin privileges, return all proxy models
     if should_expand_scope:
         # Get all proxy models as if user is a proxy admin
@@ -12896,10 +13102,7 @@ async def model_list(
                 get_complete_model_list,
                 key_models=[],
                 team_models=[],
-                proxy_model_list=[
-                    *proxy_model_list,
-                    *(typesafe_allowlist_model_names() if asks_for_allowlist_names else ()),
-                ],
+                proxy_model_list=proxy_model_list,
                 user_model=None,
                 infer_model_from_keys=False,
                 return_wildcard_routes=include_wildcard_routes,
@@ -12930,6 +13133,7 @@ async def model_list(
                 include_metadata=include_metadata or False,
                 fallback_type=fallback_type,
                 llm_router=llm_router,
+                team_id=team_id or user_api_key_dict.team_id,
             )
             model_info["id"] = response_id
             model_data.append(model_info)
@@ -12955,6 +13159,9 @@ async def model_list(
             return create_anthropic_model_list_response(
                 admin_listing,
                 display_names=configured_display_names(admin_entries, llm_router),
+                descriptions=configured_descriptions(
+                    admin_entries, llm_router, team_id=effective_team_id, include_all_teams=effective_team_id is None
+                ),
                 listed_ids=claude_code_view_ids(
                     admin_listing,
                     client_headers,
@@ -12967,9 +13174,6 @@ async def model_list(
             object="list",
         )
 
-    offers_typesafe_allowlist_names: Final = (
-        asks_for_allowlist_names and team_id is None and user_api_key_has_admin_view(user_api_key_dict)
-    )
     key_listing: Final = await _key_model_listing(
         user_api_key_dict,
         caller_aliases,
@@ -12980,7 +13184,6 @@ async def model_list(
         include_wildcard_routes=include_wildcard_routes,
         include_metadata=include_metadata or False,
         fallback_type=fallback_type,
-        offered_model_names=typesafe_allowlist_model_names() if offers_typesafe_allowlist_names else (),
     )
     listing: Final = key_listing.rows
     entries: Final = key_listing.entries
@@ -13006,6 +13209,12 @@ async def model_list(
         return create_anthropic_model_list_response(
             listing,
             display_names=configured_display_names(labels, llm_router),
+            descriptions=configured_descriptions(
+                labels,
+                llm_router,
+                team_id=effective_team_id,
+                include_all_teams=effective_team_id is None and user_api_key_has_admin_view(user_api_key_dict),
+            ),
             listed_ids=claude_code_view_ids(
                 listing,
                 client_headers,
@@ -13148,6 +13357,7 @@ async def model_info(
         include_metadata=False,
         fallback_type=None,
         llm_router=llm_router,
+        team_id=team_id or user_api_key_dict.team_id,
     )
     response_id: Final = model_id if aliased_model_id else internal_to_public.get(resolved_model_id, model_id)
     return {**response, "id": response_id}
@@ -13258,6 +13468,7 @@ async def _stream_text_completion_passthrough_block(
     tags=["chat/completions"],
     responses={200: {"description": "Successful response"}, **ERROR_RESPONSES},
 )  # azure compatible endpoint
+@dispatches_url_model("model", "completion", group_alias="applied")
 async def chat_completion(
     request: Request,
     fastapi_response: Response,
@@ -13390,6 +13601,7 @@ async def chat_completion(
     dependencies=[Depends(user_api_key_auth)],
     tags=["completions"],
 )
+@dispatches_url_model("model", "completion", group_alias="applied")
 async def completion(
     request: Request,
     fastapi_response: Response,
@@ -13416,7 +13628,7 @@ async def completion(
     """
     global user_temperature, user_request_timeout, user_max_tokens, user_api_base
     data = {}
-    base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
+    base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data, route_type="atext_completion")
     try:
         data = await read_request_body(request=request)  # rebind-ok: pre-existing rebinding on a rename-only line
         base_llm_response_processor.data = data
@@ -13533,27 +13745,28 @@ async def completion(
 @router.post(
     "/v1/embeddings",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["embeddings"],
 )
 @router.post(
     "/embeddings",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["embeddings"],
 )
 @router.post(
     "/engines/{model:path}/embeddings",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["embeddings"],
 )  # azure compatible endpoint
 @router.post(
     "/openai/deployments/{model:path}/embeddings",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["embeddings"],
 )  # azure compatible endpoint
+@dispatches_url_model("model", "completion", group_alias="applied")
 async def embeddings(
     request: Request,
     fastapi_response: Response,
@@ -13579,7 +13792,7 @@ async def embeddings(
 """
     global proxy_logging_obj
     data: Final = await read_request_body(request=request)
-    base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
+    base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data, route_type="aembedding")
     try:
         ### HANDLE TOKEN ARRAY INPUT DECODING ###
         # This must happen BEFORE base_process_llm_request() since it modifies the input
@@ -13646,23 +13859,30 @@ async def embeddings(
         return response
     except Exception as e:
         raise await base_llm_response_processor.handle_llm_api_exception(
-            e=e,
+            e=_embedding_block_exception(e) if isinstance(e, ModifyResponseException) else e,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
             version=version,
         )
 
 
+def _embedding_block_exception(block: ModifyResponseException) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail={"error": "Violated guardrail policy", "reason": block.message},
+    )
+
+
 @router.post(
     "/v1/moderations",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["moderations"],
 )
 @router.post(
     "/moderations",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["moderations"],
 )
 async def moderations(
@@ -13682,11 +13902,11 @@ async def moderations(
     """
     global proxy_logging_obj
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
-    data: dict = {"litellm_call_id": litellm_call_id}
+    data: dict[str, object] = {"litellm_call_id": litellm_call_id}
     try:
-        # Use orjson to parse JSON data, orjson speeds up requests significantly
-        body: Final = await request.body()
-        data = orjson.loads(body) | data
+        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
+        body: Final = await read_json_route_body(request)
+        data = meteorjson.loads(body) | data
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -13851,9 +14071,9 @@ async def audio_speech(
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
     data: dict[str, object] = {"litellm_call_id": litellm_call_id}
     try:
-        # Use orjson to parse JSON data, orjson speeds up requests significantly
-        body: Final = await request.body()
-        data = orjson.loads(body) | data
+        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
+        body: Final = await read_json_route_body(request)
+        data = meteorjson.loads(body) | data
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -13970,7 +14190,9 @@ async def audio_speech(
             raise HTTPException(
                 status_code=e.status_code,
                 detail=e.detail,
-                headers=headers_with_litellm_call_id(e.headers, litellm_call_id),
+                headers=under_caller_headers(
+                    relayable_headers(e.headers or {}), {LITELLM_CALL_ID_HEADER: litellm_call_id}
+                ),
             )
         raise route_failure_proxy_exception(
             e,
@@ -13985,6 +14207,22 @@ def _form_fields_without_file(form_data: Mapping[str, object]) -> Mapping[str, o
     return {key: value for key, value in form_data.items() if key != "file"}
 
 
+PLAIN_TEXT_TRANSCRIPTION_FORMATS: Final = frozenset({"text", "srt", "vtt"})
+
+
+def _transcription_failure_headers(
+    litellm_call_id: str | None, data: Mapping[str, object]
+) -> dict[str, str] | None:  # mutable-ok: ProxyException.headers
+    logging_obj: Final = data.get("litellm_logging_obj")
+    model_id: Final = ProxyBaseLLMRequestProcessing(data=dict(data)).maybe_get_model_id(
+        logging_obj if isinstance(logging_obj, LiteLLMLoggingObj) else None
+    )
+    call_id_headers: Final = litellm_call_id_headers(litellm_call_id)
+    if not isinstance(model_id, str) or not model_id:
+        return call_id_headers
+    return {**(call_id_headers or {}), "x-litellm-model-id": model_id}
+
+
 @router.post(
     "/v1/audio/transcriptions",
     dependencies=[Depends(user_api_key_auth)],
@@ -13992,7 +14230,10 @@ def _form_fields_without_file(form_data: Mapping[str, object]) -> Mapping[str, o
     responses={
         200: {
             "model": TranscriptionResponse,
-            "content": {"text/event-stream": {"schema": {"type": "string"}}},
+            "content": {
+                "text/event-stream": {"schema": {"type": "string"}},
+                "text/plain": {"schema": {"type": "string"}},
+            },
         }
     },
 )
@@ -14003,7 +14244,10 @@ def _form_fields_without_file(form_data: Mapping[str, object]) -> Mapping[str, o
     responses={
         200: {
             "model": TranscriptionResponse,
-            "content": {"text/event-stream": {"schema": {"type": "string"}}},
+            "content": {
+                "text/event-stream": {"schema": {"type": "string"}},
+                "text/plain": {"schema": {"type": "string"}},
+            },
         }
     },
 )
@@ -14020,11 +14264,12 @@ async def audio_transcriptions(
     """
     global proxy_logging_obj
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
-    data: dict = {"litellm_call_id": litellm_call_id}
+    data: dict[str, object] = {"litellm_call_id": litellm_call_id}
     try:
-        # Use orjson to parse JSON data, orjson speeds up requests significantly
+        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
         form_data: Final = await get_form_data(request)
-        data = {**_form_fields_without_file(form_data), **data}
+        requested_response_format: Final = form_data.get("response_format")
+        data = {**decode_form_fallbacks(_form_fields_without_file(form_data)), **data}
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -14140,7 +14385,7 @@ async def audio_transcriptions(
                             else data
                         ),
                     )
-                    yield _transcription_sse_error_frame(stream_error if replacement is None else replacement)
+                    yield openai_sse_error_frame(stream_error if replacement is None else replacement)
                     yield TRANSCRIPTION_STREAM_DONE_FRAME
                 finally:
                     with anyio.CancelScope(shield=True):
@@ -14158,6 +14403,11 @@ async def audio_transcriptions(
                 headers=response_headers,
             )
 
+        if requested_response_format in PLAIN_TEXT_TRANSCRIPTION_FORMATS and isinstance(
+            response, TranscriptionResponse
+        ):
+            return PlainTextResponse(content=response.text or "", headers=response_headers)
+
         fastapi_response.headers.update(response_headers)
 
         return response
@@ -14169,18 +14419,19 @@ async def audio_transcriptions(
             dispatched_call_type=CallTypes.atranscription.value,
         )
         log_llm_api_exception(e, litellm_call_id)
+        failure_headers: Final = _transcription_failure_headers(litellm_call_id, data)
         if isinstance(e, HTTPException):
             raise route_failure_proxy_exception(
                 e,
                 str(attribute_of(e, "message", e.detail)),
                 status.HTTP_400_BAD_REQUEST,
-                headers=litellm_call_id_headers(litellm_call_id),
+                headers=failure_headers,
             )
         raise route_failure_proxy_exception(
             e,
             str(attribute_of(e, "message", e)),
             status.HTTP_500_INTERNAL_SERVER_ERROR,
-            headers=litellm_call_id_headers(litellm_call_id),
+            headers=failure_headers,
             openai_code=getattr(e, "code", None),
         )
 
@@ -14639,650 +14890,6 @@ async def live_sessions_websocket_endpoint(
     )
 
 
-######################################################################
-
-#                          /v1/assistant Endpoints
-
-
-######################################################################
-
-
-@router.get(
-    "/v1/assistants",
-    dependencies=[Depends(user_api_key_auth)],
-    tags=["assistants"],
-)
-@router.get(
-    "/assistants",
-    dependencies=[Depends(user_api_key_auth)],
-    tags=["assistants"],
-)
-async def get_assistants(
-    request: Request,
-    fastapi_response: Response,
-    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
-    """
-    Returns a list of assistants.
-
-    API Reference docs - https://platform.openai.com/docs/api-reference/assistants/listAssistants
-    """
-    global proxy_logging_obj
-    data: dict = {}
-    try:
-        # Use orjson to parse JSON data, orjson speeds up requests significantly
-        await request.body()
-
-        # Include original request and headers in the data
-        data = await add_litellm_data_to_request(
-            data=data,
-            request=request,
-            general_settings=general_settings,
-            user_api_key_dict=user_api_key_dict,
-            version=version,
-            proxy_config=proxy_config,
-        )
-
-        # for now use custom_llm_provider=="openai" -> this will change as LiteLLM adds more providers for acreate_batch
-        if llm_router is None:
-            raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.no_llm_router.value})
-        response: Final = _UNTYPED_VALUE.validate_python(await llm_router.aget_assistants(**data))
-
-        ### ALERTING ###
-        asyncio.create_task(
-            proxy_logging_obj.update_request_status(litellm_call_id=data.get("litellm_call_id", ""), status="success")
-        )
-
-        ### RESPONSE HEADERS ###
-        hidden_params: Final = getattr(response, "_hidden_params", {}) or {}
-        model_id: Final = hidden_params.get("model_id", None) or ""
-        cache_key: Final = hidden_params.get("cache_key", None) or ""
-        api_base: Final = hidden_params.get("api_base", None) or ""
-
-        fastapi_response.headers.update(
-            ProxyBaseLLMRequestProcessing.get_custom_headers(
-                user_api_key_dict=user_api_key_dict,
-                model_id=model_id,
-                cache_key=cache_key,
-                api_base=api_base,
-                version=version,
-                model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
-                request_data=data,
-                hidden_params=hidden_params,
-            )
-        )
-
-        return response
-    except Exception as e:
-        await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
-        )
-        verbose_proxy_logger.error("litellm.proxy.proxy_server.get_assistants(): Exception occured - %s", e)
-        verbose_proxy_logger.debug(traceback.format_exc())
-        raise proxy_exception_from_route_error(e)
-
-
-@router.post(
-    "/v1/assistants",
-    dependencies=[Depends(user_api_key_auth)],
-    tags=["assistants"],
-)
-@router.post(
-    "/assistants",
-    dependencies=[Depends(user_api_key_auth)],
-    tags=["assistants"],
-)
-async def create_assistant(
-    request: Request,
-    fastapi_response: Response,
-    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
-    """
-    Create assistant
-
-    API Reference docs - https://platform.openai.com/docs/api-reference/assistants/createAssistant
-    """
-    global proxy_logging_obj
-    data = {}  # ensure data always dict
-    try:
-        # Use orjson to parse JSON data, orjson speeds up requests significantly
-        body: Final = await request.body()
-        data = orjson.loads(body)
-
-        # Include original request and headers in the data
-        data = await add_litellm_data_to_request(
-            data=data,
-            request=request,
-            general_settings=general_settings,
-            user_api_key_dict=user_api_key_dict,
-            version=version,
-            proxy_config=proxy_config,
-        )
-
-        # for now use custom_llm_provider=="openai" -> this will change as LiteLLM adds more providers for acreate_batch
-        if llm_router is None:
-            raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.no_llm_router.value})
-        response: Final = _UNTYPED_VALUE.validate_python(await llm_router.acreate_assistants(**data))
-
-        ### ALERTING ###
-        asyncio.create_task(
-            proxy_logging_obj.update_request_status(litellm_call_id=data.get("litellm_call_id", ""), status="success")
-        )
-
-        ### RESPONSE HEADERS ###
-        hidden_params: Final = getattr(response, "_hidden_params", {}) or {}
-        model_id: Final = hidden_params.get("model_id", None) or ""
-        cache_key: Final = hidden_params.get("cache_key", None) or ""
-        api_base: Final = hidden_params.get("api_base", None) or ""
-
-        fastapi_response.headers.update(
-            ProxyBaseLLMRequestProcessing.get_custom_headers(
-                user_api_key_dict=user_api_key_dict,
-                model_id=model_id,
-                cache_key=cache_key,
-                api_base=api_base,
-                version=version,
-                model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
-                request_data=data,
-                hidden_params=hidden_params,
-            )
-        )
-
-        return response
-    except Exception as e:
-        await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
-        )
-        verbose_proxy_logger.error("litellm.proxy.proxy_server.create_assistant(): Exception occured - %s", e)
-        verbose_proxy_logger.debug(traceback.format_exc())
-        raise proxy_exception_from_route_error(e)
-
-
-@router.delete(
-    "/v1/assistants/{assistant_id:path}",
-    dependencies=[Depends(user_api_key_auth)],
-    tags=["assistants"],
-)
-@router.delete(
-    "/assistants/{assistant_id:path}",
-    dependencies=[Depends(user_api_key_auth)],
-    tags=["assistants"],
-)
-async def delete_assistant(
-    request: Request,
-    assistant_id: str,
-    fastapi_response: Response,
-    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
-    """
-    Delete assistant
-
-    API Reference docs - https://platform.openai.com/docs/api-reference/assistants/createAssistant
-    """
-    global proxy_logging_obj
-    data: dict = {}
-    try:
-        # Use orjson to parse JSON data, orjson speeds up requests significantly
-
-        # Include original request and headers in the data
-        data = await add_litellm_data_to_request(
-            data=data,
-            request=request,
-            general_settings=general_settings,
-            user_api_key_dict=user_api_key_dict,
-            version=version,
-            proxy_config=proxy_config,
-        )
-
-        # for now use custom_llm_provider=="openai" -> this will change as LiteLLM adds more providers for acreate_batch
-        if llm_router is None:
-            raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.no_llm_router.value})
-        response: Final = _UNTYPED_VALUE.validate_python(
-            await llm_router.adelete_assistant(assistant_id=assistant_id, **data)
-        )
-
-        ### ALERTING ###
-        asyncio.create_task(
-            proxy_logging_obj.update_request_status(litellm_call_id=data.get("litellm_call_id", ""), status="success")
-        )
-
-        ### RESPONSE HEADERS ###
-        hidden_params: Final = getattr(response, "_hidden_params", {}) or {}
-        model_id: Final = hidden_params.get("model_id", None) or ""
-        cache_key: Final = hidden_params.get("cache_key", None) or ""
-        api_base: Final = hidden_params.get("api_base", None) or ""
-
-        fastapi_response.headers.update(
-            ProxyBaseLLMRequestProcessing.get_custom_headers(
-                user_api_key_dict=user_api_key_dict,
-                model_id=model_id,
-                cache_key=cache_key,
-                api_base=api_base,
-                version=version,
-                model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
-                request_data=data,
-                hidden_params=hidden_params,
-            )
-        )
-
-        return response
-    except Exception as e:
-        await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
-        )
-        verbose_proxy_logger.error("litellm.proxy.proxy_server.delete_assistant(): Exception occured - %s", e)
-        verbose_proxy_logger.debug(traceback.format_exc())
-        raise proxy_exception_from_route_error(e)
-
-
-@router.post(
-    "/v1/threads",
-    dependencies=[Depends(user_api_key_auth)],
-    tags=["assistants"],
-)
-@router.post(
-    "/threads",
-    dependencies=[Depends(user_api_key_auth)],
-    tags=["assistants"],
-)
-async def create_threads(
-    request: Request,
-    fastapi_response: Response,
-    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
-    """
-    Create a thread.
-
-    API Reference - https://platform.openai.com/docs/api-reference/threads/createThread
-    """
-    global proxy_logging_obj
-    data: dict = {}
-    try:
-        # Use orjson to parse JSON data, orjson speeds up requests significantly
-        await request.body()
-
-        # Include original request and headers in the data
-        data = await add_litellm_data_to_request(
-            data=data,
-            request=request,
-            general_settings=general_settings,
-            user_api_key_dict=user_api_key_dict,
-            version=version,
-            proxy_config=proxy_config,
-        )
-
-        # for now use custom_llm_provider=="openai" -> this will change as LiteLLM adds more providers for acreate_batch
-        if llm_router is None:
-            raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.no_llm_router.value})
-        response: Final = _UNTYPED_VALUE.validate_python(await llm_router.acreate_thread(**data))
-
-        ### ALERTING ###
-        asyncio.create_task(
-            proxy_logging_obj.update_request_status(litellm_call_id=data.get("litellm_call_id", ""), status="success")
-        )
-
-        ### RESPONSE HEADERS ###
-        hidden_params: Final = getattr(response, "_hidden_params", {}) or {}
-        model_id: Final = hidden_params.get("model_id", None) or ""
-        cache_key: Final = hidden_params.get("cache_key", None) or ""
-        api_base: Final = hidden_params.get("api_base", None) or ""
-
-        fastapi_response.headers.update(
-            ProxyBaseLLMRequestProcessing.get_custom_headers(
-                user_api_key_dict=user_api_key_dict,
-                model_id=model_id,
-                cache_key=cache_key,
-                api_base=api_base,
-                version=version,
-                model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
-                request_data=data,
-                hidden_params=hidden_params,
-            )
-        )
-
-        return response
-    except Exception as e:
-        await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
-        )
-        verbose_proxy_logger.error("litellm.proxy.proxy_server.create_threads(): Exception occured - %s", e)
-        verbose_proxy_logger.debug(traceback.format_exc())
-        raise proxy_exception_from_route_error(e)
-
-
-@router.get(
-    "/v1/threads/{thread_id}",
-    dependencies=[Depends(user_api_key_auth)],
-    tags=["assistants"],
-)
-@router.get(
-    "/threads/{thread_id}",
-    dependencies=[Depends(user_api_key_auth)],
-    tags=["assistants"],
-)
-async def get_thread(
-    request: Request,
-    thread_id: str,
-    fastapi_response: Response,
-    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
-    """
-    Retrieves a thread.
-
-    API Reference - https://platform.openai.com/docs/api-reference/threads/getThread
-    """
-    global proxy_logging_obj
-    data: dict = {}
-    try:
-        # Include original request and headers in the data
-        data = await add_litellm_data_to_request(
-            data=data,
-            request=request,
-            general_settings=general_settings,
-            user_api_key_dict=user_api_key_dict,
-            version=version,
-            proxy_config=proxy_config,
-        )
-
-        # for now use custom_llm_provider=="openai" -> this will change as LiteLLM adds more providers for acreate_batch
-        if llm_router is None:
-            raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.no_llm_router.value})
-        response: Final = _UNTYPED_VALUE.validate_python(await llm_router.aget_thread(thread_id=thread_id, **data))
-
-        ### ALERTING ###
-        asyncio.create_task(
-            proxy_logging_obj.update_request_status(litellm_call_id=data.get("litellm_call_id", ""), status="success")
-        )
-
-        ### RESPONSE HEADERS ###
-        hidden_params: Final = getattr(response, "_hidden_params", {}) or {}
-        model_id: Final = hidden_params.get("model_id", None) or ""
-        cache_key: Final = hidden_params.get("cache_key", None) or ""
-        api_base: Final = hidden_params.get("api_base", None) or ""
-
-        fastapi_response.headers.update(
-            ProxyBaseLLMRequestProcessing.get_custom_headers(
-                user_api_key_dict=user_api_key_dict,
-                model_id=model_id,
-                cache_key=cache_key,
-                api_base=api_base,
-                version=version,
-                model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
-                request_data=data,
-                hidden_params=hidden_params,
-            )
-        )
-
-        return response
-    except Exception as e:
-        await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
-        )
-        verbose_proxy_logger.error("litellm.proxy.proxy_server.get_thread(): Exception occured - %s", e)
-        verbose_proxy_logger.debug(traceback.format_exc())
-        raise proxy_exception_from_route_error(e)
-
-
-@router.post(
-    "/v1/threads/{thread_id}/messages",
-    dependencies=[Depends(user_api_key_auth)],
-    tags=["assistants"],
-)
-@router.post(
-    "/threads/{thread_id}/messages",
-    dependencies=[Depends(user_api_key_auth)],
-    tags=["assistants"],
-)
-async def add_messages(
-    request: Request,
-    thread_id: str,
-    fastapi_response: Response,
-    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
-    """
-    Create a message.
-
-    API Reference - https://platform.openai.com/docs/api-reference/messages/createMessage
-    """
-    global proxy_logging_obj
-    data: dict = {}
-    try:
-        # Use orjson to parse JSON data, orjson speeds up requests significantly
-        body: Final = await request.body()
-        data = orjson.loads(body)
-
-        # Include original request and headers in the data
-        data = await add_litellm_data_to_request(
-            data=data,
-            request=request,
-            general_settings=general_settings,
-            user_api_key_dict=user_api_key_dict,
-            version=version,
-            proxy_config=proxy_config,
-        )
-
-        # for now use custom_llm_provider=="openai" -> this will change as LiteLLM adds more providers for acreate_batch
-        if llm_router is None:
-            raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.no_llm_router.value})
-        response: Final = _UNTYPED_VALUE.validate_python(await llm_router.a_add_message(thread_id=thread_id, **data))
-
-        ### ALERTING ###
-        asyncio.create_task(
-            proxy_logging_obj.update_request_status(litellm_call_id=data.get("litellm_call_id", ""), status="success")
-        )
-
-        ### RESPONSE HEADERS ###
-        hidden_params: Final = getattr(response, "_hidden_params", {}) or {}
-        model_id: Final = hidden_params.get("model_id", None) or ""
-        cache_key: Final = hidden_params.get("cache_key", None) or ""
-        api_base: Final = hidden_params.get("api_base", None) or ""
-
-        fastapi_response.headers.update(
-            ProxyBaseLLMRequestProcessing.get_custom_headers(
-                user_api_key_dict=user_api_key_dict,
-                model_id=model_id,
-                cache_key=cache_key,
-                api_base=api_base,
-                version=version,
-                model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
-                request_data=data,
-                hidden_params=hidden_params,
-            )
-        )
-
-        return response
-    except Exception as e:
-        await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
-        )
-        verbose_proxy_logger.error("litellm.proxy.proxy_server.add_messages(): Exception occured - %s", e)
-        verbose_proxy_logger.debug(traceback.format_exc())
-        raise proxy_exception_from_route_error(e)
-
-
-@router.get(
-    "/v1/threads/{thread_id}/messages",
-    dependencies=[Depends(user_api_key_auth)],
-    tags=["assistants"],
-)
-@router.get(
-    "/threads/{thread_id}/messages",
-    dependencies=[Depends(user_api_key_auth)],
-    tags=["assistants"],
-)
-async def get_messages(
-    request: Request,
-    thread_id: str,
-    fastapi_response: Response,
-    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
-    """
-    Returns a list of messages for a given thread.
-
-    API Reference - https://platform.openai.com/docs/api-reference/messages/listMessages
-    """
-    global proxy_logging_obj
-    data: dict = {}
-    try:
-        # Include original request and headers in the data
-        data = await add_litellm_data_to_request(
-            data=data,
-            request=request,
-            general_settings=general_settings,
-            user_api_key_dict=user_api_key_dict,
-            version=version,
-            proxy_config=proxy_config,
-        )
-
-        # for now use custom_llm_provider=="openai" -> this will change as LiteLLM adds more providers for acreate_batch
-        if llm_router is None:
-            raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.no_llm_router.value})
-        response: Final = _UNTYPED_VALUE.validate_python(await llm_router.aget_messages(thread_id=thread_id, **data))
-
-        ### ALERTING ###
-        asyncio.create_task(
-            proxy_logging_obj.update_request_status(litellm_call_id=data.get("litellm_call_id", ""), status="success")
-        )
-
-        ### RESPONSE HEADERS ###
-        hidden_params: Final = getattr(response, "_hidden_params", {}) or {}
-        model_id: Final = hidden_params.get("model_id", None) or ""
-        cache_key: Final = hidden_params.get("cache_key", None) or ""
-        api_base: Final = hidden_params.get("api_base", None) or ""
-
-        fastapi_response.headers.update(
-            ProxyBaseLLMRequestProcessing.get_custom_headers(
-                user_api_key_dict=user_api_key_dict,
-                model_id=model_id,
-                cache_key=cache_key,
-                api_base=api_base,
-                version=version,
-                model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
-                request_data=data,
-                hidden_params=hidden_params,
-            )
-        )
-
-        return response
-    except Exception as e:
-        await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
-        )
-        verbose_proxy_logger.error("litellm.proxy.proxy_server.get_messages(): Exception occured - %s", e)
-        verbose_proxy_logger.debug(traceback.format_exc())
-        raise proxy_exception_from_route_error(e)
-
-
-@router.post(
-    "/v1/threads/{thread_id}/runs",
-    dependencies=[Depends(user_api_key_auth)],
-    tags=["assistants"],
-)
-@router.post(
-    "/threads/{thread_id}/runs",
-    dependencies=[Depends(user_api_key_auth)],
-    tags=["assistants"],
-)
-async def run_thread(
-    request: Request,
-    thread_id: str,
-    fastapi_response: Response,
-    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
-    """
-    Create a run.
-
-    API Reference: https://platform.openai.com/docs/api-reference/runs/createRun
-    """
-    global proxy_logging_obj
-    data: dict = {}
-    try:
-        body: Final = await request.body()
-        data = orjson.loads(body)
-        # Include original request and headers in the data
-        data = await add_litellm_data_to_request(
-            data=data,
-            request=request,
-            general_settings=general_settings,
-            user_api_key_dict=user_api_key_dict,
-            version=version,
-            proxy_config=proxy_config,
-        )
-
-        # for now use custom_llm_provider=="openai" -> this will change as LiteLLM adds more providers for acreate_batch
-        if llm_router is None:
-            raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.no_llm_router.value})
-        router: Final = llm_router
-
-        if "stream" in data and data["stream"] is True:  # use generate_responses to stream responses
-
-            async def produce_run_stream() -> StreamingResponse | JSONResponse:
-                run_stream: Final = _UNTYPED_VALUE.validate_python(
-                    await router.arun_thread(thread_id=thread_id, **data)
-                )
-                return await create_response(
-                    generator=async_assistants_data_generator(
-                        user_api_key_dict=user_api_key_dict,
-                        response=run_stream,
-                        request_data=data,
-                    ),
-                    media_type="text/event-stream",
-                    headers={},  # Added empty headers dict, original call missed this argument
-                    request=request,
-                )
-
-            async def audit_late_failure(exc: Exception) -> HTTPException | None:
-                # Once a keepalive is on the wire this can no longer raise, so the
-                # handler's own `except` never runs its post_call_failure_hook.
-                return await proxy_logging_obj.post_call_failure_hook(
-                    user_api_key_dict=user_api_key_dict, original_exception=exc, request_data=data
-                )
-
-            # The upstream withholds its first event for the whole time-to-first-token
-            # and `create_response` buffers that first chunk before it can build a
-            # response, so the run writes zero bytes until the model answers.
-            return await open_sse_before_first_byte(
-                produce_run_stream(),
-                ping_interval_seconds=ttft_keepalive_interval(data, router),
-                on_late_failure=audit_late_failure,
-            )
-
-        response: Final = _UNTYPED_VALUE.validate_python(await router.arun_thread(thread_id=thread_id, **data))
-
-        ### ALERTING ###
-        asyncio.create_task(
-            proxy_logging_obj.update_request_status(litellm_call_id=data.get("litellm_call_id", ""), status="success")
-        )
-
-        ### RESPONSE HEADERS ###
-        hidden_params: Final = getattr(response, "_hidden_params", {}) or {}
-        model_id: Final = hidden_params.get("model_id", None) or ""
-        cache_key: Final = hidden_params.get("cache_key", None) or ""
-        api_base: Final = hidden_params.get("api_base", None) or ""
-
-        fastapi_response.headers.update(
-            ProxyBaseLLMRequestProcessing.get_custom_headers(
-                user_api_key_dict=user_api_key_dict,
-                model_id=model_id,
-                cache_key=cache_key,
-                api_base=api_base,
-                version=version,
-                model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
-                request_data=data,
-                hidden_params=hidden_params,
-            )
-        )
-
-        return response
-    except Exception as e:
-        await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
-        )
-        verbose_proxy_logger.error("litellm.proxy.proxy_server.run_thread(): Exception occured - %s", e)
-        verbose_proxy_logger.debug(traceback.format_exc())
-        raise proxy_exception_from_route_error(e)
-
-
 #### DEV UTILS ####
 
 # @router.get(
@@ -15294,9 +14901,10 @@ async def run_thread(
 from litellm.litellm_core_utils.tool_fields import DropPolicy, drop_policy
 from litellm.llms.anthropic.count_tokens.token_counter import AnthropicTokenCounter
 from litellm.llms.anthropic.count_tokens.transformation import COUNT_TOKEN_OPTION_NAMES, without_dropped_paths
+from litellm.llms.anthropic_google_cloud.count_tokens import anthropic_google_cloud_token_counter
 from litellm.llms.base_llm.base_utils import BaseTokenCounter
 from litellm.llms.mistral.count_tokens.token_counter import MistralTokenCounter
-from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter
+from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter, chat_ends_in_responses
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, ConfigRepository
@@ -15317,6 +14925,7 @@ from litellm.responses.litellm_completion_transformation.count_request import (
     counted_chat_params,
     with_provider_file_ids,
 )
+from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
 
 _PROVIDERS_WITH_LISTING_ONLY_MODEL_INFO: Final = frozenset({LlmProviders.OPENROUTER})
 
@@ -15326,7 +14935,38 @@ def _with_client_oauth_token(
 ) -> BaseTokenCounter | None:
     if client_oauth_token is None or not isinstance(counter, AnthropicTokenCounter):
         return counter
-    return AnthropicTokenCounter(client_oauth_token=client_oauth_token)
+    return counter.with_client_oauth_token(client_oauth_token)
+
+
+def _count_model_counter(settings: TokenCountSettings) -> BaseTokenCounter | None:
+    count_model: Final = settings.count_model
+    if count_model is None or not count_model.configured or count_model.litellm_provider != "xai":
+        return None
+    from litellm.llms.xai.count_tokens.token_counter import XAITokenCounter
+
+    return XAITokenCounter()
+
+
+def _counter_with_known_framing(
+    counter: BaseTokenCounter | None, settings: TokenCountSettings, model: str
+) -> BaseTokenCounter | None:
+    if counter is None and settings.count_model is not None and settings.count_model.configured:
+        verbose_proxy_logger.warning(
+            "token_count_model is set for %s, but no provider counts tokens for %s, so it counts with the local "
+            "estimate. Set litellm_provider in token_count_model to the provider that serves it",
+            model,
+            settings.count_model.model,
+        )
+    if counter is None or counter.includes_framing or settings.framing is not None:
+        return counter
+    if settings.count_model is not None and settings.count_model.configured:
+        verbose_proxy_logger.warning(
+            "token_count_model is set for %s, but its prompt overhead is unknown, so it counts with the local "
+            "estimate. Set model_info.token_count_framing to count with %s",
+            model,
+            settings.count_model.model,
+        )
+    return None
 
 
 def _get_provider_token_counter(
@@ -15361,6 +15001,8 @@ def _get_provider_token_counter(
         llm_provider_enum: Final = LlmProviders(custom_llm_provider)
         # Add more provider mappings as needed
 
+        if llm_provider_enum == LlmProviders.ANTHROPIC_GOOGLE_CLOUD:
+            return anthropic_google_cloud_token_counter(), model, custom_llm_provider
         if llm_provider_enum not in _PROVIDERS_WITH_LISTING_ONLY_MODEL_INFO:
             provider_model_info: Final = ProviderConfigManager.get_provider_model_info(
                 model=full_model, provider=llm_provider_enum
@@ -15453,6 +15095,11 @@ def _deployment_with_request_drop_settings(
             "previous_response_id",
             "conversation",
             "truncation",
+            "instructions",
+            "stop_sequences",
+            "reasoning_effort",
+            "reasoning_summary",
+            "reasoningSummary",
         )
         if name in sent_params
     }
@@ -15472,7 +15119,28 @@ def _counted_request_messages(
         return None
     if messages_format != "anthropic":
         return list(messages)
-    return list(drop_non_string_tool_result_texts(messages, deployment_drops_params(deployment)))
+    drops: Final = deployment_drops_params(deployment)
+    user_text_error: Final = None if drops else non_string_user_text_error(messages)
+    if user_text_error is not None:
+        raise ProxyException(message=user_text_error, type="invalid_request_error", param="messages", code=400)
+    kept: Final = native_messages_to_send(messages, drops)
+    emptied_error: Final = emptied_messages_error(messages, kept)
+    if emptied_error is not None:
+        raise ProxyException(message=emptied_error, type="invalid_request_error", param="messages", code=400)
+    return kept or list(messages)
+
+
+def _counted_request_system(
+    system: JsonValue,
+    messages_format: TokenCountMessagesFormat,
+    deployment: Mapping[str, object] | None,
+) -> JsonValue:
+    error: Final = None if messages_format != "anthropic" else non_string_system_text_error(system)
+    if error is None or not isinstance(system, list):
+        return system
+    if not deployment_drops_params(deployment):
+        raise ProxyException(message=error, type="invalid_request_error", param="system", code=400)
+    return without_non_string_system_texts(system)
 
 
 async def _try_provider_token_count(
@@ -15551,6 +15219,10 @@ async def _try_native_responses_count(
     )
 
 
+def _bare_count_model(model: str, litellm_provider: str) -> str:
+    return model.removeprefix(f"{litellm_provider}/").removeprefix("bedrock/").removeprefix("bedrock_mantle/")
+
+
 async def _provider_token_count(
     count_with: Callable[
         [str, str | None],
@@ -15560,7 +15232,9 @@ async def _provider_token_count(
     request_model: str,
     settings: TokenCountSettings,
     local_estimate_allowed: bool,
+    added_framing: int = 0,
     forwards_request_fields: bool = False,
+    estimates_on_any_failure: bool = False,
 ) -> Union["TokenCountResponse", ProviderCountFailure, None]:
     """Count with the provider, using the token_count_model in its region when one is set.
 
@@ -15573,15 +15247,18 @@ async def _provider_token_count(
         if count_model is None
         else count_model.model
         if count_model.litellm_provider is None
-        else f"{count_model.litellm_provider}/{count_model.model.removeprefix('bedrock/').removeprefix('bedrock_mantle/')}"
+        else f"{count_model.litellm_provider}/{_bare_count_model(count_model.model, count_model.litellm_provider)}"
     )
     counted: Final = await count_with(counting_model, None if count_model is None else count_model.region)
     if counted is None:
         return None
     if isinstance(counted, TokenCountResponse):
+        total_tokens: Final = counted.total_tokens + added_framing
         if count_model is None:
-            return counted.model_copy(update={"count_source": "provider"})
-        return counted.model_copy(update={"count_source": "token_count_model", "model_used": count_model.model})
+            return counted.model_copy(update={"total_tokens": total_tokens, "count_source": "provider"})
+        return counted.model_copy(
+            update={"total_tokens": total_tokens, "count_source": "token_count_model", "model_used": count_model.model}
+        )
     pinned_count_model: Final = None if count_model is None or count_model.region is None else count_model
     region_hint: Final = (
         None
@@ -15591,7 +15268,9 @@ async def _provider_token_count(
     )
     failure: Final = counted if region_hint is None else counted.with_hint(region_hint)
     framing_can_stand_in: Final = (count_model is None or not count_model.configured) and (
-        failure.cannot_count_model or (pinned_count_model is not None and failure.denied_in_region)
+        failure.cannot_count_model
+        or (estimates_on_any_failure and not failure.rejected_before_provider_call)
+        or (pinned_count_model is not None and failure.denied_in_region)
     )
     if not (framing_can_stand_in and settings.frames_counts and local_estimate_allowed):
         raise failure.to_proxy_exception()
@@ -15613,9 +15292,9 @@ class _LocalTokenEstimate:
 
 
 def _is_fork_guard_error(error: BaseException) -> bool:
-    from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted, ProcessReservedForForking
+    from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted, ProcessReservedForForking
 
-    return isinstance(error, (ForkedAfterNativeRuntimeStarted, ProcessReservedForForking))
+    return isinstance(error, (ForkedAfterRustRuntimeStarted, ProcessReservedForForking))
 
 
 def _is_tokenizer_panic(error: BaseException) -> bool:
@@ -16008,13 +15687,16 @@ def _count_context_management(
 _GATEWAY_EDIT_ROUTES: Final = frozenset({Target.CHAT_COMPLETIONS, Target.RESPONSES})
 
 
-def _messages_route(deployment: _TokenCountDeployment, request_model: str) -> Target:
+def _messages_route(
+    deployment: _TokenCountDeployment, request_model: str, request_params: Mapping[str, object]
+) -> Target:
     params: Final = deployment.get("litellm_params", {})
     return messages_target(
         _non_empty_str(params.get("model")) or request_model,
         _non_empty_str(params.get("custom_llm_provider")),
         deployment.get("model_info"),
         _deployment_api_base(deployment),
+        stop_sequences=tuple(map(str, as_object_list(request_params.get("stop_sequences")) or ())),
     )
 
 
@@ -16240,6 +15922,49 @@ def _deployment_llm_provider(
     return resolved_model, provider
 
 
+def _missing_role_on_the_bridge(
+    deployment: _TokenCountDeployment, request_model: str, responses_request: Mapping[str, object]
+) -> MissingResponsesMessageRoleError | None:
+    served_by: Final = _deployment_llm_provider(deployment, request_model, responses_request)
+    return (
+        None
+        if served_by is None or _serves_native_responses(deployment, request_model, responses_request)
+        else missing_message_role(responses_request.get("input"), *served_by)
+    )
+
+
+def _bridged_input_error(
+    deployment: _TokenCountDeployment, request_model: str, responses_request: Mapping[str, object]
+) -> ChatCountBridgeError | None:
+    missing_role: Final = _missing_role_on_the_bridge(deployment, request_model, responses_request)
+    return (
+        None
+        if missing_role is None
+        else ChatCountBridgeError(message=str(missing_role.message), param=missing_role.param)
+    )
+
+
+def background_responses_input_error(
+    responses_request: Mapping[str, object],
+) -> MissingResponsesMessageRoleError | None:
+    """The 400 every deployment the request can route to would answer, which a mixed group leaves to the pick."""
+    request_model: Final = str(responses_request.get("model") or "")
+    if missing_message_role(responses_request.get("input"), request_model, None) is None:
+        return None
+    deployments: Final = (
+        (_TokenCountDeployment(),)
+        if llm_router is None
+        else _deployments_the_router_resolves(request_model, responses_request)
+    )
+    refusals: Final = tuple(
+        _missing_role_on_the_bridge(
+            _TOKEN_COUNT_DEPLOYMENT.validate_python(deployment), request_model, responses_request
+        )
+        for deployment in deployments
+    )
+    return refusals[0] if refusals and all(refusal is not None for refusal in refusals) else None
+
+
 def _xai_tool_choice_off_xai(
     template_model: str, tool_section: ChatTemplateToolSection | None, served_model: str | None
 ) -> bool:
@@ -16249,6 +15974,20 @@ def _xai_tool_choice_off_xai(
         and chat_template_tool_choice_tokens(template_model, tool_section) is not None
         and chat_template_tool_choice_tokens(served_model, tool_section) is None
     )
+
+
+def _host_omits_tools(
+    tool_section: ChatTemplateToolSection | None, served_model: str | None, tool_choice: object
+) -> bool:
+    if tool_section is None or not tool_section.off_xai_omits_tools_on_tool_choice_none:
+        return False
+    if served_model is None or served_by_xai(served_model):
+        return False
+    match tool_choice:
+        case "none" | {"type": "none"}:
+            return True
+        case _:
+            return False
 
 
 def _serves_native_responses(
@@ -16286,8 +16025,97 @@ def _system_message(system: object) -> ChatCompletionSystemMessage | None:
     return message
 
 
+def _chat_request_params(
+    deployment: _TokenCountDeployment, request_model: str, params: Mapping[str, object]
+) -> Mapping[str, object]:
+    resolved: Final = _deployment_llm_provider(deployment, request_model, None)
+    return {
+        **params,
+        "model": _non_empty_str(deployment.get("litellm_params", {}).get("model")) or request_model,
+        "custom_llm_provider": None if resolved is None else resolved[1],
+        "model_info": deployment.get("model_info"),
+        "api_base": _deployment_api_base(deployment),
+    }
+
+
+def _responses_system_instructions(
+    deployment: _TokenCountDeployment, request_model: str, params: Mapping[str, object], system: object
+) -> str | None:
+    from litellm.llms.anthropic.messages.responses_adapters.handler import sent_system_instructions
+
+    resolved: Final = _deployment_llm_provider(deployment, request_model, None)
+    model, provider = resolved if resolved is not None else (request_model, None)
+    return sent_system_instructions(
+        system, model, {**params, "custom_llm_provider": provider, "model_info": deployment.get("model_info")}
+    )
+
+
+def _sent_system_and_instructions(
+    route: Target | None,
+    deployment: _TokenCountDeployment,
+    request_model: str,
+    params: Mapping[str, object],
+    system: object,
+    chat_ends_in_responses: Callable[[], bool],
+) -> tuple[object, str | None]:
+    from litellm.llms.anthropic.messages.responses_adapters.handler import reached_instructions
+    from litellm.responses.bridge_check import chat_bridge_instructions
+
+    match route:
+        case Target.RESPONSES:
+            kept_in_instructions: Final = _responses_system_instructions(deployment, request_model, params, system)
+            return (
+                system if kept_in_instructions is None else None,
+                reached_instructions(kept_in_instructions, params),
+            )
+        case Target.CHAT_COMPLETIONS:
+            bridged: Final = chat_bridge_instructions(params)
+            return system, bridged if bridged and chat_ends_in_responses() else None
+        case _:
+            return system, None
+
+
+def _responses_request_with_deployment_instructions(
+    deployment: Mapping[str, object] | None, responses_request: Mapping[str, object]
+) -> Mapping[str, object]:
+    litellm_params: Final = as_str_mapping(None if deployment is None else deployment.get("litellm_params")) or {}
+    inference: Final = _inference_params(litellm_params, responses_request)
+    return {
+        **responses_request,
+        **{name: inference[name] for name in ("instructions", "extra_body") if name in inference},
+    }
+
+
+def _responses_sent_instructions(
+    deployment: _TokenCountDeployment, request_model: str, responses_request: Mapping[str, object]
+) -> str | None:
+    from litellm.llms.anthropic.messages.responses_adapters.handler import (
+        caller_instructions,
+        instructions_survive_drop,
+    )
+
+    params: Final = _inference_params(deployment.get("litellm_params", {}), responses_request)
+    if _serves_native_responses(deployment, request_model, responses_request):
+        return caller_instructions(params) if instructions_survive_drop(params) else None
+    top_level: Final = params.get("instructions")
+    if not isinstance(top_level, str) or "instructions" in drop_policy(params).additional_drop_params:
+        return None
+    return top_level
+
+
+def _without_caller_instructions_message(
+    messages: Sequence[Mapping[str, object]] | None, responses_request: Mapping[str, object]
+) -> Sequence[Mapping[str, object]] | None:
+    instructions: Final = responses_request.get("instructions")
+    if not messages or not isinstance(instructions, str) or not instructions:
+        return messages
+    first: Final = messages[0]
+    return messages[1:] if first.get("role") == "system" and first.get("content") == instructions else messages
+
+
 @router.post(
     "/utils/token_counter",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["llm utils"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=TokenCountResponse,
@@ -16314,23 +16142,33 @@ async def token_counter(
         user_api_key_dict: the caller, whose team picks the deployment the count runs on
     """
     call_id: Final = resolve_litellm_call_id(litellm_call_id)
-    return await answered_with_litellm_call_id(
-        count_request_tokens(
-            request=request,
-            call_endpoint=call_endpoint,
-            request_litellm_params=MappingProxyType(
-                {}
-                if request.additional_drop_params is None
-                else {"additional_drop_params": request.additional_drop_params}
-            ),
-            litellm_call_id=call_id,
-            caller=user_api_key_dict,
-            request_routing=request_routing_metadata(http_request, {}, user_api_key_dict),
-        ),
-        call_id,
-        http_request,
-        fastapi_response,
-    )
+    match google_token_count_request(request):
+        case ProxyException() as invalid_body:
+            raise with_litellm_call_id(rejected_token_count(invalid_body, call_id, request.model), call_id)
+        case counted_request:
+            return await answered_with_litellm_call_id(
+                count_request_tokens(
+                    request=counted_request,
+                    call_endpoint=call_endpoint,
+                    request_litellm_params=MappingProxyType(
+                        {
+                            name: value
+                            for name, value in (
+                                ("drop_params", counted_request.drop_params),
+                                ("additional_drop_params", counted_request.additional_drop_params),
+                                ("instructions", counted_request.instructions),
+                            )
+                            if value is not None
+                        }
+                    ),
+                    litellm_call_id=call_id,
+                    caller=user_api_key_dict,
+                    request_routing=request_routing_metadata(http_request, {}, user_api_key_dict),
+                ),
+                call_id,
+                http_request,
+                fastapi_response,
+            )
 
 
 async def count_request_tokens(
@@ -16368,24 +16206,62 @@ async def count_request_tokens(
         count_options=count_options,
     )
     return await logged_token_count(
-        _with_anthropic_content_errors(count) if messages_format == "anthropic" else count,
+        _with_content_errors(count, request, responses_request),
         litellm_call_id=call_id,
         request_model=request.model,
         model_id=deployment_model_id(count_route.deployment),
     )
 
 
-async def _with_anthropic_content_errors(count: Awaitable[TokenCountResponse]) -> TokenCountResponse:
+def _content_error_param(request: TokenCountRequest, responses_request: Mapping[str, object] | None) -> str | None:
+    block_fields: Final = (
+        (
+            ("input", not isinstance(responses_request.get("input"), str)),
+            ("instructions", not isinstance(responses_request.get("instructions"), (str, type(None)))),
+        )
+        if responses_request is not None
+        else (
+            (
+                "messages",
+                any(
+                    isinstance((as_str_mapping(message) or _EMPTY_MAPPING).get("content"), list)
+                    for message in request.messages or ()
+                ),
+            ),
+            ("system", not isinstance(request.system, (str, type(None)))),
+        )
+    )
+    sent: Final = tuple(field for field, holds_blocks in block_fields if holds_blocks)
+    return sent[0] if len(sent) == 1 else None
+
+
+async def _with_content_errors(
+    count: Awaitable[TokenCountResponse], request: TokenCountRequest, responses_request: Mapping[str, object] | None
+) -> TokenCountResponse:
     try:
         return await count
     except UnsupportedContentTypeError as e:
-        raise ProxyException(message=str(e), type="invalid_request_error", param="messages", code=400) from e
+        raise ProxyException(
+            message=str(e),
+            type="invalid_request_error",
+            param=_content_error_param(request, responses_request),
+            code=400,
+        ) from e
 
 
-def _routable_count_deployments(served: str, select_request: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
-    if llm_router is None:
+def _routable_deployments(served: str, select_request: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    if llm_router is None or model_name_holds_a_newline(served):
         return ()
     return tuple(llm_router.registry().deployments(served, source="routable", request=select_request))
+
+
+def _deployments_the_router_resolves(
+    served: str, select_request: Mapping[str, object]
+) -> tuple[Mapping[str, object], ...]:
+    try:
+        return _routable_deployments(served, select_request)
+    except litellm.BadRequestError:
+        return ()
 
 
 async def _routed_count_deployment(
@@ -16446,7 +16322,7 @@ async def route_count(
         **_router_settings_kwargs(settings),
         **_caller_routing_kwargs(caller, request_routing),
     }
-    routable: Final = _routable_count_deployments(served, select_request)
+    routable: Final = _routable_deployments(served, select_request)
     routed: Final = await _routed_count_deployment(served, select_request, routable)
     deployment: Final = routed if isinstance(routed, Mapping) else None
     return CountRoute(
@@ -16520,7 +16396,11 @@ async def _count_request_tokens(
     if call_endpoint is True and deployment is not None:
         # Auto-route to the correct provider based on model
         routed_counter, _model, custom_llm_provider = _get_provider_token_counter(deployment, model_to_use)
-        provider_counter = _with_client_oauth_token(routed_counter, client_oauth_token)
+        provider_counter = _counter_with_known_framing(
+            _with_client_oauth_token(_count_model_counter(settings) or routed_counter, client_oauth_token),
+            settings,
+            request.model,
+        )
         if _model is not None:
             model_to_use = _model
 
@@ -16549,7 +16429,8 @@ async def _count_request_tokens(
         prompt_only and custom_llm_provider in _PROVIDERS_COUNTING_WITHOUT_MESSAGES
     )
     request_messages: Final = _counted_request_messages(messages, messages_format, count_deployment)
-    local_count_error: Final = malformed_tool_result_count_error(request_messages, messages_format, count_deployment)
+    request_system: Final = _counted_request_system(system, messages_format, count_deployment)
+    local_count_error: Final = malformed_text_count_error(request_messages, messages_format, count_deployment)
     malformed_messages: Final = (
         None
         if local_count_error is None
@@ -16557,7 +16438,7 @@ async def _count_request_tokens(
     )
     context_edits: Final = _count_context_management(context_management, count_route, request_litellm_params)
     route: Final = (
-        _messages_route(deployment_view, request.model)
+        _messages_route(deployment_view, request.model, count_litellm_params)
         if request_messages is not None and messages_format == "anthropic"
         else None
     )
@@ -16570,7 +16451,7 @@ async def _count_request_tokens(
         else await _gateway_request_view(
             route,
             request_messages,
-            system,
+            request_system,
             _COUNT_TOOLS.validate_python(tools),
             messages_format,
             context_edits,
@@ -16583,14 +16464,23 @@ async def _count_request_tokens(
     inference_messages: Final = (
         request_messages if edited_request is None else [dict(message) for message in edited_request.messages]
     )
-    inference_system: Final = system if edited_request is None else edited_request.system
+    inference_system: Final = request_system if edited_request is None else edited_request.system
     contents_estimable: Final = not contents or (bool(messages) and _estimable_contents(contents))
     routed_deployment: Final = _ROUTED_DEPLOYMENT.validate_python(deployment)
     routed_request: Final = (
-        None if responses_request is None else with_provider_file_ids(responses_request, routed_deployment)
+        None
+        if responses_request is None
+        else _responses_request_with_deployment_instructions(
+            routed_deployment, with_provider_file_ids(responses_request, routed_deployment)
+        )
+    )
+    refused_input: Final = (
+        None if routed_request is None else _bridged_input_error(deployment_view, request.model, routed_request)
     )
     chat_count: Final = (
-        None
+        refused_input
+        if refused_input is not None
+        else None
         if routed_request is None or provider_counter is None or isinstance(provider_counter, OpenAITokenCounter)
         else await chat_count_request(
             model_to_use,
@@ -16606,7 +16496,40 @@ async def _count_request_tokens(
         )
     )
     if isinstance(chat_count, ChatCountBridgeError):
-        raise ProxyException(message=chat_count.message, type="invalid_request_error", param=None, code=400)
+        raise ProxyException(message=chat_count.message, type="invalid_request_error", param=chat_count.param, code=400)
+    native_responses: Final = responses_request is not None and _serves_native_responses(
+        deployment_view, request.model, responses_request
+    )
+    count_tools: Final = _COUNT_TOOLS.validate_python(tools)
+    provider_carries_tools: Final = sends_function_tools(count_tools if chat_count is None else chat_count.tools)
+    openai_model: Final = deployment_openai_model(deployment_view)
+    template_model: Final = openai_model or _deployment_base_model(deployment_view) or model_to_use
+    tool_section: Final = chat_template_tool_section(template_model)
+    strict_by_default: Final = (
+        native_responses
+        and _deployment_provider(deployment_view, request.model, responses_request) in _AZURE_PROVIDERS
+        and tool_section is not None
+        and tool_section.renders_strict_only_when_true
+    )
+    request_tools: Final = (
+        None
+        if count_tools is None
+        else list(_with_strict_by_default(count_tools) if strict_by_default else count_tools)
+    )
+    count_policy: Final = _count_drop_policy(deployment_view, {**request_litellm_params, **(responses_request or {})})
+    host_tool_choice: Final = None if "tool_choice" in count_policy.additional_drop_params else request.tool_choice
+    sent_tool_choice: Final = (
+        host_tool_choice
+        if isinstance(host_tool_choice, (str, Mapping))
+        and not _xai_tool_choice_off_xai(
+            template_model, tool_section, _deployment_served_model(deployment_view, request.model, responses_request)
+        )
+        else None
+    )
+    host_omits_tools: Final = _host_omits_tools(
+        tool_section, _deployment_served_model(deployment_view, request.model, responses_request), host_tool_choice
+    )
+    counted_carries_tools: Final = provider_carries_tools and not host_omits_tools
     chat_params: Final[Mapping[str, JsonValue]] = (
         chat_count.params
         if chat_count is not None
@@ -16647,7 +16570,13 @@ async def _count_request_tokens(
                 contents=None if prompt_as_message else contents,
                 deployment=count_deployment,
                 request_model=request.model,
-                tools=tools if chat_count is None else [dict(tool) for tool in chat_count.tools or ()] or None,
+                tools=(
+                    None
+                    if host_omits_tools
+                    else request_tools
+                    if chat_count is None
+                    else [dict(tool) for tool in chat_count.tools or ()] or None
+                ),
                 system=(
                     system_without_claude_code_billing_header(inference_system)
                     if messages_format == "anthropic"
@@ -16665,8 +16594,15 @@ async def _count_request_tokens(
             request_model=request.model,
             settings=settings,
             local_estimate_allowed=litellm.disable_token_counter is not True and contents_estimable,
+            added_framing=(
+                0
+                if provider_counter.includes_framing
+                else settings.hidden_prompt_tokens(carries_tools=counted_carries_tools, responses_api=native_responses)
+                + (chat_template_tool_choice_count(template_model, sent_tool_choice) if counted_carries_tools else 0)
+            ),
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),
+            estimates_on_any_failure=provider_counter.estimates_on_any_failure,
         )
     )
     if isinstance(ladder, TokenCountResponse):
@@ -16689,7 +16625,7 @@ async def _count_request_tokens(
         if route not in NATIVE_MESSAGES_TARGETS or context_edits is None or request_messages is None
         else await _bridged_request_view(
             request_messages,
-            system,
+            request_system,
             _COUNT_TOOLS.validate_python(tools),
             messages_format,
             replace(context_edits, drop_invalid_edits=False),
@@ -16703,7 +16639,7 @@ async def _count_request_tokens(
     local_messages: Final = (
         request_messages if counted_view is None else [dict(message) for message in counted_view.messages]
     )
-    post_edit_system: Final = system if counted_view is None else counted_view.system
+    post_edit_system: Final = request_system if counted_view is None else counted_view.system
     local_system: Final = (
         system_without_claude_code_billing_header(post_edit_system)
         if messages_format == "anthropic" and route in (Target.CHAT_COMPLETIONS, Target.RESPONSES)
@@ -16718,42 +16654,46 @@ async def _count_request_tokens(
             _with_get(model_info).get("custom_tokenizer", None),
         )
     system_message: Final = _system_message(local_system)
+    sent_system, sent_instructions = (
+        _sent_system_and_instructions(
+            route if messages_format == "anthropic" else Target.CHAT_COMPLETIONS,
+            deployment_view,
+            request.model,
+            count_litellm_params,
+            local_system,
+            partial(
+                chat_ends_in_responses,
+                messages_format,
+                _chat_request_params(deployment_view, request.model, count_litellm_params),
+                count_tools,
+                chat_params,
+                forwarded_count_options,
+                output_format,
+            ),
+        )
+        if responses_request is None
+        else (local_system, _responses_sent_instructions(deployment_view, request.model, responses_request))
+    )
+    leading_messages: Final = tuple(
+        message for message in (_system_message(sent_system), _system_message(sent_instructions)) if message is not None
+    )
+    conversation_messages: Final = (
+        local_messages
+        if responses_request is None
+        else _without_caller_instructions_message(local_messages, responses_request)
+    )
     prompt_turn: Final = prompt_as_turn or (prompt_only and not (system_message is None and not tools))
     typed_messages: Final = cast(  # cast-ok: request messages are raw chat-shaped dicts that token_counter normalizes
         Sequence[AllMessageValues] | None,
-        [{"role": "user", "content": prompt}] if prompt_turn else (None if prompt_only else local_messages),
+        [{"role": "user", "content": prompt}] if prompt_turn else (None if prompt_only else conversation_messages),
     )
     counted_messages: Final = (
-        typed_messages if typed_messages is None or system_message is None else (system_message, *typed_messages)
+        typed_messages if typed_messages is None or not leading_messages else (*leading_messages, *typed_messages)
     )
-    native_responses: Final = responses_request is not None and _serves_native_responses(
-        deployment_view, request.model, responses_request
-    )
-    sent_tools: Final = cast(  # cast-ok: raw OpenAI or Anthropic tool dicts, both of which token_counter formats
-        list[ChatCompletionToolParam] | None, tools if counted_messages is not None else None
-    )
-    openai_model: Final = deployment_openai_model(deployment_view)
-    template_model: Final = openai_model or _deployment_base_model(deployment_view) or model_to_use
-    tool_section: Final = chat_template_tool_section(template_model)
-    count_policy: Final = _count_drop_policy(deployment_view, {**request_litellm_params, **(responses_request or {})})
-    counted_tool_choice: Final = (
-        request.tool_choice
-        if counted_messages is not None
-        and isinstance(request.tool_choice, (str, Mapping))
-        and "tool_choice" not in count_policy.additional_drop_params
-        and not _xai_tool_choice_off_xai(
-            template_model, tool_section, _deployment_served_model(deployment_view, request.model, responses_request)
-        )
-        else None
-    )
-    counted_tools: Final = (
-        cast(list[ChatCompletionToolParam], list(_with_strict_by_default(sent_tools)))  # cast-ok: strict added
-        if sent_tools is not None
-        and native_responses
-        and _deployment_provider(deployment_view, request.model, responses_request) in _AZURE_PROVIDERS
-        and tool_section is not None
-        and tool_section.renders_strict_only_when_true
-        else sent_tools
+    counted_tool_choice: Final = sent_tool_choice if counted_messages is not None else None
+    counted_tools: Final = cast(  # cast-ok: raw OpenAI or Anthropic tool dicts, both of which token_counter formats
+        list[ChatCompletionToolParam] | None,
+        request_tools if counted_messages is not None and not host_omits_tools else None,
     )
     framing: Final = (
         0
@@ -16809,6 +16749,7 @@ async def _count_request_tokens(
 
 @router.get(
     "/utils/supported_openai_params",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["llm utils"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -16853,6 +16794,7 @@ class _ModelInfoLookupResponse(TypedDict):
 
 @router.get(
     "/utils/model_info",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["llm utils"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -16887,6 +16829,7 @@ async def model_info_lookup(model: str, custom_llm_provider: str | None = None):
 
 @router.post(
     "/utils/transform_request",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["llm utils"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=RawRequestTypedDict,
@@ -16914,7 +16857,7 @@ async def _check_if_model_is_user_added(
     models: list[dict],
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
-) -> list[dict]:
+) -> list[dict[str, object]]:
     """
     Check if model is in db
 
@@ -16958,7 +16901,7 @@ def _check_if_model_is_team_model(models: list[DeploymentTypedDict], user_row: _
 
 
 async def non_admin_all_models(
-    all_models: list[dict],
+    all_models: list[dict[str, object]],
     llm_router: Router,
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
@@ -17206,7 +17149,7 @@ def get_direct_access_models(
     return tuple(model_id for model_id in user_model_ids if model_id in key_model_ids)
 
 
-def _filter_models_to_user_accessible(all_models: list[dict]) -> list[dict]:
+def _filter_models_to_user_accessible(all_models: list[dict]) -> list[dict[str, object]]:
     """Keep only deployments the caller can use via direct access or team membership."""
     return [
         _model
@@ -17221,7 +17164,7 @@ async def _populate_team_access_on_models(
     prisma_client: PrismaClient,
     llm_router: Router,
     all_models: list[dict],
-) -> list[dict]:
+) -> list[dict[str, object]]:
     """
     Populate `model_info.access_via_team_ids` and `model_info.direct_access`
     without filtering the model list.
@@ -17279,7 +17222,7 @@ async def get_all_team_and_direct_access_models(
     prisma_client: PrismaClient,
     llm_router: Router,
     all_models: list[dict],
-) -> list[dict]:
+) -> list[dict[str, object]]:
     """
     Get all models across all teams user is in.
     """
@@ -17303,6 +17246,11 @@ def _discovered_info_lookup_id(model_info: "_SupportsGet") -> str | None:
         return model_id
     _ = model_id in _EMPTY_MAPPING
     return None
+
+
+def _routed_model_name(model: Mapping[str, object]) -> str | None:
+    routed: Final = _with_get(model.get("litellm_params", {})).get("model")
+    return routed if isinstance(routed, str) else None
 
 
 def _enrich_model_info_with_litellm_data(
@@ -17364,11 +17312,27 @@ def _enrich_model_info_with_litellm_data(
             else MappingProxyType({})
         )
     )
+    pricing: Final = (
+        None
+        if isinstance(priced_as, RoutedElsewhere)
+        else listed_row_runtime_pricing(
+            model,
+            billed_model=billed_model if isinstance(billed_model, str) else None,
+            other_deployments_bill=isinstance(priced_as, OtherDeploymentsBill),
+            find_deployment=llm_router.registry().deployment if llm_router is not None else None,
+        )
+    )
     model_info_reader: Final = require_attributes(model_info_value, _SupportsGet, "get")
-    discovered_model_info: Final = (
-        llm_router.registry().discovered_model_info(_discovered_info_lookup_id(model_info_reader))
+    routed_model: Final = _routed_model_name(model)
+    discovered_limits: Final = (
+        llm_router.registry().discovered_model_info(_discovered_info_lookup_id(model_info_reader), routed_model)
         if llm_router is not None
         else MappingProxyType({})
+    )
+    discovered_model_info: Final = (
+        MappingProxyType({**discovered_limits, COST_MAP_LOOKUP_KEY: routed_model})
+        if discovered_limits and litellm_model_info.get(COST_MAP_LOOKUP_KEY) is None
+        else discovered_limits
     )
     unpriced: Final = cost_map_omits_token_price(model_info_reader.get("id"), litellm_model_info.get("key"))
     model_info: Final = _model_info_mapping(model_info_value)
@@ -17394,16 +17358,19 @@ def _enrich_model_info_with_litellm_data(
             "supports_bedrock_native_structured_output_by_default"
         ),
     }
-    model["model_info"] = (
+    capable_model_info: Final = (
         {**merged_model_info, "supports_native_structured_output": native_structured_output_support(native_output_info)}
         if "supports_native_structured_output" in merged_model_info
         and "supports_native_structured_output" not in stamped_model_info
         else merged_model_info
     )
+    model["model_info"] = capable_model_info if pricing is None else with_billed_prices(capable_model_info, pricing)
     # don't return the api key / vertex credentials
     # don't return the llm credentials
-    model = remove_sensitive_info_from_deployment(model, excluded_keys={"litellm_credential_name"})
-    return model
+    return remove_sensitive_info_from_deployment(
+        {**model, RUNTIME_PRICING_KEY: pricing.model_dump() if pricing is not None else None},
+        excluded_keys={"litellm_credential_name"},
+    )
 
 
 async def _get_caller_byok_team_scope(
@@ -17473,6 +17440,14 @@ def _split_once(value: object, sep: str) -> Sequence[object]:
 
 def _lowered(value: object) -> object:
     return require_attributes(value, _SupportsLower, "lower").lower()
+
+
+class _Orderable(Protocol):
+    def __lt__(self, other: Never, /) -> bool: ...
+
+
+def _orderable(value: object) -> _Orderable:
+    return require_attributes(value, _Orderable, "__lt__")
 
 
 def _without_openai_path(api_base: object) -> object:
@@ -17770,7 +17745,7 @@ def _sort_models(
 
     Args:
         all_models: List of models to sort
-        sort_by: Field to sort by (model_name, created_at, updated_at, costs, status)
+        sort_by: Field to sort by (model_name, created_at, updated_at, costs, status, id)
         sort_order: Sort order (asc or desc)
 
     Returns:
@@ -17779,6 +17754,7 @@ def _sort_models(
     if not sort_by or sort_by not in [
         "model_name",
         "created_at",
+        "id",
         "updated_at",
         "costs",
         "status",
@@ -17787,8 +17763,8 @@ def _sort_models(
 
     reverse: Final = sort_order.lower() == "desc"
 
-    def get_sort_key(model: dict[str, Any]) -> Any:
-        model_info: Final = _with_get(_UNTYPED_VALUE.validate_python(model.get("model_info", {})))
+    def get_sort_key(model: Mapping[str, object]) -> object:
+        model_info: Final = _with_get(model.get("model_info", {}))
 
         if sort_by == "model_name":
             # Team BYOK models persist an internal `model_name` (e.g.
@@ -17800,19 +17776,15 @@ def _sort_models(
             team_public_model_name: Final = model_info.get("team_public_model_name")
             if team_public_model_name:
                 return str(team_public_model_name).lower()
-            return _lowered(_UNTYPED_VALUE.validate_python(model.get("model_name", "")))
+            return _lowered(model.get("model_name", ""))
 
         elif sort_by == "created_at":
-            created_at: Final = model_info.get("created_at")
-            normalized_dt = _normalize_datetime_for_sorting(created_at)
-            if normalized_dt is None:
-                # Put None values at the end for asc, at the start for desc
-                return (
-                    datetime.max.replace(tzinfo=timezone.utc)
-                    if not reverse
-                    else datetime.min.replace(tzinfo=timezone.utc)
-                )
-            return normalized_dt
+            created_at: Final = _normalize_datetime_for_sorting(model_info.get("created_at"))
+            missing_date: Final = datetime.min if reverse else datetime.max
+            return created_at or missing_date.replace(tzinfo=timezone.utc), str(model_info.get("id") or "")
+
+        elif sort_by == "id":
+            return str(model_info.get("id") or "")
 
         elif sort_by == "updated_at":
             updated_at: Final = model_info.get("updated_at")
@@ -17826,9 +17798,9 @@ def _sort_models(
             return normalized_dt
 
         elif sort_by == "costs":
-            input_cost: Final = model.get("model_info", {}).get("input_cost_per_token", 0) or 0
-            output_cost: Final = model.get("model_info", {}).get("output_cost_per_token", 0) or 0
-            total_cost: Final = input_cost + output_cost
+            input_cost: Final = model_info.get("input_cost_per_token", 0) or 0
+            output_cost: Final = model_info.get("output_cost_per_token", 0) or 0
+            total_cost: Final = sum_of(input_cost, output_cost)
             # Put 0 or None costs at the end for asc, at the start for desc
             if total_cost == 0:
                 return float("inf") if not reverse else float("-inf")
@@ -17842,7 +17814,7 @@ def _sort_models(
         return None
 
     try:
-        sorted_models: Final = sorted(all_models, key=get_sort_key, reverse=reverse)
+        sorted_models: Final = sorted(all_models, key=lambda model: _orderable(get_sort_key(model)), reverse=reverse)
         return sorted_models
     except Exception as e:
         verbose_proxy_logger.exception("Error sorting models by %s: %s", sort_by, e)
@@ -18202,6 +18174,7 @@ async def _models_with_stored_param_keys(
 
 @router.get(
     "/v2/model/info",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -18227,7 +18200,7 @@ async def model_info_v2(
     ),
     sortBy: str | None = fastapi.Query(
         None,
-        description="Field to sort by. Options: model_name, created_at, updated_at, costs, status",
+        description="Field to sort by. Options: model_name, created_at, updated_at, costs, status, id",
     ),
     sortOrder: str | None = fastapi.Query(
         "asc",
@@ -18274,7 +18247,7 @@ async def model_info_v2(
         modelId: Return a single deployment by LiteLLM model id.
         use_stored_params: With modelId, return only persisted litellm_params keys, retaining normal redaction.
         teamId: Filter to models with direct access or team membership for this team id.
-        sortBy / sortOrder: Sort by model_name, created_at, updated_at, costs, or status.
+        sortBy / sortOrder: Sort by model_name, created_at, updated_at, costs, status, or id (deployment ID).
         blocked: Filter by routing status (false = active, true = paused).
         access_group: Only return deployments in this model access group.
         wildcard_only: Only return deployments whose `model_name` contains `*`.
@@ -18481,6 +18454,7 @@ async def model_info_v2(
 
 @router.get(
     "/model/streaming_metrics",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     description="View time to first token for models in spend logs",
     tags=["model management"],
     include_in_schema=False,
@@ -18611,6 +18585,7 @@ async def model_streaming_metrics(
 
 @router.get(
     "/model/metrics",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     description="View number of requests & avg latency per model on config.yaml",
     tags=["model management"],
     include_in_schema=False,
@@ -18726,6 +18701,7 @@ async def model_metrics(
 
 @router.get(
     "/model/metrics/slow_responses",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     description="View number of hanging requests per model_group",
     tags=["model management"],
     include_in_schema=False,
@@ -18812,6 +18788,7 @@ ORDER BY
 
 @router.get(
     "/model/metrics/exceptions",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     description="View number of failed requests per model on config.yaml",
     tags=["model management"],
     include_in_schema=False,
@@ -18972,9 +18949,9 @@ async def _get_v1_model_info_allowed_model_names_with_access_groups(
 
 
 def _filter_v1_model_info_deployments(
-    all_models: list[dict],
+    all_models: list[dict[str, object]],
     allowed_model_names: Collection[str] | None,
-) -> list[dict]:
+) -> list[dict[str, object]]:
     if allowed_model_names is None:
         return all_models
     return [model for model in all_models if _deployment_matches_allowed_model_names(model, allowed_model_names)]
@@ -19007,7 +18984,9 @@ def _translate_model_name_for_response(model: dict) -> dict[str, object]:
     return {**model, "model_name": team_public}
 
 
-def _get_proxy_model_info(model: dict, caller_aliases: CallerAliases = GLOBAL_ALIASES_ONLY) -> dict:
+def _get_proxy_model_info(
+    model: dict[str, object], caller_aliases: CallerAliases = GLOBAL_ALIASES_ONLY
+) -> dict[str, object]:
     return _translate_model_name_for_response(
         _enrich_model_info_with_litellm_data(model=model, llm_router=llm_router, caller_aliases=caller_aliases)
     )
@@ -19015,18 +18994,20 @@ def _get_proxy_model_info(model: dict, caller_aliases: CallerAliases = GLOBAL_AL
 
 def _model_info_json_response(data: Sequence[Mapping[str, object]] | Mapping[str, object]) -> Response:
     return Response(
-        content=orjson.dumps({"data": data}, default=jsonable_encoder, option=orjson.OPT_NON_STR_KEYS),
+        content=meteorjson.dumps({"data": data}, default=jsonable_encoder, option=meteorjson.OPT_NON_STR_KEYS),
         media_type="application/json",
     )
 
 
 @router.get(
     "/model/info",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
 )
 @router.get(
     "/v1/model/info",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -19115,6 +19096,12 @@ async def model_info_v1(
             deployment_dict=_deployment_info_dict,
             excluded_keys={"litellm_credential_name"},
         )
+        _deployment_info_dict[RUNTIME_PRICING_KEY] = runtime_pricing(
+            model_id=None,
+            litellm_params={"model": user_model if isinstance(user_model, str) else None},
+            model_info={},
+            find_deployment=None,
+        ).model_dump()
         return _model_info_json_response(_deployment_info_dict)
 
     if llm_model_list is None:
@@ -19277,12 +19264,14 @@ async def model_info_v1(
 
 @router.get(
     "/model/deprecations",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=("model management",),
     dependencies=(Depends(user_api_key_auth),),
     response_model=ModelDeprecationResponse,
 )
 @router.get(
     "/v1/model/deprecations",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=("model management",),
     dependencies=(Depends(user_api_key_auth),),
     response_model=ModelDeprecationResponse,
@@ -19385,18 +19374,21 @@ _get_model_group_info: Final = get_model_group_info
 
 @router.get(
     "/model_group/info",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
 )
 async def model_group_info(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     model_group: str | None = None,
+    team_id: str | None = None,
 ):
     """
     Get information about all the deployments on litellm proxy, including config.yaml descriptions (except api key and api base)
 
     - /model_group/info returns all model groups. End users of proxy should use /model_group/info since those models will be used for /chat/completions, /embeddings, etc.
     - /model_group/info?model_group=rerank-english-v3.0 returns all model groups for a specific model group (`model_name` in config.yaml)
+    - /model_group/info?team_id=team-1 returns the model groups that team can call, under the names the team calls them, including the team's own (BYOK) models. The caller must be a member of the team or a proxy admin
 
 
 
@@ -19550,6 +19542,8 @@ async def model_group_info(
 
     from litellm.proxy.utils import get_available_models_for_user
 
+    requested_team_id: Final = team_id or None
+
     # Get available models for the user
     is_proxy_admin: Final = user_api_key_dict.user_role in (
         LitellmUserRoles.PROXY_ADMIN,
@@ -19568,7 +19562,7 @@ async def model_group_info(
                 llm_router=llm_router,
             )
         )
-        if is_proxy_admin
+        if is_proxy_admin and requested_team_id is None
         else await get_available_models_for_user(
             user_api_key_dict=user_api_key_dict,
             llm_router=llm_router,
@@ -19576,17 +19570,18 @@ async def model_group_info(
             user_model=user_model,
             prisma_client=prisma_client,
             proxy_logging_obj=proxy_logging_obj,
-            team_id=None,
+            team_id=requested_team_id,
             include_model_access_groups=False,
             only_model_access_groups=False,
             return_wildcard_routes=False,
             user_api_key_cache=user_api_key_cache,
         )
     )
+    effective_team_id: Final = requested_team_id or user_api_key_dict.team_id
     undiscoverable_group_names: Final = undiscoverable_model_names(
-        all_models_str, llm_router, user_api_key_dict, user_api_key_dict.team_id
+        all_models_str, llm_router, user_api_key_dict, effective_team_id
     )
-    caller_aliases: Final = await request_caller_aliases(user_api_key_dict)
+    caller_aliases: Final = await request_caller_aliases(user_api_key_dict, requested_team_id)
     requested_names: Final = (
         None
         if model_group is None
@@ -19634,7 +19629,9 @@ async def model_group_info(
                 tuple(name for name, _ in kept_entries if name not in blocked_names), internal_to_public
             ),
             caller_aliases,
-            _describable_model_groups(kept_entries, blocked_names, user_api_key_dict, None, verdict.kept_alias_targets),
+            _describable_model_groups(
+                kept_entries, blocked_names, user_api_key_dict, requested_team_id, verdict.kept_alias_targets
+            ),
         )
         if (model_group is None or entry[0] == model_group) and entry[0] not in verdict.hid
     )
@@ -19647,7 +19644,7 @@ async def model_group_info(
                     llm_router=llm_router,
                     all_models_str=lookup_ids,
                     model_group=None,
-                    team_id=user_api_key_dict.team_id,
+                    team_id=effective_team_id,
                 ),
                 strict=True,
             )
@@ -19705,6 +19702,7 @@ def _model_group_row_listed_as(row: ModelGroupInfoProxy, listed_name: str, looku
 
 @router.get(
     "/model/settings",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     description="Returns provider name, description, and required parameters for each provider",
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
@@ -19754,6 +19752,7 @@ def _nested_setting_source(
 
 @router.get(
     "/alerting/settings",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     description="Return the configurable alerting param, description, and current value",
     tags=["alerting"],
     dependencies=[Depends(user_api_key_auth)],
@@ -19812,6 +19811,7 @@ async def alerting_settings(
             "budget_alert_ttl": "Integer",
             "outage_alert_ttl": "Integer",
             "region_outage_alert_ttl": "Integer",
+            "model_deprecation_alert_ttl": "Integer",
             "minor_outage_alert_threshold": "Integer",
             "major_outage_alert_threshold": "Integer",
             "max_outage_alert_list_size": "Integer",
@@ -19883,6 +19883,7 @@ async def alerting_settings(
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
 )
+@dispatches_url_model("model", "completion", group_alias="ignored")
 async def async_queue_request(
     request: Request,
     fastapi_response: Response,
@@ -19900,7 +19901,7 @@ async def async_queue_request(
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get(LITELLM_CALL_ID_HEADER))
     request_body = {}
     try:
-        request_body = await request.json()
+        request_body = await parse_json_route_body(request)
         queued_body: Final = _UNTYPED_VALUE.validate_python(request_body)
         require_attributes(queued_body, _SupportsPop, "pop").pop("_litellm_strip_stream_usage", None)
         str_keyed_body: Final = as_str_mapping(queued_body)
@@ -20037,7 +20038,7 @@ async def async_queue_request(
             user_api_key_dict=user_api_key_dict, original_exception=e, request_data=request_body
         )
         failure: Final = _queued_call_failure(e)
-        failure.headers = {**failure.headers, LITELLM_CALL_ID_HEADER: litellm_call_id}
+        failure.headers = under_caller_headers(failure.headers, {LITELLM_CALL_ID_HEADER: litellm_call_id})
         if failure is e:
             raise
         raise failure from e
@@ -20051,7 +20052,12 @@ def _queued_call_failure(e: Exception) -> ProxyException:
     return proxy_exception_for(e, default_status_code=status.HTTP_400_BAD_REQUEST)
 
 
-@app.get("/fallback/login", tags=["experimental"], include_in_schema=False)
+@app.get(
+    "/fallback/login",
+    openapi_extra=route_category(RouteCategory.AUTH),
+    tags=["experimental"],
+    include_in_schema=False,
+)
 async def fallback_login(request: Request):
     """
     Create Proxy API Keys using Google Workspace SSO. Requires setting PROXY_BASE_URL in .env
@@ -20075,7 +20081,9 @@ async def fallback_login(request: Request):
     return login_page
 
 
-@router.post("/login", include_in_schema=False)  # hidden since this is a helper for UI sso login
+@router.post(
+    "/login", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False
+)  # hidden since this is a helper for UI sso login
 async def login(request: Request):
     global premium_user, general_settings, master_key
     from litellm.proxy.auth.login_utils import authenticate_user, create_ui_token_object, encode_ui_session_jwt
@@ -20169,7 +20177,7 @@ async def login(request: Request):
     return redirect_response
 
 
-@router.get("/login/resume", include_in_schema=False)
+@router.get("/login/resume", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False)
 async def login_resume(request: Request) -> RedirectResponse:
     """Send a browser that is signed in to the dashboard back to the return_to it asked for before sign-in"""
     from litellm.proxy.management_endpoints.ui_sso import read_return_to_cookie, sso_return_to_redirect
@@ -20196,7 +20204,9 @@ async def login_resume(request: Request) -> RedirectResponse:
     return resumed or dashboard
 
 
-@router.post("/v2/login", include_in_schema=False)  # hidden helper for UI logins via API
+@router.post(
+    "/v2/login", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False
+)  # hidden helper for UI logins via API
 async def login_v2(request: Request):
     global premium_user, general_settings, master_key
     from litellm.proxy.auth.login_utils import authenticate_user, create_ui_token_object, encode_ui_session_jwt
@@ -20262,7 +20272,7 @@ async def login_v2(request: Request):
 
 
 @router.post(
-    "/v3/login", include_in_schema=False
+    "/v3/login", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False
 )  # control-plane login — always returns token in body for cross-origin use
 async def login_v3(request: Request):
     global premium_user, general_settings, master_key
@@ -20337,7 +20347,9 @@ async def login_v3(request: Request):
             )
 
 
-@router.post("/v3/login/exchange", include_in_schema=False)  # exchange single-use opaque code for JWT
+@router.post(
+    "/v3/login/exchange", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False
+)  # exchange single-use opaque code for JWT
 async def login_v3_exchange(request: Request):
     from litellm.proxy.management_endpoints.ui_sso import set_session_token_cookie
 
@@ -20402,7 +20414,12 @@ async def login_v3_exchange(request: Request):
         )
 
 
-@app.get("/onboarding/get_token", include_in_schema=False)
+def _invitation_has_expired(expires_at: datetime) -> bool:
+    expires_at_utc: Final = expires_at if expires_at.tzinfo is not None else expires_at.replace(tzinfo=timezone.utc)
+    return expires_at_utc < litellm.utils.get_utc_datetime()
+
+
+@app.get("/onboarding/get_token", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False)
 async def onboarding(invite_link: str, request: Request):
     """
     - Get the invite link
@@ -20434,10 +20451,7 @@ async def onboarding(invite_link: str, request: Request):
     if invite_obj is None:
         raise HTTPException(status_code=401, detail={"error": "Invitation link does not exist in db."})
     #### CHECK IF EXPIRED
-    # Extract the date part from both datetime objects
-    utc_now_date: Final = litellm.utils.get_utc_datetime().date()
-    expires_at_date: Final = invite_obj.expires_at.date()
-    if expires_at_date < utc_now_date:
+    if _invitation_has_expired(invite_obj.expires_at):
         raise HTTPException(status_code=401, detail={"error": "Invitation link has expired."})
 
     #### CHECK IF ALREADY USED
@@ -20499,7 +20513,7 @@ async def onboarding(invite_link: str, request: Request):
     }
 
 
-def _get_onboarding_claims_from_request(request: Request) -> dict:
+def _get_onboarding_claims_from_request(request: Request) -> dict[str, object]:
     global master_key, general_settings
 
     if master_key is None:
@@ -20566,17 +20580,16 @@ async def _generate_onboarding_ui_session_token(user_obj: _UserTableRow) -> str:
         llm_router=llm_router,
         request_type="key",
         actor=None,
-        **{
-            "user_role": user_obj.user_role,
-            "duration": LITELLM_UI_SESSION_DURATION,
-            "key_max_budget": litellm.max_ui_session_budget,
-            "models": [],
-            "aliases": {},
-            "config": {},
-            "spend": 0,
-            "user_id": user_obj.user_id,
-            "team_id": UI_TEAM_ID,
-        },
+        key_writer=None,
+        user_role=user_obj.user_role,
+        duration=LITELLM_UI_SESSION_DURATION,
+        key_max_budget=litellm.max_ui_session_budget,
+        models=[],
+        aliases={},
+        config={},
+        spend=0,
+        user_id=user_obj.user_id,
+        team_id=UI_TEAM_ID,
     )
     key: Final = response["token"]
 
@@ -20605,7 +20618,7 @@ async def _generate_onboarding_ui_session_token(user_obj: _UserTableRow) -> str:
     )
 
 
-@app.post("/onboarding/claim_token", include_in_schema=False)
+@app.post("/onboarding/claim_token", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False)
 async def claim_onboarding_link(data: InvitationClaim, request: Request):
     """
     Special route. Allows UI link share user to update their password.
@@ -20632,10 +20645,7 @@ async def claim_onboarding_link(data: InvitationClaim, request: Request):
     if invite_obj is None:
         raise HTTPException(status_code=401, detail={"error": "Invitation link does not exist in db."})
     #### CHECK IF EXPIRED
-    # Extract the date part from both datetime objects
-    utc_now_date: Final = litellm.utils.get_utc_datetime().date()
-    expires_at_date: Final = invite_obj.expires_at.date()
-    if expires_at_date < utc_now_date:
+    if _invitation_has_expired(invite_obj.expires_at):
         raise HTTPException(status_code=401, detail={"error": "Invitation link has expired."})
 
     #### CHECK IF ALREADY USED
@@ -20750,7 +20760,7 @@ async def claim_onboarding_link(data: InvitationClaim, request: Request):
     }
 
 
-@app.get("/get_logo_url", include_in_schema=False)
+@app.get("/get_logo_url", openapi_extra=route_category(RouteCategory.PUBLIC), include_in_schema=False)
 def get_logo_url():
     """Get the current logo URL from environment.
 
@@ -20768,11 +20778,24 @@ def get_logo_url():
     return {"logo_url": ""}
 
 
-def _serve_custom_ui_logo(candidate: str) -> Response | None:
+async def _uploaded_theme_asset_response(reference: str, assets: ThemeAssetStore | None) -> Response | None:
+    asset: Final = await assets.load(reference) if assets is not None else None
+    if asset is None:
+        verbose_proxy_logger.warning(
+            "Uploaded UI theme image %r could not be read from the S3 logging bucket, falling back", reference
+        )
+        return None
+    return Response(content=asset.content, media_type=asset.media_type)
+
+
+async def _serve_custom_ui_logo(candidate: str, assets: ThemeAssetStore | None) -> Response | None:
     """Serve one admin-configured logo, or None when it is unusable so the caller falls back."""
     from litellm.proxy.common_utils.static_asset_utils import (
         resolve_validated_local_image_path,
     )
+
+    if is_theme_asset_reference(candidate):
+        return await _uploaded_theme_asset_response(candidate, assets)
 
     # Remote logo URLs are loaded by the browser. The proxy should not fetch
     # arbitrary admin-configured URLs server-side.
@@ -20791,10 +20814,11 @@ def _serve_custom_ui_logo(candidate: str) -> Response | None:
     return FileResponse(safe_logo_path, media_type=media_type)
 
 
-@app.get("/get_image", include_in_schema=False)
+@app.get("/get_image", openapi_extra=route_category(RouteCategory.PUBLIC), include_in_schema=False)
 async def get_image(
     theme: Literal["light", "dark"] | None = None,
     variant: Literal["full", "monogram"] = "full",
+    assets: Annotated[ThemeAssetStore | None, Depends(theme_asset_store)] = None,
 ):
     """Get logo to show on admin UI"""
 
@@ -20843,16 +20867,9 @@ async def get_image(
     )
     verbose_proxy_logger.debug("Custom logo candidates, in fallback order: %s", custom_logo_candidates)
 
-    custom_logo_response: Final = next(
-        (
-            response
-            for response in (_serve_custom_ui_logo(candidate) for candidate in custom_logo_candidates)
-            if response is not None
-        ),
-        None,
-    )
-    if custom_logo_response is not None:
-        return custom_logo_response
+    for candidate in custom_logo_candidates:
+        if (custom_logo_response := await _serve_custom_ui_logo(candidate, assets)) is not None:
+            return custom_logo_response
 
     from litellm.proxy.common_utils.static_asset_utils import (
         resolve_validated_local_image_path,
@@ -20866,15 +20883,14 @@ async def get_image(
     return FileResponse(bundled_light_logo, media_type="image/png")
 
 
-@app.get("/get_favicon", include_in_schema=False)
-async def get_favicon():
+@app.get("/get_favicon", openapi_extra=route_category(RouteCategory.PUBLIC), include_in_schema=False)
+async def get_favicon(assets: Annotated[ThemeAssetStore | None, Depends(theme_asset_store)] = None):
     """Get custom favicon for the admin UI."""
     from litellm.proxy.common_utils.static_asset_utils import (
         resolve_validated_local_image_path,
     )
 
-    current_dir: Final = os.path.dirname(os.path.abspath(__file__))
-    default_favicon: Final = os.path.join(current_dir, "_experimental", "out", "favicon.ico")
+    default_favicon: Final = os.path.join(ui_path, "favicon.ico")
 
     favicon_url: Final = os.getenv("LITELLM_FAVICON_URL", "")
 
@@ -20882,6 +20898,11 @@ async def get_favicon():
         if os.path.exists(default_favicon):
             return FileResponse(default_favicon, media_type="image/x-icon")
         raise HTTPException(status_code=404, detail="Default favicon not found")
+
+    if is_theme_asset_reference(favicon_url):
+        uploaded_favicon: Final = await _uploaded_theme_asset_response(favicon_url, assets)
+        if uploaded_favicon is not None:
+            return uploaded_favicon
 
     if favicon_url.startswith(("http://", "https://")):
         return RedirectResponse(url=favicon_url)
@@ -20904,6 +20925,7 @@ async def get_favicon():
 
 @router.post(
     "/invitation/new",
+    openapi_extra=route_category(RouteCategory.AUTH),
     tags=["Invite Links"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=InvitationModel,
@@ -20978,6 +21000,7 @@ async def new_invitation(data: InvitationNew, user_api_key_dict: UserAPIKeyAuth 
 
 @router.get(
     "/invitation/info",
+    openapi_extra=route_category(RouteCategory.AUTH),
     tags=["Invite Links"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=InvitationModel,
@@ -21023,6 +21046,7 @@ async def invitation_info(invitation_id: str, user_api_key_dict: UserAPIKeyAuth 
 
 @router.post(
     "/invitation/update",
+    openapi_extra=route_category(RouteCategory.AUTH),
     tags=["Invite Links"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=InvitationModel,
@@ -21080,6 +21104,7 @@ async def invitation_update(
 
 @router.post(
     "/invitation/delete",
+    openapi_extra=route_category(RouteCategory.AUTH),
     tags=["Invite Links"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=InvitationModel,
@@ -21154,6 +21179,7 @@ async def invitation_delete(
 #### CONFIG MANAGEMENT ####
 @router.post(
     "/config/update",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -21180,7 +21206,7 @@ async def update_config(
             await request.json()
         )
         raw_general_settings: Final = as_str_mapping(request_body.get("general_settings"))
-        _reject_required_customer_headers_update(raw_general_settings or ())
+        _reject_yaml_only_general_settings_update(raw_general_settings or ())
         raw_router_settings: Final = request_body.get("router_settings")
         if isinstance(raw_router_settings, dict):
             supported_router_settings: Final = RUNTIME_UPDATABLE_ROUTER_SETTINGS | (
@@ -21212,8 +21238,10 @@ async def update_config(
             if config_info.general_settings is not None
             else {}
         )
-        raw_litellm_settings: Final[Mapping[str, JsonValue]] = _CONFIG_SECTION_VALUES.validate_python(
-            config_info.litellm_settings if config_info.litellm_settings is not None else {}
+        raw_litellm_settings: Final = canonical_drop_params(
+            _CONFIG_SECTION_VALUES.validate_python(
+                config_info.litellm_settings if config_info.litellm_settings is not None else {}
+            )
         )
         incoming_success_callback: Final = raw_litellm_settings.get("success_callback")
         updated_litellm_settings: Final[Mapping[str, JsonValue]] = _CONFIG_SECTION_VALUES.validate_python(
@@ -21393,6 +21421,8 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "pass_through_endpoints": "PydanticModel",
         "store_model_in_db": "Boolean",
         "return_wildcard_routes": "Boolean",
+        "disable_spend_logs": "Boolean",
+        "disable_error_logs": "Boolean",
         "store_prompts_in_spend_logs": "Boolean",
         "disable_requester_ip_address_logging": "Boolean",
         "disable_fallbacks_on_per_model_rate_limits": "Boolean",
@@ -21410,7 +21440,9 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "mcp_xff_num_trusted_hops": "Integer",
         "mcp_prefer_client_id_metadata_document": "Boolean",
         "always_include_stream_usage": "Boolean",
+        "return_raw_model_name": "Boolean",
         "forward_client_headers_to_llm_api": "Boolean",
+        "customer_budget_response_headers": "Boolean",
         "mcp_required_fields": "List",
         "mcp_disabled_capabilities": "List",
         "cancel_on_disconnect": "Boolean",
@@ -21467,6 +21499,7 @@ def _requested_field_value(update: _FieldValueUpdate) -> object:
 
 @router.post(
     "/config/field/update",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -21499,7 +21532,7 @@ async def update_config_general_settings(
             detail={"error": CommonProxyErrors.not_allowed_access.value},
         )
 
-    _reject_required_customer_headers_update((data.field_name,))
+    _reject_yaml_only_general_settings_update((data.field_name,))
     requested_value: Final = _requested_field_value(data)
     if data.field_name in _GENERAL_SETTINGS_UI_LITELLM_FIELDS:
         return await _persist_general_settings_ui_litellm_field(data.field_name, requested_value, user_api_key_dict)
@@ -21568,6 +21601,7 @@ async def update_config_general_settings(
     )
     await invalidate_config_param("general_settings")
     proxy_config.settings.apply_db_row("general_settings", general_settings)
+    _bind_general_settings_store(proxy_config.settings)
     if is_resource_list("general_settings", data.field_name):
         stored_endpoints: Final = general_settings.get("pass_through_endpoints")
         await proxy_config.serve_pass_through_endpoints(stored_endpoints if isinstance(stored_endpoints, list) else ())
@@ -21595,7 +21629,15 @@ def _is_secret_general_setting_field(field_name: str) -> bool:
 _REDACT_SECRET_MAX_DEPTH: Final = 10
 
 
-def _redact_secret_values_in_obj(value: JsonValue, depth: int = 0) -> JsonValue:
+@overload
+def _redact_secret_values_in_obj(value: JsonValue, depth: int = 0) -> JsonValue: ...
+
+
+@overload
+def _redact_secret_values_in_obj(value: object, depth: int = 0) -> object: ...
+
+
+def _redact_secret_values_in_obj(value: object, depth: int = 0) -> object:
     """Recursively redact secret leaves inside a structured field so a nested
     credential (e.g. aws_web_identity_token under database_args) is never
     returned to a non-admin, while non-secret siblings stay visible. At
@@ -21603,13 +21645,15 @@ def _redact_secret_values_in_obj(value: JsonValue, depth: int = 0) -> JsonValue:
     so depth-overrun fails closed."""
     if depth >= _REDACT_SECRET_MAX_DEPTH:
         return "REDACTED"
-    if isinstance(value, dict):
+    fields: Final = as_str_mapping(value)
+    if isinstance(fields, dict):
         return {
             key: ("REDACTED" if _is_secret_general_setting_field(key) else _redact_secret_values_in_obj(sub, depth + 1))
-            for key, sub in value.items()
+            for key, sub in fields.items()
         }
-    if isinstance(value, list):
-        return [_redact_secret_values_in_obj(item, depth + 1) for item in value]
+    items: Final = as_object_list(value)
+    if items is not None:
+        return [_redact_secret_values_in_obj(item, depth + 1) for item in items]
     return value
 
 
@@ -21714,13 +21758,13 @@ class _AlertingDestinationEntry(TypedDict):
     variables: ReadOnly[Mapping[str, str | None]]
 
 
-def _apply_alerting_env_role_gate(env_vars: dict, is_full_admin: bool) -> dict:
+def _apply_alerting_env_role_gate(env_vars: dict[str, str | None], is_full_admin: bool) -> dict:
     if is_full_admin:
         return mask_sensitive_keys(env_vars, _ALERTING_SENSITIVE_VARS)
     return _redact_callback_env_vars(env_vars)
 
 
-def _apply_webhook_role_gate(webhook_map, is_full_admin: bool):
+def _apply_webhook_role_gate(webhook_map: object, is_full_admin: bool):
     if is_full_admin or not isinstance(webhook_map, dict):
         return webhook_map
     return {alert_type: "REDACTED" for alert_type in webhook_map}
@@ -21742,6 +21786,7 @@ async def _declared_general_setting(
 
 @router.get(
     "/config/field/info",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=ConfigFieldInfo,
@@ -21924,7 +21969,7 @@ def _validate_general_settings_ui_litellm_value(field_name: str, value: object) 
 
 async def _persist_general_settings_ui_litellm_field(
     field_name: str, value: object, user_api_key_dict: UserAPIKeyAuth
-) -> dict:
+) -> dict[str, object]:
     validated: Final = _validate_general_settings_ui_litellm_value(field_name, value)
     proxy_config.reject_config_owned_writes(section_name="litellm_settings", changed_keys={field_name: validated})
     config: Final = await proxy_config.get_config()
@@ -21938,7 +21983,9 @@ async def _persist_general_settings_ui_litellm_field(
     return {"message": f"Field {field_name} updated", "status": "success"}
 
 
-async def _reset_general_settings_ui_litellm_field(field_name: str, user_api_key_dict: UserAPIKeyAuth) -> dict:
+async def _reset_general_settings_ui_litellm_field(
+    field_name: str, user_api_key_dict: UserAPIKeyAuth
+) -> dict[str, object]:
     default_value: Final = _general_settings_ui_litellm_default(_GENERAL_SETTINGS_UI_LITELLM_FIELDS[field_name])
     proxy_config.reject_config_owned_writes(section_name="litellm_settings", changed_keys={field_name: default_value})
     config: Final = await proxy_config.get_config()
@@ -21957,6 +22004,7 @@ def _model_annotations(model: type[BaseModel]) -> Mapping[str, object]:
 
 @router.get(
     "/config/list",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22133,6 +22181,7 @@ async def get_config_list(
 
 @router.post(
     "/config/field/delete",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22211,6 +22260,7 @@ async def delete_config_general_settings(
     )
     await invalidate_config_param("general_settings")
     proxy_config.settings.apply_db_row("general_settings", remaining)
+    _bind_general_settings_store(proxy_config.settings)
     if is_resource_list("general_settings", data.field_name):
         stored_endpoints: Final = remaining.get("pass_through_endpoints")
         await proxy_config.serve_pass_through_endpoints(stored_endpoints if isinstance(stored_endpoints, list) else ())
@@ -22243,6 +22293,7 @@ def _callback_lists_to_rewrite(
 
 @router.post(
     "/config/callback/delete",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22410,6 +22461,7 @@ def _hidden_runtime_callback_names(configured_callback_names: frozenset[str]) ->
 
 @router.get(
     "/get/config/callbacks",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["config.yaml"],
     include_in_schema=False,
     dependencies=[Depends(user_api_key_auth)],
@@ -22438,7 +22490,7 @@ async def get_config(
         _success_and_failure_callbacks = _litellm_settings.get("callbacks", [])
 
         # Normalize string callbacks to lists
-        def normalize_callback(callback):
+        def normalize_callback(callback: object):
             if isinstance(callback, str):
                 return (callback,)
             if callback is None:
@@ -22578,6 +22630,7 @@ async def get_config(
 
 @router.get(
     "/config/yaml",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22604,6 +22657,7 @@ async def config_yaml_endpoint(config_info: ConfigYAML):
 
 @router.post(
     "/reload/model_cost_map",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22650,9 +22704,25 @@ async def reload_model_cost_map(
 
         # Publish a new revision so every other pod reloads on its next poll; this pod has
         # already served it, so adopt it here rather than reloading again a tick later
-        proxy_config.model_cost_map_applied_revision = await record_manual_reload(
-            prisma_client, MODEL_COST_MAP_RELOAD_PARAM_NAME, current_time
-        )
+        try:
+            proxy_config.model_cost_map_applied_revision = await record_manual_reload(
+                prisma_client, MODEL_COST_MAP_RELOAD_PARAM_NAME, current_time
+            )
+        except Exception as e:
+            reload_detail: Final = (
+                _reload_not_saved_detail(
+                    "model cost map",
+                    e,
+                    "The proxy worker that handled this request now serves the new pricing data, and other workers "
+                    "and pods keep their current pricing data until a reload is saved.",
+                )
+                if _db_write_not_applied(e)
+                else "Could not confirm that the model cost map reload was saved to the database "
+                f"({_exception_reason(e)}). The proxy worker that handled this request now serves the new "
+                "pricing data. Other workers and pods switch to it only if the database write still completes, "
+                "otherwise they keep their current pricing data until the next successful reload."
+            )
+            raise _logged_db_failure("Failed to reload model cost map", reload_detail, e) from e
 
         verbose_proxy_logger.info("Model cost map reloaded successfully in current pod. Models count: %s", models_count)
 
@@ -22666,12 +22736,15 @@ async def reload_model_cost_map(
     except HTTPException:
         raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to reload model cost map: %s", e)
-        raise HTTPException(status_code=500, detail=f"Failed to reload model cost map: {e}")
+        verbose_proxy_logger.exception("Failed to reload model cost map: %s", _exception_reason(e))
+        raise HTTPException(
+            status_code=_db_failure_status(e), detail=f"Failed to reload model cost map: {_exception_reason(e)}"
+        )
 
 
 @router.post(
     "/schedule/model_cost_map_reload",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22711,16 +22784,15 @@ async def schedule_model_cost_map_reload(
             "interval_hours": hours,
             "timestamp": utc_now().isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to schedule model cost map reload: %s", e)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to schedule model cost map reload: {e}",
-        )
+        raise _schedule_write_failure("model cost map", "schedule", e) from e
 
 
 @router.delete(
     "/schedule/model_cost_map_reload",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22754,13 +22826,15 @@ async def cancel_model_cost_map_reload(
             "status": "success",
             "timestamp": utc_now().isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to cancel model cost map reload: %s", e)
-        raise HTTPException(status_code=500, detail=f"Failed to cancel model cost map reload: {e}")
+        raise _schedule_write_failure("model cost map", "cancel", e) from e
 
 
 @router.get(
     "/schedule/model_cost_map_reload/status",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22794,15 +22868,16 @@ async def get_model_cost_map_reload_status(
         schedule: Final = await read_reload_schedule(prisma_client, MODEL_COST_MAP_RELOAD_PARAM_NAME)
         return {**reload_schedule_status(schedule), **provenance}
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to get model cost map reload status: %s", e)
+        verbose_proxy_logger.exception("Failed to get model cost map reload status: %s", _exception_reason(e))
         raise HTTPException(
-            status_code=500,
-            detail=f"Failed to get model cost map reload status: {e}",
+            status_code=_db_failure_status(e),
+            detail=f"Failed to get model cost map reload status: {_exception_reason(e)}",
         )
 
 
 @router.get(
     "/model/cost_map/source",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22857,6 +22932,7 @@ async def get_model_cost_map_source(
 
 @router.post(
     "/reload/anthropic_beta_headers",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22893,23 +22969,41 @@ async def reload_anthropic_beta_headers(
         last_anthropic_beta_headers_reload = current_time.isoformat()
 
         # Set force reload flag in database for other pods, preserving existing interval_hours
-        existing_beta_config: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client).find_unique(
-            where={"param_name": "anthropic_beta_headers_reload_config"}
+        try:
+            existing_beta_config: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client).find_unique(
+                where={"param_name": "anthropic_beta_headers_reload_config"}
+            )
+        except Exception as e:
+            raise _logged_db_failure(
+                "Failed to reload anthropic beta headers", _beta_reload_not_saved_detail(e), e
+            ) from e
+        existing_beta_interval: Final = (
+            existing_beta_config.param_value.get("interval_hours")
+            if existing_beta_config and existing_beta_config.param_value
+            else None
         )
-        existing_beta_interval = None
-        if existing_beta_config and existing_beta_config.param_value:
-            existing_beta_interval = existing_beta_config.param_value.get("interval_hours")
-
-        await ConfigRepository(prisma_client).table.upsert(
-            where={"param_name": "anthropic_beta_headers_reload_config"},
-            data={
-                "create": {
-                    "param_name": "anthropic_beta_headers_reload_config",
-                    "param_value": safe_dumps({"interval_hours": None, "force_reload": True}),
+        try:
+            await ConfigRepository(prisma_client).table.upsert(
+                where={"param_name": "anthropic_beta_headers_reload_config"},
+                data={
+                    "create": {
+                        "param_name": "anthropic_beta_headers_reload_config",
+                        "param_value": safe_dumps({"interval_hours": None, "force_reload": True}),
+                    },
+                    "update": {
+                        "param_value": safe_dumps({"interval_hours": existing_beta_interval, "force_reload": True})
+                    },
                 },
-                "update": {"param_value": safe_dumps({"interval_hours": existing_beta_interval, "force_reload": True})},
-            },
-        )
+            )
+        except Exception as e:
+            beta_detail: Final = (
+                _beta_reload_not_saved_detail(e)
+                if _db_write_not_applied(e)
+                else "Could not confirm that the anthropic beta headers reload was saved to the database "
+                f"({_exception_reason(e)}). The proxy worker that handled this request reloaded its beta headers "
+                "configuration, and other workers and pods may keep their current one."
+            )
+            raise _logged_db_failure("Failed to reload anthropic beta headers", beta_detail, e) from e
         await invalidate_config_param("anthropic_beta_headers_reload_config")
 
         provider_count: Final = sum(1 for k in new_config if k not in ["provider_aliases", "description"])
@@ -22923,13 +23017,18 @@ async def reload_anthropic_beta_headers(
             "providers_count": provider_count,
             "timestamp": current_time.isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to reload anthropic beta headers: %s", e)
-        raise HTTPException(status_code=500, detail=f"Failed to reload anthropic beta headers: {e}")
+        verbose_proxy_logger.exception("Failed to reload anthropic beta headers: %s", _exception_reason(e))
+        raise HTTPException(
+            status_code=_db_failure_status(e), detail=f"Failed to reload anthropic beta headers: {_exception_reason(e)}"
+        )
 
 
 @router.post(
     "/schedule/anthropic_beta_headers_reload",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22980,16 +23079,15 @@ async def schedule_anthropic_beta_headers_reload(
             "interval_hours": hours,
             "timestamp": datetime.utcnow().isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to schedule anthropic beta headers reload: %s", e)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to schedule anthropic beta headers reload: {e}",
-        )
+        raise _schedule_write_failure("anthropic beta headers", "schedule", e) from e
 
 
 @router.delete(
     "/schedule/anthropic_beta_headers_reload",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23025,16 +23123,15 @@ async def cancel_anthropic_beta_headers_reload(
             "status": "success",
             "timestamp": datetime.utcnow().isoformat(),
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to cancel anthropic beta headers reload: %s", e)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to cancel anthropic beta headers reload: {e}",
-        )
+        raise _schedule_write_failure("anthropic beta headers", "cancel", e) from e
 
 
 @router.get(
     "/schedule/anthropic_beta_headers_reload/status",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23120,20 +23217,21 @@ async def get_anthropic_beta_headers_reload_status(
             "next_run": next_run,
         }
     except Exception as e:
-        verbose_proxy_logger.exception("Failed to get anthropic beta headers reload status: %s", e)
+        verbose_proxy_logger.exception("Failed to get anthropic beta headers reload status: %s", _exception_reason(e))
         raise HTTPException(
-            status_code=500,
-            detail=f"Failed to get anthropic beta headers reload status: {e}",
+            status_code=_db_failure_status(e),
+            detail=f"Failed to get anthropic beta headers reload status: {_exception_reason(e)}",
         )
 
 
-@router.get("/", dependencies=[Depends(user_api_key_auth)])
+@router.get("/", openapi_extra=route_category(RouteCategory.PUBLIC), dependencies=[Depends(user_api_key_auth)])
 async def home(request: Request):
     return "LiteLLM: RUNNING"
 
 
 @router.get(
     "/adaptive_router/state",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["adaptive_router"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -23167,7 +23265,11 @@ async def get_adaptive_router_state(
     return {"routers": snapshots}
 
 
-@router.get("/routes", dependencies=[Depends(user_api_key_auth)])
+@router.get(
+    "/routes",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
+    dependencies=[Depends(user_api_key_auth)],
+)
 async def get_routes():
     """
     Get a list of available routes in the FastAPI application.
@@ -23216,77 +23318,84 @@ async def get_routes():
 #     return {"token": token}
 
 
-app.include_router(router)
-app.include_router(response_router)
-app.include_router(public_endpoints_router)
-app.include_router(public_v1_router)
-app.include_router(rerank_router)
-app.include_router(ocr_router)
-app.include_router(rag_router)
-app.include_router(video_router)
-app.include_router(container_router)
-app.include_router(search_router)
-app.include_router(tracing_endpoints.router)
-app.include_router(image_router)
-app.include_router(fine_tuning_router)
-app.include_router(credential_router)
-app.include_router(openai_passthrough_router)
-app.include_router(batches_router)
-app.include_router(openai_files_router)
+include_router(app, router, RouteCategory.INFERENCE)
+include_router(
+    app, chat_router, RouteCategory.INFERENCE, prefix=CHAT_PREFIX, dependencies=[Depends(require_new_chat_ui)]
+)
+include_router(app, response_router, RouteCategory.INFERENCE)
+include_router(app, public_endpoints_router, RouteCategory.PUBLIC)
+include_router(app, public_v1_router, RouteCategory.INFERENCE)
+include_router(app, rerank_router, RouteCategory.INFERENCE)
+include_router(app, ocr_router, RouteCategory.INFERENCE)
+include_router(app, rag_router, RouteCategory.INFERENCE)
+include_router(app, video_router, RouteCategory.INFERENCE)
+include_router(app, container_router, RouteCategory.INFERENCE)
+include_router(app, search_router, RouteCategory.INFERENCE)
+include_router(app, tracing_endpoints.router, RouteCategory.INFERENCE)
+include_router(app, image_router, RouteCategory.INFERENCE)
+include_router(app, fine_tuning_router, RouteCategory.INFERENCE)
+include_router(app, credential_router, RouteCategory.MANAGEMENT)
+include_router(app, openai_passthrough_router, RouteCategory.INFERENCE)
+include_router(app, batches_router, RouteCategory.INFERENCE)
+include_router(app, openai_files_router, RouteCategory.INFERENCE)
 reserve_lazy_slot(app, "llm_passthrough")
-app.include_router(pass_through_router)
-app.include_router(health_router)
-app.include_router(deployment_warning_router)
-app.include_router(key_management_router)
-app.include_router(internal_user_router)
-app.include_router(daily_activity_router)
-app.include_router(password_management_router)
-app.include_router(session_management_router)
-app.include_router(team_router)
-app.include_router(ui_sso_router)
-app.include_router(organization_router)
-app.include_router(customer_router)
-app.include_router(management_v1_router)
-app.include_router(spend_management_router)
-app.include_router(caching_router)
-app.include_router(analytics_router)
-app.include_router(callback_management_endpoints_router)
-app.include_router(debugging_endpoints_router)
-app.include_router(rust_control_plane_router)
-app.include_router(ui_crud_endpoints_router)
-app.include_router(moyai_router)
-app.include_router(user_banner_endpoints_router)
-app.include_router(latest_release_endpoints_router)
-app.include_router(reference_rates_endpoints_router)
-app.include_router(team_callback_router)
-app.include_router(budget_management_router)
-app.include_router(model_management_router)
-app.include_router(model_access_group_management_router)
-app.include_router(auto_router_management_router)
-app.include_router(tag_management_router)
-app.include_router(workflow_management_router)
-app.include_router(memory_router)
-app.include_router(lens_router)
-app.include_router(lens_pages_router)
-app.include_router(plugin_router)
-app.include_router(cost_tracking_settings_router)
-app.include_router(subscription_accounts_router)
-app.include_router(prompt_caching_requests_router)
-app.include_router(router_settings_router)
-app.include_router(fallback_management_router)
-app.include_router(cache_settings_router)
-app.include_router(model_deprecation_alerts_router)
-app.include_router(alerts_router)
-app.include_router(coordination_redis_settings_router)
-app.include_router(user_agent_analytics_router)
-app.include_router(gateway_request_router)
-app.include_router(request_error_router)
-app.include_router(telemetry_router)
-app.include_router(enterprise_router)
-app.include_router(ui_discovery_endpoints_router)
-app.include_router(agent_skills_discovery_router)
+include_router(app, pass_through_router, RouteCategory.DATAPLANE_LOCAL)
+include_router(app, health_router, RouteCategory.HEALTH_PROBE)
+include_router(app, deployment_warning_router, RouteCategory.HEALTH_PROBE)
+include_router(app, key_management_router, RouteCategory.MANAGEMENT)
+include_router(app, internal_user_router, RouteCategory.MANAGEMENT)
+include_router(app, daily_activity_router, RouteCategory.MANAGEMENT)
+include_router(app, password_management_router, RouteCategory.MANAGEMENT)
+include_router(app, session_management_router, RouteCategory.AUTH)
+include_router(app, team_router, RouteCategory.MANAGEMENT)
+include_router(app, ui_sso_router, RouteCategory.AUTH)
+include_router(app, organization_router, RouteCategory.MANAGEMENT)
+include_router(app, customer_router, RouteCategory.MANAGEMENT)
+include_router(app, management_v1_router, RouteCategory.MANAGEMENT)
+include_router(app, spend_management_router, RouteCategory.MANAGEMENT)
+include_router(app, caching_router, RouteCategory.MANAGEMENT)
+include_router(app, analytics_router, RouteCategory.MANAGEMENT)
+include_router(app, callback_management_endpoints_router, RouteCategory.MANAGEMENT)
+include_router(app, debugging_endpoints_router, RouteCategory.DATAPLANE_LOCAL)
+include_router(app, rust_control_plane_router, RouteCategory.DATAPLANE_LOCAL)
+include_router(app, ui_crud_endpoints_router, RouteCategory.MANAGEMENT)
+include_router(app, moyai_router, RouteCategory.AUTH)
+include_router(app, user_banner_endpoints_router, RouteCategory.MANAGEMENT)
+include_router(app, latest_release_endpoints_router, RouteCategory.MANAGEMENT)
+include_router(app, reference_rates_endpoints_router, RouteCategory.MANAGEMENT)
+include_router(app, team_callback_router, RouteCategory.MANAGEMENT)
+include_router(app, budget_management_router, RouteCategory.MANAGEMENT)
+include_router(app, model_management_router, RouteCategory.MANAGEMENT)
+include_router(app, model_access_group_management_router, RouteCategory.MANAGEMENT)
+include_router(app, auto_router_management_router, RouteCategory.MANAGEMENT)
+include_router(app, tag_management_router, RouteCategory.MANAGEMENT)
+include_router(app, workflow_management_router, RouteCategory.INFERENCE)
+include_router(app, memory_router, RouteCategory.INFERENCE)
+include_router(app, memory_settings_router, RouteCategory.MANAGEMENT)
+include_router(app, artifacts_router, RouteCategory.MANAGEMENT)
+include_router(app, lens_collection_router, RouteCategory.LENS)
+include_router(app, lens_privacy_router, RouteCategory.LENS)
+include_router(app, lens_router, RouteCategory.LENS)
+include_router(app, lens_pages_router, RouteCategory.LENS)
+include_router(app, plugin_router, RouteCategory.PUBLIC)
+include_router(app, cost_tracking_settings_router, RouteCategory.DATAPLANE_LOCAL)
+include_router(app, subscription_accounts_router, RouteCategory.MANAGEMENT)
+include_router(app, prompt_caching_requests_router, RouteCategory.MANAGEMENT)
+include_router(app, router_settings_router, RouteCategory.MANAGEMENT)
+include_router(app, fallback_management_router, RouteCategory.MANAGEMENT)
+include_router(app, cache_settings_router, RouteCategory.MANAGEMENT)
+include_router(app, model_deprecation_alerts_router, RouteCategory.MANAGEMENT)
+include_router(app, alerts_router, RouteCategory.MANAGEMENT)
+include_router(app, coordination_redis_settings_router, RouteCategory.MANAGEMENT)
+include_router(app, user_agent_analytics_router, RouteCategory.MANAGEMENT)
+include_router(app, gateway_request_router, RouteCategory.MANAGEMENT)
+include_router(app, request_error_router, RouteCategory.MANAGEMENT)
+include_router(app, telemetry_router, RouteCategory.MANAGEMENT)
+include_router(app, enterprise_router, RouteCategory.MANAGEMENT)
+include_router(app, ui_discovery_endpoints_router, RouteCategory.PUBLIC)
+include_router(app, agent_skills_discovery_router, RouteCategory.PUBLIC)
 # Eager: /models/{name}:method overlaps with the OpenAI /models endpoint.
-app.include_router(google_router)
+include_router(app, google_router, RouteCategory.INFERENCE)
 
 attach_lazy_features(app)
 app.router.routes = hot_routes_first(app.router.routes)
@@ -23321,7 +23430,9 @@ if _server_root_paths:
     app.add_middleware(PerRequestRootPathMiddleware, root_paths=_server_root_paths)
 
 
-async def _stream_mcp_asgi_response(handle_fn, scope: dict, receive) -> "StreamingResponse":
+async def _stream_mcp_asgi_response(
+    handle_fn: Callable[[Scope, Receive, Send], Coroutine[object, object, object]], scope: dict, receive: Receive
+) -> "StreamingResponse":
     """
     Call an ASGI MCP handler and return a StreamingResponse so SSE/streaming works.
 
@@ -23333,7 +23444,7 @@ async def _stream_mcp_asgi_response(handle_fn, scope: dict, receive) -> "Streami
     headers_ready: Final[asyncio.Future] = asyncio.get_running_loop().create_future()
     body_queue: Final[asyncio.Queue] = asyncio.Queue(maxsize=1024)
 
-    async def bridging_send(message):
+    async def bridging_send(message: Mapping[str, object]) -> None:
         if message["type"] == "http.response.start":
             if not headers_ready.done():
                 headers_ready.set_result((message.get("status", 200), message.get("headers", [])))
@@ -23351,7 +23462,7 @@ async def _stream_mcp_asgi_response(handle_fn, scope: dict, receive) -> "Streami
     # below guarantees the queue gets unblocked regardless of how the task ends.
     # When this happens before response headers, propagate the original exception
     # instead of waiting for the header timeout.
-    def _ensure_eof(task: asyncio.Task) -> None:
+    def _ensure_eof(task: asyncio.Task[object]) -> None:
         if task.cancelled():
             body_queue.put_nowait(None)
             return
@@ -23401,6 +23512,7 @@ async def _stream_mcp_asgi_response(handle_fn, scope: dict, receive) -> "Streami
 
 @app.api_route(
     "/mcp/proxy",
+    openapi_extra=route_category(RouteCategory.INFERENCE),
     methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
 )
 async def proxy_mcp_route(request: Request) -> Response:
@@ -23426,6 +23538,7 @@ async def proxy_mcp_route(request: Request) -> Response:
 
 @app.api_route(
     BASE_MCP_ROUTE,
+    openapi_extra=route_category(RouteCategory.INFERENCE),
     methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
 )
 async def aggregate_mcp_route(request: Request):
@@ -23451,6 +23564,7 @@ async def aggregate_mcp_route(request: Request):
 # Must be declared BEFORE /{mcp_server_name}/mcp to avoid being swallowed by the catchall.
 @app.api_route(
     "/toolset/{toolset_name}/mcp",
+    openapi_extra=route_category(RouteCategory.INFERENCE),
     methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
 )
 async def toolset_mcp_route(toolset_name: str, request: Request):
@@ -23585,6 +23699,7 @@ async def _is_mcp_access_group_cached(name: str) -> bool:
 # Dynamic MCP server routes - handle /{mcp_server_name}/mcp
 @app.api_route(
     "/{mcp_server_name}/mcp",
+    openapi_extra=route_category(RouteCategory.INFERENCE),
     methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
 )
 @public_catalog_operation

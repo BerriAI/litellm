@@ -4,16 +4,25 @@ Transformation logic from OpenAI /v1/embeddings format to Google AI Studio /batc
 Why separate file? Make it easy to see how transformation works
 """
 
-from collections.abc import Iterator, Mapping, Sequence
+import itertools
+import re
+from collections.abc import Iterator, Mapping, Sequence, Set
+from decimal import Decimal
 from types import MappingProxyType
-from typing import Annotated, Final, Literal, TypeAlias, cast
+from typing import Annotated, Final, Literal, TypeAlias, TypeVar, cast
 
-from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, model_validator
+from pydantic_core import PydanticCustomError
+from typing_extensions import Self
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_get, subscript
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
-from litellm.llms.base_llm.embedding.transformation import extra_body_fields
+from litellm.llms.base_llm.embedding.transformation import (
+    extra_body_fields,
+    over_extra_body_items,
+    split_request_extra_body,
+)
 from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_URI_PREFIX, gemini_video_metadata_from_openai
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.vertex_ai import (
@@ -46,9 +55,26 @@ SUPPORTED_EMBEDDING_MIME_TYPES: Final = {
     "video/quicktime",
     "application/pdf",
 }
+VERTEX_AI_EMBEDDING_MIME_TYPES: Final = SUPPORTED_EMBEDDING_MIME_TYPES | {
+    "image/webp",
+    "image/bmp",
+    "image/heic",
+    "image/heif",
+    "image/avif",
+}
+_EmbeddingProvider: TypeAlias = Literal["gemini", "vertex_ai"]
+_WIDEST_ALLOWLIST_PROVIDER: Final[_EmbeddingProvider] = "vertex_ai"
+
+
+def _supported_mime_types(custom_llm_provider: _EmbeddingProvider) -> Set[str]:
+    return VERTEX_AI_EMBEDDING_MIME_TYPES if custom_llm_provider == "vertex_ai" else SUPPORTED_EMBEDDING_MIME_TYPES
 
 
 _GEMINI_API_V1BETA: Final = GEMINI_FILES_API_URI_PREFIX.removesuffix("files/")
+
+# Vertex answers 400 "The number of requests must be between 1 and 250" above this.
+BATCH_EMBED_CONTENTS_MAX_REQUESTS: Final = 250
+_Item = TypeVar("_Item")
 
 
 def is_file_reference(s: str) -> bool:
@@ -68,12 +94,13 @@ def _is_gcs_url(s: str) -> bool:
     return isinstance(s, str) and s.startswith("gs://")
 
 
-def _infer_mime_type_from_gcs_url(gcs_url: str) -> str:
+def _infer_mime_type_from_gcs_url(gcs_url: str, custom_llm_provider: _EmbeddingProvider = "gemini") -> str:
     """
     Infer MIME type from GCS URL file extension.
 
     Args:
         gcs_url: GCS URL like gs://bucket/path/to/file.png
+        custom_llm_provider: The Google platform the request goes to, which decides the supported types
 
     Returns:
         str: Inferred MIME type
@@ -85,6 +112,11 @@ def _infer_mime_type_from_gcs_url(gcs_url: str) -> str:
         ".png": "image/png",
         ".jpg": "image/jpeg",
         ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".bmp": "image/bmp",
+        ".heic": "image/heic",
+        ".heif": "image/heif",
+        ".avif": "image/avif",
         ".mp3": "audio/mpeg",
         ".wav": "audio/wav",
         ".mp4": "video/mp4",
@@ -92,24 +124,33 @@ def _infer_mime_type_from_gcs_url(gcs_url: str) -> str:
         ".pdf": "application/pdf",
     }
 
+    supported_mime_types: Final = _supported_mime_types(custom_llm_provider)
+    supported_extensions: Final = {
+        ext: mime_type for ext, mime_type in extension_to_mime.items() if mime_type in supported_mime_types
+    }
     gcs_url_lower: Final = gcs_url.lower()
-    for ext, mime_type in extension_to_mime.items():
+    for ext, mime_type in supported_extensions.items():
         if gcs_url_lower.endswith(ext):
             return mime_type
 
     raise ValueError(
         f"Unable to infer MIME type from GCS URL: {gcs_url}. "
-        f"Supported extensions: {', '.join(extension_to_mime.keys())}"
+        f"Supported extensions: {', '.join(supported_extensions.keys())}"
     )
 
 
-def _parse_data_url(data_url: str, mime_type_override: str | None = None) -> tuple[str, str]:
+def _parse_data_url(
+    data_url: str,
+    mime_type_override: str | None = None,
+    custom_llm_provider: _EmbeddingProvider = "gemini",
+) -> tuple[str, str]:
     """
     Parse a data URL to extract the media type and base64 data.
 
     Args:
         data_url: Data URL in format: data:image/jpeg;base64,/9j/4AAQ...
         mime_type_override: An explicit media type that replaces the declared one, skipping the allowlist
+        custom_llm_provider: The Google platform the request goes to, which decides the allowlist
 
     Returns:
         tuple: (media_type, base64_data)
@@ -131,10 +172,11 @@ def _parse_data_url(data_url: str, mime_type_override: str | None = None) -> tup
     if mime_type_override is not None:
         return mime_type_override, base64_data
 
-    if declared_media_type not in SUPPORTED_EMBEDDING_MIME_TYPES:
+    supported_mime_types: Final = _supported_mime_types(custom_llm_provider)
+    if declared_media_type not in supported_mime_types:
         raise ValueError(
             f"Unsupported MIME type for embedding: {declared_media_type}. "
-            f"Supported types: {', '.join(sorted(SUPPORTED_EMBEDDING_MIME_TYPES))}"
+            f"Supported types: {', '.join(sorted(supported_mime_types))}"
         )
 
     return declared_media_type, base64_data
@@ -144,12 +186,65 @@ def _is_data_url(s: str) -> bool:
     return s.startswith("data:") and ";base64," in s
 
 
+_DEFAULT_VIDEO_FPS: Final = 1.0
+_HALF_FRAME: Final = Decimal("0.5")
+_SHORTEST_AUDIO_ONLY_WINDOW_SECONDS: Final = Decimal(1)
+_DURATION_SECONDS: Final = re.compile(r"\s*([+-]?[0-9]+(?:\.[0-9]*)?)s")
+
+
+def _duration_seconds(duration: str) -> Decimal | None:
+    parsed: Final = _DURATION_SECONDS.fullmatch(duration)
+    return Decimal(parsed.group(1)) if parsed else None
+
+
+def _window_seconds(start_offset: str | None, end_offset: str | None) -> tuple[Decimal, Decimal] | None:
+    end: Final = _duration_seconds(end_offset) if end_offset is not None else None
+    given_start: Final = _duration_seconds(start_offset if start_offset is not None else "0s")
+    if end is None or given_start is None:
+        return None
+    return max(Decimal(0), given_start), end
+
+
 class _EmbeddingVideoMetadata(LiteLLMBaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    fps: float | None = None
+    fps: Annotated[float, Field(allow_inf_nan=False)] | None = None
     start_offset: str | None = None
     end_offset: str | None = None
+
+    @model_validator(mode="after")
+    def _window_ends_after_it_starts(self) -> Self:
+        window: Final = _window_seconds(self.start_offset, self.end_offset)
+        if window is not None and window[1] <= window[0]:
+            raise PydanticCustomError(
+                "window_ends_before_it_starts",
+                "end_offset ({end_offset}) must be later than the window start ({start})",
+                {"end_offset": self.end_offset, "start": f"{window[0]:g}s"},
+            )
+        return self
+
+
+def _video_frame_error(video_metadata: _EmbeddingVideoMetadata, audio_track_extraction: bool) -> str | None:
+    fps: Final = video_metadata.fps if video_metadata.fps is not None else _DEFAULT_VIDEO_FPS
+    if fps <= 0:
+        return f"file.video_metadata.fps: must be greater than 0, got {fps:g}"
+    window: Final = _window_seconds(video_metadata.start_offset, video_metadata.end_offset)
+    if window is None:
+        return None
+    start, end = window
+    if (end - start) * Decimal(fps) >= _HALF_FRAME:
+        return None
+    if audio_track_extraction and end - start >= _SHORTEST_AUDIO_ONLY_WINDOW_SECONDS:
+        return None
+    return (
+        f"file.video_metadata: end_offset - start_offset ({end - start:g}s) at {fps:g} fps rounds to 0 frames, "
+        "so widen the window or raise fps"
+    )
+
+
+def _is_video_part(part: PartType) -> bool:
+    media: Final = part.get("inline_data") or part.get("file_data")
+    return media is not None and media["mime_type"].lower().startswith("video/")
 
 
 class _EmbeddingFile(LiteLLMBaseModel):
@@ -286,12 +381,12 @@ def _source_mime_type(
         return mime_type_override
     if _is_data_url(source):
         try:
-            return _parse_data_url(source)[0]
+            return _parse_data_url(source, custom_llm_provider=_WIDEST_ALLOWLIST_PROVIDER)[0]
         except ValueError:
             return None
     if _is_gcs_url(source):
         try:
-            return _infer_mime_type_from_gcs_url(source)
+            return _infer_mime_type_from_gcs_url(source, _WIDEST_ALLOWLIST_PROVIDER)
         except ValueError:
             return None
     if is_file_reference(source):
@@ -304,9 +399,10 @@ def _media_part(
     source: str,
     mime_type_override: str | None,
     resolved_files: Mapping[str, Mapping[str, str]],
+    custom_llm_provider: _EmbeddingProvider,
 ) -> PartType:
     try:
-        return _parsed_media_part(source, mime_type_override, resolved_files)
+        return _parsed_media_part(source, mime_type_override, resolved_files, custom_llm_provider)
     except ValueError as error:
         raise _invalid_input(str(error)) from error
 
@@ -315,12 +411,13 @@ def _parsed_media_part(
     source: str,
     mime_type_override: str | None,
     resolved_files: Mapping[str, Mapping[str, str]],
+    custom_llm_provider: _EmbeddingProvider,
 ) -> PartType:
     if _is_data_url(source):
-        mime_type, base64_data = _parse_data_url(source, mime_type_override)
+        mime_type, base64_data = _parse_data_url(source, mime_type_override, custom_llm_provider)
         return PartType(inline_data=BlobType(mime_type=mime_type, data=base64_data))
     if _is_gcs_url(source):
-        gcs_mime_type: Final = mime_type_override or _infer_mime_type_from_gcs_url(source)
+        gcs_mime_type: Final = mime_type_override or _infer_mime_type_from_gcs_url(source, custom_llm_provider)
         return PartType(file_data=FileDataType(mime_type=gcs_mime_type, file_uri=source))
     if is_file_reference(source):
         file_info: Final = resolved_files.get(source)
@@ -411,6 +508,8 @@ def _build_part_for_input(
     element: GeminiEmbeddingElement,
     resolved_files: Mapping[str, Mapping[str, str]] | None = None,
     drop_params: bool = False,
+    audio_track_extraction: bool = False,
+    custom_llm_provider: _EmbeddingProvider = "gemini",
 ) -> PartType:
     """
     Build a single PartType for an input element, handling text, data URIs,
@@ -420,15 +519,22 @@ def _build_part_for_input(
     files: Final = resolved_files or {}
 
     if isinstance(element, str):
-        return _media_part(element, None, files) if _is_multimodal_element(element) else PartType(text=element)
+        if not _is_multimodal_element(element):
+            return PartType(text=element)
+        return _media_part(element, None, files, custom_llm_provider)
 
     text_block: Final = _parse_text_block(element, drop_params)
     if text_block is not None:
         return PartType(text=text_block.text)
     block: Final = _parse_file_block(element, drop_params)
-    part: Final = _media_part(_file_block_source(block), block.file.format, files)
+    part: Final = _media_part(_file_block_source(block), block.file.format, files, custom_llm_provider)
     if block.file.video_metadata is None:
         return part
+    frame_error: Final = (
+        _video_frame_error(block.file.video_metadata, audio_track_extraction) if _is_video_part(part) else None
+    )
+    if frame_error is not None:
+        raise _invalid_input(f"Invalid file content block in embedding input: {frame_error}")
     video_metadata: Final = _gemini_video_metadata(block.file.video_metadata)
     if not video_metadata:
         return part
@@ -440,7 +546,8 @@ _SUPPORTED_EMBED_PARAMS: Final = {"outputDimensionality", "taskType", "title"}
 _GEMINI_PARAM_BY_OPENAI_PARAM: Final = (("dimensions", "outputDimensionality"), ("task_type", "taskType"))
 _EMBED_CONTENT_CONFIG_FIELD: Final = "embedContentConfig"
 _EMBED_CONTENT_CONFIG_SPELLINGS: Final = (_EMBED_CONTENT_CONFIG_FIELD, "embed_content_config")
-_AUDIO_TRACK_EXTRACTION_SPELLINGS: Final = ("audioTrackExtraction", "audio_track_extraction")
+_AUDIO_TRACK_EXTRACTION_FIELD: Final = "audioTrackExtraction"
+_AUDIO_TRACK_EXTRACTION_SPELLINGS: Final = (_AUDIO_TRACK_EXTRACTION_FIELD, "audio_track_extraction")
 _GOOGLE_TRUE_VALUES: Final = frozenset({"true", "t", "yes", "y", "1", "1.0"})
 _STRING_KEYED_FIELDS: Final = TypeAdapter(Mapping[str, object])
 _ANY_KEYED_FIELDS: Final = TypeAdapter(Mapping[object, object])
@@ -463,15 +570,28 @@ def embed_content_config_fields(request_body: Mapping[str, object]) -> Mapping[s
 
 
 def audio_track_extraction_enabled(optional_params: Mapping[str, object]) -> bool:
-    request_fields: Final = {**extra_body_fields(optional_params), **_embed_content_config(optional_params)}
+    request_fields: Final = _embed_content_request_fields(optional_params)
     return any(_turns_on_audio_track_extraction(request_fields.get(field)) for field in _EMBED_CONTENT_CONFIG_SPELLINGS)
+
+
+def vertex_batch_row_audio_track_extraction_enabled(optional_params: Mapping[str, object]) -> bool:
+    config: Final = embed_content_config_fields(_embed_content_request_fields(optional_params))
+    return _is_google_true(config.get(_AUDIO_TRACK_EXTRACTION_FIELD))
+
+
+def _embed_content_request_fields(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    return {**extra_body_fields(optional_params), **_embed_content_config(optional_params)}
 
 
 def _turns_on_audio_track_extraction(config: object) -> bool:
     fields: Final[Mapping[object, object]] = (
         _ANY_KEYED_FIELDS.validate_python(config) if isinstance(config, Mapping) else {}
     )
-    return any(str(fields.get(field)).lower() in _GOOGLE_TRUE_VALUES for field in _AUDIO_TRACK_EXTRACTION_SPELLINGS)
+    return any(_is_google_true(fields.get(field)) for field in _AUDIO_TRACK_EXTRACTION_SPELLINGS)
+
+
+def _is_google_true(value: object) -> bool:
+    return str(value).lower() in _GOOGLE_TRUE_VALUES
 
 
 def _embed_content_config(optional_params: Mapping[str, object]) -> Mapping[str, object]:
@@ -491,7 +611,7 @@ def _embed_content_config(optional_params: Mapping[str, object]) -> Mapping[str,
     }
 
 
-def _filter_embed_params(optional_params: dict) -> dict:
+def _filter_embed_params(optional_params: Mapping[str, object]) -> dict:
     """Map and filter optional_params to only include Gemini embedding fields."""
     params: Final = _STRING_KEYED_FIELDS.validate_python(optional_params)
     gemini_params: Final = {
@@ -508,10 +628,41 @@ def _filter_embed_params(optional_params: dict) -> dict:
     }
 
 
+def _embed_content_request(
+    element: GeminiEmbeddingElement | list[str] | list[GeminiEmbeddingElement],
+    *,
+    model: str,
+    input_params: Mapping[str, object],
+    resolved_files: Mapping[str, Mapping[str, str]] | None,
+    drop_params: bool,
+    custom_llm_provider: _EmbeddingProvider,
+) -> Mapping[str, object]:
+    audio_track_extraction: Final = audio_track_extraction_enabled(input_params)
+    if isinstance(element, list) and not element:
+        raise ValueError("Nested input list must not be empty")
+    elements: Final[Sequence[GeminiEmbeddingElement]] = element if isinstance(element, list) else [element]
+    parts: Final = [
+        _build_part_for_input(
+            sub,
+            resolved_files=resolved_files,
+            drop_params=drop_params,
+            audio_track_extraction=audio_track_extraction,
+            custom_llm_provider=custom_llm_provider,
+        )
+        for sub in elements
+    ]
+    request: Final = EmbedContentRequest(
+        model=model,
+        content=ContentType(parts=parts),
+        **_filter_embed_params(input_params),
+    )
+    return _STRING_KEYED_FIELDS.validate_python(request)
+
+
 def transform_openai_input_gemini_content(
     input: GeminiEmbeddingInput,
     model: str,
-    optional_params: dict,
+    optional_params: Mapping[str, object],
     resolved_files: dict[str, dict[str, str]] | None = None,
     drop_params: bool = False,
 ) -> VertexAIBatchEmbeddingsRequestBody:
@@ -532,42 +683,44 @@ def transform_openai_input_gemini_content(
     """
     gemini_model_name: Final = f"models/{model}"
 
-    gemini_params: Final = _filter_embed_params(optional_params)
-    extra_body: Final = extra_body_fields(optional_params)
+    extra_requests, extra_body = split_request_extra_body(extra_body_fields(optional_params), "requests")
 
     input_list: Final = _top_level_elements(input)
-    requests: Final[list[EmbedContentRequest]] = []
-
-    for element in input_list:
-        if isinstance(element, list):
-            if not element:
-                raise ValueError("Nested input list must not be empty")
-            parts = [
-                _build_part_for_input(sub, resolved_files=resolved_files, drop_params=drop_params) for sub in element
-            ]
-        else:
-            parts = [_build_part_for_input(element, resolved_files=resolved_files, drop_params=drop_params)]
-        request = EmbedContentRequest(
+    input_extra_bodies: Final = over_extra_body_items(
+        [extra_body] * len(input_list),
+        [
+            _STRING_KEYED_FIELDS.validate_python(item) if isinstance(item, Mapping) else {}
+            for _, item in zip(input_list, itertools.chain(extra_requests, itertools.repeat(None)))
+        ],
+    )
+    requests: Final = [
+        _embed_content_request(
+            element,
             model=gemini_model_name,
-            content=ContentType(parts=parts),
-            **gemini_params,
+            input_params={**optional_params, "extra_body": input_extra_body},
+            resolved_files=resolved_files,
+            drop_params=drop_params,
+            custom_llm_provider="gemini",
         )
-        requests.append(
-            cast(  # cast-ok: extra_body carries raw Gemini fields the TypedDict does not list
-                EmbedContentRequest, {**extra_body, **request}
-            )
-        )
+        for element, input_extra_body in zip(input_list, input_extra_bodies)
+    ]
 
-    return VertexAIBatchEmbeddingsRequestBody(requests=requests)
+    return VertexAIBatchEmbeddingsRequestBody(
+        requests=cast(  # cast-ok: extra_body carries raw Gemini fields the TypedDict does not list
+            list[EmbedContentRequest],
+            over_extra_body_items(input_extra_bodies, requests),
+        )
+    )
 
 
 def transform_openai_input_gemini_embed_content(
     input: GeminiEmbeddingInput,
     model: str,
-    optional_params: dict,
-    resolved_files: dict[str, dict[str, str]] | None = None,
+    optional_params: Mapping[str, object],
+    resolved_files: Mapping[str, Mapping[str, str]] | None = None,
     drop_params: bool = False,
-) -> dict:
+    audio_track_extraction: bool | None = None,
+) -> dict[str, object]:
     """
     Transform OpenAI embedding input to Gemini embedContent format (multimodal).
 
@@ -576,6 +729,8 @@ def transform_openai_input_gemini_embed_content(
         model: Model name
         optional_params: Additional parameters (taskType, outputDimensionality, etc.)
         resolved_files: Dict mapping file names (files/abc) to {mime_type, uri}
+        audio_track_extraction: Whether the request Google gets turns on audio track extraction,
+            read from optional_params when None
 
     Returns:
         dict: Gemini embedContent request body with content.parts
@@ -585,6 +740,9 @@ def transform_openai_input_gemini_embed_content(
     gemini_params: Final = _filter_embed_params(optional_params)
 
     input_list: Final = _top_level_elements(input)
+    extracts_audio_track: Final = (
+        audio_track_extraction_enabled(optional_params) if audio_track_extraction is None else audio_track_extraction
+    )
     parts: Final[list[PartType]] = []
 
     for element in input_list:
@@ -593,15 +751,76 @@ def transform_openai_input_gemini_embed_content(
                 "Nested (combined) embeddings are not supported on the embedContent path. "
                 "Use the batchEmbedContents path or pass a flat list instead."
             )
-        parts.append(_build_part_for_input(element, resolved_files=resolved_files, drop_params=drop_params))
+        parts.append(
+            _build_part_for_input(
+                element,
+                resolved_files=resolved_files,
+                drop_params=drop_params,
+                audio_track_extraction=extracts_audio_track,
+                custom_llm_provider="vertex_ai",
+            )
+        )
 
-    request_body: Final[dict] = {
+    request_body: Final[dict[str, object]] = {
         **extra_body_fields(optional_params),
         "content": ContentType(parts=parts),
         **gemini_params,
     }
 
     return request_body
+
+
+def _own_embedding_input(
+    element: GeminiEmbeddingElement | list[str] | list[GeminiEmbeddingElement],
+) -> GeminiEmbeddingInput:
+    if isinstance(element, (str, list)):
+        return element
+    file_block_alone: Final[list[GeminiEmbeddingElement]] = [element]
+    return file_block_alone
+
+
+def inputs_per_embedding(embedding_input: GeminiEmbeddingInput) -> tuple[GeminiEmbeddingInput, ...]:
+    """
+    Split an OpenAI `input` into the elements that each get their own embedding.
+
+    A string or a file content block is one embedding, a flat array is one embedding
+    per element, and a nested array is one combined embedding per inner array,
+    matching the online `batchEmbedContents` path.
+    """
+    if isinstance(embedding_input, list):
+        return tuple(_own_embedding_input(element) for element in embedding_input)
+    return (embedding_input,)
+
+
+def batch_embed_contents_chunks(items: Sequence[_Item]) -> tuple[Sequence[_Item], ...]:
+    """`items` cut into the chunks Vertex batchEmbedContents takes in one call."""
+    return tuple(
+        items[start : start + BATCH_EMBED_CONTENTS_MAX_REQUESTS]
+        for start in range(0, len(items), BATCH_EMBED_CONTENTS_MAX_REQUESTS)
+    )
+
+
+def transform_openai_input_gemini_embed_content_requests(
+    input: GeminiEmbeddingInput,
+    model: str,
+    optional_params: Mapping[str, object],
+    resolved_files: Mapping[str, Mapping[str, str]] | None = None,
+    drop_params: bool = False,
+) -> tuple[Mapping[str, object], ...]:
+    """One embedContent request body per embedding the caller asked for, as `inputs_per_embedding` splits them."""
+    items: Final = inputs_per_embedding(input)
+    if not items:
+        raise _invalid_input("Embedding input must not be empty")
+    return tuple(
+        transform_openai_input_gemini_embed_content(
+            input=item,
+            model=model,
+            optional_params=optional_params,
+            resolved_files=resolved_files,
+            drop_params=drop_params,
+        )
+        for item in items
+    )
 
 
 _Modality: TypeAlias = Literal["text", "image", "audio", "video", "other"]
@@ -953,6 +1172,94 @@ def _per_item_usage(
             unattributed=unattributed_shares[index],
         )
         for index in range(len(items))
+    )
+
+
+def _summed(counts: Sequence[int | None]) -> int | None:
+    known: Final = tuple(count for count in counts if count is not None)
+    return sum(known) if known else None
+
+
+def _summed_usage(usages: Sequence[Usage]) -> Usage:
+    details: Final = tuple(usage.prompt_tokens_details for usage in usages if usage.prompt_tokens_details is not None)
+    return Usage(
+        prompt_tokens=sum(usage.prompt_tokens for usage in usages),
+        total_tokens=sum(usage.total_tokens for usage in usages),
+        prompt_tokens_details=PromptTokensDetailsWrapper(
+            text_tokens=_summed(tuple(detail.text_tokens for detail in details)),
+            audio_tokens=_summed(tuple(detail.audio_tokens for detail in details)),
+            image_tokens=_summed(tuple(detail.image_tokens for detail in details)),
+            video_tokens=_summed(tuple(detail.video_tokens for detail in details)),
+        )
+        if details
+        else None,
+    )
+
+
+def _chunk_item_usage(chunk_input: GeminiEmbeddingInput, chunk: EmbeddingResponse) -> tuple[Usage, ...]:
+    if isinstance(chunk_input, list) and len(chunk_input) > 1:
+        return chunk.item_usage if len(chunk.item_usage) == len(chunk_input) else ()
+    return () if chunk.usage is None else (chunk.usage,)
+
+
+def _chunks_item_usage(
+    chunk_inputs: Sequence[GeminiEmbeddingInput], chunks: Sequence[EmbeddingResponse]
+) -> tuple[Usage, ...]:
+    per_chunk: Final = tuple(
+        _chunk_item_usage(chunk_input, chunk) for chunk_input, chunk in zip(chunk_inputs, chunks, strict=False)
+    )
+    return tuple(itertools.chain.from_iterable(per_chunk)) if all(per_chunk) else ()
+
+
+def _chunk_inputs(input: GeminiEmbeddingInput) -> tuple[GeminiEmbeddingInput, ...]:
+    if not isinstance(input, list):
+        return (input,)
+    return tuple(
+        input[start : start + BATCH_EMBED_CONTENTS_MAX_REQUESTS]
+        for start in range(0, len(input), BATCH_EMBED_CONTENTS_MAX_REQUESTS)
+    )
+
+
+def process_batch_embed_contents_responses(
+    input: GeminiEmbeddingInput,
+    model_response: EmbeddingResponse,
+    model: str,
+    response_jsons: Sequence[object],
+    resolved_files: Mapping[str, Mapping[str, str]] | None = None,
+    audio_track_extraction: bool = False,
+) -> EmbeddingResponse:
+    """
+    Process the Vertex batchEmbedContents responses to the leading `batch_embed_contents_chunks` of the input, in order.
+
+    Each chunk's usage is read against the inputs of that chunk, and the chunks' embeddings and usage add up.
+    """
+    chunk_inputs: Final = _chunk_inputs(input)
+    chunks: Final = tuple(
+        process_response(
+            input=chunk_input,
+            model_response=model_response,
+            model=model,
+            _predictions=response_json,
+            resolved_files=resolved_files,
+            audio_track_extraction=audio_track_extraction,
+        )
+        for chunk_input, response_json in zip(chunk_inputs, response_jsons, strict=False)
+    )
+    if len(chunks) == 1:
+        return chunks[0]
+    return EmbeddingResponse(
+        model=model,
+        data=[
+            Embedding.model_validate({"embedding": subscript(embedding, "values"), "index": idx, "object": "embedding"})
+            for idx, embedding in enumerate(
+                itertools.chain.from_iterable(
+                    iter_items(subscript(response, "embeddings")) for response in response_jsons[: len(chunks)]
+                )
+            )
+        ],
+        usage=_summed_usage(tuple(chunk.usage for chunk in chunks if chunk.usage is not None)),
+        hidden_params={**(get_hidden_params(model_response) or {})},
+        item_usage=_chunks_item_usage(chunk_inputs, chunks),
     )
 
 

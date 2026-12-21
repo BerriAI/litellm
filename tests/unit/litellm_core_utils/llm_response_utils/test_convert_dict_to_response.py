@@ -42,6 +42,44 @@ def test_image_response_null_cached_tokens_match_absent(cached_fields: dict[str,
     assert response.data[0].b64_json == "AA=="
 
 
+@pytest.mark.parametrize(
+    ("details", "expected_image_tokens", "expected_text_tokens"),
+    [
+        ({}, 0, 0),
+        ({"image_tokens": None, "text_tokens": None}, 0, 0),
+        ({"text_tokens": 168}, 0, 168),
+        ({"image_tokens": 50, "text_tokens": None}, 50, 0),
+    ],
+)
+@pytest.mark.parametrize("build", ["construct", "convert", "convert_into_existing_response"])
+def test_image_response_accepts_empty_or_partial_input_tokens_details(
+    details: dict[str, int | None],
+    expected_image_tokens: int,
+    expected_text_tokens: int,
+    build: str,
+) -> None:
+    payload: Final = {
+        "created": 1700000000,
+        "data": [{"url": "https://example.com/image.png"}],
+        "usage": {"input_tokens": 168, "output_tokens": 439, "total_tokens": 607, "input_tokens_details": details},
+    }
+    response: Final = (
+        ImageResponse(**payload)
+        if build == "construct"
+        else convert_to_model_response_object(
+            response_object=payload,
+            model_response_object=ImageResponse() if build == "convert_into_existing_response" else None,
+            response_type="image_generation",
+        )
+    )
+    assert isinstance(response, ImageResponse)
+    assert response.data[0].url == "https://example.com/image.png"
+    assert response.usage is not None
+    assert response.usage.input_tokens == 168
+    assert response.usage.input_tokens_details.image_tokens == expected_image_tokens
+    assert response.usage.input_tokens_details.text_tokens == expected_text_tokens
+
+
 def test_reused_ollama_ids_have_distinct_response_and_spend_ids() -> None:
     from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
@@ -2726,6 +2764,46 @@ class TestHandleInvalidParallelToolCalls:
         assert result[1].function.name == "get_time"
         assert result[1].id == "call_1_1"
 
+    def test_every_multi_tool_use_parallel_call_is_expanded(self):
+        from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
+            handle_invalid_parallel_tool_calls,
+        )
+        from litellm.types.utils import ChatCompletionMessageToolCall, Function
+
+        def parallel_call(call_id: str, names: list[str]) -> ChatCompletionMessageToolCall:
+            return ChatCompletionMessageToolCall(
+                id=call_id,
+                type="function",
+                function=Function(
+                    name="multi_tool_use.parallel",
+                    arguments=json.dumps(
+                        {"tool_uses": [{"recipient_name": f"functions.{name}", "parameters": {}} for name in names]}
+                    ),
+                ),
+            )
+
+        def plain_call(call_id: str, name: str) -> ChatCompletionMessageToolCall:
+            return ChatCompletionMessageToolCall(
+                id=call_id, type="function", function=Function(name=name, arguments="{}")
+            )
+
+        result = handle_invalid_parallel_tool_calls(
+            [
+                parallel_call("p1", ["get_weather", "get_time"]),
+                plain_call("c1", "get_news"),
+                parallel_call("p2", ["search"]),
+                plain_call("c2", "get_forecast"),
+            ]
+        )
+
+        assert [(tool_call.id, tool_call.function.name) for tool_call in result] == [
+            ("p1_0", "get_weather"),
+            ("p1_1", "get_time"),
+            ("c1", "get_news"),
+            ("p2_0", "search"),
+            ("c2", "get_forecast"),
+        ]
+
     def test_invalid_json_returns_original(self):
         from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
             handle_invalid_parallel_tool_calls,
@@ -3001,6 +3079,71 @@ class TestConvertToModelResponseObjectRerank:
         )
         assert result.id == "rerank-123"
         assert result.results[0]["relevance_score"] == 0.9
+
+    @pytest.mark.parametrize("usage_key", ["usage", "provider_usage"])
+    @pytest.mark.parametrize("supplied", [True, False])
+    def test_rerank_keeps_the_provider_usage_on_both_overloads(self, usage_key: str, supplied: bool) -> None:
+        from litellm.types.utils import RerankResponse
+
+        usage: Final = {"search_units": 1, "cost": 0.002, "vendor_detail": {"tier": "x"}}
+        response_object: Final = {"id": "rerank-123", "meta": None, "results": [], usage_key: usage}
+        supplied_response: Final = RerankResponse() if supplied else None
+
+        result: Final = convert_to_model_response_object(
+            response_object=response_object,
+            model_response_object=supplied_response,
+            response_type="rerank",
+        )
+
+        assert not supplied or result is supplied_response
+        assert isinstance(result, RerankResponse)
+        assert result.provider_usage == usage
+        assert result.model_dump(by_alias=True)["usage"] == usage
+
+    @pytest.mark.parametrize("malformed_usage", ["n/a", ["search_units", 1], 7, None])
+    def test_rerank_with_malformed_provider_usage_still_converts(self, malformed_usage: object) -> None:
+        from litellm.types.utils import RerankResponse
+
+        result: Final = convert_to_model_response_object(
+            response_object={"id": "rerank-123", "meta": None, "results": [], "usage": malformed_usage},
+            model_response_object=None,
+            response_type="rerank",
+        )
+
+        assert isinstance(result, RerankResponse)
+        assert result.id == "rerank-123"
+        assert result.provider_usage is None
+        assert "usage" not in result.model_dump(by_alias=True)
+
+    @pytest.mark.parametrize(
+        ("incoming", "expected_usage"),
+        [
+            ({"usage": None}, None),
+            ({"provider_usage": None}, None),
+            ({"usage": "n/a"}, None),
+            ({"usage": ["search_units", 1]}, None),
+            ({"provider_usage": 7}, None),
+            ({"usage": {"search_units": 2, "cost": 0.004}}, {"search_units": 2, "cost": 0.004}),
+            ({"usage": None, "provider_usage": {"search_units": 2, "cost": 0.004}}, None),
+            ({}, {"search_units": 1, "cost": 0.002}),
+        ],
+    )
+    def test_rerank_updates_provider_usage_only_when_supplied(
+        self, incoming: Mapping[str, object], expected_usage: Mapping[str, object] | None
+    ) -> None:
+        from litellm.types.utils import RerankResponse
+
+        supplied: Final = RerankResponse(id="stale", results=[], usage={"search_units": 1, "cost": 0.002})
+
+        result: Final = convert_to_model_response_object(
+            response_object={"id": "rerank-123", "results": [], **incoming},
+            model_response_object=supplied,
+            response_type="rerank",
+        )
+
+        assert result is supplied
+        assert result.id == "rerank-123"
+        assert result.provider_usage == expected_usage
 
 class TestConvertToModelResponseObjectCompletion:
     def test_tool_calls_finish_reason_override(self):
@@ -3419,3 +3562,51 @@ def test_url_citation_annotations_keep_provider_keys() -> None:
 
     assert message.annotations == [_URL_CITATION]
     assert "annotations" not in (message.provider_specific_fields or {})
+
+
+@pytest.mark.parametrize(
+    ("tool_calls", "expected"),
+    (
+        ([ChatCompletionMessageToolCall(function=Function(name="json_tool_call", arguments="{}"))], True),
+        ([ChatCompletionMessageToolCall(function=Function(name="other", arguments="{}"))], False),
+        ([{"function": {"name": "json_tool_call", "arguments": "{}"}}], True),
+        ([{"id": "x"}], False),
+    ),
+)
+def test_json_mode_tool_call_detection_reads_models_and_dicts_alike(tool_calls: list[object], expected: bool) -> None:
+    assert should_convert_tool_call_to_json_mode(tool_calls, convert_tool_call_to_json_mode=True) is expected
+
+
+_ZERO_USAGE: Final = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+
+@pytest.mark.parametrize(
+    ("usage_fields", "expected_usage_missing"),
+    [
+        pytest.param({}, True, id="usage omitted"),
+        pytest.param({"usage": None}, True, id="usage null"),
+        pytest.param({"usage": _ZERO_USAGE}, None, id="usage reported as zero"),
+        pytest.param({"usage": {**_ZERO_USAGE, "prompt_tokens": 3, "total_tokens": 3}}, None, id="usage reported"),
+    ],
+)
+def test_completion_response_without_provider_usage_is_marked_usage_missing(
+    usage_fields: dict[str, object], expected_usage_missing: bool | None
+) -> None:
+    model_response: Final = ModelResponse()
+    setattr(model_response, "usage", Usage())
+
+    result: Final = convert_to_model_response_object(
+        response_object={
+            "id": "chatcmpl-usage-check",
+            "object": "chat.completion",
+            "created": 1784657740,
+            "model": "mistral-small-latest",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Hi."}}],
+            **usage_fields,
+        },
+        model_response_object=model_response,
+        response_type="completion",
+    )
+
+    assert isinstance(result, ModelResponse)
+    assert result.hidden_params.get("usage_missing") is expected_usage_missing

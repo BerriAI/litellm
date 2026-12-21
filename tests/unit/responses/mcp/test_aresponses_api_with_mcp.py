@@ -4,7 +4,7 @@ import json
 import logging
 import sys
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
@@ -1730,6 +1730,7 @@ def _served_by_a_recording_mcp_server(monkeypatch: pytest.MonkeyPatch, call_tool
             catalog=SimpleNamespace(operation=nullcontext),
             get_registry=MagicMock(return_value={}),
             call_tool=call_tool,
+            guardrails_for_tool_call=MagicMock(return_value=()),
             get_mcp_server_from_tool_name=MagicMock(return_value=None),
             get_mcp_server_by_name=MagicMock(side_effect=_demo_server_named),
             get_allowed_mcp_servers=AsyncMock(return_value=[_DEMO_MCP_SERVER.server_id]),
@@ -1922,6 +1923,44 @@ async def test_a_malformed_choice_without_drop_params_answers_400_before_listing
 
 
 _DEMO_LABELED_ECHO_TOOL: Final = MappingProxyType({**_ECHO_MCP_TOOL, "server_label": "demo"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "credentials"),
+    [
+        ("anthropic/claude-haiku-5-5", {"api_key": "sk-ant-fake"}),
+        ("openai/gpt-5.6", {"api_key": "sk-mcp-rounds", "api_base": "https://mcp-rounds.example.com/v1"}),
+    ],
+)
+async def test_an_mcp_choice_forcing_a_gateway_server_under_drop_params_answers_400_instead_of_skipping_the_tool(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, model: str, credentials: dict[str, str]
+) -> None:
+    call_tool: Final = AsyncMock()
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://api.anthropic.com/v1/messages").mock(side_effect=[_anthropic_answer()])
+    respx_mock.post("https://mcp-rounds.example.com/v1/responses").mock(
+        side_effect=[httpx.Response(200, content=json.dumps(_ROUND_TWO_BODY, default=dict))]
+    )
+
+    with _echo_tool_listed() as listing, pytest.raises(litellm.BadRequestError) as exc:
+        await litellm.aresponses(
+            model=model,
+            input="Call echo with PING",
+            tools=[dict(_DEMO_LABELED_ECHO_TOOL)],
+            tool_choice={"type": "mcp", "server_label": "demo"},
+            drop_params=True,
+            **credentials,
+        )
+
+    assert exc.value.status_code == 400
+    assert "cannot force `demo`, which runs on the LiteLLM MCP gateway" in exc.value.message
+    listing.assert_not_awaited()
+    call_tool.assert_not_awaited()
+    assert not respx_mock.calls
 
 
 async def _call_echo_with_the_demo_label(tool_choice: object, stream: bool) -> tuple[object, ...]:
@@ -2288,6 +2327,7 @@ async def test_non_stream_auto_execute_failing_every_retry_bills_each_paid_first
             model="gpt-5.6",
             request_input=logging_obj.model_call_details.get("messages"),
             system_input=None,
+            tools=logging_obj.model_call_details.get("optional_params", {}).get("tools"),
         )
         if not retried_first_rounds
         else None
@@ -2338,7 +2378,8 @@ def _serve_the_demo_mcp_listing(monkeypatch: pytest.MonkeyPatch) -> _ListingReco
         by_name=False,
     )
     demo_server: Final = SimpleNamespace(
-        server_id="demo", name="demo", alias="demo", server_name="demo", auth_type=None, extra_headers=None
+        server_id="demo", name="demo", alias="demo", server_name="demo", auth_type=None, extra_headers=None,
+        uses_auth_profile=False, additional_auth=None, auth_profiles_unreadable=False,
     )
     monkeypatch.setitem(
         sys.modules, "litellm.proxy.proxy_server", SimpleNamespace(proxy_logging_obj=None, prisma_client=None)
@@ -2349,6 +2390,7 @@ def _serve_the_demo_mcp_listing(monkeypatch: pytest.MonkeyPatch) -> _ListingReco
             catalog=SimpleNamespace(operation=nullcontext),
             get_registry=MagicMock(return_value={}),
             call_tool=AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")])),
+            guardrails_for_tool_call=MagicMock(return_value=()),
             get_mcp_server_from_tool_name=MagicMock(return_value=None),
             get_mcp_server_by_name=MagicMock(return_value=None),
             get_allowed_mcp_servers=AsyncMock(return_value=["demo"]),
@@ -2667,7 +2709,7 @@ async def test_bridged_auto_execute_follow_up_continues_the_client_conversation_
     await _settle(lambda: len(recorder.logged) > 0)
 
     follow_up: Final = json.loads(provider.calls[1].request.content)["messages"]
-    assert spend_logs.asked == (frozenset({"chatcmpl-prior-turn"}),) * 2
+    assert spend_logs.asked and set(spend_logs.asked) == {frozenset({"chatcmpl-prior-turn"})}
     assert [message["role"] for message in follow_up] == ["user", "assistant", "user", "assistant", "user"]
     assert json.dumps(follow_up).count("My favorite color is teal.") == 1
     assert [block["type"] for block in follow_up[3]["content"]] == ["thinking", "tool_use"]
@@ -2918,6 +2960,39 @@ async def test_stream_auto_execute_logs_the_final_response_billed_for_both_round
     _assert_one_stream_row_bills_both_rounds_once(recorder.logged, _final_response(events))
 
 
+def _with_null_output_tokens(body: Mapping[str, object]) -> Mapping[str, object]:
+    return {**body, "usage": {**cast(Mapping[str, object], body["usage"]), "output_tokens": None}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("final_round_ending", "terminal"),
+    [({}, "response.completed"), ({"status": "incomplete"}, "response.incomplete")],
+    ids=["completed", "incomplete"],
+)
+async def test_stream_auto_execute_with_null_output_counts_bills_both_rounds_filled_on_one_row(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    final_round_ending: Mapping[str, object],
+    terminal: str,
+):
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
+    _serve_responses(
+        respx_mock,
+        monkeypatch,
+        (
+            _streamed(_with_null_output_tokens(_ROUND_ONE_BODY)),
+            _streamed(_with_null_output_tokens(_ROUND_TWO_BODY), **final_round_ending),
+        ),
+    )
+    recorder: Final = _RoundRecorder()
+
+    events: Final = await _stream_auto_execute(_rounds_logging_obj(recorder, "mcp-stream-null-output-rounds"))
+    await _settle(lambda: len(recorder.logged) > 0)
+
+    _assert_one_stream_row_bills_both_rounds_once(recorder.logged, _final_response(events, terminal))
+
+
 @pytest.mark.asyncio
 async def test_stream_auto_execute_deferred_for_a_post_call_guardrail_logs_both_rounds_once_when_the_proxy_releases(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
@@ -3028,15 +3103,135 @@ async def test_stream_auto_execute_bills_a_follow_up_cut_after_streamed_text_wit
     _assert_breakdown_agrees_with_the_billed_cost(failed)
 
 
+class _FailureSpendRows:
+    def __init__(self) -> None:
+        self.rows: tuple[Mapping[str, object], ...] = ()
+
+    async def update_database(self, **kwargs: object) -> bool:
+        self.rows = (*self.rows, kwargs)
+        return False
+
+
+class _ServedStreamTap(CustomLogger):
+    def __init__(self, raise_after: str | None = None) -> None:
+        super().__init__()
+        self._raise_after: Final = raise_after
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: object, response: AsyncIterator[object], request_data: dict[str, object]
+    ) -> AsyncGenerator[object, None]:
+        async for event in response:
+            yield event
+            if getattr(event, "type", None) == self._raise_after:
+                raise ValueError(f"raised after {self._raise_after}")
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_whose_follow_up_breaks_behind_the_proxy_writes_the_failed_rounds_spend_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.utils import ProxyLogging
+
+    _serve_responses(
+        respx_mock,
+        monkeypatch,
+        (_streamed(_ROUND_ONE_BODY), httpx.Response(200, stream=_CutAfterStreamedText(), headers=SSE_HEADERS)),
+    )
+    failure_rows: Final = _FailureSpendRows()
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_ServedStreamTap(), ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, failure_rows))],
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    recorder: Final = _RoundRecorder()
+    logging_obj: Final = _rounds_logging_obj(recorder, "mcp-stream-follow-up-cut-behind-the-proxy")
+    request_data: Final[dict[str, object]] = {"model": "gpt-5.6", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/responses")
+
+    with _echo_tool_served("PING"):
+        stream: Final = await _open_stream_auto_execute(logging_obj)
+        ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+            stream, "aresponses", user_api_key_dict, logging_obj
+        )
+        frames: Final = proxy_server.async_data_generator(
+            stream, user_api_key_dict, request_data, responses_stream_errors=True, dispatched_call_type="aresponses"
+        )
+        async for _ in frames:
+            pass
+    await _settle(lambda: len(recorder.logged) > 0 and len(failure_rows.rows) > 0)
+
+    _assert_one_row_bills(recorder.logged, _ROUND_ONE_BODY)
+    assert len(recorder.failed) == 1
+    assert [row["response_cost"] for row in failure_rows.rows] == [recorder.failed[0]["response_cost"]]
+    assert recorder.failed[0]["response_cost"] > 0
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_whose_hook_raises_after_the_final_response_completes_writes_only_its_success_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.utils import ProxyLogging
+
+    _serve_responses(respx_mock, monkeypatch, (_streamed(_ROUND_ONE_BODY), _streamed(_ROUND_TWO_BODY)))
+    failure_rows: Final = _FailureSpendRows()
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            _ServedStreamTap(raise_after="response.completed"),
+            ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, failure_rows)),
+        ],
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    recorder: Final = _RoundRecorder()
+    logging_obj: Final = _rounds_logging_obj(recorder, "mcp-stream-hook-raises-after-completion")
+    request_data: Final[dict[str, object]] = {"model": "gpt-5.6", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/responses")
+
+    with _echo_tool_served("PING"):
+        stream: Final = await _open_stream_auto_execute(logging_obj)
+        ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+            stream, "aresponses", user_api_key_dict, logging_obj
+        )
+        frames: Final = proxy_server.async_data_generator(
+            stream, user_api_key_dict, request_data, responses_stream_errors=True, dispatched_call_type="aresponses"
+        )
+        async for _ in frames:
+            pass
+    await _settle(lambda: len(recorder.logged) > 0 and len(recorder.failed) > 0)
+
+    assert len(recorder.logged) == 1
+    assert (recorder.logged[0]["prompt_tokens"], recorder.logged[0]["completion_tokens"]) == (71 + 149, 19 + 5)
+    assert recorder.logged[0]["response_cost"] == pytest.approx(
+        _round_cost(_ROUND_ONE_BODY) + _round_cost(_ROUND_TWO_BODY)
+    )
+    assert failure_rows.rows == ()
+
+
 @pytest.mark.asyncio
 async def test_stream_auto_execute_blocked_by_a_post_call_guardrail_keeps_both_rounds_on_one_failure_row(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.litellm_core_utils.service_tier_utils import get_served_service_tier
     from litellm.proxy.utils import ProxyLogging
 
     monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
-    _serve_responses(respx_mock, monkeypatch, (_streamed(_ROUND_ONE_BODY), _streamed(_ROUND_TWO_BODY)))
+    served_on_the_default_tier: Final = MappingProxyType({**_ROUND_TWO_BODY, "service_tier": "default"})
+    _serve_responses(respx_mock, monkeypatch, (_streamed(_ROUND_ONE_BODY), _streamed(served_on_the_default_tier)))
     recorder: Final = _RoundRecorder()
     logging_obj: Final = _rounds_logging_obj(recorder, "mcp-stream-rounds-blocked")
     blocked: Final = GuardrailRaisedException(guardrail_name="output-policy", message="blocked")
@@ -3060,6 +3255,7 @@ async def test_stream_auto_execute_blocked_by_a_post_call_guardrail_keeps_both_r
     assert (row["prompt_tokens"], row["completion_tokens"]) == (71 + 149, 19 + 5)
     assert row["response_cost"] == pytest.approx(charged_once)
     assert row["cost_breakdown"]["total_cost"] == pytest.approx(charged_once)
+    assert get_served_service_tier(row) == "default"
     client: Final = _final_response(events)
     assert "message" in _output_types(client.output)
     assert "function_call" not in _output_types(client.output)

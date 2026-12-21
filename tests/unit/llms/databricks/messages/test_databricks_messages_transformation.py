@@ -1,6 +1,6 @@
 import json
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping, Sequence
 from types import ModuleType, SimpleNamespace
 from typing import Final
 
@@ -304,7 +304,12 @@ SERVER_TOOLS: Final = [
 ]
 
 
-async def _workspace_request(max_tokens: int = 64, **request_params: object) -> httpx.Request:
+async def _workspace_request(
+    max_tokens: int = 64,
+    model: str = CLAUDE_MODEL,
+    messages: Sequence[Mapping[str, object]] = USER_TURN,
+    **request_params: object,
+) -> httpx.Request:
     received: Final[list[httpx.Request]] = []  # mutable-ok: the fake workspace records what litellm sent
 
     def workspace_answers(request: httpx.Request) -> httpx.Response:
@@ -327,8 +332,8 @@ async def _workspace_request(max_tokens: int = 64, **request_params: object) -> 
     try:
         await litellm.anthropic.messages.acreate(
             max_tokens=max_tokens,
-            messages=USER_TURN,
-            model=f"databricks/{CLAUDE_MODEL}",
+            messages=messages,
+            model=f"databricks/{model}",
             api_key=DATABRICKS_API_KEY,
             api_base=DATABRICKS_API_BASE,
             client=upstream,
@@ -340,8 +345,10 @@ async def _workspace_request(max_tokens: int = 64, **request_params: object) -> 
     return received[0]
 
 
-async def _workspace_request_body(**request_params: object) -> dict[str, object]:
-    return json.loads((await _workspace_request(**request_params)).content)
+async def _workspace_request_body(
+    max_tokens: int = 64, model: str = CLAUDE_MODEL, **request_params: object
+) -> dict[str, object]:
+    return json.loads((await _workspace_request(max_tokens=max_tokens, model=model, **request_params)).content)
 
 
 @pytest.mark.asyncio
@@ -361,6 +368,136 @@ async def test_bound_thinking_with_display_updates_reaches_the_workspace_with_bo
     assert {"thinking-binding-controls-2026-08-01", "thinking-display-updates-2026-08-18"} <= set(
         request.headers["anthropic-beta"].split(",")
     )
+
+
+SERVER_SIDE_FALLBACK_BETA: Final = "server-side-fallback-2026-06-01"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "drop_params", "model_info", "expected_beta"),
+    [
+        pytest.param("databricks-claude-opus-4-1", True, {}, None, id="opus_4_1_under_drop_params"),
+        pytest.param(
+            "databricks-claude-opus-4-1", False, {}, SERVER_SIDE_FALLBACK_BETA, id="opus_4_1_without_drop_params"
+        ),
+        pytest.param("databricks-claude-haiku-4-5", True, {}, SERVER_SIDE_FALLBACK_BETA, id="haiku_4_5"),
+        pytest.param(
+            "databricks-claude-haiku-4-5",
+            True,
+            {"supports_server_side_fallback": False},
+            None,
+            id="deployment_turns_it_off",
+        ),
+        pytest.param(
+            "databricks-claude-opus-4-1",
+            True,
+            {"supports_server_side_fallback": True},
+            SERVER_SIDE_FALLBACK_BETA,
+            id="deployment_turns_it_on",
+        ),
+    ],
+)
+async def test_server_side_fallback_beta_reaches_the_workspace_unless_drop_params_finds_the_model_lacks_it(
+    model: str,
+    drop_params: bool,
+    model_info: dict[str, bool],
+    expected_beta: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    local_model_cost_map: None,
+    local_beta_headers_config: None,
+) -> None:
+    """On 2026-11-23 Databricks answered 400 to a `fallback` history without server-side-fallback-2026-06-01 and 200
+    with it on databricks-claude-haiku-4-5, and 400 invalid beta flag to the beta on databricks-claude-opus-4-1."""
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    request: Final = await _workspace_request(
+        model=model,
+        drop_params=drop_params,
+        model_info=model_info,
+        extra_headers={"anthropic-beta": SERVER_SIDE_FALLBACK_BETA},
+    )
+
+    assert request.headers.get("anthropic-beta") == expected_beta
+
+
+EFFORT_CHANGE_TURN: Final = [
+    {"role": "user", "content": "Reply ok."},
+    {"role": "assistant", "content": "ok"},
+    {"role": "system", "content": [], "output_config": {"effort": "low"}},
+    {"role": "user", "content": "Reply ok again."},
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("beta", ["per-turn-control-2026-07-01", "mid-conversation-output-config-2026-07-01"])
+@pytest.mark.parametrize("drop_params", [True, False])
+async def test_mid_conversation_effort_change_reaches_the_workspace_with_its_beta(
+    beta: str,
+    drop_params: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    local_model_cost_map: None,
+    local_beta_headers_config: None,
+) -> None:
+    """On 2026-12-15 Databricks answered 400 `messages.2.output_config: Extra inputs are not permitted` to this
+    history without a beta and 200 with either beta on databricks-claude-sonnet-5-5."""
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    request: Final = await _workspace_request(
+        model="databricks-claude-sonnet-5-5",
+        messages=EFFORT_CHANGE_TURN,
+        drop_params=drop_params,
+        extra_headers={"anthropic-beta": beta},
+    )
+
+    assert json.loads(request.content)["messages"][2]["output_config"] == {"effort": "low"}
+    assert beta in request.headers["anthropic-beta"].split(",")
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "drop_params", "model_info", "expected_beta"),
+    [
+        pytest.param("databricks-claude-opus-4-1", True, {}, None, id="older_model_under_drop_params"),
+        pytest.param("databricks-claude-opus-4-1", False, {}, None, id="older_model_without_drop_params"),
+        pytest.param(
+            "databricks-claude-opus-4-1",
+            True,
+            {"supports_per_turn_effort": True},
+            "per-turn-control-2026-07-01",
+            id="deployment_turns_it_on",
+        ),
+        pytest.param(
+            "databricks-claude-sonnet-5-5",
+            False,
+            {"supports_per_turn_effort": False},
+            None,
+            id="deployment_turns_it_off",
+        ),
+    ],
+)
+async def test_per_turn_effort_beta_reaches_the_workspace_only_for_a_model_flagged_to_take_it(
+    model: str,
+    drop_params: bool,
+    model_info: dict[str, bool],
+    expected_beta: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    local_model_cost_map: None,
+    local_beta_headers_config: None,
+) -> None:
+    """On 2026-12-15 Databricks answered 400 invalid beta flag to per-turn-control-2026-07-01 and to
+    mid-conversation-output-config-2026-07-01 on databricks-claude-opus-4-1."""
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    request: Final = await _workspace_request(
+        model=model,
+        messages=EFFORT_CHANGE_TURN,
+        drop_params=drop_params,
+        model_info=model_info,
+    )
+
+    assert request.headers.get("anthropic-beta") == expected_beta
 
 
 @pytest.mark.asyncio

@@ -9,6 +9,7 @@ use axum::{
     http::{StatusCode, header},
     response::Response,
 };
+use http_body_util::BodyExt;
 use litellm_gateway::{
     KeyLimiter,
     parallel_request_limiter::{KeyLimits, ModelLimits},
@@ -16,7 +17,7 @@ use litellm_gateway::{
 use litellm_gateway_auth_core::Token;
 use rstest::rstest;
 use serde_json::{Value, json};
-use support::{MASTER_KEY, Served, asking, send_as};
+use support::{MASTER_KEY, Served, messages_body, send_as};
 
 /// The hash a key's row is stored under, which names the key in every counter.
 fn hash_token(token: &str) -> String {
@@ -24,11 +25,11 @@ fn hash_token(token: &str) -> String {
 }
 
 const KEY: &str = "sk-limited";
-/// What the database holds for [`KEY`]: a plain row with these limits, and the owner the native
-/// app does not serve a key for.
+/// What the database holds for [`KEY`]: a plain row with these limits, and whether it sets the
+/// soft budget cooldown the Rust app does not serve a key for.
 struct Holding {
     limits: KeyLimits,
-    owner: Option<&'static str>,
+    cooling: bool,
 }
 
 impl Holding {
@@ -45,7 +46,7 @@ impl Holding {
             "tpm_limit": tpm,
             "max_parallel_requests": max_parallel_requests,
             "metadata": {"model_rpm_limit": **model_rpm, "model_tpm_limit": **model_tpm},
-            "user_id": self.owner,
+            "soft_budget_cooldown": self.cooling,
         });
         keys::Held::holding(KEY, columns).await
     }
@@ -68,7 +69,7 @@ async fn settled(
 }
 
 fn complete() -> Value {
-    asking("claude", Some(16))
+    messages_body("claude", Some(16))
 }
 
 fn streamed() -> Value {
@@ -77,7 +78,7 @@ fn streamed() -> Value {
 }
 
 fn failing() -> Value {
-    asking("broken", Some(16))
+    messages_body("broken", Some(16))
 }
 
 async fn send(app: &Router, body: Value) -> Response {
@@ -101,13 +102,13 @@ async fn served(limits: KeyLimits) -> Served {
 async fn configured(limits: KeyLimits, general_settings: &str) -> Served {
     let holding = Holding {
         limits,
-        owner: None,
+        cooling: false,
     };
     support::served(holding.stored().await, general_settings, "").await
 }
 
 fn charged_to(limiter: &KeyLimiter, descriptor: &str, value: &str) -> Option<f64> {
-    limiter.counted("tokens", descriptor, value)
+    limiter.local_counter_value("tokens", descriptor, value)
 }
 
 async fn json_body(response: Response) -> Value {
@@ -134,14 +135,14 @@ fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
 
 /// A request that goes to Python over its key is counted there, so it must count nothing here.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_key_the_native_app_does_not_serve_counts_nothing_against_its_limits() {
+async fn a_key_the_rust_app_does_not_serve_counts_nothing_against_its_limits() {
     let holding = Holding {
         limits: KeyLimits {
             rpm: Some(1),
             tpm: Some(100),
             ..KeyLimits::default()
         },
-        owner: Some("owner"),
+        cooling: true,
     };
     let Served {
         app,
@@ -234,15 +235,15 @@ async fn a_complete_answer_gives_its_parallel_slot_back_before_it_goes_out() {
     })
     .await;
 
-    let answered = send(&app, complete()).await;
+    let response = send(&app, complete()).await;
     let again = send(&app, complete()).await;
     let failed = send(&app, failing()).await;
     let after_the_failure = send(&app, complete()).await;
 
     assert_eq!(
         (
-            answered.status(),
-            ratelimit_headers(&answered),
+            response.status(),
+            ratelimit_headers(&response),
             again.status(),
             failed.status(),
             ratelimit_headers(&failed),
@@ -363,6 +364,65 @@ async fn a_served_call_charges_its_tokens_less_the_cached_reads_to_its_key_and_m
     );
 }
 
+/// A stream of a priced model whose content and final usage arrive in one chunk, which the client
+/// drops once it read the content, charges the output the final usage reports, which the stream's
+/// meter read with the content, not the placeholder of the events the client got to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_dropped_after_content_that_came_with_its_final_usage_charges_that_usage() {
+    let Served {
+        app,
+        limiter,
+        upstream,
+        ..
+    } = served(KeyLimits {
+        rpm: Some(5),
+        ..KeyLimits::default()
+    })
+    .await;
+    let one_chunk = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-5-5\",\"content\":[],\"usage\":{\"input_tokens\":8,\"output_tokens\":2,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":5}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":14}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({"stream": true, "max_tokens": 17}),
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_raw(one_chunk, "text/event-stream"),
+        )
+        .with_priority(1)
+        .mount(&upstream)
+        .await;
+    let hash = hash_token(KEY);
+
+    let response = send(
+        &app,
+        json!({"model": "claude", "max_tokens": 17, "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    let mut body = response.into_body();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.unwrap().into_data().unwrap_or_default();
+        if String::from_utf8_lossy(&frame).contains("text_delta") {
+            break;
+        }
+    }
+    drop(body);
+
+    assert_eq!(
+        (
+            settled(&limiter, "api_key", &hash, 27.0).await,
+            settled(&limiter, "model_per_key", &format!("{hash}:claude"), 27.0).await
+        ),
+        (Some(27.0), Some(27.0))
+    );
+}
+
 #[rstest]
 #[case::its_key("api_key", "litellm_proxy_master_key")]
 #[case::its_user("user", "default_user_id")]
@@ -449,7 +509,7 @@ async fn a_keys_tpm_limit_reserves_what_the_body_asks_for_and_settles_what_was_u
     .await;
     let hash = hash_token(KEY);
 
-    let admitted = send(&app, asking("claude", Some(50))).await;
+    let admitted = send(&app, messages_body("claude", Some(50))).await;
 
     assert_eq!(admitted.status(), StatusCode::OK);
     assert_eq!(admitted.headers()["x-litellm-key-tpm-limit"], "60");
@@ -465,7 +525,7 @@ async fn a_keys_tpm_limit_reserves_what_the_body_asks_for_and_settles_what_was_u
         Some(27.0),
         "the 51 reserved were not settled to the 27 used"
     );
-    let over = send(&app, asking("claude", Some(50))).await;
+    let over = send(&app, messages_body("claude", Some(50))).await;
     assert_eq!(over.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(over.headers()["x-litellm-key-tpm-limit"], "60");
     assert!(!over.headers().contains_key("retry-after"));
@@ -479,7 +539,7 @@ async fn a_keys_tpm_limit_reserves_what_the_body_asks_for_and_settles_what_was_u
             .starts_with(&format!("Rate limit exceeded for api_key: {hash}. Limit type: tokens. Current limit: 60, Remaining: 33."))
     );
     assert_eq!(
-        send(&app, asking("claude", Some(20))).await.status(),
+        send(&app, messages_body("claude", Some(20))).await.status(),
         StatusCode::OK,
         "the refused call kept its reservation"
     );
@@ -493,8 +553,8 @@ async fn a_failed_call_gives_its_reserved_tokens_back() {
     })
     .await;
 
-    let failed = send(&app, asking("broken", Some(50))).await;
-    let next = send(&app, asking("claude", Some(50))).await;
+    let failed = send(&app, messages_body("broken", Some(50))).await;
+    let next = send(&app, messages_body("claude", Some(50))).await;
 
     assert_eq!(
         (failed.status(), next.status()),
@@ -517,7 +577,7 @@ async fn a_body_that_sets_no_output_cap_is_capped_at_a_quarter_of_the_token_limi
     })
     .await;
 
-    send(&app, asking("claude", sent)).await;
+    send(&app, messages_body("claude", sent)).await;
 
     let received = upstream.received_requests().await.unwrap();
     let provider_saw: Option<Value> = received.last().map(|request| {
@@ -556,7 +616,7 @@ async fn a_keys_model_limit_counts_only_the_model_it_names(
 ) {
     let Served { app, limiter, .. } = served(limits).await;
 
-    let admitted = send(&app, asking("claude", Some(50))).await;
+    let admitted = send(&app, messages_body("claude", Some(50))).await;
     assert_eq!(admitted.status(), StatusCode::OK);
     settled(
         &limiter,
@@ -565,8 +625,8 @@ async fn a_keys_model_limit_counts_only_the_model_it_names(
         27.0,
     )
     .await;
-    let refused = send(&app, asking("claude", Some(50))).await;
-    let other = send(&app, asking("gpt", Some(50))).await;
+    let refused = send(&app, messages_body("claude", Some(50))).await;
+    let other = send(&app, messages_body("gpt", Some(50))).await;
 
     assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(!refused.headers().contains_key("retry-after"));
@@ -587,8 +647,8 @@ async fn a_model_limit_is_counted_under_the_models_group() {
     })
     .await;
 
-    let by_alias = send(&app, asking("sonnet", Some(50))).await;
-    let by_group = send(&app, asking("claude", Some(50))).await;
+    let by_alias = send(&app, messages_body("sonnet", Some(50))).await;
+    let by_group = send(&app, messages_body("claude", Some(50))).await;
 
     assert_eq!(
         (by_alias.status(), by_group.status()),
@@ -603,7 +663,7 @@ async fn a_call_through_an_alias_is_charged_to_the_group_the_alias_names() {
     let Served { app, limiter, .. } = served(KeyLimits::default()).await;
     let hash = hash_token(KEY);
 
-    send(&app, asking("sonnet", Some(50))).await;
+    send(&app, messages_body("sonnet", Some(50))).await;
 
     assert_eq!(
         (

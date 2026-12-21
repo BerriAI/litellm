@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import math
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -14,8 +15,9 @@ from fastapi import HTTPException, status
 from pydantic import BeforeValidator, TypeAdapter, ValidationError
 
 import litellm
-from litellm.constants import ROUTE_CALL_TYPE_METADATA_KEY
+from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT, ROUTE_CALL_TYPE_METADATA_KEY
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     attribute_or_none,
     callable_of,
@@ -24,9 +26,11 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.fallback_utils import without_global_fallbacks_around
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request
+from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request, provider_for_generic_call
+from litellm.litellm_core_utils.routing_metrics import invalid_routing_metrics
 from litellm.litellm_core_utils.total_deadline import enforce_total_timeout_scope
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
 from litellm.proxy.openai_files_endpoints.common_utils import (
     TeamProviderDeployment,
     carries_explicit_credentials,
@@ -125,21 +129,43 @@ class UserConfigRouters:
 user_config_routers: Final = UserConfigRouters(max_size=32)
 
 
-async def _route_user_config_request(data: dict, route_type: str) -> object:
+async def _route_user_config_request(
+    data: dict, route_type: str, checked_config: Mapping[str, object] | None = None
+) -> object:
     """Route a request using the user-provided router config."""
-    router_config: Final = data.pop("user_config")
-
-    # Filter router_config to only include valid Router.__init__ arguments
-    # This prevents TypeError when invalid parameters are stored in the database
-    valid_args: Final = router_init_args()
-    filtered_config: Final = {k: v for k, v in router_config.items() if k in valid_args}
-
+    sent_config: Final = data.pop("user_config")
+    filtered_config: Final = _keeping_unbalanceable_deployments(
+        _router_init_config(sent_config if checked_config is None else checked_config)
+    )
     logging_obj: Final = _request_logging_obj(JSON_OBJECT_ADAPTER.validate_python(data), route_type)
     cached_router: Final = user_config_routers.get(
         filtered_config, lambda: litellm.Router.from_config(build_router_config(router_arguments(**filtered_config)))
     )
     cached_router.observe(logging_obj)
     return await _named_endpoint(cached_router, route_type)(**{**data, "litellm_logging_obj": logging_obj})
+
+
+def _keeping_unbalanceable_deployments(router_config: Mapping[str, object]) -> Mapping[str, object]:
+    """``router_config``, built the way the proxy builds its own router when a deployment in it has a
+    negative, infinite or NaN ``weight``, ``rpm`` or ``tpm``: the deployment is kept with a warning
+    and simple-shuffle counts the value as 0, so the request is served instead of failing."""
+    deployments: Final = as_object_list(router_config.get("model_list")) or ()
+    if not any(map(_has_unbalanceable_metric, deployments)):
+        return router_config
+    return {**router_config, "ignore_invalid_deployments": True}
+
+
+def _has_unbalanceable_metric(deployment: object) -> bool:
+    stored: Final = as_str_mapping(deployment) or {}
+    litellm_params: Final = as_str_mapping(stored.get("litellm_params")) or {}
+    return bool(invalid_routing_metrics(stored) or invalid_routing_metrics(litellm_params))
+
+
+def _router_init_config(router_config: Mapping[str, object]) -> Mapping[str, object]:
+    # Filter router_config to only include valid Router.__init__ arguments
+    # This prevents TypeError when invalid parameters are stored in the database
+    valid_args: Final = router_init_args()
+    return {k: v for k, v in router_config.items() if k in valid_args}
 
 
 def _request_logging_obj(data: Mapping[str, object], route_type: str) -> LiteLLMLoggingObj:
@@ -355,6 +381,84 @@ class ProxyMissingParamWithoutLoadedModelError(ProxyMissingRequiredParamError):
     pass
 
 
+@dataclass(frozen=True, slots=True)
+class BodyParamShape:
+    accepted: tuple[type, ...]
+    description: str
+    null_allowed: bool = True
+
+
+_ARRAY: Final = BodyParamShape(accepted=(list,), description="an array")
+_REQUIRED_ARRAY: Final = BodyParamShape(accepted=(list,), description="an array", null_allowed=False)
+# A single input item object is still accepted because the bridged providers wrap it into a one-item list.
+_RESPONSES_INPUT: Final = BodyParamShape(accepted=(str, list, Mapping), description="a string or an array")
+
+BODY_PARAM_SHAPES_BY_ROUTE: Final[Mapping[str, Mapping[str, BodyParamShape]]] = MappingProxyType(
+    {
+        "acompletion": MappingProxyType({"messages": _ARRAY}),
+        "anthropic_messages": MappingProxyType({"messages": _REQUIRED_ARRAY}),
+        "aresponses": MappingProxyType({"input": _RESPONSES_INPUT}),
+    }
+)
+
+
+def _json_type_description(value: object) -> str:
+    match value:
+        case None:
+            return "null"
+        case bool():
+            return "a boolean"
+        case int():
+            return "an integer"
+        case float():
+            return "a decimal"
+        case str():
+            return "a string"
+        case list():
+            return "an array"
+        case Mapping():
+            return "an object"
+        case _:
+            return type(value).__name__
+
+
+class ProxyMistypedBodyParamError(ProxyException):
+    def __init__(self, route: str, param: str, expected: str, received: object) -> None:
+        super().__init__(
+            message=(
+                f"{route}: Invalid type for '{param}': expected {expected}, "
+                f"but got {_json_type_description(received)} instead."
+            ),
+            type="invalid_request_error",
+            param=param,
+            code=status.HTTP_400_BAD_REQUEST,
+        )
+
+
+def _fits(value: object, shape: BodyParamShape) -> bool:
+    return isinstance(value, shape.accepted) or (value is None and shape.null_allowed)
+
+
+def raise_if_body_param_mistyped(route_type: str, data: Mapping[str, object]) -> None:
+    mistyped: Final = next(
+        (
+            (param, shape)
+            for param, shape in BODY_PARAM_SHAPES_BY_ROUTE.get(route_type, MappingProxyType({})).items()
+            if param in data and not _fits(data[param], shape)
+        ),
+        None,
+    )
+    if mistyped is None:
+        return
+    param, shape = mistyped
+    raise ProxyMistypedBodyParamError(
+        route=ROUTE_ENDPOINT_MAPPING.get(route_type, route_type),
+        param=param,
+        expected=shape.description,
+        received=data.get(param),
+    )
+
+
 class ProxyCommaSeparatedModelsStreamError(ProxyException):
     def __init__(self) -> None:
         super().__init__(
@@ -495,6 +599,17 @@ def _validated_deployment_litellm_params(deployment: Mapping[str, object]) -> di
         return None
 
 
+def raise_if_a_model_name_holds_a_newline(route_type: str, data: Mapping[str, object]) -> None:
+    model: Final = data.get("model")
+    if not model_name_holds_a_newline(model):
+        return
+    raise ProxyModelNotFoundError(
+        route=ROUTE_ENDPOINT_MAPPING.get(route_type, route_type),
+        model_name=str(model),
+        retryable_with_model_read_through=False,
+    )
+
+
 def raise_if_required_body_param_missing(
     route_type: str,
     data: Mapping[str, object],
@@ -524,7 +639,7 @@ def endpoint_unsupported_by_model(
     if not isinstance(model, str) or llm_router is None:
         return False
     metadata: Final = data.get("metadata")
-    request_kwargs: Final = {
+    request_kwargs: Final[dict[str, object]] = {
         **data,
         "metadata": {
             **(metadata if isinstance(metadata, Mapping) else {}),
@@ -603,7 +718,113 @@ def _get_shared_session_lock() -> asyncio.Lock:
     return _shared_session_lock
 
 
-async def add_shared_session_to_data(data: dict) -> None:
+def _parse_keepalive_timeout(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    parsed: Final[float] = float(value)
+    if not math.isfinite(parsed) or parsed < 0:
+        return None
+    return parsed
+
+
+def _resolve_keepalive_timeout_for_request(
+    data: Mapping[str, object],
+    llm_router: LitellmRouter | None,
+) -> float | None:
+    if llm_router is None:
+        return None
+    candidate_params: Final = _candidate_deployment_litellm_params(data, llm_router)
+    if candidate_params:
+        resolved: Final[tuple[float | None, ...]] = tuple(
+            _parse_keepalive_timeout(params.get("keepalive_timeout")) for params in candidate_params
+        )
+        first: Final = resolved[0]
+        if first is not None and all(value == first for value in resolved):
+            return first
+        if any(value is not None for value in resolved):
+            return None
+    router_settings: Final = getattr(llm_router, "router_settings", None)
+    if router_settings is not None and hasattr(router_settings, "default_litellm_params"):
+        default_params: Final = as_str_mapping(router_settings.default_litellm_params)
+        if default_params is not None:
+            return _parse_keepalive_timeout(default_params.get("keepalive_timeout"))
+    return None
+
+
+async def _get_or_create_shared_session_for_timeout(
+    configured_timeout: float | None,
+) -> object | None:
+    from litellm._logging import verbose_proxy_logger
+    from litellm.proxy import proxy_server
+
+    default_timeout: Final[float] = float(AIOHTTP_KEEPALIVE_TIMEOUT)
+    pooled_sessions: Final = proxy_server.shared_aiohttp_sessions
+
+    def _current_session() -> object | None:
+        if configured_timeout is None:
+            return proxy_server.shared_aiohttp_session
+        existing: Final = pooled_sessions.get(configured_timeout)
+        if existing is None and configured_timeout == default_timeout:
+            return proxy_server.shared_aiohttp_session
+        return existing
+
+    current: Final = _current_session()
+    if current is not None and not getattr(current, "closed", True):
+        if configured_timeout is None:
+            verbose_proxy_logger.info("SESSION REUSE: Attached shared aiohttp session to request (ID: %s)", id(current))
+        else:
+            verbose_proxy_logger.info(
+                "SESSION REUSE: Attached shared aiohttp session to request (ID: %s, keepalive_timeout=%s)",
+                id(current),
+                configured_timeout,
+            )
+        return current
+
+    if configured_timeout is None and current is None:
+        verbose_proxy_logger.info("SESSION REUSE: No shared session available for this request")
+        return None
+
+    async with _get_shared_session_lock():
+        rechecked: Final = _current_session()
+        if rechecked is not None and not getattr(rechecked, "closed", True):
+            return rechecked
+
+        if rechecked is not None:
+            verbose_proxy_logger.warning(
+                "SESSION REUSE: Shared aiohttp session is closed (ID: %s, keepalive_timeout=%s), recreating...",
+                id(rechecked),
+                configured_timeout,
+            )
+        elif configured_timeout is None:
+            verbose_proxy_logger.warning("SESSION REUSE: Shared aiohttp session is None after re-check, recreating...")
+
+        try:
+            new_session: Final = (
+                await proxy_server.initialize_shared_aiohttp_session()
+                if configured_timeout is None
+                else await proxy_server.initialize_shared_aiohttp_session(keepalive_timeout=configured_timeout)
+            )
+        except Exception:
+            verbose_proxy_logger.exception("SESSION REUSE: Exception during shared session recreation")
+            return None
+
+        if new_session is None:
+            verbose_proxy_logger.info(
+                "SESSION REUSE: Failed to recreate shared session, continuing without session reuse"
+            )
+            return None
+
+        target_key: Final[float] = default_timeout if configured_timeout is None else configured_timeout
+        pooled_sessions[target_key] = new_session
+        if target_key == default_timeout:
+            proxy_server.shared_aiohttp_session = new_session
+        return new_session
+
+
+async def add_shared_session_to_data(
+    data: dict[str, object],  # mutable-ok: proxy routing attaches shared_session onto request data in place
+    llm_router: LitellmRouter | None = None,
+) -> None:
     """
     Add shared aiohttp session for connection reuse (prevents cold starts).
     If the session was closed (e.g. due to network interruption or idle timeout),
@@ -614,53 +835,13 @@ async def add_shared_session_to_data(data: dict) -> None:
 
     Args:
         data: Dictionary to add the shared session to
+        llm_router: Optional router used to resolve deployment-level keepalive_timeout
     """
     try:
-        from litellm._logging import verbose_proxy_logger
-        from litellm.proxy import proxy_server
-
-        session = proxy_server.shared_aiohttp_session
-
-        if session is not None and not session.closed:
-            data["shared_session"] = session
-            verbose_proxy_logger.info("SESSION REUSE: Attached shared aiohttp session to request (ID: %s)", id(session))
-        elif session is not None and session.closed:
-            # Session was created at startup but has since closed — recreate it
-            # Use lock to prevent concurrent recreation (avoids session/connector leak)
-            lock: Final = _get_shared_session_lock()
-            async with lock:
-                # Double-check under lock — another coroutine may have already recreated it
-                session = proxy_server.shared_aiohttp_session
-                if session is not None and not session.closed:
-                    data["shared_session"] = session
-                    return
-
-                # session could be None here (if another coroutine set it to None)
-                # or closed — either way we need to recreate
-                if session is not None:
-                    verbose_proxy_logger.warning(
-                        "SESSION REUSE: Shared aiohttp session is closed (ID: %s), recreating...", id(session)
-                    )
-                else:
-                    verbose_proxy_logger.warning(
-                        "SESSION REUSE: Shared aiohttp session is None after re-check, recreating..."
-                    )
-                try:
-                    new_session = (  # rebind-ok: pre-existing rebinding on a rename-only line
-                        await proxy_server.initialize_shared_aiohttp_session()
-                    )
-                except Exception:
-                    verbose_proxy_logger.exception("SESSION REUSE: Exception during shared session recreation")
-                    new_session = None
-                if new_session is not None:
-                    proxy_server.shared_aiohttp_session = new_session
-                    data["shared_session"] = new_session
-                else:
-                    verbose_proxy_logger.info(
-                        "SESSION REUSE: Failed to recreate shared session, continuing without session reuse"
-                    )
-        else:
-            verbose_proxy_logger.info("SESSION REUSE: No shared session available for this request")
+        configured_timeout: Final = _resolve_keepalive_timeout_for_request(data, llm_router)
+        session: Final = await _get_or_create_shared_session_for_timeout(configured_timeout)
+        if session is not None:
+            data["shared_session"] = session  # rebind-ok: attaches shared_session onto request dict in place
     except Exception:
         # Continue without session reuse — this outer handler covers import failures
         # and other unexpected errors to avoid breaking the request path.
@@ -889,7 +1070,7 @@ def _merge_router_settings_override(
 
 
 async def route_request(
-    data: dict,
+    data: dict[str, object],
     llm_router: LitellmRouter | None,
     user_model: str | None,
     route_type: RouteType,
@@ -942,9 +1123,10 @@ async def _route_request_single_attempt(
     router_only_settings_from_override: frozenset[str],
     user_api_key_dict: UserAPIKeyAuth | None = None,
 ) -> Awaitable[object]:
+    raise_if_a_model_name_holds_a_newline(route_type=route_type, data=data)  # pyright: ignore[reportUnknownArgumentType]  # route_request takes an untyped dict body
     raise_if_required_body_param_missing(route_type=route_type, data=data, llm_router=llm_router)
 
-    await add_shared_session_to_data(data)
+    await add_shared_session_to_data(data, llm_router=llm_router)  # pyright: ignore[reportUnknownArgumentType]  # route_request takes an untyped dict body
 
     raise_if_mock_testing_params_disallowed(data, allowed=mock_testing_params_allowed())
 
@@ -958,6 +1140,11 @@ async def _route_request_single_attempt(
         )
 
     def direct_litellm_endpoint() -> Callable[..., Awaitable[object]]:
+        if route_type in ("adecisions", "asystemone"):
+            from litellm.decisions.call import validate_router_connection
+
+            request: Final = direct_litellm_kwargs()
+            validate_router_connection(str(request.get("model")), provider_for_generic_call(request), request)
         return without_global_fallbacks_around(_named_endpoint(litellm, route_type))
 
     team_id: Final = get_team_id_from_data(data)
@@ -996,6 +1183,13 @@ async def _route_request_single_attempt(
         return batch_router.abatch_completion(models=models, **data)
 
     elif "user_config" in data:
+        if route_type in ("adecisions", "asystemone"):
+            from litellm.decisions.call import user_config_for_decisions
+
+            request: Final = direct_litellm_kwargs()
+            return _route_user_config_request(
+                data, route_type, user_config_for_decisions(request.get("user_config"), request.get("model"))
+            )
         return _route_user_config_request(data, route_type)
 
     elif llm_router is not None:

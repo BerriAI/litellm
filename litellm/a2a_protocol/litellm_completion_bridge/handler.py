@@ -28,9 +28,8 @@ from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import ModelResponse
 
-# litellm_params key carrying the authenticated principal (hashed virtual key) so
-# A2A provider configs can scope provider-side state (e.g. LangFlow session memory)
-# per key instead of trusting the client-supplied A2A contextId.
+# Internal hashed principal for provider-side session scoping. Normally the
+# virtual key hash. AgentCore custom-auth requests can carry a key-and-user digest.
 A2A_USER_API_KEY_HASH_PARAM: Final = "litellm_a2a_user_api_key_hash"
 
 # Agent metadata fields stored in litellm_params that are not valid litellm.acompletion() kwargs

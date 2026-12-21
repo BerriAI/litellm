@@ -1,9 +1,11 @@
 import asyncio
 import base64
+import copy
 import json
 import logging
 import os
 import pathlib
+import pickle
 import re
 import time
 import traceback
@@ -24,8 +26,9 @@ from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE, DEFAULT_MAX_RECURSE_DE
 
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.llms.vertex_ai.vertex_ai_aws_wif import VertexAIAwsWifAuth
-from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+from litellm.llms.vertex_ai.vertex_llm_base import GoogleProjectNotResolvedError, VertexBase
 from litellm.types.llms.vertex_ai import VertexPartnerProvider
 
 
@@ -2594,9 +2597,9 @@ def test_get_access_token_reraises_malformed_service_account_credentials_without
             )
 
     assert vertex_base._credentials_project_mapping == {}
-    assert [record.getMessage().split(". Error: ")[0] for record in caplog.records] == [
-        "Failed to load vertex credentials. Check to see if credentials containing partial/invalid information"
-    ]
+    assert [
+        record.getMessage().split(". Error: ")[0] for record in caplog.records if record.name == verbose_logger.name
+    ] == ["Failed to load vertex credentials. Check to see if credentials containing partial/invalid information"]
 
 
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
@@ -2986,3 +2989,16 @@ async def test_evicted_credentials_finish_refresh_without_being_readmitted(
         assert (target, "target") not in vertex._credentials_project_mapping
         assert vertex.get_access_token(target, "target") == (f"token-{limit + 2}", "target")
         assert len(vertex._credentials_project_mapping) == limit
+
+
+@pytest.mark.parametrize(
+    "roundtrip",
+    (copy.copy, copy.deepcopy, lambda error: pickle.loads(pickle.dumps(error))),
+    ids=("copy", "deepcopy", "pickle"),
+)
+def test_google_project_not_resolved_error_survives_copy_and_pickle(
+    roundtrip: Callable[[GoogleProjectNotResolvedError], object],
+) -> None:
+    restored: Final = roundtrip(GoogleProjectNotResolvedError())
+    assert isinstance(restored, GoogleProjectNotResolvedError)
+    assert str(restored) == "Could not resolve project_id"
