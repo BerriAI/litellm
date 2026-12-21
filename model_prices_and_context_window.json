@@ -148650,5 +148650,42 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
+    },
+    "fal_ai/tbc/mischief/mischief-1/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; billing follows the requested seconds (3 or 5)"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.01,
+        "output_cost_per_second_480p": 0.005,
+        "output_cost_per_second_720p": 0.01,
+        "source": "https://fal.ai/models/tbc/mischief/mischief-1/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/tbc/mischief/mischief-2/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video, with or without audio; the endpoint renders 768p only; billing follows the requested seconds (5, 10, or 15)"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.02,
+        "output_cost_per_second_768p": 0.02,
+        "source": "https://fal.ai/models/tbc/mischief/mischief-2/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
     }
 }
