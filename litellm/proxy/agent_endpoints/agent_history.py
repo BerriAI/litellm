@@ -3,6 +3,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
+from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
 from pydantic import AwareDatetime, Field, StrictInt, StrictStr, TypeAdapter, ValidationError
@@ -52,7 +53,8 @@ _OF_AGENT: Final = "resource_type = 'agent' AND resource_id = $1"
 _RECORD: Final = (
     f"INSERT INTO {_TABLE} (id, resource_type, resource_id, kind, made_from, version, restored_from, status, "
     "created_by, created_at, decided_by, decided_at, config) "
-    "VALUES ($1, 'agent', $2, $3, $4, $5, $6, 'deployed', $7, NOW(), $8, GREATEST(NOW(), clock_timestamp()), $9) "
+    "VALUES ($1, 'agent', $2, $3, $4, $5, $6, 'deployed', $7, COALESCE($10::text::timestamptz, NOW()), "
+    "$8, GREATEST(NOW(), clock_timestamp(), $10::text::timestamptz), $9) "
     f"RETURNING {_COLUMNS}"
 )
 
@@ -82,6 +84,7 @@ async def record(
     actor: str,
     snapshot: AgentSnapshot | None,
     restored_from: int | None = None,
+    saved_at: datetime | None = None,
 ) -> Revision:
     """Append the version an administrator just saved, or the version an agent already had before its first save."""
     created: Final = kind in ("baseline", "admin_create")
@@ -97,6 +100,7 @@ async def record(
             actor,
             BASELINE_ACTOR if kind == "baseline" else actor,
             None if snapshot is None else seal(snapshot),
+            saved_at.isoformat() if saved_at else None,
         )
     )
 

@@ -330,9 +330,9 @@ async def _resync_agents(agent_id_or_name: str) -> bool:
     from litellm.proxy import proxy_server
     from litellm.proxy.agent_endpoints.agent_registry import (
         AGENT_RECONCILE_LOCK,
-        agents_table,
         global_agent_registry,
     )
+    from litellm.repositories.table_repositories import AgentsRepository
 
     if not _db_backed_registries_enabled("agents"):
         return False
@@ -340,7 +340,7 @@ async def _resync_agents(agent_id_or_name: str) -> bool:
         return True
     prisma_client: Final = proxy_server.prisma_client
     assert prisma_client is not None
-    table: Final = agents_table(prisma_client)
+    table: Final = AgentsRepository(prisma_client, use_writer=True).table
     id_filter: Final[LiteLLM_AgentsTableWhereUniqueInput] = {"agent_id": agent_id_or_name}
     name_filter: Final[LiteLLM_AgentsTableWhereUniqueInput] = {"agent_name": agent_id_or_name}
     include_permission: Final[LiteLLM_AgentsTableInclude] = {
