@@ -30,9 +30,7 @@ ENTRIES: Final[tuple[Entry, ...]] = ("mcp", "rest", "responses")
 VENDOR_SECONDS: Final = 0.3
 BLOCK_MARK: Final = "synthetic-post-mcp-call-block"
 BLOCK_REASON: Final = "synthetic post_mcp_call block"
-TOOL_ROWS: Final = (
-    'SELECT call_type, status, metadata FROM "LiteLLM_SpendLogs" WHERE api_key = %s ORDER BY "startTime"'
-)
+TOOL_ROWS: Final = 'SELECT call_type, status, metadata FROM "LiteLLM_SpendLogs" WHERE api_key = %s ORDER BY "startTime"'
 
 
 def _vendor(request: Request) -> Reply:
@@ -159,9 +157,7 @@ class Rig:
         assert response.status_code == 200, response.text
         assert len(seen) == 2, f"the model must be asked again with the tool result: {response.text} {seen}"
         outputs: Final = [
-            str(item["output"])
-            for item in json.loads(seen[1])["input"]
-            if item.get("type") == "function_call_output"
+            str(item["output"]) for item in json.loads(seen[1])["input"] if item.get("type") == "function_call_output"
         ]
         assert len(outputs) == 1, seen[1]
         return Run(key, BLOCK_REASON in outputs[0], outputs[0])
@@ -169,10 +165,11 @@ class Rig:
     def vendor_scans(self) -> list[str]:
         return [json.loads(request.body).get("input_type") for request in self.vendor.drain()]
 
-    def recorded_runs(self, key: str, guardrail: str) -> list[tuple[str, str, dict[str, JsonValue]]]:
+    def recorded_runs(self, key: str, guardrail: str, entry: Entry) -> list[tuple[str, str, dict[str, JsonValue]]]:
+        logged: Final = {"call_mcp_tool", "aresponses"} if entry == "responses" else {"call_mcp_tool"}
         rows: Final = eventually(
             lambda: read_rows(TOOL_ROWS, (sha256(key.encode()).hexdigest(),)),
-            lambda found: any(row["call_type"] == "call_mcp_tool" for row in found),
+            lambda found: logged <= {row["call_type"] for row in found},
             seconds=70,
         )
         return [
@@ -225,7 +222,7 @@ def test_a_passing_post_mcp_call_run_is_recorded_once_on_the_tool_call_spend_log
     run: Final = rig.call_note(entry, note, rig.guardrail)
     assert not run.blocked and note in run.tool_output, run
     assert rig.vendor_scans() == ["response"], "the guardrail must scan the tool result exactly once"
-    recorded: Final = rig.recorded_runs(run.key, rig.guardrail)
+    recorded: Final = rig.recorded_runs(run.key, rig.guardrail, entry)
     assert [(call_type, status) for call_type, status, _ in recorded] == [("call_mcp_tool", "success")], recorded
     entry_fields: Final = recorded[0][2]
     assert (entry_fields["guardrail_mode"], entry_fields["guardrail_status"]) == ("post_mcp_call", "success"), recorded
@@ -239,7 +236,7 @@ def test_a_blocking_post_mcp_call_run_still_blocks_and_is_recorded_as_intervened
     run: Final = rig.call_note(entry, note, rig.guardrail)
     assert run.blocked and note not in run.tool_output, run
     assert rig.vendor_scans() == ["response"], "the guardrail must scan the tool result exactly once"
-    recorded: Final = rig.recorded_runs(run.key, rig.guardrail)
+    recorded: Final = rig.recorded_runs(run.key, rig.guardrail, entry)
     assert [
         (call_type, entry_fields["guardrail_mode"], entry_fields["guardrail_status"])
         for call_type, _, entry_fields in recorded

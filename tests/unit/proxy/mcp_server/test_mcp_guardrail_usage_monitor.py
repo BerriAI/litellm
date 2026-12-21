@@ -334,7 +334,7 @@ class _ToolResultGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
         logging_obj: Logging | None = None,
     ) -> GenericGuardrailAPIInputs:
@@ -366,7 +366,9 @@ def _logged_runs(logging_obj: Logging) -> list[tuple[str, str, str]]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("blocks", "status"), [(False, "success"), (True, "guardrail_intervened")], ids=["passes", "blocks"])
+@pytest.mark.parametrize(
+    ("blocks", "status"), [(False, "success"), (True, "guardrail_intervened")], ids=["passes", "blocks"]
+)
 @pytest.mark.parametrize("selected_by", ["key", "server"])
 async def test_post_mcp_call_evaluation_is_recorded_on_the_tool_call_logger(
     monkeypatch: pytest.MonkeyPatch, blocks: bool, status: str, selected_by: str
