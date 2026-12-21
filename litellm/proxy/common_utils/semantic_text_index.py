@@ -82,7 +82,9 @@ def cosine_similarity(left: Vector, right: Vector) -> float:
 def embedding_spend_metadata(user_api_key_dict: UserAPIKeyAuth) -> dict[str, object]:  # mutable-ok: router mutates it
     from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 
+    tags: Final = LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict)
     return {
+        **({"tags": list(tags)} if tags else {}),
         **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict),
         **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict),
         "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
@@ -90,7 +92,12 @@ def embedding_spend_metadata(user_api_key_dict: UserAPIKeyAuth) -> dict[str, obj
 
 
 def router_embedder(
-    router: Router, embedding_model: str, user_api_key_dict: UserAPIKeyAuth, proxy_logging_obj: ProxyLogging
+    router: Router,
+    embedding_model: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_logging_obj: ProxyLogging,
+    *,
+    check_model_access: bool = False,
 ) -> Embedder:
     """Run embedding pre-call hooks and route within the caller's allowed region."""
 
@@ -105,6 +112,13 @@ def router_embedder(
                 user_api_key_dict=user_api_key_dict, data=request, call_type="aembedding"
             )
         )
+        if check_model_access:
+            from litellm.proxy.auth.fallback_model_access import is_model_authorized_for_token
+
+            if not await is_model_authorized_for_token(
+                model=processed.model, valid_token=user_api_key_dict, llm_router=router
+            ):
+                raise HTTPException(403, "Embedding model unavailable.")
         region: Final = user_api_key_dict.allowed_model_region
         routing: Final[EndUserParams] = {} if region is None else {"allowed_model_region": region}
         response: Final = await router.aembedding(

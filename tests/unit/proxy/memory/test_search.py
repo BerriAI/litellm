@@ -7,7 +7,7 @@ import pytest
 
 import litellm
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.common_utils.semantic_text_index import router_embedder
+from litellm.proxy.common_utils.semantic_text_index import embedding_spend_metadata, router_embedder
 from litellm.proxy.memory.search import MemoryVectors, embed, s3, space_tag
 from litellm.types.router import AllowedModelRegion
 
@@ -63,3 +63,21 @@ async def test_memory_uses_the_configured_index_and_filters_by_space(monkeypatch
     )
     assert result and result.vectors[0].key == "match"
     assert await s3("QueryVectors", {"queryVector": {"float32": [1.0]}}, client=TestVectors) is None
+
+
+def test_memory_spend_inherits_tags_once() -> None:
+    auth: Final = UserAPIKeyAuth(metadata={"tags": ["release"]}, team_metadata={"tags": ["mobile", "release"]})
+    assert embedding_spend_metadata(auth)["tags"] == ["release", "mobile"]
+
+
+@pytest.mark.asyncio
+async def test_denied_embedding_model_leaves_keyword_search_available() -> None:
+    auth: Final = UserAPIKeyAuth(models=["chat"])
+    hooks: Final = MagicMock()
+    hooks.pre_call_hook = AsyncMock(return_value={"model": "embed", "input": ["note"], "metadata": {}})
+    router: Final = MagicMock()
+    router.registry.return_value.access_groups.return_value = {}
+    router.aembedding = AsyncMock()
+    encode: Final = router_embedder(router, "embed", auth, hooks, check_model_access=True)
+    assert await embed("note", encode) == ()
+    router.aembedding.assert_not_awaited()
