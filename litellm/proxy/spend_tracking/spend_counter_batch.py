@@ -190,8 +190,6 @@ def team_spend_excluded_from_user_spend() -> bool:
 
 
 def excludes_team_spend_from_user(team_id: object) -> bool:
-    """Whether a request under ``team_id`` stays out of its user's personal spend. A UI session key's team is the
-    user's own."""
     return isinstance(team_id, str) and team_id not in ("", UI_TEAM_ID) and team_spend_excluded_from_user_spend()
 
 

@@ -1,3 +1,6 @@
+import base64
+import json
+import time
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -10,9 +13,18 @@ import httpx
 import jwt
 import pytest
 import yaml
-from integration._support.client import Gateway, Scenario, eventually, gateway_from_environment, string_value
+from cryptography.hazmat.primitives.asymmetric import rsa
+from integration._support.client import (
+    Gateway,
+    Scenario,
+    eventually,
+    gateway_from_environment,
+    object_value,
+    string_value,
+)
 from integration._support.database import read_rows
 from integration._support.process import owned_proxy
+from integration._support.wire import Reply, wire_server
 from pydantic import JsonValue
 
 pytestmark: Final = pytest.mark.shares_worker_state
@@ -28,6 +40,7 @@ _TEAM_SPEND: Final = (
     'JOIN "LiteLLM_TeamMembership" m ON m.team_id = t.team_id WHERE t.team_id=%s AND m.user_id=%s'
 )
 _DAILY_USER_SPEND: Final = 'SELECT COALESCE(SUM(spend), 0) AS spend FROM "LiteLLM_DailyUserSpend" WHERE user_id=%s'
+_JWT_KEY_ID: Final = "exclude-team-spend-signing-key"
 
 
 @pytest.mark.covers("spend.user_budget.opted_in_team_key_is_denied_once_owner_budget_is_exhausted")
@@ -74,11 +87,13 @@ def test_team_key_is_denied_before_provider_once_owner_personal_budget_is_exhaus
 
 
 @contextmanager
-def _owned_gateway(directory: Path, general_settings: Mapping[str, JsonValue]) -> Iterator[Gateway]:
+def _owned_gateway(
+    directory: Path, general_settings: Mapping[str, JsonValue], environment: Mapping[str, str]
+) -> Iterator[Gateway]:
     base: Final = yaml.safe_load(_BASE_CONFIG.read_text())
     config: Final = directory / "team-spend.yaml"
     config.write_text(yaml.safe_dump({**base, "general_settings": {**base["general_settings"], **general_settings}}))
-    with gateway_from_environment() as shared, owned_proxy(shared, directory, {}, config=config) as proxy:
+    with gateway_from_environment() as shared, owned_proxy(shared, directory, environment, config=config) as proxy:
         yield proxy
 
 
@@ -87,6 +102,7 @@ def excluding_gateway(request: pytest.FixtureRequest, tmp_path_factory: pytest.T
     with _owned_gateway(
         tmp_path_factory.mktemp("exclude-team-spend"),
         {"exclude_team_spend_from_user_spend": True, "use_spend_logs_ledger": request.param},
+        {},
     ) as proxy:
         yield proxy
 
@@ -96,8 +112,40 @@ def both_flags_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gat
     with _owned_gateway(
         tmp_path_factory.mktemp("exclude-team-spend-checked"),
         {"exclude_team_spend_from_user_spend": True, "apply_user_budget_to_team_keys": True},
+        {},
     ) as proxy:
         yield proxy
+
+
+@dataclass(frozen=True, slots=True)
+class JwtGateway:
+    proxy: Gateway
+    signing_key: rsa.RSAPrivateKey
+
+
+def _jwk_integer(value: int) -> str:
+    return base64.urlsafe_b64encode(value.to_bytes((value.bit_length() + 7) // 8, "big")).rstrip(b"=").decode()
+
+
+@pytest.fixture(scope="module")
+def jwt_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[JwtGateway]:
+    signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    numbers: Final = signing_key.public_key().public_numbers()
+    jwk: Final = {"kty": "RSA", "use": "sig", "alg": "RS256", "kid": _JWT_KEY_ID}
+    jwks: Final = json.dumps({"keys": [{**jwk, "n": _jwk_integer(numbers.n), "e": _jwk_integer(numbers.e)}]}).encode()
+    with (
+        wire_server(lambda request: Reply(body=jwks)) as issuer,
+        _owned_gateway(
+            tmp_path_factory.mktemp("exclude-team-spend-jwt"),
+            {
+                "exclude_team_spend_from_user_spend": True,
+                "enable_jwt_auth": True,
+                "litellm_jwtauth": {"user_id_jwt_field": "sub", "team_id_jwt_field": "team_id"},
+            },
+            {"JWT_PUBLIC_KEY_URL": issuer.url + "/jwks"},
+        ) as proxy,
+    ):
+        yield JwtGateway(proxy=proxy, signing_key=signing_key)
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,8 +212,13 @@ def _team_charged(proxy: Gateway, owner: Owner, cost: float) -> None:
     )
 
 
+def _user_info_spend(proxy: Gateway, user: str) -> float:
+    spend: Final = object_value(proxy.get("/user/info", {"user_id": user})["user_info"])["spend"]
+    assert isinstance(spend, int | float), spend
+    return float(spend)
+
+
 def _user_charged(proxy: Gateway, owner: Owner, *possible: float) -> float:
-    """The user's spend once it reaches one of `possible`, so an assertion on it never reads a half-flushed total."""
     return eventually(
         lambda: _spend(proxy, _USER_SPEND, owner.user),
         lambda spend: any(spend == pytest.approx(total) for total in possible),
@@ -196,6 +249,30 @@ def test_team_key_spend_stays_out_of_the_owner_personal_spend_when_excluded(excl
             'SELECT "user", team_id FROM "LiteLLM_SpendLogs" WHERE api_key=%s',
             (sha256(owner.team_key.encode()).hexdigest(),),
         ) == [{"user": owner.user, "team_id": owner.team}]
+
+
+def test_a_jwt_team_call_stays_out_of_the_caller_personal_spend_when_excluded(jwt_gateway: JwtGateway) -> None:
+    proxy: Final = jwt_gateway.proxy
+    with proxy.scenario() as scenario:
+        owner: Final = _owner(proxy, scenario, _PERSONAL_RATES)
+        issued: Final = int(time.time())
+        token: Final = jwt.encode(
+            {"sub": owner.user, "team_id": owner.team, "iat": issued, "exp": issued + 900},
+            jwt_gateway.signing_key,
+            algorithm="RS256",
+            headers={"kid": _JWT_KEY_ID},
+        )
+        team_call: Final = _chat(proxy, owner.team_model, token)
+        assert team_call.status_code == 200, team_call.text
+        team_cost: Final = _cost(team_call.json(), _TEAM_RATES)
+        assert team_cost > _PERSONAL_BUDGET
+        _team_charged(proxy, owner, team_cost)
+        assert _user_info_spend(proxy, owner.user) == 0
+
+        personal_call: Final = _chat(proxy, owner.personal_model, owner.personal_key)
+        assert personal_call.status_code == 200, personal_call.text
+        personal_cost: Final = _cost(personal_call.json(), _PERSONAL_RATES)
+        assert _user_charged(proxy, owner, personal_cost, personal_cost + team_cost) == pytest.approx(personal_cost)
 
 
 def test_a_ui_session_request_still_charges_the_signed_in_user_when_excluded(excluding_gateway: Gateway) -> None:

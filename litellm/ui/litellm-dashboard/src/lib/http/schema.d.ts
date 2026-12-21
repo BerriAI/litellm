@@ -34243,7 +34243,7 @@ export interface components {
             enforce_fallback_model_access?: boolean | null;
             /**
              * Exclude Team Spend From User Spend
-             * @description If True, a request made with a team-scoped key is not added to the key owner's personal spend (LiteLLM_UserTable.spend, the user spend counter and the user's budget windows), so only requests made with the user's own keys count toward their personal max_budget. Team, team-member, key and organization spend, spend logs and daily user activity still record the request. Independent of apply_user_budget_to_team_keys. Defaults to False.
+             * @description If True, a request made with a team-scoped key or a JWT that resolves to a team is not added to the caller's personal spend (LiteLLM_UserTable.spend, the user spend counter, and the user's budget windows). Team, team-member, key, and organization spend, spend logs, and daily user activity still record it. Admin UI session requests still count as personal spend. When apply_user_budget_to_team_keys is also on, the personal max_budget still applies to team-scoped keys and is judged against personal-only spend. Per-user per-model budgets (model_max_budget) are not affected. Defaults to False.
              */
             exclude_team_spend_from_user_spend?: boolean | null;
             /**
