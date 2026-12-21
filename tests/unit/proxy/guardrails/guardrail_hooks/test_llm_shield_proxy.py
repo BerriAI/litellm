@@ -1400,6 +1400,53 @@ class TestFailClosed:
             )
 
     @pytest.mark.asyncio
+    async def test_the_shields_own_error_message_reaches_the_caller(self):
+        guardrail = _guardrail()
+        reason = "'texts' exceeds 4096 entries. Raise GUARD_MAX_TEXTS_PER_REQUEST on the proxy to accept more."
+        guardrail.async_handler.post = AsyncMock(
+            return_value=_response({"error": {"message": reason, "type": "invalid_request_error"}}, status_code=413)
+        )
+
+        with pytest.raises(GuardrailRaisedException) as blocked:
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=None,
+                cache=None,
+                data={"messages": [{"role": "user", "content": "a@b.com"}]},
+                call_type="completion",
+            )
+
+        assert f"LLM Shield Proxy returned 413; blocking the request. {reason}" in blocked.value.message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            b"",
+            b"<html>Bad gateway for a@b.com</html>",
+            b'["a@b.com"]',
+            b'{"error": "a@b.com"}',
+            b'{"error": {"message": ["a@b.com"]}}',
+            b'{"detail": [{"loc": ["body"], "input": "a@b.com"}]}',
+        ],
+    )
+    async def test_an_error_body_without_a_message_is_not_shown(self, body: bytes):
+        """A gateway page or a validation dump can quote the caller's text, so only `error.message` is passed on."""
+        guardrail = _guardrail()
+        guardrail.async_handler.post = AsyncMock(
+            return_value=Response(status_code=502, content=body, request=Request("POST", "http://shield.test"))
+        )
+
+        with pytest.raises(GuardrailRaisedException) as blocked:
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=None,
+                cache=None,
+                data={"messages": [{"role": "user", "content": "a@b.com"}]},
+                call_type="completion",
+            )
+
+        assert blocked.value.message.endswith("LLM Shield Proxy returned 502; blocking the request.")
+
+    @pytest.mark.asyncio
     async def test_short_payload_blocks_the_request(self):
         """A response that loses an entry would silently misalign the write-back."""
         guardrail = _guardrail()

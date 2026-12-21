@@ -13,7 +13,7 @@ from typing import (
 )
 
 import httpx
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict, Unpack
 
 from litellm._logging import verbose_proxy_logger
@@ -88,6 +88,15 @@ _VAULT_PREFIX: Final = f"litellm-{uuid.uuid4().hex}"
 _DEFAULT_TIMEOUT_SECONDS: Final = 10.0
 
 _SHIELD_BODY: Final = TypeAdapter(dict[str, object])
+
+
+def _shield_error_message(response: httpx.Response) -> str | None:
+    try:
+        error: Final = as_object(_SHIELD_BODY.validate_json(response.content).get("error"))
+    except ValidationError:
+        return None
+    message: Final = error.get("message") if error is not None else None
+    return message if isinstance(message, str) and message else None
 
 
 def _server_tool_call_slots(message: object) -> tuple[Slot, ...]:
@@ -250,9 +259,11 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
             return _SHIELD_BODY.validate_python(response.json(), strict=True)
         except httpx.HTTPStatusError as exc:
             verbose_proxy_logger.exception("LLM Shield Proxy returned %s for %s", exc.response.status_code, path)
+            blocked: Final = f"LLM Shield Proxy returned {exc.response.status_code}; blocking the request."
+            reason: Final = _shield_error_message(exc.response)
             raise GuardrailRaisedException(
                 guardrail_name=self.guardrail_name,
-                message=f"LLM Shield Proxy returned {exc.response.status_code}; blocking the request.",
+                message=blocked if reason is None else f"{blocked} {reason}",
             ) from exc
         except Exception as exc:
             verbose_proxy_logger.exception("LLM Shield Proxy call to %s failed", path)
