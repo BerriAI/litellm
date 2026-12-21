@@ -100,6 +100,7 @@ from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_age
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 from litellm.proxy.common_utils.user_api_key_cache import get_management_object_ttl
+from litellm.proxy.guardrails.latency_added import CallBeside
 from litellm.proxy.management_endpoints.sso.id_jag_assertion_capture import (
     id_jag_assertion_capture_gap_at_startup,
 )
@@ -7290,6 +7291,7 @@ class MCPServerManager:
         server_guardrails: tuple[str, ...],
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
         guardrail_context: Mapping[str, object] | None = None,
+        call_beside: CallBeside | None = None,
     ) -> "asyncio.Task[Mapping[str, object] | None]":
         """Create and return a during hook task for MCP tool calls.
 
@@ -7331,6 +7333,8 @@ class MCPServerManager:
                     call_type=CallTypes.call_mcp_tool.value,
                 )
             finally:
+                if call_beside is not None:
+                    call_beside.record_latency_added(synthetic_llm_data)
                 _record_mcp_guardrail_evaluations(synthetic_llm_data, litellm_logging_obj)
 
         return asyncio.create_task(_run_during_call_hook())
@@ -7543,6 +7547,7 @@ class MCPServerManager:
         allow_input_required: bool = False,
         input_responses: InputResponses | None = None,
         request_state: str | None = None,
+        call_beside: CallBeside | None = None,
     ) -> CallToolResult | InputRequiredResult:
         """
         Call a regular MCP tool using the MCP client.
@@ -7799,7 +7804,8 @@ class MCPServerManager:
 
             tool_call_coro = _call_tool_via_client(client, call_tool_params)
 
-        tasks.append(asyncio.create_task(tool_call_coro))
+        tool_call: Final = asyncio.create_task(tool_call_coro)
+        tasks.append(tool_call if call_beside is None else call_beside.watch(tool_call))
 
         _timeout: Final = mcp_server.timeout if mcp_server.timeout is not None else MCP_CLIENT_TIMEOUT
         try:
@@ -8187,6 +8193,7 @@ class MCPServerManager:
         await verify_profile_token(mcp_server, user_api_key_auth)
 
         # Prepare tasks for during hooks
+        call_beside: Final = CallBeside()
         tasks: Final = []
         if proxy_logging_obj:
             during_hook_task: Final = self._create_during_hook_task(
@@ -8199,6 +8206,7 @@ class MCPServerManager:
                 litellm_logging_obj=litellm_logging_obj,
                 guardrail_context=guardrail_context,
                 server_guardrails=tuple(mcp_server.guardrails or ()),
+                call_beside=call_beside,
             )
             tasks.append(during_hook_task)
 
@@ -8268,7 +8276,7 @@ class MCPServerManager:
                     request_extra_headers.reset(extra_token)
                     request_resolved_auth_headers.reset(resolved_token)
 
-            tasks.append(asyncio.create_task(_call_openapi_via_handler()))
+            tasks.append(call_beside.watch(asyncio.create_task(_call_openapi_via_handler())))
         else:
             return await self._call_regular_mcp_tool(
                 mcp_server=mcp_server,
@@ -8287,6 +8295,7 @@ class MCPServerManager:
                 allow_input_required=wire_compat is WireCompat.MODERN,
                 input_responses=input_responses,
                 request_state=request_state,
+                call_beside=call_beside,
             )
 
         return await self._gather_openapi_tool_tasks(tasks, proxy_logging_obj)

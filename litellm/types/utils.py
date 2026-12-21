@@ -3780,6 +3780,7 @@ AUDIT_GUARDRAIL_FIELDS: Final[frozenset[str]] = frozenset(
         "start_time",
         "end_time",
         "duration",
+        "latency_added",
         "masked_entity_count",
         "guardrail_id",
         "policy_template",
@@ -3811,6 +3812,10 @@ class StandardLoggingGuardrailInformation(TypedDict, total=False):
     """
     Duration of the guardrail in seconds
     """
+
+    latency_added: float | None  # writable-ok: stamped once the call this run went beside has ended
+    """Seconds a during_call or during_mcp_call run held the request past the end of the model or MCP
+    tool call it ran beside, 0 when it finished first. Absent on runs the caller waited out in full."""
 
     masked_entity_count: dict[str, int] | None
     """
