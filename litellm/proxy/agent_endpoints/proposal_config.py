@@ -1,3 +1,4 @@
+from collections import Counter
 from collections.abc import Iterator, Mapping
 from itertools import groupby
 from types import MappingProxyType
@@ -214,12 +215,63 @@ def _merged(
     return _invalid(path)
 
 
+def _respelled(headers: object, live: FrozenJsonValue, path: str) -> object:
+    """``headers`` by the names the agent already uses, since HTTP ignores their case."""
+    stored: Final[frozenset[str]] = (
+        frozenset(name for name in live if isinstance(name, str)) if isinstance(live, (Mapping, tuple)) else frozenset()
+    )
+    counts: Final = Counter(name.lower() for name in stored)
+    known: Final = {name.lower(): name for name in stored}
+
+    given: Final = as_str_mapping(headers)
+    names: Final = _NAMES.validate_python(headers) if isinstance(headers, list) else tuple(given or ())
+    if any(name not in stored and counts[name.lower()] > 1 for name in names):
+        return _invalid(path)
+
+    def spelling(name: str) -> str:
+        return name if name in stored else known.get(name.lower(), name)
+
+    if isinstance(headers, list):
+        return [spelling(name) for name in names]
+    if given is None:
+        return headers
+    if len({name.lower() for name in given}) < len(given):
+        return _invalid(path)
+    return {spelling(name): value for name, value in given.items()}
+
+
+def _with_known_headers(column: str, value: object, live: FrozenJsonValue) -> object:
+    if column in ("static_headers", "extra_headers"):
+        return _respelled(value, live, column)
+    params: Final = as_str_mapping(value) if column == "litellm_params" else None
+    if params is None or "extra_headers" not in params:
+        return value
+    stored: Final = live.get("extra_headers") if isinstance(live, Mapping) else None
+    headers: Final = _respelled(params["extra_headers"], stored, "litellm_params.extra_headers")
+    return headers if isinstance(headers, Refused) else {**params, "extra_headers": headers}
+
+
+def _in_stored_terms(change: Mapping[str, object], served_at: str) -> Mapping[str, object]:
+    """``change`` without the proxy's own address, which members read in place of the agent's."""
+    card: Final = as_str_mapping(change.get("agent_card_params"))
+    if card is None or card.get("url") != served_at:
+        return change
+    others: Final = {name: value for name, value in change.items() if name != "agent_card_params"}
+    rest: Final = {name: value for name, value in card.items() if name != "url"}
+    return {**others, "agent_card_params": rest} if rest else others
+
+
 def _proposed(change: Mapping[str, object], live: AgentSnapshot) -> AgentSnapshot | Refused:
     if error := _check_change(change, live):
         return error
     current: Final = live.columns()
+
+    def edit(column: str) -> FrozenJsonValue | Refused:
+        value: Final = _with_known_headers(column, change[column], current[column])
+        return value if isinstance(value, Refused) else _merged(value, current[column], column)
+
     columns: Final = tuple(_EDITABLE & change.keys())
-    edits: Final = _values(_merged(change[name], current[name], name) for name in columns)
+    edits: Final = _values(edit(column) for column in columns)
     if isinstance(edits, Refused):
         return edits
     try:
@@ -239,7 +291,9 @@ def _accepted(live: AgentSnapshot, candidate: AgentSnapshot) -> AgentSnapshot | 
     return check_destinations(live, candidate) or check_own_key(live, candidate) or candidate
 
 
-def edited(live: AgentSnapshot, change: Mapping[str, object]) -> AgentSnapshot | Refused:
+def edited(
+    live: AgentSnapshot, change: Mapping[str, object], *, agent_id: str, proxy_url: str
+) -> AgentSnapshot | Refused:
     """The agent as it would be after ``change``, or why its author may not propose that."""
-    candidate: Final = _proposed(change, live)
+    candidate: Final = _proposed(_in_stored_terms(change, f"{proxy_url}/a2a/{agent_id}"), live)
     return candidate if isinstance(candidate, Refused) else _accepted(live, candidate)

@@ -158,6 +158,63 @@ def test_a_mistake_in_an_edit_is_named(
     assert _why(edited(live, change)) == refusal
 
 
+def test_header_names_ignore_case_as_http_does() -> None:
+    live: Final = agent(
+        static_headers={"Authorization": "a", "X-Old": "b"}, litellm_params={"extra_headers": {"X-Trace": "c"}}
+    )
+    stored: Final = _stored(
+        edited(
+            live,
+            {
+                "static_headers": {"authorization": "new", "x-old": None, "X-New": "d"},
+                "litellm_params": {"extra_headers": {"x-trace": "e"}},
+            },
+        )
+    )
+    assert stored["static_headers"] == {"Authorization": "new", "X-New": "d"}
+    assert stored["litellm_params"] == {"extra_headers": {"X-Trace": "e"}}
+    twice: Final = edited(live, {"static_headers": {"X-New": "1", "x-new": "2"}})
+    assert _why(twice) == ("invalid_field", "static_headers")
+
+
+def test_an_exact_duplicate_header_spelling_updates_or_removes_only_that_entry() -> None:
+    names: Final = {"X-Trace": "first", "x-trace": "second"}
+    live: Final = agent(static_headers=names, litellm_params={"extra_headers": names})
+    change: Final = {"static_headers": {"X-Trace": None}, "litellm_params": {"extra_headers": {"X-Trace": "new"}}}
+    stored: Final = _stored(edited(live, change))
+    assert stored["static_headers"] == {"x-trace": "second"}
+    assert stored["litellm_params"] == {"extra_headers": {"X-Trace": "new", "x-trace": "second"}}
+
+
+def test_an_ambiguous_duplicate_header_needs_the_stored_spelling() -> None:
+    names: Final = {"X-Trace": "first", "x-trace": "second"}
+    live: Final = agent(static_headers=names, litellm_params={"extra_headers": names})
+    assert _why(edited(live, {"static_headers": {"X-TRACE": None}})) == ("invalid_field", "static_headers")
+    assert _why(edited(live, {"litellm_params": {"extra_headers": {"X-TRACE": "new"}}})) == (
+        "invalid_field",
+        "litellm_params.extra_headers",
+    )
+
+
+def test_forwarded_header_names_keep_the_stored_spelling_and_the_proposed_order() -> None:
+    live: Final = agent(extra_headers=["X-Trace", "x-team"])
+    assert edited(live, {"extra_headers": ["X-TRACE", "X-Team"]}) == live
+    result: Final = _stored(edited(live, {"extra_headers": ["X-Team", "X-New", "x-trace"]}))
+    assert result["extra_headers"] == ["x-team", "X-New", "X-Trace"]
+    assert _stored(edited(live, {"extra_headers": None}))["extra_headers"] is None
+
+
+def test_sending_back_the_proxys_address_keeps_the_one_it_stands_for() -> None:
+    live: Final = agent(agent_card_params=card("https://upstream.example.com/a"), static_headers={"X": "secret"})
+    served: Final = "https://proxy.example.com/a2a/agent-id"
+    stored: Final = _stored(edited(live, {"agent_card_params": {"url": served, "description": "New"}}))
+    assert stored["agent_card_params"] == card("https://upstream.example.com/a", description="New")
+    other: Final = _stored(edited(live, {"agent_card_params": {"url": served}, "litellm_params": {"timeout": 5}}))
+    assert other["agent_card_params"] == card("https://upstream.example.com/a")
+    assert other["litellm_params"] == {"timeout": 5}
+    assert _why(edited(live, {"agent_card_params": {"url": served}})) == ("invalid_field", "change")
+
+
 def test_a_list_is_replaced_as_it_was_sent() -> None:
     items: Final = [{"value": None, "nested": {"a": None}}, None]
     live: Final = agent(litellm_params={"extra_body": {"items": [{"value": 1}], "kept": 1}})
