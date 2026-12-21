@@ -1712,7 +1712,7 @@ class LLMCachingHandler:
         return (
             self.caches_call(original_function=original_function, kwargs=kwargs)
             and not self.bridged_call_stores_entry
-            and not self._keeps_another_endpoints_entry()
+            and not self.keeps_another_endpoints_entry()
         )
 
     def caches_call(self, original_function: Callable[..., object], kwargs: Mapping[str, object]) -> bool:
@@ -1731,7 +1731,7 @@ class LLMCachingHandler:
             and no_store is not True
         )
 
-    def _keeps_another_endpoints_entry(self) -> bool:
+    def keeps_another_endpoints_entry(self) -> bool:
         return self.unserved_entry is not None and litellm.cache is not None and not litellm.cache.is_semantic_cache()
 
     def leave_store_to_bridged_call(self, bridged_call_type: str) -> None:
