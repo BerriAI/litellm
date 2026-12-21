@@ -19210,7 +19210,7 @@
                 }
               ],
               "default": "block",
-              "description": "Action to take when Cisco AI Defense flags content. 'block' raises an HTTPException; 'monitor' logs the detection and lets the request continue. Redact verdicts are applied when a safe rewrite is available; otherwise the request is blocked.",
+              "description": "Action to take when Cisco AI Defense flags content. 'block' raises an HTTPException; 'monitor' logs the detection and lets the request continue. For Redact verdicts, LiteLLM applies the rewrite when it can do so safely. If it cannot safely apply the rewrite, the request or response is blocked even in monitor mode to avoid forwarding unredacted content.",
               "title": "On Flagged Action"
             },
             "timeout": {
