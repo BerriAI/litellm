@@ -325,11 +325,6 @@ def _upstream_choice_index(upstream_chunk: object) -> int:
     return upstream_index if isinstance(upstream_index, int) else 0
 
 
-def _upstream_closing_finish_reason(upstream_chunk: object) -> str:
-    finish_reason: Final[object] = getattr(_upstream_first_choice(upstream_chunk), "finish_reason", None)
-    return map_finish_reason(finish_reason if isinstance(finish_reason, str) else "stop")
-
-
 def _response_choice_index(response_obj: Mapping[str, object]) -> int:
     choice_index: Final = response_obj.get("choice_index")
     if isinstance(choice_index, int):
@@ -1919,11 +1914,7 @@ class CustomStreamWrapper:
         completion_obj: dict[str, object],
     ) -> _ProviderChunkResult:
         response_obj: dict[str, Any] = {}
-        if (
-            isinstance(chunk, ModelResponseStream)
-            and self.custom_llm_provider is not None
-            and self.custom_llm_provider in litellm._custom_providers
-        ):
+        if isinstance(chunk, ModelResponseStream) and self._is_registered_custom_provider():
             _has_content: Final = bool(
                 chunk.choices
                 and chunk.choices[0].delta is not None
@@ -1947,9 +1938,7 @@ class CustomStreamWrapper:
         has_only_generic_fields: Final = generic_chunk is not None and generic_chunk_has_all_required_fields(
             chunk=generic_chunk
         )
-        if has_only_generic_fields or (
-            self.custom_llm_provider and self.custom_llm_provider in litellm._custom_providers
-        ):
+        if has_only_generic_fields or self._is_registered_custom_provider():
             if self.received_finish_reason is not None:
                 _chunk_has_content: Final = generic_chunk is not None and (
                     bool(generic_chunk.get("text", ""))
@@ -2229,7 +2218,7 @@ class CustomStreamWrapper:
                         f"{self.custom_llm_provider} raised a streaming error - finish_reason: error, no content string given. Received Chunk={response_obj}"
                     )
                 if _upstream_choice_index(chunk) == _CLOSING_CHOICE_INDEX:
-                    self.received_finish_reason = _upstream_closing_finish_reason(chunk)
+                    self.received_finish_reason = response_obj["finish_reason"]
                 else:
                     response_obj["sibling_finish_reason"] = response_obj["finish_reason"]
             self._record_finishes(chunk)
@@ -2629,6 +2618,9 @@ class CustomStreamWrapper:
             return index in self.tool_call_choice_indices
         return self.tool_call
 
+    def _is_registered_custom_provider(self) -> bool:
+        return self.custom_llm_provider in litellm._custom_providers
+
     def _normalize_tool_call_finish_reason(self, finish_reason: str, index: int) -> str:
         if (
             finish_reason == "stop"
@@ -2763,7 +2755,10 @@ class CustomStreamWrapper:
             or self.intermittent_finish_reason
         )
         model_response.choices[0].finish_reason = self._normalize_tool_call_finish_reason(
-            _finish_reason if _finish_reason is not None else "stop", model_response.choices[0].index
+            _finish_reason or "stop"
+            if self._is_registered_custom_provider()
+            else map_finish_reason(_finish_reason or "stop"),
+            model_response.choices[0].index,
         )
         self._apply_finish_choice_fields(model_response.choices[0])
         close_tag: Final = self._close_open_think_block()

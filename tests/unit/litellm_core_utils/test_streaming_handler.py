@@ -3082,6 +3082,31 @@ def test_finish_reason_sent_with_the_last_tool_call_delta_reaches_the_caller_as_
     assert [chunk.choices[0].finish_reason for chunk in response] == [None, expected]
 
 
+@pytest.mark.parametrize(
+    ("registered_custom_providers", "expected"),
+    [
+        pytest.param(["my-custom-llm"], "my_reason", id="registered-custom-provider-keeps-its-own-reason"),
+        pytest.param([], "stop", id="built-in-provider-reason-is-mapped"),
+    ],
+)
+def test_finish_reason_sent_with_the_last_generic_text_chunk_is_mapped_unless_a_custom_provider_sent_it(
+    monkeypatch: pytest.MonkeyPatch, registered_custom_providers: list[str], expected: str
+) -> None:
+    monkeypatch.setattr(litellm, "_custom_providers", registered_custom_providers)
+    response: Final = CustomStreamWrapper(
+        completion_stream=iter(
+            [GenericStreamingChunk(text=" loop", is_finished=True, finish_reason="my_reason", usage=None, index=0)]
+        ),
+        model="custom-model",
+        logging_obj=MagicMock(),
+        custom_llm_provider="my-custom-llm",
+    )
+
+    streamed: Final = [(chunk.choices[0].delta.content, chunk.choices[0].finish_reason) for chunk in response]
+
+    assert streamed == [(" loop", None), (None, expected)]
+
+
 @pytest.mark.parametrize("custom_llm_provider", ["openai", "azure", "hosted_vllm"])
 @pytest.mark.asyncio
 async def test_async_openai_compatible_chat_clean_eof_without_finish_reason_raises_midstream_fallback(
