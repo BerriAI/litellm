@@ -262,12 +262,14 @@ def _router_with_deployments(*blocked_flags: bool) -> litellm.Router:
         pytest.param("gpt-4o", (False,), id="nothing-blocked"),
     ],
 )
-def test_only_a_model_with_every_deployment_blocked_raises_model_blocked_error(model_name, blocked_flags):
+def test_a_model_that_is_not_fully_blocked_is_let_through(model_name, blocked_flags):
     from litellm.proxy.route_llm_request import _raise_if_model_fully_blocked
 
-    _raise_if_model_fully_blocked(
+    let_through = _raise_if_model_fully_blocked(
         llm_router=_router_with_deployments(*blocked_flags), model_name=model_name, team_id=None
     )
+
+    assert let_through is None, f"{model_name!r} with blocked flags {blocked_flags} was refused"
 
 
 def test_model_blocked_error_is_raised_when_every_deployment_of_the_model_is_blocked():
