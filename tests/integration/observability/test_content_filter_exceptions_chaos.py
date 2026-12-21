@@ -127,4 +127,5 @@ def test_a_burst_over_a_worker_kill_and_a_provider_outage_never_lets_a_refused_p
 
     received.extend(chaos.rig.prompts_received())
     assert all(any(one.mark in text for text in received) for one in excused), received
-    assert not any(one.mark in text for one in (*refused_before, *refused_during, *refused_after) for text in received)
+    refused: Final = (*refused_before, *refused_during, *refused_after)
+    assert not any(one.mark in text for one, text in product(refused, received))
