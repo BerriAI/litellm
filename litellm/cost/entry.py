@@ -249,17 +249,6 @@ def _cost_request(
         LOGGED_LITELLM_PARAMS.validate_python(optional_params) if optional_params is not None else None,
         litellm_logging_obj,
     )
-    selected_model: Final = select_model_name_for_cost_calc(
-        model=model,
-        completion_response=completion_response,
-        custom_llm_provider=pricing_provider_override or custom_llm_provider,
-        custom_pricing=custom_pricing,
-        base_model=priced_base_model,
-        router_model_id=router_model_id,
-        region_name=region_name,
-        invoked_model_id=invoked_model_id,
-    )
-
     bedrock_model_info: Final = bedrock_pricing_info(
         model or get_response_model(completion_response),
         invoked_model_id,
@@ -276,11 +265,21 @@ def _cost_request(
         if requested_model_info_override is None and call_type not in CALL_TYPES_WITH_DEDICATED_PRICING
         else None
     )
-    deployment_model_info: Final = (
-        None
-        if deployment_row is not None and call_type in SPEECH_CALL_TYPES and not _sets_a_speech_price(deployment_row)
-        else deployment_row
+    deployment_row_cannot_price_speech: Final = (
+        deployment_row is not None and call_type in SPEECH_CALL_TYPES and not _sets_a_speech_price(deployment_row)
     )
+    deployment_model_info: Final = None if deployment_row_cannot_price_speech else deployment_row
+    selected_model: Final = select_model_name_for_cost_calc(
+        model=model,
+        completion_response=completion_response,
+        custom_llm_provider=pricing_provider_override or custom_llm_provider,
+        custom_pricing=custom_pricing,
+        base_model=priced_base_model,
+        router_model_id=None if deployment_row_cannot_price_speech else router_model_id,
+        region_name=region_name,
+        invoked_model_id=invoked_model_id,
+    )
+
     model_info_override: Final = requested_model_info_override or deployment_model_info
     raw_candidates: Final = (
         (
