@@ -47,6 +47,24 @@ def test_a_role_ends_the_open_invitations_a_team_admin_made(scenario: Scenario) 
     assert [opens(link) for link in links] == [False, True]
 
 
+def test_a_team_invitation_issued_during_a_grant_cannot_outlive_it(scenario: Scenario) -> None:
+    team_id: Final = scenario.team()
+    manager, target = (scenario.member(team_id, role=role) for role in ("admin", "user"))
+    key: Final = scenario.key(user_id=manager)
+    path: Final = "/invitation/new"
+    old: Final = scenario.gateway.post(path, {"user_id": target}, key=key)
+    with ThreadPoolExecutor(2) as together, psycopg.connect(os.environ["DATABASE_URL"]) as lock:
+        lock.execute('SELECT 1 FROM "LiteLLM_InvitationLink" WHERE id = %s FOR UPDATE', (old["id"],))
+        grant: Final = together.submit(assign, scenario.gateway, target, "mcp-viewer")
+        eventually(lambda: waiting_on("LiteLLM_InvitationLink"), lambda count: count == 1)
+        invite: Final = together.submit(scenario.gateway.request, "POST", path, {"user_id": target}, key=key)
+        eventually(lambda: waiting_on("pg_advisory_xact_lock"), lambda count: count >= 1)
+        lock.rollback()
+        grant.result()
+        assert invite.result().status_code in (400, 403)
+    assert read_rows('SELECT id FROM "LiteLLM_InvitationLink" WHERE user_id = %s AND NOT is_accepted', (target,)) == []
+
+
 def test_an_invitation_being_claimed_while_its_user_gains_a_role_sets_no_password(scenario: Scenario) -> None:
     team_id: Final = scenario.team()
     team_admin, target = (scenario.member(team_id, role=role) for role in ("admin", "user"))
