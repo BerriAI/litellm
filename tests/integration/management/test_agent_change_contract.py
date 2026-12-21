@@ -118,7 +118,7 @@ def _while_held(
 def _sized(world: World, create: bool, size: int) -> dict[str, JsonValue]:
     def change(description: str) -> dict[str, JsonValue]:
         return (
-            {"agent_name": name, "agent_card_params": card(name, description)}
+            {"agent_name": name, "agent_card_params": card(name, description, world.fleet.peer.url + "/")}
             if create
             else {"agent_card_params": {"description": description}}
         )
@@ -502,7 +502,7 @@ def _deploy_create(world: World, case: Case) -> Seen:
     name: Final = "created-" + uuid.uuid4().hex
     change: Final[dict[str, JsonValue]] = {
         "agent_name": name,
-        "agent_card_params": card(name, "created"),
+        "agent_card_params": card(name, "created", world.fleet.peer.url + "/"),
         "litellm_params": {"cost_per_query": 0.5},
     }
     proposal: Final = world.propose("owner", change, made_from=None)
