@@ -265,6 +265,10 @@ class _ToolCallRow(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     litellm_call_id: str
+    session_id: str | None = None
+    api_key: str | None = None
+    user: str | None = None
+    team_id: str | None = None
     mcp_namespaced_tool_name: str | None = None
     proxy_server_request: _ToolCallRequest
     response: _ToolCallResult
@@ -313,10 +317,16 @@ def _linked_mcp_call(index: int, row: _ToolCallRow) -> Mapping[str, object]:
     )
 
 
+def _belongs_to(row: _ToolCallRow, turn: Mapping[str, object]) -> bool:
+    return (row.litellm_call_id, row.session_id, row.api_key, row.user, row.team_id) == tuple(
+        turn.get(key) for key in ("litellm_call_id", "session_id", "api_key", "user", "team_id")
+    )
+
+
 def _with_linked_mcp_calls(turn: Mapping[str, object], tool_rows: Sequence[_ToolCallRow]) -> Mapping[str, object]:
     if _stored_responses_api_output(_stored_response(turn)) is not None:
         return turn
-    linked: Final = tuple(row for row in tool_rows if row.litellm_call_id == turn.get("litellm_call_id"))
+    linked: Final = tuple(row for row in tool_rows if _belongs_to(row, turn))
     if not linked:
         return turn
     return {**turn, _LINKED_MCP_CALLS: tuple(_linked_mcp_call(index, row) for index, row in enumerate(linked))}
@@ -843,6 +853,26 @@ _SESSION_BEFORE_QUERY: Final = _OWNER_SCOPED_QUERY.format(
 )
 
 
+_LINKED_TOOL_ROWS_QUERY: Final = """
+    SELECT *
+    FROM "LiteLLM_SpendLogs"
+    WHERE litellm_call_id = ANY($1::text[])
+      AND call_type = 'call_mcp_tool'
+    ORDER BY "endTime" ASC;
+"""
+
+
+async def _with_linked_tool_rows(
+    read_spend_logs: _ReadSpendLogs, spend_logs: Sequence[Mapping[str, object]]
+) -> Sequence[Mapping[str, object]]:
+    call_ids: Final = [
+        call_id for spend_log in spend_logs if isinstance(call_id := spend_log.get("litellm_call_id"), str)
+    ]
+    if not call_ids:
+        return spend_logs
+    return (*spend_logs, *await read_spend_logs(_LINKED_TOOL_ROWS_QUERY, call_ids))
+
+
 async def _spend_logs_along(
     read_spend_logs: _ReadSpendLogs, request_ids: Sequence[str], path: tuple[str, ...]
 ) -> Sequence[Mapping[str, object]]:
@@ -1343,8 +1373,11 @@ class ResponsesSessionHandler:
                 continue
             path = _path_through_referenced_rows(referenced_rows, request_ids)
             spend_logs = (
-                await _with_turns_before_missed_lookups(
-                    read_spend_logs, request_ids, path, await _spend_logs_along(read_spend_logs, request_ids, path)
+                await _with_linked_tool_rows(
+                    read_spend_logs,
+                    await _with_turns_before_missed_lookups(
+                        read_spend_logs, request_ids, path, await _spend_logs_along(read_spend_logs, request_ids, path)
+                    ),
                 )
                 if path is not None
                 else await read_spend_logs(_SESSION_QUERY, request_ids)

@@ -903,6 +903,71 @@ async def test_message_history_replays_the_tool_rows_a_streamed_mcp_turn_logged_
     assert len(set(tool_call_ids)) == 2, tool_call_ids
 
 
+class _PathStoredSpendLogs:
+    """Answers the path lookup with turn rows and the linked-tool lookup with call_mcp_tool rows."""
+
+    def __init__(self, turns: tuple[dict, ...], tool_rows: tuple[dict, ...]) -> None:
+        self.turns = turns
+        self.tool_rows = tool_rows
+
+    async def query_raw(self, query: str, *args: object) -> list[dict]:
+        wanted: Final = {value for arg in args if isinstance(arg, list) for value in arg}
+        if "call_mcp_tool" in query:
+            return [row for row in self.tool_rows if row["litellm_call_id"] in wanted]
+        return [row for row in self.turns if row["request_id"] in wanted]
+
+
+@pytest.mark.asyncio
+async def test_path_replay_fetches_the_tool_rows_of_a_streamed_turn_and_only_from_its_owner():
+    """Turns stored with a path are read by request id, so their call_mcp_tool rows need their own lookup."""
+    client_response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
+        custom_llm_provider="bedrock",
+        model_id="e0f302a1412e78470ebb28cbed01fff5f88c0d331c667e9f2ba4b413c6fbd282",
+        response_id="chatcmpl-streamed-path",
+    )
+    turn: Final = {
+        "request_id": client_response_id,
+        "litellm_call_id": "turn-call-id",
+        "call_type": "aresponses",
+        "session_id": "streamed-mcp-session",
+        "user": "owner",
+        "metadata": _stored_path(),
+        "proxy_server_request": {"input": "Look up flask.", "model": "ergo", "stream": True},
+        "response": {
+            "id": client_response_id,
+            "object": "chat.completion",
+            "created": 0,
+            "model": "ergo",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
+        },
+    }
+    own_tool_row: Final = {
+        **_mcp_tool_row("turn-call-id", "pallets/flask", "Flask wiki: 11 sections"),
+        "user": "owner",
+    }
+    foreign_tool_row: Final = {
+        **_mcp_tool_row("turn-call-id", "secret/repo", "another owner's result"),
+        "user": "someone-else",
+    }
+    stored: Final = _PathStoredSpendLogs((turn,), (own_tool_row, foreign_tool_row))
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        result = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            client_response_id
+        )
+
+    replayed: Final = [
+        (message.get("role"), message.get("tool_call_id") is not None, _text_of(message.get("content")))
+        for message in result["messages"]
+    ]
+    assert replayed == [
+        ("user", False, "Look up flask."),
+        ("assistant", False, None),
+        ("tool", True, "Flask wiki: 11 sections"),
+        ("assistant", False, "done"),
+    ], "a tool row that shares the call id but not the owner must stay out of the history"
+
+
 def _text_of(content: object) -> object:
     if isinstance(content, list):
         return "".join(part.get("text", "") for part in content if isinstance(part, dict))
