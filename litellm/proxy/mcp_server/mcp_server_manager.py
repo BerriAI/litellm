@@ -3538,6 +3538,10 @@ class MCPServerManager:
     def loaded_config_toolset_names(self) -> frozenset[str]:
         return frozenset(toolset.toolset_name for toolset in self._loaded_config_mcp_toolsets.values())
 
+    @property
+    def loaded_config_toolset_ids(self) -> frozenset[str]:
+        return frozenset(self._loaded_config_mcp_toolsets)
+
     async def reconcile_config_toolsets_with_database(self, prisma_client: PrismaClient) -> None:
         from litellm.proxy.mcp_server.toolset_db import list_mcp_toolsets
 

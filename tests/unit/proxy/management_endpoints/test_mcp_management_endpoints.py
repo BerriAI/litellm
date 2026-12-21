@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -12415,6 +12416,46 @@ class TestConfigToolsetEndpoints:
             )
 
         assert (created.value.status_code, renamed.value.status_code) == (409, 409)
+        create.assert_not_awaited()
+        update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "config_id",
+        ["cfg-id", hashlib.sha256(b"unpinned").hexdigest()[:32]],
+        ids=["pinned", "derived"],
+    )
+    async def test_database_toolsets_cannot_take_a_config_id_as_their_name(
+        self, monkeypatch: pytest.MonkeyPatch, config_manager: MCPServerManager, config_id: str
+    ):
+        config_manager.load_toolsets_from_config(
+            {
+                "triage": {"toolset_id": "cfg-id", "tools": {"docs": ["search"]}},
+                "unpinned": {"tools": {"docs": ["search"]}},
+            }
+        )
+        create: Final = AsyncMock()
+        update: Final = AsyncMock()
+        monkeypatch.setattr(mgmt_endpoints, "create_mcp_toolset", create)
+        monkeypatch.setattr(mgmt_endpoints, "update_mcp_toolset", update)
+        monkeypatch.setattr(mgmt_endpoints, "get_mcp_toolset", AsyncMock(return_value=self.DATABASE_TOOLSET))
+
+        with pytest.raises(HTTPException) as created:
+            await mgmt_endpoints.add_mcp_toolset(
+                payload=NewMCPToolsetRequest(toolset_name=config_id),
+                user_api_key_dict=self._admin(),
+                litellm_changed_by=None,
+            )
+        with pytest.raises(HTTPException) as renamed:
+            await mgmt_endpoints.edit_mcp_toolset(
+                payload=UpdateMCPToolsetRequest(toolset_id="db-id", toolset_name=config_id),
+                user_api_key_dict=self._admin(),
+                litellm_changed_by=None,
+            )
+
+        assert config_id in config_manager.config_mcp_toolsets
+        assert (created.value.status_code, renamed.value.status_code) == (409, 409)
+        assert "toolset_id" in str(created.value.detail) and "toolset_id" in str(renamed.value.detail)
         create.assert_not_awaited()
         update.assert_not_awaited()
 

@@ -3749,14 +3749,18 @@ if MCP_AVAILABLE:
             if toolset_ids is None or toolset.toolset_id in toolset_ids
         )
 
-    def _config_toolset_name_taken(toolset_name: str | None) -> bool:
-        return toolset_name in global_mcp_server_manager.loaded_config_toolset_names
-
-    def _config_toolset_name_conflict(toolset_name: str | None) -> HTTPException:
-        return HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={"error": f"A toolset named '{toolset_name}' is defined in config.yaml."},
-        )
+    def _config_toolset_name_conflict(toolset_name: str | None) -> HTTPException | None:
+        if toolset_name in global_mcp_server_manager.loaded_config_toolset_names:
+            return HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"error": f"A toolset named '{toolset_name}' is defined in config.yaml."},
+            )
+        if toolset_name in global_mcp_server_manager.loaded_config_toolset_ids:
+            return HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"error": f"'{toolset_name}' is the toolset_id of a toolset defined in config.yaml."},
+            )
+        return None
 
     def _config_toolset_write_refused(toolset_id: str) -> HTTPException:
         return HTTPException(
@@ -3782,8 +3786,8 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Only proxy admins can create MCP toolsets."},
             )
-        if _config_toolset_name_taken(payload.toolset_name):
-            raise _config_toolset_name_conflict(payload.toolset_name)
+        if (name_conflict := _config_toolset_name_conflict(payload.toolset_name)) is not None:
+            raise name_conflict
         touched_by: Final = (
             get_audit_log_changed_by(
                 litellm_changed_by=litellm_changed_by,
@@ -3876,10 +3880,10 @@ if MCP_AVAILABLE:
             )
         if payload.toolset_id in global_mcp_server_manager.config_mcp_toolsets:
             raise _config_toolset_write_refused(payload.toolset_id)
-        if _config_toolset_name_taken(payload.toolset_name):
+        if (name_conflict := _config_toolset_name_conflict(payload.toolset_name)) is not None:
             current: Final = await get_mcp_toolset(prisma_client, payload.toolset_id)
             if current is not None and current.toolset_name != payload.toolset_name:
-                raise _config_toolset_name_conflict(payload.toolset_name)
+                raise name_conflict
         touched_by: Final = (
             get_audit_log_changed_by(
                 litellm_changed_by=litellm_changed_by,

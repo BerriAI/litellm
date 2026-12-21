@@ -20,7 +20,7 @@ from integration._support.client import (
 )
 from integration._support.database import scratch_database, write_rows
 from integration._support.mcp import McpCaller, McpPeer, Outcome, mcp_peer, tool_calls
-from integration._support.mcp_grants import create_toolset
+from integration._support.mcp_grants import create_toolset, delete_toolset
 from integration._support.process import OwnedProxy, graceful_stop_seconds, owned_proxy_process
 from integration._support.redis_process import OwnedRedis, owned_redis
 from integration._support.wire import wire_server
@@ -243,6 +243,29 @@ def test_config_toolsets_refuse_api_writes_and_keep_their_name(rig: Rig) -> None
         assert (created.status_code, renamed.status_code) == (409, 409), (created.text, renamed.text)
         assert before.status_code == 200 and after.json() == before.json(), (before.text, after.text)
         assert object_value(kept.json())["toolset_name"] == renamable_name, kept.text
+
+
+def test_database_toolsets_cannot_take_a_config_toolset_id_as_their_name(rig: Rig) -> None:
+    with rig.gateway.scenario() as scenario:
+        created: Final = rig.gateway.request("POST", "/v1/mcp/toolset", {"toolset_name": PINNED_ID, "tools": []})
+        if created.status_code == 201:
+            scenario.cleanups.callback(delete_toolset, rig.gateway, string_value(created.json()["toolset_id"]))
+        renamable_name: Final = "cfgts_renamable_" + uuid.uuid4().hex[:8]
+        renamable: Final = create_toolset(scenario, (), toolset_name=renamable_name)
+        renamed: Final = rig.gateway.request(
+            "PUT", "/v1/mcp/toolset", {"toolset_id": renamable, "toolset_name": PINNED_ID}
+        )
+        kept: Final = rig.gateway.request("GET", f"/v1/mcp/toolset/{renamable}")
+        holders: Final = tuple(
+            (row["toolset_id"], row["is_config"])
+            for row in _toolsets(rig.gateway, rig.gateway.key)
+            if PINNED_ID in (row["toolset_id"], row["toolset_name"])
+        )
+
+        assert (created.status_code, renamed.status_code) == (409, 409), (created.text, renamed.text)
+        assert "toolset_id" in created.text and "toolset_id" in renamed.text, (created.text, renamed.text)
+        assert object_value(kept.json())["toolset_name"] == renamable_name, kept.text
+        assert holders == ((PINNED_ID, True),), holders
 
 
 def _observed(rig: Rig, scenario: Scenario, toolset_id: str, name: str) -> tuple[object, ...]:
