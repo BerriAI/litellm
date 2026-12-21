@@ -679,11 +679,11 @@ async def test_get_async_httpx_client_follows_a_runtime_aiohttp_switch(
     async with ClientSession() as session:
         for aiohttp_off in (aiohttp_off_first, not aiohttp_off_first):
             monkeypatch.setattr(litellm, "disable_aiohttp_transport", aiohttp_off)
-            client = get_async_httpx_client(
+            client: Final = get_async_httpx_client(
                 llm_provider=LlmProviders.MISTRAL,
                 shared_session=session if aiohttp_off else None,
             )
-            uses_aiohttp = isinstance(client.client._transport, LiteLLMAiohttpTransport)
+            uses_aiohttp: Final = isinstance(client.client._transport, LiteLLMAiohttpTransport)
             assert uses_aiohttp is not aiohttp_off, "the client must use the transport that is set at lookup time"
 
 
