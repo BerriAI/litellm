@@ -8,7 +8,7 @@ import json
 import math
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import (
     ClassVar,
@@ -29,6 +29,8 @@ from typing_extensions import ReadOnly, Required
 from yaml.events import AliasEvent, ScalarEvent
 from yaml.nodes import MappingNode, Node, ScalarNode
 
+import litellm
+from litellm.litellm_core_utils.core_helpers import iter_items, require_attributes
 from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError
 from litellm.proxy.mcp_server.exceptions import (
     MCPOpenApiUpstreamError,
@@ -45,6 +47,7 @@ OPENAPI_TOOL_NAME_MAX_LEN: Final = 128
 
 _OPENAPI_TOOL_NAME_MAX_LEN: Final = OPENAPI_TOOL_NAME_MAX_LEN
 _OPENAPI_DOCUMENT: Final = TypeAdapter(dict[str, object])
+_DECODED_SPEC: Final = TypeAdapter(object)
 _MAX_YAML_INT_LENGTH: Final = 1024
 # YAML 1.2 core scalars; isolate these from PyYAML's global YAML 1.1 resolver.
 _YAML_SCALARS: Final = {
@@ -73,9 +76,18 @@ def sanitize_openapi_tool_name(raw_name: str) -> str:
 
 
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.url_utils import async_safe_get
+from litellm.litellm_core_utils.url_utils import (
+    SSRFError,
+    async_safe_get,
+    hop_headers_for_request,
+    is_configured_or_allowlisted_url,
+    pinned_sni_hop_options,
+    redirect_keeps_origin,
+    validate_url,
+)
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
+    default_cached_client_timeout,
     get_async_httpx_client,
     header_value,
     httpxSpecialProvider,
@@ -187,6 +199,13 @@ _request_upstream_url: Final[contextvars.ContextVar[str | None]] = contextvars.C
     "_request_upstream_url", default=None
 )
 
+# Set when the tool destination passed only through validate_url: each hop then connects to the
+# checked address, as async_safe_get does. Holds (checked_url, requested_url) for the hop in flight.
+_pin_tool_destination: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "_pin_tool_destination", default=False
+)
+_pinned_hop: Final[contextvars.ContextVar[tuple[str, str] | None]] = contextvars.ContextVar("_pinned_hop", default=None)
+
 
 def _sanitize_path_parameter_value(param_value: object, param_name: str) -> str:
     """Ensure path params cannot introduce directory traversal."""
@@ -225,6 +244,33 @@ def load_openapi_spec(filepath: str) -> _OpenAPISpec:
     return asyncio.run(load_openapi_spec_async(filepath))
 
 
+def _has_nonspecific_tag(event: ScalarEvent) -> bool:
+    match event:
+        case ScalarEvent(tag="!"):
+            return True
+        case _:
+            return False
+
+
+def _scalar_text(node: ScalarNode) -> str:
+    match node:
+        case ScalarNode(value=str() as text):
+            return text
+        case _:
+            raise ValueError("Invalid YAML OpenAPI spec")
+
+
+class _NodePairs(Protocol):
+    @property
+    def value(self) -> object: ...
+
+
+def _mapping_keys(node: MappingNode) -> Iterator[object]:
+    for pair in iter_items(require_attributes(node, _NodePairs, "value").value):
+        key, _ = iter_items(pair)
+        yield key
+
+
 class _OpenAPISafeLoader(yaml.SafeLoader):
     yaml_implicit_resolvers: ClassVar[Mapping[str | None, Sequence[tuple[str, re.Pattern[str]]]]] = {  # pyright: ignore[reportIncompatibleVariableOverride]  # PyYAML resolver tables are class state
         None: list(_YAML_SCALARS.items())
@@ -236,7 +282,7 @@ class _OpenAPISafeLoader(yaml.SafeLoader):
             raise ValueError("YAML aliases are not supported in OpenAPI specs")  # noqa: TRY004  # callers handle malformed documents as ValueError
         node: Final = super().compose_node(parent, index)
         # PyYAML otherwise implicitly resolves even an explicit nonspecific ! tag.
-        if isinstance(event, ScalarEvent) and event.tag == "!" and isinstance(node, ScalarNode):
+        if isinstance(event, ScalarEvent) and _has_nonspecific_tag(event) and isinstance(node, ScalarNode):
             node.tag = "tag:yaml.org,2002:str"
         return node
 
@@ -245,7 +291,7 @@ class _OpenAPISafeLoader(yaml.SafeLoader):
         if pattern is not None:
             if not isinstance(node, ScalarNode):
                 raise ValueError("Invalid YAML OpenAPI spec")
-            scalar: Final[str] = node.value
+            scalar: Final = _scalar_text(node)
             if node.tag == "tag:yaml.org,2002:int" and len(scalar) > _MAX_YAML_INT_LENGTH:
                 raise ValueError("YAML integer is too long in OpenAPI spec")
             if pattern.fullmatch(scalar) is None:
@@ -262,10 +308,10 @@ class _OpenAPISafeLoader(yaml.SafeLoader):
             node.tag == "tag:yaml.org,2002:str" and not isinstance(node, ScalarNode)
         ):
             raise ValueError("Invalid YAML OpenAPI spec")
-        if isinstance(node, MappingNode):
-            pairs: Final[Sequence[tuple[Node, Node]]] = node.value
-            if any(not isinstance(key, ScalarNode) or key.tag != "tag:yaml.org,2002:str" for key, _ in pairs):
-                raise ValueError("Invalid YAML OpenAPI spec")
+        if isinstance(node, MappingNode) and any(
+            not isinstance(key, ScalarNode) or key.tag != "tag:yaml.org,2002:str" for key in _mapping_keys(node)
+        ):
+            raise ValueError("Invalid YAML OpenAPI spec")
         return super().construct_object(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # incomplete PyYAML stubs
             node, deep
         )
@@ -281,10 +327,10 @@ def _validate_openapi_spec(value: object) -> _OpenAPISpec:
 
 def _parse_openapi_spec(content: str | bytes) -> _OpenAPISpec:
     try:
-        return _validate_openapi_spec(json.loads(content))
+        return _validate_openapi_spec(_DECODED_SPEC.validate_python(json.loads(content)))
     except json.JSONDecodeError:
         try:
-            return _validate_openapi_spec(yaml.load(content, Loader=_OpenAPISafeLoader))
+            return _validate_openapi_spec(_DECODED_SPEC.validate_python(yaml.load(content, Loader=_OpenAPISafeLoader)))
         except (yaml.YAMLError, RecursionError) as exc:
             raise ValueError("Invalid YAML OpenAPI spec") from exc
 
@@ -381,12 +427,8 @@ def _resolve_param_list(
     raw: Sequence[_OpenAPIParameter], component_params: Mapping[str, _OpenAPIParameter]
 ) -> list[_OpenAPIParameter]:
     """Resolve $refs in a parameter list, dropping any unresolvable entries."""
-    result: Final = []
-    for p in raw:
-        resolved = _resolve_ref(p, component_params)
-        if resolved is not None and resolved.get("name"):
-            result.append(resolved)
-    return result
+    candidates: Final = (_resolve_ref(p, component_params) for p in raw)
+    return [resolved for resolved in candidates if resolved is not None and resolved.get("name")]
 
 
 def resolve_operation_params(
@@ -419,26 +461,14 @@ def resolve_operation_params(
 
 def extract_parameters(operation: _OpenAPIOperation) -> tuple[Sequence[str], Sequence[str], Sequence[str]]:
     """Extract parameter names from OpenAPI operation."""
-    path_params: Final = []
-    query_params: Final = []
-    body_params: Final = []
-
     # OpenAPI 3.x and 2.x parameters
-    if "parameters" in operation:
-        for param in operation["parameters"]:
-            if "name" not in param:
-                continue
-            param_name = param["name"]
-            if param.get("in") == "path":
-                path_params.append(param_name)
-            elif param.get("in") == "query":
-                query_params.append(param_name)
-            elif param.get("in") == "body":
-                body_params.append(param_name)
+    named: Final = tuple(param for param in operation.get("parameters", ()) if "name" in param)
+    path_params: Final = [param["name"] for param in named if param.get("in") == "path"]
+    query_params: Final = [param["name"] for param in named if param.get("in") == "query"]
+    declared_body_params: Final = [param["name"] for param in named if param.get("in") == "body"]
 
     # OpenAPI 3.x requestBody
-    if "requestBody" in operation:
-        body_params.append("body")
+    body_params: Final = [*declared_body_params, "body"] if "requestBody" in operation else declared_body_params
 
     return path_params, query_params, body_params
 
@@ -446,7 +476,7 @@ def extract_parameters(operation: _OpenAPIOperation) -> tuple[Sequence[str], Seq
 def build_input_schema(operation: _OpenAPIOperation) -> dict[str, object]:
     """Build MCP input schema from OpenAPI operation."""
     properties: Final = {}
-    required: Final = []
+    required: Final[list[str]] = []
 
     # Process parameters
     if "parameters" in operation:
@@ -502,6 +532,58 @@ async def _drop_credential_across_origin(request: httpx.Request) -> None:
         await guard(request)
 
 
+async def _keep_redirects_on_starting_origin(request: httpx.Request) -> None:
+    if not getattr(litellm, "user_url_validation", True):
+        return
+    if not redirect_keeps_origin(_request_upstream_url.get() or "", str(request.url)):
+        raise SSRFError("OpenAPI tool redirects must stay on the starting origin")
+
+
+async def _validated_tool_url(url: str) -> tuple[str, str]:
+    try:
+        return await asyncio.to_thread(validate_url, url)
+    except SSRFError:
+        raise SSRFError(
+            "OpenAPI tool destination is not allowed. If it is a legitimate internal service, "
+            "add its host to `user_url_allowed_hosts` in general_settings."
+        ) from None
+
+
+async def _check_tool_destination(url: str, configured_urls: Collection[str]) -> bool:
+    """Send to an operator-configured origin or an allowed host as typed; any other destination must pass
+    validate_url, and returns True so each hop connects to the checked address."""
+    if not getattr(litellm, "user_url_validation", True):
+        return False
+    if is_configured_or_allowlisted_url(url, configured_urls):
+        return False
+    await _validated_tool_url(url)
+    return True
+
+
+async def _connect_to_checked_address(request: httpx.Request) -> None:
+    if not _pin_tool_destination.get():
+        return
+    requested_url: Final = str(request.url)
+    checked_url, host = await _validated_tool_url(requested_url)
+    if checked_url == requested_url:
+        return
+    extensions, sni_rewritten = pinned_sni_hop_options(
+        _upstream_client(), requested_url, checked_url, request.extensions
+    )
+    request.url = httpx.URL(checked_url)  # rebind-ok: update HTTPX hop
+    request.headers.update(hop_headers_for_request({}, host, close_connection=sni_rewritten))
+    if extensions is not None:
+        request.extensions = dict(extensions)  # rebind-ok: update HTTPX hop
+    _pinned_hop.set((str(request.url), requested_url))
+
+
+async def _restore_requested_url(response: httpx.Response) -> None:
+    """Resolve redirects and report errors against the requested hostname rather than the checked address."""
+    pinned: Final = _pinned_hop.get()
+    if pinned is not None and str(response.request.url) == pinned[0]:
+        response.request.url = httpx.URL(pinned[1])  # rebind-ok: update HTTPX hop
+
+
 def _upstream_client() -> AsyncHTTPHandler:
     """The HTTP client for one upstream call, guarded when a credential rides a custom slot.
 
@@ -509,16 +591,23 @@ def _upstream_client() -> AsyncHTTPHandler:
     itself, so this arm installs the same hook the MCP client uses. Both variants come from the
     shared cache, so a guarded call reuses its connection pool like any other.
     """
-    if custom_credential_slot(request_resolved_auth_headers.get()) is None:
-        return get_async_httpx_client(llm_provider=httpxSpecialProvider.MCP)
+    guards_credential: Final = custom_credential_slot(request_resolved_auth_headers.get()) is not None
+    hooks: Final = [
+        _keep_redirects_on_starting_origin,
+        *([_drop_credential_across_origin] if guards_credential else []),
+        _connect_to_checked_address,
+    ]
     return get_async_httpx_client(
         llm_provider=httpxSpecialProvider.MCP,
-        params={"event_hooks": {"request": [_drop_credential_across_origin]}},
+        params={
+            "event_hooks": {"request": hooks, "response": [_restore_requested_url]},
+            "timeout": default_cached_client_timeout(),
+        },
     )
 
 
 def _merge_openapi_tool_request_headers(
-    static_headers: dict[str, str],
+    static_headers: Mapping[str, str],
 ) -> dict[str, str]:
     """Merge static closure headers with per-request ContextVar overrides.
 
@@ -602,6 +691,7 @@ def create_tool_function(
     relays_upstream_auth: bool = False,
     auth_type: MCPAuthType = None,
     upstream_token_header: str | None = None,
+    configured_urls: Collection[str] = (),
 ):
     """Create a tool function for an OpenAPI operation.
 
@@ -692,9 +782,12 @@ def create_tool_function(
                 except (json.JSONDecodeError, TypeError):
                     json_body = {"data": body_value}
 
+        pins_checked_address: Final = await _check_tool_destination(url, configured_urls)
         client: Final = _upstream_client()
         upstream: Final = server_label or f"{original_method.upper()} {path}"
         url_token: Final = _request_upstream_url.set(url)
+        pin_token: Final = _pin_tool_destination.set(pins_checked_address)
+        hop_token: Final = _pinned_hop.set(None)
 
         try:
             if original_method == "get":
@@ -714,6 +807,8 @@ def create_tool_function(
             raise
         finally:
             _request_upstream_url.reset(url_token)
+            _pin_tool_destination.reset(pin_token)
+            _pinned_hop.reset(hop_token)
 
         _raise_for_upstream_failure(response, upstream, relays_upstream_auth)
         return parse_http_body(response.text)
@@ -724,7 +819,7 @@ def create_tool_function(
 def register_tools_from_openapi(spec: _OpenAPISpec, base_url: str) -> None:
     """Register MCP tools from OpenAPI specification."""
     paths: Final = spec.get("paths", {})
-    used_names: Final = set()
+    used_names: Final[set[str]] = set()
 
     for path, path_item in paths.items():
         for method in ("get", "post", "put", "delete", "patch"):
@@ -743,7 +838,7 @@ def register_tools_from_openapi(spec: _OpenAPISpec, base_url: str) -> None:
                 # by sanitized characters (e.g. "foo/list" and "foo.list")
                 # would both become "foo_list". Append _2, _3, … to keep
                 # every tool reachable, mirroring the Anthropic-side logic
-                # in _build_anthropic_tool_name_maps.
+                # in build_anthropic_tool_name_maps.
                 unique = tool_name
                 n = 1
                 while unique in used_names:
@@ -760,7 +855,7 @@ def register_tools_from_openapi(spec: _OpenAPISpec, base_url: str) -> None:
                 input_schema = build_input_schema(operation)
 
                 # Create tool function
-                tool_func = create_tool_function(path, method, operation, base_url)
+                tool_func = create_tool_function(path, method, operation, base_url, configured_urls=(base_url,))
                 tool_func.__name__ = tool_name
                 tool_func.__doc__ = description
 

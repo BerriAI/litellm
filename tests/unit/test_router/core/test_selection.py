@@ -24,6 +24,7 @@ from tests.unit.test_router.core.scripted_host import (
     server_error,
     timeout,
 )
+from tests.unit.test_router.core.selection_helpers import ids_of
 
 MESSAGES: Final = [{"role": "user", "content": "hello there, router"}]
 PICKS: Final = 60  # a shuffle misses a deployment in 20 picks about once in a thousand runs
@@ -215,6 +216,49 @@ async def test_a_pattern_that_does_not_match_is_an_unknown_model(make_core: Make
         await core.select("openai/gpt-4o")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pattern", "target_model", "requested", "expected_upstream"),
+    [
+        ("openai/*", "openai/*", "openai/a*b", "openai/a*b"),
+        ("team-a/*", "azure/*", "team-a/x*y", "azure/x*y"),
+        ("openai/*", "openai/*", "openai/*/*", "openai/*/*"),
+        ("p/*/s/*", "openai/*/s/*", "p/a*b/s/c", "openai/a*b/s/c"),
+        ("openai/*", "openai/*", "openai/gpt-4o\nfoo", "openai/gpt-4o"),
+        ("team-a/*", "azure/*", "team-a/gpt-4o\r\nX-Inject: 1", "azure/gpt-4o\r"),
+    ],
+)
+async def test_wildcard_substitutes_asterisks_once_and_stops_at_newline(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    pattern: str,
+    target_model: str,
+    requested: str,
+    expected_upstream: str,
+) -> None:
+    core: Final = make_core(model_list=[deployment(pattern, "wild", model=target_model)])
+    chosen: Final = await core.select(requested)
+    assert isinstance(chosen, Mapping)
+    chosen_params: Final = chosen["litellm_params"]
+    assert chosen_params["model"] == expected_upstream  # pyright: ignore[reportIndexIssue]  # Deployment params
+    healthy: Final = await core.select(requested, kind="healthy")
+    assert isinstance(healthy, list) and len(healthy) == 1
+    healthy_params: Final = healthy[0]["litellm_params"]
+    assert healthy_params["model"] == expected_upstream  # pyright: ignore[reportIndexIssue]  # Deployment params
+    for op in ("acompletion", "completion"):
+        await core.call(op, {"model": requested, "messages": MESSAGES})
+        assert host.calls[-1].model == expected_upstream
+
+
+@pytest.mark.asyncio
+async def test_wildcard_pattern_does_not_match_across_newline(make_core: MakeCore) -> None:
+    core: Final = make_core(model_list=[deployment("*-mini", "wild", model="openai/*")])
+    with pytest.raises(litellm.BadRequestError):
+        await core.select("a\nb-mini")
+    with pytest.raises(litellm.BadRequestError):
+        await core.call("acompletion", {"model": "a\nb-mini", "messages": MESSAGES})
+
+
 # --- selecting by deployment id or litellm model --------------------------------------------
 
 
@@ -234,6 +278,124 @@ async def test_completion_by_deployment_id_calls_that_deployment(
     for _ in range(5):
         await core.acompletion(model=deployment_id, messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
     assert host.deployments_called("acompletion") == [deployment_id] * 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entry", "team_id", "expected_upstream"),
+    [
+        (deployment("openai/*", "openai/myid", model="openai/az-*"), None, "openai/az-myid"),
+        (deployment("openai/*", "gpt-4o-mini", model="openai/*"), None, "openai/gpt-4o-mini"),
+        (
+            deployment(
+                "model_name_T_1",
+                "team-a/x*y",
+                model="azure/*",
+                model_info={"team_id": "T", "team_public_model_name": "team-a/*"},
+            ),
+            "T",
+            "azure/x*y",
+        ),
+        (
+            deployment(
+                "gpt-*",
+                "gpt-4o-mini",
+                model="azure/*",
+                model_info={"team_id": "T", "team_public_model_name": "openai/*"},
+            ),
+            "T",
+            "azure/gpt-4o-mini",
+        ),
+    ],
+)
+async def test_a_wildcard_deployment_named_by_its_id_is_filled_from_its_own_pattern(
+    make_core: MakeCore, host: ScriptedHost, entry: dict[str, object], team_id: str | None, expected_upstream: str
+) -> None:
+    core: Final = make_core(model_list=[entry])
+    requested: Final = str(entry["model_info"]["id"])  # pyright: ignore[reportIndexIssue]  # a model_list entry
+    metadata: Final = {"user_api_key_team_id": team_id}
+    chosen: Final = await core.select(requested, {"metadata": metadata})
+    assert isinstance(chosen, Mapping)
+    assert chosen["litellm_params"]["model"] == expected_upstream  # pyright: ignore[reportIndexIssue]  # Deployment params
+    for op in ("acompletion", "completion"):
+        await core.call(op, {"model": requested, "messages": MESSAGES, "metadata": metadata})
+        assert host.calls[-1].model == expected_upstream
+
+
+OWN_CACHE_FLAGS: Final = {"supports_prompt_caching": False, "supports_openai_prompt_cache_breakpoint": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "aliases", "expected_upstream", "expected_flags"),
+    [
+        ("openai/luna", {}, "openai/luna", OWN_CACHE_FLAGS),
+        ("gpt-4o-mini", {}, "openai/gpt-4o-mini", OWN_CACHE_FLAGS),
+        ("gpt-4o", {"gpt-4o": "openai/*"}, "openai/gpt-4o", OWN_CACHE_FLAGS),
+        ("nano", {"nano": "openai/gpt-4o"}, "openai/gpt-4o", dict.fromkeys(OWN_CACHE_FLAGS)),
+    ],
+    ids=["by-id-as-spelled", "by-id-under-its-provider", "by-an-alias-to-its-group", "by-an-alias-to-a-name"],
+)
+async def test_a_wildcard_served_under_another_name_is_filled_and_keeps_its_own_cache_flags(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    requested: str,
+    aliases: dict[str, str],
+    expected_upstream: str,
+    expected_flags: Mapping[str, object],
+) -> None:
+    core: Final = make_core(
+        model_list=[
+            deployment("openai/*", "openai/luna", model="openai/*", model_info=dict(OWN_CACHE_FLAGS)),
+            deployment("openai/*", "gpt-4o-mini", model="openai/*", model_info=dict(OWN_CACHE_FLAGS)),
+        ],
+        model_group_alias=aliases,
+        num_retries=0,
+    )
+    await core.call("acompletion", {"model": requested, "messages": MESSAGES})
+    call: Final = host.calls[-1]
+    model_info: Final = call.kwargs["model_info"]
+    assert call.model == expected_upstream
+    assert isinstance(model_info, Mapping)
+    assert {flag: model_info.get(flag) for flag in OWN_CACHE_FLAGS} == expected_flags  # pyright: ignore[reportUnknownMemberType]  # the call's model_info
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "aliases", "group_name", "team_id", "expected_upstream"),
+    [
+        ("gpt-4o", {}, "gpt-4o", None, "openai/gpt-4o"),
+        ("gpt-4o", {"gpt-4o": "rg"}, "rg", None, "openai/gpt-4o"),
+        ("team-a/fast-alias", {"team-a/fast-alias": "team-a/*"}, "rg", "T", "azure/fast-alias"),
+    ],
+    ids=["a-routing-group", "an-alias-to-a-routing-group", "an-alias-to-a-team-wildcard"],
+)
+async def test_a_wildcard_reached_through_a_group_is_filled_from_the_requested_name(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    requested: str,
+    aliases: dict[str, str],
+    group_name: str,
+    team_id: str | None,
+    expected_upstream: str,
+) -> None:
+    core: Final = make_core(
+        model_list=[
+            deployment("openai/*", "w", model="openai/*"),
+            deployment(
+                "model_name_T_1",
+                "tw",
+                model="azure/*",
+                model_info={"team_id": "T", "team_public_model_name": "team-a/*"},
+            ),
+        ],
+        routing_groups=[{"group_name": group_name, "models": ["openai/*"], "routing_strategy": "simple-shuffle"}],
+        model_group_alias=aliases,
+        num_retries=0,
+    )
+    metadata: Final = {"user_api_key_team_id": team_id}
+    await core.call("acompletion", {"model": requested, "messages": MESSAGES, "metadata": metadata})
+    assert host.calls[-1].model == expected_upstream
 
 
 @pytest.mark.asyncio
@@ -659,3 +821,177 @@ async def test_a_registered_strategy_picks_every_deployment_an_endpoint_call_rea
     # The strategy picks from the whole group: no other core narrowed the pick before it.
     assert len(seen) == PICKS
     assert not any("_retry_skipped_deployment_ids" in request for request in seen)
+
+
+COLLISION_CHECK_ENV: Final = "LITELLM_ENABLE_CROSS_MODEL_GROUP_COLLISION_CHECK"
+SHARED_LITELLM_MODEL_LIST: Final = [
+    deployment("chain-a", "a", model="openai/shared"),
+    deployment("chain-b", "b", model="openai/shared"),
+    deployment("solo", "s1", model="openai/solo"),
+    deployment("solo", "s2", model="openai/solo"),
+    deployment("backup", "backup", model="openai/backup"),
+]
+
+
+def _collision_core(
+    make_core: MakeCore,
+    monkeypatch: pytest.MonkeyPatch,
+    env: str | None,
+    flag: bool | None,
+    **arguments: object,  # kwargs-ok: further router constructor arguments
+) -> RouterCore:
+    if env is None:
+        monkeypatch.delenv(COLLISION_CHECK_ENV, raising=False)
+    else:
+        monkeypatch.setenv(COLLISION_CHECK_ENV, env)
+    flag_argument: Final = {} if flag is None else {"enable_cross_model_group_collision_check": flag}
+    return make_core(
+        model_list=SHARED_LITELLM_MODEL_LIST, model_group_alias={"alias-a": "chain-a"}, **flag_argument, **arguments
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("specific_deployment", [False, True])
+@pytest.mark.parametrize(
+    ("env", "flag"),
+    [(None, None), (None, False), ("false", None), ("not-a-flag", None), ("true", False)],
+)
+async def test_a_litellm_model_shared_across_groups_spans_them_while_the_check_is_off(
+    make_core: MakeCore,
+    monkeypatch: pytest.MonkeyPatch,
+    env: str | None,
+    flag: bool | None,
+    specific_deployment: bool,
+) -> None:
+    core: Final = _collision_core(make_core, monkeypatch, env, flag)
+    healthy: Final = await core.select("openai/shared", kind="healthy", specific_deployment=specific_deployment)  # pyright: ignore[reportCallIssue]  # PythonCore's select takes keyword options
+    assert ids_of(healthy) == ["a", "b"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("specific_deployment", [False, True])
+@pytest.mark.parametrize(("env", "flag"), [(None, True), ("true", None), ("TRUE", None), ("false", True)])
+async def test_a_litellm_model_shared_across_groups_is_refused_while_the_check_is_on(
+    make_core: MakeCore,
+    monkeypatch: pytest.MonkeyPatch,
+    env: str | None,
+    flag: bool | None,
+    specific_deployment: bool,
+) -> None:
+    core: Final = _collision_core(make_core, monkeypatch, env, flag)
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await core.select("openai/shared", specific_deployment=specific_deployment)  # pyright: ignore[reportCallIssue]  # PythonCore's select takes keyword options
+    assert raised.value.status_code == 400
+    assert raised.value.model == "openai/shared"
+    assert "multiple model groups" in str(raised.value)
+    assert "chain-" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "specific_deployment", "expected"),
+    [
+        ("openai/solo", False, ["s1", "s2"]),
+        ("openai/solo", True, ["s1", "s2"]),
+        ("chain-a", False, ["a"]),
+        ("b", False, ["b"]),
+        ("alias-a", False, ["a"]),
+    ],
+)
+async def test_the_collision_check_keeps_unambiguous_requests(
+    make_core: MakeCore,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    specific_deployment: bool,
+    expected: list[str],
+) -> None:
+    core: Final = _collision_core(make_core, monkeypatch, None, True)
+    healthy: Final = await core.select(name, kind="healthy", specific_deployment=specific_deployment)  # pyright: ignore[reportCallIssue]  # PythonCore's select takes keyword options
+    assert ids_of(healthy) == expected
+
+
+@pytest.mark.asyncio
+async def test_the_collision_check_leaves_an_unknown_model_unknown(
+    make_core: MakeCore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core: Final = _collision_core(make_core, monkeypatch, None, True)
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await core.select("openai/none")
+    assert "There are no healthy deployments for this model" in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_a_completion_naming_a_shared_litellm_model_reaches_no_deployment_while_the_check_is_on(
+    make_core: MakeCore, monkeypatch: pytest.MonkeyPatch, host: ScriptedHost
+) -> None:
+    core: Final = _collision_core(make_core, monkeypatch, None, True)
+    with pytest.raises(litellm.BadRequestError):
+        await core.acompletion(model="openai/shared", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert host.calls == []
+    await core.acompletion(model="chain-a", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert host.deployments_called("acompletion") == ["a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["acompletion", "completion"])
+@pytest.mark.parametrize(
+    ("fallback_arguments", "expected"),
+    [
+        ({"fallbacks": [{"openai/shared": ["backup"]}]}, "backup"),
+        ({"default_fallbacks": ["backup"]}, "backup"),
+    ],
+)
+async def test_a_refused_shared_litellm_model_reaches_only_its_configured_fallback(
+    make_core: MakeCore,
+    monkeypatch: pytest.MonkeyPatch,
+    host: ScriptedHost,
+    op: str,
+    fallback_arguments: dict[str, object],
+    expected: str,
+) -> None:
+    core: Final = _collision_core(make_core, monkeypatch, None, True, **fallback_arguments)
+    await core.call(op, {"model": "openai/shared", "messages": MESSAGES})
+    assert host.deployments_called(op) == [expected]
+
+
+def _serving_only(
+    endpoint: str,
+) -> dict[str, object]:  # mutable-ok: deployment() reads model_info only when it is a dict
+    return {"enforce_supported_endpoints": True, "supported_endpoints": [endpoint]}
+
+
+def _chat_and_embedding_core(make_core: MakeCore, monkeypatch: pytest.MonkeyPatch, flag: bool) -> RouterCore:
+    monkeypatch.delenv(COLLISION_CHECK_ENV, raising=False)
+    return make_core(
+        model_list=[
+            deployment("chat-g", "c-1", model="openai/shared", model_info=_serving_only("/v1/chat/completions")),
+            deployment("emb-g", "e-1", model="openai/shared", model_info=_serving_only("/v1/embeddings")),
+        ],
+        num_retries=2,
+        retry_after=0,
+        disable_cooldowns=True,
+        enable_cross_model_group_collision_check=flag,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", [False, True])
+async def test_a_litellm_model_one_endpoint_serves_retries_a_transient_failure(
+    make_core: MakeCore, monkeypatch: pytest.MonkeyPatch, host: ScriptedHost, flag: bool
+) -> None:
+    core: Final = _chat_and_embedding_core(make_core, monkeypatch, flag)
+    host.answer("openai/shared", server_error(), None)
+    await core.acompletion(model="openai/shared", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert host.deployments_called("acompletion") == ["c-1", "c-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", [False, True])
+async def test_a_litellm_model_one_endpoint_serves_spends_every_retry(
+    make_core: MakeCore, monkeypatch: pytest.MonkeyPatch, host: ScriptedHost, flag: bool
+) -> None:
+    core: Final = _chat_and_embedding_core(make_core, monkeypatch, flag)
+    host.answer("openai/shared", server_error())
+    with pytest.raises(litellm.InternalServerError):
+        await core.acompletion(model="openai/shared", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert host.deployments_called("acompletion") == ["c-1", "c-1", "c-1"]

@@ -10,18 +10,21 @@ import json
 import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping
-from pathlib import Path
+from datetime import datetime, timezone
 from importlib import import_module
+from pathlib import Path
 from typing import Final, cast
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 import respx
+from openai.types.responses import ResponseFunctionToolCall
 from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.openai import ResponsesAPIResponse
 from tests.unit.llms.bedrock.slow_upstream import (
@@ -255,9 +258,7 @@ async def test_aresponses_forwards_non_enum_reasoning_effort(
 
 
 @pytest.mark.asyncio
-async def test_aresponses_forwards_moderation(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
-) -> None:
+async def test_aresponses_forwards_moderation(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "fake-api-key")
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
@@ -276,9 +277,7 @@ async def test_aresponses_forwards_moderation(
 
 
 @pytest.mark.asyncio
-async def test_aresponses_omits_null_moderation(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
-) -> None:
+async def test_aresponses_omits_null_moderation(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "fake-api-key")
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
@@ -461,6 +460,105 @@ async def test_aresponses_sends_a_declared_level_the_model_map_disables(
 
     assert upstream.call_count == 1
     assert json.loads(upstream.calls[0].request.read())["reasoning"] == {"effort": level}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment, base_model, reasoning, fields_reaching_azure",
+    [
+        ("responses-deployment", "azure/gpt-5.6-terra", {"effort": "low"}, {"reasoning": {"effort": "low"}}),
+        (
+            "responses-deployment",
+            "azure/gpt-5.6-terra",
+            {"effort": "none"},
+            {"reasoning": {"effort": "none"}, "temperature": 0.5, "top_p": 0.9},
+        ),
+        ("responses-deployment", "azure/gpt-5.6-terra", {"effort": "minimal"}, {}),
+        ("responses-deployment", "gpt-5.6-terra", {"effort": "low"}, {"reasoning": {"effort": "low"}}),
+        (
+            "responses-deployment",
+            "custom-pricing-key",
+            {"effort": "low"},
+            {"reasoning": {"effort": "low"}, "temperature": 0.5, "top_p": 0.9},
+        ),
+        ("responses-deployment", "azure/eu/gpt-5.2", None, {"temperature": 0.5, "top_p": 0.9}),
+        (
+            "responses-deployment",
+            "azure/us/gpt-5.4-mini",
+            {"effort": "none"},
+            {"reasoning": {"effort": "none"}, "temperature": 0.5, "top_p": 0.9},
+        ),
+        ("responses-deployment", "azure/eu/gpt-5.4-mini", {"effort": "low"}, {"reasoning": {"effort": "low"}}),
+        (
+            "responses-deployment",
+            "custom-pricing/gpt-5.6-terra",
+            {"effort": "low"},
+            {"reasoning": {"effort": "low"}, "temperature": 0.5, "top_p": 0.9},
+        ),
+        ("responses-deployment", "azure/o3", None, {"temperature": 0.5, "top_p": 0.9}),
+        (
+            "gpt-5.6-terra",
+            "azure/gpt-5",
+            {"effort": "none"},
+            {"reasoning": {"effort": "none"}, "temperature": 0.5, "top_p": 0.9},
+        ),
+        ("gpt-5-traffic-split", "azure/gpt-4.1", None, {}),
+    ],
+    ids=[
+        "alias-of-gpt-5-reasoning",
+        "alias-of-gpt-5-not-reasoning",
+        "alias-of-gpt-5-with-an-effort-it-lacks",
+        "alias-with-unprefixed-base-model",
+        "alias-with-uncatalogued-base-model",
+        "alias-of-regional-gpt-5-not-reasoning-by-default",
+        "alias-of-regional-gpt-5-not-reasoning",
+        "alias-of-regional-gpt-5-reasoning",
+        "alias-with-uncatalogued-base-model-ending-in-a-model-name",
+        "alias-of-o-series-keeps-the-name-rules",
+        "gpt-5-name-keeps-its-own-effort-levels",
+        "gpt-5-name-keeps-its-own-sampling-rules",
+    ],
+)
+@pytest.mark.parametrize("base_model_from", ["model_info", "base_model"])
+async def test_azure_responses_sampling_check_reads_the_deployment_base_model(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment: str,
+    base_model: str,
+    reasoning: dict[str, str] | None,
+    fields_reaching_azure: dict[str, object],
+    base_model_from: str,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "drop_params", False)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    api_base: Final = "https://sampling.openai.azure.com"
+    upstream: Final = respx_mock.post(url__regex=rf"{api_base}/.*responses.*").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_azure_sampling", deployment))
+    )
+    await litellm.aresponses(
+        model=f"azure/{deployment}",
+        api_base=api_base,
+        api_version="2025-04-01-preview",
+        api_key="fake-api-key",
+        input="hi",
+        drop_params=True,
+        temperature=0.5,
+        top_p=0.9,
+        **({} if reasoning is None else {"reasoning": reasoning}),
+        **(
+            {"model_info": {"base_model": base_model}}
+            if base_model_from == "model_info"
+            else {"base_model": base_model}
+        ),
+    )
+
+    assert json.loads(upstream.calls[0].request.read()) == {
+        "model": deployment,
+        "input": "hi",
+        **fields_reaching_azure,
+    }
 
 
 @pytest.mark.asyncio
@@ -740,11 +838,48 @@ async def test_aresponses_websocket_keeps_routing_hints_out_of_the_relay_kwargs(
             litellm_logging_obj=MagicMock(),
             input=[{"type": "message", "role": "user", "content": "hi"}],
             previous_response_id="resp_prev",
+            generate=False,
         )
 
         mock_ws.assert_awaited_once()
         assert "input" not in mock_ws.call_args.kwargs
         assert "previous_response_id" not in mock_ws.call_args.kwargs
+        assert "generate" not in mock_ws.call_args.kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "provider"),
+    (("openai/provider-label-model", "openai"), ("azure/provider-label-model", "azure")),
+    ids=("openai", "azure"),
+)
+async def test_aresponses_websocket_logs_the_provider_inferred_from_the_model(model: str, provider: str) -> None:
+    from unittest.mock import MagicMock
+
+    from litellm.responses.main import (
+        _aresponses_websocket,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # the private entry is what the proxy calls
+        base_llm_http_handler,
+    )
+
+    logging_obj: Final = LiteLLMLogging(
+        model=model,
+        messages=[],
+        stream=True,
+        call_type="_aresponses_websocket",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="websocket-provider-label",
+        function_id="websocket-provider-label",
+    )
+
+    with patch.object(base_llm_http_handler, "async_responses_websocket", new_callable=AsyncMock):
+        await _aresponses_websocket(
+            model=model,
+            websocket=MagicMock(),
+            api_key="sk-test",
+            litellm_logging_obj=logging_obj,
+        )
+
+    assert logging_obj.model_call_details["litellm_params"]["custom_llm_provider"] == provider
 
 
 _STRIPPED_WS_INPUT = [{"role": "user", "content": "hi"}]
@@ -900,6 +1035,38 @@ async def test_aresponses_injection_point_sends_nothing_extra_below_gpt_5_6():
         assert body["input"] == _INJECTION_POINT_INPUT
         assert "prompt_cache_options" not in body
         assert "cache_control" not in json.dumps(body)
+
+
+@pytest.mark.asyncio
+async def test_aresponses_ignores_a_client_sent_base_model_stamp_on_an_injection_point(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    api_base: Final = "https://example.databricks.test/serving-endpoints"
+    upstream: Final = respx_mock.post(f"{api_base}/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_forged", "databricks-gpt-oss-20b"))
+    )
+
+    for point in (_SYSTEM_POINT, {**_SYSTEM_POINT, "_litellm_base_model": "databricks/databricks-claude-sonnet-4-5"}):
+        await litellm.aresponses(
+            model="databricks/databricks-gpt-oss-20b",
+            api_base=api_base,
+            api_key="fake-databricks-api-key",
+            input=[
+                {"role": "system", "content": [{"type": "input_text", "text": "You are terse."}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Hello", "prompt_cache_breakpoint": {"mode": "explicit"}}
+                    ],
+                },
+            ],
+            cache_control_injection_points=[point],
+        )
+
+    plain_request, stamped_request = (json.loads(call.request.read())["input"] for call in upstream.calls)
+    assert stamped_request == plain_request
 
 
 @pytest.fixture
@@ -1285,6 +1452,193 @@ async def test_aresponses_sends_a_claude_compaction_item_to_openai_as_its_summar
     assert json.loads(upstream.calls[0].request.read())["input"] == sent_input
 
 
+_THOUGHT_SIGNATURE: Final = "CsEBAXLI2nwGemini0signature+b64/" * 12
+_SIGNED_CALL_ID: Final = f"call_7__thought__{_THOUGHT_SIGNATURE}"
+_WEATHER_QUESTION: Final = {"role": "user", "content": "What is the weather in Tokyo?"}
+_GEMINI_CALL_FIELDS: Final = {
+    "type": "function_call",
+    "name": "get_weather",
+    "arguments": '{"city": "Tokyo"}',
+    "status": "completed",
+}
+
+
+def _gemini_call(call_id: str, provider_fields: Mapping[str, str] | None) -> Mapping[str, object]:
+    return {
+        **_GEMINI_CALL_FIELDS,
+        "id": f"fc_{call_id}",
+        "call_id": call_id,
+        **({} if provider_fields is None else {"provider_specific_fields": dict(provider_fields)}),
+    }
+
+
+def _weather_result(call_id: str) -> Mapping[str, str]:
+    return {"type": "function_call_output", "call_id": call_id, "output": '{"temp_c": 18}'}
+
+
+_UNSIGNED_REPLAY: Final = [
+    _WEATHER_QUESTION,
+    {**_GEMINI_CALL_FIELDS, "id": "fc_call_7", "call_id": "call_7"},
+    _weather_result("call_7"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call", "upstream_url"),
+    [
+        pytest.param(litellm.aresponses, "https://api.openai.com/v1/responses", id="create"),
+        pytest.param(litellm.acompact_responses, "https://api.openai.com/v1/responses/compact", id="compact"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("gemini_call", "result_call_id"),
+    [
+        pytest.param(
+            _gemini_call(_SIGNED_CALL_ID, {"thought_signature": _THOUGHT_SIGNATURE}),
+            _SIGNED_CALL_ID,
+            id="gemini-output-item",
+        ),
+        pytest.param(_gemini_call(_SIGNED_CALL_ID, None), _SIGNED_CALL_ID, id="client-dropped-provider-fields"),
+        pytest.param(
+            _gemini_call("call_7", {"thought_signature": _THOUGHT_SIGNATURE}),
+            "call_7",
+            id="signature-kept-out-of-tool-call-id",
+        ),
+        pytest.param(
+            ResponseFunctionToolCall.model_validate(
+                _gemini_call(_SIGNED_CALL_ID, {"thought_signature": _THOUGHT_SIGNATURE})
+            ),
+            _SIGNED_CALL_ID,
+            id="sdk-output-item",
+        ),
+    ],
+)
+async def test_aresponses_sends_a_gemini_function_call_to_openai_without_its_thought_signature(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    call: Callable[..., Awaitable[object]],
+    upstream_url: str,
+    gemini_call: object,
+    result_call_id: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post(upstream_url).mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_replayed", "gpt-6.2-sol"))
+    )
+    replay: Final = [_WEATHER_QUESTION, gemini_call, _weather_result(result_call_id)]
+    replay_before_call: Final = copy.deepcopy(replay)
+
+    await call(model="openai/gpt-6.2-sol", api_key="fake-api-key", input=replay)
+
+    assert json.loads(upstream.calls[0].request.read())["input"] == _UNSIGNED_REPLAY
+    assert replay == replay_before_call
+
+
+@pytest.mark.asyncio
+async def test_aresponses_sends_a_gemini_function_call_in_an_input_tuple_to_openai_without_its_thought_signature(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_replayed", "gpt-6.2-sol"))
+    )
+
+    await litellm.aresponses(
+        model="openai/gpt-6.2-sol",
+        api_key="fake-api-key",
+        input=(
+            _WEATHER_QUESTION,
+            _gemini_call(_SIGNED_CALL_ID, {"thought_signature": _THOUGHT_SIGNATURE}),
+            _weather_result(_SIGNED_CALL_ID),
+        ),
+    )
+
+    assert json.loads(upstream.calls[0].request.read())["input"] == _UNSIGNED_REPLAY
+
+
+@pytest.mark.asyncio
+async def test_aresponses_drops_every_provider_field_of_a_gemini_function_call_sent_to_openai(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_replayed", "gpt-6.2-sol"))
+    )
+    gemini_call: Final = _gemini_call(_SIGNED_CALL_ID, {"thought_signature": _THOUGHT_SIGNATURE, "region": "eu"})
+
+    await litellm.aresponses(
+        model="openai/gpt-6.2-sol",
+        api_key="fake-api-key",
+        input=[_WEATHER_QUESTION, gemini_call, _weather_result(_SIGNED_CALL_ID)],
+    )
+
+    assert json.loads(upstream.calls[0].request.read())["input"][1] == _UNSIGNED_REPLAY[1]
+
+
+@pytest.mark.asyncio
+async def test_aresponses_leaves_a_malformed_item_for_openai_to_reject_while_unsigning_the_rest(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(
+            400, json={"error": {"message": "Invalid 'input[1]'", "type": "invalid_request_error", "code": None}}
+        )
+    )
+
+    with pytest.raises(litellm.BadRequestError, match="Invalid 'input\\[1\\]'"):
+        await litellm.aresponses(
+            model="openai/gpt-6.2-sol",
+            api_key="fake-api-key",
+            input=[_WEATHER_QUESTION, "stray text", _weather_result(_SIGNED_CALL_ID)],
+        )
+
+    assert json.loads(upstream.calls[0].request.read())["input"] == [
+        _WEATHER_QUESTION,
+        "stray text",
+        _weather_result("call_7"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("litellm_proxy/gemini-3.8-flash", id="gemini-name"),
+        pytest.param("litellm_proxy/team-fast-model", id="alias-without-gemini-in-its-name"),
+    ],
+)
+async def test_aresponses_replays_the_thought_signature_to_a_litellm_proxy_target(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://gateway.example.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_gemini", "gemini-3.8-flash"))
+    )
+    replay: Final = [
+        _WEATHER_QUESTION,
+        _gemini_call(_SIGNED_CALL_ID, {"thought_signature": _THOUGHT_SIGNATURE}),
+        _weather_result(_SIGNED_CALL_ID),
+    ]
+
+    await litellm.aresponses(
+        model=model,
+        api_base="https://gateway.example.com/v1",
+        api_key="fake-api-key",
+        input=replay,
+    )
+
+    sent_input: Final = json.loads(upstream.calls[0].request.read())["input"]
+    assert [item.get("call_id") for item in sent_input] == [None, _SIGNED_CALL_ID, _SIGNED_CALL_ID]
+    assert sent_input[1]["provider_specific_fields"] == {"thought_signature": _THOUGHT_SIGNATURE}
+
+
 def test_non_streamed_response_ignores_a_stream_timeout_it_never_uses() -> None:
     answer: Final = json.dumps(_minimal_responses_api_payload("resp_unstreamed", "gpt-5.6")).encode()
     client: Final = HTTPHandler(
@@ -1543,3 +1897,183 @@ async def test_router_responses_deployment_pricing_keeps_inherited_cache_rates(
         uncached_input * rates["input_cost_per_token"] + response.usage.output_tokens * rates["output_cost_per_token"]
     )
     assert floor < _response_cost(response) < full_price
+
+
+@pytest.mark.asyncio
+async def test_router_responses_call_bills_the_rates_its_request_sent_over_the_deployments(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    model_cost: Final[dict[str, object]] = getattr(litellm, "model_cost")
+    monkeypatch.setattr(litellm, "model_cost", dict(model_cost))
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "nano",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-nano",
+                    "api_key": "fake-api-key",
+                    "input_cost_per_token": 1e-5,
+                    "output_cost_per_token": 2e-5,
+                },
+                "model_info": {"id": "nano-request-rates"},
+            }
+        ]
+    )
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_request_rates", "gpt-5.4-nano"))
+    )
+    request_rates: Final = {"input_cost_per_token": 3e-5, "output_cost_per_token": 4e-5}
+
+    response: Final = await router.aresponses(model="nano", input="hi", **request_rates)
+
+    assert isinstance(response, ResponsesAPIResponse)
+    assert response.usage is not None
+    assert math.isclose(
+        _response_cost(response),
+        response.usage.input_tokens * request_rates["input_cost_per_token"]
+        + response.usage.output_tokens * request_rates["output_cost_per_token"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_router_responses_call_with_client_credentials_and_no_rates_bills_the_providers_total(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openrouter-mini",
+                "litellm_params": {
+                    "model": "openrouter/openai/gpt-4o-mini",
+                    "api_key": "fake-api-key",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                    "configurable_clientside_auth_params": ["api_base"],
+                },
+                "model_info": {"id": "openrouter-client-credentials"},
+            }
+        ]
+    )
+    provider_total: Final = 0.00000315
+    payload: Final = _minimal_responses_api_payload("resp_client_credentials", "openai/gpt-4o-mini")
+    respx_mock.post("https://client-gateway.example/api/v1/responses").mock(
+        return_value=httpx.Response(200, json={**payload, "usage": {**payload["usage"], "cost": provider_total}})
+    )
+
+    response: Final = await router.aresponses(
+        model="openrouter-mini", input="hi", api_base="https://client-gateway.example/api/v1"
+    )
+
+    assert math.isclose(_response_cost(response), provider_total)
+
+
+@pytest.mark.parametrize(
+    "deployment_rates",
+    [
+        pytest.param({}, id="unpriced_deployment"),
+        pytest.param({"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}, id="priced_deployment"),
+    ],
+)
+@pytest.mark.parametrize(
+    "not_a_rate",
+    [
+        pytest.param({"output_vector_size": 3}, id="output_vector_size"),
+        pytest.param({"regional_endpoint_uplift_multiplier": 1.1}, id="regional_endpoint_uplift"),
+        pytest.param({"regional_processing_uplift_multiplier_eu": 1.1}, id="regional_processing_uplift_eu"),
+        pytest.param({"regional_processing_uplift_multiplier_us": 1.1}, id="regional_processing_uplift_us"),
+        pytest.param({"fedramp_uplift_multiplier": 1.1}, id="fedramp_uplift"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_router_responses_call_sending_no_rate_bills_the_providers_total(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment_rates: dict[str, float],
+    not_a_rate: dict[str, float],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openrouter-llama",
+                "litellm_params": {
+                    "model": "openrouter/meta-llama/llama-3.1-8b-instruct",
+                    "api_key": "fake-api-key",
+                    **deployment_rates,
+                },
+                "model_info": {"id": "openrouter-no-rate-sent"},
+            }
+        ]
+    )
+    provider_total: Final = 0.0000027
+    payload: Final = _minimal_responses_api_payload("resp_no_rate_sent", "meta-llama/llama-3.1-8b-instruct")
+    respx_mock.post("https://openrouter.ai/api/v1/responses").mock(
+        return_value=httpx.Response(200, json={**payload, "usage": {**payload["usage"], "cost": provider_total}})
+    )
+
+    response: Final = await router.aresponses(model="openrouter-llama", input="hi", **not_a_rate)
+
+    assert math.isclose(_response_cost(response), provider_total)
+
+
+def test_responses_with_a_call_id_that_is_not_a_string_still_sends_the_request(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_wrong_typed_call_id", "gpt-4o"))
+    )
+
+    response: Final = litellm.responses(model="openai/gpt-4o", input="hi", api_key="sk-test", litellm_call_id=123)
+
+    assert isinstance(response, ResponsesAPIResponse)
+    assert json.loads(route.calls.last.request.content) == {"model": "gpt-4o", "input": "hi"}
+
+
+def test_responses_with_litellm_metadata_that_is_not_a_mapping_raises_the_same_attribute_error(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_wrong_typed_metadata", "gpt-4o"))
+    )
+
+    with pytest.raises(AttributeError, match="'str' object has no attribute 'get'"):
+        litellm.responses(model="openai/gpt-4o", input="hi", api_key="sk-test", litellm_metadata="not-a-mapping")
+
+
+@pytest.mark.asyncio
+async def test_aresponses_websocket_refuses_a_user_api_key_dict_without_auth_attributes_before_the_relay() -> None:
+    from unittest.mock import MagicMock
+
+    from litellm.responses.main import (
+        _aresponses_websocket,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # the private entry is what the proxy calls
+    )
+
+    with patch.object(
+        import_module("litellm.responses.main").base_llm_http_handler,
+        "async_responses_websocket",
+        new_callable=AsyncMock,
+    ) as relay:
+        with pytest.raises(AttributeError, match="api_key"):
+            await _aresponses_websocket(
+                model="openai/gpt-5.6",
+                websocket=MagicMock(),
+                api_key="sk-test",
+                litellm_logging_obj=MagicMock(async_failure_handler=AsyncMock()),
+                user_api_key_dict={"user_id": "plain-dict"},
+            )
+        refused_relay_calls: Final = relay.await_count
+
+        outcome: Final = await _aresponses_websocket(
+            model="openai/gpt-5.6",
+            websocket=MagicMock(),
+            api_key="sk-test",
+            litellm_logging_obj=MagicMock(),
+            user_api_key_dict=None,
+        )
+
+    assert refused_relay_calls == 0
+    assert outcome is relay.return_value
+    assert relay.call_args.kwargs["user_api_key_dict"] is None

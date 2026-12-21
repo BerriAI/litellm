@@ -180,3 +180,65 @@ def test_native_messages_tool_changes_beta(action: str | None, explicit_beta: bo
     assert headers.get("anthropic-beta", "").split(",").count(beta) == int(action is not None or explicit_beta)
 
     assert ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER in headers.get("anthropic-beta", "").split(",")
+
+
+_EFFORT_ONLY_SYSTEM_TURN = {"role": "system", "content": [], "output_config": {"effort": "low"}}
+
+
+@pytest.mark.parametrize(
+    ("model", "litellm_params", "sent_system"),
+    [
+        pytest.param("claude-opus-5-5", {"drop_params": True}, [_EFFORT_ONLY_SYSTEM_TURN], id="opus_5_5_keeps_it"),
+        pytest.param("claude-opus-5", {"drop_params": True}, [_EFFORT_ONLY_SYSTEM_TURN], id="opus_5_keeps_it"),
+        pytest.param("claude-sonnet-5", {"drop_params": True}, [], id="sonnet_5_loses_it"),
+        pytest.param("claude-sonnet-5", {}, [_EFFORT_ONLY_SYSTEM_TURN], id="without_drop_params_it_is_sent_as_is"),
+        pytest.param(
+            "claude-sonnet-5",
+            {"drop_params": True, "model_info": {"supports_per_turn_effort": True}},
+            [_EFFORT_ONLY_SYSTEM_TURN],
+            id="deployment_turns_it_on",
+        ),
+        pytest.param(
+            "claude-opus-5-5",
+            {"drop_params": True, "model_info": {"supports_per_turn_effort": False}},
+            [],
+            id="deployment_turns_it_off",
+        ),
+    ],
+)
+def test_anthropic_sends_message_output_config_only_to_a_model_with_per_turn_effort(
+    model: str, litellm_params: dict[str, object], sent_system: list[dict[str, object]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Anthropic takes per-turn-control-2026-07-01 on Sonnet 5 and still answers 400 "output_config.effort
+    requires a model that supports per-turn effort" (live /v1/messages calls, 2026-12-02)."""
+    from typing import Final
+
+    import litellm
+    from litellm.types.router import GenericLiteLLMParams
+
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    request: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            dict(_EFFORT_ONLY_SYSTEM_TURN),
+            {"role": "user", "content": "continue"},
+        ],
+        anthropic_messages_optional_request_params={"max_tokens": 256, "output_config": {"effort": "high"}},
+        litellm_params=GenericLiteLLMParams(**litellm_params),
+        headers={"anthropic-beta": PER_TURN_CONTROL},
+    )
+
+    assert (request["messages"], request["output_config"]) == (
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            *sent_system,
+            {"role": "user", "content": "continue"},
+        ],
+        {"effort": "high"},
+    )

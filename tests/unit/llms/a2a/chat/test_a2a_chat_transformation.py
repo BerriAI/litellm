@@ -1,15 +1,20 @@
 """Tests for litellm/llms/a2a/chat/transformation.py response transform."""
 
+import json
 import uuid
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
 from pydantic import ValidationError
 
+import litellm
 from litellm.llms.a2a.chat.streaming_iterator import A2AModelResponseIterator
 from litellm.llms.a2a.chat.transformation import A2AConfig
 from litellm.llms.a2a.common_utils import A2AError
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
 
@@ -75,6 +80,29 @@ def test_transform_request_streams_without_a_send_configuration():
 
     assert request["method"] == "message/stream"
     assert "configuration" not in request["params"]
+
+
+def test_streaming_completion_posts_only_jsonrpc_members_to_the_agent():
+    posted_bodies: Final[list[dict[str, object]]] = []
+
+    def agent(request: httpx.Request) -> httpx.Response:
+        posted_bodies.append(json.loads(request.content))
+        event: Final = {"jsonrpc": "2.0", "id": "1", "result": {"kind": "message", "parts": [{"kind": "text", "text": "pong"}]}}
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=f"data: {json.dumps(event)}\n\n".encode()
+        )
+
+    chunks: Final = litellm.completion(
+        model="a2a/test-agent",
+        api_base="http://agent.example.com",
+        messages=[{"role": "user", "content": "ping"}],
+        stream=True,
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(agent))),
+    )
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "pong"
+    assert [sorted(body) for body in posted_bodies] == [["id", "jsonrpc", "method", "params"]]
+    assert posted_bodies[0]["method"] == "message/stream"
 
 
 @pytest.mark.parametrize("optional_params", [{}, {"stream": True}])
@@ -226,3 +254,39 @@ def test_transform_response_reports_an_undecodable_body_as_an_agent_error():
 
     assert exc_info.value.status_code == 502
     assert exc_info.value.message.startswith("Failed to parse A2A response: ")
+
+
+_SPOKEN_QUESTION: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+_TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"][0]]}]
+
+
+def test_estimated_usage_leaves_out_the_audio_a2a_never_sends():
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
+        return (
+            A2AConfig()
+            .transform_response(
+                model="a2a/test-agent",
+                raw_response=_raw_response("hello from the agent"),
+                model_response=ModelResponse(),
+                logging_obj=MagicMock(),
+                request_data={},
+                messages=messages,
+                optional_params={},
+                litellm_params={},
+                encoding=None,
+            )
+            .usage.prompt_tokens
+        )
+
+    assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)
