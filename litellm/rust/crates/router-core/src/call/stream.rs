@@ -162,6 +162,7 @@ impl StreamOrigin {
             deployment_id: self.deployment_id.clone(),
             routed: self.target.routed.clone(),
             served_as: None,
+            raised_while_picking: false,
         }
     }
 
