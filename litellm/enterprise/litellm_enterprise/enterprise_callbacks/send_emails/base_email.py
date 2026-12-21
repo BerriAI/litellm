@@ -41,8 +41,8 @@ from litellm.integrations.email_templates.key_rotated_email import (
 )
 from litellm.integrations.email_templates.templates import (
     GROUP_MAX_BUDGET_ALERT_EMAIL_TEMPLATE,
-    MAX_BUDGET_ALERT_EMAIL_TEMPLATE,
-    SOFT_BUDGET_ALERT_EMAIL_TEMPLATE,
+    KEY_MAX_BUDGET_ALERT_EMAIL_TEMPLATE,
+    KEY_SOFT_BUDGET_ALERT_EMAIL_TEMPLATE,
     TEAM_MEMBER_MAX_BUDGET_ALERT_EMAIL_TEMPLATE,
     TEAM_SOFT_BUDGET_ALERT_EMAIL_TEMPLATE,
 )
@@ -352,7 +352,7 @@ class BaseEmailLogger(CustomLogger):
         if event.max_budget is not None:
             max_budget_info = f"<b>Maximum Budget:</b> ${event.max_budget} <br />"
 
-        email_html_content = SOFT_BUDGET_ALERT_EMAIL_TEMPLATE.format(
+        email_html_content = KEY_SOFT_BUDGET_ALERT_EMAIL_TEMPLATE.format(
             key_identity=_key_budget_identity(event),
             email_logo_url=email_params.logo_url,
             recipient_email=email_params.recipient_email,
@@ -532,7 +532,7 @@ class BaseEmailLogger(CustomLogger):
                     email_footer=email_params.signature,
                 )
             else:
-                email_html_content = MAX_BUDGET_ALERT_EMAIL_TEMPLATE.format(
+                email_html_content = KEY_MAX_BUDGET_ALERT_EMAIL_TEMPLATE.format(
                     key_identity=_key_budget_identity(event),
                     email_logo_url=email_params.logo_url,
                     recipient_email=html.escape(event.user_email or "there"),
@@ -561,7 +561,7 @@ class BaseEmailLogger(CustomLogger):
                 user_email=event.user_email,
                 event_message=event.event_message,
             )
-            email_html_content = MAX_BUDGET_ALERT_EMAIL_TEMPLATE.format(
+            email_html_content = KEY_MAX_BUDGET_ALERT_EMAIL_TEMPLATE.format(
                 key_identity=_key_budget_identity(event),
                 email_logo_url=email_params.logo_url,
                 recipient_email=email_params.recipient_email,

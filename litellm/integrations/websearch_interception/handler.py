@@ -296,6 +296,7 @@ def _as_str_mapping(value: object) -> Mapping[str, object] | None:
 _PROVIDERS_VERIFIED_TO_ANSWER_WITHOUT_SEARCH: Final = frozenset(
     {
         LlmProviders.ANTHROPIC.value,
+        LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value,
         LlmProviders.AZURE_AI.value,
         LlmProviders.GEMINI.value,
         LlmProviders.OPENAI.value,
@@ -422,6 +423,20 @@ def _auto_keeping_parallel_tool_use_limit(tool_choice: object, auto_choice: str 
     if isinstance(auto_choice, str) or choice is None or "disable_parallel_tool_use" not in choice:
         return auto_choice
     return {**auto_choice, "disable_parallel_tool_use": choice["disable_parallel_tool_use"]}
+
+
+def _tool_choice_once_a_search_ran(
+    tools: object, tool_choice: object, is_search_tool: Callable[[Mapping[str, object]], bool]
+) -> object:
+    choice: Final = _as_str_mapping(tool_choice)
+    if choice is None:
+        return tool_choice
+    search_tool_names: Final = {
+        tool.get("name") for tool in _TOOL_MAPPINGS.validate_python(tools or ()) if is_search_tool(tool)
+    }
+    if choice.get("type") == "any" or (choice.get("type") == "tool" and choice.get("name") in search_tool_names):
+        return _auto_keeping_parallel_tool_use_limit(tool_choice, {"type": "auto"})
+    return tool_choice
 
 
 def _without_tool_only_chat_params(tool_params: Mapping[str, object]) -> Mapping[str, object]:
@@ -1879,7 +1894,18 @@ class WebSearchInterceptionLogger(CustomLogger):
                     ),
                 }
                 if capped
-                else optional_params_without_max_tokens
+                else {
+                    **optional_params_without_max_tokens,
+                    **(
+                        {
+                            "tool_choice": _tool_choice_once_a_search_ran(
+                                anthropic_params.get("tools"), anthropic_params["tool_choice"], is_web_search_tool
+                            )
+                        }
+                        if "tool_choice" in anthropic_params
+                        else {}
+                    ),
+                }
             ),
             kwargs=kwargs_for_followup,
         )

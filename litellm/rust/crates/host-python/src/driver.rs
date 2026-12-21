@@ -307,6 +307,11 @@ where
             interruption = match self.handle_op(op).await {
                 Ok(()) => None,
                 Err(InvokeError::Rust(error)) => Some(HostFailure::Error(error)),
+                Err(InvokeError::Python(error))
+                    if self.detached && Python::attach(|py| is_cancellation(py, &error)) =>
+                {
+                    return Err(error);
+                }
                 Err(InvokeError::Python(error)) => Some(self.interrupt(error)),
             };
         }
@@ -384,7 +389,8 @@ where
             }
             HostRequest::Stream(StreamDelivery::Open(head, reply)) => {
                 self.streaming = true;
-                self.drains = ProtocolOf::<H>::detached_drain(&head).is_some();
+                self.drains =
+                    ProtocolOf::<H>::detached_drain(&head).is_some_and(|drain| drain.limit > 0);
                 self.unobserved_tail = ProtocolOf::<H>::unobserved_tail(&head);
                 let head = {
                     let mut parts = self.parts();
@@ -470,8 +476,11 @@ where
             Ok(_) => None,
             Err(error) => self.end_pipe_early(error),
         };
-        if interrupted.is_none() {
-            self.caller.await_python(pumped).await?;
+        if interrupted.is_none()
+            && let Err(error) = self.caller.await_python(pumped).await
+        {
+            self.rust.abort_pending();
+            return Err(InvokeError::Python(error));
         }
         self.detached |= piped.observe()?;
         interrupted.map_or(Ok(()), |error| Err(InvokeError::Python(error)))

@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import lru_cache
 from hashlib import sha256
+from itertools import groupby
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
 from pydantic import (
@@ -33,10 +34,11 @@ from litellm.llms.base_llm.files.s3_storage_backend import S3_STORAGE_URL_PREFIX
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.artifacts import limits
+from litellm.proxy.artifacts.domains import ArtifactDomains
 from litellm.proxy.artifacts.limits import UNLIMITED, Audience, Limit, Scope
 from litellm.proxy.list_api.common import escape_like
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.table_repositories import ArtifactRepository
+from litellm.repositories.table_repositories import ArtifactCommentRepository, ArtifactRepository
 from litellm.repositories.user_repository import UserRepository
 
 if TYPE_CHECKING:
@@ -92,6 +94,7 @@ class ArtifactVisibility(str, Enum):
 class ArtifactSettings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    viewer_domains: ArtifactDomains = ArtifactDomains()
     storage_backend: Literal["litellm_db", "s3", "azure_storage"] = LITELLM_DB_STORAGE_BACKEND_NAME
     s3_bucket_name: str | None = None
     s3_region_name: str | None = None
@@ -196,6 +199,7 @@ class Artifact(BaseModel):
 class OpenedArtifact(Artifact):
     source: ArtifactSource
     content_hash: str
+    viewer_policy: ArtifactDomains | None = None
     allow_public_links: bool = False
     allow_sharing_with_everyone: bool = False
 
@@ -232,6 +236,7 @@ class Sharing:
     everyone: bool
     limit: Limit = UNLIMITED
     organization_id: str | None = None
+    viewer_policy: ArtifactDomains | None = None
 
     @property
     def opens_public_links(self) -> bool:
@@ -242,6 +247,9 @@ class Sharing:
         return self.everyone and self.limit.allows("everyone")
 
 
+_SETTINGS_MAPPING: Final = TypeAdapter(dict[str, object])
+
+
 def load_artifact_settings(general_settings: Mapping[str, object]) -> ArtifactSettings | None:
     """None when artifacts are off. Settings that do not validate also leave artifacts off, never half-configured."""
     if general_settings.get("artifacts_enabled") is not True:
@@ -249,7 +257,15 @@ def load_artifact_settings(general_settings: Mapping[str, object]) -> ArtifactSe
     if ARTIFACT_SETTINGS_KEY not in general_settings:
         return ArtifactSettings()
     try:
-        return ArtifactSettings.model_validate(general_settings[ARTIFACT_SETTINGS_KEY])
+        raw: Final = _SETTINGS_MAPPING.validate_python(general_settings[ARTIFACT_SETTINGS_KEY])
+        if "viewer_domains" in raw:
+            verbose_proxy_logger.error(
+                "Set allowed_link_domains, allowed_image_domains, and allowed_data_origins directly under artifact_settings"
+            )
+            return None
+        domains: Final = {key: value for key, value in raw.items() if key in ArtifactDomains.model_fields}
+        settings: Final = {key: value for key, value in raw.items() if key not in domains}
+        return ArtifactSettings.model_validate({**settings, "viewer_domains": domains})
     except ValidationError as error:
         # Without the rejected values: a credential pasted into the wrong setting must not reach the log.
         problems: Final = error.errors(include_input=False, include_context=False, include_url=False)
@@ -316,10 +332,14 @@ async def viewer_for(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> View
 async def sharing_for(prisma_client: "PrismaClient", settings: ArtifactSettings) -> Sharing:
     """``scope_user_search_to_org`` is how an admin says the gateway's organizations are kept apart. It decides
     who can open a page, so it is read from the primary and not from the ten-minute settings cache."""
-    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import ui_setting_from_primary
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import ui_settings_from_primary
 
-    kept_apart: Final = await ui_setting_from_primary(prisma_client, "scope_user_search_to_org") is True
-    return Sharing(public_links=settings.allow_public_links, everyone=not kept_apart)
+    stored: Final = await ui_settings_from_primary(prisma_client)
+    return Sharing(
+        public_links=settings.allow_public_links,
+        everyone=stored.get("scope_user_search_to_org") is not True,
+        viewer_policy=settings.viewer_domains.with_saved_defaults(stored),
+    )
 
 
 async def _within_limits(
@@ -933,17 +953,35 @@ class PreparedPublish:
     save: Callable[[], Awaitable[Artifact | Refused]]
 
 
+async def upload_revision(
+    prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, artifact_id: str | None
+) -> datetime | Refused | None:
+    if artifact_id is None:
+        limit: Final = settings.max_artifacts_per_user
+        if await _table(prisma_client).count(where={"user_id": viewer.user_id}) >= limit:
+            return _at_limit(limit)
+        return None
+    existing: Final = await _found(prisma_client, artifact_id)
+    if existing is None or existing.user_id != viewer.user_id:
+        return NOT_FOUND
+    return existing.updated_at
+
+
 async def prepare_publish(
     prisma_client: "PrismaClient",
     settings: ArtifactSettings,
     viewer: Viewer,
     request: PublishRequest,
+    *,
+    expected_revision: datetime | None = None,
 ) -> PreparedPublish | Refused:
     if not viewer.has_user_row:
         return Refused(NO_USER)
     existing: Final = None if request.artifact_id is None else await _found(prisma_client, request.artifact_id)
     if request.artifact_id is not None and (existing is None or not can_edit(existing, viewer)):
         return NOT_FOUND
+    if expected_revision is not None and (existing is None or existing.updated_at != expected_revision):
+        return STALE_ARTIFACT
     change: Final = _visibility_change(request.visibility, existing)
     team_id: Final = existing.team_id if existing is not None else viewer.key_team_id
     owner_id: Final = existing.user_id if existing is not None else viewer.user_id
@@ -1140,16 +1178,210 @@ async def list_visible(
         return refreshed
 
 
-async def _visible_page(
+async def visible_artifact(
     prisma_client: "PrismaClient", artifact_id: str, viewer: Viewer | None, gateway: Sharing
 ) -> "tuple[prisma_models.LiteLLM_ArtifactTable, Sharing] | None":
-    """The artifact with its page and what may be shared for it, when the viewer may open it."""
+    """Check the current audience without fetching the document or its stored files."""
     row: Final = await _found(prisma_client, artifact_id)
     if row is None:
         return None
     (sharing,) = await _within_limits(prisma_client, gateway, ((row.artifact_id, row.user_id, row.team_id),))
     if not can_view(row, viewer, sharing):
         return None
+    return row, sharing
+
+
+_COMMENT_LIMIT: Final = 500
+_LOCK_THREADS: Final = """
+SELECT comment_id FROM "LiteLLM_ArtifactCommentTable"
+WHERE artifact_id = $1 AND comment_id = ANY($2::text[]) AND parent_id IS NULL
+ORDER BY comment_id FOR UPDATE
+"""
+
+
+class CommentAnchor(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    content_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+    start: int = Field(ge=0, lt=2**31, strict=True)
+    end: int = Field(gt=0, lt=2**31, strict=True)
+    quote: str = Field(min_length=1, max_length=2000, pattern=r"^[^\x00]+$")
+
+    @model_validator(mode="after")
+    def _selection(self) -> "CommentAnchor":
+        if self.start >= self.end or not self.quote.strip():
+            raise ValueError("Select a non-empty passage")
+        return self
+
+
+class ArtifactMessage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    message_id: str
+    author: str | None
+    body: str | None
+    created_at: datetime
+    can_delete: bool
+
+
+class ArtifactThread(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    thread_id: str
+    anchor: CommentAnchor | None
+    resolved: bool
+    messages: tuple[ArtifactMessage, ...]
+
+
+class ArtifactThreads(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    threads: tuple[ArtifactThread, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Discussion:
+    """Signed-in readers may post and resolve. Only authors and artifact editors may delete."""
+
+    client: "PrismaClient"
+    viewer: Viewer
+    artifact_id: str
+    editor: bool
+
+    @property
+    def table(self) -> "TableActions[prisma_models.LiteLLM_ArtifactCommentTable]":
+        return ArtifactCommentRepository(self.client, use_writer=True).table
+
+    def _can_delete(self, row: "prisma_models.LiteLLM_ArtifactCommentTable") -> bool:
+        return row.body is not None and (self.editor or row.user_id == self.viewer.user_id)
+
+    def _message(self, row: "prisma_models.LiteLLM_ArtifactCommentTable") -> ArtifactMessage:
+        return ArtifactMessage(
+            message_id=row.comment_id,
+            author=(row.author.user_alias or row.user_id) if row.author else None,
+            body=row.body,
+            created_at=row.created_at,
+            can_delete=self._can_delete(row),
+        )
+
+    @staticmethod
+    def _anchor(root: "prisma_models.LiteLLM_ArtifactCommentTable") -> CommentAnchor | None:
+        if root.content_hash is None:
+            return None
+        return CommentAnchor.model_validate(
+            {"content_hash": root.content_hash, "start": root.quote_start, "end": root.quote_end, "quote": root.quote}
+        )
+
+    async def comments(self, *, include_resolved: bool = True) -> ArtifactThreads:
+        rows: Final = await self.table.find_many(
+            where={"artifact_id": self.artifact_id},
+            include={"author": True},
+            order=({"created_at": "asc"}, {"comment_id": "asc"}),
+            take=_COMMENT_LIMIT,
+        )
+        by_parent: Final = sorted((row for row in rows if row.parent_id), key=lambda row: row.parent_id or "")
+        replies: Final = {
+            parent: tuple(self._message(row) for row in group)
+            for parent, group in groupby(by_parent, key=lambda row: row.parent_id)
+        }
+        return ArtifactThreads(
+            threads=tuple(
+                ArtifactThread(
+                    thread_id=root.comment_id,
+                    anchor=self._anchor(root),
+                    resolved=root.resolved,
+                    messages=(self._message(root), *replies.get(root.comment_id, ())),
+                )
+                for root in rows
+                if root.parent_id is None and (include_resolved or not root.resolved)
+            )
+        )
+
+    async def add(self, body: str, parent_id: str | None, anchor: CommentAnchor | None) -> str | Refused:
+        from prisma.errors import ForeignKeyViolationError
+
+        try:
+            async with self.client.tx() as tx:
+                if not await tx.query_raw(_ARTIFACT_LOCK_SQL, self.artifact_id):
+                    return NOT_FOUND
+                table: Final = ArtifactCommentRepository(_OpenTransaction(tx)).table
+                if parent_id and not await table.find_first(
+                    where={"artifact_id": self.artifact_id, "comment_id": parent_id, "parent_id": None}
+                ):
+                    return NOT_FOUND
+                if await table.count(where={"artifact_id": self.artifact_id}) >= _COMMENT_LIMIT:
+                    return Refused(f"Each artifact can have up to {_COMMENT_LIMIT} comments and replies.")
+                row: Final = await table.create(
+                    data={
+                        "artifact_id": self.artifact_id,
+                        "user_id": self.viewer.user_id,
+                        "parent_id": parent_id,
+                        "body": body,
+                        "content_hash": anchor.content_hash if anchor else None,
+                        "quote_start": anchor.start if anchor else None,
+                        "quote_end": anchor.end if anchor else None,
+                        "quote": anchor.quote if anchor else None,
+                    }
+                )
+                return row.comment_id
+        except ForeignKeyViolationError:
+            return NOT_FOUND
+
+    async def resolve(self, ids: tuple[str, ...], resolved: bool) -> bool:
+        if not 1 <= len(ids) <= 50:
+            return False
+        async with self.client.tx() as tx:
+            locked: Final = await tx.query_raw(_LOCK_THREADS, self.artifact_id, list(ids))
+            if len(locked) != len(ids):
+                return False
+            changed: Final = await ArtifactCommentRepository(_OpenTransaction(tx)).table.update_many(
+                # bounded-ok: the guard above limits each batch to 50 thread IDs
+                where={"artifact_id": self.artifact_id, "comment_id": {"in": ids}, "parent_id": None},
+                data={"resolved": resolved},
+            )
+            return changed == len(ids)
+
+    async def remove(self, comment_id: str) -> bool:
+        async with self.client.tx() as tx:
+            # Serialize with new replies so deleting the last message cannot orphan a thread.
+            if not await tx.query_raw(_ARTIFACT_LOCK_SQL, self.artifact_id):
+                return False
+            table: Final = ArtifactCommentRepository(_OpenTransaction(tx)).table
+            key: Final = {"artifact_id": self.artifact_id, "comment_id": comment_id}
+            row: Final = await table.find_first(where=key)
+            if row is None or not self._can_delete(row):
+                return False
+            target: Final = {**key, "user_id": row.user_id}
+            children: Final = {"artifact_id": self.artifact_id, "parent_id": row.parent_id or comment_id}
+            if row.parent_id is None and await table.find_first(where=children):
+                return bool(await table.update_many(where=target, data={"user_id": None, "body": None}))
+            if not await table.delete_many(where=target):
+                return False
+            if row.parent_id and not await table.find_first(where=children):
+                await table.delete_many(
+                    where={"artifact_id": self.artifact_id, "comment_id": row.parent_id, "body": None}
+                )
+            return True
+
+
+async def discussion_for(
+    client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, artifact_id: str
+) -> Discussion | None:
+    if not viewer.has_user_row:
+        return None
+    visible: Final = await visible_artifact(client, artifact_id, viewer, await sharing_for(client, settings))
+    if visible is None:
+        return None
+    return Discussion(client, viewer, artifact_id, can_edit(visible[0], viewer))
+
+
+async def _visible_page(
+    prisma_client: "PrismaClient", artifact_id: str, viewer: Viewer | None, gateway: Sharing
+) -> "tuple[prisma_models.LiteLLM_ArtifactTable, Sharing] | None":
+    visible: Final = await visible_artifact(prisma_client, artifact_id, viewer, gateway)
+    if visible is None:
+        return None
+    _, sharing = visible
     current: Final = await _found(prisma_client, artifact_id, _WITH_PAGE)
     return (current, sharing) if current is not None and can_view(current, viewer, sharing) else None
 
@@ -1172,6 +1404,9 @@ async def _open_revision(
         {
             **artifact.model_dump(),
             "source": source,
+            "viewer_policy": sharing.viewer_policy
+            if viewer and artifact.visibility != ArtifactVisibility.PUBLIC
+            else None,
             "content_hash": sha256(source.content.encode()).hexdigest(),
             "allow_public_links": sharing.opens_public_links if artifact.can_edit else False,
             "allow_sharing_with_everyone": sharing.opens_to_everyone if artifact.can_edit else False,
