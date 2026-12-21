@@ -20,8 +20,10 @@ from typing import Final
 
 import httpx
 import pytest
+from fastapi import HTTPException
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.constants import (
     REALTIME_SESSION_ENDED_ABNORMALLY_KEY,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
@@ -650,6 +652,57 @@ async def test_llm_passthrough_with_an_unknown_model_calls_the_handler_with_that
         None,
         "/model/not-a-group/invoke",
     )
+
+
+class _RefusesEveryDeployment(CustomLogger):
+    async def async_filter_deployments(
+        self,
+        model: str,
+        healthy_deployments: list[dict[str, object]],
+        messages: object,
+        request_kwargs: object = None,
+        parent_otel_span: object = None,
+    ) -> list[dict[str, object]]:
+        raise HTTPException(429, "capacity_limit", headers={"Retry-After": "7"})
+
+
+async def test_llm_passthrough_raises_a_deployment_filter_refusal_without_calling_the_handler(
+    make_core: MakeCore, host: EndpointHost
+) -> None:
+    host.lists["callbacks"].append(_RefusesEveryDeployment())
+    core: Final = make_core(model_list=[deployment("g", "d1")], num_retries=0)
+
+    with pytest.raises(HTTPException) as raised:
+        await core.allm_passthrough_route(model="g", method="POST", endpoint="/v1/chat/completions")  # pyright: ignore[reportAttributeAccessIssue]  # every core serves the pass-through
+
+    assert (raised.value.status_code, raised.value.detail, raised.value.headers, host.calls) == (
+        429,
+        "capacity_limit",
+        {"Retry-After": "7"},
+        [],
+    )
+
+
+async def test_llm_passthrough_with_an_unknown_model_still_calls_the_handler_when_a_filter_refuses_known_groups(
+    make_core: MakeCore, host: EndpointHost
+) -> None:
+    host.lists["callbacks"].append(_RefusesEveryDeployment())
+    core: Final = make_core(model_list=[deployment("g", "d1")], num_retries=0, fallbacks=[{"g": ["not-a-group"]}])
+
+    await core.allm_passthrough_route(model="g", method="POST", endpoint="/v1/chat/completions")  # pyright: ignore[reportAttributeAccessIssue]  # every core serves the pass-through
+
+    assert [(call.model, call.deployment_id) for call in host.calls] == [("not-a-group", None)]
+
+
+async def test_a_container_call_naming_a_group_still_calls_the_handler_when_a_filter_refuses_the_group(
+    make_core: MakeCore, host: EndpointHost
+) -> None:
+    host.lists["callbacks"].append(_RefusesEveryDeployment())
+    core: Final = make_core(model_list=[deployment("g", "d1")], num_retries=0)
+
+    await core.alist_containers(model="g")
+
+    assert [(call.op, call.model, call.deployment_id) for call in host.calls] == [("alist_containers", "g", None)]
 
 
 async def test_llm_passthrough_rewrites_the_group_name_in_the_endpoint_to_the_provider_model(

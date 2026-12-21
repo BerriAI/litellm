@@ -16359,8 +16359,6 @@ _CLARIFAI_PASS: Final = "the clarifai branch, which called no handler and left c
 
 def _if_chain_route(model: str, custom_llm_provider: str | None, text_completion: bool) -> str | None:
     """The provider if/elif chain completion() used before the route table, as one label per branch."""
-    if custom_llm_provider == "claude_subscription":
-        return "anthropic"
     if custom_llm_provider == "azure":
         return "azure"
     if custom_llm_provider == "azure_text":
