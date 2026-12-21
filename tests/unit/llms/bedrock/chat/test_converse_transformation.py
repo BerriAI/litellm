@@ -12138,6 +12138,8 @@ def test_update_optional_params_with_thinking_tokens_bool_thinking_does_not_cras
         ("global.anthropic.claude-sonnet-5-6", None),
         ("in.anthropic.claude-sonnet-5-6", None),
         ("us-gov.anthropic.claude-sonnet-5-6", None),
+        ("us-gov-east-1/anthropic.claude-sonnet-5-6", None),
+        ("us-gov-west-1/anthropic.claude-sonnet-5-6", None),
         ("us.anthropic.claude-opus-4-8", {"type": "disabled"}),
     ],
 )
