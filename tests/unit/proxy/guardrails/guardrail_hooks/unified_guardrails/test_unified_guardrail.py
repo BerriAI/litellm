@@ -2687,6 +2687,11 @@ class _JoiningDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
         return " ".join(text.replace("\n\n[AI-generated]", "").split("\n\n"))
 
 
+class _BarJoiningDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
+    def mask(self, text: str) -> str:
+        return " | ".join(text.replace("\n\n[AI-generated]", "").split("\n\n"))
+
+
 class _SofteningPunctuatingGuardrail(_FirstRepeatSofteningGuardrail):
     def rewrite(self, text: str) -> str:
         softened: Final = super().rewrite(text)
@@ -2708,6 +2713,12 @@ class _ContextNameLinePerNoteGuardrail(_NewestMarkerGuardrail):
         masked: Final = text.replace("Jordan", "[redacted name]") if "phone" in text else text
         notes: Final = (note.removesuffix("\n(checked)") for note in masked.split("\n\n"))
         return "\n\n".join(f"{note}\n(checked)" for note in notes)
+
+
+class _TaggedParagraphGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        paragraphs: Final = (paragraph for paragraph in text.split("\n\n") if paragraph != "[ok]")
+        return "\n\n".join(f"{paragraph.replace('BLOCKME', '[masked]')}\n\n[ok]" for paragraph in paragraphs)
 
 
 class _InlineDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
@@ -3720,6 +3731,28 @@ class TestStreamingScanDedup:
                 "Still grabbing some [masked].\n[AI-generated]\n\n"
                 "Still grabbing some [masked].\n\nStill grabbing some [masked].",
             ),
+            (
+                _TaggedParagraphGuardrail,
+                (
+                    "I am checking the weather now.\n",
+                    None,
+                    "Still grabbing some BLOCKME while I finish.",
+                    None,
+                    "Almost done with the summary.",
+                ),
+                "I am checking the weather now.\n\n\n[ok]\n\n\n[ok]\n\n[ok]\n\n"
+                "Still grabbing some [masked] while I finish.\n\n[ok]\n\nAlmost done with the summary.\n\n[ok]",
+            ),
+            (
+                _TaggedParagraphGuardrail,
+                ("Fetching.\n", None, "[ok] Done."),
+                "Fetching.\n\n\n[ok]\n\n\n[ok]\n\n[ok]\n\n[ok] Done.\n\n[ok]",
+            ),
+            (
+                _BarJoiningDisclaimerGuardrail,
+                ("Fetching.", None, "Still fetching."),
+                "Fetching.\n\n[AI-generated]\n\n | Still fetching.",
+            ),
         ],
         ids=[
             "note-before-the-answer",
@@ -3798,6 +3831,9 @@ class TestStreamingScanDedup:
             "repeated-note-ending-in-a-masked-word-and-the-closing-text-sent-in-order",
             "later-note-ending-in-a-masked-word-and-the-closing-text-sent-in-order",
             "repeated-note-ending-in-a-masked-word-and-a-closing-line-sent-in-order",
+            "added-line-sent-after-a-later-note-when-the-sent-note-ended-in-a-single-line-break",
+            "added-line-sent-after-a-later-note-that-opens-with-the-added-line-text",
+            "closing-not-sent-again-when-the-guardrail-joins-notes-with-a-bar-before-a-closing",
         ],
     )
     async def test_chat_note_a_guardrail_rewrites_reaches_the_client_rewritten_while_the_answer_is_the_newest_text(

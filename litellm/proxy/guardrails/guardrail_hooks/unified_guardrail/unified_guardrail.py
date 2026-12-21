@@ -511,10 +511,18 @@ def _unsent_note(scanned: str, released: str, held: str) -> str:
         return _without_note_separator(scanned[len(released) :], held)
     before_trailer: Final = _note_before_kept_trailer(scanned, released, held)
     if before_trailer is not None:
-        return before_trailer
+        return _kept_trailer_note_in_sent_word_order(scanned, released, held, before_trailer)
     held_at: Final = scanned.rfind(held)
     if held_at >= 0:
         return _held_note_onward(scanned, released, held, held_at)
+    return _text_after_sent_words(scanned, released, held)
+
+
+def _kept_trailer_note_in_sent_word_order(scanned: str, released: str, held: str, before_trailer: str) -> str:
+    sent_words: Final = released.split()
+    held_words: Final = held.split()
+    if scanned.split()[: len(sent_words)] != sent_words or before_trailer.split()[: len(held_words)] == held_words:
+        return before_trailer
     return _text_after_sent_words(scanned, released, held)
 
 
