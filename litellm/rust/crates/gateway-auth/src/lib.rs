@@ -8,5 +8,5 @@ pub use authentication::{
 pub use error::Error;
 pub use http::{
     Authenticated, Bearer, BearerOrXApiKey, CredentialExtractor, Preauthenticated,
-    RequireMasterKey, authenticate,
+    RequireMasterKey, WebSocketKey, authenticate,
 };

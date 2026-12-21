@@ -12,6 +12,21 @@ pub struct Connect<T> {
     pub start: Option<String>,
 }
 
+/// What kept a session from opening. Only the client notice carries diagnostic text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenFailure {
+    Preparation,
+    GateDenied,
+    GateError,
+    Refused {
+        status: u16,
+    },
+    ConnectTimeout,
+    Connect,
+    /// The provider socket opened, but delivery of the start frame is uncertain.
+    StartWrite,
+}
+
 /// What a provider frame means to the session
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Observed {
@@ -64,8 +79,8 @@ pub trait Protocol {
     /// The error event a client is sent before its session fails or a frame of its is denied
     fn error_event(&self, message: &str, kind: ErrorKind) -> String;
 
-    /// The provider never took the session: the gate refused its start, or opening or connecting failed
-    fn not_connected(self) -> Self::Outcome;
+    /// The session failed to open. The relay has already notified the client.
+    fn not_connected(self, cause: OpenFailure) -> Self::Outcome;
 
     fn connected(self, meter: Self::Meter, relayed: Relayed) -> Self::Outcome;
 }
