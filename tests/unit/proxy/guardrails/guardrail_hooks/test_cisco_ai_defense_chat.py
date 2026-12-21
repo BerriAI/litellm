@@ -43,6 +43,7 @@ from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils im
 import copy
 import json
 import tracemalloc
+from itertools import chain
 from typing import Final, Literal
 
 from pydantic import JsonValue
@@ -1430,6 +1431,37 @@ class TestCiscoAIDefenseMaskInputMapping:
 
         assert exc_info.value.status_code == 400
         assert data["messages"] == [{"role": "user", "content": sent}]
+
+    @pytest.mark.timeout(10, func_only=True)
+    @pytest.mark.asyncio
+    async def test_mask_with_many_tool_results_crafted_to_slow_the_offset_search_blocks_promptly(self):
+        g = _make_guardrail(on_flagged_action="block")
+        card_rows: Final = tuple(
+            tuple(f"4111 1111 {row * 20 + index:04d} 1111" for index in range(20)) for row in range(120)
+        )
+        brackets: Final = "[x]" * 5100
+        results: Final = tuple(
+            "".join(f"{card}\n" for card in cards) + f"{_CARD_TOKEN}\n" * 5100 + f"{brackets}\n" for cards in card_rows
+        )
+        messages: Final = [
+            {"role": "tool", "tool_call_id": f"call_{index}", "content": result} for index, result in enumerate(results)
+        ]
+        data: Final[dict[str, object]] = {"messages": copy.deepcopy(messages)}
+        cisco_response: Final = _mask_response(
+            [{"role": "tool", "content": f"{_CARD_TOKEN}\n" * 5120 + _CARD_TOKEN} for _ in results],
+            list(
+                chain.from_iterable(
+                    (_span(index, results[index], value) for value in (*cards, brackets))
+                    for index, cards in enumerate(card_rows)
+                )
+            ),
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _run_pre_call(g, data, cisco_response)
+
+        assert exc_info.value.status_code == 400
+        assert data["messages"] == messages
 
     @pytest.mark.parametrize(
         "on_flagged_action,blocks",
