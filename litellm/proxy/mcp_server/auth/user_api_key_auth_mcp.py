@@ -3234,8 +3234,8 @@ class MCPRequestHandler:
         requires_fresh_policy: bool = False,
     ) -> Mapping[str, Sequence[str]]:
         """The ``server_id -> tool names`` grants of this permission row's toolsets, empty when it
-        declares none. The shared resolver for the team, org, and internal-user levels, so a toolset
-        behaves identically wherever it is attached.
+        declares none. The shared resolver for the key, team, org, internal-user, end-user, and agent
+        levels, so a toolset behaves identically wherever it is attached.
 
         RAISES ``UnloadableEntitlementError`` when the row DECLARES toolsets but resolution yields
         nothing (deleted or unknown ids, a swallowed DB fault, or a toolset with no tools): that is a
