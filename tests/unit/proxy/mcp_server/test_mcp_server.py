@@ -3289,6 +3289,11 @@ def _install_a_server_forwarding_the_callers_authorization(
     install_profile_manager(monkeypatch, profile_manager(forwards_caller_authorization, upstream))
 
 
+async def _reached(upstream: ProfileUpstream) -> None:
+    while not upstream.requests:
+        await asyncio.sleep(0)
+
+
 async def _gateway_initialize_instructions_forwarding(authorization: str) -> str | None:
     from litellm.proxy.mcp_server import server as mcp_server
 
@@ -3336,8 +3341,7 @@ async def test_gateway_initialize_serves_upstream_instructions_to_a_caller_waiti
 
     disconnecting: Final = asyncio.create_task(_gateway_initialize_instructions_forwarding(accepted))
     waiting: Final = asyncio.create_task(_gateway_initialize_instructions_forwarding(accepted))
-    while not upstream.requests:
-        await asyncio.sleep(0)
+    await asyncio.wait_for(_reached(upstream), timeout=5)
     disconnecting.cancel()
 
     assert await waiting == "instructions for caller_credential"
