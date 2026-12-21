@@ -159,8 +159,6 @@ def _configured_deployment_id(deployment: Mapping[str, object]) -> str | None:
 
 
 def _provider_base_model_row(deployment: Mapping[str, object]) -> Mapping[str, str]:
-    """A deployment's ``model_info.base_model`` by the cost-map key of its provider's own row for it,
-    empty when there is no such priced row."""
     base_model: Final = _configured_model_info(deployment).get("base_model")
     params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
     key: Final = provider_base_model_key(base_model, params.get("model"), params.get("custom_llm_provider"))
