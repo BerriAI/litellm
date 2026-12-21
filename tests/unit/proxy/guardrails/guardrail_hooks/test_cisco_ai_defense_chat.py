@@ -499,6 +499,28 @@ class TestCiscoAIDefenseResponsesAPIOutput:
             f"wasn't included in the scanned conversation. Sent: {sent!r}"
         )
 
+    def test_extract_response_messages_includes_responses_reasoning_summary_and_content(self):
+        response = SimpleNamespace(
+            output=[
+                {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "summary SSN 123-45-6789"}],
+                    "content": [{"type": "reasoning_text", "text": "reasoning card 4111-1111-1111-1111"}],
+                },
+                {
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "visible answer"}],
+                },
+            ]
+        )
+
+        assert CiscoAIDefenseGuardrail._extract_response_messages(response) == [
+            {
+                "role": "assistant",
+                "content": "summary SSN 123-45-6789 reasoning card 4111-1111-1111-1111 visible answer",
+            }
+        ]
+
     @pytest.mark.asyncio
     async def test_post_call_scans_responses_api_function_call_arguments(self):
         from litellm.types.llms.openai import ResponsesAPIResponse
@@ -573,6 +595,28 @@ class TestCiscoAIDefenseResponsesAPIOutput:
 
 
 class TestCiscoAIDefenseResponsesAPIOutputRedaction:
+
+    def test_redact_blocks_when_responses_reasoning_text_cannot_be_mapped(self):
+        g = _make_guardrail(event_hook="post_call", on_flagged_action="monitor")
+        output_items = [
+            {
+                "type": "reasoning",
+                "content": [{"type": "reasoning_text", "text": "hidden SSN 123-45-6789"}],
+            },
+            {
+                "type": "message",
+                "content": [{"type": "output_text", "text": "visible answer"}],
+            },
+        ]
+
+        applied = g._redact_responses_api_output(
+            output_items,
+            sanitized_text="[REDACTED]",
+            sanitized_messages=None,
+        )
+
+        assert not applied
+        assert output_items[1]["content"][0]["text"] == "visible answer"
 
     @pytest.mark.parametrize(
         "input_text,sanitized_text,sanitized_messages,expected_substring",
@@ -2889,6 +2933,55 @@ class TestCiscoAIDefenseRedactAction:
             )
         assert result is response
         assert response.choices[0].message.content == "leak: [REDACTED]"
+
+    @pytest.mark.asyncio
+    async def test_chat_response_redact_blocks_when_sanitized_output_omits_tool_calls(self):
+        from litellm.types.utils import ChatCompletionMessageToolCall, Function
+
+        g = _make_guardrail(
+            name="cisco-chat", event_hook="post_call", on_flagged_action="monitor"
+        )
+        response = ModelResponse(
+            choices=[
+                Choices(
+                    index=0,
+                    finish_reason="tool_calls",
+                    message=Message(
+                        role="assistant",
+                        content="Searching now",
+                        tool_calls=[
+                            ChatCompletionMessageToolCall(
+                                id="call_1",
+                                type="function",
+                                function=Function(
+                                    name="lookup", arguments='{"phone":"9035629487"}'
+                                ),
+                            )
+                        ],
+                    ),
+                )
+            ]
+        )
+        data = {"messages": [{"role": "user", "content": "look it up"}]}
+        cisco_response = self._redact_response(
+            sanitized_text=None,
+            sanitized_messages=[
+                {
+                    "role": "assistant",
+                    "content": 'Searching now {"phone":"[PHONE_NUMBER]"}',
+                }
+            ],
+        )
+
+        with _patch_inspection_post(g, AsyncMock(return_value=cisco_response)):
+            with pytest.raises(HTTPException):
+                await g.async_post_call_success_hook(
+                    data=data,
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    response=response,
+                )
+
+        assert response.choices[0].message.tool_calls[0].function.arguments == '{"phone":"9035629487"}'
 
     @pytest.mark.asyncio
     async def test_mcp_request_redact_rewrites_arguments(self):

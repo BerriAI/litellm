@@ -637,10 +637,12 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
     def _extract_streamed_deltas_scan_text(cls, deltas: Sequence[object]) -> str:
         original_text = ""
         argument_text = ""
+        reasoning_text = ""
         for delta in deltas:
             text = getattr(delta, "content", None)
             if isinstance(text, str):
                 original_text += text
+            reasoning_text += " ".join(cls._extract_message_reasoning_parts(delta))
             for tc in getattr(delta, "tool_calls", None) or []:
                 args = cls._extract_tool_call_arguments(tc)
                 if args:
@@ -650,7 +652,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 args = cls._extract_function_call_arguments(fc)
                 if args:
                     argument_text += args
-        return " ".join(part for part in (original_text, argument_text) if part)
+        return " ".join(part for part in (original_text, reasoning_text, argument_text) if part)
 
     # ------------------------------------------------------------------
     # MCP post-tool-call hook lives on ``_CiscoAIDefenseMcpMixin`` in
@@ -2018,7 +2020,16 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         sanitized_messages: list[dict[str, object]] | None,
         history_assistant_count: int = 0,
     ) -> bool:
-        """Redact assistant text when any inspected tool calls remain unchanged."""
+        """Redact assistant text only when the rewrite maps to every scanned field."""
+        if any(
+            isinstance(choice, Choices)
+            and CiscoAIDefenseGuardrail._extract_message_reasoning_parts(choice.message)
+            for choice in choices
+        ):
+            # AI Defense receives reasoning and visible text as one inspection
+            # string. Its sanitized response cannot be mapped safely back to
+            # the separate LiteLLM fields, so fail closed.
+            return False
         for choice in choices:
             if not isinstance(choice, Choices):
                 continue
@@ -2093,7 +2104,10 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         original_calls = cls._field(original_message, "tool_calls")
         sanitized_calls = sanitized_message.get("tool_calls")
         if sanitized_calls is None:
-            return True
+            # The inspection payload flattens tool arguments into content and
+            # does not include a tool_calls field. Missing sanitized calls do
+            # not prove that the original arguments are unchanged.
+            return not cls._message_has_tool_call(original_message)
         if not isinstance(original_calls, Sequence) or isinstance(original_calls, (str, bytes)):
             original_calls = []
         if not isinstance(sanitized_calls, list) or len(original_calls) != len(sanitized_calls):
@@ -2241,6 +2255,10 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         history_assistant_count: int = 0,
         response_message_count: int = 1,
     ) -> bool:
+        if any(self._responses_item_has_reasoning_text(item) for item in output_items):
+            # Reasoning and visible text share one AI Defense inspection
+            # string. Do not apply a joined rewrite to only one field.
+            return False
         text_target = self._single_response_output_text_target(output_items)
         if text_target is None:
             return False
@@ -2262,6 +2280,27 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         except (AttributeError, TypeError, ValueError):
             return False
 
+    @classmethod
+    def _responses_item_has_reasoning_text(cls, item: object) -> bool:
+        """Return whether a Responses API item contains scannable reasoning text."""
+        if cls._field(item, "type") == "reasoning":
+            for block in cls._field(item, "summary") or []:
+                text = cls._field(block, "text")
+                if isinstance(text, str) and text:
+                    return True
+            for part in cls._field(item, "content") or []:
+                if cls._field(part, "type") in {"reasoning_text", "text"}:
+                    text = cls._field(part, "text")
+                    if isinstance(text, str) and text:
+                        return True
+            return False
+        for part in cls._field(item, "content") or []:
+            if cls._field(part, "type") == "reasoning":
+                value = cls._field(part, "text")
+                if isinstance(value, str) and value:
+                    return True
+        return False
+
     def _single_response_output_text_target(self, output_items: list[object]) -> tuple[object, str] | None:
         """Return the only user-visible text field that contributed to a scan.
 
@@ -2272,6 +2311,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         for item in output_items:
             item_type = self._field(item, "type")
             if item_type == "reasoning":
+                if self._responses_item_has_reasoning_text(item):
+                    return None
                 continue
             content = self._field(item, "content")
             if isinstance(content, list):
@@ -2604,9 +2645,9 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         """Extract scannable assistant text from a chat response.
 
         Handles both ``ModelResponse`` (Chat Completions) and
-        ``ResponsesAPIResponse`` (``/v1/responses``). User-visible text and
-        tool-call / function-call arguments are included. Reasoning fields
-        are omitted to match the Kong chat inspection behavior.
+        ``ResponsesAPIResponse`` (``/v1/responses``). User-visible text,
+        reasoning text, and tool-call / function-call arguments are included.
+        Opaque encrypted reasoning metadata is omitted.
         """
         if isinstance(response, ModelResponse):
             result: Final[list[dict[str, str]]] = []
@@ -2617,6 +2658,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 content = CiscoAIDefenseGuardrail._normalize_message_content(getattr(choice.message, "content", None))
                 if content:
                     parts.append(content)
+                parts.extend(CiscoAIDefenseGuardrail._extract_message_reasoning_parts(choice.message))
                 parts.extend(CiscoAIDefenseGuardrail._extract_message_tool_argument_parts(choice.message))
                 if parts:
                     result.append({"role": "assistant", "content": " ".join(parts)})
@@ -2639,11 +2681,19 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         for item in typed_output_items:
             get = item.get if isinstance(item, dict) else (lambda k: getattr(item, k, None))
             if get("type") == "reasoning":
+                for block in get("summary") or []:
+                    text = block.get("text") if isinstance(block, dict) else getattr(block, "text", None)
+                    if isinstance(text, str) and text:
+                        output_parts.append(text)
+                for part in get("content") or []:
+                    pget = part.get if isinstance(part, dict) else (lambda k: getattr(part, k, None))
+                    if pget("type") in {"reasoning_text", "text"}:
+                        text = pget("text")
+                        if isinstance(text, str) and text:
+                            output_parts.append(text)
                 continue
             for part in get("content") or []:
                 pget = part.get if isinstance(part, dict) else (lambda k: getattr(part, k, None))
-                if pget("type") == "reasoning":
-                    continue
                 value = pget("text")
                 if isinstance(value, str) and value:
                     output_parts.append(value)
