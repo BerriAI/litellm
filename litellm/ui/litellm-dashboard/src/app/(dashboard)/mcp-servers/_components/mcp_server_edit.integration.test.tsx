@@ -9,7 +9,6 @@ import MCPServerEdit from "./mcp_server_edit";
 import * as networking from "@/components/networking";
 import { MCPServer } from "@/components/mcp_tools/types";
 import { toast } from "@/lib/toast";
-import type { EditGroup } from "./mcpAccess";
 
 vi.mock("@/components/networking", () => ({
   updateMCPServer: vi.fn(),
@@ -69,10 +68,9 @@ const CREDS = {
   upstream_resource: "api://up",
 };
 
-const editor = (server: MCPServer, editable?: ReadonlySet<EditGroup>) => (
+const editor = (server: MCPServer) => (
   <MCPServerEdit
     mcpServer={server}
-    editable={editable}
     accessToken="access-token"
     userID="user-1"
     onCancel={vi.fn()}
@@ -81,7 +79,7 @@ const editor = (server: MCPServer, editable?: ReadonlySet<EditGroup>) => (
   />
 );
 
-const renderEditor = (server: MCPServer = BASE, editable?: ReadonlySet<EditGroup>) => render(editor(server, editable));
+const renderEditor = (server: MCPServer = BASE) => render(editor(server));
 
 const CASES: readonly (readonly [string, MCPServer])[] = [
   ["no authentication", BASE],
@@ -164,6 +162,36 @@ describe("MCPServerEdit saves only what was edited", () => {
       server_id: "srv_1",
       auth_type: "api_key",
       oauth_passthrough: false,
+    });
+  });
+
+  it("keeps the draft open without a write if another admin changed the edited setting", async () => {
+    const error = vi.spyOn(toast, "error");
+    const { rerender } = render(editor(BASE));
+    fireEvent.change(screen.getByPlaceholderText("e.g. 60"), { target: { value: "7" } });
+    rerender(editor({ ...BASE, rpm: 9 }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+
+    await waitFor(() => expect(error).toHaveBeenCalledWith(expect.stringContaining("Reopen the server")));
+    expect(networking.updateMCPServer).not.toHaveBeenCalled();
+    expect(screen.getByDisplayValue("7")).toBeInTheDocument();
+    error.mockRestore();
+  });
+
+  it("keeps a refetched cost when an admin edits the description", async () => {
+    const initial = { server_name: "srv", mcp_server_cost_info: { default_cost_per_query: 1 } };
+    const latest = { server_name: "srv", mcp_server_cost_info: { default_cost_per_query: 2 } };
+    vi.mocked(networking.updateMCPServer).mockResolvedValue(BASE as never);
+    const { rerender } = render(editor({ ...BASE, mcp_info: initial }));
+    fireEvent.change(screen.getByDisplayValue("a server"), { target: { value: "edited" } });
+    rerender(editor({ ...BASE, mcp_info: latest }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+
+    await waitFor(() => expect(networking.updateMCPServer).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.updateMCPServer).mock.calls[0][1]).toEqual({
+      server_id: "srv_1",
+      description: "edited",
+      mcp_info: { ...latest, description: "edited" },
     });
   });
 
