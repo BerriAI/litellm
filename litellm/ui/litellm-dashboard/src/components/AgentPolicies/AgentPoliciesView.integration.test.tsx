@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import AgentPoliciesView from "./AgentPoliciesView";
+import FleetStatusPanel from "./FleetStatusPanel";
 
 const mockReplace = vi.fn();
 const mockSearchParams = new URLSearchParams();
@@ -191,5 +192,19 @@ describe("AgentPoliciesView", () => {
     expect(await screen.findByText("dev-alice")).toBeInTheDocument();
     expect(screen.getByText("dev-bob")).toBeInTheDocument();
     expect(screen.getByText(/Fetched revision — not client-side enforcement/i)).toBeInTheDocument();
+  });
+
+  it("clears stale global fleet rows when switching to an unselected team scope", async () => {
+    const { rerender } = render(
+      <FleetStatusPanel accessToken="test-token" scopeType="global" scopeId="" reloadNonce={0} onRefresh={() => {}} />,
+    );
+
+    expect(await screen.findByText("dev-alice")).toBeInTheDocument();
+    rerender(
+      <FleetStatusPanel accessToken="test-token" scopeType="team" scopeId="" reloadNonce={0} onRefresh={() => {}} />,
+    );
+
+    expect(screen.queryByText("dev-alice")).not.toBeInTheDocument();
+    expect(screen.queryByText("dev-bob")).not.toBeInTheDocument();
   });
 });

@@ -97,13 +97,16 @@ export default function FleetStatusPanel({
     };
   }, [accessToken, canFetch, scopeType, scopeId, reloadNonce, t]);
 
+  const visibleFleet = canFetch ? fleet : null;
+  const visibleError = canFetch ? error : null;
+
   const filteredItems = useMemo(() => {
-    const items = fleet?.items ?? [];
+    const items = visibleFleet?.items ?? [];
     const needle = search.trim().toLowerCase();
     return items.filter(
       (item) => (statusFilter === "all" || item.status === statusFilter) && matchesSearch(item, needle),
     );
-  }, [fleet, statusFilter, search]);
+  }, [visibleFleet, statusFilter, search]);
 
   return (
     <Card>
@@ -132,31 +135,31 @@ export default function FleetStatusPanel({
           </p>
         )}
 
-        {error && (
+        {visibleError && (
           <Alert variant="destructive">
             <AlertTitle>{t("agentPolicies.fleet.loadErrorTitle")}</AlertTitle>
-            <AlertDescription>{error}</AlertDescription>
+            <AlertDescription>{visibleError}</AlertDescription>
           </Alert>
         )}
 
-        {fleet && (
+        {visibleFleet && (
           <>
             <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
               <div className="rounded-md border p-3">
                 <p className="text-xs text-muted-foreground">{t("agentPolicies.fleet.targeted")}</p>
-                <p className="mt-1 text-2xl font-semibold">{fleet.targeted}</p>
+                <p className="mt-1 text-2xl font-semibold">{visibleFleet.targeted}</p>
               </div>
               <div className="rounded-md border p-3">
                 <p className="text-xs text-muted-foreground">{t("agentPolicies.fleet.onLatest")}</p>
-                <p className="mt-1 text-2xl font-semibold">{fleet.on_latest}</p>
+                <p className="mt-1 text-2xl font-semibold">{visibleFleet.on_latest}</p>
               </div>
               <div className="rounded-md border p-3">
                 <p className="text-xs text-muted-foreground">{t("agentPolicies.fleet.stale")}</p>
-                <p className="mt-1 text-2xl font-semibold">{fleet.stale}</p>
+                <p className="mt-1 text-2xl font-semibold">{visibleFleet.stale}</p>
               </div>
               <div className="rounded-md border p-3">
                 <p className="text-xs text-muted-foreground">{t("agentPolicies.fleet.neverFetched")}</p>
-                <p className="mt-1 text-2xl font-semibold">{fleet.never_fetched}</p>
+                <p className="mt-1 text-2xl font-semibold">{visibleFleet.never_fetched}</p>
               </div>
             </div>
 
@@ -178,9 +181,11 @@ export default function FleetStatusPanel({
                 ))}
               </div>
               <div className="flex items-center gap-3">
-                {fleet.current_checksum && (
+                {visibleFleet.current_checksum && (
                   <span className="font-mono text-xs text-muted-foreground">
-                    {t("agentPolicies.fleet.currentChecksum", { checksum: shortChecksum(fleet.current_checksum) })}
+                    {t("agentPolicies.fleet.currentChecksum", {
+                      checksum: shortChecksum(visibleFleet.current_checksum),
+                    })}
                   </span>
                 )}
                 <Input
