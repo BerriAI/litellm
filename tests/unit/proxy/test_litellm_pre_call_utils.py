@@ -3701,6 +3701,33 @@ def test_team_callback_settings_with_null_or_missing_fields_keep_their_callbacks
     assert (result.success_callback, result.failure_callback) == (success_callback, failure_callback)
 
 
+@pytest.mark.parametrize("field", ["langfuse_public_key", "langfuse_secret_key", "newrelic_api_key"])
+def test_add_team_callback_rejects_null_callback_var_at_its_field(field: str) -> None:
+    with pytest.raises(PydanticValidationError) as exc_info:
+        AddTeamCallback.model_validate({"callback_name": "langfuse_otel", "callback_vars": {field: None}})
+
+    assert [error["loc"] for error in exc_info.value.errors()] == [("callback_vars", field)]
+
+
+@pytest.mark.parametrize("source", ["metadata", "team_metadata"])
+def test_stored_logging_entry_with_null_callback_var_keeps_its_callback(source: str) -> None:
+    callbacks: Final = [
+        {
+            "callback_name": "langsmith",
+            "callback_type": "success",
+            "callback_vars": {"langsmith_base_url": "https://langsmith.example.com", "langsmith_project": None},
+        },
+    ]
+    auth: Final = UserAPIKeyAuth.model_validate({"api_key": "test-key", source: {"logging": callbacks}})
+
+    result: Final = get_dynamic_logging_metadata(user_api_key_dict=auth, proxy_config=MagicMock())
+
+    assert result is not None
+    assert result.success_callback == ["langsmith"]
+    assert result.callback_vars is not None
+    assert result.callback_vars["langsmith_base_url"] == "https://langsmith.example.com"
+
+
 def test_add_team_callback_rejects_env_reference():
     with pytest.raises(PydanticValidationError) as exc_info:
         AddTeamCallback(
@@ -5691,6 +5718,20 @@ def test_add_internal_user_from_user_mapping_sets_user_id_when_header_present():
 
     assert result is user_api_key_dict
     assert user_api_key_dict.user_id == "internal-user-123"
+
+
+@pytest.mark.parametrize("subject", [None, "authenticated-user"])
+def test_attribution_preserves_the_authenticated_memory_subject(subject: str | None) -> None:
+    from litellm.proxy.memory.scoped import has_identity
+
+    auth = UserAPIKeyAuth(user_id=subject)
+    settings = {"user_header_mappings": [{"header_name": "x-attribution", "litellm_user_role": "internal_user"}]}
+    for name in ("first", "second"):
+        LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(settings, auth, {"x-attribution": name})
+    caller = LiteLLMProxyRequestSetup.auth_for_request_metadata(auth)
+    assert caller.user_id == "second"
+    assert caller.authenticated_user_id == subject
+    assert has_identity(caller) == bool(subject)
 
 
 def test_add_internal_user_from_user_mapping_no_header_or_mapping_returns_unchanged():

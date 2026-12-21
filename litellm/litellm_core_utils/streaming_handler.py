@@ -747,6 +747,12 @@ class CustomStreamWrapper:
 
         self._hidden_params: dict[str, object] = {
             "model_id": (_model_info.get("id", None)),
+            **(
+                {"anthropic_auth_type": "claude_subscription"}
+                if custom_llm_provider == "anthropic"
+                and raw_litellm_params.get("anthropic_auth_type") == "claude_subscription"
+                else {}
+            ),
             "api_base": _api_base,
             **({} if response_cost is None else {"response_cost": response_cost}),
         }  # returned as x-litellm-model-id response header in proxy
@@ -1783,6 +1789,7 @@ class CustomStreamWrapper:
                     model_response, response_obj, chunk_choice_fields
                 )
                 if another_choice_fields_chunk is not None:
+                    self._finish_batched_sibling_choices(another_choice_fields_chunk, response_obj)
                     return another_choice_fields_chunk
             if self.sent_last_chunk is True:
                 # Bedrock returns the guardrail trace in the last chunk - we want to return this here

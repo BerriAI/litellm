@@ -144,6 +144,9 @@ class BaseRealtimeConfig(ABC):
     def client_event_starts_response(self, client_event: Mapping[str, object]) -> bool:
         return client_event.get("type") == "response.create"
 
+    def cancels_responses_locally(self) -> bool:
+        return False
+
     def cancel_response_locally(
         self,
         realtime_response_transform_input: RealtimeResponseTransformInput,

@@ -7427,7 +7427,7 @@ def test_interrupted_chat_preserves_per_second_model_pricing_when_counting_disab
     )
     logging_obj.model_call_details.update(start_time=1.0, end_time=3.0)
     if source == "custom_model_info":
-        logging_obj.set_per_call_pricing(pricing_entry)  # pyright: ignore[reportArgumentType]  # partial test ModelInfo
+        logging_obj.set_per_call_pricing(pricing_entry, False)  # pyright: ignore[reportArgumentType]  # partial test ModelInfo
         logging_obj.litellm_params = {"metadata": {"model_info": pricing_entry}}
     elif source == "pricing_provider":
         monkeypatch.setitem(litellm.model_cost, f"custom_provider/{model_name}", pricing_entry)
@@ -12770,6 +12770,49 @@ def test_openai_stream_keeps_the_text_of_a_finishing_later_choice_packed_behind_
         (0, "stop"),
         (1, "length"),
     ], emitted
+
+
+@pytest.mark.parametrize("last_text", ["t2b", ""])
+def test_openai_stream_keeps_a_packed_finish_when_releasing_another_choices_token_ids(
+    logging_obj: Logging, last_text: str
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk([{"index": index, "delta": {"content": f"t{index}"}, "finish_reason": None}])
+                for index in (0, 1, 2)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 0, "delta": {}, "finish_reason": "stop"},
+                    {"index": 2, "delta": {"content": "t2a "}, "finish_reason": None},
+                ]
+            ),
+            _openai_chat_chunk([{"index": 1, "delta": {}, "finish_reason": None, "token_ids": [12, 13]}]),
+            _openai_chat_chunk(
+                [
+                    {"index": 1, "delta": {}, "finish_reason": None},
+                    {"index": 2, "delta": {"content": last_text}, "finish_reason": "length"},
+                ]
+            ),
+            _openai_chat_chunk([{"index": 1, "delta": {"content": "x"}, "finish_reason": None}]),
+            _openai_chat_chunk([{"index": 1, "delta": {}, "finish_reason": "stop"}]),
+        ),
+    )
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    assert {
+        index: "".join(choice.delta.content or "" for choice in choices if choice.index == index) for index in (0, 1, 2)
+    } == {0: "t0", 1: "t1x", 2: f"t2t2a {last_text}"}, emitted
+    assert sorted((choice.index, choice.finish_reason) for choice in choices if choice.finish_reason) == [
+        (0, "stop"),
+        (1, "stop"),
+        (2, "length"),
+    ], emitted
+    assert [(choice.index, ids) for choice in choices if (ids := choice.model_dump().get("token_ids"))] == [
+        (1, [12, 13])
+    ]
 
 
 def test_openai_stream_finishes_choice_0_in_the_chunk_that_packs_its_token_ids_before_a_finishing_later_choice(

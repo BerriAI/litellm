@@ -75,6 +75,7 @@ let monitoring = {
   thresholds,
 };
 let rejectMonitoring = false;
+let promptCacheAlertsFlag = true;
 function response(data: unknown, code = 200) {
   return new Response(JSON.stringify(data), { status: code, headers: { "Content-Type": "application/json" } });
 }
@@ -144,6 +145,7 @@ describe("Alerts", () => {
     includeDeprecation = false;
     deprecationStatus = "open";
     rejectMonitoring = false;
+    promptCacheAlertsFlag = true;
     monitoring = {
       model_deprecations_enabled: true,
       prompt_cache_alerts_enabled: false,
@@ -164,6 +166,10 @@ describe("Alerts", () => {
       const call = { path: url.pathname, query: url.searchParams, method: request.method, body };
       calls.push(call);
       if (url.pathname === "/litellm/.well-known/litellm-ui-config") return response({});
+      if (url.pathname === "/get/ui_settings")
+        return response({
+          values: { enable_spend_reconciliation: true, enable_prompt_cache_alerts: promptCacheAlertsFlag },
+        });
       if (url.pathname === "/management/v1/users/me") return response({ user_id: "example-admin", user_role: role });
       const retirement = deprecationResponse(url.pathname, request.method, body);
       if (retirement) return retirement;
@@ -482,11 +488,20 @@ describe("Alerts", () => {
     expect(screen.queryByRole("button", { name: "Dismiss" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Mark resolved" })).not.toBeInTheDocument();
   });
+  it("hides the prompt cache alerts switch while only the spend reconciliation flag is on", async () => {
+    promptCacheAlertsFlag = false;
+    const user = userEvent.setup();
+    renderWithProviders(<Alerts />);
+    await user.click(await screen.findByRole("button", { name: "Manage alerts" }));
+    expect(await screen.findByRole("switch", { name: "Model deprecations" })).toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "Prompt cache alerts" })).not.toBeInTheDocument();
+  });
   it("turns prompt cache alerts on without touching the other switches", async () => {
     const user = userEvent.setup();
     renderWithProviders(<Alerts />);
     await user.click(await screen.findByRole("button", { name: "Manage alerts" }));
     const toggle = await screen.findByRole("switch", { name: "Prompt cache alerts" });
+    expect(within(screen.getByRole("dialog")).getByText("Beta")).toBeVisible();
     expect(toggle).not.toBeChecked();
     await user.click(toggle);
     await waitFor(() => expect(toggle).toBeChecked());

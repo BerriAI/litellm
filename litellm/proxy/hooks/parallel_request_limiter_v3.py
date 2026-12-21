@@ -9,8 +9,8 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -842,6 +842,7 @@ class RequestRateLimiterStash:
     rate_limit_response: RateLimitResponse | None = None
     parallel_slot: ParallelSlotAcquisition | None = None
     parallel_slot_reused_at: datetime | None = None
+    parallel_slot_passes_to_realtime_session: bool = False
     parallel_slot_release_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
     reserved_tokens: int = 0
     reserved_model: RateLimitedModel | None = None
@@ -873,6 +874,8 @@ class RequestRateLimiterStash:
         default_factory=lambda: MappingProxyType({})
     )
     native_state: "ParallelRequestLimiterState | None" = None
+    slot_lender: "ParallelRequestLimiterState | None" = None
+    keeps_own_limiter_state: bool = False
     native_capacity_state: "ModelCapacityState | None" = None
 
     def native_capacity(self, create: Callable[[], "ModelCapacityState"]) -> "ModelCapacityState":
@@ -941,6 +944,19 @@ def get_or_create_request_stash() -> RequestRateLimiterStash:
     return stash
 
 
+@contextmanager
+def borrowing_request_slot(lender: RequestRateLimiterStash | None) -> Generator[None]:
+    token: Final = _request_stash.set(
+        RequestRateLimiterStash(
+            slot_lender=None if lender is None else lender.native_state, keeps_own_limiter_state=True
+        )
+    )
+    try:
+        yield
+    finally:
+        _request_stash.reset(token)
+
+
 def claim_request_stash_for_data(data: Mapping[str, object]) -> RequestRateLimiterStash:
     stash: Final = get_or_create_request_stash()
     owner_call_id: Final = data.get("litellm_call_id")
@@ -953,6 +969,13 @@ def mark_parallel_slot_reused_by_tool_calls() -> None:
     stash: Final = get_request_stash()
     if stash is not None:
         stash.parallel_slot_reused_at = datetime.now()  # noqa: DTZ005  # naive like the logged end_time it is compared with
+
+
+def pass_parallel_slot_to_realtime_session() -> None:
+    """Let the realtime session the request starts next keep the request's slot instead of taking a second one."""
+    stash: Final = get_request_stash()
+    if stash is not None:
+        stash.parallel_slot_passes_to_realtime_session = True
 
 
 def _ended_before_slot_reuse(ended_at: datetime | None, reused_at: datetime | None) -> bool:

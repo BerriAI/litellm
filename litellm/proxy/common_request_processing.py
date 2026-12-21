@@ -22,7 +22,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import lru_cache, partial
+from functools import lru_cache, partial, reduce
 from http import HTTPStatus
 from itertools import chain
 from types import MappingProxyType
@@ -81,6 +81,7 @@ from litellm.cost.shared.guardrail_cost import (
     is_str_keyed_dict,
     object_items,
     object_mapping,
+    proxy_recorded_entries,
 )
 from litellm.google_genai.streaming_iterator import (
     AsyncCustomGenerateContentStreamingIterator,
@@ -425,6 +426,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     customer_request_auth,
     get_metadata_variable_name,
     global_then_key_alias_target,
+    is_custom_guardrail_billing_prepared,
     pre_call_served_model,
     refresh_proxy_server_request_body_snapshot,
     reject_url_valued_destination,
@@ -534,6 +536,28 @@ def _guardrail_entries_for_headers(
         )
     )
     return tuple(entry for index, entry in enumerate(entries) if entry not in entries[:index])
+
+
+def _failed_finalization_guardrail_cost(
+    data: Mapping[str, object],
+    metadata_bucket: object,
+    logging_obj: LiteLLMLoggingObj,
+    general_settings: Mapping[str, object],
+) -> float:
+    include_custom: Final = general_settings.get("bill_all_guardrail_entries_on_failure") is True and (
+        is_custom_guardrail_billing_prepared(data)
+    )
+    params: Final = object_mapping(logging_obj.model_call_details.get("litellm_params")) or {}
+    buckets: Final = (metadata_bucket, params.get("metadata"), params.get("litellm_metadata"))
+
+    def append_bucket(billed: tuple[object, ...], bucket: object) -> tuple[object, ...]:
+        raw: Final = (object_mapping(bucket) or {}).get("standard_logging_guardrail_information")
+        entries: Final = guardrail_entries(raw) if include_custom else proxy_recorded_entries(raw)
+        # Logging can mirror an entire bucket. Equal charges within one bucket are separate calls.
+        return billed + tuple(entry for entry in entries if entry not in billed)
+
+    billed: Final = reduce(append_bucket, buckets, ())
+    return guardrail_information_cost(billed)
 
 
 def resolve_litellm_call_id(client_call_id: str | None) -> str:
@@ -3314,7 +3338,7 @@ def _fallback_pricing_admits(requested_model: str, fallback_model: str, llm_rout
     )
 
 
-async def _release_pre_call_hold(
+async def release_pre_call_hold(
     proxy_logging_obj: ProxyLogging,
     request_data: Mapping[str, object],
     refusal: Exception,
@@ -4233,7 +4257,7 @@ class ProxyBaseLLMRequestProcessing:
                 fallback_models,
             )
             group_alias: Final = router_settings.get("model_group_alias") if router_settings is not None else None
-            await _release_pre_call_hold(
+            await release_pre_call_hold(
                 proxy_logging_obj, _REQUEST_FIELDS.validate_python(rate_limited_data), original_exc, user_api_key_dict
             )
             attempt_numbers: Final[Iterator[int]] = itertools.count(1)
@@ -4309,7 +4333,7 @@ class ProxyBaseLLMRequestProcessing:
                         user_api_key_dict.matched_model_access_groups = requested_groups  # rebind-ok: undo the fallback
                         if _fallback_refusal_ends_the_walk(fallback_exc, at_saturation, general_settings_view):
                             raise
-                        await _release_pre_call_hold(
+                        await release_pre_call_hold(
                             proxy_logging_obj,
                             self.data,  # pyright: ignore[reportUnknownMemberType]  # caller-defined request-payload shape
                             fallback_exc,
@@ -5033,11 +5057,15 @@ class ProxyBaseLLMRequestProcessing:
             _exception_raised = True
             if logging_obj.prepared_cost is not None:
                 with anyio.CancelScope(shield=True):
+                    failure_data: Final = cast("dict[str, object]", self.data)  # cast-ok: untyped request body
                     await finalize_proxy_response_cost(
                         logging_obj,
                         response,
-                        guardrail_information_cost(
-                            _guardrail_entries_for_headers(get_or_create_metadata_bucket(self.data)[1], logging_obj)
+                        _failed_finalization_guardrail_cost(
+                            failure_data,
+                            get_or_create_metadata_bucket(failure_data)[1],
+                            logging_obj,
+                            general_settings,
                         ),
                     )
                     if isinstance(exc, asyncio.CancelledError) and not _total_timeout_expired():
