@@ -217,16 +217,21 @@ async def _run_relay(
     lost_upstream_is_tolerated: Callable[[Exception], bool],
     start: _RelayStart,
     ended: Mapping[str, anyio.Event],
+    lost: anyio.Event,
 ) -> None:
     try:
         await target.client.run_with_session(connected, on_notification=legacy.receive)
     except Exception as error:  # noqa: BLE001  # a legacy client is never told, so a lost upstream must not end its siblings' relays
-        if not lost_upstream_is_tolerated(error) or sum(event.is_set() for event in ended.values()) + 1 >= len(ended):
+        ended[target.server.server_id].set()
+        if not lost_upstream_is_tolerated(error) or all(event.is_set() for event in ended.values()):
             raise
+        lost.set()
         verbose_proxy_logger.warning("MCP subscription relay lost server %s: %r", target.server.name, error)
         start.skip()
-    finally:
+    else:
         ended[target.server.server_id].set()
+        if lost.is_set() and all(event.is_set() for event in ended.values()):
+            raise UpstreamSessionLost(code=-32001, message="Every MCP subscription upstream is lost")
 
 
 class _AuthorizedSession(ServerSession):
@@ -642,6 +647,7 @@ class GatewaySubscriptions:
             return fresh
 
         ended: Final[Mapping[str, anyio.Event]] = {item.server.server_id: anyio.Event() for item in targets}
+        lost: Final = anyio.Event()
 
         async def relay(target: SubscriptionTarget, *, task_status: TaskStatus[SubscriptionFilter]) -> None:
             await admit(context, target.server)
@@ -719,6 +725,7 @@ class GatewaySubscriptions:
                     ),
                     start,
                     ended,
+                    lost,
                 )
             finally:
                 self._upstream_slots.release()

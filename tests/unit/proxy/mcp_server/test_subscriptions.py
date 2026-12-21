@@ -751,9 +751,16 @@ async def _offer_no_notifications(connected: Callable[[Mock], Awaitable[None]], 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("first_upstream", [_refuse_connection, _offer_no_notifications])
+@pytest.mark.parametrize(
+    "upstreams",
+    [
+        (_refuse_connection, _refuse_connection),
+        (_offer_no_notifications, _refuse_connection),
+        (_refuse_connection, _offer_no_notifications),
+    ],
+)
 async def test_a_legacy_listener_frees_its_caller_slot_once_no_relay_is_left(
-    first_upstream: Callable[..., Awaitable[None]],
+    upstreams: tuple[Callable[..., Awaitable[None]], Callable[..., Awaitable[None]]],
 ) -> None:
     def target(server_id: str, run_with_session: Callable[..., Awaitable[None]]) -> subscriptions.SubscriptionTarget:
         client: Final = Mock(spec=MCPClient)
@@ -761,7 +768,7 @@ async def test_a_legacy_listener_frees_its_caller_slot_once_no_relay_is_left(
         server: Final = MCPServer(server_id=server_id, name=server_id, url="http://localhost/mcp", transport="http")
         return subscriptions.SubscriptionTarget(server, client, "synthetic-fingerprint")
 
-    targets: Final = (target("first", first_upstream), target("second", _refuse_connection))
+    targets: Final = (target("first", upstreams[0]), target("second", upstreams[1]))
 
     async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
         return targets
@@ -773,7 +780,7 @@ async def test_a_legacy_listener_frees_its_caller_slot_once_no_relay_is_left(
         session = Mock(spec=ServerSession)
         session.client_params = Mock()
         with pytest.RaisesGroup(
-            pytest.RaisesExc(ConnectionError, match="All connection attempts failed"), flatten_subgroups=True
+            pytest.RaisesExc((ConnectionError, subscriptions.UpstreamSessionLost)), flatten_subgroups=True
         ):
             await asyncio.wait_for(
                 service.legacy_session(
