@@ -375,6 +375,50 @@ def test_no_row_carries_the_retired_max_tokens_field(prices: dict) -> None:
     assert _rows_carrying_legacy_max_tokens(prices) == ()
 
 
+GOOGLE_PROVIDER_ROOTS: Final = ("gemini", "vertex_ai")
+GOOGLE_EARLY_ACCESS_ID: Final = re.compile(r"-eap(?:$|[@:])")
+
+
+def google_early_access_rows(rows: Mapping[str, object]) -> list[str]:
+    return sorted(
+        name
+        for name, entry in rows.items()
+        if GOOGLE_EARLY_ACCESS_ID.search(name)
+        and (
+            name.startswith(tuple(f"{root}/" for root in GOOGLE_PROVIDER_ROOTS))
+            or (
+                isinstance(entry, dict)
+                and str(entry.get("litellm_provider", "")).split("-", 1)[0] in GOOGLE_PROVIDER_ROOTS
+            )
+        )
+    )
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_google_early_access_ids_have_no_catalog_row(path: Path) -> None:
+    assert google_early_access_rows(json.loads(path.read_text())) == [], (
+        f"{path.name} carries a Google id ending in -eap. Google hands those ids out under a confidential early "
+        "access program and they are not public models, so they get no catalog row, with or without a price "
+        "(Kerry, 2026-12-18). Add the row under the public id once Google launches the model"
+    )
+
+
+def test_google_early_access_guard_flags_only_google_eap_ids() -> None:
+    rows: Final = {
+        "gemini/gemini-4-example-eap": {"litellm_provider": "gemini", "mode": "chat"},
+        "gemini/gemini-4-example-eap-preview": {"litellm_provider": "gemini", "mode": "chat"},
+        "gemini/gemini-4-example": {"alias_of": "gemini/gemini-example"},
+        "gemini-4-example-eap": {"litellm_provider": "vertex_ai-language-models", "mode": "chat"},
+        "vertex_ai/gemini-4-example-eap@001": {"alias_of": "gemini-4-example-eap"},
+        "other_provider/model-eap": {"litellm_provider": "other_provider", "mode": "chat"},
+    }
+    assert google_early_access_rows(rows) == [
+        "gemini-4-example-eap",
+        "gemini/gemini-4-example-eap",
+        "vertex_ai/gemini-4-example-eap@001",
+    ]
+
+
 def test_github_copilot_backup_rows_match_the_main_catalog() -> None:
     assert _github_copilot_catalog_rows(PRICES_PATH) == _github_copilot_catalog_rows(BACKUP_PRICES_PATH)
 
@@ -690,13 +734,17 @@ def test_vertex_gemini_flash_rows_carry_the_documented_retirement_date(prices: d
     assert prices[f"{prefix}{model}"]["deprecation_date"] == VERTEX_GEMINI_FLASH_RETIREMENT_DATES[model]
 
 
-# https://developers.openai.com/api/docs/deprecations, the 2026-10-14 GPT-4 series notice
+# https://developers.openai.com/api/docs/deprecations dates the GPT-4 series snapshots in its 2026-10-14 notice and
+# the search preview snapshots (2026-07-23) in its 2026-04-22 one. GET https://api.openai.com/v1/models/<alias> gave
+# the undated search preview aliases the same shutdown_date on 2026-12-15
 OPENAI_GPT_4_SERIES_SNAPSHOTS: Final = MappingProxyType(
     {
         "gpt-4o": ("gpt-4o-2024-08-06", "gpt-4o-2024-11-20"),
         "gpt-4o-mini": ("gpt-4o-mini-2024-07-18",),
         "gpt-4.1": ("gpt-4.1-2025-04-14",),
         "gpt-4.1-mini": ("gpt-4.1-mini-2025-04-14",),
+        "gpt-4o-search-preview": ("gpt-4o-search-preview-2025-03-11",),
+        "gpt-4o-mini-search-preview": ("gpt-4o-mini-search-preview-2025-03-11",),
     }
 )
 
@@ -713,11 +761,10 @@ class _ShutdownRow(BaseModel):
 @pytest.mark.parametrize("alias", sorted(OPENAI_GPT_4_SERIES_SNAPSHOTS))
 def test_openai_gpt_4_series_aliases_retire_with_their_snapshots(path: Path, alias: str) -> None:
     prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
-    snapshot_dates: Final = frozenset(
-        _ShutdownRow.model_validate(prices[snapshot]).deprecation_date
-        for snapshot in OPENAI_GPT_4_SERIES_SNAPSHOTS[alias]
+    snapshot_shutdowns: Final = frozenset(
+        _ShutdownRow.model_validate(prices[snapshot]) for snapshot in OPENAI_GPT_4_SERIES_SNAPSHOTS[alias]
     )
-    assert snapshot_dates == {_ShutdownRow.model_validate(prices[alias]).deprecation_date}
+    assert snapshot_shutdowns == {_ShutdownRow.model_validate(prices[alias])}
 
 
 @pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
@@ -869,6 +916,14 @@ def test_chat_latest_declares_the_one_effort_openai_accepts(prices: dict):
     with no declared levels resolves to None, which lets /model_group/info and the dashboard offer
     levels the upstream will 400 on."""
     assert resolve_supported_reasoning_efforts(prices["chat-latest"], deployment_is_mapped=True) == ("medium",)
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_azure_luna_advertises_decisions(path: Path) -> None:
+    """https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/decisions (2026-12-18)."""
+    prices: Final = TypeAdapter(CostMap).validate_json(path.read_bytes())
+    endpoints: Final = prices["azure/gpt-6-luna"]["supported_endpoints"]
+    assert isinstance(endpoints, list) and "/v1/decisions" in endpoints
 
 
 @pytest.mark.parametrize("key", ["azure/gpt-chat-latest", "azure/chat-latest", "azure/us/gpt-chat-latest"])
@@ -1285,7 +1340,7 @@ class TestBedrockClaude35SonnetContextWindow:
 
 
 PROVIDER_LABELS_WITHOUT_A_MODEL_SET: Final = frozenset({"sagemaker", "bedrock_converse"})
-MODES_SERVED_OUTSIDE_THE_LLM_PROVIDER_REGISTRY: Final = frozenset({"search", "decisions", "evaluation"})
+MODES_SERVED_OUTSIDE_THE_LLM_PROVIDER_REGISTRY: Final = frozenset({"search", "decisions"})
 
 
 def is_registered_provider(label: str, model_names: tuple[str, ...]) -> bool:
@@ -1616,7 +1671,7 @@ def test_drex_max_metadata_supports_decisions_and_input_billing(local_model_cost
     served: Final = litellm.model_cost["nace/drex-max-v1.1"]
     assert served["input_cost_per_token"] > 0
     assert served["output_cost_per_token"] == 0
-    assert (served["litellm_provider"], served["mode"]) == ("nace", "evaluation")
+    assert (served["litellm_provider"], served["mode"]) == ("nace", "decisions")
     assert served["max_input_tokens"] > 0
     assert litellm.supports_vision("nace/drex-max-v1.1") is True
 

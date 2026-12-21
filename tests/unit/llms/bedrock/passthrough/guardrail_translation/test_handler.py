@@ -4152,3 +4152,130 @@ async def test_custom_bedrock_guardrail_receives_search_result_text(guardrail_ty
     result = await BedrockPassthroughGuardrailHandler().process_input_messages(data, guardrail)
     assert result == data
     assert "Weather bulletin" in guardrail.scanned_text
+
+
+@pytest.mark.asyncio
+async def test_headroom_gateway_turn_rewrite_reaches_the_invoke_body() -> None:
+    data: Final = {
+        **_anthropic_invoke_data(),
+        "litellm_metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key")},
+    }
+    data["data"]["tool_choice"] = {"type": "tool", "name": "find_trips"}
+    body: Final = data["data"]
+    compressed: Final = [*body["messages"][:2], {"role": "user", "content": "Card charged"}]
+    returned: Final = {key: value for key, value in body.items() if key != "tool_choice"} | {"messages": compressed}
+
+    def headroom(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"body": returned, "tokens_before": 300, "tokens_after": 100})
+
+    guardrail: Final = HeadroomGuardrail(
+        api_base="http://headroom.invalid",
+        guardrail_name="headroom",
+        gateway_turn=True,
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(headroom)),
+    )
+
+    result: Final = await BedrockPassthroughGuardrailHandler().process_input_messages(data, guardrail)
+
+    assert result["data"]["messages"] == compressed
+    assert "tool_choice" not in result["data"]
+    assert result["data"]["anthropic_version"] == "bedrock-2023-05-31"
+
+
+@pytest.mark.asyncio
+async def test_headroom_gateway_turn_betas_reach_the_invoke_body() -> None:
+    data: Final = {
+        **_anthropic_invoke_data(),
+        "litellm_metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key")},
+    }
+    data["data"]["anthropic_beta"] = ["client-beta"]
+    body: Final = data["data"]
+    compressed: Final = [*body["messages"][:2], {"role": "user", "content": "Card charged"}]
+
+    def headroom(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "body": {**body, "messages": compressed},
+                "headers": {"anthropic-beta": "client-beta,headroom-beta"},
+                "tokens_before": 300,
+                "tokens_after": 100,
+            },
+        )
+
+    guardrail: Final = HeadroomGuardrail(
+        api_base="http://headroom.invalid",
+        guardrail_name="headroom",
+        gateway_turn=True,
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(headroom)),
+    )
+
+    result: Final = await BedrockPassthroughGuardrailHandler().process_input_messages(data, guardrail)
+
+    assert result["data"]["messages"] == compressed
+    assert result["data"]["anthropic_beta"] == ["client-beta", "headroom-beta"]
+
+
+@pytest.mark.asyncio
+async def test_headroom_gateway_turn_keeps_client_header_betas_out_of_the_invoke_body() -> None:
+    data: Final = {
+        **_anthropic_invoke_data(),
+        "litellm_metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key")},
+        "proxy_server_request": {"headers": {"anthropic-beta": "client-header-beta"}},
+    }
+    data["data"]["anthropic_beta"] = ["client-body-beta"]
+    body: Final = data["data"]
+    compressed: Final = [*body["messages"][:2], {"role": "user", "content": "Card charged"}]
+
+    def headroom(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "body": {**body, "messages": compressed},
+                "headers": {"anthropic-beta": "client-header-beta,headroom-beta"},
+                "tokens_before": 300,
+                "tokens_after": 100,
+            },
+        )
+
+    guardrail: Final = HeadroomGuardrail(
+        api_base="http://headroom.invalid",
+        guardrail_name="headroom",
+        gateway_turn=True,
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(headroom)),
+    )
+
+    result: Final = await BedrockPassthroughGuardrailHandler().process_input_messages(data, guardrail)
+
+    assert result["data"]["messages"] == compressed
+    assert result["data"]["anthropic_beta"] == ["client-body-beta", "headroom-beta"]
+
+
+class _ProxyMetadataGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        metadata: Final = request_data["metadata"]
+        assert isinstance(metadata, dict)
+        request_data["metadata"] = {  # rebind-ok: guardrails enrich the proxy metadata in place
+            **metadata,
+            "user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key"),
+        }
+        return inputs
+
+
+@pytest.mark.asyncio
+async def test_guardrail_proxy_metadata_stays_out_of_the_invoke_body() -> None:
+    data: Final = _anthropic_invoke_data()
+    data["data"]["metadata"] = {"user_id": "end-user-1"}
+
+    result: Final = await BedrockPassthroughGuardrailHandler().process_input_messages(
+        data, _ProxyMetadataGuardrail(guardrail_name="metadata-enricher")
+    )
+
+    assert result["data"]["metadata"] == {"user_id": "end-user-1"}
+    assert json.loads(json.dumps(result["data"]))["metadata"] == {"user_id": "end-user-1"}

@@ -6735,3 +6735,69 @@ def test_unless_the_ledger_is_on_only_a_request_charged_to_a_customer_organizati
     capture_spend_logs_ledger_setting({"use_spend_logs_ledger": False})()
 
     assert request_uses_spend_logs_ledger(settings, charged) is ledger
+NOT_A_STRING_AGENT_IDS: Final = (
+    pytest.param({"a": 1}, id="dict"),
+    pytest.param([{"a": 1}], id="list_of_dicts"),
+    pytest.param(("a",), id="tuple"),
+    pytest.param({"a"}, id="set"),
+    pytest.param(7, id="int"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_id", NOT_A_STRING_AGENT_IDS)
+async def test_an_agent_id_that_is_not_a_string_enqueues_no_agent_spend_and_the_flush_keeps_the_other_entities(
+    agent_id: object,
+) -> None:
+    writer: Final = DBSpendUpdateWriter()
+    await writer.spend_update_queue.add_update(
+        update=SpendUpdateQueueItem(entity_type=Litellm_EntityType.KEY, entity_id="key-1", response_cost=0.25)
+    )
+
+    await writer._update_agent_db(
+        response_cost=0.25,
+        agent_id=agent_id,  # pyright: ignore[reportArgumentType]  # request values are untyped
+        prisma_client=MagicMock(),
+    )
+
+    transactions: Final = await writer.spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions()
+    assert transactions["key_list_transactions"] == {"key-1": 0.25}
+    assert transactions["agent_list_transactions"] == {}
+
+
+@pytest.mark.asyncio
+async def test_update_database_conforms_post_logging_payload_overrides() -> None:
+    writer: Final = DBSpendUpdateWriter()
+    writer._batch_database_updates = AsyncMock()
+    prisma: Final = _tool_usage_prisma()
+
+    with (
+        patch(
+            "litellm.proxy.proxy_server.disable_spend_logs", False
+        ),  # test-quality-ok: update_database reads this proxy_server module global at call time; no injection seam
+        patch(
+            "litellm.proxy.proxy_server.prisma_client", prisma
+        ),  # test-quality-ok: update_database reads this proxy_server module global at call time; no injection seam
+        patch(
+            "litellm.proxy.proxy_server.litellm_proxy_budget_name", "test-budget"
+        ),  # test-quality-ok: update_database reads this proxy_server module global at call time; no injection seam
+    ):
+        await writer.update_database(
+            token="test-token",
+            user_id="test-user",
+            end_user_id=None,
+            team_id=["t1"],  # pyright: ignore[reportArgumentType]  # simulates untyped list from request/header
+            org_id=["o1"],  # pyright: ignore[reportArgumentType]  # simulates untyped list from request/header
+            kwargs={"model": "gpt-4", "custom_llm_provider": "openai"},
+            completion_response={},
+            start_time=datetime.now(timezone.utc),
+            end_time=datetime.now(timezone.utc),
+            response_cost=[1.0],  # pyright: ignore[reportArgumentType]  # simulates untyped list from caller
+        )
+        await asyncio.sleep(0)
+
+    assert len(prisma.spend_log_transactions) == 1
+    queued_row: Final = prisma.spend_log_transactions[0]
+    assert queued_row["spend"] == 0
+    assert queued_row["team_id"] is None
+    assert queued_row["organization_id"] is None

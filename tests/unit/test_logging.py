@@ -2019,6 +2019,47 @@ def test_print_startup_message_writes_the_banner_as_utf8_to_an_ascii_stdout(monk
     assert raw.getvalue().decode("utf-8") == f"\n{LITELLM_BANNER}\n\n"
 
 
+def test_print_startup_message_replaces_characters_a_cp1252_stdout_cannot_encode(monkeypatch: pytest.MonkeyPatch):
+    """A Windows proxy with redirected output writes stdout as cp1252, and a startup line that codec cannot
+    encode must not stop the boot."""
+    monkeypatch.setattr(litellm, "json_logs", False)
+    monkeypatch.setattr(litellm, "suppress_startup_output", False)
+    raw: Final = BytesIO()
+    monkeypatch.setattr(sys, "stdout", TextIOWrapper(raw, encoding="cp1252", errors="strict"))
+
+    print_startup_message("    \u20ac5 caf\u00e9-\u6a21\u578b")
+
+    assert raw.getvalue().decode("cp1252") == "    \u20ac5 caf\u00e9-??\n"
+
+
+def test_print_startup_message_writes_the_fallback_to_a_stdout_that_cannot_encode_the_message(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "json_logs", False)
+    monkeypatch.setattr(litellm, "suppress_startup_output", False)
+    raw: Final = BytesIO()
+    monkeypatch.setattr(sys, "stdout", TextIOWrapper(raw, encoding="cp1252", errors="strict"))
+
+    print_startup_message(f"\n{LITELLM_BANNER}\n", unencodable_fallback="\n\u20ac LiteLLM \u2588\n")
+
+    assert raw.getvalue().decode("cp1252") == "\n\u20ac LiteLLM ?\n\n"
+
+
+def test_print_startup_message_keeps_the_message_over_its_fallback_in_json_mode(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """A JSON record escapes every non-ASCII character, so the output's encoding never forces the fallback."""
+    monkeypatch.setattr(litellm, "json_logs", True)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    turn_on_json()
+
+    print_startup_message(f"\n{LITELLM_BANNER}\n", unencodable_fallback="LiteLLM")
+
+    out, _ = capfd.readouterr()
+    lines: Final = [raw for raw in out.splitlines() if raw.strip()]
+    assert [json.loads(line)["message"] for line in lines] == [LITELLM_BANNER]
+
+
 @pytest.mark.parametrize("json_logs", [False, True])
 def test_print_startup_message_writes_nothing_when_suppressed(
     monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], json_logs: bool
