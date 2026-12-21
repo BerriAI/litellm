@@ -8440,13 +8440,16 @@ class ProxyConfig:
         content_policy_owned_by_config: bool,
         content_policy_rules_changed: bool,
     ) -> None:
-        llm_router.apply(
-            ChangeSet(
-                settings={
-                    k: v for k, v in router_settings.items() if k not in ("routing_groups", "content_policy_fallbacks")
-                }
+        with _applying_db_setting("router_settings"):
+            llm_router.apply(
+                ChangeSet(
+                    settings={
+                        k: v
+                        for k, v in router_settings.items()
+                        if k not in ("routing_groups", "content_policy_fallbacks")
+                    }
+                )
             )
-        )
         if "content_policy_fallbacks" in router_settings and not content_policy_owned_by_config:
             apply_content_policy_fallbacks(
                 llm_router, router_settings["content_policy_fallbacks"], log_skipped_rules=content_policy_rules_changed
@@ -9099,40 +9102,52 @@ class ProxyConfig:
         ex. Vector Stores, Guardrails, MCP tools, etc.
         """
         if self._should_load_db_object(object_type="guardrails"):
-            await self._init_guardrails_in_db(prisma_client=prisma_client)
+            with _applying_db_setting("guardrails"):
+                await self._init_guardrails_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="policies"):
-            await self._init_policies_in_db(prisma_client=prisma_client)
+            with _applying_db_setting("policies"):
+                await self._init_policies_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="vector_stores"):
-            await self._init_vector_stores_in_db(prisma_client=prisma_client)
+            with _applying_db_setting("vector_stores"):
+                await self._init_vector_stores_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="vector_store_indexes"):
-            await self._init_vector_store_indexes_in_db(prisma_client=prisma_client)
+            with _applying_db_setting("vector_store_indexes"):
+                await self._init_vector_store_indexes_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="mcp"):
-            await self._init_mcp_servers_in_db(skip_unchanged=skip_unchanged_mcp_catalog)
+            with _applying_db_setting("mcp servers"):
+                await self._init_mcp_servers_in_db(skip_unchanged=skip_unchanged_mcp_catalog)
 
         if self._should_load_db_object(object_type="agents"):
-            await self._init_agents_in_db(prisma_client=prisma_client)
+            with _applying_db_setting("agents"):
+                await self._init_agents_in_db(prisma_client=prisma_client)
 
         if refresh_pass_through_endpoints and self._should_load_db_object(object_type="pass_through_endpoints"):
-            await self._init_pass_through_endpoints_in_db()
+            with _applying_db_setting("pass_through_endpoints"):
+                await self._init_pass_through_endpoints_in_db()
 
         if self._should_load_db_object(object_type="prompts"):
-            await self._init_prompts_in_db(prisma_client=prisma_client)
+            with _applying_db_setting("prompts"):
+                await self._init_prompts_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="search_tools"):
-            await self._init_search_tools_in_db(prisma_client=prisma_client)
+            with _applying_db_setting("search_tools"):
+                await self._init_search_tools_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="tools"):
-            await self._init_tool_policy_in_db(prisma_client=prisma_client)
+            with _applying_db_setting("tool policies"):
+                await self._init_tool_policy_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="anthropic_beta_headers"):
-            await self._check_and_reload_anthropic_beta_headers(prisma_client=prisma_client)
+            with _applying_db_setting("anthropic_beta_headers"):
+                await self._check_and_reload_anthropic_beta_headers(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="sso_settings"):
-            await self._init_sso_settings_in_db(prisma_client=prisma_client)
+            with _applying_db_setting("sso_settings"):
+                await self._init_sso_settings_in_db(prisma_client=prisma_client)
         else:
             self._restore_sso_environment_removals(frozenset())
         if self._should_load_db_object(object_type="cache_settings"):
@@ -9140,19 +9155,25 @@ class ProxyConfig:
                 CacheSettingsManager,
             )
 
-            await CacheSettingsManager.init_cache_settings_in_db(prisma_client=prisma_client, proxy_config=self)
+            with _applying_db_setting("cache_settings"):
+                await CacheSettingsManager.init_cache_settings_in_db(prisma_client=prisma_client, proxy_config=self)
 
         if self._should_load_db_object(object_type="semantic_filter_settings"):
-            await self.init_semantic_filter_settings_in_db(prisma_client=prisma_client)
+            with _applying_db_setting("semantic_filter_settings"):
+                await self.init_semantic_filter_settings_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type=SupportedDBObjectType.WEBSEARCH_INTERCEPTION_SETTINGS):
-            await self.init_websearch_interception_settings_in_db(prisma_client=prisma_client)
+            with _applying_db_setting("websearch_interception_settings"):
+                await self.init_websearch_interception_settings_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="config_overrides"):
-            await self._init_hashicorp_vault_config_override(prisma_client=prisma_client)
-            await self._init_cyberark_config_override(prisma_client=prisma_client)
+            with _applying_db_setting("hashicorp_vault config override"):
+                await self._init_hashicorp_vault_config_override(prisma_client=prisma_client)
+            with _applying_db_setting("cyberark config override"):
+                await self._init_cyberark_config_override(prisma_client=prisma_client)
 
-        await self._apply_safe_litellm_settings_overrides_from_db(prisma_client=prisma_client)
+        with _applying_db_setting("litellm_settings"):
+            await self._apply_safe_litellm_settings_overrides_from_db(prisma_client=prisma_client)
 
     async def _apply_safe_litellm_settings_overrides_from_db(self, prisma_client: PrismaClient) -> None:
         config_record: Final[_ConfigParamValueRow | None] = await get_config_param(prisma_client, "litellm_settings")

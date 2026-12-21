@@ -124,15 +124,10 @@ class TestUpdateLlmRouterResilience:
         prisma = MagicMock()
         prisma.db.litellm_config.find_first = AsyncMock(return_value=stored_router_settings)
 
+        from litellm.proxy import proxy_server
+
         with (
-            patch.object(proxy_config, "get_config", new_callable=AsyncMock, return_value={"model_list": []}),
-            patch.object(proxy_config, "_add_deployment", return_value=0),
-            patch.object(
-                proxy_config,
-                "_delete_deployment",
-                new_callable=AsyncMock,
-                return_value=frozenset({"db-id-1"}),
-            ),
+            patch("litellm.proxy.proxy_server.user_config_file_path", None),
             patch("litellm.proxy.proxy_server.llm_router", Router(model_list=[])),
             patch("litellm.proxy.proxy_server.prisma_client", prisma),
             patch("litellm.proxy.proxy_server.master_key", "sk-test"),
@@ -141,12 +136,33 @@ class TestUpdateLlmRouterResilience:
             caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"),
         ):
             still_desired = await proxy_config._update_llm_router(
-                new_models=[_make_db_model("gpt-5.1", "db-id-1")],
-                proxy_logging_obj=MagicMock(),
+                new_models=[],
+                proxy_logging_obj=proxy_server.proxy_logging_obj,
             )
 
-        assert still_desired == frozenset({"db-id-1"})
+        assert still_desired == frozenset()
         assert any("router_settings" in record.getMessage() for record in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_bad_stored_routing_strategy_still_applies_content_policy_fallbacks(self):
+        proxy_config = ProxyConfig()
+        stored_router_settings = MagicMock()
+        stored_router_settings.param_value = {
+            "routing_strategy": "nope",
+            "content_policy_fallbacks": [{"primary": ["backup"]}],
+        }
+        prisma = MagicMock()
+        prisma.db.litellm_config.find_first = AsyncMock(return_value=stored_router_settings)
+        router = Router(
+            model_list=[
+                {"model_name": name, "litellm_params": {"model": f"openai/{name}", "api_key": "sk-test"}}
+                for name in ("primary", "backup")
+            ]
+        )
+
+        await proxy_config._add_router_settings_from_db_config(llm_router=router, prisma_client=prisma)
+
+        assert router.settings().content_policy_fallbacks == [{"primary": ["backup"]}]
 
 
 class TestDeleteDeploymentResilience:

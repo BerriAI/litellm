@@ -5450,18 +5450,81 @@ async def test_ProxyConfig__update_general_settings_serves_pass_through_routes_w
     failing_setting: str,
     stored_value: JsonValue,
 ) -> None:
-    from litellm.proxy import proxy_server
+    from fastapi import FastAPI
+    from starlette.routing import Match
 
-    route: Final = {"path": "/still-served", "target": "http://upstream.test"}
-    initialize_endpoints: Final = AsyncMock()
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints import pass_through_endpoints
+
+    app: Final = FastAPI()
     monkeypatch.delenv("LITELLM_TEST_UNSET_WEBHOOK_URL", raising=False)
-    monkeypatch.setattr(proxy_server, "initialize_pass_through_endpoints", initialize_endpoints)
+    monkeypatch.setattr(proxy_server, "app", app)
+    monkeypatch.setattr(pass_through_endpoints, "_registered_pass_through_routes", dict())
     pc: Final = ProxyConfig()
     monkeypatch.setattr(proxy_server, "general_settings", pc.settings)
 
-    await pc._update_general_settings({failing_setting: stored_value, "pass_through_endpoints": [route]})
+    await pc._update_general_settings(
+        {failing_setting: stored_value, "pass_through_endpoints": [{"path": "/still-served", "target": "http://upstream.test"}]}
+    )
 
-    initialize_endpoints.assert_awaited_once_with(pass_through_endpoints=[route])
+    scope: Final = {"type": "http", "path": "/still-served", "method": "POST"}
+    assert any(route.matches(scope)[0] is Match.FULL for route in app.router.routes), [
+        getattr(route, "path", None) for route in app.router.routes
+    ]
+
+
+@pytest.mark.asyncio
+async def test_ProxyConfig__init_non_llm_objects_in_db_applies_later_settings_when_a_stored_pass_through_route_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints import pass_through_endpoints
+
+    route_missing_its_langfuse_secret: Final = {
+        "path": "/langfuse",
+        "target": "http://upstream.test",
+        "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"},
+    }
+    stored_rows: Final = MappingProxyType(
+        {
+            "general_settings": SimpleNamespace(
+                param_name="general_settings",
+                param_value={"pass_through_endpoints": [route_missing_its_langfuse_secret]},
+            ),
+            "litellm_settings": SimpleNamespace(
+                param_name="litellm_settings", param_value={"log_auth_failure_key_identity": True}
+            ),
+        }
+    )
+
+    async def get_generic_data(key: str, value: str, table_name: str) -> SimpleNamespace | None:
+        return stored_rows.get(value)
+
+    async def find_first(where: Mapping[str, str]) -> SimpleNamespace | None:
+        return stored_rows.get(where["param_name"])
+
+    prisma_client: Final = MagicMock()
+    prisma_client.get_generic_data = get_generic_data
+    prisma_client.writer_db.litellm_config.find_first = find_first
+    pc: Final = ProxyConfig()
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
+    monkeypatch.setattr(proxy_server, "proxy_config", pc)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+    monkeypatch.setattr(proxy_server, "app", FastAPI())
+    monkeypatch.setattr(pass_through_endpoints, "_registered_pass_through_routes", dict())
+    monkeypatch.setattr(litellm, "log_auth_failure_key_identity", False)
+
+    await _evict_config_rows()
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+        await pc._init_non_llm_objects_in_db(prisma_client=prisma_client)
+    await _evict_config_rows()
+
+    assert litellm.log_auth_failure_key_identity is True
+    assert any("pass_through_endpoints" in record.getMessage() for record in caplog.records)
 
 
 # ---------------------------------------------------------------------------
