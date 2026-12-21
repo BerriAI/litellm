@@ -463,7 +463,7 @@ async def test_malformed_passthrough_logging_preserves_response_dispatch_contrac
     if inline:
         assert await pending is None
     else:
-        with pytest.raises(AnthropicError, match="Unable to get json response"):
+        with pytest.raises(AnthropicError, match="200 response could not be parsed"):
             await pending
     assert logging_obj.finalized_cost is None
     assert not logging_obj._async_success_enqueued

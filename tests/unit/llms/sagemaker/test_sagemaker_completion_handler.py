@@ -12,6 +12,7 @@ inflating TTFT and turning a steady provider stream into gap-then-burst delivery
 import binascii
 import json
 import struct
+import traceback
 from collections.abc import Mapping
 from typing import AsyncIterator, Final, Iterator
 from unittest.mock import MagicMock
@@ -683,3 +684,26 @@ async def test_completion_sagemaker_stream_with_an_empty_200_body_raises_bad_gat
     assert isinstance(exc_info.value.original_exception, litellm.BadGatewayError)
     assert "decoded to no events" in str(exc_info.value)
     assert "req-sagemaker-1" in str(exc_info.value)
+
+
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+def test_completion_sagemaker_reply_it_cannot_read_stays_out_of_the_error(respx_mock: respx.MockRouter) -> None:
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    url: Final = "https://runtime.sagemaker.us-west-2.amazonaws.com/endpoints/my-endpoint/invocations"
+    respx_mock.post(url).mock(
+        return_value=httpx.Response(200, json=[{"generation": {"role": "assistant", "content": reply_text}}])
+    )
+
+    with pytest.raises(litellm.ServiceUnavailableError) as raised:
+        litellm.completion(
+            model="sagemaker/my-endpoint",
+            messages=[{"role": "user", "content": "hi"}],
+            aws_region_name="us-west-2",
+            num_retries=0,
+        )
+
+    assert "The provider's 200 response could not be parsed" in str(raised.value)
+    assert "generation is a dict, not a string" in str(raised.value)
+    assert reply_text not in str(raised.value)
+    assert reply_text not in "".join(traceback.format_exception(raised.value))

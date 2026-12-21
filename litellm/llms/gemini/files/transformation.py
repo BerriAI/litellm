@@ -24,6 +24,7 @@ from litellm.llms.base_llm.files.transformation import (
     BaseFilesConfig,
     LiteLLMLoggingObj,
 )
+from litellm.llms.base_llm.unparseable_response import UnparseableReplyError, parse_failure_reason
 from litellm.llms.gemini.files.utils import gemini_file_id
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -219,8 +220,8 @@ class GoogleAIStudioFilesHandler(GeminiModelInfo, BaseFilesConfig):
                 }
             )
         except Exception as e:
-            verbose_logger.exception("Error parsing file upload response: %s", e)
-            raise ValueError(f"Error parsing file upload response: {e}")
+            verbose_logger.error("Error parsing file upload response: %s", parse_failure_reason(e))
+            raise UnparseableReplyError(f"Error parsing file upload response: {parse_failure_reason(e)}") from None
 
     def transform_retrieve_file_request(
         self,
@@ -295,8 +296,8 @@ class GoogleAIStudioFilesHandler(GeminiModelInfo, BaseFilesConfig):
                 }
             )
         except Exception as e:
-            verbose_logger.exception("Error parsing file retrieve response: %s", e)
-            raise ValueError(f"Error parsing file retrieve response: {e}")
+            verbose_logger.error("Error parsing file retrieve response: %s", parse_failure_reason(e))
+            raise UnparseableReplyError(f"Error parsing file retrieve response: {parse_failure_reason(e)}") from None
 
     def transform_delete_file_request(
         self,

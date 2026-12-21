@@ -10,6 +10,11 @@ from litellm.constants import STREAM_SSE_DONE_STRING, VLLM_STREAM_PROMPT_FIELDS
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, loads_json_object
 from litellm.litellm_core_utils.hidden_params import set_extra_attribute, stored_attribute
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.unparseable_response import (
+    UnparseableReplyError,
+    parse_failure_reason,
+    reply_wording_note,
+)
 from litellm.llms.custom_httpx.sse_lines import is_sse_payload_line
 
 if TYPE_CHECKING:
@@ -107,7 +112,9 @@ def convert_model_response_to_streaming(
             setattr(processed_chunk, "usage", usage)
         return processed_chunk
     except Exception as e:
-        raise ValueError(f"Failed to convert ModelResponse to ModelResponseStream: {model_response}. Error: {e}")
+        raise UnparseableReplyError(
+            f"Failed to convert ModelResponse to ModelResponseStream: {parse_failure_reason(e)}"
+        ) from None
 
 
 UPSTREAM_ABORT_MESSAGE: Final = "Upstream generation aborted (finish_reason=abort)"
@@ -244,7 +251,10 @@ class BaseModelResponseIterator:
             except StopIteration:
                 raise StopIteration
             except ValueError as e:
-                raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {chunk}")
+                raise RuntimeError(
+                    f"Error parsing chunk: {parse_failure_reason(e)}"
+                    f"{reply_wording_note(chunk if isinstance(chunk, (str, bytes)) else None)}"
+                ) from None
 
     # Async iterator
     def __aiter__(self):
@@ -281,7 +291,10 @@ class BaseModelResponseIterator:
             except StopAsyncIteration:
                 raise StopAsyncIteration
             except ValueError as e:
-                raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {chunk}")
+                raise RuntimeError(
+                    f"Error parsing chunk: {parse_failure_reason(e)}"
+                    f"{reply_wording_note(chunk if isinstance(chunk, (str, bytes)) else None)}"
+                ) from None
 
 
 class MockResponseIterator:  # for returning ai21 streaming responses

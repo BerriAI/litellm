@@ -10,6 +10,7 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo, context_management_betas, tools_without_custom_field
 from litellm.llms.anthropic.count_tokens.transformation import COUNT_TOKEN_OPTION_NAMES, AnthropicCountTokensConfig
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, run_aws_signing
 from litellm.llms.bedrock.common_utils import BedrockError, build_mantle_messages_url
 from litellm.llms.bedrock.count_tokens.handler import BedrockCountTokensRequestError, aws_credentials_error
@@ -132,7 +133,12 @@ class BedrockMantleCountTokensHandler(BaseAWSLLM):
                     headers=response.headers,
                     response=response,
                 )
-            return _COUNT_RESPONSE.validate_json(response.content)
+            try:
+                return _COUNT_RESPONSE.validate_json(response.content)
+            except ValidationError as e:
+                raise BedrockError(
+                    status_code=500, message=f"bedrock-mantle count_tokens processing error: {parse_failure_reason(e)}"
+                ) from None
         except BedrockError:
             raise
         except httpx.HTTPStatusError as e:

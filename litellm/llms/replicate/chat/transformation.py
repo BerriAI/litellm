@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 )
 from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, Usage
 from litellm.utils import token_counter
@@ -262,12 +263,18 @@ class ReplicateConfig(BaseConfig):
             additional_args={"complete_input_dict": request_data},
         )
         raw_response_json: Final = _JSON_DICT.validate_python(raw_response.json())
-        if raw_response_json.get("status") != "succeeded":
+        prediction_status: Final = raw_response_json.get("status")
+        if prediction_status != "succeeded":
+            failure: Final = (
+                raw_response.text
+                if raw_response.is_error
+                else f"status={prediction_status!r}, error={raw_response_json.get('error')!r}"
+            )
             raise ReplicateError(
                 status_code=422,
-                message=f"LiteLLM Error - prediction not succeeded - {raw_response_json}",
+                message=f"LiteLLM Error - prediction not succeeded - {failure}",
                 headers=raw_response.headers,
-            )
+            ) from None
         outputs: Final = _TEXTS.validate_python(raw_response_json.get("output", []))
         response_str = "".join(outputs)
         if len(response_str) == 0:  # edge case, where result from replicate is empty
@@ -307,9 +314,13 @@ class ReplicateConfig(BaseConfig):
         if prediction_url is None:
             raise ReplicateError(
                 status_code=400,
-                message=f"LiteLLM Error - prediction url is None - {response_json}",
+                message=(
+                    f"LiteLLM Error - prediction url is None - {response.text}"
+                    if response.is_error
+                    else unparseable_response_message(response, "it has no polling URL under 'urls'")
+                ),
                 headers=response.headers,
-            )
+            ) from None
         return prediction_url
 
     def validate_environment(

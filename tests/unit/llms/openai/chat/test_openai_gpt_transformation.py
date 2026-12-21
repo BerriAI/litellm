@@ -4,8 +4,10 @@ Tests for OpenAI GPT transformation (litellm/llms/openai/chat/gpt_transformation
 import asyncio
 import base64
 import copy
+import datetime
 import json
 import threading
+import traceback
 from collections.abc import Callable
 from typing import Final
 
@@ -32,6 +34,7 @@ from litellm.llms.openai.chat.gpt_transformation import (
     OpenAIGPTConfig,
 )
 from litellm.llms.openai.chat.o_series_transformation import OpenAIOSeriesConfig
+from litellm.llms.openai.common_utils import OpenAIError
 from litellm.llms.openai_like.dynamic_config import create_config_class
 from litellm.llms.openai_like.json_loader import SimpleProviderConfig
 from litellm.llms.sambanova.chat import SambanovaConfig
@@ -3429,3 +3432,35 @@ def test_openai_discover_models_asks_the_gateway_set_in_the_env(
 
     assert models == ["gemini-4-example"]
     assert route.calls.last.request.headers["authorization"] == "Bearer gw-key"
+
+
+def test_truncated_chat_completion_reply_stays_out_of_the_error() -> None:
+    with pytest.raises(OpenAIError) as raised:
+        OpenAIGPTConfig().transform_response(
+            model="gpt-5.4-mini",
+            raw_response=Response(
+                200,
+                content=b'{"choices": [{"message": {"content": "CANARY-REPLY-TEXT',
+                headers={"content-type": "application/json"},
+                request=Request("POST", "https://example.invalid"),
+            ),
+            model_response=litellm.ModelResponse(),
+            logging_obj=litellm.Logging(
+                model="gpt-5.4-mini",
+                messages=[],
+                stream=False,
+                call_type="completion",
+                start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+                litellm_call_id="call-id",
+                function_id="function-id",
+            ),
+            request_data={},
+            messages=[{"role": "user", "content": "hi"}],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert raised.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(raised.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(raised.value))

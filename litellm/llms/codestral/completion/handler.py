@@ -16,6 +16,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     prompt_factory,
     render_custom_prompt_template,
 )
+from litellm.llms.base_llm.unparseable_response import ProviderReply, unparseable_response_message
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,
@@ -60,14 +61,8 @@ class _CodestralCompletionResponse(TypedDict):
     choices: ReadOnly[NotRequired[list[_CodestralChoice]]]
 
 
-class _CodestralHTTPResponse(Protocol):
+class _CodestralHTTPResponse(ProviderReply, Protocol):
     """The Codestral completion response as this handler reads it."""
-
-    @property
-    def status_code(self) -> int: ...
-
-    @property
-    def text(self) -> str: ...
 
     def json(self) -> _CodestralCompletionResponse: ...
 
@@ -191,8 +186,11 @@ class CodestralTextCompletion:
             )
         try:
             completion_response: Final = response.json()
-        except Exception:
-            raise TextCompletionCodestralError(message=response.text, status_code=422)
+        except Exception as e:
+            raise TextCompletionCodestralError(
+                message=unparseable_response_message(response, e),
+                status_code=422,
+            ) from None
 
         _original_choices: Final = completion_response.get("choices", [])
         _choices: Final[list[TextChoices]] = []

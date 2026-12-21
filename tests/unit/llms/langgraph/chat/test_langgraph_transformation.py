@@ -22,6 +22,7 @@ import asyncio
 import importlib
 import json
 import os
+import traceback
 from collections.abc import AsyncIterator
 from typing import Final
 
@@ -335,3 +336,37 @@ def test_langgraph_estimated_usage_leaves_out_the_audio_it_never_sends():
         )
 
     assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)
+
+
+_REPLY_TEXT: Final = "CANARY-REPLY-TEXT"
+
+
+@pytest.mark.parametrize("content", [[_REPLY_TEXT], {"text": _REPLY_TEXT}], ids=["list", "object"])
+def test_langgraph_reply_with_unreadable_content_leaves_the_reply_out_of_the_error(content: object):
+    from litellm.llms.langgraph.chat.transformation import LangGraphConfig, LangGraphError
+    from litellm.types.utils import ModelResponse
+
+    reply: Final = httpx.Response(
+        200,
+        content=json.dumps({"messages": [{"type": "ai", "content": content}]}).encode(),
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+
+    with pytest.raises(LangGraphError) as exc_info:
+        LangGraphConfig().transform_response(
+            model="langgraph/agent",
+            raw_response=reply,
+            model_response=ModelResponse(),
+            logging_obj=None,
+            request_data={},
+            messages=_TEXT_ONLY,
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert exc_info.value.status_code == 200
+    assert str(exc_info.value).startswith("Error processing response: ValidationError")
+    assert _REPLY_TEXT not in str(exc_info.value)
+    assert _REPLY_TEXT not in "".join(traceback.format_exception(exc_info.value))

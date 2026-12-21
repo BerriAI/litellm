@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.base_llm.interactions.transformation import BaseInteractionsAPIConfig
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.gemini.common_utils import GeminiError, GeminiModelInfo
 from litellm.types.interactions import (
     CancelInteractionResult,
@@ -298,12 +299,12 @@ class GoogleAIStudioInteractionsConfig(BaseInteractionsAPIConfig):
                 additional_args={"complete_input_dict": {}},
             )
             raw_json: Final = _interaction_body(raw_response)
-        except Exception:
+        except Exception as e:
             raise GeminiError(
-                message=raw_response.text,
+                message=unparseable_response_message(raw_response, e),
                 status_code=raw_response.status_code,
                 headers=dict(raw_response.headers),
-            )
+            ) from None
 
         verbose_logger.debug("Google AI Interactions response: %s", raw_json)
 
@@ -355,12 +356,12 @@ class GoogleAIStudioInteractionsConfig(BaseInteractionsAPIConfig):
             )
         try:
             raw_json: Final = _interaction_body(raw_response)
-        except Exception:
+        except Exception as e:
             raise GeminiError(
-                message=raw_response.text,
+                message=unparseable_response_message(raw_response, e),
                 status_code=raw_response.status_code,
                 headers=dict(raw_response.headers),
-            )
+            ) from None
         response: Final = InteractionsAPIResponse(**raw_json)
         response.hidden_params["headers"] = dict(raw_response.headers)
         return response
@@ -420,10 +421,10 @@ class GoogleAIStudioInteractionsConfig(BaseInteractionsAPIConfig):
     ) -> CancelInteractionResult:
         try:
             raw_json: Final = _cancel_body(raw_response)
-        except Exception:
+        except Exception as e:
             raise GeminiError(
-                message=raw_response.text,
+                message=unparseable_response_message(raw_response, e),
                 status_code=raw_response.status_code,
                 headers=dict(raw_response.headers),
-            )
+            ) from None
         return CancelInteractionResult(**raw_json)

@@ -6,6 +6,7 @@ import base64
 import datetime
 import json
 import struct
+import traceback
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -524,3 +525,76 @@ async def test_perplexity_base64_int8_embedding_is_still_decoded_to_floats(
     response: Final = await _embed(sync_mode, encoded, **params)
 
     assert response.data[0]["embedding"] == [1.0, 0.0, -1.0]
+
+
+def test_reply_that_fails_to_parse_keeps_the_reply_text_out_of_the_error() -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=b'{"data": [{"embedding": "CANARY-REPLY-TEXT',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="perplexity/pplx-embed-v1-4b",
+        messages=[],
+        stream=False,
+        call_type="embedding",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="unparseable-reply",
+        function_id="unparseable-reply",
+    )
+
+    with pytest.raises(PerplexityEmbeddingError) as exc_info:
+        PerplexityEmbeddingConfig().transform_embedding_response(
+            model="pplx-embed-v1-4b",
+            raw_response=reply,
+            model_response=EmbeddingResponse(),
+            logging_obj=logging_obj,
+        )
+
+    assert exc_info.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
+
+
+def _transform_reply(body: object) -> EmbeddingResponse:
+    return PerplexityEmbeddingConfig().transform_embedding_response(
+        model="pplx-embed-v1-4b",
+        raw_response=httpx.Response(
+            200,
+            json=body,
+            request=httpx.Request("POST", "https://example.invalid"),
+        ),
+        model_response=EmbeddingResponse(),
+        logging_obj=Logging(
+            model="perplexity/pplx-embed-v1-4b",
+            messages=[],
+            stream=False,
+            call_type="embedding",
+            start_time=datetime.datetime(2026, 1, 1),
+            litellm_call_id="invalid-reply",
+            function_id="invalid-reply",
+        ),
+    )
+
+
+def test_reply_that_fails_validation_keeps_the_reply_text_out_of_the_error() -> None:
+    body: Final = {"object": "CANARY-REPLY-TEXT", "data": []}
+
+    with pytest.raises(ValidationError) as exc_info:
+        _transform_reply(body)
+
+    assert [(detail["type"], detail["loc"]) for detail in exc_info.value.errors()] == [("literal_error", ("object",))]
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
+
+
+def test_usage_count_that_is_not_a_number_keeps_the_reply_text_out_of_the_error() -> None:
+    body: Final = {"object": "list", "data": [], "usage": {"prompt_tokens": "CANARY-REPLY-TEXT"}}
+
+    with pytest.raises(ValidationError) as exc_info:
+        _transform_reply(body)
+
+    assert [detail["type"] for detail in exc_info.value.errors()] == ["int_parsing"]
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

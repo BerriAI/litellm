@@ -2,11 +2,19 @@
 Test Google AI Studio (Gemini) files transformation functionality
 """
 
+import logging
+import traceback
+from collections.abc import Callable
+from datetime import datetime, timezone
+from typing import Final
 from unittest.mock import Mock, patch
 
 import httpx
 import pytest
 
+from litellm._logging import verbose_logger
+from litellm.integrations.prometheus import PrometheusLogger
+from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
 from litellm.llms.gemini.files.transformation import GoogleAIStudioFilesHandler
 from litellm.types.llms.openai import OpenAIFileObject
 
@@ -404,3 +412,71 @@ def test_retrieve_file_response_accepts_nanosecond_create_time():
     )
     file_object = handler.transform_retrieve_file_response(raw_response=raw, logging_obj=Mock(), litellm_params={})
     assert (file_object.created_at, file_object.bytes, file_object.status) == (1794346500, 1024, "processed")
+
+
+_REPLY_TEXT: Final = "CANARY-REPLY-TEXT"
+_FILE_WITH_UNREADABLE_NAME: Final = {
+    "uri": "https://generativelanguage.googleapis.com/v1beta/files/abc",
+    "sizeBytes": "1024",
+    "createTime": "2026-11-10T21:35:00Z",
+    "displayName": [_REPLY_TEXT],
+    "state": "ACTIVE",
+}
+
+
+@pytest.mark.parametrize(
+    ("body", "transform"),
+    [
+        (
+            {"file": _FILE_WITH_UNREADABLE_NAME},
+            lambda handler, raw, logging_obj: handler.transform_create_file_response(
+                model=None, raw_response=raw, logging_obj=logging_obj, litellm_params={}
+            ),
+        ),
+        (
+            _FILE_WITH_UNREADABLE_NAME,
+            lambda handler, raw, logging_obj: handler.transform_retrieve_file_response(
+                raw_response=raw, logging_obj=logging_obj, litellm_params={}
+            ),
+        ),
+    ],
+    ids=["create", "retrieve"],
+)
+def test_file_response_that_fails_validation_keeps_the_reply_out_of_the_error(
+    body: dict[str, object],
+    transform: Callable[[GoogleAIStudioFilesHandler, httpx.Response, Logging], object],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    raw_response: Final = httpx.Response(
+        200,
+        json=body,
+        request=httpx.Request("GET", "https://generativelanguage.googleapis.com/v1beta/files/abc"),
+    )
+    logging_obj: Final = Logging(
+        model="gemini-2.5-flash",
+        messages=[],
+        stream=False,
+        call_type="acreate_file",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="gemini-files-transform",
+        function_id="gemini-files-transform",
+    )
+
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        with (
+            caplog.at_level(logging.ERROR, logger=verbose_logger.name),
+            pytest.raises(
+                ValueError, match=r"^Error parsing file (upload|retrieve) response: ValidationError"
+            ) as raised,
+        ):
+            transform(GoogleAIStudioFilesHandler(), raw_response, logging_obj)
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+
+    assert _REPLY_TEXT not in str(raised.value)
+    assert _REPLY_TEXT not in "".join(traceback.format_exception(raised.value))
+    assert {record.getMessage() for record in caplog.records} == {str(raised.value)}
+    assert _REPLY_TEXT not in caplog.text
+    assert StandardLoggingPayloadSetup.get_error_information(raised.value)["error_class"] == "ValueError"
+    assert PrometheusLogger._get_exception_class_name(raised.value) == "ValueError"

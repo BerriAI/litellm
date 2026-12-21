@@ -17,6 +17,7 @@ import litellm
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import AllMessageValues
@@ -217,12 +218,12 @@ class FalAIChatConfig(BaseConfig):
     ) -> ModelResponse:
         try:
             completion_response: Final = _CHAT_RESPONSE.validate_json(raw_response.content)
-        except ValueError:
+        except ValueError as e:
             raise FalAIError(
                 status_code=422,
-                message=f"fal_ai returned an unexpected response body: {raw_response.text}",
+                message=unparseable_response_message(raw_response, e),
                 headers=raw_response.headers,
-            )
+            ) from None
 
         message: Final = Message(
             content=completion_response.output,

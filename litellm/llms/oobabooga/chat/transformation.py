@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Final
 import httpx
 
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, Usage
@@ -54,8 +55,10 @@ class OobaboogaConfig(OpenAIGPTConfig):
         ## RESPONSE OBJECT
         try:
             completion_response: Final = raw_response.json()
-        except Exception:
-            raise OobaboogaError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise OobaboogaError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
         if "error" in completion_response:
             raise OobaboogaError(
                 message=completion_response["error"],

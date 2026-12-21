@@ -1,4 +1,5 @@
 import logging
+import traceback
 from typing import Final
 
 import httpx
@@ -398,3 +399,28 @@ def test_transform_response_rejects_body_missing_usage_info():
             encoding=None,
         )
     assert exc_info.value.status_code == 422
+
+
+def test_transform_response_rejects_a_truncated_body_without_echoing_it():
+    raw: Final = httpx.Response(
+        200,
+        content=b'{"output": "CANARY-REPLY-TEXT',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    with pytest.raises(FalAIError) as exc_info:
+        FalAIChatConfig().transform_response(
+            model=MODEL,
+            raw_response=raw,
+            model_response=ModelResponse(),
+            logging_obj=None,
+            request_data={},
+            messages=[],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+    assert exc_info.value.status_code == 422
+    assert "200 response could not be parsed" in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

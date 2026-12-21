@@ -27,6 +27,7 @@ from litellm.llms.anthropic.chat.handler import (
 from litellm.llms.anthropic.chat.transformation import JsonModeRequest
 from litellm.llms.base_llm import base_model_iterator
 from litellm.llms.base_llm.base_utils import ResponseFormatSchema
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.llms.bedrock.common_utils import BEDROCK_INVOKE_TRACE_FIELD
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -984,7 +985,7 @@ class AWSEventStreamDecoder:
                 case dict():
                     return response
         except Exception as e:
-            raise Exception(f"Received streaming error - {e}")
+            raise Exception(f"Received streaming error - {parse_failure_reason(e)}") from None
 
     def _chunk_parser(self, chunk_data: dict) -> GChunk | ModelResponseStream | dict[str, object]:
         text = ""

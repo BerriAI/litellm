@@ -93,6 +93,7 @@ from litellm.llms.base_llm.base_utils import (
     unwrap_response_format_envelope,
 )
 from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, BaseConfig, BaseLLMException
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.types.llms.anthropic import (
     ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_BETA_HEADER_VALUES,
@@ -3833,10 +3834,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         except Exception as e:
             response_headers: Final = getattr(raw_response, "headers", None)
             raise AnthropicError(
-                message=f"Unable to get json response - {e}, Original Response: {raw_response.text}",
+                message=unparseable_response_message(raw_response, e),
                 status_code=raw_response.status_code,
                 headers=response_headers,
-            )
+            ) from None
 
         prefix_prompt: Final = self.get_prefix_prompt(messages=messages)
         speed: Final = optional_params.get("speed")

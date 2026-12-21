@@ -4,6 +4,7 @@ import json
 import asyncio
 import os
 import struct
+import traceback
 import wave
 from datetime import datetime, timezone
 from typing import Final
@@ -2982,3 +2983,17 @@ def test_bedrock_embedding_signs_the_body_it_sends(
     assert sent.headers["x-amz-date"] == "20260102T030405Z"
     assert json.loads(sent.content)["dimensions"] == 256
     assert replay.headers["Authorization"] == sent.headers["authorization"]
+
+
+def test_bedrock_titan_v2_reply_without_embedding_names_the_fields_without_echoing_the_reply():
+    from litellm.llms.bedrock.embed.amazon_titan_v2_transformation import AmazonTitanV2Config
+
+    with pytest.raises(ValueError, match="No embedding data found") as exc_info:
+        AmazonTitanV2Config().transform_response(
+            response_list=[{"inputTextTokenCount": 3, "embeddingsByType": {"int8": ["CANARY-REPLY-TEXT"]}}],
+            model="amazon.titan-embed-text-v2:0",
+        )
+
+    assert "'embedding'" in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

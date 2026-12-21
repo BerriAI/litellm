@@ -30,6 +30,7 @@ from litellm.llms.base_llm.chat.transformation import (
     ChatCallTarget,
     LiteLLMLoggingObj,
 )
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.secret_managers.main import get_secret_bool, get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import (
@@ -201,8 +202,10 @@ class AnthropicTextConfig(BaseConfig):
     ) -> ModelResponse:
         try:
             completion_response: Final = raw_response.json()
-        except Exception:
-            raise AnthropicTextError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise AnthropicTextError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
         completion_body: Final = _DECODED_JSON.validate_python(completion_response)
         prompt: Final = self._get_anthropic_text_prompt_from_messages(messages=messages, model=model)
         if json_contains(completion_body, "error"):

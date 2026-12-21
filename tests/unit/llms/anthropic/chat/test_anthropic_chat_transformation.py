@@ -3,9 +3,11 @@ import itertools
 import json
 import logging
 import sys
+import traceback
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from itertools import chain
 from typing import Final, cast
 from unittest.mock import MagicMock, patch
@@ -18,6 +20,7 @@ from httpx import Headers
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.constants import (
     ANTHROPIC_MIN_THINKING_BUDGET_TOKENS,
     DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS,
@@ -13389,3 +13392,42 @@ def test_advisor_iteration_is_billed_for_its_own_counts_whatever_else_the_entry_
         )
 
     assert cost({**advisor, "iterations": [nested]}) == cost(advisor) > 0
+
+
+_CANARY: Final = "CANARY-REPLY-TEXT"
+
+
+def test_transform_response_keeps_an_unparseable_reply_out_of_the_error() -> None:
+    truncated: Final = httpx.Response(
+        200,
+        content=f'{{"id": "msg_1", "content": [{{"type": "text", "text": "{_CANARY}'.encode(),
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="claude-sonnet-4-5",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="call-id",
+        function_id="function-id",
+    )
+
+    with pytest.raises(AnthropicError) as exc_info:
+        AnthropicConfig().transform_response(
+            model="claude-sonnet-4-5",
+            raw_response=truncated,
+            model_response=ModelResponse(),
+            logging_obj=logging_obj,
+            request_data={},
+            messages=[],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert exc_info.value.status_code == 200
+    assert "200 response could not be parsed" in str(exc_info.value)
+    assert _CANARY not in str(exc_info.value)
+    assert _CANARY not in "".join(traceback.format_exception(exc_info.value))

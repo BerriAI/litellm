@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupp
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.search.transformation import BaseSearchConfig, SearchResponse, SearchResult
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.secret_managers.main import get_secret_str
 
 if TYPE_CHECKING:
@@ -202,9 +203,9 @@ class SeltzSearchConfig(BaseSearchConfig):
         except ValidationError as exc:
             raise BaseLLMException(
                 status_code=502,
-                message=f"Seltz returned an invalid search response: {exc}",
+                message=f"Seltz returned an invalid search response: {parse_failure_reason(exc)}",
                 headers=dict(raw_response.headers),
-            ) from exc
+            ) from None
         request_id: Final = {"request_id": parsed.request_id} if parsed.request_id is not None else {}
         return SearchResponse.model_validate(
             {

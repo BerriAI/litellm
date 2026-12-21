@@ -11,6 +11,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.hidden_params import recorded_model_prefix, set_hidden_param
 from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamCloser,
     SupportsAclose,
@@ -130,7 +131,7 @@ class TextCompletionStreamWrapper:
                 set_hidden_param(response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, model_prefix)
             return response
         except Exception as e:
-            raise Exception(f"Error occurred converting to text completion object - chunk: {chunk}; Error: {e}")
+            raise Exception(f"Error occurred converting to text completion object: {parse_failure_reason(e)}") from None
 
     def _is_injected_usage_artifact(self, chunk: ModelResponseStream) -> bool:
         return self.usage_injected_by_proxy and is_injected_stream_usage_artifact(chunk)

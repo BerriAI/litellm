@@ -50,5 +50,5 @@ def test_the_message_leaves_out_the_error_being_handled_when_the_conversion_ran(
 def test_the_message_names_the_conversion_error_itself() -> None:
     message = str(_convert_while_handling_another_error())
 
-    assert "KeyError: 'message'" in message
+    assert message.split("\n\nreceived_args=")[0].endswith("\nKeyError: 'message'")
     assert "Traceback (most recent call last)" in message

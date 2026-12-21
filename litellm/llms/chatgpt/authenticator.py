@@ -12,6 +12,7 @@ from litellm._logging import verbose_logger
 from litellm.constants import HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS
 from litellm.litellm_core_utils.asyncify import can_block_current_thread
 from litellm.litellm_core_utils.request_timeout_resolver import get_configured_request_timeout
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason, reply_wording_note
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
 
 from .common_utils import (
@@ -227,16 +228,16 @@ class Authenticator:
             )
         except Exception as exc:
             raise GetDeviceCodeError(
-                message=f"Failed to request device code: {exc}",
+                message=f"Failed to request device code: {parse_failure_reason(exc)}",
                 status_code=400,
-            )
+            ) from None
 
         device_auth_id: Final = _optional_str(data.get("device_auth_id"))
         user_code: Final = _optional_str(data.get("user_code") or data.get("usercode"))
         interval: Final = data.get("interval")
         if not device_auth_id or not user_code:
             raise GetDeviceCodeError(
-                message=f"Device code response missing fields: {data}",
+                message=f"Device code response missing device_auth_id or user_code{reply_wording_note(data)}",
                 status_code=400,
             )
         return {
@@ -284,9 +285,9 @@ class Authenticator:
                 )
             except Exception as exc:
                 raise GetAccessTokenError(
-                    message=f"Polling failed: {exc}",
+                    message=f"Polling failed: {parse_failure_reason(exc)}",
                     status_code=400,
-                )
+                ) from None
             time.sleep(max(interval, DEVICE_CODE_POLL_SLEEP_SECONDS))
 
         raise GetAccessTokenError(
@@ -319,16 +320,19 @@ class Authenticator:
             )
         except Exception as exc:
             raise GetAccessTokenError(
-                message=f"Token exchange failed: {exc}",
+                message=f"Token exchange failed: {parse_failure_reason(exc)}",
                 status_code=400,
-            )
+            ) from None
 
         access_token: Final = _optional_str(data.get("access_token"))
         refresh_token: Final = _optional_str(data.get("refresh_token"))
         id_token: Final = _optional_str(data.get("id_token"))
         if not access_token or not refresh_token or not id_token:
             raise GetAccessTokenError(
-                message=f"Token exchange response missing fields: {data}",
+                message=(
+                    "Token exchange response missing access_token, refresh_token, or id_token"
+                    f"{reply_wording_note(data)}"
+                ),
                 status_code=400,
             )
         return {
@@ -359,15 +363,15 @@ class Authenticator:
             )
         except Exception as exc:
             raise RefreshAccessTokenError(
-                message=f"Refresh token failed: {exc}",
+                message=f"Refresh token failed: {parse_failure_reason(exc)}",
                 status_code=400,
-            )
+            ) from None
 
         access_token: Final = _optional_str(data.get("access_token"))
         id_token: Final = _optional_str(data.get("id_token"))
         if not access_token or not id_token:
             raise RefreshAccessTokenError(
-                message=f"Refresh response missing fields: {data}",
+                message=f"Refresh response missing access_token or id_token{reply_wording_note(data)}",
                 status_code=400,
             )
 

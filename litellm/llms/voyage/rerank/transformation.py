@@ -14,6 +14,7 @@ from litellm._uuid import uuid
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import LiteLLMLoggingObj
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
+from litellm.llms.base_llm.unparseable_response import reply_wording_note, unparseable_response_message
 from litellm.llms.voyage.common_utils import get_default_base_url, get_voyage_api_key
 from litellm.types.rerank import (
     RerankBilledUnits,
@@ -27,8 +28,8 @@ from ..embedding.transformation import VoyageError
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _JSON_OBJECTS: Final = TypeAdapter(Iterable[Mapping[str, object]], config=ConfigDict(hide_input_in_errors=True))
-_OPTIONAL_INT: Final[TypeAdapter[int | None]] = TypeAdapter(int | None)
-_STR: Final = TypeAdapter(str)
+_OPTIONAL_INT: Final[TypeAdapter[int | None]] = TypeAdapter(int | None, config=ConfigDict(hide_input_in_errors=True))
+_STR: Final = TypeAdapter(str, config=ConfigDict(hide_input_in_errors=True))
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -114,17 +115,19 @@ class VoyageRerankConfig(BaseRerankConfig):
 
         try:
             _json_response: Final = _DECODED_JSON.validate_python(raw_response.json())
-        except Exception:
+        except Exception as e:
             raise VoyageError(
-                message=f"Failed to parse response: {raw_response.text}",
+                message=unparseable_response_message(raw_response, e),
                 status_code=raw_response.status_code,
-            )
+            ) from None
 
         # Voyage AI returns results in "data" key, not "results"
         payload: Final = _JSON_OBJECT.validate_python(_json_response)
         _results: Final = payload.get("data")
         if _results is None:
-            raise ValueError(f"No results found in the response={_json_response}")
+            raise ValueError(
+                f"No results found in the response, it has no 'data' field{reply_wording_note(payload)}"
+            ) from None
 
         # Transform to LiteLLM format
         transformed_results: Final = []

@@ -23,6 +23,7 @@ from litellm.llms.base_llm.embedding.transformation import (
     over_extra_body_items,
     split_request_extra_body,
 )
+from litellm.llms.base_llm.unparseable_response import reply_wording_note
 from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_URI_PREFIX, gemini_video_metadata_from_openai
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.vertex_ai import (
@@ -964,7 +965,9 @@ def process_embed_content_response(
         EmbeddingResponse with single embedding
     """
     if not json_contains(response_json, "embedding"):
-        raise ValueError(f"embedContent response missing 'embedding' field: {response_json}")
+        raise ValueError(
+            f"embedContent response missing 'embedding' field{reply_wording_note(response_json)}"
+        ) from None
 
     embedding_data: Final = subscript(response_json, "embedding")
 

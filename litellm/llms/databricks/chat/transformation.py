@@ -44,6 +44,7 @@ from litellm.llms.base_llm.base_utils import (
     type_to_response_format_param,  # pyright: ignore[reportUnknownVariableType]  # base_utils helper returns an untyped dict
 )
 from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, ChatCallTarget
+from litellm.llms.base_llm.unparseable_response import reply_wording_note, unparseable_response_message
 from litellm.types.llms.anthropic import AllAnthropicToolsValues
 from litellm.types.llms.databricks import (
     AllDatabricksContentValues,
@@ -89,6 +90,7 @@ _RESPONSE_FORMAT_ADAPTER: (  # mutable-ok: mirrors the dict return contract of g
     Final[TypeAdapter[dict[str, object] | None]]
 ) = TypeAdapter(dict[str, object] | None)
 _TOOLS_ADAPTER: Final = TypeAdapter(list[object])
+_DECODED_JSON: Final = TypeAdapter(object)
 
 
 def _is_bare_assistant_message(message_dict: Mapping[str, object]) -> bool:
@@ -1138,10 +1140,10 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         except Exception as e:
             response_headers: Final = getattr(raw_response, "headers", None)
             raise DatabricksException(
-                message=f"Unable to get json response - {e}, Original Response: {raw_response.text}",
+                message=unparseable_response_message(raw_response, e),
                 status_code=raw_response.status_code,
                 headers=response_headers,
-            )
+            ) from None
 
         _custom_llm_provider: Final = litellm_params.get("custom_llm_provider") or "databricks"
         _response_model: Final = completion_response.get("model") or ""
@@ -1356,9 +1358,10 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
                 usage=chunk.get("usage"),
             )
         except KeyError as e:
+            reply_note: Final = reply_wording_note(_DECODED_JSON.validate_python(chunk))
             raise DatabricksException(
-                message=f"KeyError: {e}, Got unexpected response from Databricks: {chunk}",
+                message=f"KeyError: {e}, Got unexpected response from Databricks{reply_note}",
                 status_code=400,
-            )
+            ) from None
         except Exception as e:
             raise e

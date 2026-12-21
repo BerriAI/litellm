@@ -31,6 +31,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.gigachat.utils import convert_usage, get_api_base
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
@@ -471,11 +472,11 @@ class GigaChatConfig(BaseConfig):
         """Transform GigaChat response to OpenAI format."""
         try:
             response_json: Final = raw_response.json()
-        except Exception:
+        except Exception as e:
             raise GigaChatError(
                 status_code=raw_response.status_code,
-                message=f"Invalid JSON response: {raw_response.text}",
-            )
+                message=unparseable_response_message(raw_response, e),
+            ) from None
 
         is_structured_output: Final = optional_params.get("_structured_output", False)
 

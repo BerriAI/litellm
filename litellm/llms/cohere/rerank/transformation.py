@@ -9,6 +9,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.rerank import OptionalRerankParams, RerankRequest, RerankResponse
 
@@ -146,8 +147,10 @@ class CohereRerankConfig(BaseRerankConfig):
         """
         try:
             raw_response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
-        except Exception:
-            raise CohereError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise CohereError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
 
         return RerankResponse.model_validate(_JSON_OBJECT.validate_python(raw_response_json))
 

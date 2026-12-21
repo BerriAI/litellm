@@ -603,9 +603,10 @@ class TestAgentCoreSearchEdgeCases:
     def test_parse_mcp_body_sse_without_json_frame_raises(self):
         """An SSE stream carrying no parseable JSON object is a 502."""
         config = AgentCoreSearchConfig()
-        mock_response = _make_mock_response(text="event: ping\ndata: not-json\n\n")
-        with pytest.raises(Exception, match="SSE without a JSON data frame"):
+        mock_response: Final = _make_mock_response(text="event: ping\ndata: not-json CANARY-REPLY-TEXT\n\n")
+        with pytest.raises(Exception, match="SSE without a JSON data frame") as raised:
             config._parse_mcp_body(mock_response)
+        assert "CANARY-REPLY-TEXT" not in str(raised.value)
 
     def test_parse_mcp_body_returns_last_event_when_no_result_frame(self):
         """A stream of only notifications returns the last parsed event."""

@@ -11,6 +11,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 from litellm.litellm_core_utils.prompt_templates.factory import cohere_messages_pt_v2
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, Usage
@@ -267,8 +268,10 @@ class CohereChatConfig(BaseConfig):
         try:
             raw_response_json: Final = _COHERE_CHAT_RESPONSE.validate_python(raw_response.json())
             model_response.choices[0].message.content = raw_response_json["text"]
-        except Exception:
-            raise CohereError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise CohereError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
 
         ## ADD CITATIONS
         if "citations" in raw_response_json:

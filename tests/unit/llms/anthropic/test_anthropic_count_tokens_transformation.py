@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import traceback
 from base64 import b64encode
 from collections.abc import Mapping
 from copy import deepcopy
@@ -17,7 +18,7 @@ import litellm
 from litellm.constants import ANTHROPIC_TOKEN_COUNTING_BETA_VERSION
 from litellm.exceptions import BadRequestError
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
-from litellm.llms.anthropic.common_utils import AnthropicModelInfo, count_tokens_feature_betas
+from litellm.llms.anthropic.common_utils import AnthropicError, AnthropicModelInfo, count_tokens_feature_betas
 from litellm.llms.anthropic.count_tokens.handler import AnthropicCountTokensHandler
 from litellm.llms.anthropic.count_tokens.token_counter import AnthropicTokenCounter
 from litellm.llms.anthropic.count_tokens.transformation import (
@@ -1611,3 +1612,32 @@ def test_drop_paths_skip_entries_and_values_inference_skips(additional_drop_para
     }
 
     assert without_dropped_paths(options, additional_drop_params) == {name: options[name] for name in kept}
+
+
+_CANARY: Final = "CANARY-REPLY-TEXT"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport_clients")
+@pytest.mark.parametrize(
+    "body",
+    [f'{{"input_tokens": "{_CANARY}'.encode(), f'["{_CANARY}"]'.encode()],
+    ids=["truncated_json", "not_an_object"],
+)
+async def test_handler_keeps_an_unparseable_count_reply_out_of_the_error(body: bytes) -> None:
+    with respx.mock:
+        respx.post("https://gateway.example/v1/messages/count_tokens").mock(
+            return_value=httpx.Response(200, content=body, headers={"content-type": "application/json"})
+        )
+        with pytest.raises(AnthropicError) as exc_info:
+            await AnthropicCountTokensHandler().handle_count_tokens_request(
+                model="claude-sonnet-4-5",
+                messages=[{"role": "user", "content": "hi"}],
+                auth_header={"x-api-key": "<API_KEY>"},
+                api_base="https://gateway.example",
+            )
+
+    assert exc_info.value.status_code == 500
+    assert str(exc_info.value).startswith("CountTokens processing error: ValidationError")
+    assert _CANARY not in str(exc_info.value)
+    assert _CANARY not in "".join(traceback.format_exception(exc_info.value))

@@ -4,13 +4,14 @@ from typing import TYPE_CHECKING, Any, Final, NoReturn, Protocol
 
 import httpx
 from httpx._types import FileContent, RequestFiles
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.constants import DEFAULT_GOOGLE_VIDEO_DURATION_SECONDS
 from litellm.images.utils import ImageEditRequestUtils
 from litellm.litellm_core_utils.core_helpers import has_attributes, require_attributes
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.unparseable_response import UnparseableReplyError, parse_failure_reason, reply_wording_note
 from litellm.llms.base_llm.videos.async_task_utils import unsupported_video_fields
 from litellm.llms.base_llm.videos.transformation import BaseVideoConfig
 from litellm.llms.vertex_ai.videos.transformation import veo_video_count_from_parameters
@@ -74,6 +75,13 @@ def _convert_image_to_gemini_format(image_file: object) -> dict[str, str]:
 def _json_payload(raw_response: httpx.Response) -> object:
     """Read an HTTP response body as an opaque JSON payload."""
     return _DECODED_JSON.validate_python(raw_response.json())
+
+
+def _operation_response(response_data: object) -> GeminiLongRunningOperationResponse:
+    try:
+        return GeminiLongRunningOperationResponse.model_validate(response_data)
+    except ValidationError as e:
+        raise UnparseableReplyError(f"Failed to parse operation response: {parse_failure_reason(e)}") from None
 
 
 def _usage_video_resolution_from_parameters(
@@ -342,16 +350,11 @@ class GeminiVideoConfig(BaseVideoConfig):
         - usage: includes duration_seconds and optional video_resolution for cost calculation
         """
         response_data: Final = _json_payload(raw_response)
-
-        # Parse response using Pydantic model for type safety
-        try:
-            operation_response: Final = GeminiLongRunningOperationResponse.model_validate(response_data)
-        except Exception as e:
-            raise ValueError(f"Failed to parse operation response: {e}")
+        operation_response: Final = _operation_response(response_data)
 
         operation_name: Final = operation_response.name
         if not operation_name:
-            raise ValueError(f"No operation name in Veo response: {response_data}")
+            raise ValueError(f"No operation name in Veo response{reply_wording_note(response_data)}")
 
         if custom_llm_provider:
             video_id = encode_video_id_with_provider(operation_name, custom_llm_provider, model)
@@ -436,9 +439,7 @@ class GeminiVideoConfig(BaseVideoConfig):
             }
         }
         """
-        response_data: Final = _json_payload(raw_response)
-        # Parse response using Pydantic model for type safety
-        operation_response: Final = GeminiLongRunningOperationResponse.model_validate(response_data)
+        operation_response: Final = _operation_response(_json_payload(raw_response))
 
         operation_name: Final = operation_response.name
         is_done: Final = operation_response.done
@@ -476,9 +477,7 @@ class GeminiVideoConfig(BaseVideoConfig):
         client: Final = litellm.module_level_client
         status_response: Final = client.get(url=status_url, headers=headers)
         status_response.raise_for_status()
-        response_data: Final = _json_payload(status_response)
-
-        operation_response: Final = GeminiLongRunningOperationResponse.model_validate(response_data)
+        operation_response: Final = _operation_response(_json_payload(status_response))
 
         if not operation_response.done:
             raise ValueError(

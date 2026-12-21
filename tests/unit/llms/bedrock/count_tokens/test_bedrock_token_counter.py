@@ -381,6 +381,26 @@ async def test_mantle_failure_is_reported_with_its_status() -> None:
     assert bedrock.posted_hosts() == (RUNTIME_HOST, MANTLE_HOST)
 
 
+@pytest.mark.asyncio
+async def test_mantle_count_reply_without_a_token_count_is_reported_without_its_content() -> None:
+    bedrock: Final = _Bedrock(
+        runtime=(404, UNSUPPORTED), mantle=(200, {"count": 7, "note": "my account number is CANARY-REPLY-TEXT"})
+    )
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use="global.anthropic.claude-sonnet-5-5",
+        messages=MESSAGES,
+        contents=None,
+        deployment=DEPLOYMENT,
+        request_model="claude-sonnet-5-5",
+    )
+
+    assert result is not None
+    assert result.error is True
+    assert "input_tokens" in (result.error_message or "")
+    assert "CANARY-REPLY-TEXT" not in (result.error_message or "")
+
+
 @pytest.fixture
 def _no_aws_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     config: Final = tmp_path / "aws-config"

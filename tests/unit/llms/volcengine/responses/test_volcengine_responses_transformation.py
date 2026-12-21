@@ -2,7 +2,10 @@
 Tests for Volcengine Responses API transformation.
 """
 
-from typing import List, Literal, Optional, Union
+import datetime
+import traceback
+from collections.abc import Callable
+from typing import Final, List, Literal, Optional, Union
 
 import httpx
 import pytest
@@ -10,6 +13,8 @@ from pydantic import BaseModel, Field
 
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.volcengine.common_utils import VolcEngineError
 from litellm.llms.volcengine.responses.transformation import (
     VolcEngineResponsesAPIConfig,
 )
@@ -518,3 +523,52 @@ class TestVolcenginePep604FieldFill:
         assert validated.payload.count == 0
         assert validated.payload.parts == []
         assert validated.payload.label is None
+
+
+def _logging() -> Logging:
+    return Logging(
+        model="volcengine/demo-model",
+        messages=[],
+        stream=False,
+        call_type="responses",
+        start_time=datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="call-id",
+        function_id="function-id",
+    )
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        lambda reply: VolcEngineResponsesAPIConfig().transform_response_api_response(
+            model="volcengine/demo-model", raw_response=reply, logging_obj=_logging()
+        ),
+        lambda reply: VolcEngineResponsesAPIConfig().transform_delete_response_api_response(
+            raw_response=reply, logging_obj=_logging()
+        ),
+        lambda reply: VolcEngineResponsesAPIConfig().transform_get_response_api_response(
+            raw_response=reply, logging_obj=_logging()
+        ),
+        lambda reply: VolcEngineResponsesAPIConfig().transform_list_input_items_response(
+            raw_response=reply, logging_obj=_logging()
+        ),
+        lambda reply: VolcEngineResponsesAPIConfig().transform_cancel_response_api_response(
+            raw_response=reply, logging_obj=_logging()
+        ),
+    ],
+    ids=["create", "delete", "get", "list-input-items", "cancel"],
+)
+def test_unparseable_reply_is_left_out_of_the_error(transform: Callable[[httpx.Response], object]) -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=b'{"id": "resp_1", "output": [{"type": "message", "text": "CANARY-REPLY-TEXT',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+
+    with pytest.raises(VolcEngineError) as exc_info:
+        transform(reply)
+
+    assert exc_info.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

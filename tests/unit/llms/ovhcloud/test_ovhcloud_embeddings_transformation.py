@@ -1,4 +1,6 @@
 import datetime
+import traceback
+from typing import Final
 from unittest.mock import patch
 
 import httpx
@@ -6,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 import litellm
+from litellm.llms.ovhcloud.utils import OVHCloudException
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.ovhcloud.embedding.transformation import OVHCloudEmbeddingConfig
 from litellm.types.utils import EmbeddingResponse
@@ -125,3 +128,41 @@ def test_ovhcloud_embedding_usage_that_is_not_an_object_is_rejected(usage):
 def test_ovhcloud_embedding_token_count_that_is_not_an_integer_is_rejected(usage):
     with pytest.raises(ValidationError):
         _transform({"data": [EMBEDDING_ROW], "usage": usage})
+
+
+_CANARY: Final = "CANARY-REPLY-TEXT"
+
+
+def test_transform_embedding_response_keeps_an_unparseable_reply_out_of_the_error() -> None:
+    truncated: Final = httpx.Response(
+        200,
+        content=f'{{"object": "list", "data": [{{"object": "embedding", "embedding": "{_CANARY}'.encode(),
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="ovhcloud/BGE-M3",
+        messages=[],
+        stream=False,
+        call_type="embedding",
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="call-id",
+        function_id="function-id",
+    )
+
+    with pytest.raises(OVHCloudException) as exc_info:
+        OVHCloudEmbeddingConfig().transform_embedding_response(
+            model="BGE-M3",
+            raw_response=truncated,
+            model_response=EmbeddingResponse(),
+            logging_obj=logging_obj,
+            api_key="<API_KEY>",
+            request_data={},
+            optional_params={},
+            litellm_params={},
+        )
+
+    assert exc_info.value.status_code == 200
+    assert "200 response could not be parsed" in str(exc_info.value)
+    assert _CANARY not in str(exc_info.value)
+    assert _CANARY not in "".join(traceback.format_exception(exc_info.value))

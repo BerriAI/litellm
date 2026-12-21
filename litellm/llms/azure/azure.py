@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.logging_utils import (
     speech_request_body,
     track_llm_api_timing,
 )
+from litellm.llms.base_llm.unparseable_response import reply_wording_note
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -323,10 +324,11 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                     azure_client=azure_client, data=data, timeout=timeout, logging_obj=logging_obj
                 )
                 if not isinstance(response, BaseModel):
+                    reply_note: Final = reply_wording_note(response if isinstance(response, (str, bytes)) else None)
                     raise AzureOpenAIError(
                         status_code=500,
-                        message=f"Unexpected response from Azure: {response!r:.500}",
-                    )
+                        message=f"Unexpected response from Azure: not a chat completion{reply_note}",
+                    ) from None
                 stringified_response: Final = model_dump_provider_response(response)
                 ## LOGGING
                 logging_obj.post_call(
@@ -419,10 +421,11 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             logging_obj.model_call_details["response_headers"] = headers
 
             if not isinstance(response, BaseModel):
+                reply_note: Final = reply_wording_note(response if isinstance(response, (str, bytes)) else None)
                 raise AzureOpenAIError(
                     status_code=500,
-                    message=f"Unexpected response from Azure: {response!r:.500}",
-                )
+                    message=f"Unexpected response from Azure: not a chat completion{reply_note}",
+                ) from None
             stringified_response: Final = model_dump_provider_response(response)
             logging_obj.post_call(
                 input=data["messages"],
@@ -682,8 +685,11 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             if isinstance(response, str):
                 raise AzureOpenAIError(
                     status_code=raw_response.status_code or 500,
-                    message=f"Unexpected string response from Azure: {response[:500]}",
-                )
+                    message=(
+                        "Unexpected string response from Azure instead of an embedding response"
+                        f"{reply_wording_note(response)}"
+                    ),
+                ) from None
             stringified_response: Final = response.model_dump()
 
             ## LOGGING
@@ -789,8 +795,11 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             if isinstance(response, str):
                 raise AzureOpenAIError(
                     status_code=raw_response.status_code or 500,
-                    message=f"Unexpected string response from Azure: {response[:500]}",
-                )
+                    message=(
+                        "Unexpected string response from Azure instead of an embedding response"
+                        f"{reply_wording_note(response)}"
+                    ),
+                ) from None
             ## LOGGING
             logging_obj.post_call(
                 input=input,

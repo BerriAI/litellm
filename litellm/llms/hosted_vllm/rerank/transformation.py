@@ -15,6 +15,11 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
+from litellm.llms.base_llm.unparseable_response import (
+    UnparseableReplyError,
+    reply_wording_note,
+    unparseable_response_message,
+)
 from litellm.llms.openai.common_utils import decoded_json_object
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.rerank import (
@@ -198,10 +203,15 @@ class HostedVLLMRerankConfig(BaseRerankConfig):
         """
         try:
             raw_response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
-        except Exception:
-            raise ValueError(f"Error parsing response: {raw_response.text}, status_code={raw_response.status_code}")
+        except Exception as e:
+            raise UnparseableReplyError(
+                unparseable_response_message(raw_response, e), provider_status_code=raw_response.status_code
+            ) from None
 
-        return self._transform_response(dict(decoded_json_object(raw_response_json)))
+        reply: Final = dict(decoded_json_object(raw_response_json))
+        if reply.get("results") is None:
+            raise ValueError(f"No results found in the response{reply_wording_note(reply)}")
+        return self._transform_response(reply)
 
     def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
         return HostedVLLMRerankError(message=error_message, status_code=status_code, headers=headers)
@@ -235,14 +245,14 @@ class HostedVLLMRerankConfig(BaseRerankConfig):
         _results: Final[list[dict] | None] = response.get("results")
 
         if _results is None:
-            raise ValueError(f"No results found in the response={response}")
+            raise ValueError("No results found in the response")
 
         rerank_results: Final[list[RerankResponseResult]] = []
 
         for result in _results:
             # Validate required fields exist
             if not all(key in result for key in ["index", "relevance_score"]):
-                raise ValueError(f"Missing required fields in the result={result}")
+                raise ValueError("Missing required fields (index, relevance_score) in a rerank result")
 
             # Get document data if it exists
             document_data = result.get("document", {})

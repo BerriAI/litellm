@@ -754,16 +754,15 @@ class TestErrorHandling:
     def test_non_json_200_body_routes_through_get_error_class(self):
         # 200 but the body isn't JSON (degraded backend, CDN-injected page, etc.)
         config = TinyfishSearchConfig()
-        mock_response = _make_mock_response(
-            json_data=None, status_code=200, text="not json"
-        )
-        with pytest.raises(Exception, match='TinyFish Search: Expected JSON response, got: not json\\.') as exc_info:
+        with pytest.raises(
+            Exception, match="TinyFish Search: The provider's 200 response could not be parsed"
+        ) as exc_info:
             config.transform_search_response(
-                raw_response=mock_response, logging_obj=None
+                raw_response=httpx.Response(200, text="not json"), logging_obj=None
             )
         msg = str(exc_info.value)
-        assert "TinyFish Search:" in msg
-        assert "Expected JSON response" in msg
+        assert "JSONDecodeError" in msg
+        assert "not json" not in msg
 
     def test_wrap_error_returns_attributed_baselm_exception_directly(self):
         # Direct unit test of the private _wrap_error helper used by
@@ -786,7 +785,9 @@ class TestErrorHandling:
         # check TinyFish's schema, not their own input.
         config = TinyfishSearchConfig()
         mock_response = _make_mock_response({"query": "x"})  # no `results` key
-        with pytest.raises(Exception, match='validation error for SearchResponse') as exc_info:
+        with pytest.raises(
+            Exception, match=r"SearchResponse schema: ValidationError \(missing at results\)"
+        ) as exc_info:
             config.transform_search_response(
                 raw_response=mock_response, logging_obj=None
             )

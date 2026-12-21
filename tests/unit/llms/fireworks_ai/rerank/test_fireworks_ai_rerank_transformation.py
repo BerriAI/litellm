@@ -3,6 +3,7 @@ Tests for Fireworks AI rerank transformation functionality.
 """
 
 import json
+import traceback
 import uuid
 from typing import Final
 from unittest.mock import MagicMock
@@ -700,3 +701,38 @@ def test_deployment_whose_own_id_is_the_reranker_name_is_billed_at_its_own_query
     )
 
     assert cost == pytest.approx(162 * 0.0001)
+
+
+_REPLY_TEXT: Final = "CANARY-REPLY-TEXT"
+
+
+@pytest.mark.parametrize(
+    ("payload", "error", "names"),
+    [
+        pytest.param({"object": "list", "model": _REPLY_TEXT}, ValueError, "'data' or 'results'", id="no-results"),
+        pytest.param(
+            {"data": [{"index": 0, "document": _REPLY_TEXT}]}, ValueError, "'relevance_score'", id="result-missing-score"
+        ),
+        pytest.param(
+            {"data": [{"index": 0, "relevance_score": 0.5}], "usage": {"total_tokens": _REPLY_TEXT}},
+            ValidationError,
+            "int_parsing",
+            id="usage-not-a-number",
+        ),
+        pytest.param(
+            {"id": [_REPLY_TEXT], "data": [{"index": 0, "relevance_score": 0.5}]},
+            ValidationError,
+            "string_type",
+            id="id-not-a-string",
+        ),
+    ],
+)
+def test_transform_rerank_response_keeps_the_reply_out_of_the_error(
+    payload: dict[str, object], error: type[Exception], names: str
+):
+    with pytest.raises(error) as exc_info:
+        _transform(payload)
+
+    assert names in str(exc_info.value)
+    assert _REPLY_TEXT not in str(exc_info.value)
+    assert _REPLY_TEXT not in "".join(traceback.format_exception(exc_info.value))

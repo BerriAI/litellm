@@ -1,4 +1,5 @@
 import asyncio
+import traceback
 from collections.abc import AsyncIterator, Iterator, Sequence
 from itertools import chain
 from typing import Final
@@ -255,14 +256,18 @@ def test_text_completion_stream_finishes_each_choice_on_its_own_index(upstream: 
     assert sorted(finished) == [(0, "stop", ","), (1, "stop", ","), (2, "length", None)]
 
 
-def test_text_completion_conversion_rejects_non_streaming_choices() -> None:
-    chunk: Final = Choices()
+def test_text_completion_conversion_rejects_non_streaming_choices_without_echoing_the_chunk() -> None:
+    chunk: Final = Choices(message={"role": "assistant", "content": "CANARY-REPLY-TEXT"})
     wrapper: Final = TextCompletionStreamWrapper(completion_stream=None, model="test-model")
 
-    with pytest.raises(Exception, match="Error occurred converting to text completion object") as error:
+    with pytest.raises(
+        Exception,
+        match=r"^Error occurred converting to text completion object: "
+        r"Exception in convert_to_text_completion_object \(streaming_iterator\.py\)$",
+    ) as error:
         wrapper.convert_to_text_completion_object(chunk)
 
-    assert str(chunk) in str(error.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(error.value))
 
 
 @pytest.mark.parametrize("chunk", (None, "None"))

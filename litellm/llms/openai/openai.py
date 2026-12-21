@@ -62,6 +62,7 @@ from litellm.litellm_core_utils.recovered_provider_errors import (
 )
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, MockResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason, reply_wording_note
 from litellm.llms.custom_httpx.http_handler import normalize_keepalive_timeout
 from litellm.types.utils import (
     EmbeddingResponse,
@@ -725,8 +726,12 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             if not data.get("stream") and not hasattr(response, "model_dump"):
                 raise OpenAIError(
                     status_code=500,
-                    message=f"Empty or invalid response from LLM endpoint. Received: {response!r}. Check the reverse proxy or model server configuration.",
-                )
+                    message=(
+                        f"Empty or invalid response from LLM endpoint. Received {type(response).__name__} instead of "
+                        f"a chat completion{reply_wording_note(response)}. Check the reverse proxy or model server "
+                        "configuration."
+                    ),
+                ) from None
             return headers, response
         except openai.APITimeoutError as e:
             end_time = time.time()
@@ -785,8 +790,12 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             if not data.get("stream") and not hasattr(response, "model_dump"):
                 raise OpenAIError(
                     status_code=500,
-                    message=f"Empty or invalid response from LLM endpoint. Received: {response!r}. Check the reverse proxy or model server configuration.",
-                )
+                    message=(
+                        f"Empty or invalid response from LLM endpoint. Received {type(response).__name__} instead of "
+                        f"a chat completion{reply_wording_note(response)}. Check the reverse proxy or model server "
+                        "configuration."
+                    ),
+                ) from None
             return headers, response
         except OpenAIError:
             raise
@@ -807,8 +816,9 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         except Exception as e:
             if raw_response is not None:
                 raise Exception(
-                    f"error - {e}, Received response - {raw_response}, Type of response - {type(raw_response)}"
-                )
+                    f"error - {parse_failure_reason(e)}, Received response - {raw_response}, "
+                    f"Type of response - {type(raw_response)}"
+                ) from None
             else:
                 raise e
 
@@ -1538,41 +1548,32 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     raise e
 
                 error_headers = getattr(e, "headers", None)
-                status_code = getattr(e, "status_code", 500)
                 error_response: object = getattr(e, "response", None)
                 exception_body = getattr(e, "body", None)
                 if error_headers is None and error_response:
                     error_headers = getattr(error_response, "headers", None)
-                if response is not None and hasattr(response, "text"):
+                if type(e).__name__ == "ReadTimeout":
                     raise OpenAIError(
-                        status_code=status_code,
-                        message=f"{e}\n\nOriginal Response: {response.text}",
+                        status_code=408,
+                        message=f"{type(e).__name__}",
+                        headers=error_headers,
+                        body=exception_body,
+                    )
+                elif hasattr(e, "status_code"):
+                    raise OpenAIError(
+                        status_code=getattr(e, "status_code", 500),
+                        message=str(e),
+                        response=upstream_error_response(e),
                         headers=error_headers,
                         body=exception_body,
                     )
                 else:
-                    if type(e).__name__ == "ReadTimeout":
-                        raise OpenAIError(
-                            status_code=408,
-                            message=f"{type(e).__name__}",
-                            headers=error_headers,
-                            body=exception_body,
-                        )
-                    elif hasattr(e, "status_code"):
-                        raise OpenAIError(
-                            status_code=getattr(e, "status_code", 500),
-                            message=str(e),
-                            response=upstream_error_response(e),
-                            headers=error_headers,
-                            body=exception_body,
-                        )
-                    else:
-                        raise OpenAIError(
-                            status_code=500,
-                            message=f"{e}",
-                            headers=error_headers,
-                            body=exception_body,
-                        )
+                    raise OpenAIError(
+                        status_code=500,
+                        message=f"{e}",
+                        headers=error_headers,
+                        body=exception_body,
+                    )
 
     def get_stream_options(
         self, stream_options: Mapping[str, object] | None, api_base: str | None

@@ -15,6 +15,7 @@ from litellm._uuid import uuid
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
+from litellm.llms.base_llm.unparseable_response import reply_wording_note
 from litellm.llms.fireworks_ai.common_utils import FireworksAIMixin
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.rerank import (
@@ -30,7 +31,7 @@ from litellm.utils import catalog_with_runtime_registrations
 
 
 class _FireworksAIUsageFields(LiteLLMBaseModel):
-    model_config = ConfigDict(extra="ignore", frozen=True)
+    model_config = ConfigDict(extra="ignore", frozen=True, hide_input_in_errors=True)
 
     total_tokens: int | None = 0
     prompt_tokens: int | None = 0
@@ -46,7 +47,7 @@ class _FireworksAIResultFields(LiteLLMBaseModel):
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _JSON_OBJECTS: Final = TypeAdapter(Iterable[Mapping[str, object]], config=ConfigDict(hide_input_in_errors=True))
-_STR: Final = TypeAdapter(str)
+_STR: Final = TypeAdapter(str, config=ConfigDict(hide_input_in_errors=True))
 _DECODED_JSON: Final = TypeAdapter(object)
 _PRICE: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
 
@@ -283,14 +284,19 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
         _results: Final = response_json.get("data") or response_json.get("results")
 
         if _results is None:
-            raise ValueError(f"No results found in the response={raw_response_json}")
+            raise ValueError(
+                f"No results found in the response, it has no 'data' or 'results' field"
+                f"{reply_wording_note(response_json)}"
+            ) from None
 
         rerank_results: Final[list[RerankResponseResult]] = []
 
         for result in _JSON_OBJECTS.validate_python(_results):
             # Validate required fields exist
             if not all(key in result for key in ["index", "relevance_score"]):
-                raise ValueError(f"Missing required fields in the result={result}")
+                raise ValueError(
+                    "Missing required fields in a result, each needs 'index' and 'relevance_score'"
+                ) from None
 
             # Get document data - Fireworks AI returns document as a string directly
             document_text = result.get("document")

@@ -6,6 +6,11 @@ from pydantic import TypeAdapter
 
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.unparseable_response import (
+    UnparseableReplyError,
+    parse_failure_reason,
+    reply_wording_note,
+)
 from litellm.types.llms.cohere import CohereV2StreamedToolCall
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import (
@@ -180,7 +185,8 @@ class ModelResponseIterator:
         except StopIteration:
             raise StopIteration
         except ValueError as e:
-            raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {chunk}")
+            reply_note: Final = reply_wording_note(chunk if isinstance(chunk, (str, bytes)) else None)
+            raise RuntimeError(f"Error parsing chunk: {parse_failure_reason(e)}{reply_note}") from None
 
     def convert_str_chunk_to_generic_chunk(self, chunk: str) -> GenericStreamingChunk:
         """
@@ -218,7 +224,8 @@ class ModelResponseIterator:
         except StopAsyncIteration:
             raise StopAsyncIteration
         except ValueError as e:
-            raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {chunk}")
+            reply_note: Final = reply_wording_note(chunk if isinstance(chunk, (str, bytes)) else None)
+            raise RuntimeError(f"Error parsing chunk: {parse_failure_reason(e)}{reply_note}") from None
 
 
 class CohereV2ModelResponseIterator:
@@ -364,7 +371,8 @@ class CohereV2ModelResponseIterator:
             )
 
         except Exception as e:
-            raise ValueError(f"Failed to parse v2 chunk: {e}, chunk: {chunk}")
+            reply_note: Final = reply_wording_note(_DECODED_JSON.validate_python(chunk))
+            raise UnparseableReplyError(f"Failed to parse v2 chunk: {parse_failure_reason(e)}{reply_note}") from None
 
     # Sync iterator
     def __iter__(self) -> "CohereV2ModelResponseIterator":
@@ -383,7 +391,8 @@ class CohereV2ModelResponseIterator:
         except StopIteration:
             raise StopIteration
         except ValueError as e:
-            raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {chunk}")
+            reply_note: Final = reply_wording_note(chunk if isinstance(chunk, (str, bytes)) else None)
+            raise RuntimeError(f"Error parsing chunk: {parse_failure_reason(e)}{reply_note}") from None
 
     def convert_str_chunk_to_generic_chunk(self, chunk: str) -> GenericStreamingChunk:
         """
@@ -401,9 +410,9 @@ class CohereV2ModelResponseIterator:
         data_json: Final = _DECODED_JSON.validate_python(json.loads(str_line))
         if isinstance(data_json, dict):
             return self.chunk_parser(chunk=data_json)
-        raise ValueError(
-            f"Failed to parse v2 chunk: {type(data_json).__name__!r} object has no attribute 'get', chunk: {data_json}"
-        )
+        raise UnparseableReplyError(
+            f"Failed to parse v2 chunk: {type(data_json).__name__!r} object has no attribute 'get'"
+        ) from None
 
     # Async iterator
     def __aiter__(self) -> "CohereV2ModelResponseIterator":
@@ -423,4 +432,5 @@ class CohereV2ModelResponseIterator:
         except StopAsyncIteration:
             raise StopAsyncIteration
         except ValueError as e:
-            raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {chunk}")
+            reply_note: Final = reply_wording_note(chunk if isinstance(chunk, (str, bytes)) else None)
+            raise RuntimeError(f"Error parsing chunk: {parse_failure_reason(e)}{reply_note}") from None

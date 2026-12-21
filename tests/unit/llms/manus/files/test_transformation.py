@@ -1,5 +1,7 @@
 import json
 import time
+import traceback
+from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import Mock
 
@@ -9,6 +11,7 @@ import respx
 from pydantic import ValidationError
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.manus.files.transformation import ManusFilesConfig
 from litellm.types.llms.openai import OpenAIFileObject
 
@@ -199,3 +202,36 @@ async def test_manus_file_create_retrieve_list_delete(
     assert tuple(file.id for file in listed) == (file_id,)
     assert (deleted.id, deleted.deleted) == (file_id, True)
     assert all(route.call_count == 1 for route in (create_route, upload_route, retrieve_route, list_route, delete_route))
+
+
+def test_create_file_response_rejects_a_file_the_file_object_cannot_hold_without_echoing_it(
+    caplog: pytest.LogCaptureFixture,
+):
+    reply: Final = httpx.Response(
+        200,
+        content=b'{"id": ["CANARY-REPLY-TEXT"], "filename": "notes.txt"}',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="manus",
+        messages=[],
+        stream=False,
+        call_type="acreate_file",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="manus-file-unparseable",
+        function_id="manus-file-unparseable",
+    )
+
+    with (
+        caplog.at_level("ERROR"),
+        pytest.raises(ValueError, match="Error parsing Manus file response: ValidationError") as raised,
+    ):
+        ManusFilesConfig().transform_create_file_response(
+            model=None, raw_response=reply, logging_obj=logging_obj, litellm_params={}
+        )
+
+    assert any(record.getMessage().startswith("Error parsing Manus file response") for record in caplog.records)
+    assert "CANARY-REPLY-TEXT" not in caplog.text
+    assert "CANARY-REPLY-TEXT" not in str(raised.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(raised.value))

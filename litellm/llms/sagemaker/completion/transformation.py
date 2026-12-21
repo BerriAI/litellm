@@ -4,7 +4,6 @@ Translate from OpenAI's `/v1/chat/completions` to Sagemaker's `/invoke`
 In the Huggingface TGI format.
 """
 
-import json
 import time
 import types
 from collections.abc import Mapping
@@ -21,6 +20,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     render_custom_prompt_template,
 )
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.unparseable_response import UnparseableReplyError, unparseable_response_message
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, Usage
 from litellm.utils import token_counter
@@ -38,10 +38,11 @@ else:
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
-def _concatenated(prefix: str, value: object) -> str:
+def _text_field(choice: object, field: str) -> str:
+    value: Final = subscript(choice, field)
     if isinstance(value, str):
-        return prefix + value
-    raise TypeError(f'can only concatenate str (not "{type(value).__name__}") to str')
+        return value
+    raise UnparseableReplyError(f"{field} is a {type(value).__name__}, not a string")
 
 
 class SagemakerConfig(BaseConfig):
@@ -228,24 +229,20 @@ class SagemakerConfig(BaseConfig):
             )
             completion_output = ""
             if json_contains(completion_response_choices, "generation"):
-                completion_output = _concatenated(
-                    completion_output, subscript(completion_response_choices, "generation")
-                )
+                completion_output = _text_field(completion_response_choices, "generation")
             elif json_contains(completion_response_choices, "generated_text"):
-                completion_output = _concatenated(
-                    completion_output, subscript(completion_response_choices, "generated_text")
-                )
+                completion_output = _text_field(completion_response_choices, "generated_text")
 
             # check if the prompt template is part of output, if so - filter it out
             if completion_output.startswith(prompt) and "<s>" in prompt:
                 completion_output = completion_output.replace(prompt, "", 1)
 
             model_response.choices[0].message.content = completion_output
-        except Exception:
+        except Exception as e:
             raise SagemakerError(
-                message=f"LiteLLM Error: Unable to parse sagemaker RAW RESPONSE {json.dumps(completion_response)}",
+                message=unparseable_response_message(raw_response, e),
                 status_code=500,
-            )
+            ) from None
 
         ## CALCULATING USAGE - baseten charges on time, not tokens - have some mapping of cost here.
         prompt_tokens: Final = token_counter(

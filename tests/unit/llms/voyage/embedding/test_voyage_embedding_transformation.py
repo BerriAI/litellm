@@ -1,4 +1,5 @@
 import datetime
+import traceback
 from typing import Final
 
 import httpx
@@ -6,7 +7,7 @@ import pytest
 from pydantic import ValidationError
 
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.llms.voyage.embedding.transformation import VoyageEmbeddingConfig
+from litellm.llms.voyage.embedding.transformation import VoyageEmbeddingConfig, VoyageError
 from litellm.types.utils import EmbeddingResponse
 from litellm.utils import get_optional_params_embeddings
 
@@ -130,3 +131,41 @@ def test_voyage_embedding_request_only_carries_encoding_formats_voyage_accepts(
     optional_params: Final = get_optional_params_embeddings(model=model, custom_llm_provider="voyage", **openai_params)
 
     assert optional_params == expected
+
+
+_CANARY: Final = "CANARY-REPLY-TEXT"
+
+
+def test_transform_embedding_response_keeps_an_unparseable_reply_out_of_the_error() -> None:
+    truncated: Final = httpx.Response(
+        200,
+        content=f'{{"object": "list", "data": [{{"object": "embedding", "embedding": "{_CANARY}'.encode(),
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="voyage/voyage-3.5",
+        messages=[],
+        stream=False,
+        call_type="embedding",
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="call-id",
+        function_id="function-id",
+    )
+
+    with pytest.raises(VoyageError) as exc_info:
+        VoyageEmbeddingConfig().transform_embedding_response(
+            model="voyage-3.5",
+            raw_response=truncated,
+            model_response=EmbeddingResponse(),
+            logging_obj=logging_obj,
+            api_key="<API_KEY>",
+            request_data={},
+            optional_params={},
+            litellm_params={},
+        )
+
+    assert exc_info.value.status_code == 200
+    assert "200 response could not be parsed" in str(exc_info.value)
+    assert _CANARY not in str(exc_info.value)
+    assert _CANARY not in "".join(traceback.format_exception(exc_info.value))

@@ -3942,6 +3942,20 @@ class TestModelDiscovery:
         assert "invalid x-api-key" in str(exc_info.value)
         assert reflected_payload not in str(exc_info.value)
 
+    def test_get_models_page_that_fails_validation_names_the_field_without_the_reply(
+        self, monkeypatch, clean_anthropic_env
+    ):
+        from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_REGULAR_KEY)
+        client: Final = RecordingModelsClient(responses=[_models_page_response({"data": [{"id": ["CANARY-REPLY-TEXT"]}]})])
+        monkeypatch.setattr("litellm.module_level_client", client)
+
+        with pytest.raises(Exception, match=r"HTTP 200: ValidationError \(string_type at data\.0\.id\)$") as exc_info:  # noqa: B017  # the callee raises a bare Exception; match pins the text
+            AnthropicModelInfo().get_models(api_base="https://api.anthropic.com")
+
+        assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+
     def test_discover_models_threads_litellm_params_into_wif(self, monkeypatch, wif_engine):
         """The gap this phase fixes: get_models only ever saw api_key/api_base, so a WIF source
         configured in litellm_params (rather than ANTHROPIC_* env vars) could not discover."""

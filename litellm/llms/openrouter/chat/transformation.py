@@ -366,10 +366,10 @@ class OpenRouterChatCompletionStreamingHandler(BaseModelResponseIterator):
                 set_hidden_params(model_response, {"upstream_provider": upstream_provider})
         except KeyError as e:
             raise OpenRouterException(
-                message=f"KeyError: {e}, Got unexpected response from OpenRouter: {chunk}",
+                message=f"KeyError: {e}, Got unexpected response from OpenRouter",
                 status_code=400,
                 headers={"Content-Type": "application/json"},
-            )
+            ) from None
         except Exception as e:
             raise e
         else:

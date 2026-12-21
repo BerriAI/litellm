@@ -1,10 +1,13 @@
 import datetime
+import traceback
+from unittest.mock import Mock
 
 import httpx
 import pytest
 from pydantic import ValidationError
 
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.infinity.common_utils import InfinityError
 from litellm.llms.infinity.embedding.transformation import InfinityEmbeddingConfig
 from litellm.types.utils import EmbeddingResponse
 
@@ -87,3 +90,22 @@ def test_infinity_embedding_usage_that_is_not_an_object_is_rejected(usage):
 def test_infinity_embedding_token_count_that_is_not_an_integer_is_rejected(usage):
     with pytest.raises(ValidationError):
         _transform({"data": [EMBEDDING_ROW], "usage": usage})
+
+
+def test_infinity_embedding_truncated_reply_stays_out_of_the_error():
+    with pytest.raises(InfinityError) as exc_info:
+        InfinityEmbeddingConfig().transform_embedding_response(
+            model="bge-small",
+            raw_response=httpx.Response(
+                200,
+                content=b'{"data": [{"object": "embedding", "note": "CANARY-REPLY-TEXT',
+                headers={"content-type": "application/json"},
+                request=httpx.Request("POST", "https://example.invalid"),
+            ),
+            model_response=EmbeddingResponse(),
+            logging_obj=Mock(),
+        )
+
+    assert exc_info.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

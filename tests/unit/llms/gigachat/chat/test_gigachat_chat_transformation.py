@@ -8,6 +8,7 @@ get_model_response_iterator, and get_error_class.
 """
 
 import json
+import traceback
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -791,7 +792,32 @@ class TestTransformResponse:
                 litellm_params={},
                 encoding=None,
             )
-        assert "Invalid JSON response" in str(exc_info.value.message)
+        assert exc_info.value.status_code == 500
+        assert exc_info.value.message == "not json"
+
+    def test_truncated_success_body_raises_without_echoing_the_reply(self):
+        raw: Final = httpx.Response(
+            status_code=200,
+            headers={"content-type": "application/json"},
+            content=b'{"choices": [{"message": {"content": "CANARY-REPLY-TEXT',
+            request=httpx.Request("POST", "https://example.invalid"),
+        )
+        with pytest.raises(GigaChatError) as exc_info:
+            self.config.transform_response(
+                model="gigachat/GigaChat",
+                raw_response=raw,
+                model_response=ModelResponse(),
+                logging_obj=MagicMock(),
+                request_data={},
+                messages=[],
+                optional_params={},
+                litellm_params={},
+                encoding=None,
+            )
+        assert exc_info.value.status_code == 200
+        assert "200 response could not be parsed" in str(exc_info.value)
+        assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+        assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
 
     def test_empty_choices(self):
         raw = _make_httpx_response({

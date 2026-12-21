@@ -9,6 +9,7 @@ from pydantic import ConfigDict, TypeAdapter
 import litellm
 from litellm.constants import REPLICATE_POLLING_DELAY_SECONDS
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
 replicate_config: Final = ReplicateConfig()
-_JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True))
+_JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True, hide_input_in_errors=True))
 _POLLED_PREDICTION: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True, hide_input_in_errors=True))
 _TEXTS: Final = TypeAdapter(Iterable[str], config=ConfigDict(strict=True, hide_input_in_errors=True))
 
@@ -52,12 +53,12 @@ def handle_prediction_response_streaming(
             if "output" in response_data:
                 try:
                     output_string = "".join(_TEXTS.validate_python(response_data["output"]))
-                except Exception:
+                except Exception as e:
                     raise ReplicateError(
                         status_code=422,
-                        message="Unable to parse response. Got={}".format(response_data["output"]),
+                        message=f"Unable to parse response. 'output' is not text: {parse_failure_reason(e)}",
                         headers=response.headers,
-                    )
+                    ) from None
                 new_output = output_string[len(previous_output) :]
                 print_verbose(f"New chunk: {new_output}")
                 yield {"output": new_output, "status": status}
@@ -101,18 +102,18 @@ async def async_handle_prediction_response_streaming(
                 try:
                     # If output is None or not a list, treat as empty string
                     if isinstance(response_data["output"], list):
-                        output_string = "".join(response_data["output"])
+                        output_string = "".join(_TEXTS.validate_python(response_data["output"]))
                     elif response_data["output"] is None:
                         output_string = ""
                     else:
                         # fallback for other types; convert to string safely
                         output_string = str(response_data["output"])
-                except Exception:
+                except Exception as e:
                     raise ReplicateError(
                         status_code=422,
-                        message="Unable to parse response. Got={}".format(response_data.get("output", None)),
+                        message=f"Unable to parse response. 'output' is not text: {parse_failure_reason(e)}",
                         headers=response.headers,
-                    )
+                    ) from None
                 new_output = output_string[len(previous_output) :]
                 print_verbose(f"New chunk: {new_output}")
                 yield {"output": new_output, "status": status}

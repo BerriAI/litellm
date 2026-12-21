@@ -19,6 +19,7 @@ from litellm.llms.base_llm.text_to_speech.transformation import (
     BaseTextToSpeechConfig,
     TextToSpeechRequestData,
 )
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.secret_managers.main import get_secret_str
 
 if TYPE_CHECKING:
@@ -165,12 +166,12 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
             response_json: Final = _JSON_OBJECT.validate_python(raw_response.json())
         except ValidationError:
             raise
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError) as e:
             raise MistralTextToSpeechException(
                 status_code=raw_response.status_code,
-                message=f"Non-JSON response from Mistral speech API: {raw_response.text[:500]}",
+                message=f"Non-JSON response from Mistral speech API: {unparseable_response_message(raw_response, e)[:500]}",
                 headers=raw_response.headers,
-            )
+            ) from None
         audio_b64: Final = response_json.get("audio_data")
         if not isinstance(audio_b64, str) or not audio_b64:
             raise MistralTextToSpeechException(

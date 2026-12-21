@@ -124,6 +124,7 @@ from litellm.llms.anthropic.wif import get_anthropic_wif_token
 from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
 from litellm.llms.base_llm.auth.provider_oauth import provider_oauth_token
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.bedrock.common_utils import (
     bedrock_price_region,
     bedrock_runtime_endpoint,
@@ -1216,11 +1217,28 @@ def _provider_error(
     if failure is None:
         return None
     status, text, headers = failure
-    provider_error: Final = _config_error(status, text, headers, request, request_provider)
+    provider_error: Final = _config_error(
+        status, _failure_text(status, text, headers), headers, request, request_provider
+    )
     if transport is not None and isinstance(provider_error, BaseLLMException):
         # Python's `_handle_error` gives a failure without a response the status 500.
         provider_error.status_code_is_synthesized = True
     return provider_error
+
+
+def _failure_text(status: int, text: str, headers: Sequence[tuple[str, str]]) -> str:
+    reply: Final = httpx.Response(status, content=text.encode(), headers=headers)
+    if reply.is_error:
+        return text
+    try:
+        json.loads(text)
+    except json.JSONDecodeError as e:
+        return unparseable_response_message(reply, e)
+    return unparseable_response_message(reply, "not a Messages API response")
+
+
+def _unparsed_reply(provider_error: Exception) -> bool:
+    return isinstance(provider_error, BaseLLMException) and not httpx.codes.is_error(provider_error.status_code)
 
 
 def _config_error(
@@ -1457,7 +1475,9 @@ def map_failure(
             _mapped_kwargs(request, request_provider),
             optional_str(request.get("api_base")),
         )
-    return _public_provider_error(provider_error, error, request, request_provider)
+    return _public_provider_error(
+        provider_error, provider_error if _unparsed_reply(provider_error) else error, request, request_provider
+    )
 
 
 def _drop_params(kwargs: Mapping[str, object]) -> bool:

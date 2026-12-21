@@ -1,7 +1,9 @@
 import copy
 import json
 import logging
+import traceback
 from collections.abc import Callable
+from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -15,9 +17,10 @@ from litellm._logging import verbose_logger
 from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.cost_calculator import response_cost_calculator
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.fireworks_ai.chat.transformation import FireworksAIConfig
-from litellm.llms.fireworks_ai.common_utils import get_fireworks_session_id
+from litellm.llms.fireworks_ai.common_utils import FireworksAIException, get_fireworks_session_id
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
     Function,
@@ -2595,3 +2598,38 @@ def test_firerouter_reported_cost_is_billed_as_is_and_served_model_header_is_kep
         )
         == 0.004
     )
+
+
+def test_reply_that_fails_to_parse_keeps_the_reply_text_out_of_the_error() -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=b'{"choices": [{"message": {"content": "CANARY-REPLY-TEXT',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="fireworks_ai/accounts/fireworks/models/llama-v3-70b-instruct",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="unparseable-reply",
+        function_id="unparseable-reply",
+    )
+
+    with pytest.raises(FireworksAIException) as exc_info:
+        FireworksAIConfig().transform_response(
+            model=_NON_REASONING_MODEL,
+            raw_response=reply,
+            model_response=ModelResponse(),
+            logging_obj=logging_obj,
+            request_data={},
+            messages=[],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert exc_info.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

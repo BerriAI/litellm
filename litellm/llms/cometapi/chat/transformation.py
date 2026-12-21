@@ -201,9 +201,9 @@ class CometAPIChatCompletionStreamingHandler(BaseModelResponseIterator):
             )
         except KeyError as e:
             raise CometAPIException(
-                message=f"KeyError: {e}, Got unexpected response from CometAPI: {chunk}",
+                message=f"KeyError: {e}, Got unexpected response from CometAPI",
                 status_code=400,
                 headers={"Content-Type": "application/json"},
-            )
+            ) from None
         except Exception as e:
             raise e

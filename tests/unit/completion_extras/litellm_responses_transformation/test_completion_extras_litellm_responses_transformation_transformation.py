@@ -6683,6 +6683,21 @@ def test_transform_response_zero_choices_not_incomplete_still_raises():
         _call_transform_response(handler, raw_response)
 
 
+def test_transform_response_with_only_reasoning_names_the_item_types_without_the_reasoning_text() -> None:
+    reasoning: Final = ResponseReasoningItem(
+        id="rs_only",
+        summary=[Summary(text="CANARY-REPLY-TEXT", type="summary_text")],
+        type="reasoning",
+        content=None,
+        encrypted_content=None,
+        status=None,
+    )
+    raw_response: Final = _make_empty_responses_api_response().model_copy(update={"output": [reasoning]})
+
+    with pytest.raises(ValueError, match=r"^Unknown items in responses API response: \['reasoning'\]$"):
+        _call_transform_response(LiteLLMResponsesTransformationHandler(), raw_response)
+
+
 def test_transform_response_completed_with_reasonless_incomplete_details_keeps_stop():
     from openai.types.responses import ResponseOutputMessage, ResponseOutputText
 

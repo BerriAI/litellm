@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Final
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
+from litellm.llms.base_llm.unparseable_response import reply_wording_note
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -308,7 +309,7 @@ class VertexAIRAGIngestion(BaseRAGIngestion, VertexBase):
                 if corpus_name:
                     return corpus_name
                 else:
-                    raise Exception(f"No corpus name in operation response: {operation_data}")
+                    raise Exception(f"No corpus name in operation response{reply_wording_note(operation_data)}")
 
             verbose_logger.debug("Operation not done yet, attempt %s/%s", attempt + 1, max_retries)
             await asyncio.sleep(retry_delay)

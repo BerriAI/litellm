@@ -3,6 +3,7 @@ import contextlib
 import gzip
 import io
 import json
+import traceback
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from functools import partial
 from itertools import chain
@@ -629,10 +630,12 @@ async def test_streamed_prompt_too_long_and_unsafe_content_raise_the_errors_fall
 @pytest.mark.parametrize("route", ("responses", "messages"))
 @pytest.mark.asyncio
 @respx.mock
-async def test_a_non_json_answer_surfaces_its_body_text(route: Literal["responses", "messages"]) -> None:
+async def test_a_non_json_answer_names_its_status_without_echoing_the_body(
+    route: Literal["responses", "messages"],
+) -> None:
     path: Final = "/api/v1/responses" if route == "responses" else "/api/anthropic/v1/messages"
     respx.post(f"{BASE}{path}").respond(
-        content=b"<html>gateway maintenance</html>", headers={"content-type": "text/html"}
+        content=b"<html>CANARY-REPLY-TEXT gateway maintenance</html>", headers={"content-type": "text/html"}
     )
     call: Final = (
         (lambda: litellm.aresponses(model=f"bigmodel/{MODEL}", input="Hello"))
@@ -643,9 +646,11 @@ async def test_a_non_json_answer_surfaces_its_body_text(route: Literal["response
             )
         )
     )
-    with pytest.raises(Exception, match="gateway maintenance") as raised:
+    with pytest.raises(Exception, match=r"200 response could not be parsed \(text/html") as raised:
         await call()
     assert "validation error" not in str(raised.value)
+    assert "CANARY-REPLY-TEXT" not in str(raised.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(raised.value))
 
 
 @pytest.mark.parametrize("stream", (False, True))
