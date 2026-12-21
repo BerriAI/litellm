@@ -192,6 +192,46 @@ def test_llm_shield_guardrail_config(monkeypatch: pytest.MonkeyPatch):
     assert registered[0].guardrail_name == "llm_shield_proxy"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "used"),
+    [({}, 10.0), ({"timeout": 45}, 45.0), ({"timeout": "2.5"}, 2.5), ({"timeout": 0}, 10.0), ({"timeout": -1}, 10.0)],
+)
+async def test_configured_timeout_reaches_every_shield_call(
+    monkeypatch: pytest.MonkeyPatch, configured: dict[str, object], used: float
+):
+    monkeypatch.setattr(litellm, "guardrail_name_config_map", {})
+    monkeypatch.setattr(litellm, "callbacks", [])
+    init_guardrails_v2(
+        all_guardrails=[
+            {
+                "guardrail_name": "shield-with-timeout",
+                "litellm_params": {
+                    "guardrail": "llm_shield_proxy",
+                    "mode": ["pre_call", "post_call"],
+                    "default_on": True,
+                    "api_base": "http://shield.test",
+                    **configured,
+                },
+            }
+        ],
+        config_file_path="",
+    )
+    guardrail = next(cb for cb in litellm.callbacks if isinstance(cb, LLMShieldProxyGuardrail))
+    shield = _mock_post(guardrail, {"texts": ["[EMAIL_1]"]}, {"texts": ["a@b.com"]}, {"text": "a@b.com", "carry": ""})
+    data: dict = {"messages": [{"role": "user", "content": "a@b.com"}]}
+
+    await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
+    await guardrail.async_post_call_success_hook(
+        data=data,
+        user_api_key_dict=None,
+        response=ModelResponse(choices=[Choices(message=Message(content="[EMAIL_1]"))]),
+    )
+    await _restore_stream(guardrail, [_chunk("[EMAIL_1]", finish_reason="stop")])
+
+    assert [call.kwargs["timeout"] for call in shield.await_args_list] == [used, used, used]
+
+
 class TestLLMShieldProxyInitialization:
     def test_api_base_defaults_to_localhost(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.delenv("LLM_SHIELD_PROXY_API_BASE", raising=False)

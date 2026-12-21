@@ -18,6 +18,13 @@ class LLMShieldProxyGuardrailConfigModel(GuardrailConfigModel):
             "environment variable is checked, then `http://localhost:8000`."
         ),
     )
+    timeout: float | None = Field(
+        default=None,
+        description=(
+            "Timeout for each LLM Shield Proxy call, in seconds. Must be positive. A call that takes longer "
+            "blocks the request. Defaults to 10 seconds."
+        ),
+    )
 
     @staticmethod
     def ui_friendly_name() -> str:

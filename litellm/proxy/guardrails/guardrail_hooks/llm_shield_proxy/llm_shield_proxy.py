@@ -140,12 +140,14 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
         guardrail_name: str = GUARDRAIL_NAME,
         api_base: str | None = None,
         api_key: str | None = None,
+        timeout: float | None = None,
         **kwargs: Unpack[_CustomGuardrailOptions],  # noqa: LIT008  # kwargs-ok: forwarded verbatim to CustomGuardrail.__init__
     ) -> None:
         self.async_handler = get_async_httpx_client(llm_provider=httpxSpecialProvider.GuardrailCallback)
         env_base: Final = os.environ.get("LLM_SHIELD_PROXY_API_BASE")
         self.api_base: Final = (api_base or env_base or _DEFAULT_API_BASE).rstrip("/")
         self.api_key: Final = api_key or os.environ.get("LLM_SHIELD_PROXY_API_KEY")
+        self.timeout = timeout if timeout is not None and timeout > 0 else _DEFAULT_TIMEOUT_SECONDS
         super().__init__(guardrail_name=guardrail_name, **kwargs)
 
     @classmethod
@@ -242,7 +244,7 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
                 f"{self.api_base}{path}",
                 headers=self._headers(session_id),
                 json=payload,
-                timeout=_DEFAULT_TIMEOUT_SECONDS,
+                timeout=self.timeout,
             )
             response.raise_for_status()
             return _SHIELD_BODY.validate_python(response.json(), strict=True)
