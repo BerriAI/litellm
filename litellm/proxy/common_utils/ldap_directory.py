@@ -750,6 +750,20 @@ def _dn_member(
     return next((failure for failure in (user, found_groups.get(dn.key)) if isinstance(failure, DirectoryError)), None)
 
 
+def _needs_entry_read(
+    key: DnKey,
+    searched: Mapping[DnKey, _Entry | DirectoryError],
+    found_group: _Entry | DirectoryError | None,
+    searching: bool,
+) -> bool:
+    if searched.get(key, _FAILED_SEARCH) != _FAILED_SEARCH:
+        return False
+    if not isinstance(found_group, _Entry):
+        return True
+    unanswered: Final = not searching or key in searched
+    return unanswered and (not _values(found_group, "objectClass") or _is_person(found_group))
+
+
 @dataclass(frozen=True, slots=True)
 class _Walk:
     groups: Mapping[DnKey, _Members]
@@ -792,9 +806,7 @@ def _next_level(
         stop,
     )
     unresolved: Final = frozenset(
-        dn.key
-        for dn in candidates
-        if searched.get(dn.key, _FAILED_SEARCH) == _FAILED_SEARCH and not isinstance(found_groups.get(dn.key), _Entry)
+        dn.key for dn in candidates if _needs_entry_read(dn.key, searched, found_groups.get(dn.key), searching)
     )
     missed: Final = tuple(
         sorted((dn.key, value) for value, dn in parsed.items() if dn is not None and dn.key in unresolved)
@@ -806,7 +818,7 @@ def _next_level(
             **{
                 key: _group_members(client, settings, entry, stop)
                 for key, entry in found_groups.items()
-                if isinstance(entry, _Entry)
+                if isinstance(entry, _Entry) and users.get(key) in (None, _FAILED_SEARCH, _REFERRED)
             },
         }
     )
