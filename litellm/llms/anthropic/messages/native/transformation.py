@@ -19,7 +19,6 @@ from litellm.anthropic_beta_headers_manager import (
     has_beta_headers_config,
     is_beta_header_supported_by_bundled_config,
 )
-from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX
 from litellm.exceptions import AuthenticationError, UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, keyword_arguments
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -56,6 +55,7 @@ from ...common_utils import (
     context_management_betas,
     disables_thinking,
     drop_clear_thinking_edits_for_model,
+    is_billing_header,
     is_claude_model_target,
     is_malformed_billing_header,
     merge_anthropic_beta_headers,
@@ -284,12 +284,8 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         """
         return False
 
-    def _system_without_stripped_billing_metadata(self, system_param):
-        if self.should_strip_billing_metadata():
-            return self._filter_billing_headers_from_system(system_param)
-        if self.should_strip_malformed_billing_metadata():
-            return self._filter_billing_headers_from_system(system_param, only_malformed=True)
-        return system_param
+    def _strips_some_billing_metadata(self) -> bool:
+        return self.should_strip_billing_metadata() or self.should_strip_malformed_billing_metadata()
 
     def hoists_wrapped_defer_loading(self, model: str) -> bool:
         return is_claude_model_target(self._resolved_provider, model)
@@ -313,11 +309,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         Returns:
             Filtered system parameter (string or list), or None if all content was filtered
         """
-        is_dropped: Final = (
-            is_malformed_billing_header
-            if only_malformed
-            else lambda text: text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
-        )
+        is_dropped: Final = is_malformed_billing_header if only_malformed else is_billing_header
         if isinstance(system_param, str):
             # If it's a string and starts with billing header, filter it out
             if is_dropped(system_param):
@@ -422,7 +414,13 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             )
             for block in as_system_content_blocks(source)
         ]
-        filtered_system: Final = self._system_without_stripped_billing_metadata(system_content)
+        filtered_system: Final = (
+            self._filter_billing_headers_from_system(
+                system_content, only_malformed=not self.should_strip_billing_metadata()
+            )
+            if self._strips_some_billing_metadata()
+            else system_content
+        )
         if filtered_system:
             anthropic_messages_request["system"] = filtered_system
         else:
@@ -912,8 +910,10 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             raise dropped_sampling_params
 
         system_param: Final = anthropic_messages_optional_request_params.get("system")
-        if system_param is not None:
-            filtered_system: Final = self._system_without_stripped_billing_metadata(system_param)
+        if self._strips_some_billing_metadata() and system_param is not None:
+            filtered_system: Final = self._filter_billing_headers_from_system(
+                system_param, only_malformed=not self.should_strip_billing_metadata()
+            )
             if filtered_system is not None and len(filtered_system) > 0:
                 anthropic_messages_optional_request_params["system"] = filtered_system
             else:

@@ -606,12 +606,14 @@ def is_claude_code_billing_header(text: object, *, only_claude_code_fields: bool
     )
 
 
+def is_billing_header(text: str) -> bool:
+    return text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+
+
 def is_malformed_billing_header(text: str) -> bool:
     """Text with the billing prefix that is not Claude Code's attribution. Vertex AI and Bedrock
     answer 400 to a system prompt that leads with it."""
-    return text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX) and not is_claude_code_billing_header(
-        text.partition("\n")[0]
-    )
+    return is_billing_header(text) and not is_claude_code_billing_header(text.partition("\n")[0])
 
 
 def claude_code_billing_header_text(system: object, *, only_claude_code_fields: bool = False) -> str | None:

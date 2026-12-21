@@ -2628,7 +2628,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                         is_blank_text = not text_value.strip() if isinstance(text_value, str) else not text_value
                         if _content.get("type") == "text" and is_blank_text:
                             continue
-                        if _content.get("type") == "text" and text_value and self._strips_billing_metadata(text_value):
+                        if (
+                            _content.get("type") == "text"
+                            and isinstance(text_value, str)
+                            and self._strips_billing_metadata(text_value)
+                        ):
                             continue
                         anthropic_system_message_content = AnthropicSystemMessageContent(
                             type=_content.get("type"),

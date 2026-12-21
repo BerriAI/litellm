@@ -7161,7 +7161,9 @@ def _system_sent_upstream(module_path: str, class_name: str, billing_text: str) 
         return [
             block["text"]
             for block in config.translate_system_message(
-                messages=[{"role": "system", "content": [billing_block, {"type": "text", "text": "real system prompt"}]}]
+                messages=[
+                    {"role": "system", "content": [billing_block, {"type": "text", "text": "real system prompt"}]}
+                ]
             )
         ]
     request: Final = config.transform_anthropic_messages_request(
@@ -7193,9 +7195,7 @@ def test_bedrock_invoke_keeps_claude_codes_billing_block(module_path, class_name
 
 
 @pytest.mark.parametrize(("module_path", "class_name"), _VERTEX_HOSTS)
-@pytest.mark.parametrize(
-    "billing_text", (BILLING_HEADER_BLOCK["text"], *_BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS)
-)
+@pytest.mark.parametrize("billing_text", (BILLING_HEADER_BLOCK["text"], *_BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS))
 def test_vertex_ai_keeps_billing_blocks_out_of_the_cached_system_prefix(module_path, class_name, billing_text):
     """Vertex AI hashes the block into the prompt cache prefix, so each conversation would rewrite the cache."""
     assert _system_sent_upstream(module_path, class_name, billing_text) == ["real system prompt"]
@@ -11398,9 +11398,7 @@ def test_json_mode_preamble_preserves_refusal_provider_fields():
 
 def test_json_mode_text_without_tool_call_is_unchanged():
     body: Final = _json_mode_message_body("tool_use", None)
-    result: Final = _transform_json_mode_body(
-        {**body, "content": [{"type": "text", "text": "A plain response."}]}
-    )
+    result: Final = _transform_json_mode_body({**body, "content": [{"type": "text", "text": "A plain response."}]})
 
     message: Final = result.choices[0].message
     assert message.content == "A plain response."
