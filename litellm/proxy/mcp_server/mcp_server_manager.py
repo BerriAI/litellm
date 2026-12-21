@@ -2425,6 +2425,8 @@ class MCPServerManager:
         # empty result, or failure). Used to throttle re-probes for servers that do
         # not return instructions, and to apply a short cooldown after failures.
         self._upstream_initialize_instructions_probed_at: dict[str, float] = {}
+        # Kept across catalog reloads, which run more often than the cooldown lasts.
+        self._initialize_listing_failed_at: Final[dict[str, float]] = {}  # mutable-ok: failure time per server
         # Last set of config server ids found shadowed by database rows. reload_servers_from_database
         # runs on the config-reload timer, so this keeps a standing misconfiguration from re-logging
         # the same warning every interval; a change in the set logs again.
@@ -2973,7 +2975,7 @@ class MCPServerManager:
     async def _cache_initialize_instructions_listing_as(
         self, server: MCPServer, caller: OperationContext, scope_servers: Sequence[MCPServer]
     ) -> None:
-        last_failed_at: Final = self._upstream_initialize_instructions_probed_at.get(server.server_id)
+        last_failed_at: Final = self._initialize_listing_failed_at.get(server.server_id)
         if (
             last_failed_at is not None
             and (time.monotonic() - last_failed_at) < _INITIALIZE_INSTRUCTIONS_PROBE_COOLDOWN_SECONDS
@@ -2988,10 +2990,10 @@ class MCPServerManager:
             # The upstream refused this caller, not the server, so other callers keep listing.
             return
         except Exception:
-            self._upstream_initialize_instructions_probed_at[server.server_id] = time.monotonic()
+            self._initialize_listing_failed_at[server.server_id] = time.monotonic()
             raise
         if not self._upstream_initialize_instructions_by_server_id.get(server.server_id):
-            self._upstream_initialize_instructions_probed_at[server.server_id] = time.monotonic()
+            self._initialize_listing_failed_at[server.server_id] = time.monotonic()
 
     _ensure_upstream_initialize_instructions_cached = ensure_upstream_initialize_instructions_cached
 
@@ -5497,6 +5499,7 @@ class MCPServerManager:
     def invalidate_discovery_lists(self, server_id: str) -> None:
         self._upstream_initialize_instructions_by_server_id.pop(server_id, None)
         self._upstream_initialize_instructions_probed_at.pop(server_id, None)
+        self._initialize_listing_failed_at.pop(server_id, None)
         self._prompt_discovery_cache.invalidate(server_id)
         self._resource_discovery_cache.invalidate(server_id)
         self._template_discovery_cache.invalidate(server_id)
