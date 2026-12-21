@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 
     from litellm.caching.caching import DualCache, RedisCache
     from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+    from litellm.litellm_core_utils.model_cost_table import ModelCostVersion
     from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
     from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -383,6 +384,9 @@ class _RegistryHost(Protocol):
     def _registry_version(self) -> int: ...
 
     @property
+    def _deployment_prices_version(self) -> "ModelCostVersion": ...
+
+    @property
     def _core_model_list(self) -> "HostedModelList": ...
 
     @property
@@ -612,6 +616,10 @@ class RouterRegistry:
     @property
     def version(self) -> int:
         return self._router._registry_version
+
+    @property
+    def prices_version(self) -> "ModelCostVersion":
+        return self._router._deployment_prices_version
 
     # -- one deployment -------------------------------------------------------------------------
 
