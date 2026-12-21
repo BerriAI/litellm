@@ -14,8 +14,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 
-import type { AgentPolicyHarness, EffectiveAgentPolicyResponse } from "./agentPolicyApi";
+import type { AgentPolicyHarness, AgentPolicyScopeType, EffectiveAgentPolicyResponse } from "./agentPolicyApi";
 import { GUIDED_LOCK_PATHS, parseLineList, type GuidedClaudeControls, type ProvenanceRow } from "./agentPolicyHelpers";
+import FleetStatusPanel from "./FleetStatusPanel";
 
 export type TextFieldKey = "allowedMcp" | "deniedTools" | "enabledPlugins" | "lockedKeys";
 
@@ -46,6 +47,10 @@ function LockToggleButton({ locked, disabled, label, lockedText, lockText, onTog
 }
 
 export interface AgentPolicyTabsProps {
+  accessToken: string | null;
+  scopeType: AgentPolicyScopeType;
+  scopeId: string;
+  reloadNonce: number;
   activeTab: string;
   onTabChange: (next: string) => void;
   activeHarness: AgentPolicyHarness;
@@ -71,6 +76,10 @@ export interface AgentPolicyTabsProps {
 export default function AgentPolicyTabs(props: AgentPolicyTabsProps) {
   const { t } = useTranslation();
   const {
+    accessToken,
+    scopeType,
+    scopeId,
+    reloadNonce,
     activeTab,
     onTabChange,
     activeHarness,
@@ -102,6 +111,7 @@ export default function AgentPolicyTabs(props: AgentPolicyTabsProps) {
         <TabsTrigger value="guided">{t("agentPolicies.tabs.guided")}</TabsTrigger>
         <TabsTrigger value="native">{t("agentPolicies.tabs.native")}</TabsTrigger>
         <TabsTrigger value="effective">{t("agentPolicies.tabs.effective")}</TabsTrigger>
+        <TabsTrigger value="fleet">{t("agentPolicies.tabs.fleet")}</TabsTrigger>
       </TabsList>
 
       <TabsContent value="guided" className="space-y-4 pt-3">
@@ -455,6 +465,16 @@ export default function AgentPolicyTabs(props: AgentPolicyTabsProps) {
             </div>
           </CardContent>
         </Card>
+      </TabsContent>
+
+      <TabsContent value="fleet" className="space-y-4 pt-3">
+        <FleetStatusPanel
+          accessToken={accessToken}
+          scopeType={scopeType}
+          scopeId={scopeId}
+          reloadNonce={reloadNonce}
+          onRefresh={onRefresh}
+        />
       </TabsContent>
     </Tabs>
   );
