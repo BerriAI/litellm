@@ -209,16 +209,28 @@ async def _management_agents(client: PrismaClient, agent_ids: tuple[str, ...]) -
 
 
 async def _current_agents(
-    visible: Sequence[AgentResponse], prisma_client: PrismaClient | None
+    visible: Sequence[AgentResponse], prisma_client: PrismaClient | None, auth: UserAPIKeyAuth
 ) -> tuple[AgentResponse, ...]:
     """``visible`` as the database has it now, without agents deleted since this worker last looked."""
     if prisma_client is None or not visible:
         return tuple(map(_with_public_flag, visible))
     stored: Final = await _management_agents(prisma_client, _agent_ids_with_aliases(visible))
-    agents: Final = tuple(
+    current: Final = tuple(
         _with_public_flag(stored.get(cached.agent_id) or cached)
         for cached in visible
         if cached.agent_id in stored or cached.agent_name not in AGENT_REGISTRY.db_agent_names
+    )
+    # Only agents already managed in the registry went through the managed authorization path.
+    checked: Final = frozenset(a.agent_id for a in visible if a.identity_managed)
+    agents: Final = (
+        current
+        if auth.user_role == LitellmUserRoles.PROXY_ADMIN
+        else tuple(
+            a
+            for a in current
+            if not a.identity_managed
+            or (a.agent_id in checked and a.enabled and a.identity is not None and a.identity.active)
+        )
     )
     for agent in agents:
         matched_spends = tuple(
@@ -560,7 +572,7 @@ async def get_agents(
             else user_api_key_dict
         )
         returned_agents: Sequence[AgentResponse] = await _current_agents(
-            await accessible_agents(listing_auth), prisma_client
+            await accessible_agents(listing_auth), prisma_client, listing_auth
         )
 
         if health_check:
