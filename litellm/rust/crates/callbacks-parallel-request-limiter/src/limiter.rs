@@ -278,6 +278,7 @@ pub struct PreCallInputs {
     pub nested: bool,
     /// Set by the proxy for a call that continues the request holding the slot, never from the request itself.
     pub takes_over_request_slot: bool,
+    pub borrows_request_slot: bool,
     pub identity: Option<String>,
     pub policy: PolicyFacts,
     pub metadata: AuthMetadata,
@@ -2001,7 +2002,8 @@ impl ParallelRequestLimiter {
         let nested_tool_call = call.kind.call_type == MCP_TOOL_CALL_TYPE && inputs.nested;
         let continues_request =
             nested_tool_call || (inputs.takes_over_request_slot && inputs.nested);
-        let reuses_request_slot = continues_request && state.stash().parallel_slot.is_some();
+        let reuses_request_slot = inputs.borrows_request_slot
+            || (continues_request && state.stash().parallel_slot.is_some());
         let base = PreCallFacts {
             identity: inputs.identity.clone(),
             call_id,

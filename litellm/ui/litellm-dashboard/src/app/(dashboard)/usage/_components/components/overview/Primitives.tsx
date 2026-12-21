@@ -37,7 +37,7 @@ export function Panel({
     <section data-testid={testId} className={cn("flex min-w-0 flex-col rounded-xl border bg-card", className)}>
       <header
         className={cn(
-          "flex min-h-8 flex-wrap justify-between gap-x-3 gap-y-2 pt-4",
+          "flex min-h-8 flex-wrap justify-between gap-x-3 gap-y-2 pt-5",
           PANEL_INSET_X,
           subtitle ? "items-start" : "items-center",
         )}
@@ -51,7 +51,9 @@ export function Panel({
         </div>
         {action && <div className="flex flex-wrap items-center gap-2">{action}</div>}
       </header>
-      <div className={cn("flex min-h-0 flex-1 flex-col pt-3 pb-4", PANEL_INSET_X, bodyClassName)}>{children}</div>
+      <div className={cn("flex min-h-0 min-w-0 flex-1 flex-col pt-3 pb-5", PANEL_INSET_X, bodyClassName)}>
+        {children}
+      </div>
     </section>
   );
 }

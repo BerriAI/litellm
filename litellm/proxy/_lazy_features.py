@@ -92,12 +92,14 @@ def _mount_app(prefix: str, app_of: Callable[[object], ASGIApp] = _module_app) -
 
 
 def _include_skill_hub(app: "FastAPI", module: object) -> None:
+    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import router as refresh_schedule_router
     from litellm.proxy.discovery_endpoints.skill_hub_submissions import router
     from litellm.proxy.discovery_endpoints.skill_scanning import router as scan_router
 
     _include_router()(app, module)
     app.include_router(router)
     app.include_router(scan_router)
+    app.include_router(refresh_schedule_router)
 
 
 @dataclass(frozen=True)
@@ -683,8 +685,23 @@ def attach_lazy_features(app: "FastAPI", features: tuple[LazyFeature, ...] = LAZ
     if lazy_routes_disabled():
         app.router.lifespan_context = _register_all_on_startup(app.router.lifespan_context, features)
         return
+    app.state.lazy_features = features  # rebind-ok: the app owns its configured lazy router registry
     include_router(app, _make_warmup_router(app, features), RouteCategory.DATAPLANE_LOCAL)
     app.add_middleware(LazyFeatureMiddleware, fastapi_app=app, features=features)
+
+
+class _LazyFeaturesState(Protocol):
+    @property
+    def lazy_features(self) -> tuple[LazyFeature, ...]: ...
+
+
+async def load_lazy_features(app: "FastAPI", names: frozenset[str]) -> None:
+    state: Final = app.state
+    if not has_attributes(state, _LazyFeaturesState, "lazy_features"):
+        return
+    for feat in state.lazy_features:
+        if feat.name in names and feat.module_path not in _lazy_loaded(app):
+            await _force_load(app, feat, state.lazy_features)
 
 
 def _register_all_on_startup(inner: "Lifespan[FastAPI]", features: tuple[LazyFeature, ...]) -> "Lifespan[FastAPI]":

@@ -29,6 +29,10 @@ TEST_RUNNER_RE = re.compile(r"\bpytest\b|\bhelm unittest\b|\bplaywright test\b|\
 IMAGE_BUILD_RE = re.compile(r"\bdocker\s+(?:buildx\s+)?build\b")
 TEST_TOKEN_RE = re.compile(r"tests/[A-Za-z0-9_./*?\[\]-]+")
 IGNORE_ARG_RE: Final = re.compile(r"--(?:ignore(?:-glob)?|deselect)[= ](\S+)")
+IGNORE_ONLY_ARG_RE: Final = re.compile(r"--ignore(?:-glob)?[= ](\S+)")
+DESELECT_ARG_RE: Final = re.compile(r"--deselect[= ](\S+)")
+NODE_ID_ARG_RE: Final = re.compile(r"(?<!\S)tests/\S+\.py::\S+")
+NARROWING_FLAG_RE: Final = re.compile(r"(?:^|\s)-[km](?:[= ]|$)", re.MULTILINE)
 DOCKERFILE_TOKEN_RE = re.compile(r"[A-Za-z0-9_./-]*Dockerfile[A-Za-z0-9_.-]*")
 COMMENT_RE = re.compile(r"^\s*#.*$", re.MULTILINE)
 GLOB_CHARS = frozenset("*?[")
@@ -413,6 +417,113 @@ def _unassigned_shard_children(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class Shard:
+    name: str
+    matrix: str
+    included: frozenset[str]
+    included_whole: frozenset[str]
+    ignored: frozenset[str]
+    deselected: frozenset[str]
+    partly_deselected: frozenset[str]
+    narrowed: bool
+
+    def _reaches(self, tokens: frozenset[str], relative_path: str) -> bool:
+        """Whether pytest gets this file from these arguments.
+
+        The runner lets the shell expand globs, so a file reached by a glob or by its own
+        name is an explicit pytest argument, which `--ignore` does not drop. Only
+        `--deselect` removes it. `--ignore` works on files found by walking a directory.
+        """
+        if any(_token_covers(token, relative_path) for token in self.deselected):
+            return False
+        return any(_token_names(token, relative_path) for token in tokens) or (
+            any(_token_covers(token, relative_path) for token in tokens)
+            and not any(_token_covers(token, relative_path) for token in self.ignored)
+        )
+
+    def runs(self, relative_path: str) -> bool:
+        return self._reaches(self.included, relative_path)
+
+    def runs_all_of(self, relative_path: str) -> bool:
+        return (
+            not self.narrowed
+            and relative_path not in self.partly_deselected
+            and self._reaches(self.included_whole, relative_path)
+        )
+
+
+def _included(text: str) -> frozenset[str]:
+    return _selection_for_scalar(Scalar(key="test-path", value=text)).included
+
+
+def _shard(name: str, matrix: str, test_path: str) -> Shard:
+    text: Final = _uncommented(test_path)
+    deselect_arguments: Final = tuple(DESELECT_ARG_RE.findall(text))
+    return Shard(
+        name=name,
+        matrix=matrix,
+        included=_included(text),
+        included_whole=_included(NODE_ID_ARG_RE.sub("", text)),
+        ignored=frozenset(argument.rstrip("/") for argument in IGNORE_ONLY_ARG_RE.findall(text)),
+        deselected=frozenset(argument.rstrip("/") for argument in deselect_arguments if "::" not in argument),
+        partly_deselected=frozenset(argument.split("::")[0] for argument in deselect_arguments if "::" in argument),
+        narrowed=NARROWING_FLAG_RE.search(text) is not None,
+    )
+
+
+def _matrix_entries(body: object) -> tuple[Mapping[str, object], ...]:
+    strategy: Final = body.get("strategy") if isinstance(body, Mapping) else None
+    matrix: Final = strategy.get("matrix") if isinstance(strategy, Mapping) else None
+    include: Final = matrix.get("include") if isinstance(matrix, Mapping) else None
+    return tuple(entry for entry in include if isinstance(entry, Mapping)) if isinstance(include, list) else ()
+
+
+def _job_shards(workflow: str, job: str, body: object) -> tuple[Shard, ...]:
+    return tuple(
+        _shard(
+            str(entry.get("shard", job)),
+            f"{workflow}:{job}:python-{entry.get('python-version')}",
+            str(entry["test-path"]),
+        )
+        for entry in _matrix_entries(body)
+        if isinstance(entry.get("test-path"), str)
+    )
+
+
+def _workflow_shards(path: pathlib.Path) -> tuple[Shard, ...]:
+    document: Final = yaml.safe_load(path.read_text(encoding="utf-8"))
+    jobs: Final = document.get("jobs") if isinstance(document, Mapping) else None
+    return (
+        tuple(chain.from_iterable(_job_shards(path.name, str(job), body) for job, body in jobs.items()))
+        if isinstance(jobs, Mapping)
+        else ()
+    )
+
+
+def _shards(workflows: Iterable[pathlib.Path]) -> tuple[Shard, ...]:
+    return tuple(chain.from_iterable(_workflow_shards(path) for path in workflows))
+
+
+def _repeats_in_matrix(siblings: tuple[Shard, ...], relative_path: str) -> tuple[Finding, ...]:
+    owners: Final = tuple(shard.name for shard in siblings if shard.runs(relative_path))
+    repeated: Final = len(owners) > 1 and any(shard.runs_all_of(relative_path) for shard in siblings)
+    return (Finding(subject=relative_path, detail=f"runs in {', '.join(owners)}"),) if repeated else ()
+
+
+def _repeats_of_file(matrices: tuple[tuple[Shard, ...], ...], relative_path: str) -> tuple[Finding, ...]:
+    return tuple(chain.from_iterable(_repeats_in_matrix(siblings, relative_path) for siblings in matrices))
+
+
+def _tests_run_by_several_shards(shards: Iterable[Shard], test_files: Iterable[str]) -> tuple[Finding, ...]:
+    all_shards: Final = tuple(shards)
+    matrices: Final = tuple(
+        tuple(shard for shard in all_shards if shard.matrix == matrix)
+        for matrix in dict.fromkeys(shard.matrix for shard in all_shards)
+    )
+    return tuple(chain.from_iterable(_repeats_of_file(matrices, relative_path) for relative_path in test_files))
+
+
 def _uncovered_dockerfiles(allowlist: Allowlist, tokens: frozenset[str]) -> tuple[Finding, ...]:
     return tuple(
         Finding(subject=relative_path, detail="built by no job")
@@ -518,6 +629,17 @@ def _check_shards() -> int:
             findings,
             "Add each to the shard it belongs to. A directory that is itself split across "
             "several shards belongs in SHARDED_ROOTS instead, so its own children get checked.",
+        )
+        return 1
+
+    repeated: Final = _tests_run_by_several_shards(_shards(_config_files()), _test_files())
+    if repeated:
+        _report(
+            "test files that several shards of one matrix run on the same Python version",
+            repeated,
+            "Keep each in one shard. Drop it from the others, or exclude it there with --ignore "
+            "when a directory reaches it and --deselect when a shell glob or its own name does. "
+            "Shards that each run only part of a file, by test id, -k, or -m, are not compared.",
         )
         return 1
 

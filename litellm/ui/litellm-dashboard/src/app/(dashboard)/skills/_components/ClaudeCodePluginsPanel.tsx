@@ -2,6 +2,7 @@ import type { SkillListQuery } from "@/components/claude_code_plugins/types";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
 import { Blocks } from "lucide-react";
+import { AdminSkillRefreshSchedule } from "@/components/claude_code_plugins/SkillRefreshSchedule";
 import { SkillFilters } from "@/components/claude_code_plugins/SkillFilters";
 import { useSkillFilters, skillSortQuery } from "@/components/claude_code_plugins/skillCatalog";
 import React, { useState } from "react";
@@ -238,6 +239,7 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
               </TabsTrigger>
             </TabsList>
             <TabsContent value="skills">
+              <AdminSkillRefreshSchedule accessToken={accessToken} isAdmin={isAdmin} />
               <div className="my-4">
                 <SkillFilters {...filters} tags={plugins.data?.tags ?? []} />
               </div>

@@ -188,7 +188,6 @@ def _upstream_request(spelling: Spelling, prefix: str, user_id: str, content: st
             body = {
                 "model": "gpt-4o-mini",
                 "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": content}]}],
-                "include": ["reasoning.encrypted_content"],
                 "max_output_tokens": 20,
             }
     return {

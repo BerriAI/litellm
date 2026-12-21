@@ -296,6 +296,7 @@ def _as_str_mapping(value: object) -> Mapping[str, object] | None:
 _PROVIDERS_VERIFIED_TO_ANSWER_WITHOUT_SEARCH: Final = frozenset(
     {
         LlmProviders.ANTHROPIC.value,
+        LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value,
         LlmProviders.AZURE_AI.value,
         LlmProviders.GEMINI.value,
         LlmProviders.OPENAI.value,
