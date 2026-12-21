@@ -1,0 +1,16 @@
+model_list:
+  - model_name: demo
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: local-mock-key
+      mock_response: "Contact support@example.test."
+
+guardrails:
+  - guardrail_name: support-output
+    litellm_params:
+      guardrail: checkpoint
+      mode: post_call
+      default_on: true
+      api_key: os.environ/CHECKPOINT_API_KEY
+      api_base: os.environ/CHECKPOINT_API_BASE
+      project_id: os.environ/CHECKPOINT_PROJECT_ID
