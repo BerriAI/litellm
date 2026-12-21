@@ -3,6 +3,7 @@
 import asyncio
 import datetime
 import hashlib
+import html
 import json
 import os
 import random
@@ -53,10 +54,12 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
+from litellm.models.alert import AlertSummaryGroup
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.table_repositories import InvitationLinkRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
+from litellm.secret_managers.main import get_secret_bool
 from litellm.types.integrations.slack_alerting import *
 from litellm.types.integrations.slack_alerting import (
     AlertType,
@@ -106,6 +109,12 @@ def _destination_digest(value: str) -> str:
 
 class _SupportsLookup(Protocol):
     def get(self, key: str, default: object, /) -> object: ...
+
+
+def _key_shown_in_email(key: str) -> str:
+    if get_secret_bool("EMAIL_INCLUDE_API_KEY", default_value=True) is False:
+        return "[Key hidden for security - retrieve from dashboard]"
+    return key
 
 
 def _proxy_llm_router() -> Router | None:
@@ -1279,10 +1288,26 @@ Model Info:
                 continue
             await asyncio.sleep(DEPRECATION_IDLE_POLL_SECONDS)
 
-    def performance_alert_webhooks(self) -> tuple[str, ...]:
-        if not self.alerting or "slack" not in self.alerting or AlertType.performance_alerts not in self.alert_types:
+    def alert_summary_webhooks(self) -> tuple[tuple[AlertSummaryGroup, str], ...]:
+        """`performance_alerts` is the All alerts subscription. A webhook on it already receives every summary line,
+        so it is left out of the service and spend summaries."""
+        everything: Final = self._summary_webhooks(AlertType.performance_alerts)
+
+        def narrower(group: AlertSummaryGroup, alert_type: AlertType) -> tuple[tuple[AlertSummaryGroup, str], ...]:
+            return tuple(
+                (group, webhook) for webhook in self._summary_webhooks(alert_type) if webhook not in everything
+            )
+
+        return (
+            *(("all", webhook) for webhook in everything),
+            *narrower("service", AlertType.service_alerts),
+            *narrower("spend", AlertType.spend_alerts),
+        )
+
+    def _summary_webhooks(self, alert_type: AlertType) -> tuple[str, ...]:
+        if not self.alerting or "slack" not in self.alerting or alert_type not in self.alert_types:
             return ()
-        configured: Final = (self.alert_to_webhook_url or {}).get(AlertType.performance_alerts)
+        configured: Final = (self.alert_to_webhook_url or {}).get(alert_type)
         destination: Final = (
             configured
             or self.default_webhook_url
@@ -1380,7 +1405,9 @@ Model Info:
 
         return f"{base_url.rstrip('/')}/ui/onboarding?invitation_id={invitation.id}"
 
-    async def send_key_created_or_user_invited_email(self, webhook_event: WebhookEvent) -> bool:
+    async def send_key_created_or_user_invited_email(
+        self, webhook_event: WebhookEvent, virtual_key: str | None = None
+    ) -> bool:
         try:
             from litellm.proxy.utils import send_email
 
@@ -1426,7 +1453,7 @@ Model Info:
                     email_logo_url=email_logo_url,
                     recipient_email=recipient_email,
                     key_budget=key_budget,
-                    key_token=key_token,
+                    key_token=html.escape(_key_shown_in_email(virtual_key or key_token or "")),
                     base_url=base_url,
                     email_support_contact=email_support_contact,
                 )

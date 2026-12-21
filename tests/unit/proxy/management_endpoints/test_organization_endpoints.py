@@ -1802,6 +1802,36 @@ async def test_new_organization_schedules_budget_reset_from_duration(monkeypatch
     assert budget_write["budget_duration"] == budget_duration
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget_duration", ["", "abc", "-1d"])
+async def test_new_organization_rejects_unusable_budget_duration(monkeypatch, budget_duration):
+    """/organization/new must reject a budget_duration the parser can't use with a 400, the way team, key,
+    and user create do, or the budget row is stored with it and the reset job zeroes its spend every midnight."""
+    from litellm.proxy._types import LitellmUserRoles, NewOrganizationRequest, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.organization_endpoints import new_organization
+    from litellm.proxy.utils import PrismaClient
+
+    prisma_client: Final = MagicMock()
+    prisma_client.jsonify_object = MagicMock(side_effect=lambda data: PrismaClient.jsonify_object(prisma_client, data))
+    prisma_client.db.litellm_usertable.find_unique = AsyncMock(return_value=None)
+    prisma_client.db.litellm_budgettable.create = AsyncMock(return_value=MagicMock(budget_id="budget-1"))
+    prisma_client.db.litellm_organizationtable.create = AsyncMock(return_value={"organization_id": "org-1"})
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", MagicMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True, raising=False)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await new_organization(
+            data=NewOrganizationRequest(organization_alias="org", max_budget=100, budget_duration=budget_duration),
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+
+    assert exc_info.value.status_code == 400
+    assert "budget_duration" in str(exc_info.value.detail)
+    prisma_client.db.litellm_budgettable.create.assert_not_awaited()
+    prisma_client.db.litellm_organizationtable.create.assert_not_awaited()
+
+
 def test_organization_info_response_keeps_budget_reset_at():
     """/organization/info must return the budget row's budget_reset_at so the dashboard can show
     which budget period the org's spend covers."""
@@ -2350,3 +2380,22 @@ async def test_organization_member_delete_of_a_non_member_returns_the_same_resul
     assert removed is None
     assert prisma.writer_db.litellm_organizationmembership.rows == set()
     assert prisma.writer_db.litellm_usertable.rows["global-admin"]["user_role"] == "proxy_admin"
+async def test_new_organization_writes_tool_permissions_as_one_json_string() -> None:
+    """mcp_tool_permissions is keyed by server ids, which aren't GraphQL names, so it goes in as JSON text."""
+    from litellm.proxy._types import LiteLLM_ObjectPermissionBase, NewOrganizationRequest
+    from litellm.proxy.management_endpoints.organization_endpoints import _set_object_permission
+
+    server_id: Final = "3e64b1c2-9f5a-4c1e-8a2b-7d0f9e6c5a41"
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[])
+    prisma_client.db.litellm_objectpermissiontable.create = AsyncMock(return_value=MagicMock(object_permission_id="p1"))
+    data: Final = NewOrganizationRequest(
+        organization_alias="org",
+        object_permission=LiteLLM_ObjectPermissionBase(mcp_tool_permissions={server_id: ["search"]}),
+    )
+
+    await _set_object_permission(data=data, prisma_client=prisma_client)
+
+    written: Final = prisma_client.db.litellm_objectpermissiontable.create.await_args.kwargs["data"]
+    assert isinstance(written["mcp_tool_permissions"], str)
+    assert json.loads(written["mcp_tool_permissions"]) == {server_id: ["search"]}

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { passageFragment, passageRange } from "./passage";
+import { locateAnchor, selectionAnchor, passageFragment, passageRange } from "./passage";
 
 const revision = "a".repeat(64);
 const articleWithText = () => {
@@ -19,6 +19,18 @@ describe("passage links", () => {
     const restored = passageRange(articleWithText(), hash!, revision);
     expect(restored?.toString()).toBe("rstthen");
     expect(passageRange(article, hash!, "b".repeat(64))).toBe("stale");
+  });
+
+  it("reattaches the nearest unchanged quote and builds a current jump link", () => {
+    const article = articleWithText();
+    const anchor = selectionAnchor(article, `#passage-${revision}-5-10`)!;
+    const next = "b".repeat(64);
+    article.innerHTML = "<p>first! <em>first</em> first</p>";
+    const match = locateAnchor(article, anchor, next);
+    expect(match?.range.toString()).toBe("first");
+    expect(match?.fragment).toBe(`#passage-${next}-7-12`);
+    article.textContent = "edited";
+    expect(locateAnchor(article, anchor, next)).toBeUndefined();
   });
 
   it("ignores selections outside the article and invalid offsets", () => {
