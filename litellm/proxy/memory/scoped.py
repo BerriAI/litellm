@@ -1,6 +1,7 @@
 """/v1/memory content operations shared by REST and the native MCP tools."""
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
@@ -10,13 +11,14 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapte
 import litellm
 from litellm._uuid import uuid
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.common_utils.semantic_text_index import Embedder, router_embedder
+from litellm.proxy.common_utils.semantic_text_index import Embedder, Vector, router_embedder
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.memory.search import embed, pg_vector, s3, space_tag
 from litellm.types.memory_management import LiteLLM_MemoryRow, MemoryDeleteResponse
 
 if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaWrapper
+    from litellm.router import Router
 
 Scope: TypeAlias = Literal["personal", "team", "org", "agent"]
 
@@ -239,8 +241,24 @@ async def store_for(auth: UserAPIKeyAuth) -> "MemoryStore":
         db=proxy_server.prisma_client.writer_db,
         auth=caller,
         config_agent=configured,
-        encode=router_embedder(router, model, caller, proxy_server.proxy_logging_obj) if model and router else None,
+        encode=_admitted(router_embedder(router, model, caller, proxy_server.proxy_logging_obj), model, caller, router)
+        if model and router
+        else None,
     )
+
+
+def _admitted(encode: Embedder, model: str, auth: UserAPIKeyAuth, router: "Router") -> Embedder:
+    """Memory routes skip the inference checks, so run them for the paid embedding call they make."""
+    from litellm.llms.anthropic.messages.caller_model_checks import caller_can_call_model
+
+    embedding_caller: Final = auth.model_copy(update={"request_route": "/v1/embeddings"})
+
+    async def checked(texts: Sequence[str]) -> Sequence[Vector]:
+        if await caller_can_call_model(embedding_caller, model, router) != "allowed":
+            raise HTTPException(403, "The memory embedding model is unavailable to this caller.")
+        return await encode(texts)
+
+    return checked
 
 
 @dataclass(frozen=True, slots=True)
