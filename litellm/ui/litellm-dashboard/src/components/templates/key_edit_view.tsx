@@ -486,7 +486,10 @@ function KeyEditSession({
             <KeyTypeSelect
               id={keyTypeFieldId}
               value={keyTypeFromRoutes(allowedRoutes)}
-              canPickManagement={isProxyAdminRole(userRole ?? "") && !isViewOnly}
+              canPickManagement={
+                !isViewOnly &&
+                (isProxyAdminRole(userRole ?? "") || keyData.allowed_routes?.join() === "management_routes")
+              }
               onChange={(value) => {
                 switch (value) {
                   case "default":
