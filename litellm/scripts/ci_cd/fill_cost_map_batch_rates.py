@@ -2,8 +2,8 @@
 
 Batch billing reads a cost map row's ``_batches`` fields, so a row of a provider LiteLLM runs
 batches on has to carry them. This fills each one a row leaves out with the discounted standard rate, in both cost map
-files, and touches no rate a row already sets. A row with a long-context rate is skipped, and bills a batch at the
-discount as a row of any other provider does. Run it after adding or repricing such a row:
+files, and touches no rate a row already sets. A row with a long-context rate or a scheduled price change is skipped,
+and bills a batch at the discount as a row of any other provider does. Run it after adding or repricing such a row:
 
     uv run python litellm/scripts/ci_cd/fill_cost_map_batch_rates.py
 """
@@ -29,6 +29,7 @@ COST_MAP_PATHS: Final = (
 _ROW_START: Final = re.compile(r'^    ("(?:[^"\\]|\\.)*"): \{$')
 _FIELD: Final = re.compile(r'^        ("(?:[^"\\]|\\.)*"):')
 _INPUT: Final = "input_cost_per_token"
+_SCHEDULE: Final = "scheduled_pricing"
 
 
 def _has_a_long_context_rate(row: Mapping[str, object]) -> bool:
@@ -37,8 +38,9 @@ def _has_a_long_context_rate(row: Mapping[str, object]) -> bool:
 
 def missing_batch_rates(row: object) -> Mapping[str, DerivedRate]:
     """The batch rates ``row`` has to carry and leaves out. A row with a long-context rate is left alone: its batch
-    price above the threshold is the provider's to state, and a flat batch rate written here would bill there too"""
-    if not isinstance(row, dict) or not takes_batches(row) or _has_a_long_context_rate(row):
+    price above the threshold is the provider's to state, and a flat batch rate written here would bill there too.
+    So is a row with a scheduled price change, whose written batch rate would outlive the standard rate it discounts"""
+    if not isinstance(row, dict) or not takes_batches(row) or _has_a_long_context_rate(row) or _SCHEDULE in row:
         return {}
     return derived_batch_rates(row)
 

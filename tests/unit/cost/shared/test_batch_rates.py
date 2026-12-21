@@ -238,7 +238,7 @@ def test_only_rows_of_providers_litellm_runs_batches_on_take_batches(provider: s
     assert takes_batches({"litellm_provider": provider}) is takes
 
 
-_LEFT_AS_WRITTEN: Final = ("acme-set", "acme-long-context", "acme-elsewhere")
+_LEFT_AS_WRITTEN: Final = ("acme-set", "acme-long-context", "acme-scheduled", "acme-elsewhere")
 _UNFILLED: Final = """{
     "acme-chat": {
         "input_cost_per_token": 4e-06,
@@ -258,6 +258,12 @@ _UNFILLED: Final = """{
         "input_cost_per_token_above_272k_tokens": 8e-06,
         "litellm_provider": "openai",
         "output_cost_per_token": 8e-06
+    },
+    "acme-scheduled": {
+        "input_cost_per_token": 4e-06,
+        "litellm_provider": "openai",
+        "output_cost_per_token": 8e-06,
+        "scheduled_pricing": [{"effective_at":"2099-01-01T00:00:00Z","input_cost_per_token":8e-06}]
     },
     "acme-elsewhere": {
         "input_cost_per_token": 4e-06,
