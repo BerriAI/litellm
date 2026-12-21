@@ -12371,11 +12371,7 @@ class ProviderConfigManager:
             )
 
             return get_openrouter_image_generation_config(model)
-        elif provider in (
-            LlmProviders.DASHSCOPE,
-            LlmProviders.QWENCLOUD,
-            LlmProviders.QWEN_AI_PLATFORM,
-        ):
+        elif provider in (LlmProviders.DASHSCOPE, LlmProviders.QWENCLOUD, LlmProviders.QWEN_AI_PLATFORM):
             from litellm.llms.dashscope.common_utils import (
                 get_dashscope_family_image_generation_config,
             )
@@ -12438,11 +12434,7 @@ class ProviderConfigManager:
             from litellm.llms.vertex_ai.videos.transformation import VertexAIVideoConfig
 
             return VertexAIVideoConfig()
-        elif provider in (
-            LlmProviders.DASHSCOPE,
-            LlmProviders.QWENCLOUD,
-            LlmProviders.QWEN_AI_PLATFORM,
-        ):
+        elif provider in (LlmProviders.DASHSCOPE, LlmProviders.QWENCLOUD, LlmProviders.QWEN_AI_PLATFORM):
             from litellm.llms.dashscope.common_utils import (
                 get_dashscope_family_video_config,
             )
@@ -12604,7 +12596,7 @@ class ProviderConfigManager:
             )
 
             return LiteLLMProxyImageEditConfig()
-        elif provider in (             LlmProviders.DASHSCOPE,             LlmProviders.QWENCLOUD,             LlmProviders.QWEN_AI_PLATFORM,         ):
+        elif provider in (LlmProviders.DASHSCOPE, LlmProviders.QWENCLOUD, LlmProviders.QWEN_AI_PLATFORM):
             from litellm.llms.dashscope.common_utils import (
                 get_dashscope_family_image_edit_config,
             )
