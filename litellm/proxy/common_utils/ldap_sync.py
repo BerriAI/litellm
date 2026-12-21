@@ -28,6 +28,8 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.types.proxy.ldap_sync import CronScheduleTrigger, LDAPSyncSettings, ldap_cron_trigger
 
 LDAP_SYNC_JOB_ID: Final = "ldap_team_sync"
+LOCK_EXTEND_TTL_SECONDS: Final = 60
+LOCK_EXTEND_INTERVAL_SECONDS: Final = 30.0
 
 
 class LDAPScheduler(Protocol):
@@ -45,10 +47,10 @@ class LDAPScheduler(Protocol):
 
 
 def _lease_seconds(trigger: CronScheduleTrigger, now: datetime, fallback_seconds: int) -> int:
-    next_fire: Final = trigger.get_next_fire_time(None, now + timedelta(seconds=1))
+    next_fire: Final = trigger.get_next_fire_time(None, now + timedelta(microseconds=1))
     if next_fire is None:
         return max(1, fallback_seconds)
-    return max(1, math.floor((next_fire - now).total_seconds()) - 1)
+    return max(0, math.floor((next_fire - now).total_seconds()) - 1)
 
 
 async def resolve_user_ids(
@@ -217,8 +219,16 @@ class LDAPSync:
                     "LDAP sync failed team_id=%s (%s); retrying next scheduled run", group.team_id, type(exc).__name__
                 )
 
+    async def _renew_lock(self, initial_wait: float, extended: asyncio.Event) -> None:
+        await asyncio.sleep(initial_wait)
+        while await self.pod_lock_manager.extend_lock(LDAP_SYNC_JOB_ID, ttl=LOCK_EXTEND_TTL_SECONDS):
+            extended.set()
+            await asyncio.sleep(LOCK_EXTEND_INTERVAL_SECONDS)
+
     async def run(self) -> None:
         lease_seconds: Final = _lease_seconds(self.trigger, self.clock(), self.settings.max_run_seconds * 2)
+        if lease_seconds <= 0:
+            return
         if (
             await self.pod_lock_manager.acquire_lock(
                 cronjob_id=LDAP_SYNC_JOB_ID,
@@ -228,9 +238,27 @@ class LDAPSync:
             is not True
         ):
             return
-        # The lock is left to expire before the next cron tick, so one replica syncs per occurrence.
+        # The lock is left to expire before the next cron tick, so one replica syncs per occurrence,
+        # while a renewal task keeps it alive if an in-flight write outlives a short lease.
+        loop: Final = asyncio.get_running_loop()
+        original_expiry: Final = loop.time() + lease_seconds
         time_budget_seconds: Final = min(self.settings.max_run_seconds, lease_seconds / 2)
-        await self._sync(lease_seconds=lease_seconds, time_budget_seconds=time_budget_seconds)
+        extended: Final = asyncio.Event()
+        renewer: Final = asyncio.create_task(self._renew_lock(lease_seconds / 2, extended))
+        try:
+            await self._sync(lease_seconds=lease_seconds, time_budget_seconds=time_budget_seconds)
+        finally:
+            renewer.cancel()
+            try:
+                await renewer
+            except asyncio.CancelledError:
+                pass
+            if extended.is_set():
+                remaining: Final = math.floor(original_expiry - loop.time())
+                if remaining > 0:
+                    await self.pod_lock_manager.extend_lock(LDAP_SYNC_JOB_ID, ttl=remaining)
+                else:
+                    await self.pod_lock_manager.release_lock(LDAP_SYNC_JOB_ID)
 
 
 class _EnabledFlag(BaseModel):

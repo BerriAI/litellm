@@ -115,16 +115,19 @@ class LeaseRedis:
         self.values: dict[str, object] = {}  # mutable-ok: fake Redis state
         self.ttls: list[int] = []  # mutable-ok: records lease TTLs requested by the job
 
-    async def async_set_cache(self, key: str, value: object, *, nx: bool, ttl: int) -> bool:
-        assert nx and ttl > 0
+    async def async_set_cache(self, key: str, value: object, *, nx: bool = False, ttl: int) -> bool:
+        assert ttl > 0
         self.ttls.append(ttl)
-        if key in self.values:
+        if nx and key in self.values:
             return False
         self.values[key] = value
         return True
 
     async def async_get_cache(self, key: str) -> object | None:
         return self.values.get(key)
+
+    async def async_delete_cache(self, key: str) -> int:
+        return 1 if self.values.pop(key, None) is not None else 0
 
 
 def job_for(
@@ -489,6 +492,77 @@ async def test_short_cron_clamps_run_budget_below_half_of_the_lease(monkeypatch:
     assert redis.ttls == [299]
     assert prisma.transactions == 0
     assert prisma.writer_db.litellm_teamtable.rows[TEAM].members_with_roles == []
+
+
+@pytest.mark.asyncio
+async def test_delayed_run_just_before_next_tick_skips_without_locking_out_the_next_tick():
+    prisma: Final = _FakePrisma(teams=[_team()], users=[_user("alice")])
+    connection: Final = Connection([group(TEAM, member=[ALICE])], {ALICE: [user("alice@example.com")]})
+    redis: Final = LeaseRedis()
+    five_min: Final = SETTINGS.model_copy(update={"schedule": "*/5 * * * *"})
+    late_job: Final = job_for(
+        prisma,
+        connection,
+        five_min,
+        redis=redis,
+        clock=lambda: datetime(2026, 12, 17, 0, 4, 59, 500_000, tzinfo=timezone.utc),
+    )
+    await late_job.run()
+    assert redis.ttls == []
+    assert redis.values == {}
+    assert prisma.transactions == 0
+
+    on_time_job: Final = job_for(
+        prisma,
+        connection,
+        five_min,
+        redis=redis,
+        clock=lambda: datetime(2026, 12, 17, 0, 5, 0, tzinfo=timezone.utc),
+    )
+    await on_time_job.run()
+    assert redis.ttls == [299]
+    assert [member.user_id for member in prisma.writer_db.litellm_teamtable.rows[TEAM].members_with_roles] == ["alice"]
+
+
+@pytest.mark.asyncio
+async def test_slow_write_renews_short_lease_and_releases_after_overrun(monkeypatch: pytest.MonkeyPatch):
+    import litellm.proxy.common_utils.ldap_sync as ldap_sync_module
+
+    prisma: Final = _FakePrisma(teams=[_team()], users=[_user("alice")])
+    connection: Final = Connection([group(TEAM, member=[ALICE])], {ALICE: [user("alice@example.com")]})
+    redis: Final = LeaseRedis()
+    clock: Final = _SkippableLoopClock(monkeypatch)
+    one_min: Final = SETTINGS.model_copy(update={"schedule": "* * * * *"})
+    job: Final = job_for(prisma, connection, one_min, redis=redis)
+    original_sleep: Final = asyncio.sleep
+    renewed: Final = asyncio.Event()
+    finish_write: Final = asyncio.Event()
+
+    async def fake_sleep(delay: float) -> None:
+        if delay == 0:
+            await original_sleep(0)
+            return
+        if delay == 29.5:
+            renewed.set()
+            return
+        await finish_write.wait()
+
+    original_tx: Final = prisma.tx
+
+    @asynccontextmanager
+    async def slow_tx(*, timeout: object = None):
+        async with original_tx(timeout=timeout) as tx:
+            await renewed.wait()
+            await asyncio.sleep(0)
+            clock.skip(65)
+            yield tx
+
+    monkeypatch.setattr(ldap_sync_module.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(prisma, "tx", slow_tx)
+    await job.run()
+    assert redis.ttls == [59, 60]
+    assert redis.values == {}
+    assert [member.user_id for member in prisma.writer_db.litellm_teamtable.rows[TEAM].members_with_roles] == ["alice"]
 
 
 @pytest.mark.parametrize(

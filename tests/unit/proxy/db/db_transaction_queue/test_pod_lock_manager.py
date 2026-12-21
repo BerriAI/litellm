@@ -471,3 +471,31 @@ async def test_acquire_lock_own_lock_not_reentrant(pod_lock_manager, mock_redis)
 
     assert await pod_lock_manager.acquire_lock(cronjob_id="test_job", allow_reentrant=False) is False
     assert await pod_lock_manager.acquire_lock(cronjob_id="test_job") is True
+
+
+@pytest.mark.asyncio
+async def test_extend_lock_updates_ttl_only_when_pod_owns_lock(pod_lock_manager, mock_redis):
+    lock_key = pod_lock_manager.get_redis_lock_key(cronjob_id="test_job")
+
+    mock_redis.async_get_cache.return_value = pod_lock_manager.pod_id
+    assert await pod_lock_manager.extend_lock(cronjob_id="test_job", ttl=60) is True
+    mock_redis.async_set_cache.assert_called_once_with(lock_key, pod_lock_manager.pod_id, ttl=60)
+
+    mock_redis.async_set_cache.reset_mock()
+    mock_redis.async_get_cache.return_value = "other_pod"
+    assert await pod_lock_manager.extend_lock(cronjob_id="test_job", ttl=60) is False
+    mock_redis.async_set_cache.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_extend_lock_uses_atomic_lua_compare_and_expire(pod_lock_manager, mock_redis):
+    script_callable = AsyncMock(return_value=1)
+    mock_redis.async_register_script = MagicMock(return_value=script_callable)
+
+    assert await pod_lock_manager.extend_lock(cronjob_id="test_job", ttl=90) is True
+
+    lock_key = pod_lock_manager.get_redis_lock_key(cronjob_id="test_job")
+    script_callable.assert_called_once_with(
+        keys=[lock_key],
+        args=[json.dumps(pod_lock_manager.pod_id), "90"],
+    )
