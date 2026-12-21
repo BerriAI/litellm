@@ -979,15 +979,14 @@ def _policy_tool_models_for_server(
     from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
 
     own_prefixes: Final = frozenset(normalize_server_name(prefix) for prefix in server_tool_prefixes if prefix)
-    tool_models: Final = tuple(
-        dict.fromkeys(
-            model
-            for attachment in get_attachment_registry().get_all_attachments()
-            for model in attachment.models or ()
-            if model.startswith(MCP_SPEND_LOG_MODEL_PREFIX)
-        )
+    models: Final = itertools.chain.from_iterable(
+        attachment.models or () for attachment in get_attachment_registry().get_all_attachments()
     )
-    patterns: Final = {model: model.removeprefix(MCP_SPEND_LOG_MODEL_PREFIX).partition("*") for model in tool_models}
+    patterns: Final = {
+        model: model.removeprefix(MCP_SPEND_LOG_MODEL_PREFIX).partition("*")
+        for model in models
+        if model.startswith(MCP_SPEND_LOG_MODEL_PREFIX)
+    }
     owners: Final = _owning_server_prefixes(
         tuple(dict.fromkeys(literal_head for literal_head, _, _ in patterns.values())),
         known_server_tool_prefixes | own_prefixes,

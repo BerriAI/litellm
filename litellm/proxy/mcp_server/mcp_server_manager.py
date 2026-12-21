@@ -9,6 +9,7 @@ This is a Proxy
 import asyncio
 import datetime
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -2928,9 +2929,10 @@ class MCPServerManager:
         if cached is not None and cached[0] is registry:
             return cached[1]
         prefixes: Final = frozenset(
-            normalize_server_name(prefix)
-            for registered in registry.values()
-            for prefix in iter_known_server_prefixes(registered)
+            map(
+                normalize_server_name,
+                itertools.chain.from_iterable(map(iter_known_server_prefixes, registry.values())),
+            )
         )
         self._known_tool_prefixes_of = (registry, prefixes)
         return prefixes
