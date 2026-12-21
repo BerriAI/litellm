@@ -14027,6 +14027,59 @@ async def test_router_max_parallel_requests_survives_capacity_eviction(
 
 
 @pytest.mark.asyncio
+async def test_router_uncapped_counters_do_not_evict_short_lived_entries_after_default_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    deployments: Final = 20
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": f"uncapped-{i}",
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": "sk-fake",
+                    "api_base": "https://max-parallel.local/v1",
+                },
+            }
+            for i in range(deployments)
+        ],
+        num_retries=0,
+    )
+    cache: Final = router._core_ctx.health().store.in_memory_cache
+    start: Final = time.time()
+    monkeypatch.setattr(  # test-quality-ok: the cache clock is the injected seam for time-dependent behaviour
+        cache, "_clock", lambda: start
+    )
+    monkeypatch.setattr(cache, "max_size_in_memory", deployments)
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "c",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-5.6",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            },
+        )
+
+    with respx.mock(assert_all_called=True) as mock:
+        route: Final = mock.post("https://max-parallel.local/v1/chat/completions").mock(side_effect=upstream)
+        for i in range(deployments):
+            await router.acompletion(model=f"uncapped-{i}", messages=[{"role": "user", "content": "hi"}])
+
+    assert route.call_count == deployments
+    retained: Final = router._max_parallel_requests_limits  # pyright: ignore[reportPrivateUsage]  # the retained-limit registry under test
+    assert len(retained) == deployments
+    monkeypatch.setattr(cache, "_clock", lambda: start + cache.default_ttl + 1)
+    for i in range(10):
+        cache.set_cache(f"short-lived-{i}", "value", ttl=60)
+    assert [cache.get_cache(f"short-lived-{i}") for i in range(10)] == ["value"] * 10
+
+
+@pytest.mark.asyncio
 async def test_router_max_parallel_requests_lowered_cap_takes_effect_while_in_flight(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -14304,7 +14357,7 @@ async def test_router_max_parallel_requests_limits_retire_with_deleted_deploymen
         ],
         num_retries=0,
     )
-    limits: Final = router._core_ctx._max_parallel_requests_limits  # pyright: ignore[reportPrivateUsage]  # the retained-limit registry under test
+    limits: Final = router._max_parallel_requests_limits  # pyright: ignore[reportPrivateUsage]  # the retained-limit registry under test
 
     async def upstream(request: httpx.Request) -> httpx.Response:
         tracker.enter()
