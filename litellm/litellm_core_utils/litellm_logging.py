@@ -5983,6 +5983,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 batch_completion_cost: Final = (
                     recorded_cost.completion_cost if recorded_cost else kwargs.get("batch_completion_cost", None)
                 )
+                batch_tool_cost: Final = None if recorded_cost else kwargs.get("batch_tool_cost", None)
                 if (
                     isinstance(batch_prompt_cost, float)
                     and isinstance(batch_completion_cost, float)
@@ -5992,7 +5993,9 @@ class Logging(LiteLLMLoggingBaseClass):
                         input_cost=batch_prompt_cost,
                         output_cost=batch_completion_cost,
                         total_cost=batch_cost,
-                        cost_for_built_in_tools_cost_usd_dollar=0.0,
+                        cost_for_built_in_tools_cost_usd_dollar=(
+                            batch_tool_cost if isinstance(batch_tool_cost, float) else 0.0
+                        ),
                     )
 
             elif should_compute_batch_data:
@@ -6022,7 +6025,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     input_cost=batch_result.prompt_cost,
                     output_cost=batch_result.completion_cost,
                     total_cost=batch_result.cost,
-                    cost_for_built_in_tools_cost_usd_dollar=0.0,
+                    cost_for_built_in_tools_cost_usd_dollar=batch_result.tool_cost,
                 )
 
         self.truncated_messages_for_logging = await truncate_base64_in_messages_async(

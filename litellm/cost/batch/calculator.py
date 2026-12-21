@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final, Literal
 
 import litellm
@@ -125,6 +126,7 @@ def batch_cost_calculator(
         return 0.0, 0.0
 
     batch_rates: Final = get_batch_cost_rates(model_info, usage, custom_llm_provider)
+    threshold_is_inclusive: Final = uses_inclusive_token_thresholds(custom_llm_provider)
     input_cost_per_token: Final = model_info.get("input_cost_per_token")
     output_cost_per_token: Final = model_info.get("output_cost_per_token")
     total_prompt_cost = 0.0
@@ -137,12 +139,18 @@ def batch_cost_calculator(
             batch_rates.cache_read,
             batch_rates.cache_read_image,
             batch_rates.cache_creation,
-            batch_rates.cache_creation_rates_by_ttl,
-            threshold_is_inclusive=uses_inclusive_token_thresholds(custom_llm_provider),
+            _with_half_standard_one_hour_rate(
+                model_info, usage, batch_rates.cache_creation_rates_by_ttl, threshold_is_inclusive
+            ),
+            threshold_is_inclusive=threshold_is_inclusive,
         )
     elif input_cost_per_token is not None:
         total_prompt_cost = _half_price_prompt_cost(
-            usage, model_info, input_cost_per_token, batch_rates.cache_read_image
+            usage,
+            model_info,
+            input_cost_per_token,
+            batch_rates.cache_read_image,
+            _with_half_standard_one_hour_rate(model_info, usage, MappingProxyType({}), threshold_is_inclusive),
         )
     text_rate: Final = _batch_or_half(batch_rates.output, output_cost_per_token)
     image_rate: Final = _batch_or_half(
@@ -190,8 +198,32 @@ def _cached_modality_rate(
     return cache_read_rate if standard_modality_rate is None else standard_modality_rate
 
 
+def _with_half_standard_one_hour_rate(
+    model_info: ModelInfo, usage: Usage, batch_rates_by_ttl: Mapping[str, float], threshold_is_inclusive: bool
+) -> Mapping[str, float]:
+    """Without a batch 1h write price, 1h batch writes bill at half the standard 1h price, as other batch rates do.
+
+    A model that publishes no standard 1h price keeps its batch write rate for those tokens.
+    """
+    if "1hr" in batch_rates_by_ttl:
+        return batch_rates_by_ttl
+    one_hour_rate: Final = _standard_rate(
+        model_info,
+        "cache_creation_input_token_cost_above_1hr",
+        usage.prompt_tokens,
+        threshold_is_inclusive=threshold_is_inclusive,
+    )
+    if one_hour_rate is None:
+        return batch_rates_by_ttl
+    return MappingProxyType({**batch_rates_by_ttl, "1hr": one_hour_rate / 2})
+
+
 def _half_price_prompt_cost(
-    usage: Usage, model_info: ModelInfo, input_cost_per_token: float, batch_cache_read_image_rate: float | None
+    usage: Usage,
+    model_info: ModelInfo,
+    input_cost_per_token: float,
+    batch_cache_read_image_rate: float | None,
+    cache_creation_rates_by_ttl: Mapping[str, float],
 ) -> float:
     details: Final = parse_prompt_tokens_details(usage)
     cache_creation_tokens: Final = details["cache_creation_tokens"]
@@ -220,7 +252,12 @@ def _half_price_prompt_cost(
         + cached_text_tokens * half_cache_read_rate
         + cached_audio_tokens * cached_audio_rate
         + cached_image_tokens * cached_image_rate
-        + cache_creation_tokens * cache_creation_cost / 2
+        + calculate_cache_writing_cost(
+            cache_creation_tokens,
+            details["cache_creation_token_details"],
+            cache_creation_cost / 2,
+            cache_creation_rates_by_ttl,
+        )
     )
 
 
