@@ -3,6 +3,16 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict
 
 
+class StoredRole(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    role_id: str
+    name: str
+    description: str
+    permissions: tuple[str, ...]
+    version: int
+
+
 class RoleAssignment(BaseModel):
     model_config = ConfigDict(frozen=True)
 

@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import Final
 from urllib.parse import quote
 
-from integration._support.client import Gateway, Scenario
+from integration._support.client import Gateway, Scenario, string_value
 from integration._support.database import read_rows
 
 ROLES: Final = "/management/v1/roles"
@@ -35,6 +35,14 @@ def unique(prefix: str = "roles") -> str:
     return f"{prefix}_{uuid.uuid4().hex[:12]}"
 
 
+def custom_role(scenario: Scenario, *permissions: str) -> str:
+    response: Final = scenario.gateway.request("POST", ROLES, {"name": unique(), "permissions": list(permissions)})
+    assert response.status_code == 201, response.text
+    role_id: Final = string_value(response.json()["role_id"])
+    scenario.cleanups.callback(scenario.gateway.request, "DELETE", f"{ROLES}/{role_id}")
+    return role_id
+
+
 def assign(gateway: Gateway, user_id: str, role_id: str) -> None:
     response: Final = gateway.request("PUT", role_of_user(user_id, role_id))
     assert response.status_code == 204, response.text
@@ -45,3 +53,7 @@ def person(scenario: Scenario, *role_ids: str, user_role: str = "internal_user",
     for role_id in role_ids:
         assign(scenario.gateway, user_id, role_id)
     return Person(user_id, scenario.key(user_id=user_id, **key_fields))
+
+
+def holder(scenario: Scenario, *permissions: str, user_role: str = "internal_user") -> Person:
+    return person(scenario, custom_role(scenario, *permissions), user_role=user_role)

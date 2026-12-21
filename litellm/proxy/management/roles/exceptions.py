@@ -1,3 +1,6 @@
+from collections.abc import Iterable
+from typing import Final
+
 from litellm.proxy._types import CommonProxyErrors
 from litellm.proxy.list_api.common import PROBLEM_TYPE_BASE, ManagementProblem
 from litellm.types.proxy.management_endpoints.management_v1 import ProblemDetail
@@ -38,3 +41,12 @@ def user_not_found(user_id: str) -> ManagementProblem:
 
 def role_not_found(role_id: str) -> ManagementProblem:
     return _problem("role-not-found", "Role not found", 404, f"No role has the id '{role_id}'.")
+
+
+def unknown_permissions(names: Iterable[str]) -> ManagementProblem:
+    listed: Final = ", ".join(sorted(names))
+    return _problem("unknown-permission", "Unknown permission", 400, f"This version does not know: {listed}.")
+
+
+def name_taken(name: str) -> ManagementProblem:
+    return _problem("role-name-taken", "Role name taken", 409, f"A role named '{name}' already exists.")
