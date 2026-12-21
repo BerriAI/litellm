@@ -59964,6 +59964,7 @@
         "output_cost_per_token": 1.2e-07,
         "source": "https://sidehop.com/models/gpt-oss-20b/",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true
     },
@@ -59975,6 +59976,7 @@
         "output_cost_per_token": 1.4e-07,
         "source": "https://sidehop.com/models/qwen3.5-9b/",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true
     },
@@ -60009,6 +60011,7 @@
         "output_cost_per_token": 1.5e-07,
         "source": "https://sidehop.com/models/gemma-4-31b/",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true
     },
@@ -60020,6 +60023,7 @@
         "output_cost_per_token": 2.2e-07,
         "source": "https://sidehop.com/models/gemma-4-26b-a4b/",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true
     },
@@ -60055,6 +60059,7 @@
         "output_cost_per_token": 1.5e-06,
         "source": "https://sidehop.com/models/abliterated-large-flash-v2/",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true
     },
@@ -60066,6 +60071,7 @@
         "output_cost_per_token": 3.1e-06,
         "source": "https://sidehop.com/models/abliterated-large-v2/",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true
     },
@@ -60077,6 +60083,7 @@
         "output_cost_per_token": 1.5e-06,
         "source": "https://sidehop.com/models/abliterated-large-flash/",
         "supports_function_calling": true,
+        "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true
     },
@@ -60099,7 +60106,8 @@
         "mode": "chat",
         "output_cost_per_token": 2.3e-06,
         "source": "https://sidehop.com/models/qwen3.6-plus-uncensored/",
-        "supports_function_calling": true
+        "supports_function_calling": true,
+        "supports_reasoning": true
     },
     "sidehop/gemma-4-26b-a4b-uncensored": {
         "input_cost_per_token": 1.2e-07,
@@ -60108,6 +60116,7 @@
         "mode": "chat",
         "output_cost_per_token": 5.5e-07,
         "source": "https://sidehop.com/models/gemma-4-26b-a4b-uncensored/",
+        "supports_reasoning": true,
         "supports_response_schema": true
     },
     "sidehop/glm-4.7-flash-heretic": {
