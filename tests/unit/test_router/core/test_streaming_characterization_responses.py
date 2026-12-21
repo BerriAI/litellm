@@ -191,7 +191,7 @@ async def test_a_mid_stream_fallback_does_not_repeat_a_silent_experiment(
     assert host.deployments_called().count("b") == 1
     assert host.deployments_called().count("s") == 1
     shadow: Final = next(call for call in host.calls if call.deployment_id == "s")
-    assert shadow.kwargs["stream"] is False
+    assert shadow.kwargs["stream"] is True
 
 
 @pytest.mark.parametrize(

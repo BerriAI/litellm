@@ -1675,59 +1675,100 @@ async def test_generic_silent_fanout_preserves_request_and_logging_metadata(
     }
 
 
-@pytest.mark.asyncio
-async def test_streaming_responses_are_mirrored_as_non_streaming_requests(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    completed: Final = _generic_shadow_reply("responses", "primary")
-    events: Final = (
-        {"type": "response.created", "sequence_number": 0, "response": {**completed, "status": "in_progress"}},
+def _generic_stream_events(surface: str, text: str) -> tuple[dict[str, object], ...]:
+    if surface == "responses":
+        completed: Final = _generic_shadow_reply("responses", text)
+        return (
+            {"type": "response.created", "sequence_number": 0, "response": {**completed, "status": "in_progress"}},
+            {
+                "type": "response.output_text.delta",
+                "sequence_number": 1,
+                "item_id": "message-1",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": text,
+            },
+            {"type": "response.completed", "sequence_number": 2, "response": completed},
+        )
+    return (
         {
-            "type": "response.output_text.delta",
-            "sequence_number": 1,
-            "item_id": "message-1",
-            "output_index": 0,
-            "content_index": 0,
-            "delta": "primary",
+            "type": "message_start",
+            "message": {
+                "id": f"msg_{text}",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-3-5-haiku-latest",
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 1, "output_tokens": 0},
+            },
         },
-        {"type": "response.completed", "sequence_number": 2, "response": completed},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}},
+        {"type": "message_stop"},
     )
-    stream: Final = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
-    primary: Final = respx_mock.post("https://primary.example.test/v1/responses").mock(
-        return_value=httpx.Response(200, text=stream, headers={"content-type": "text/event-stream"})
-    )
-    shadow: Final = respx_mock.post("https://shadow.example.test/v1/responses").mock(
-        return_value=httpx.Response(200, json=_generic_shadow_reply("responses", "shadow"))
-    )
+
+
+def _generic_sse_reply(surface: str, text: str) -> httpx.Response:
+    events: Final = _generic_stream_events(surface, text)
+    body: Final = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+    return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("respx_provider_transport")
+@pytest.mark.parametrize("surface", ["responses", "messages"])
+async def test_streaming_requests_are_mirrored_as_streams_read_to_the_end(
+    respx_mock: respx.MockRouter, recording_logger: _RecordingLogger, surface: str
+) -> None:
+    path: Final = "/v1/responses" if surface == "responses" else "/v1/messages"
+    provider_model: Final = "openai/gpt-4o-mini" if surface == "responses" else "anthropic/claude-3-5-haiku-latest"
+    routes: Final = {
+        name: respx_mock.post(f"https://{name}.example.test{path}").mock(return_value=_generic_sse_reply(surface, name))
+        for name in ("primary", "shadow")
+    }
     router: Final = Router(
         model_list=[
             {
                 "model_name": name,
                 "litellm_params": {
-                    "model": "openai/gpt-4o-mini",
-                    "api_base": f"https://{name}.example.test/v1",
+                    "model": provider_model,
+                    "api_base": f"https://{name}.example.test/v1"
+                    if surface == "responses"
+                    else f"https://{name}.example.test",
                     "api_key": "fake-key",
                     **({"silent_model": "shadow"} if name == "primary" else {}),
                 },
             }
-            for name in ("primary", "shadow")
+            for name in routes
         ],
         num_retries=0,
         disable_cooldowns=True,
     )
-    response: Final = await router.aresponses(
-        model="primary", input="hello", stream=True, extra_body={"stream": True, "temperature": 0.2}
+    extra_body: Final = {"stream": True, "temperature": 0.2}
+    response: Final = (
+        await router.aresponses(model="primary", input="hello", stream=True, extra_body=extra_body)
+        if surface == "responses"
+        else await router.aanthropic_messages(
+            model="primary",
+            messages=[{"role": "user", "content": "hello"}],
+            max_tokens=8,
+            stream=True,
+            extra_body=extra_body,
+        )
     )
-    observed: Final = [item async for item in response]
-    pending: Final = tuple(
-        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    _ = [item async for item in response]
+    _ = await asyncio.gather(
+        *(task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent"))
     )
-    await asyncio.gather(*pending)
+    await _wait_for_all_successes(recording_logger, expected=2)
 
-    assert any(getattr(item, "type", "") == "response.completed" for item in observed)
-    assert primary.call_count == 1
-    assert shadow.call_count == 1
-    assert json.loads(primary.calls.last.request.content)["stream"] is True
-    assert not json.loads(shadow.calls.last.request.content).get("stream", False)
-    assert json.loads(shadow.calls.last.request.content)["temperature"] == 0.2
+    sent: Final = {name: json.loads(route.calls.last.request.content) for name, route in routes.items()}
+    assert [route.call_count for route in routes.values()] == [1, 1]
+    assert sent["shadow"]["stream"] is True, sent["shadow"]
+    assert sent["shadow"] == sent["primary"]
+    assert _silent_flag_by_group(recording_logger) == {"primary": None, "shadow": True}
+    shadow_logged: Final = recording_logger.shadow_successes()[0]["standard_logging_object"]
+    assert (shadow_logged["prompt_tokens"], shadow_logged["completion_tokens"]) == (1, 1), shadow_logged
