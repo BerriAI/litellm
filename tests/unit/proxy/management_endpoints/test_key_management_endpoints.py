@@ -16142,6 +16142,7 @@ class TestAllowedRoutesCallerPermission:
             )
         assert exc_info.value.status_code == 403
         assert "allowed_routes" in str(exc_info.value.detail)
+        assert "`management` key type" in str(exc_info.value.detail)
 
     def test_helper_rejects_when_provided_and_none_without_typeerror(self):
         """`_check_allowed_routes_caller_permission` returns a 403 (not a
@@ -21746,6 +21747,64 @@ def test_owner_cannot_change_the_routes_a_key_got_from_default_key_generate_para
     )
 
     assert _owner_route_update_status(existing, incoming) == expected_status
+
+
+@pytest.mark.parametrize(
+    ("existing", "incoming"),
+    [
+        (["management_routes"], ["llm_api_routes"]),
+        (["management_routes"], []),
+        (["info_routes"], ["llm_api_routes"]),
+        (["llm_api_routes"], ["management_routes"]),
+    ],
+    ids=["management_to_ai_apis", "management_to_full_access", "read_only_to_ai_apis", "ai_apis_to_management"],
+)
+def test_owner_route_update_refusal_names_proxy_admins_without_key_type_advice(
+    existing: list[str], incoming: list[str]
+) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import (
+        _enforce_allowed_routes_update_permission,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        _enforce_allowed_routes_update_permission(
+            data=UpdateKeyRequest(key="sk-owned", allowed_routes=incoming),
+            existing_key_row=LiteLLM_VerificationToken(
+                token="hashed-owned", user_id="internal-user", allowed_routes=existing
+            ),
+            user_api_key_dict=UserAPIKeyAuth(user_id="internal-user", user_role=LitellmUserRoles.INTERNAL_USER),
+        )
+
+    detail: Final = str(exc_info.value.detail)
+    assert exc_info.value.status_code == 403
+    assert "Only proxy admins" in detail
+    assert "key_type" not in detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "data",
+    (
+        RegenerateKeyRequest(key="sk-owned", key_type=LiteLLMKeyType.MANAGEMENT),
+        RegenerateKeyRequest(key="sk-owned", allowed_routes=["management_routes"]),
+    ),
+    ids=("key_type", "allowed_routes"),
+)
+async def test_regenerate_refusal_names_management_without_suggesting_other_key_types(
+    data: RegenerateKeyRequest,
+) -> None:
+    with pytest.raises(ProxyException) as exc_info:
+        await regenerate_key_fn(
+            key=None,
+            data=data,
+            user_api_key_dict=UserAPIKeyAuth(user_id="internal-user", user_role=LitellmUserRoles.INTERNAL_USER),
+            litellm_changed_by=None,
+        )
+
+    message: Final = str(exc_info.value.message)
+    assert int(exc_info.value.code) == 403
+    assert "Only proxy admins" in message and "`management` key type" in message
+    assert not any(preset in message for preset in ("llm_api", "read_only"))
 
 
 @pytest.mark.asyncio
