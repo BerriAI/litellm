@@ -110,6 +110,7 @@ async def list_mcp_toolsets(
     toolset_ids: Sequence[str] | None = None,
     *,
     use_writer: bool = False,
+    raise_on_fault: bool = False,
 ) -> Sequence[MCPToolset]:
     strict_writer: Final = use_writer or strict_cache_refill()
     try:
@@ -117,7 +118,7 @@ async def list_mcp_toolsets(
         rows: Final = await _toolset_table(prisma_client, use_writer=strict_writer).find_many(where=where)
         return [_toolset_from_row(r) for r in rows]
     except Exception as e:
-        if strict_writer:
+        if strict_writer or raise_on_fault:
             raise
         verbose_proxy_logger.warning("litellm.proxy.mcp_server.toolset_db::list_mcp_toolsets - %s", e)
         return []
