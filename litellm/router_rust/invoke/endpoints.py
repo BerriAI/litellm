@@ -2170,11 +2170,16 @@ class RustEndpoints:
             try:
                 return await self._ageneric(plan, kwargs)
             except BadRequestError as error:
-                names_no_deployment: Final = kwargs.get("model") is None and not error.llm_provider
-                if not names_no_deployment or RouterErrors.no_healthy_deployments.value not in error.message:
+                response_id: Final = kwargs.get("response_id")
+                refused_for_no_model: Final = (
+                    kwargs.get("model") is None
+                    and not error.llm_provider
+                    and error.message.endswith(f"model=None. {RouterErrors.no_healthy_deployments.value}")
+                )
+                if response_id is None or not refused_for_no_model:
                     raise
                 raise NotFoundError(
-                    message=f"Response '{kwargs.get('response_id')}' not found. Its id names no deployment on this router",
+                    message=f"Response '{response_id}' not found. Its id names no deployment on this router",
                     model=None,
                     llm_provider=custom_llm_provider,
                 ) from error

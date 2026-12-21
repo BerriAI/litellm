@@ -541,6 +541,20 @@ async def test_a_plain_response_id_still_reaches_the_default_fallback(make_core:
     assert len(host.deployments_called()) == 1, host.calls
 
 
+async def test_a_default_fallback_that_names_no_deployment_stays_a_bad_request(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS, default_fallbacks=["missing"])
+    with pytest.raises(litellm.BadRequestError, match="model=missing"):
+        await core.aget_responses(response_id="resp_plain", model=None)
+    assert host.calls == []
+
+
+async def test_compacting_without_a_model_or_response_id_stays_a_bad_request(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS)
+    with pytest.raises(litellm.BadRequestError, match="model=None"):
+        await core.acompact_responses(input="hi", model=None)
+    assert host.calls == []
+
+
 async def test_a_bad_request_from_the_provider_behind_a_default_fallback_stays_a_bad_request(
     make_core: MakeCore, host: EndpointHost
 ):
