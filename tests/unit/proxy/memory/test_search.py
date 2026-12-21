@@ -1,5 +1,6 @@
 import json
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -147,12 +148,16 @@ async def test_memory_embeds_only_for_callers_the_embeddings_route_would_serve(
     assert provider.await_count == (1 if embedded else 0)
 
 
-@pytest.mark.parametrize("allowed", (False, True))
+@pytest.mark.parametrize(("allowed", "shared"), ((False, False), (True, False), (True, True)))
 @pytest.mark.asyncio
 async def test_memory_checks_the_model_selected_by_a_hook(
-    proxy_auth_state: ProxyAuthState, monkeypatch: pytest.MonkeyPatch, allowed: bool
+    proxy_auth_state: ProxyAuthState, monkeypatch: pytest.MonkeyPatch, allowed: bool, shared: bool
 ) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook
+    from litellm.proxy.hooks.parallel_request_limiter_v3_native import native_parallel_request_limiter
     from litellm.proxy.memory import scoped
+    from litellm.proxy.utils import hash_token
 
     class ReplaceModel(CustomLogger):
         async def async_pre_call_hook(self, data: Mapping[str, object], **kwargs: object) -> Mapping[str, object]:
@@ -168,13 +173,25 @@ async def test_memory_checks_the_model_selected_by_a_hook(
     provider.return_value.model_dump.return_value = {"data": [{"embedding": [1.0]}]}
     monkeypatch.setattr(router, "aembedding", provider)
     proxy_auth_state.serve(router)
-    monkeypatch.setattr(litellm, "callbacks", [ReplaceModel()])
+    logging: Final = proxy_server.proxy_logging_obj
+    limiter: Final = ParallelRequestLimiterHook(
+        internal_usage_cache=logging.internal_usage_cache,
+        time_provider=lambda: datetime(2026, 1, 1, tzinfo=timezone.utc),
+        model_group_resolver=lambda name: _EMBED if shared and name == "replacement" else None,
+    )
+    monkeypatch.setitem(logging.proxy_hook_mapping, "parallel_request_limiter", limiter)
+    monkeypatch.setattr(litellm, "callbacks", [ReplaceModel(), native_parallel_request_limiter(limiter)])
     monkeypatch.setattr(litellm, "beta_memory_features_enabled", True)
     monkeypatch.setattr(litellm, "memory_embedding_model", _EMBED)
     caller: Final = UserAPIKeyAuth(
-        user_id="user-1", models=[_EMBED, "replacement"] if allowed else [_EMBED], request_route="/v1/memory"
+        user_id="user-1",
+        api_key=hash_token("memory-test"),
+        models=[_EMBED, "replacement"] if allowed else [_EMBED],
+        request_route="/v1/memory",
+        metadata={"model_rpm_limit": {_EMBED if shared else "replacement": 1}},
     )
     store: Final = await scoped.store_for(caller)
 
     assert await embed("note", store.encode) == ((1.0,) if allowed else ())
+    assert await embed("another", store.encode) == ()
     assert [call.kwargs["model"] for call in provider.await_args_list] == (["replacement"] if allowed else [])

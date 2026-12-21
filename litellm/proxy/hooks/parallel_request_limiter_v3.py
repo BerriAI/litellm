@@ -2672,6 +2672,21 @@ async def _release_request_capacity_when_admitted(
         )
 
 
+async def replacement_model_allowed(limiter: ParallelRequestLimiterHook, caller: UserAPIKeyAuth, model: str) -> bool:
+    """Reserve only model limits the pre-call hook did not already charge, including when aliases share a group."""
+    state: Final = _native_state(limiter, get_request_stash())
+    admitted: Final = () if state is None else limiter.native_companion.descriptors(state)
+    charged: Final = frozenset((entry["key"], entry["value"]) for entry in admitted)
+    target: Final = await run_scoped(
+        limiter, caller, {"model": model}, {"kind": "fallback_target"}, {"kind": "build"}, call_type="aembedding"
+    )
+    remaining: Final = tuple(d for d in target.descriptors if (d["key"], d["value"]) not in charged)
+    if not remaining:
+        return True
+    response: Final = await should_rate_limit(limiter, remaining, skip_parallel_check=True)
+    return response["overall_code"] != "OVER_LIMIT"
+
+
 async def fallback_target_allowed(
     limiter: ParallelRequestLimiterHook,
     user_api_key_dict: UserAPIKeyAuth,

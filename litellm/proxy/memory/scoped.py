@@ -256,22 +256,40 @@ async def store_for(auth: UserAPIKeyAuth) -> "MemoryStore":
         auth=caller,
         config_agent=configured,
         encode=router_embedder(
-            router, model, caller, proxy_server.proxy_logging_obj, check_model=_embedding_check(caller, router)
+            router, model, caller, proxy_server.proxy_logging_obj, check_model=_embedding_check(caller, router, model)
         )
         if model and router
         else None,
     )
 
 
-def _embedding_check(auth: UserAPIKeyAuth, router: "Router") -> Callable[[str], Awaitable[None]]:
+def _embedding_check(auth: UserAPIKeyAuth, router: "Router", configured: str) -> Callable[[str], Awaitable[None]]:
     """Memory routes skip the inference checks, so run them for the paid embedding call they make."""
-    from litellm.llms.anthropic.messages.caller_model_checks import caller_model_verdict
+    from litellm.llms.anthropic.messages.caller_model_checks import (
+        caller_can_call_model,
+        caller_within_model_budget,
+        caller_within_model_rate_limit,
+    )
+    from litellm.proxy import proxy_server
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook, replacement_model_allowed
 
     embedding_caller: Final = auth.model_copy(update={"request_route": "/v1/embeddings"})
 
-    async def check(model: str) -> None:
+    async def allowed(model: str) -> bool:
         # Memory routes are not held to a team's trace requirement, so the embedding they make gets its own trace.
-        if await caller_model_verdict(embedding_caller, model, router, parent_trace_id=str(uuid.uuid4())) != "allowed":
+        if await caller_can_call_model(embedding_caller, model, router, parent_trace_id=str(uuid.uuid4())) != "allowed":
+            return False
+        if await caller_within_model_budget(embedding_caller, model) != "allowed":
+            return False
+        if model == configured:
+            return await caller_within_model_rate_limit(embedding_caller, model) == "allowed"
+        limiter: Final = proxy_server.proxy_logging_obj.get_proxy_hook("parallel_request_limiter")
+        return not isinstance(limiter, ParallelRequestLimiterHook) or await replacement_model_allowed(
+            limiter, embedding_caller, model
+        )
+
+    async def check(model: str) -> None:
+        if not await allowed(model):
             raise HTTPException(403, "The memory embedding model is unavailable to this caller.")
 
     return check
