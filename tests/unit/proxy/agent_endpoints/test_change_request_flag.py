@@ -222,3 +222,29 @@ def test_bind_general_settings_store_invalidates_openapi_cache_on_flag_flip() ->
         proxy_server.general_settings = previous_store
         proxy_server.app.openapi_schema = previous_schema
         proxy_server.app.state._change_requests_enabled = previous_flag
+
+
+@pytest.mark.asyncio
+async def test_nonempty_forms_are_rejected_at_the_first_chunk() -> None:
+    from fastapi import HTTPException
+    from starlette.types import Message
+
+    async def receive() -> Message:
+        nonlocal delivered
+        assert not delivered, "the server tried to buffer the rest of a form it cannot accept"
+        delivered = True
+        return {"type": "http.request", "body": b"--boundary", "more_body": True}
+
+    async def endpoint() -> None:
+        pytest.fail("a form must never reach proposal creation")
+
+    delivered = False
+    route: Final = ChangeRequestGatedRoute("/v1/change_requests", endpoint, methods=["POST"])
+    request: Final = Request(
+        {"type": "http", "method": "POST", "headers": [(b"content-type", b"multipart/form-data; boundary=boundary")]},
+        receive=receive,
+    )
+    with pytest.raises(HTTPException) as error:
+        await route.get_route_handler()(request)
+    assert error.value.status_code == 400
+    assert error.value.detail["code"] == "invalid_body"
