@@ -208,6 +208,8 @@ def auth_from_result(result: JWTAuthBuilderResult, parent_otel_span: Span | None
         ),
     )
     auth.managed_agent_context = result.get("managed_agent_context")
+    if auth.managed_agent_context is None:
+        auth.jwt_agent_id = auth.agent_id
     auth._managed_delegation_verified = (  # pyright: ignore[reportPrivateUsage]  # JWT admission produces the one-shot proof consumed by managed authorization
         auth.managed_agent_context is not None and auth.managed_agent_context.mode == "delegated"
     )

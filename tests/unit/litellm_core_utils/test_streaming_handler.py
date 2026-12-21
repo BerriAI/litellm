@@ -7427,7 +7427,7 @@ def test_interrupted_chat_preserves_per_second_model_pricing_when_counting_disab
     )
     logging_obj.model_call_details.update(start_time=1.0, end_time=3.0)
     if source == "custom_model_info":
-        logging_obj.set_per_call_pricing(pricing_entry)  # pyright: ignore[reportArgumentType]  # partial test ModelInfo
+        logging_obj.set_per_call_pricing(pricing_entry, False)  # pyright: ignore[reportArgumentType]  # partial test ModelInfo
         logging_obj.litellm_params = {"metadata": {"model_info": pricing_entry}}
     elif source == "pricing_provider":
         monkeypatch.setitem(litellm.model_cost, f"custom_provider/{model_name}", pricing_entry)

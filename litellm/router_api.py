@@ -180,6 +180,7 @@ GroupField: TypeAlias = Literal[
     "pinned_reasoning_efforts",
     "max_input_tokens",
     "deployment_model_info",
+    "supported_endpoints",
     "token_limits",
     "listing_info",
 ]
@@ -559,6 +560,10 @@ class _RegistryHost(Protocol):
     def _core_get_routable_deployment_model_info(
         self, model_name: str, team_id: str | None = None
     ) -> "tuple[ModelMapInfo | None, ...]": ...
+
+    def _core_get_routable_supported_endpoints(
+        self, model_name: str, team_id: str | None = None
+    ) -> tuple[tuple[str, ...] | None, ...]: ...
 
     def _core_get_configured_token_limits(self, model_name: str) -> tuple[int | None, int | None]: ...
 
@@ -1230,6 +1235,16 @@ class RouterRegistry:
         self,
         name: str,
         *,
+        field: Literal["supported_endpoints"],
+        include_hidden: bool = False,
+        team_id: str | None = None,
+    ) -> tuple[tuple[str, ...] | None, ...]: ...
+
+    @overload
+    def group(
+        self,
+        name: str,
+        *,
         field: Literal["token_limits"],
         include_hidden: bool = False,
         team_id: str | None = None,
@@ -1265,6 +1280,8 @@ class RouterRegistry:
         - ``pinned_reasoning_efforts``: the ``reasoning_effort`` each routable deployment pins
         - ``max_input_tokens``: each routable deployment's own ``model_info.max_input_tokens``
         - ``deployment_model_info``: each routable deployment's model info, merged with the pricing map
+        - ``supported_endpoints``: each routable deployment's own ``model_info.supported_endpoints``, else its
+          underlying model's catalog list, never one another deployment of that model declared
         """
         r: Final = self._router
         if field == "info":
@@ -1283,6 +1300,8 @@ class RouterRegistry:
             return r._core_get_configured_max_input_tokens(name, team_id=team_id)
         if field == "deployment_model_info":
             return r._core_get_routable_deployment_model_info(name, team_id=team_id)
+        if field == "supported_endpoints":
+            return r._core_get_routable_supported_endpoints(name, team_id=team_id)
         if field == "token_limits":
             return r._core_get_configured_token_limits(name)
         if field == "listing_info":
