@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from typing import Final
 
 import pytest
+import time_machine
 
 from litellm.proxy.mcp_server.outbound_credentials.oauth_token_store import (
     InvalidatableOAuthTokenStore,
@@ -108,6 +109,105 @@ async def test_native_refresh_persists_actual_grant_through_storage_adapter(
     assert payload is not None and payload.get("scopes") == expected
     assert payload["access_token"] == "rotated"
     assert payload["needs_scopes"] == ["gist"]
+
+
+@pytest.mark.asyncio
+@time_machine.travel(1_900_000_000, tick=False)
+@pytest.mark.parametrize(
+    "first_refused_seconds_ago, replies, expected_tags, ends",
+    [
+        (
+            None,
+            [(400, b""), (200, b'{"access_token": "at-2", "expires_in": 3600}')],
+            ["upstream_unavailable", None],
+            False,
+        ),
+        (None, [(400, b"<html>Bad Request</html>")] * 2, ["upstream_unavailable"] * 2, False),
+        (301, [(400, b"")], ["unauthorized"], True),
+        (None, [(400, b'{"error": "invalid_grant"}')], ["unauthorized"], True),
+    ],
+    ids=["recovers", "still refused", "refused past the grace period", "dead"],
+)
+async def test_unclear_refusal_keeps_the_saved_login(
+    credentials_prisma: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    first_refused_seconds_ago: float | None,
+    replies: list[tuple[int, bytes]],
+    expected_tags: list[str | None],
+    ends: bool,
+) -> None:
+    import httpx
+
+    from litellm.llms.custom_httpx import http_handler
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.db import (
+        get_user_oauth_credential,
+        record_oauth_refresh_refusal,
+        store_user_oauth_credential,
+    )
+    from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import build_per_user_oauth_token_store
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    server: Final = MCPServer(
+        server_id="srv",
+        name="srv",
+        transport="http",
+        auth_type="oauth2",
+        token_url="https://idp.example/token",
+        client_id="client",
+        client_secret="secret",
+    )
+    sent: Final[list[str]] = []
+    pending: Final = iter(replies)
+
+    class Client:
+        async def post(self, url: str, headers: dict[str, str], data: dict[str, str], **_: object) -> httpx.Response:
+            sent.append(data["refresh_token"])
+            status, content = next(pending)
+            return httpx.Response(status, content=content, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(http_handler, "get_async_httpx_client", lambda llm_provider: Client())
+    monkeypatch.setattr(proxy_server, "prisma_client", credentials_prisma)
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", None)
+    await store_user_oauth_credential(
+        credentials_prisma, "alice", "srv", "at-1", refresh_token="stub-refresh", expires_in=-10
+    )
+    if first_refused_seconds_ago is not None:
+        await record_oauth_refresh_refusal(
+            credentials_prisma, "alice", "srv", "at-1", "stub-refresh", 1_900_000_000.0 - first_refused_seconds_ago
+        )
+
+    store: Final = build_per_user_oauth_token_store(lambda _: server)
+    outcomes: Final = [await store.fetch_result("alice", "srv") for _ in replies]
+
+    assert [o.error.tag if isinstance(o, Error) else None for o in outcomes] == expected_tags
+    assert sent == ["stub-refresh"] * len(replies)
+    saved: Final = await get_user_oauth_credential(credentials_prisma, "alice", "srv", include_invalidated=True)
+    assert saved is not None
+    if ends:
+        assert saved["access_token"] == ""
+    elif expected_tags[-1] is None:
+        assert saved["access_token"] == "at-2" and "refresh_refused_since" not in saved
+    else:
+        assert saved["access_token"] == "at-1" and saved["refresh_token"] == "stub-refresh"
+
+
+@pytest.mark.asyncio
+async def test_unsaved_refusal_note_does_not_fail_the_request(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import _record_refresh_refusal
+
+    prisma: Final = MagicMock()
+    prisma.db.litellm_mcpusercredentials.find_unique = AsyncMock(side_effect=RuntimeError("database down"))
+    prisma.writer_db.litellm_mcpusercredentials.find_unique = AsyncMock(side_effect=RuntimeError("database down"))
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    await _record_refresh_refusal("alice", "srv", "at-1", "stub-refresh", 1000.0)
+
+    assert "refusal for server srv was not saved: RuntimeError" in caplog.text
 
 
 class _BlockingStore:
