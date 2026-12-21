@@ -6,6 +6,7 @@ from .chat.transformation import DashScopeChatConfig
 from .common_utils import resolve_dashscope_family_rerank_api_base, resolve_dashscope_openai_api_base
 from .embed.transformation import DashScopeEmbeddingConfig
 from .image_generation.transformation import DashScopeImageGenerationConfig
+from .image_edit.transformation import DashScopeImageEditConfig
 from .rerank.transformation import DashScopeRerankConfig
 from .videos.transformation import DashScopeVideoConfig
 
@@ -57,6 +58,20 @@ class QwenCloudRerankConfig(DashScopeRerankConfig):
         return resolve_dashscope_family_rerank_api_base(
             api_base, "QWENCLOUD_API_BASE_RERANK", QWENCLOUD_RERANK_API_BASE
         )
+
+
+class QwenCloudImageEditConfig(DashScopeImageEditConfig):
+    def __init__(self) -> None:
+        super().__init__(generation_config=QwenCloudImageGenerationConfig())
+
+    def _image_api_base_env(self) -> str | None:
+        return get_secret_str("QWENCLOUD_API_BASE_IMAGE")
+
+    def _default_image_api_base(self) -> str:
+        return QWENCLOUD_IMAGE_API_BASE
+
+    def _configured_chat_api_base(self) -> str | None:
+        return get_secret_str("QWENCLOUD_API_BASE")
 
 
 class QwenCloudImageGenerationConfig(DashScopeImageGenerationConfig):
