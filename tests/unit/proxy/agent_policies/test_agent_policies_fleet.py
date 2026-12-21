@@ -18,6 +18,7 @@ def _make_fake_prisma(
     policies: list[SimpleNamespace] | None = None,
     fetch_states: list[SimpleNamespace] | None = None,
     tokens: list[SimpleNamespace] | None = None,
+    teams: list[SimpleNamespace] | None = None,
 ) -> SimpleNamespace:
     policy_table = SimpleNamespace(find_many=AsyncMock(return_value=policies or []))
     fetch_table = SimpleNamespace(
@@ -25,10 +26,12 @@ def _make_fake_prisma(
         upsert=AsyncMock(return_value=SimpleNamespace()),
     )
     token_table = SimpleNamespace(find_many=AsyncMock(return_value=tokens or []))
+    team_table = SimpleNamespace(find_many=AsyncMock(return_value=teams or []))
     db = SimpleNamespace(
         litellm_agentpolicytable=policy_table,
         litellm_agentpolicyfetchstate=fetch_table,
         litellm_verificationtoken=token_table,
+        litellm_teamtable=team_table,
     )
     return SimpleNamespace(db=db, writer_db=db, reader_db=db)
 
@@ -309,3 +312,70 @@ async def test_get_fleet_status_excludes_deleted_blocked_and_expired_keys_and_jo
     assert [item.key_hash for item in result.items] == ["hash-active"]
     fetch_call_kwargs = prisma.db.litellm_agentpolicyfetchstate.find_many.await_args.kwargs
     assert fetch_call_kwargs == {"where": {"harness": "claude_code", "key_hash": {"in": ["hash-active"]}}}
+
+
+@pytest.mark.asyncio
+async def test_get_fleet_status_resolves_inherited_team_organization_policy() -> None:
+    merged_expected = fleet.compute_harness_checksum(
+        {"allowManagedMcpServersOnly": True, "permissions": {"deny": ["Bash(rm -rf *)"]}}
+    )
+    fixed_now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc)
+    policies = [
+        SimpleNamespace(
+            policy_id="pol-org",
+            scope_type="org",
+            scope_id="org-acme",
+            config={"claude_code": {"allowManagedMcpServersOnly": True}},
+            locked_keys=[],
+        ),
+        SimpleNamespace(
+            policy_id="pol-team",
+            scope_type="team",
+            scope_id="eng",
+            config={"claude_code": {"permissions": {"deny": ["Bash(rm -rf *)"]}}},
+            locked_keys=[],
+        ),
+    ]
+    teams = [SimpleNamespace(team_id="eng", organization_id="org-acme")]
+    tokens = [
+        SimpleNamespace(
+            token="hash-team-key",
+            key_alias="eng-key",
+            user_id="u1",
+            team_id="eng",
+            organization_id=None,
+            blocked=False,
+            expires=None,
+        )
+    ]
+    fetch_states = [
+        SimpleNamespace(
+            key_hash="hash-team-key",
+            harness="claude_code",
+            key_alias="eng-key",
+            user_id="u1",
+            team_id="eng",
+            org_id="org-acme",
+            policy_checksum=merged_expected,
+            layers_applied=["org:org-acme", "team:eng"],
+            last_status_code=200,
+            last_fetched_at=fixed_now,
+        )
+    ]
+    prisma = _make_fake_prisma(policies=policies, fetch_states=fetch_states, tokens=tokens, teams=teams)
+
+    result = await fleet.get_fleet_status(
+        prisma,
+        general_settings={},
+        scope_type="team",
+        scope_id="eng",
+        harness="claude_code",
+        now_utc=fixed_now,
+    )
+
+    assert result.current_checksum == merged_expected
+    assert result.targeted == 1
+    assert result.on_latest == 1
+    assert result.stale == 0
+    assert result.items[0].org_id == "org-acme"
+    assert result.items[0].status == "on_latest"
