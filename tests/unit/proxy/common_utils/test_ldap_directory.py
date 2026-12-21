@@ -508,14 +508,27 @@ def test_entry_read_that_fails_for_one_spelling_fails_the_group_even_when_anothe
     )
 
 
-def test_members_and_nested_groups_the_searches_return_are_never_read_one_by_one():
+@pytest.mark.parametrize(
+    "unreadable",
+    [frozenset[str](), frozenset({"objectclass"})],
+    ids=["classes_readable", "classes_hidden_from_the_bind"],
+)
+def test_members_and_nested_groups_the_searches_return_are_never_read_one_by_one(unreadable: frozenset[str]):
     settings: Final = SETTINGS.model_copy(
         update={"user_search_base": "dc=example,dc=org", "group_search_base": "dc=example,dc=org"}
     )
     connection: Final = Connection(
-        [group(member=[ALICE, group_dn("staff")])], [person("alice"), person("bob"), group("staff", member=[BOB])]
+        [group(member=[ALICE, group_dn("staff")])],
+        [person("alice"), person("bob"), group("staff", member=[BOB])],
+        unreadable=unreadable,
     )
-    assert read_directory(settings, connection) == (team("project-a", "alice", "bob"),)
+    users: Final = tuple(
+        DirectoryUser(f"{uid}@example.org", f"uid={uid},{PEOPLE}", provisionable=not unreadable)
+        for uid in ("alice", "bob")
+    )
+    assert read_directory(settings, connection) == (
+        DirectoryGroup("project-a", "project-a", users, group_dn("project-a")),
+    )
     assert entry_reads(connection) == []
 
 
@@ -963,6 +976,84 @@ def test_dns_under_both_bases_resolve_as_users_and_as_groups():
         [group(member=[ALICE, group_dn("staff")])], [person("alice"), person("bob"), group("staff", member=[BOB])]
     )
     assert read_directory(settings, connection) == (team("project-a", "alice", "bob"),)
+
+
+OVERLAPPING: Final = SETTINGS.model_copy(
+    update={"user_search_base": "dc=example,dc=org", "group_search_base": "dc=example,dc=org"}
+)
+ALICE_WITH_GROUP_CLASS: Final = person(
+    "alice", objectClass=["inetOrgPerson", "posixAccount", "groupOfNames"], member=[CAROL]
+)
+ALICE_BATCH: Final = "(objectClass=user))(|(uid=alice)"
+
+
+@pytest.mark.parametrize(
+    ("failing", "references"),
+    [
+        (MappingProxyType({}), ()),
+        (MappingProxyType({ALICE_BATCH: LDAPOperationsErrorResult(result=1)}), ()),
+        (MappingProxyType({ALICE_BATCH: LDAPSocketReceiveError("timed out")}), ()),
+        (MappingProxyType({}), ("ldap://other.example.org",)),
+    ],
+    ids=[
+        "batched_search",
+        "failed_batch_read_one_by_one",
+        "reread_after_lost_connection",
+        "search_returns_a_reference_without_a_dn",
+    ],
+)
+def test_member_carrying_a_person_and_a_group_class_under_both_bases_is_a_user_and_not_walked(
+    failing: Mapping[str, Answer], references: tuple[str, ...]
+):
+    connection: Final = Connection(
+        [group(member=[ALICE, group_dn("staff")])],
+        [ALICE_WITH_GROUP_CLASS, person("bob"), person("carol"), group("staff", member=[BOB])],
+        failing=failing,
+        references=references,
+    )
+    assert read_directory(OVERLAPPING, connection) == (team("project-a", "alice", "bob"),)
+    assert member_searches(connection, "(uid=carol)") == []
+    assert CAROL not in entry_reads(connection)
+    assert group_dn("staff") not in entry_reads(connection)
+
+
+@pytest.mark.parametrize(
+    ("failing", "unreadable", "expected"),
+    [
+        (
+            MappingProxyType({ALICE_BATCH: LDAPSocketReceiveError("timed out")}),
+            frozenset({"objectclass"}),
+            DirectoryGroup(
+                "project-a",
+                "project-a",
+                tuple(
+                    DirectoryUser(f"{uid}@example.org", dn, provisionable=False)
+                    for uid, dn in (("alice", ALICE), ("bob", BOB))
+                ),
+                group_dn("project-a"),
+            ),
+        ),
+        (
+            MappingProxyType(
+                {ALICE_BATCH: LDAPOperationsErrorResult(result=1), ALICE: LDAPOperationsErrorResult(result=1)}
+            ),
+            frozenset[str](),
+            DirectoryError("LDAP member read did not complete successfully", group_dn("project-a")),
+        ),
+    ],
+    ids=["classes_hidden_from_the_bind", "entry_read_fails"],
+)
+def test_member_carrying_a_person_and_a_group_class_is_settled_by_reading_its_entry_when_the_search_cannot_tell(
+    failing: Mapping[str, Answer], unreadable: frozenset[str], expected: DirectoryGroup | DirectoryError
+):
+    connection: Final = Connection(
+        [group(member=[ALICE, group_dn("staff")])],
+        [ALICE_WITH_GROUP_CLASS, person("bob"), person("carol"), group("staff", member=[BOB])],
+        failing=failing,
+        unreadable=unreadable,
+    )
+    assert read_directory(OVERLAPPING, connection) == (expected,)
+    assert CAROL not in entry_reads(connection)
 
 
 @pytest.mark.parametrize(
