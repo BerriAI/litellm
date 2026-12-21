@@ -223,7 +223,7 @@ def provider_base_model_key(base_model: object, model: object, custom_llm_provid
     )
     key: Final = f"{provider}/{base_model}"
     entry: Final = raw_cost_map_entry(key) if provider else None
-    served_by_provider: Final = entry is not None and entry.get("litellm_provider") == provider
+    served_by_provider: Final = entry is not None and cost_map_entry_foreign_provider(entry, provider) is None
     return key if served_by_provider and cost_map_key_prices_anything(key) else None
 
 

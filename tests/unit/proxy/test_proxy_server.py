@@ -3654,7 +3654,9 @@ def test_get_litellm_model_info(data):
         get_info_mock.assert_called_once_with(data["expected"])
 
 
-def _register_base_model_rows(provider_row: Mapping[str, object]) -> None:
+def _register_base_model_rows(
+    provider_row: Mapping[str, object], provider_key: str = "github_copilot/base-model-60121"
+) -> None:
     litellm.register_model(
         {
             "base-model-60121": {
@@ -3664,8 +3666,8 @@ def _register_base_model_rows(provider_row: Mapping[str, object]) -> None:
                 "input_cost_per_token": 3e-06,
                 "output_cost_per_token": 6e-06,
             },
-            "github_copilot/base-model-60121": {
-                "litellm_provider": "github_copilot",
+            provider_key: {
+                "litellm_provider": provider_key.split("/")[0],
                 "mode": "chat",
                 "max_input_tokens": 1000,
                 **provider_row,
@@ -3711,6 +3713,14 @@ def _register_base_model_rows(provider_row: Mapping[str, object]) -> None:
             3e-06,
             id="provider-prefixed row served by another provider keeps the base model's own row",
         ),
+        pytest.param(
+            {"model": "vertex_ai/base-model-60121"},
+            {"litellm_provider": "vertex_ai-anthropic_models", "input_cost_per_token": 1e-06},
+            "vertex_ai/base-model-60121",
+            1000,
+            1e-06,
+            id="provider row under a subtype of the deployment provider is the row billing uses",
+        ),
     ],
 )
 def test_model_info_reads_unprefixed_base_model_under_the_deployment_provider(
@@ -3724,7 +3734,8 @@ def test_model_info_reads_unprefixed_base_model_under_the_deployment_provider(
     from litellm.proxy.proxy_server import get_litellm_model_info, get_model_group_info
     from litellm.proxy.utils import create_model_info_response
 
-    _register_base_model_rows(provider_row)
+    provider: Final = litellm_params.get("custom_llm_provider") or str(litellm_params["model"]).split("/")[0]
+    _register_base_model_rows(provider_row, f"{provider}/base-model-60121")
     deployment: Final = {
         "model_name": "copilot-model",
         "litellm_params": dict(litellm_params),
