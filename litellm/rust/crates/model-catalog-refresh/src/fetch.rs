@@ -58,7 +58,6 @@ pub trait Source {
 pub struct RemoteSource {
     url: String,
     fallback_url: Option<String>,
-    user_agent: Option<String>,
     client: Client,
     access: Access,
     policy: RetryPolicy,
@@ -74,7 +73,6 @@ impl RemoteSource {
         Self {
             url: url.into(),
             fallback_url: None,
-            user_agent: None,
             client,
             access,
             policy,
@@ -87,18 +85,11 @@ impl RemoteSource {
         self
     }
 
-    /// Optional `User-Agent` header sent on HTTP(S) fetches
-    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
-        self.user_agent = Some(user_agent.into());
-        self
-    }
-
     async fn fetch_url(&self, target_url: &str) -> Result<Fetched, Failed> {
         let Self {
             client,
             access,
             policy,
-            user_agent,
             ..
         } = self;
         let shown = redact_url(target_url);
@@ -110,14 +101,7 @@ impl RemoteSource {
             async {
                 match &location {
                     Location::Http(http) => {
-                        attempt::http(
-                            client,
-                            http.clone(),
-                            None,
-                            user_agent.as_deref(),
-                            policy.timeout,
-                        )
-                        .await
+                        attempt::http(client, http.clone(), None, policy.timeout).await
                     }
                     Location::S3(object) => {
                         attempt::s3(client, &access.s3, object, policy.timeout).await

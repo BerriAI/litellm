@@ -40,18 +40,21 @@ impl CostMapRefresh {
         };
         let limits = limits(environment)?;
         let inference = &state.inference;
+        let mut http = inference.http.clone();
+        if http.user_agent.is_none() {
+            http.user_agent = Some(format!("litellm-proxy/{}", env!("CARGO_PKG_VERSION")));
+        }
         let client = inference
             .resources
             .pool
-            .client(&inference.http, ClientVariant::Provider)?;
+            .client(&http, ClientVariant::Provider)?;
         let access = Access {
             s3: S3Access::Environment {
                 region: environment.aws_region_name.clone(),
             },
             gcs: GcsAccess::Environment,
         };
-        let mut source = RemoteSource::new(url.expose(), client, access, RetryPolicy::DEFAULT)
-            .with_user_agent(format!("litellm-proxy/{}", env!("CARGO_PKG_VERSION")));
+        let mut source = RemoteSource::new(url.expose(), client, access, RetryPolicy::DEFAULT);
         if url.expose() == DEFAULT_REGISTRY_URL {
             source = source.with_fallback_url(FALLBACK_REGISTRY_URL);
         }

@@ -19,7 +19,6 @@ pub(crate) struct CostMapSource(pub(super) Connection);
 #[derive(Clone)]
 pub(super) struct Connection {
     url: String,
-    user_agent: Option<String>,
     http: HttpClientConfig,
 }
 
@@ -32,9 +31,6 @@ impl Connection {
         let mut source = RemoteSource::new(self.url.clone(), client, access_from_env(), policy);
         if self.url == DEFAULT_REGISTRY_URL {
             source = source.with_fallback_url(FALLBACK_REGISTRY_URL);
-        }
-        if let Some(user_agent) = &self.user_agent {
-            source = source.with_user_agent(user_agent.clone());
         }
         source
     }
@@ -66,11 +62,11 @@ impl CostMapSource {
         use_http_settings: bool,
         user_agent: Option<String>,
     ) -> PyResult<Self> {
-        Ok(Self(Connection {
-            url,
-            user_agent,
-            http: crate::http::settings_config(py, use_http_settings)?,
-        }))
+        let mut http = crate::http::settings_config(py, use_http_settings)?;
+        if http.user_agent.is_none() {
+            http.user_agent = user_agent;
+        }
+        Ok(Self(Connection { url, http }))
     }
 
     /// The source at `url`, or `None` when the local override or offline mode turns the remote cost map off
