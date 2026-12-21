@@ -156,7 +156,8 @@ def _own_model_cost_map_row(
         router_model_id=None,
         region_name=None,
         litellm_logging_obj=None,
-        server=server,
+        api_base=server.api_base,
+        api_key=server.api_key,
     )
 
 
@@ -237,7 +238,8 @@ def runtime_pricing(
         region_name=None,
         litellm_logging_obj=None,
         invoked_model_id=invoked_model_id if isinstance(invoked_model_id, str) and invoked_model_id else None,
-        server=server,
+        api_base=server.api_base,
+        api_key=server.api_key,
     )
     is_deployment_row: Final = (
         custom_pricing and resolved is not None and model_id is not None and resolved[0] == model_id

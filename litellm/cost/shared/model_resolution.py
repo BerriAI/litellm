@@ -15,7 +15,6 @@ from litellm.cost.shared.response_usage import get_response_model as _get_respon
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
-from litellm.litellm_core_utils.llm_response_utils.get_api_base import NO_MODEL_SERVER, ModelServer
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.types.utils import LlmProvidersSet, ModelInfo, ModelInfoBase, is_server_derived_pricing_key
 from litellm.utils import (
@@ -660,7 +659,8 @@ def pricing_entry_for_cost_calc(
     region_name: str | None,
     litellm_logging_obj: LitellmLoggingObject | None,
     invoked_model_id: str | None = None,
-    server: ModelServer = NO_MODEL_SERVER,
+    api_base: str | None = None,
+    api_key: str | None = None,
 ) -> tuple[str, Mapping[str, object]] | None:
     invoked: Final = invoked_model_id or invoked_model_id_for_cost(None, litellm_logging_obj)
     deployment_entry: Final = deployment_model_info(litellm_logging_obj, custom_pricing, router_model_id)
@@ -693,9 +693,11 @@ def pricing_entry_for_cost_calc(
         selected_entry: Final[Mapping[str, object]] = bedrock_model_info
         return key, MappingProxyType({name: value for name, value in selected_entry.items() if name in declared_keys})
     candidates: Final = (selected_model, _get_response_model(completion_response), model)
-    api_base: Final = request_api_base(litellm_logging_obj, response_api_base(completion_response)) or server.api_base
-    api_key: Final = request_api_key(litellm_logging_obj) or server.api_key
-    lookups: Final = (cost_map_model_info(name, custom_llm_provider, api_base, api_key) for name in candidates if name)
+    served_from: Final = request_api_base(litellm_logging_obj, response_api_base(completion_response)) or api_base
+    served_with: Final = request_api_key(litellm_logging_obj) or api_key
+    lookups: Final = (
+        cost_map_model_info(name, custom_llm_provider, served_from, served_with) for name in candidates if name
+    )
     resolved: Final = next(
         (info for info in lookups if info),
         None,

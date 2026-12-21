@@ -42,15 +42,12 @@ class ModelServer(NamedTuple):
     api_key: str | None = None
 
 
-NO_MODEL_SERVER: Final = ModelServer()
-
-
 def deployment_server(litellm_params: Mapping[str, object]) -> ModelServer:
     """The server a deployment is served from and its key, or neither when it names no server of its own."""
     api_base: Final = litellm_params.get("api_base") or litellm_params.get("base_url")
     api_key: Final = litellm_params.get("api_key")
     if not isinstance(api_base, str) or not api_base:
-        return NO_MODEL_SERVER
+        return ModelServer()
     return ModelServer(api_base, api_key if isinstance(api_key, str) else None)
 
 
