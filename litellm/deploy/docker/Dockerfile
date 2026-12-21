@@ -97,6 +97,8 @@ RUN apk add --no-cache \
     npm \
     libsndfile
 
+ARG MATURIN_PEP517_ARGS=""
+
 FROM $LITELLM_FIPS_BUILD_IMAGE AS builder-os-fips
 
 WORKDIR /app
@@ -125,14 +127,55 @@ RUN --mount=type=secret,id=cgr-token \
     make \
     perl
 
-FROM builder-os-${FLAVOR} AS builder-deps
+ENV AWS_LC_FIPS_SYS_CC=clang
+ARG MATURIN_PEP517_ARGS="--features fips"
+ARG TARGETARCH
 
-ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
-    CARGO_NET_RETRY=5 \
+FROM builder-os-${FLAVOR} AS builder-base
+ENV CARGO_NET_RETRY=5 \
     CARGO_HTTP_MULTIPLEXING=false \
     SQLX_OFFLINE=true \
-    UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=0 \
+    MATURIN_PEP517_USE_BASE_PYTHON=1
+
+FROM builder-base AS rust-config
+COPY pyproject.toml /tmp/pyproject.toml
+RUN python3.13 - <<'PY'
+import json
+import tomllib
+from pathlib import Path
+from typing import Final
+
+project: Final = tomllib.loads(Path("/tmp/pyproject.toml").read_text())
+with Path("/tmp/native-pyproject.toml").open("w") as config:
+    config.write('[project]\nname = "litellm"\nversion = "0.0.0"\n\n[build-system]\nbuild-backend = "maturin"\n')
+    config.write(f'requires = {json.dumps(project["build-system"]["requires"])}\n\n[tool.maturin]\n')
+    config.write('exclude = ["litellm/rust/**"]\n')
+    for key, value in project["tool"]["maturin"].items():
+        if key not in {"data", "include", "exclude", "editable-profile"}:
+            config.write(f"{key} = {json.dumps(value)}\n")
+PY
+
+FROM builder-base AS rust-native
+COPY --from=rust-config /tmp/native-pyproject.toml /app/pyproject.toml
+COPY litellm/rust/ litellm/rust/
+COPY model_prices_and_context_window.json ./
+# Cargo fingerprints the newest source path and mtime in each package.
+RUN find litellm/rust -type f -exec touch -d @946684800 {} + && \
+    find litellm/rust -type f -name Cargo.toml -exec touch -d @946684801 {} + && \
+    touch -d @946684800 model_prices_and_context_window.json
+
+# Keep the same compiler as the wheel build on arm64 FIPS.
+RUN if [ "${AWS_LC_FIPS_SYS_CC:-}" = clang ] && [ "${TARGETARCH:-}" = arm64 ]; then export AWS_LC_FIPS_SYS_CC=gcc; fi; \
+    mkdir -p litellm/rust_bridge && \
+    touch litellm/__init__.py litellm/rust_bridge/__init__.py && \
+    uv build --wheel --python python3.13 --out-dir /tmp/native-wheel && \
+    rm -rf /tmp/native-wheel litellm/rust/target/wheels
+
+FROM builder-base AS builder-deps
+
+ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
+    UV_LINK_MODE=copy \
     PATH="/app/.venv/bin:${PATH}"
 
 # Copy dependency metadata first for layer caching
@@ -180,9 +223,11 @@ RUN sed -i 's/\r$//' litellm/deploy/docker/build_admin_ui.sh && chmod +x litellm
 
 FROM builder-source AS builder-app-standard
 # Install project and workspace packages (fast - deps already cached)
-ARG MATURIN_PEP517_ARGS=""
 RUN uv build --package litellm-proxy --wheel --out-dir /wheels
-RUN uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no-editable \
+RUN --mount=from=rust-native,source=/app/litellm/rust,target=/app/litellm/rust,rw \
+    --mount=from=rust-native,source=/app/model_prices_and_context_window.json,target=/app/model_prices_and_context_window.json \
+    --mount=from=rust-native,source=/root/.cargo,target=/root/.cargo,rw \
+    uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no-editable \
     --extra proxy \
     --extra proxy-runtime \
     --group admin-mcp \
@@ -195,11 +240,11 @@ RUN uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no
 RUN uv pip install --python /app/.venv/bin/python --no-deps /wheels/litellm_proxy-*.whl
 
 FROM builder-source AS builder-app-fips
-ENV AWS_LC_FIPS_SYS_CC=clang
-ARG MATURIN_PEP517_ARGS="--features fips"
 # On arm64, clang cannot assemble the AWS-LC FIPS module (out-of-range adr fixups), so it builds with gcc there
-ARG TARGETARCH
-RUN if [ "$TARGETARCH" = arm64 ]; then export AWS_LC_FIPS_SYS_CC=gcc; fi; \
+RUN --mount=from=rust-native,source=/app/litellm/rust,target=/app/litellm/rust,rw \
+    --mount=from=rust-native,source=/app/model_prices_and_context_window.json,target=/app/model_prices_and_context_window.json \
+    --mount=from=rust-native,source=/root/.cargo,target=/root/.cargo,rw \
+    if [ "$TARGETARCH" = arm64 ]; then export AWS_LC_FIPS_SYS_CC=gcc; fi; \
     uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no-editable \
     --no-install-package cryptography --no-install-package grpcio --no-install-package psycopg-binary \
     --extra proxy \
