@@ -128,6 +128,18 @@ class TestSidehopModelMetadata:
         "sidehop/qwen4-35b-a3b",
         "sidehop/gemma-4-31b",
         "sidehop/gemma-4-26b-a4b",
+        "sidehop/deepseek-v4.1-flash-uncensored",
+        "sidehop/glm-5.3-flash-uncensored",
+        "sidehop/abliterated-large-flash-v2",
+        "sidehop/abliterated-large-v2",
+        "sidehop/abliterated-large-flash",
+        "sidehop/deepseek-v4.1-flash-1017-uncensored",
+        "sidehop/qwen3.6-plus-uncensored",
+        "sidehop/gemma-4-26b-a4b-uncensored",
+        "sidehop/glm-4.7-flash-heretic",
+        "sidehop/venice-uncensored-1.2",
+        "sidehop/venice-uncensored-role-play",
+        "sidehop/kimi-k3.1-pro-abliterated",
     )
 
     @staticmethod
