@@ -2926,10 +2926,6 @@ async fn a_failure_no_retry_clears_skips_the_retry_policy_lookup(
 #[rstest]
 #[case::agentic_followup(agentic_followup())]
 #[case::over_every_tpm_limit(over_every_tpm_limit())]
-#[case::guardrail_block_without_a_status(AttemptError::new(
-    FailureKind::GuardrailIntervention,
-    None
-))]
 #[tokio::test]
 async fn a_retry_that_fails_beyond_any_retry_ends_the_retries(
     config: RouterConfig,
@@ -2948,19 +2944,22 @@ async fn a_retry_that_fails_beyond_any_retry_ends_the_retries(
 }
 
 #[rstest]
-#[case::without_a_status(AttemptError::new(FailureKind::GuardrailIntervention, None))]
-#[case::with_a_status(guardrail_block())]
 #[tokio::test]
-async fn a_guardrail_block_on_a_retry_a_retry_policy_granted_is_raised_to_the_caller(
+async fn a_guardrail_block_on_a_retry_is_raised_to_the_caller(
     mut config: RouterConfig,
-    #[case] block: AttemptError,
+    #[values(
+        AttemptError::new(FailureKind::GuardrailIntervention, None),
+        guardrail_block()
+    )]
+    block: AttemptError,
+    #[values(json!({"InternalServerErrorRetries": 3}), json!({}))] retry_policy: serde_json::Value,
 ) {
-    config.retry_policy = serde_json::from_value(json!({"InternalServerErrorRetries": 3})).unwrap();
+    config.retry_policy = serde_json::from_value(retry_policy).unwrap();
     let host = Arc::new(ScriptedHost::failing(
         "primary",
         vec![server_error(), block],
     ));
-    let router = router(config, json!({}), host.clone());
+    let router = router(config, json!({"num_retries": 3}), host.clone());
     let blocked = router.call(Op::from("acompletion"), request()).await;
     assert!(
         matches!(blocked, Err(Error::Attempt { failure, .. }) if failure.kind == FailureKind::GuardrailIntervention)
@@ -3093,10 +3092,6 @@ async fn a_stream_that_failed_its_agentic_followup_is_not_retried(config: Router
 #[rstest]
 #[case::agentic_followup(agentic_followup())]
 #[case::over_every_tpm_limit(over_every_tpm_limit())]
-#[case::guardrail_block_without_a_status(AttemptError::new(
-    FailureKind::GuardrailIntervention,
-    None
-))]
 #[tokio::test]
 async fn a_stream_retry_that_fails_beyond_any_retry_ends_the_retries(
     config: RouterConfig,

@@ -1129,7 +1129,9 @@ impl<H: RouterHost> Call<'_, H> {
         if matches!(
             &*failed.error,
             Error::Attempt { failure, .. }
-                if failure.ends_retries() || failure.create_may_exist
+                if failure.kind == FailureKind::GuardrailIntervention
+                    || failure.ends_retries()
+                    || failure.create_may_exist
         ) {
             return Err(failed);
         }
@@ -1278,7 +1280,11 @@ impl<H: RouterHost> Call<'_, H> {
                 Err(next) if next.error.attempt().is_some_and(|f| f.create_may_exist) => {
                     return Err(next);
                 }
-                Err(next) if next.error.attempt().is_some_and(AttemptError::ends_retries) => {
+                Err(next)
+                    if next.error.attempt().is_some_and(|failure| {
+                        failure.kind == FailureKind::GuardrailIntervention || failure.ends_retries()
+                    }) =>
+                {
                     return Err(refused_or(refusal, next));
                 }
                 Err(next)
