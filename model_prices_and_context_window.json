@@ -144729,7 +144729,7 @@
         "input_cost_per_token": 1.5e-06,
         "input_cost_per_video_per_second": 0.00025,
         "litellm_provider": "gemini",
-        "metadata": {"notes": "Session time bills at 0.09 USD per minute for audio and 0.105 USD per minute for audio plus 1 FPS video, modeled as input_cost_per_second plus input_cost_per_video_per_second. Token rates cover thinking tokens only, and cache_read applies to implicit cached thinking input. WebRTC sessions that end with no conversation bill a 15 second minimum once per interaction id."},
+        "metadata": {"notes":"Session time bills at 0.09 USD per minute for audio and 0.105 USD per minute for audio plus 1 FPS video, modeled as input_cost_per_second plus input_cost_per_video_per_second. Token rates cover thinking tokens only, and cache_read applies to implicit cached thinking input. WebRTC sessions that end with no conversation bill a 15 second minimum once per interaction id. Opt-in standby bills an idle WebRTC session at 0.02 USD per minute, which has no cost map field and is not modeled."},
         "mode": "realtime",
         "output_cost_per_token": 7.5e-06,
         "reasoning_effort_levels": [
@@ -144754,7 +144754,10 @@
         "tpm": 200000.0,
         "gemini_realtime_model_config": {
             "audio_only_live": true
-        }
+        },
+        "search_context_cost_per_query": {"search_context_size_low":0.014,"search_context_size_medium":0.014,"search_context_size_high":0.014},
+        "search_free_requests": {"count":5000,"period":"month","shared_group":"gemini-3"},
+        "web_search_billing_unit": "per_query"
     },
     "runwayml/eleven_v4_turbo": {
         "input_cost_per_character": 3e-05,
@@ -148650,5 +148653,42 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
+    },
+    "fal_ai/tbc/mischief/mischief-1/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; billing follows the requested seconds (3 or 5)"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.01,
+        "output_cost_per_second_480p": 0.005,
+        "output_cost_per_second_720p": 0.01,
+        "source": "https://fal.ai/models/tbc/mischief/mischief-1/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/tbc/mischief/mischief-2/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video, with or without audio; the endpoint renders 768p only; billing follows the requested seconds (5, 10, or 15)"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.02,
+        "output_cost_per_second_768p": 0.02,
+        "source": "https://fal.ai/models/tbc/mischief/mischief-2/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
     }
 }

@@ -111,14 +111,16 @@ _SEARCH: Final = (
     + """
 , candidates AS NOT MATERIALIZED (
     SELECT * FROM visible WHERE ($6::text IS NULL OR scope=$6) AND ($7::text IS NULL OR scope_id=$7)
+), query AS MATERIALIZED (
+    SELECT $9::text::float8[] AS vector
 ), words AS (
     SELECT memory_id, ts_rank_cd(to_tsvector('english',value),q) AS score
     FROM candidates, plainto_tsquery('english',$8) q
     WHERE $8<>'' AND to_tsvector('english',value) @@ q
     ORDER BY score DESC, memory_id LIMIT 20
 ), nearest AS (
-    SELECT memory_id, (SELECT sum(x*y) FROM unnest(embedding,$9::text::float8[]) AS pair(x,y)) AS score
-    FROM candidates WHERE embedding_model=$10 AND cardinality(embedding)=cardinality($9::text::float8[])
+    SELECT memory_id, (SELECT sum(x*y) FROM unnest(embedding,query.vector) AS pair(x,y)) AS score
+    FROM candidates, query WHERE embedding_model=$10 AND cardinality(embedding)=cardinality(query.vector)
     UNION ALL
     SELECT c.memory_id, -hit.value::float8 FROM jsonb_each_text($11::text::jsonb) hit JOIN candidates c ON c.vector_key=hit.key
     ORDER BY score DESC, memory_id LIMIT 20
