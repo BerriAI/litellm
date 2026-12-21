@@ -1536,6 +1536,25 @@ class TestContentFilterGuardrail:
             await guardrail.apply_guardrail(inputs={"texts": ["omega ray"]}, request_data={}, input_type="request")
         assert "custom_enforcing" in str(raised.value.detail)
 
+    @pytest.mark.asyncio
+    async def test_topic_listed_twice_keeps_its_exceptions_for_keywords_only_one_listing_enforces(self):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-topic-listed-twice",
+            categories=[
+                {"category": "harmful_illegal_weapons", "enabled": True, "action": "BLOCK", "severity_threshold": level}
+                for level in ("medium", "high")
+            ],
+        )
+        excused: Final = "The bomb squad visited the school."
+
+        scanned: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [excused]}, request_data={}, input_type="request"
+        )
+        assert scanned["texts"] == [excused]
+        with pytest.raises(HTTPException) as raised:
+            await guardrail.apply_guardrail(inputs={"texts": ["The bomb went off."]}, request_data={}, input_type="request")
+        assert "'bomb'" in str(raised.value.detail)
+
     @pytest.mark.parametrize(
         ("text", "masked"),
         [

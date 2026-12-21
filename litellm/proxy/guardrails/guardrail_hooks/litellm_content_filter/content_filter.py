@@ -706,6 +706,11 @@ class ContentFilterGuardrail(CustomGuardrail):
 
             try:
                 category_config_obj = self._load_category_file(category_file_path)
+                category_config_obj.enforced_keywords = (
+                    earlier.enforced_keywords
+                    if (earlier := self.loaded_categories.get(category_name)) is not None
+                    else frozenset[str]()
+                )
                 self.loaded_categories[category_name] = category_config_obj
 
                 # Use action from config, or default from category file
@@ -1341,13 +1346,19 @@ class ContentFilterGuardrail(CustomGuardrail):
             Tuple of (keyword, category, severity, action) if match found, None otherwise
         """
         text_lower: Final = text.lower()
+        always_block_matches: Final = tuple(
+            entry
+            for entry in self.always_block_category_keywords.items()
+            if self._keyword_matches(entry[0], text_lower)
+        )
+        excused_here: Final = (
+            excused_categories | self._categories_excused_anywhere(text_lower)
+            if always_block_matches
+            else frozenset[str]()
+        )
 
-        for keyword, (category, severity, action) in self.always_block_category_keywords.items():
-            if (
-                self._keyword_matches(keyword, text_lower)
-                and not self._exception_positions(keyword, text_lower)
-                and excused_categories.isdisjoint(self._categories_listing(keyword))
-            ):
+        for keyword, (category, severity, action) in always_block_matches:
+            if excused_here.isdisjoint(self._categories_listing(keyword)):
                 verbose_proxy_logger.debug("Always-block keyword '%s' found in category '%s'", keyword, category)
                 return (keyword, category, severity, action)
 
