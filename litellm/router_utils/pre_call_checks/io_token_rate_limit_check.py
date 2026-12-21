@@ -47,6 +47,7 @@ from litellm.litellm_core_utils.token_counter import deployment_openai_model, of
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.redis.stores.router_usage import MAX_INCREMENT, ROUTER_USAGE_TARGET, RouterUsage, UsageCounter
 from litellm.types.router import RouterErrors
+from litellm.types.utils import FailureLoggedCost
 from litellm.utils import get_utc_datetime
 
 _MODEL_INFO_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
@@ -348,11 +349,31 @@ def _prompt_tokens_holding_cache_reads(usage: object) -> object:
     return _usage_field(usage, "input_tokens")
 
 
+def _logged_usage(kwargs: Mapping[str, object]) -> object:
+    return _usage_field(_usage_field(kwargs.get("standard_logging_object"), "metadata"), "usage_object")
+
+
 def cache_read_tokens(kwargs: Mapping[str, object], response_obj: object) -> int:
-    logged: Final = _usage_field(_usage_field(kwargs.get("standard_logging_object"), "metadata"), "usage_object")
-    usage: Final = _readable_openai_shaped_usage(
-        logged if logged is not None else _extract_response_usage(response_obj)
-    )
+    logged: Final = _logged_usage(kwargs)
+    return _usage_cache_read_tokens(logged if logged is not None else _extract_response_usage(response_obj))
+
+
+def _cache_reads_counted_on_failure(kwargs: Mapping[str, object]) -> int:
+    counted: Final = kwargs.get("failure_logged_cost_billed_on_success")
+    if not isinstance(counted, FailureLoggedCost):
+        return 0
+    return sum(_usage_cache_read_tokens(usage) for usage in counted.usages)
+
+
+def _own_cache_read_tokens(kwargs: Mapping[str, object], response_obj: object) -> int:
+    logged: Final = _logged_usage(kwargs)
+    if logged is None:
+        return _usage_cache_read_tokens(_extract_response_usage(response_obj))
+    return max(0, _usage_cache_read_tokens(logged) - _cache_reads_counted_on_failure(kwargs))
+
+
+def _usage_cache_read_tokens(reported: object) -> int:
+    usage: Final = _readable_openai_shaped_usage(reported)
     cached: Final = _cache_reads_every_report_agrees_on(usage)
     prompt_tokens: Final = _prompt_tokens_holding_cache_reads(usage)
     if isinstance(prompt_tokens, int | float) and cached > prompt_tokens:
@@ -398,7 +419,7 @@ def deployment_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, to
         _usage_field(info, "id") == counted_id and _leaves_cache_reads_out(info) for info in attempt_model_infos
     ):
         return total_tokens
-    return max(0, total_tokens - cache_read_tokens(kwargs, response_obj))
+    return max(0, total_tokens - _own_cache_read_tokens(kwargs, response_obj))
 
 
 def response_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, total_tokens: int) -> int:

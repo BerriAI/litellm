@@ -27,6 +27,7 @@ from PIL import Image
 
 import litellm
 from litellm import Router
+from litellm.constants import USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.prometheus import PrometheusLogger
@@ -39,7 +40,7 @@ from litellm.router_strategy.lowest_tpm_rpm_v2 import (
 from litellm.litellm_core_utils.core_helpers import subscript
 from litellm.types.litellm_params import RoutingStrategyName
 from litellm.types.router import DeploymentTypedDict, RouterRateLimitError
-from litellm.types.utils import StandardLoggingPayload
+from litellm.types.utils import FailureLoggedCost, StandardLoggingPayload, Usage
 from litellm.utils import get_utc_datetime
 
 ### UNIT TESTS FOR TPM/RPM ROUTING ###
@@ -1445,3 +1446,267 @@ def test_a_sync_fallback_serving_a_refused_image_counts_only_its_own_tokens_towa
             router.image_generation(model="backup", prompt="a single small red dot")
 
     assert serving.call_count == 2
+
+
+_POOL: Final = "pool"
+_POOL_MODEL: Final = "azure/gpt-4.1-mini"
+_BUSY: Final = "pair-a"
+_IDLE: Final = "pair-b"
+_POOL_DEPLOYMENTS: Final = [
+    {"model_name": _POOL, "litellm_params": {"model": _POOL_MODEL, "tpm": 300}, "model_info": {"id": deployment_id}}
+    for deployment_id in (_BUSY, _IDLE)
+]
+
+
+def _logged_call(
+    deployment_id: str, total_tokens: int, extra: Dict[str, object] | None = None, **metadata: object
+) -> Dict[str, object]:
+    from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
+
+    payload: Final = create_standard_logging_payload()
+    return {
+        "litellm_params": {"metadata": {"model_group": _POOL, "deployment": _POOL_MODEL, **metadata}},
+        "standard_logging_object": {
+            **payload,
+            "model_group": _POOL,
+            "model_id": deployment_id,
+            "total_tokens": total_tokens,
+            "hidden_params": {**payload["hidden_params"], "litellm_model_name": _POOL_MODEL},
+        },
+        **(extra or {}),
+    }
+
+
+async def _log_failure(handler: LowestTPMLoggingHandler, kwargs: Dict[str, object], use_async: bool) -> None:
+    if use_async:
+        await handler.async_log_failure_event(kwargs, None, None, None)
+        return
+    handler.log_failure_event(kwargs, None, None, None)
+
+
+async def _log_success(handler: LowestTPMLoggingHandler, kwargs: Dict[str, object], use_async: bool) -> None:
+    if use_async:
+        await handler.async_log_success_event(kwargs, None, None, None)
+        return
+    handler.log_success_event(kwargs, None, None, None)
+
+
+def _picked(handler: LowestTPMLoggingHandler) -> object:
+    return handler.get_available_deployments(
+        model_group=_POOL, healthy_deployments=_POOL_DEPLOYMENTS, input=["Hello world"]
+    )["model_info"]["id"]
+
+
+@pytest.mark.usefixtures("start_of_a_minute")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("billed_tokens", "picked"), [pytest.param(250, _IDLE, id="billed"), pytest.param(0, _BUSY, id="unbilled")]
+)
+async def test_a_failure_counts_its_billed_tokens_toward_the_deployment_tpm(
+    use_async: bool, billed_tokens: int, picked: str
+) -> None:
+    handler: Final = LowestTPMLoggingHandler(usage=_memory_usage())
+    await _log_success(handler, _logged_call(_IDLE, 100), use_async)
+
+    await _log_failure(handler, _logged_call(_BUSY, billed_tokens), use_async)
+
+    assert _picked(handler) == picked
+
+
+@pytest.mark.usefixtures("start_of_a_minute")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_retried_success_counts_only_the_tokens_its_failed_attempt_did_not_already_count(
+    use_async: bool,
+) -> None:
+    handler: Final = LowestTPMLoggingHandler(usage=_memory_usage())
+    await _log_success(handler, _logged_call(_IDLE, 100), use_async)
+    retried: Final = _logged_call(
+        _BUSY,
+        1515,
+        extra={
+            "failure_logged_cost_billed_on_success": FailureLoggedCost(
+                0.5, (Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500),)
+            )
+        },
+    )
+
+    await _log_success(handler, retried, use_async)
+
+    assert _picked(handler) == _BUSY
+
+
+@pytest.mark.usefixtures("start_of_a_minute")
+@pytest.mark.asyncio
+async def test_a_billed_failure_counts_only_the_tokens_its_websocket_turn_had_not_already_counted() -> None:
+    usage: Final = _memory_usage()
+    handler: Final = LowestTPMLoggingHandler(usage=usage)
+    await handler.async_increment_tpm(deployment_id=_BUSY, deployment_name=_POOL_MODEL, tokens=200)
+    failure: Final = _logged_call(_BUSY, 250, **{USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY: 200})
+
+    await handler.async_log_failure_event(failure, None, None, None)
+
+    assert usage.get_local(UsageCounter.for_deployment(_BUSY, _POOL_MODEL, "tpm", "10-17")) == 250
+
+
+def _usage_reading_from_cache(prompt_tokens: int, completion_tokens: int, cache_reads: int) -> Usage:
+    return Usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+        prompt_tokens_details={"cached_tokens": cache_reads},
+    )
+
+
+_FAILED_ATTEMPT_USAGE: Final = _usage_reading_from_cache(900, 100, 600)
+_CUT_STREAM_USAGE: Final = _usage_reading_from_cache(450, 50, 200)
+_OWN_ATTEMPT_USAGE: Final = _usage_reading_from_cache(200, 100, 150)
+_LEAVES_CACHE_READS_OUT: Final = {"tpm_counts_cached_tokens": False}
+
+
+def _cache_reading_call(
+    deployment_id: str, setting: Dict[str, bool], usage: Usage, extra: Dict[str, object] | None = None
+) -> Dict[str, object]:
+    call: Final = _logged_call(deployment_id, usage.total_tokens, extra, model_info={"id": deployment_id, **setting})
+    logged: Final = call["standard_logging_object"]
+    assert isinstance(logged, dict)
+    return {
+        **call,
+        "standard_logging_object": {**logged, "metadata": {**logged["metadata"], "usage_object": usage.model_dump()}},
+    }
+
+
+def _pool_minute_tokens(usage: RouterUsageStore, deployment_id: str) -> object:
+    return usage.get_local(UsageCounter.for_deployment(deployment_id, _POOL_MODEL, "tpm", "10-17"))
+
+
+@pytest.mark.usefixtures("start_of_a_minute")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("setting", "counted"),
+    [
+        pytest.param({}, 1000, id="unset-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": True}, 1000, id="true-counts-cache-reads"),
+        pytest.param(_LEAVES_CACHE_READS_OUT, 400, id="false-leaves-cache-reads-out"),
+    ],
+)
+async def test_a_billed_failure_counts_the_cache_reads_an_identical_success_would_toward_the_deployment_tpm(
+    use_async: bool, setting: Dict[str, bool], counted: int
+) -> None:
+    usage: Final = _memory_usage()
+    handler: Final = LowestTPMLoggingHandler(usage=usage)
+
+    await _log_failure(handler, _cache_reading_call(_BUSY, setting, _FAILED_ATTEMPT_USAGE), use_async)
+    await _log_success(handler, _cache_reading_call(_IDLE, setting, _FAILED_ATTEMPT_USAGE), use_async)
+
+    assert (_pool_minute_tokens(usage, _BUSY), _pool_minute_tokens(usage, _IDLE)) == (counted, counted)
+
+
+@pytest.mark.usefixtures("start_of_a_minute")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "earlier_attempts",
+    [
+        pytest.param((_FAILED_ATTEMPT_USAGE,), id="after-a-failed-attempt"),
+        pytest.param((_CUT_STREAM_USAGE, _FAILED_ATTEMPT_USAGE), id="after-a-cut-stream-and-a-failed-attempt"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("setting", "counted"),
+    [
+        pytest.param({}, _OWN_ATTEMPT_USAGE.total_tokens, id="unset-counts-its-own-cache-reads"),
+        pytest.param(_LEAVES_CACHE_READS_OUT, 150, id="false-leaves-out-only-its-own-cache-reads"),
+    ],
+)
+async def test_a_retried_success_leaves_out_only_its_own_cache_reads_after_attempts_counted_on_failure(
+    use_async: bool, earlier_attempts: tuple[Usage, ...], setting: Dict[str, bool], counted: int
+) -> None:
+    usage: Final = _memory_usage()
+    handler: Final = LowestTPMLoggingHandler(usage=usage)
+    every_attempt: Final = (_OWN_ATTEMPT_USAGE, *earlier_attempts)
+    combined: Final = _usage_reading_from_cache(
+        sum(attempt.prompt_tokens for attempt in every_attempt),
+        sum(attempt.completion_tokens for attempt in every_attempt),
+        sum(attempt.prompt_tokens_details.cached_tokens or 0 for attempt in every_attempt),
+    )
+    retried: Final = _cache_reading_call(
+        _BUSY,
+        setting,
+        combined,
+        extra={"failure_logged_cost_billed_on_success": FailureLoggedCost(0.5, earlier_attempts)},
+    )
+
+    await _log_success(handler, retried, use_async)
+
+    assert _pool_minute_tokens(usage, _BUSY) == counted
+
+
+_REFUSAL_READING_FROM_CACHE: Final = {
+    "promptTokenCount": 900,
+    "candidatesTokenCount": 100,
+    "totalTokenCount": 1000,
+    "cachedContentTokenCount": 600,
+}
+_SERVED_READING_FROM_CACHE: Final = {
+    "promptTokenCount": 200,
+    "candidatesTokenCount": 100,
+    "totalTokenCount": 300,
+    "cachedContentTokenCount": 150,
+}
+
+
+@pytest.mark.usefixtures("start_of_a_minute")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refuser_setting", "backup_setting", "counted"),
+    [
+        pytest.param({}, {}, (1000, 300), id="both-count-cache-reads"),
+        pytest.param(_LEAVES_CACHE_READS_OUT, _LEAVES_CACHE_READS_OUT, (400, 150), id="both-leave-cache-reads-out"),
+        pytest.param(_LEAVES_CACHE_READS_OUT, {}, (400, 300), id="only-the-refuser-leaves-cache-reads-out"),
+        pytest.param({}, _LEAVES_CACHE_READS_OUT, (1000, 150), id="only-the-backup-leaves-cache-reads-out"),
+    ],
+)
+async def test_a_fallback_after_a_refused_image_counts_each_attempts_cache_reads_by_its_own_deployments_setting(
+    monkeypatch: pytest.MonkeyPatch,
+    refuser_setting: Dict[str, bool],
+    backup_setting: Dict[str, bool],
+    counted: tuple[int, int],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    refuser: Final = _gemini_image_deployment("refuser", None)
+    backup: Final = _gemini_image_deployment("backup", None)
+    router: Final = Router(
+        model_list=[
+            {**refuser, "litellm_params": {**refuser["litellm_params"], **refuser_setting}},
+            {**backup, "litellm_params": {**backup["litellm_params"], **backup_setting}},
+        ],
+        fallbacks=[{"refuser": ["backup"]}],
+        routing_strategy="usage-based-routing-v2",
+        num_retries=0,
+    )
+
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.post(url__startswith="https://refuser.invalid").mock(
+            return_value=httpx.Response(
+                200, json={"candidates": [_IMAGE_REFUSAL], "usageMetadata": _REFUSAL_READING_FROM_CACHE}
+            )
+        )
+        upstream.post(url__startswith="https://backup.invalid").mock(
+            return_value=httpx.Response(
+                200, json={"candidates": [_SERVED_IMAGE], "usageMetadata": _SERVED_READING_FROM_CACHE}
+            )
+        )
+        await _served_image_from(router, _refused_request_on_a_shared_logging_object("aimage_generation"))
+
+    assert (
+        tuple(
+            router.lowesttpm_logger_v2.usage.get_local(
+                UsageCounter.for_deployment(deployment_id, "gemini/gemini-3.1-flash-image", "tpm", "10-17")
+            )
+            for deployment_id in ("refuser", "backup")
+        )
+        == counted
+    )

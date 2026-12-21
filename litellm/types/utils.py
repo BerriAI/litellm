@@ -5089,6 +5089,11 @@ TokenCountMessagesFormat: TypeAlias = Literal["openai", "anthropic"]
 @dataclass(frozen=True, slots=True)
 class FailureLoggedCost:
     cost: float
+    usages: tuple[Usage, ...] = ()
+
+    @property
+    def total_tokens(self) -> int:
+        return sum(usage.total_tokens for usage in self.usages)
 
 
 @dataclass(frozen=True, slots=True)

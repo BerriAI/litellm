@@ -2,10 +2,17 @@ import asyncio
 from datetime import datetime, timedelta
 from typing import Final
 
+import httpx
 import pytest
+import respx
 
+import litellm
 from litellm import Router, token_counter
+from litellm.caching.caching import DualCache
+from litellm.litellm_core_utils.core_helpers import subscript
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.redis.stores.router_usage import UsageCounter
+from litellm.router_strategy.lowest_tpm_rpm import LowestTPMLoggingHandler
 from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2, PrefetchedUsage
 from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict, RouterErrors
 from litellm.utils import get_utc_datetime
@@ -208,3 +215,107 @@ def test_usage_based_routing_v1_rejects_a_deployment_that_reached_its_recorded_r
     router: Final = _router_with_recorded_rpm(recorded=RPM_LIMIT, enable_pre_call_checks=enable_pre_call_checks)
     with pytest.raises(ValueError, match=RouterErrors.no_deployments_available.value):
         router.completion(model=MODEL_GROUP, messages=[{"role": "user", "content": "hello"}])
+
+
+def _billed_failure(deployment_id: str, total_tokens: int) -> dict[str, object]:
+    from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
+    return {
+        "litellm_params": {"metadata": {"model_group": MODEL_GROUP, "deployment": "gpt-4o"}},
+        "standard_logging_object": {
+            **create_standard_logging_payload(),
+            "status": "failure",
+            "model_group": MODEL_GROUP,
+            "model_id": deployment_id,
+            "total_tokens": total_tokens,
+        },
+    }
+
+
+@pytest.mark.usefixtures("start_of_a_minute")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("limit", "billed_tokens", "picked"),
+    [
+        pytest.param({"tpm": 300}, 299, HIGH_USAGE_DEPLOYMENT_ID, id="billed_tokens_use_up_the_tpm"),
+        pytest.param({"rpm": 1}, 1, HIGH_USAGE_DEPLOYMENT_ID, id="billed_request_uses_up_the_rpm"),
+        pytest.param({"rpm": 1}, 0, LOW_USAGE_DEPLOYMENT_ID, id="unbilled_failure_counts_nothing"),
+    ],
+)
+async def test_usage_based_routing_v1_counts_a_billed_failure_toward_the_deployment_limits(
+    use_async: bool, limit: dict[str, int], billed_tokens: int, picked: str
+) -> None:
+    handler: Final = LowestTPMLoggingHandler(router_cache=DualCache())
+    handler.log_success_event(
+        kwargs={
+            "litellm_params": {"metadata": {"model_group": MODEL_GROUP}, "model_info": {"id": HIGH_USAGE_DEPLOYMENT_ID}}
+        },
+        response_obj={"usage": {"total_tokens": 1000}},
+        start_time=None,
+        end_time=None,
+    )
+    failure: Final = _billed_failure(LOW_USAGE_DEPLOYMENT_ID, billed_tokens)
+
+    if use_async:
+        await handler.async_log_failure_event(failure, None, None, None)
+    else:
+        handler.log_failure_event(failure, None, None, None)
+
+    chosen: Final = handler.get_available_deployments(
+        model_group=MODEL_GROUP,
+        healthy_deployments=[{**_deployment(LOW_USAGE_DEPLOYMENT_ID), **limit}, _deployment(HIGH_USAGE_DEPLOYMENT_ID)],
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    assert subscript(subscript(chosen, "model_info"), "id") == picked
+
+
+def _gemini_image_deployment(name: str, tpm: int | None) -> DeploymentTypedDict:
+    return {
+        "model_name": name,
+        "litellm_params": {
+            "model": "gemini/gemini-3.1-flash-image",
+            "api_key": "test-key",
+            "api_base": f"https://{name}.invalid/v1",
+            **({} if tpm is None else {"tpm": tpm}),
+        },
+        "model_info": {"id": name},
+    }
+
+
+@pytest.mark.usefixtures("start_of_a_minute")
+@pytest.mark.asyncio
+async def test_usage_based_routing_v1_counts_an_image_refusal_from_a_fallback_after_an_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[_gemini_image_deployment("outage", None), _gemini_image_deployment("image", 1000)],
+        fallbacks=[{"outage": ["image"]}],
+        routing_strategy="usage-based-routing",
+        num_retries=0,
+    )
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="aimage_generation",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="outage",
+        prompt="a single small red dot",
+        litellm_call_id="v1-image-refusal-from-a-fallback",
+    )
+    refusal: Final = {"finishReason": "IMAGE_PROHIBITED_CONTENT", "content": {"role": "model"}}
+    billed: Final = {"promptTokenCount": 777, "candidatesTokenCount": 333, "totalTokenCount": 1110}
+
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.post(url__startswith="https://outage.invalid").mock(
+            return_value=httpx.Response(500, json={"error": {"code": 500, "message": "scripted outage"}})
+        )
+        refusing: Final = upstream.post(url__startswith="https://image.invalid").mock(
+            return_value=httpx.Response(200, json={"candidates": [refusal], "usageMetadata": billed})
+        )
+        with pytest.raises(litellm.ContentPolicyViolationError):
+            await router.aimage_generation(**request, litellm_logging_obj=logging_obj)
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+        with pytest.raises(ValueError, match=RouterErrors.no_deployments_available.value):
+            await router.aimage_generation(model="image", prompt="a single small red dot")
+
+    assert refusing.call_count == 1
