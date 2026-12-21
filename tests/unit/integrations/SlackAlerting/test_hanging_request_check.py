@@ -8,14 +8,17 @@ from typing import Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import time_machine
 
 # Adds the grandparent directory to sys.path to allow importing project modules
 
 from litellm.integrations.SlackAlerting.hanging_request_check import (
     AlertingHangingRequestCheck,
 )
+from litellm.proxy import proxy_server
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import ProxyLogging
+from litellm.types.mcp import MCPPreCallRequestObject
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.integrations.slack_alerting import (
     MAX_OLDEST_HANGING_REQUESTS_TO_CHECK,
@@ -398,8 +401,22 @@ def alerting_proxy() -> Iterator[AlertingProxy]:
     slack.batch_size = 10_000
     slack.periodic_started = True
     clock: Final = ControlledClock(now=START)
-    with patch("time.time", new=clock), patch("litellm.proxy.proxy_server.proxy_logging_obj", new=logger):
+    with patch("time.time", new=clock), patch.object(proxy_server, "proxy_logging_obj", new=logger):
         yield AlertingProxy(logger=logger, clock=clock)
+
+
+@pytest.mark.asyncio
+async def test_finished_mcp_tool_call_never_alerts_while_a_pending_completion_still_does(alerting_proxy):
+    tool_call: Final = alerting_proxy.logger.convert_mcp_to_llm_format(
+        MCPPreCallRequestObject(tool_name="echo", arguments={"text": "ok"}), {}
+    )
+    with time_machine.travel(START, tick=False):
+        for request_data in (tool_call, {"litellm_call_id": "pending-call", "model": "pending"}):
+            await alerting_proxy.logger.slack_alerting_instance.response_taking_too_long(request_data=request_data)
+
+    await alerting_proxy.tick_at(300)
+
+    assert alerting_proxy.alerted_models() == ("pending",)
 
 
 @pytest.mark.asyncio
