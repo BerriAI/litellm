@@ -21,6 +21,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._internal_context import in_unsent_transform
 from litellm.constants import (
+    ANTHROPIC_BILLING_METADATA_PREFIX,
     ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH,
     ANTHROPIC_MAX_USER_ID_LENGTH,
     DEFAULT_MODEL_CREATED_AT_TIME,
@@ -603,6 +604,16 @@ def is_claude_code_billing_header(text: object, *, only_claude_code_fields: bool
         not only_claude_code_fields
         or (len(keys) == len(fields) and all(_is_claude_code_billing_field(key, value) for key, value in fields))
     )
+
+
+def is_billing_header(text: str) -> bool:
+    return text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+
+
+def is_malformed_billing_header(text: str) -> bool:
+    """Text with the billing prefix that is not Claude Code's attribution. Vertex AI and Bedrock
+    answer 400 to a system prompt that leads with it."""
+    return is_billing_header(text) and not is_claude_code_billing_header(text.partition("\n")[0])
 
 
 def claude_code_billing_header_text(system: object, *, only_claude_code_fields: bool = False) -> str | None:
