@@ -533,12 +533,15 @@ from litellm.proxy.auth.login_throttle import (
 from litellm.proxy.auth.master_key_boot_check import (
     DISABLE_MASTER_KEY_SETTING,
     MASTER_KEY_ENV_VAR,
+    MIGRATE_FROM_MASTER_KEY_ENV_VAR,
+    MIGRATE_FROM_SALT_KEY_ENV_VAR,
     SALT_KEY_ENV_VAR,
     WEAK_OR_UNSET_MASTER_KEY_OVERRIDE_ENV_VAR,
     announce_on_stderr_at_exit,
     disable_master_key_until_restart,
     enforce_master_key_boot_verdict,
     master_key_boot_verdict,
+    master_key_is_disabled,
     with_stored_secrets_counted,
 )
 from litellm.proxy.auth.model_checks import (
@@ -985,6 +988,7 @@ from litellm.proxy.plugin_routes import (
 from litellm.proxy.realtime_endpoints.live_delegation import authorize_live_delegation, live_client_frame
 from litellm.proxy.realtime_endpoints.sideband import SESSION_NOT_ADMITTED_CODE
 from litellm.proxy.route_metadata import RouteCategory, include_router, route_category
+from litellm.proxy.rust_forward.mode import served_behind_rust_gateway
 from litellm.proxy.spend_tracking.spend_event_producer import (
     CollectorSettings,
     SpendEventProducer,
@@ -2164,7 +2168,9 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     except Exception as e:
         verbose_proxy_logger.error("Semantic filter init failed: %s", e, exc_info=True)
 
-    ui_login_enabled = get_secret_bool("EXPERIMENTAL_UI_LOGIN") is not False
+    ui_login_enabled = get_secret_bool("EXPERIMENTAL_UI_LOGIN") is not False and not master_key_is_disabled(
+        current_general_settings()
+    )
 
     ## JWT AUTH ##
     ProxyStartupEvent.initialize_jwt_auth(
@@ -7326,7 +7332,18 @@ class ProxyConfig:
                 if not os.getenv(SALT_KEY_ENV_VAR):
                     raise ValueError(
                         f"general_settings.{DISABLE_MASTER_KEY_SETTING} needs {SALT_KEY_ENV_VAR} set, "
-                        "since it encrypts stored credentials in place of the master key"
+                        "since it encrypts stored credentials in place of the master key. If the proxy ran without "
+                        f"one before, also set {MIGRATE_FROM_SALT_KEY_ENV_VAR} to the old master key for the first start"
+                    )
+                if os.getenv(MIGRATE_FROM_MASTER_KEY_ENV_VAR):
+                    raise ValueError(
+                        f"{MIGRATE_FROM_MASTER_KEY_ENV_VAR} does nothing under general_settings."
+                        f"{DISABLE_MASTER_KEY_SETTING}. Set {MIGRATE_FROM_SALT_KEY_ENV_VAR} to the old master key instead"
+                    )
+                if general_settings.get("master_key") and served_behind_rust_gateway(os.environ):
+                    raise ValueError(
+                        f"general_settings.{DISABLE_MASTER_KEY_SETTING} needs general_settings.master_key removed "
+                        "when the Rust gateway runs in front, since the gateway still accepts it"
                     )
                 disable_master_key_until_restart()
             elif master_key is not None and isinstance(master_key, str):

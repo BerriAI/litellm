@@ -1,7 +1,9 @@
 import json
+import os
 import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
@@ -10,6 +12,9 @@ import pytest
 import yaml
 from pydantic import JsonValue, TypeAdapter
 
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX
+from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_bearer_token
 from tests.integration._support.client import Gateway, string_value
 from tests.integration._support.database import scratch_database
 from tests.integration._support.process import owned_proxy
@@ -88,6 +93,18 @@ def _drop_the_flag_and_mark(served: Path) -> None:
     )
 
 
+def _login_token_for_an_unknown_admin() -> str:
+    expires: Final = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
+    claims: Final = UserAPIKeyAuth(
+        token="ui-token",
+        expires=expires + "+00:00",
+        user_id=f"integration-unknown-{uuid.uuid4().hex}",
+        team_id="litellm-dashboard",
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+    )
+    return encrypt_bearer_token(claims.model_dump_json(exclude_none=True), prefix=LITELLM_SESSION_TOKEN_PREFIX)
+
+
 def _chat(proxy: Gateway, key: str, model: str) -> int:
     body: Final[dict[str, JsonValue]] = {"model": model, "messages": [{"role": "user", "content": "hi"}]}
     return proxy.request("POST", "/v1/chat/completions", body, key=key).status_code
@@ -148,7 +165,11 @@ def setup(
 
 @pytest.mark.parametrize("environment", ("removed", "still set"))
 def test_disabled_master_key_boots_and_authorizes_like_a_proxy_with_one(
-    gateway: Gateway, tmp_path: Path, setup: tuple[_Setup, dict[str, int]], environment: str
+    gateway: Gateway,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setup: tuple[_Setup, dict[str, int]],
+    environment: str,
 ) -> None:
     prepared, with_master_key = setup
     assert with_master_key["chat by a user key"] == 200
@@ -170,6 +191,10 @@ def test_disabled_master_key_boots_and_authorizes_like_a_proxy_with_one(
         master_key_generate: Final = candidate.request("POST", "/key/generate", {}, key=prepared.master_key).status_code
         minted: Final = candidate.post("/key/generate", {"models": [prepared.allowed]}, key=prepared.admin_key)
         minted_chat: Final = _chat(candidate, string_value(minted["key"]), prepared.allowed)
+        monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+        login_token_generate: Final = candidate.request(
+            "POST", "/key/generate", {}, key=_login_token_for_an_unknown_admin()
+        ).status_code
         for served in tmp_path.glob("*.yaml"):
             _drop_the_flag_and_mark(served)
         reloaded: Final = candidate.request("GET", "/config/cost_discount_config", key=prepared.admin_key)
@@ -178,6 +203,7 @@ def test_disabled_master_key_boots_and_authorizes_like_a_proxy_with_one(
     assert observed == with_master_key
     assert (master_key_chat, master_key_generate) == (401, 401)
     assert minted_chat == 200
+    assert login_token_generate == 401
     assert (reloaded.status_code, _JSON_OBJECT.validate_json(reloaded.content), unknown_after_reload) == (
         200,
         {"values": _MARKER},

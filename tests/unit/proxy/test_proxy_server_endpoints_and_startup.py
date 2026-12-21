@@ -73,6 +73,8 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import WindowSpendUpdateQueue
 from litellm.proxy.hooks.parallel_request_limiter_v3 import RequestRateLimiterStash
 from litellm.proxy.proxy_server import app, aws_error_type_exception_handler, initialize, openai_exception_handler
+from litellm.proxy.rust_forward.mode import SUPERVISED_ENV, Supervised, supervised_environment
+from litellm.proxy.server_listener import InheritedFd
 from litellm.proxy.spend_tracking import legacy_spend_counters
 from litellm.proxy.ui_static import restructure_ui_html_files
 from litellm.redis.stores.auth_cache import AuthObject
@@ -2132,6 +2134,7 @@ def _boot_with_general_settings(monkeypatch, tmp_path, general_settings):
         "LITELLM_SALT_KEY",
         "WORKER_CONFIG",
         "DATABASE_URL",
+        "EXPERIMENTAL_UI_LOGIN",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("CONFIG_FILE_PATH", str(config_path))
@@ -2494,6 +2497,7 @@ async def test_proxy_startup_boots_an_unsafe_master_key_under_the_override(monke
         from litellm.proxy.proxy_server import master_key
 
         assert master_key == PUBLICLY_KNOWN_KEY
+        assert proxy_server_module.ui_login_enabled is True
 
     assert announced == []
 
@@ -2519,6 +2523,7 @@ async def test_proxy_startup_boots_with_the_master_key_disabled_and_drops_a_conf
 
         assert master_key is None
         assert master_key_is_disabled({})
+        assert proxy_server_module.ui_login_enabled is False
 
     assert announced == []
 
@@ -2536,7 +2541,44 @@ async def test_proxy_startup_refuses_the_disabled_master_key_without_a_salt_key(
     if salt_key is not None:
         monkeypatch.setenv("LITELLM_SALT_KEY", salt_key)
 
-    with pytest.raises(ValueError, match="LITELLM_SALT_KEY"):
+    with pytest.raises(
+        ValueError, match=r"needs LITELLM_SALT_KEY set.*LITELLM_MIGRATE_FROM_SALT_KEY to the old master key"
+    ):
+        async with proxy_startup_event(FastAPI()):
+            pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("environment", "general_settings", "refusal"),
+    [
+        ({"LITELLM_MIGRATE_FROM_MASTER_KEY": "<OLD_MASTER_KEY>"}, {}, "LITELLM_MIGRATE_FROM_MASTER_KEY does nothing"),
+        (
+            {SUPERVISED_ENV: supervised_environment(Supervised(InheritedFd(17), "127.0.0.1"))[SUPERVISED_ENV]},
+            {"master_key": "<MASTER_KEY>"},
+            "needs general_settings.master_key removed when the Rust gateway runs in front",
+        ),
+    ],
+    ids=["migrate-from-master-key", "master-key-behind-the-rust-gateway"],
+)
+async def test_proxy_startup_refuses_the_disabled_master_key_with_a_setting_it_would_not_honor(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    environment: Mapping[str, str],
+    general_settings: Mapping[str, str],
+    refusal: str,
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    _boot_with_general_settings(monkeypatch, tmp_path, {"disable_master_key": True, **general_settings})
+    monkeypatch.setenv("LITELLM_SALT_KEY", "<SALT_KEY>")
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("litellm.proxy.auth.master_key_boot_check._master_key_disabled_at_load", threading.Event())
+
+    with pytest.raises(ValueError, match=refusal):
         async with proxy_startup_event(FastAPI()):
             pass
 
