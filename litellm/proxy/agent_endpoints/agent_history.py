@@ -70,19 +70,25 @@ _COLUMNS: Final = ", ".join(column.name for column in fields(Revision))
 _OF_AGENT: Final = "resource_type = 'agent' AND resource_id = $1"
 _PROPOSE: Final = (
     f"INSERT INTO {_TABLE} (id, resource_type, resource_id, kind, made_from, team_id, team_created_at, status, "
-    "created_by, config) VALUES ($1, 'agent', $2, $3, $4, $5, $6::timestamptz, 'proposed', $7, $8) "
+    "created_by, config) VALUES ($1, 'agent', $2, $3, $4, $5, $6::text::timestamptz, 'proposed', $7, $8) "
     f"RETURNING {_COLUMNS}"
 )
 _RECORD: Final = (
     f"INSERT INTO {_TABLE} (id, resource_type, resource_id, kind, made_from, version, restored_from, status, "
     "created_by, created_at, decided_by, decided_at, config) "
-    "VALUES ($1, 'agent', $2, $3, $4, $5, $6, 'deployed', $7, NOW(), $8, GREATEST(NOW(), clock_timestamp()), $9) "
+    "VALUES ($1, 'agent', $2, $3, $4, $5, $6, 'deployed', $7, COALESCE($10::text::timestamptz, NOW()), "
+    "$8, GREATEST(NOW(), clock_timestamp(), $10::text::timestamptz), $9) "
     f"RETURNING {_COLUMNS}"
 )
 _DECIDE: Final = (
     f"UPDATE {_TABLE} SET status = $2, version = $3, decided_by = $4, "
     "decided_at = GREATEST(clock_timestamp(), created_at), note = $5 "
     f"WHERE id = $1 AND status = 'proposed' RETURNING {_COLUMNS}"
+)
+
+_CURRENT_AUTHOR: Final = (
+    " AND created_at >= COALESCE((SELECT u.created_at AT TIME ZONE 'UTC' FROM \"LiteLLM_UserTable\" u "
+    "WHERE u.user_id = $2), '-infinity'::timestamptz)"
 )
 
 
@@ -136,6 +142,7 @@ async def record(
     actor: str,
     snapshot: AgentSnapshot | None,
     restored_from: int | None = None,
+    saved_at: datetime | None = None,
 ) -> Revision:
     """Append the version an administrator just saved, or the version an agent already had before its first save."""
     created: Final = kind in ("baseline", "admin_create")
@@ -151,6 +158,7 @@ async def record(
             actor,
             BASELINE_ACTOR if kind == "baseline" else actor,
             None if snapshot is None else seal(snapshot),
+            saved_at.isoformat() if saved_at else None,
         )
     )
 
@@ -170,7 +178,11 @@ async def close(
 
 
 def _lookup(author: str | None) -> str:
-    owned: Final = "" if author is None else " AND kind IN ('proposal_create', 'proposal_edit') AND created_by = $2"
+    owned: Final = (
+        ""
+        if author is None
+        else " AND kind IN ('proposal_create', 'proposal_edit') AND created_by = $2" + _CURRENT_AUTHOR
+    )
     return f"SELECT {_COLUMNS} FROM {_TABLE} WHERE id = $1{owned}"
 
 
