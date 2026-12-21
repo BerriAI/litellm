@@ -7,7 +7,9 @@ import asyncio
 import math
 import os
 import sys
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
 from functools import partial
@@ -404,6 +406,35 @@ def _number_or_none(value: object, limit: TypeAdapter[_SeriesLimitT]) -> _Series
 def _provider_call_started_at(request_kwargs: Mapping[str, object]) -> float | None:
     started: Final = request_kwargs.get("api_call_start_time")
     return started.timestamp() if isinstance(started, datetime) else None
+
+
+_LOGGED_REQUEST: Final[ContextVar[tuple[float | None, object]]] = ContextVar(
+    "litellm_prometheus_logged_request", default=(None, None)
+)
+
+
+@contextmanager
+def _logging_request(started_at: float | None, model_group: object) -> Generator[None]:
+    """
+    Hands the deployment state setters, while the block runs, when the provider call of the request being logged
+    started and the model group the router stamped on it.
+    """
+    token: Final = _LOGGED_REQUEST.set((started_at, model_group))
+    try:
+        yield
+    finally:
+        _LOGGED_REQUEST.reset(token)
+
+
+def _routed_request_sent_at(model_id: object) -> float | None:
+    """
+    When the provider call of the request being logged started, if the router routed it to the deployment: the
+    request carries a model group other than the deployment's id. A request that named the deployment by its id,
+    which the router serves while the deployment cools down, or that reached it without the router has none.
+    """
+    started_at, model_group = _LOGGED_REQUEST.get()
+    routed: Final = isinstance(model_group, str) and model_group not in ("", model_id)
+    return started_at if routed else None
 
 
 def _gauge_reading_or_none(value: object) -> float | None:
@@ -3982,14 +4013,14 @@ class PrometheusLogger(CustomLogger):
             """
             # Only mark a deployment outage when one was actually picked.
             if deployment_selected:
-                self._set_deployment_state_after_failure(
-                    refused_prompt=refused_prompt,
-                    litellm_model_name=litellm_model_name or "",
-                    model_id=model_id,
-                    api_base=api_base,
-                    api_provider=llm_provider or "",
-                    sent_at=_provider_call_started_at(request_kwargs),
-                )
+                with _logging_request(_provider_call_started_at(request_kwargs), model_group):
+                    self._set_deployment_state_after_failure(
+                        refused_prompt=refused_prompt,
+                        litellm_model_name=litellm_model_name or "",
+                        model_id=model_id,
+                        api_base=api_base,
+                        api_provider=llm_provider or "",
+                    )
             _deployment_label_ctx: Final = PrometheusLabelFactoryContext(enum_values)
             if refused_prompt:
                 PrometheusLogger._inc_labeled_counter(
@@ -4262,13 +4293,13 @@ class PrometheusLogger(CustomLogger):
             log these labels
             ["litellm_model_name", "requested_model", model_id", "api_base", "api_provider"]
             """
-            self.set_deployment_healthy(
-                litellm_model_name=litellm_model_name or "",
-                model_id=model_id or "",
-                api_base=api_base or "",
-                api_provider=llm_provider or "",
-                sent_at=llm_call_started_at_seconds,
-            )
+            with _logging_request(llm_call_started_at_seconds, enum_values.model_group):
+                self.set_deployment_healthy(
+                    litellm_model_name=litellm_model_name or "",
+                    model_id=model_id or "",
+                    api_base=api_base or "",
+                    api_provider=llm_provider or "",
+                )
 
             PrometheusLogger._inc_labeled_counter(
                 self,
@@ -4718,10 +4749,10 @@ class PrometheusLogger(CustomLogger):
         model_id: object,
         api_base: object,
         api_provider: object,
-        sent_at: float | None = None,
     ):
         self._deployment_state_tracker.healthy(
-            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider), sent_at
+            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider),
+            _routed_request_sent_at(model_id),
         )
 
     def _set_deployment_state_after_failure(
@@ -4732,15 +4763,10 @@ class PrometheusLogger(CustomLogger):
         model_id: object,
         api_base: object,
         api_provider: object,
-        sent_at: float | None,
     ) -> None:
         set_state: Final = self.set_deployment_healthy if refused_prompt else self.set_deployment_partial_outage
         set_state(
-            litellm_model_name=litellm_model_name,
-            model_id=model_id,
-            api_base=api_base,
-            api_provider=api_provider,
-            sent_at=sent_at,
+            litellm_model_name=litellm_model_name, model_id=model_id, api_base=api_base, api_provider=api_provider
         )
 
     def set_deployment_partial_outage(
@@ -4749,10 +4775,10 @@ class PrometheusLogger(CustomLogger):
         model_id: object,
         api_base: object,
         api_provider: object,
-        sent_at: float | None = None,
     ):
         self._deployment_state_tracker.partial_outage(
-            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider), sent_at
+            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider),
+            _routed_request_sent_at(model_id),
         )
 
     def set_deployment_complete_outage(

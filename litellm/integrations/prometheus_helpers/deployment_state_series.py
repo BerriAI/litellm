@@ -108,8 +108,8 @@ class DeploymentStateSeriesTracker:
     A cooldown marks the series it is reported on, labeled from the config with the model group name, and each
     series written since the last success, as the request labels can differ from the config labels. Until the
     cooldown's known length has passed, a success leaves them at 2 and a failure reads 2. After it, a failure reads
-    1 and the next success clears them. A request sent after the latest report reached the deployment, so the
-    router's cooldown is over for it: its success clears them and its failure reads 1 and ends the cooldown. A
+    1 and the next success clears them. A request sent after the latest report through the router's cooldown filter
+    shows that the router's cooldown is over: its success clears them and its failure reads 1 and ends the cooldown. A
     cooldown reported again ends no later than the earlier ones that have not ended, as the router's in-memory
     cooldown keeps its first deadline. A cooldown with no known length lasts until the next success. A series pushed
     out of a cooldown's marks reads 1, like a failure outside one. Serving deployments are capped, and a cooling
