@@ -6,6 +6,7 @@ import respx
 
 import litellm
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.types.utils import LlmProviders
 
 _MODEL: Final = "zai-org/GLM-5.3-Flash"
 _ROUTE: Final = f"coreweave/{_MODEL}"
@@ -109,6 +110,51 @@ def test_unlisted_coreweave_adapter_keeps_tools(respx_mock: respx.MockRouter, dr
         "tools": tools,
         "tool_choice": "auto",
     }
+
+
+@pytest.mark.parametrize("provider", [LlmProviders.COREWEAVE, LlmProviders.WANDB])
+def test_live_catalog_uses_the_route_credentials_and_preserves_the_publisher(
+    provider: LlmProviders, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("FORGE_API_KEY", "coreweave")
+    monkeypatch.setenv("WANDB_API_KEY", "wandb")
+    monkeypatch.delenv("COREWEAVE_API_BASE", raising=False)
+    monkeypatch.delenv("WANDB_API_BASE", raising=False)
+    route: Final = respx_mock.get(f"{_BASE}/models").respond(json={"data": [{"id": "publisher/new"}]})
+
+    models: Final = litellm.get_valid_models(custom_llm_provider=provider, check_provider_endpoint=True)
+
+    assert models == [f"{provider.value}/publisher/new"]
+    assert route.calls.last.request.headers["authorization"].split() == ["Bearer", provider.value]
+
+
+def test_coreweave_wildcard_discovers_only_models_at_the_configured_endpoint(respx_mock: respx.MockRouter) -> None:
+    from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
+    from litellm.types.router import LiteLLM_Params
+
+    params: Final = LiteLLM_Params(
+        model="coreweave/*", api_base="https://custom.example/v1", api_key="explicit", check_provider_endpoint=True
+    )
+    route: Final = respx_mock.get("https://custom.example/v1/models").respond(json={"data": [{"id": "publisher/new"}]})
+
+    assert get_known_models_from_wildcard("coreweave/*", params) == ["coreweave/publisher/new"]
+    assert route.calls.last.request.headers["authorization"].split() == ["Bearer", "explicit"]
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_coreweave_keeps_the_bundled_catalog_without_a_key(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.delenv("FORGE_API_KEY", raising=False)
+    monkeypatch.delenv("COREWEAVE_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated")
+    monkeypatch.setenv("WANDB_API_KEY", "unrelated")
+
+    models: Final = litellm.get_valid_models(custom_llm_provider="coreweave", check_provider_endpoint=True)
+
+    assert models == litellm.get_valid_models(custom_llm_provider="coreweave", check_provider_endpoint=False)
+    assert _ROUTE in models
+    assert not respx_mock.calls
 
 
 @pytest.mark.usefixtures("local_model_cost_map")

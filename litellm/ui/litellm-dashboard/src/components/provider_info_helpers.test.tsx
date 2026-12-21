@@ -57,9 +57,14 @@ describe("provider_info_helpers", () => {
     expect(getProviderModels("PERPLEXITY_ORCHESTRATOR", BUNDLED_MODEL_MAP).sort()).toEqual(orchestratorModels.sort());
   });
 
-  it("offers the CoreWeave placeholder in its own model picker and keeps W&B separate", () => {
+  it("lists both CoreWeave routes and keeps their model prefixes separate", () => {
     const metadata = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "COREWEAVE");
     expect(getProviderLogoAndName("coreweave").displayName).toBe(metadata?.provider_display_name);
+    const legacy = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "WANDB");
+    expect(getProviderLogoAndName("wandb").displayName).toBe("CoreWeave (wandb)");
+    expect(legacy?.provider_display_name).toBe(Providers.WANDB);
+    expect(getPlaceholder("WANDB")).toBe(legacy?.default_model_placeholder);
+    expect(getProviderModels("WANDB", BUNDLED_MODEL_MAP)).toContain(getPlaceholder("WANDB"));
     const placeholder = getPlaceholder("COREWEAVE");
     expect(getProviderModels("COREWEAVE", BUNDLED_MODEL_MAP)).toContain(placeholder);
     expect(getProviderModels("WANDB", BUNDLED_MODEL_MAP)).not.toContain(placeholder);

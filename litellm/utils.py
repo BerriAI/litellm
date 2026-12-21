@@ -10234,6 +10234,19 @@ def _get_valid_models_from_provider_api(
             return []
 
 
+def _coreweave_models(provider: str, params: LiteLLM_Params) -> tuple[str, ...]:
+    _, _, api_key, api_base = litellm.get_llm_provider(
+        model=f"{provider}/*", api_key=params.api_key, api_base=params.api_base
+    )
+    if not api_key or not api_base or not api_base.strip():
+        return bundled_provider_models(provider)
+
+    # Resolve the route before caching so a change of account or endpoint gets its own listing.
+    listing_params: Final = params.model_copy(update={"api_key": api_key, "api_base": api_base})
+    ids: Final = _get_valid_models_from_provider_api(litellm.WandbConfig(), provider, listing_params)
+    return tuple(f"{provider}/{model_id}" for model_id in ids)
+
+
 def bundled_provider_models(provider: str) -> tuple[str, ...]:
     bundled: Final[tuple[str, ...]] = tuple(litellm.models_by_provider.get(provider, ()))
     cost_map: Final = _builtin_cost_map()
@@ -10303,16 +10316,16 @@ def get_valid_models(
             valid_providers = _infer_valid_provider_from_env_vars(custom_llm_provider)
 
         for provider in valid_providers:
-            provider_config = ProviderConfigManager.get_provider_model_info(
-                model=None,
-                provider=LlmProviders(provider),
-            )
+            provider_enum = LlmProviders(provider)
+            provider_config = ProviderConfigManager.get_provider_model_info(model=None, provider=provider_enum)
 
             if custom_llm_provider and provider != custom_llm_provider:
                 continue
 
             if provider == "azure":
                 valid_models.append(AZURE_MODEL_PLACEHOLDER)
+            elif resolved_check_provider_endpoint and provider in ("coreweave", "wandb"):
+                valid_models.extend(_coreweave_models(provider_enum.value, litellm_params))
             elif provider_config is not None and resolved_check_provider_endpoint:
                 valid_models.extend(
                     _get_valid_models_from_provider_api(
