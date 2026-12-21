@@ -37,8 +37,15 @@ type SlackPayload = {
 export const slackToPayload = (
   { activeAlerts, ...webhookUrls }: SlackFormValues,
   alertTypes: AlertType[],
-  saved: Readonly<Record<string, string | string[]>> = {},
-  fallback = "",
+  {
+    saved = {},
+    fallback = "",
+    previousAlerts,
+  }: {
+    saved?: Readonly<Record<string, string | string[]>>;
+    fallback?: string;
+    previousAlerts: readonly AlertType[];
+  },
 ): SlackPayload => ({
   general_settings: {
     alert_to_webhook_url: Object.fromEntries(
@@ -48,6 +55,8 @@ export const slackToPayload = (
         return saved?.[key] === undefined ? [] : [[key, saved[key]]];
       }),
     ),
-    alert_types: activeAlerts,
+    ...(previousAlerts.length === activeAlerts.length && activeAlerts.every((key) => previousAlerts.includes(key))
+      ? {}
+      : { alert_types: activeAlerts }),
   },
 });

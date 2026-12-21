@@ -91,7 +91,7 @@ describe("Settings", () => {
     expect(await screen.findByRole("tab", { name: "Alerting Types" })).toHaveAttribute("aria-selected", "true");
   });
 
-  it("saves a cleared Slack webhook alongside the inherited default and selected alerts", async () => {
+  it("saves a cleared Slack webhook without freezing the alerts visible while reviews are disabled", async () => {
     const fallback = "https://example.invalid/default";
     const custom = "https://example.invalid/exceptions";
     mockGetCallbacksCall.mockResolvedValue({
@@ -119,13 +119,42 @@ describe("Settings", () => {
             llm_exceptions: "",
             llm_too_slow: fallback,
           }),
-          alert_types: ["llm_exceptions"],
         },
       }),
     );
     const saved = vi.mocked(setCallbacksCall).mock.calls.at(-1)?.[1].general_settings;
     expect(saved?.alert_to_webhook_url).not.toHaveProperty("agent_change_proposed");
     expect(saved?.alert_to_webhook_url).not.toHaveProperty("agent_change_decided");
+  });
+
+  it("saves explicit Slack selections, including a return to the initial selection", async () => {
+    const custom = "https://example.invalid/exceptions";
+    mockGetCallbacksCall.mockResolvedValue({
+      callbacks: [],
+      available_callbacks: {},
+      alerts: [
+        {
+          name: "slack",
+          variables: {},
+          alerts_to_webhook: { llm_exceptions: custom },
+          active_alerts: ["llm_exceptions"],
+        },
+      ],
+    });
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    const row = await screen.findByRole("row", { name: /LLM Exceptions/i });
+    const toggle = within(row).getByRole("switch");
+    const save = screen.getByRole("button", { name: "Save Changes", exact: true });
+    for (const selection of [[], ["llm_exceptions"]]) {
+      fireEvent.click(toggle);
+      fireEvent.click(save);
+      await waitFor(() =>
+        expect(setCallbacksCall).toHaveBeenLastCalledWith(defaultProps.accessToken, {
+          general_settings: expect.objectContaining({ alert_types: selection }),
+        }),
+      );
+    }
   });
 
   it("offers change alerts when enabled even with a custom selection", async () => {
