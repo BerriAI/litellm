@@ -287,7 +287,9 @@ async def test_tool_call_rounds_are_capped(monkeypatch, max_agentic_loops, expec
 
 
 @pytest.mark.asyncio
-async def test_capped_follow_up_is_retried_without_the_note_when_the_provider_rejects_it(monkeypatch):
+async def test_capped_follow_up_is_retried_without_the_note_when_the_provider_rejects_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """
     Some chat templates only accept a system message at the start, so the
     provider answers 400 to the cap note. The stream must still end with the
@@ -300,7 +302,7 @@ async def test_capped_follow_up_is_retried_without_the_note_when_the_provider_re
     aresponses_mock: Final = AsyncMock(side_effect=(rejection, _text_only_stream("answer without the note")))
     monkeypatch.setattr(responses_main_module, "aresponses", aresponses_mock)
 
-    iterator = _make_iterator(
+    iterator: Final = _make_iterator(
         [
             _output_item_added_chunk(),
             _completed_chunk([_function_call("call_1", "read_wiki_contents")]),
@@ -318,7 +320,7 @@ async def test_capped_follow_up_is_retried_without_the_note_when_the_provider_re
 
 
 @pytest.mark.asyncio
-async def test_capped_follow_up_is_not_retried_after_a_content_policy_refusal(monkeypatch):
+async def test_capped_follow_up_is_not_retried_after_a_content_policy_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
     """A refusal of the capped follow-up must reach the caller, never be hidden behind a second request."""
     _ = _mock_mcp_environment(monkeypatch)
     refusal: Final = ContentPolicyViolationError(
@@ -327,7 +329,7 @@ async def test_capped_follow_up_is_not_retried_after_a_content_policy_refusal(mo
     aresponses_mock: Final = AsyncMock(side_effect=(refusal, _text_only_stream("answer that hides the refusal")))
     monkeypatch.setattr(responses_main_module, "aresponses", aresponses_mock)
 
-    iterator = _make_iterator(
+    iterator: Final = _make_iterator(
         [
             _output_item_added_chunk(),
             _completed_chunk([_function_call("call_1", "read_wiki_contents")]),
