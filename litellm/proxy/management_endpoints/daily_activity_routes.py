@@ -330,7 +330,10 @@ def _register_aggregated_route(router: APIRouter, resolver: EntityScopeResolver,
                 )
             if resolver.entity != "team":
                 return activity
-            return with_ptu_consumption(activity, llm_router, single_team_id(resolved.scope.entity_ids))
+            scoped_activity: Final = activity.model_copy(
+                update={"metadata": activity.metadata.model_copy(update={"scope": resolved.view_scope})}
+            )
+            return with_ptu_consumption(scoped_activity, llm_router, single_team_id(resolved.scope.entity_ids))
         except HTTPException:
             raise
         except Exception as exc:
