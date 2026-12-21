@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -332,7 +333,8 @@ def test_messages_chat_config_streams_sync_and_restores_tool_names() -> None:
         optional_params={},
         litellm_params=litellm_params,
     )
-    chunks: Final = list(iterator)  # type: ignore[arg-type]
+    assert isinstance(iterator, Iterator)
+    chunks: Final = list(iterator)
     texts: Final = [chunk.choices[0].delta.content for chunk in chunks if chunk.choices[0].delta.content]
     tool_names: Final = [
         tc.function.name
@@ -367,6 +369,7 @@ async def test_messages_chat_config_streams_async() -> None:
         optional_params={},
         litellm_params={},
     )
-    chunks = [chunk async for chunk in iterator]  # type: ignore[union-attr]
+    assert isinstance(iterator, AsyncIterator)
+    chunks = [chunk async for chunk in iterator]
     texts: Final = [chunk.choices[0].delta.content for chunk in chunks if chunk.choices[0].delta.content]
     assert texts == ["Async hi"]
