@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Final, Literal, Protocol
 from urllib.parse import urlsplit
@@ -5,9 +6,59 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from typing_extensions import Self
 
+POSIX_WEEKDAY_NAMES: Final[tuple[str, ...]] = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+POSIX_WEEKDAY_NUMBERS: Final[Mapping[str, int]] = {name: index for index, name in enumerate(POSIX_WEEKDAY_NAMES)}
+
 
 class CronScheduleTrigger(Protocol):
     def get_next_fire_time(self, previous_fire_time: datetime | None, now: datetime) -> datetime | None: ...
+
+
+def _parse_posix_weekday(token: str, *, allow_sunday_seven: bool) -> int:
+    lower: Final = token.lower()
+    if lower in POSIX_WEEKDAY_NUMBERS:
+        return 7 if allow_sunday_seven and lower == "sun" else POSIX_WEEKDAY_NUMBERS[lower]
+    if token.isdigit():
+        number: Final = int(token)
+        if 0 <= number <= 7:
+            return number
+    raise ValueError(f"Invalid day_of_week value: {token!r}")
+
+
+def _posix_day_of_week_to_apscheduler(field: str) -> str:
+    if field == "*":
+        return "*"
+    selected: Final[list[str]] = []  # mutable-ok: accumulates normalized weekday names in order
+    for part in field.split(","):
+        pieces = part.split("/")
+        if len(pieces) > 2:
+            raise ValueError(f"Invalid day_of_week expression: {part!r}")
+        base = pieces[0]
+        if len(pieces) == 2:
+            if not pieces[1].isdigit() or int(pieces[1]) <= 0:
+                raise ValueError(f"Invalid day_of_week step: {part!r}")
+            step = int(pieces[1])
+        else:
+            step = 1
+        if base == "*":
+            days: tuple[int, ...] | range = range(0, 7, step)
+        elif "-" in base:
+            bounds = base.split("-")
+            if len(bounds) != 2:
+                raise ValueError(f"Invalid day_of_week range: {base!r}")
+            start = _parse_posix_weekday(bounds[0], allow_sunday_seven=False)
+            end = _parse_posix_weekday(bounds[1], allow_sunday_seven=start != 0)
+            if start > end:
+                raise ValueError(f"Invalid day_of_week range: {base!r}")
+            days = range(start, end + 1, step)
+        else:
+            single = _parse_posix_weekday(base, allow_sunday_seven=False)
+            days = range(single % 7, 7, step) if len(pieces) == 2 else (single % 7,)
+        for day in days:
+            name = POSIX_WEEKDAY_NAMES[day % 7]
+            if name not in selected:
+                selected.append(name)
+    return ",".join(selected)
 
 
 def ldap_cron_trigger(expression: str) -> CronScheduleTrigger:
@@ -15,7 +66,11 @@ def ldap_cron_trigger(expression: str) -> CronScheduleTrigger:
         cron,  # pyright: ignore[reportMissingTypeStubs, reportUnknownVariableType]  # apscheduler ships no type stubs
     )
 
-    return cron.CronTrigger.from_crontab(expression, timezone=timezone.utc)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # apscheduler is untyped
+    fields: Final = expression.split()
+    if len(fields) != 5:
+        raise ValueError(f"Wrong number of fields; got {len(fields)}, expected 5")
+    normalized: Final = " ".join((*fields[:4], _posix_day_of_week_to_apscheduler(fields[4])))
+    return cron.CronTrigger.from_crontab(normalized, timezone=timezone.utc)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # apscheduler is untyped
 
 
 class LDAPSyncSettings(BaseModel):

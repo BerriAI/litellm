@@ -1,6 +1,5 @@
 import asyncio
 import json
-
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -21,6 +20,8 @@ from litellm.proxy.common_utils.ldap_sync import (
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
+from litellm.repositories.user_repository import UserRepository
+from litellm.types.proxy.ldap_sync import CronScheduleTrigger, LDAPSyncSettings, ldap_cron_trigger
 from tests.unit.proxy.common_utils.test_ldap_directory import ALICE, Connection, entry, group, user
 from tests.unit.proxy.management_helpers.test_team_roster_sync import (
     TEAM,
@@ -29,8 +30,6 @@ from tests.unit.proxy.management_helpers.test_team_roster_sync import (
     _team,  # pyright: ignore[reportPrivateUsage]  # shared roster fixtures
     _user,  # pyright: ignore[reportPrivateUsage]  # shared roster fixtures
 )
-from litellm.repositories.user_repository import UserRepository
-from litellm.types.proxy.ldap_sync import CronScheduleTrigger, LDAPSyncSettings
 
 FIXED_NOW: Final = datetime(2026, 12, 17, 1, 0, 0, tzinfo=timezone.utc)
 
@@ -286,7 +285,7 @@ async def test_failed_snapshot_preserves_every_team_roster():
 @pytest.mark.asyncio
 async def test_missing_team_is_created_with_defaults_and_only_existing_users(monkeypatch: pytest.MonkeyPatch):
     import litellm
-    import litellm.proxy.proxy_server as proxy_server
+    from litellm.proxy import proxy_server
 
     prisma: Final = _FakePrisma(users=[_user("alice")])
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
@@ -304,7 +303,7 @@ async def test_missing_team_is_created_with_defaults_and_only_existing_users(mon
 
 @pytest.mark.asyncio
 async def test_failed_team_creation_does_not_block_later_groups(monkeypatch: pytest.MonkeyPatch):
-    import litellm.proxy.proxy_server as proxy_server
+    from litellm.proxy import proxy_server
     from litellm.proxy._types import UI_TEAM_ID
 
     prisma: Final = _FakePrisma(
@@ -671,3 +670,36 @@ async def test_configured_ldap_and_litellm_identity_fields_create_and_fill_the_t
     assert created.team_alias == "Project A"
     assert [member.user_id for member in created.members_with_roles] == ["alice"]
     assert prisma.writer_db.litellm_usertable.rows["bob"].teams == []
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected_days"),
+    [
+        ("0 1 * * 0", [20]),
+        ("0 1 * * 7", [20]),
+        ("0 1 * * 0,6", [20, 26]),
+        ("0 1 * * 1-5", [21, 22, 23, 24, 25]),
+        ("0 1 * * */2", [20, 22, 24, 26]),
+        ("0 1 * * 1-5/2", [21, 23, 25]),
+        ("0 1 * * 5-7", [20, 25, 26]),
+        ("0 1 * * mon-fri", [21, 22, 23, 24, 25]),
+        ("0 1 * * fri-sun", [20, 25, 26]),
+        ("0 1 * * sun-tue", [20, 21, 22]),
+    ],
+)
+def test_cron_trigger_uses_standard_posix_weekday_numbering(expression: str, expected_days: list[int]) -> None:
+    trigger: Final = ldap_cron_trigger(expression)
+    week_start: Final = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)  # Sunday
+    week_end: Final = datetime(2026, 12, 27, 0, 0, tzinfo=timezone.utc)
+    fired_days: list[int] = []  # mutable-ok: collects firing days across one week
+    cursor: datetime | None = trigger.get_next_fire_time(None, week_start)
+    while cursor is not None and cursor < week_end:
+        fired_days.append(cursor.day)
+        cursor = trigger.get_next_fire_time(cursor, cursor)
+    assert fired_days == expected_days
+
+
+@pytest.mark.parametrize("expression", ["0 1 * * 8", "0 1 * * 5-1", "0 1 * * */0", "0 1 * * 1,,2", "0 1 * * foo"])
+def test_cron_trigger_rejects_invalid_posix_weekdays(expression: str) -> None:
+    with pytest.raises(ValueError, match="schedule"):
+        LDAPSyncSettings(**{**SETTINGS.model_dump(), "schedule": expression})
