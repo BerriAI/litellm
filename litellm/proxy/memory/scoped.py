@@ -1,5 +1,6 @@
 """/v1/memory content operations shared by REST and the native MCP tools."""
 
+import hashlib
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -79,11 +80,11 @@ WITH caller AS (
     SELECT 'personal', user_id, 'Personal', true FROM caller JOIN "LiteLLM_UserTable" USING(user_id)
     WHERE agent_id IS NULL
     UNION ALL
-    SELECT 'agent', agent_id, 'Agent', true FROM caller
+    SELECT 'agent', coalesce($4::text::jsonb->>'space', agent_id), 'Agent', true FROM caller
     WHERE agent_id IS NOT NULL AND (team_id IS NULL OR EXISTS (SELECT 1 FROM teams))
     UNION ALL
     SELECT 'agent', g.key, coalesce(g.value, a.agent_name), true
-    FROM caller c CROSS JOIN jsonb_each_text($4::text::jsonb) g
+    FROM caller c CROSS JOIN jsonb_each_text($4::text::jsonb->'grants') g
     LEFT JOIN "LiteLLM_AgentsTable" a ON a.agent_id=g.key AND a.enabled AND NOT a.identity_managed
     WHERE c.agent_id IS NULL AND (g.value IS NOT NULL OR a.agent_id IS NOT NULL)
       AND (c.team_id IS NULL OR EXISTS (SELECT 1 FROM teams WHERE team_id=c.team_id))
@@ -287,7 +288,20 @@ class MemoryStore:
             else None
             for agent_id in grants
         }
-        return auth.authenticated_user_id, auth.agent_id, auth.team_id, json.dumps(granted), self.config_agent
+        # A managed agent remembers across users of one team. Without a team, keep each user's runs separate.
+        context: Final = ("team", auth.team_id) if auth.team_id else ("user", auth.authenticated_user_id)
+        space: Final = (
+            hashlib.sha256(json.dumps((auth.agent_id, *context)).encode()).hexdigest()
+            if auth.agent_id and auth.managed_agent_policy is not None
+            else None
+        )
+        return (
+            auth.authenticated_user_id,
+            auth.agent_id,
+            auth.team_id,
+            json.dumps({"grants": granted, "space": space}),
+            self.config_agent,
+        )
 
     async def spaces(self, *, include_agents: bool) -> tuple[MemorySpace, ...]:
         rows: Final = await self.db.query_raw(

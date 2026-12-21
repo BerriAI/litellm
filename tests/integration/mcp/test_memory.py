@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import time
@@ -13,6 +14,7 @@ import yaml
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException
 from integration._support.client import Gateway, Scenario, string_value
+from integration._support.database import read_rows, write_rows
 from integration._support.mcp import McpCaller
 from integration._support.prisma_clients import connected_proxy_prisma
 from integration._support.process import owned_proxy
@@ -162,7 +164,8 @@ def signed_gateway(
                 }
             )
         )
-        with owned_proxy(session_gateway, tmp_path, {}, config=path) as candidate:
+        sso: Final = {"MICROSOFT_TENANT": _TENANT, "MICROSOFT_CLIENT_ID": str(uuid.uuid4())}
+        with owned_proxy(session_gateway, tmp_path, sso, config=path) as candidate:
             yield candidate, private
 
 
@@ -447,6 +450,77 @@ def test_autonomous_agents_have_their_own_memory_without_a_user(
         delete: Final = {**_TARGET, "id": json.loads(saved.text)["id"]}
         assert not other.call("delete_knowledge", delete).ok
         assert writer.call("delete_knowledge", delete).ok
+
+
+def test_delegated_managed_agent_memory_stays_inside_the_delegating_team(
+    signed_gateway: tuple[Gateway, rsa.RSAPrivateKey],
+) -> None:
+    gateway, private = signed_gateway
+    with gateway.scenario() as scenario:
+        client: Final = str(uuid.uuid4())
+        agent: Final = _agent(
+            gateway,
+            scenario,
+            identity={"provider": "microsoft_entra", "tenant_id": _TENANT, "client_id": client},
+            execution_mode="delegated",
+            object_permission={"mcp_servers": [MEMORY_SERVER_ID]},
+        )
+        grants: Final[dict[str, JsonValue]] = {"agents": [agent], "mcp_servers": [MEMORY_SERVER_ID]}
+
+        def delegated_tools(team: str) -> McpCaller:
+            oid: Final = str(uuid.uuid4())
+            write_rows(
+                'INSERT INTO "LiteLLM_VerifiedSubject" (subject_id, issuer, tenant_id, oid, kind, user_id, verified_via)'
+                " VALUES (%s, %s, %s, %s, 'human', %s, 'sso_interactive')",
+                (str(uuid.uuid4()), _ISSUER, _TENANT, oid, scenario.member(team)),
+                database_url=gateway.database_url,
+            )
+            token: Final = jwt.encode(
+                {
+                    "iss": _ISSUER,
+                    "aud": _AUDIENCE,
+                    "tid": _TENANT,
+                    "azp": client,
+                    "oid": oid,
+                    "sub": oid,
+                    "scp": "user_impersonation",
+                    "idtyp": "user",
+                    "team": team,
+                    "iat": int(time.time()),
+                    "exp": int(time.time()) + 300,
+                },
+                private,
+                algorithm="RS256",
+                headers={"kid": "memory"},
+            )
+            return McpCaller(gateway, token, "mcp")
+
+        engineering: Final = scenario.team(object_permission=grants)
+        writer: Final = delegated_tools(engineering)
+        teammate: Final = delegated_tools(engineering)
+        other_team: Final = delegated_tools(scenario.team(object_permission=grants))
+
+        def entries(caller: McpCaller) -> list[str]:
+            found: Final = caller.call("search_knowledge", {**_TARGET, "query": "release"})
+            assert found.ok and found.text, found.text
+            return [entry["content"] for entry in json.loads(found.text)["entries"]]
+
+        saved: Final = writer.call("save_knowledge", {**_TARGET, "content": "Engineering release plan"})
+        assert saved.ok and saved.text, saved.text
+        note: Final = {**_TARGET, "id": json.loads(saved.text)["id"]}
+        stored: Final = read_rows(
+            'SELECT scope_id FROM "LiteLLM_MemoryTable" WHERE memory_id=%s',
+            (note["id"],),
+            database_url=gateway.database_url,
+        )
+        team_space: Final = hashlib.sha256(json.dumps((agent, "team", engineering)).encode()).hexdigest()
+        assert stored == [{"scope_id": team_space}], "notes saved before agent grants must stay reachable"
+        assert entries(teammate) == ["Engineering release plan"]
+        assert entries(other_team) == []
+        assert not other_team.call("update_knowledge", {**note, "content": "Sales release plan"}).ok
+        assert not other_team.call("delete_knowledge", note).ok
+        assert entries(writer) == ["Engineering release plan"]
+        assert writer.call("delete_knowledge", note).ok
 
 
 def test_mcp_attribution_header_cannot_change_the_memory_owner(memory_gateway: Gateway) -> None:
