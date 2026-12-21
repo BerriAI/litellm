@@ -3371,14 +3371,16 @@ async def test_user_config_router_enforces_its_limit_across_proxy_requests(
     )
 
 
-async def _user_config_answers(deployments: list[dict[str, object]], requests: int) -> set[str | None]:
+async def _user_config_answers(
+    deployments: list[dict[str, object]], requests: int, **router_settings: object
+) -> set[str | None]:
     answers: Final = [
         await (
             await route_request(
                 {
                     "model": "weighted",
                     "messages": [{"role": "user", "content": "hi"}],
-                    "user_config": {"model_list": deployments},
+                    "user_config": {"model_list": deployments, **router_settings},
                 },
                 None,
                 None,
@@ -3423,6 +3425,46 @@ async def test_user_config_deployment_with_an_unbalanceable_metric_gets_no_share
 @pytest.mark.asyncio
 async def test_user_config_with_only_an_unbalanceable_weight_is_still_served(unbalanceable: float) -> None:
     assert await _user_config_answers([_answering_deployment("only", weight=unbalanceable)], requests=1) == {"only"}
+
+
+@pytest.mark.parametrize(
+    "unbalanceable",
+    [{"weight": -1}, {"weight": float("nan")}, {"rpm": -1}, {"rpm": float("inf")}, {"tpm": -5}, {"tpm": float("nan")}],
+)
+@pytest.mark.asyncio
+async def test_user_config_deployment_with_an_unbalanceable_metric_gets_no_share_next_to_a_peer_without_that_metric(
+    unbalanceable: dict[str, float],
+) -> None:
+    deployments: Final = [_answering_deployment("unbalanceable", **unbalanceable), _answering_deployment("valid")]
+
+    assert await _user_config_answers(deployments, requests=30) == {"valid"}
+
+
+@pytest.mark.parametrize("metric", ["rpm", "tpm"])
+@pytest.mark.asyncio
+async def test_user_config_deployment_with_an_unbalanceable_top_level_metric_gets_no_share_next_to_a_valid_peer(
+    metric: str,
+) -> None:
+    deployments: Final = [
+        {**_answering_deployment("unbalanceable"), metric: float("nan")},
+        _answering_deployment("valid", **{metric: 1000}),
+    ]
+
+    assert await _user_config_answers(deployments, requests=10) == {"valid"}
+
+
+@pytest.mark.parametrize("unbalanceable", [{"rpm": -1}, {"tpm": -5}, {"rpm": float("nan")}])
+@pytest.mark.asyncio
+async def test_user_config_with_only_an_unbalanceable_limit_is_still_served(unbalanceable: dict[str, float]) -> None:
+    assert await _user_config_answers([_answering_deployment("only", **unbalanceable)], requests=3) == {"only"}
+
+
+@pytest.mark.asyncio
+async def test_user_config_that_turns_ignore_invalid_deployments_off_refuses_an_unbalanceable_weight() -> None:
+    deployments: Final = [_answering_deployment("unbalanceable", weight=-1), _answering_deployment("valid", weight=1)]
+
+    with pytest.raises(ValueError, match="weight is -1"):
+        _ = await _user_config_answers(deployments, requests=1, ignore_invalid_deployments=False)
 
 
 @pytest.mark.asyncio
