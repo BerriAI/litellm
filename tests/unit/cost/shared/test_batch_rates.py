@@ -201,7 +201,9 @@ def _cost_map_rows() -> dict[str, dict[str, object]]:
 
 
 def test_every_cost_map_row_that_takes_batches_carries_each_batch_rate_a_batch_on_it_bills() -> None:
-    unfilled: Final = {key: sorted(missing) for key, row in _cost_map_rows().items() if (missing := missing_batch_rates(row))}
+    unfilled: Final = {
+        key: sorted(missing) for key, row in _cost_map_rows().items() if (missing := missing_batch_rates(row))
+    }
 
     assert not unfilled, "run litellm/scripts/ci_cd/fill_cost_map_batch_rates.py to write these batch rates"
 
@@ -219,11 +221,13 @@ def test_no_cost_map_row_bills_cached_batch_tokens_as_free_once_it_prices_cached
 def test_a_batch_on_a_cost_map_row_bills_the_batch_rates_written_on_it() -> None:
     row: Final = _cost_map_rows()["gpt-3.5-turbo"]
 
-    billed: Final = sum(batch_cost_calculator(usage=_batch_usage(), model="gpt-3.5-turbo", custom_llm_provider="openai"))
+    billed: Final = sum(
+        batch_cost_calculator(usage=_batch_usage(), model="gpt-3.5-turbo", custom_llm_provider="openai")
+    )
 
     assert row["input_cost_per_token_batches"] == pytest.approx(row["input_cost_per_token"] * BATCH_DISCOUNT)
     assert billed == pytest.approx(
-600 * row["input_cost_per_token_batches"]
+        600 * row["input_cost_per_token_batches"]
         + 400 * row["cache_read_input_token_cost_batches"]
         + 100 * row["output_cost_per_token_batches"]
     )
@@ -291,9 +295,7 @@ def test_filling_a_cost_map_writes_only_the_batch_rates_its_batch_rows_leave_uns
         "cache_read_input_token_cost_batches": 0.0,
         "output_cost_per_token_batches": 4e-06,
     }
-    assert {key: rows[key] for key in _LEFT_AS_WRITTEN} == {
-        key: json.loads(_UNFILLED)[key] for key in _LEFT_AS_WRITTEN
-    }
+    assert {key: rows[key] for key in _LEFT_AS_WRITTEN} == {key: json.loads(_UNFILLED)[key] for key in _LEFT_AS_WRITTEN}
     assert '"token_count_model": {"model":"acme","litellm_provider":"openai"},' in once
     assert filled(once) == once
 
@@ -322,7 +324,10 @@ _ROW_WITH_BATCH_RATES: Final = {
         ),
         pytest.param(
             {"input_cost_per_token": 0.001, "output_cost_per_token": None},
-            {"input_cost_per_token_batches": 0.0005, "cache_read_input_token_cost_batches": CACHE_READ * BATCH_DISCOUNT},
+            {
+                "input_cost_per_token_batches": 0.0005,
+                "cache_read_input_token_cost_batches": CACHE_READ * BATCH_DISCOUNT,
+            },
             id="input only keeps the row's output batch rate",
         ),
         pytest.param(
@@ -352,7 +357,10 @@ _ROW_WITH_BATCH_RATES: Final = {
 def test_a_registration_over_a_row_with_batch_rates_bills_a_batch_at_its_own_price(
     entry: dict[str, object], written: dict[str, float]
 ) -> None:
-    assert with_own_batch_rates(entry, _ROW_WITH_BATCH_RATES) == {**entry, **{k: pytest.approx(v) for k, v in written.items()}}
+    assert with_own_batch_rates(entry, _ROW_WITH_BATCH_RATES) == {
+        **entry,
+        **{k: pytest.approx(v) for k, v in written.items()},
+    }
 
 
 @pytest.mark.parametrize("row", [None, {"input_cost_per_token": INPUT, "output_cost_per_token": OUTPUT}])
@@ -364,11 +372,16 @@ def test_a_registration_over_no_row_or_a_row_without_batch_rates_is_left_as_writ
     assert with_own_batch_rates(entry, row) is entry
 
 
-def test_register_model_over_a_cost_map_row_with_batch_rates_bills_a_batch_at_the_registered_price() -> None:
+@pytest.mark.parametrize("registered_as", ["gpt-4o-mini", "openai/gpt-4o-mini"])
+def test_register_model_over_a_cost_map_row_with_batch_rates_bills_a_batch_at_the_registered_price(
+    registered_as: str,
+) -> None:
     model: Final = "gpt-4o-mini"
     published: Final = litellm.model_cost[model]
     litellm.register_model(
-        model_cost={model: {"litellm_provider": "openai", "input_cost_per_token": 0.001, "output_cost_per_token": 0.002}},
+        model_cost={
+            registered_as: {"litellm_provider": "openai", "input_cost_per_token": 0.001, "output_cost_per_token": 0.002}
+        },
         persist_across_reloads=False,
     )
     try:

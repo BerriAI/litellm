@@ -5055,6 +5055,17 @@ def _trusts_the_name_index(entries: Mapping[str, Mapping[str, object]]) -> bool:
     return batch is not None and batch.keeps_the_name_index_current_for(entries)
 
 
+def _published_row_registered_over(published_rows: Mapping[str, object], key: str) -> Mapping[str, object] | None:
+    """The cost map row a registration under ``key`` merges onto: the row of that name, or for a ``provider/model``
+    key with no row of its own, the ``model`` row of that provider"""
+    exact: Final = as_str_mapping(published_rows.get(key))
+    if exact is not None or "/" not in key:
+        return exact
+    provider, name = key.split("/", 1)
+    row: Final = as_str_mapping(published_rows.get(name))
+    return row if row is not None and row.get("litellm_provider") == provider else None
+
+
 def _register_on_current_map(
     entries: Mapping[str, Mapping[str, object]], persist: bool, custom_llm_provider: str | None
 ) -> Mapping[str, Mapping[str, object]]:
@@ -5271,7 +5282,7 @@ def register_model(
         for key, value in loaded_model_cost.items()
     }
     entries: Final = {
-        key: dict(with_own_batch_rates(entry, as_str_mapping(published_rows.get(key))))
+        key: dict(with_own_batch_rates(entry, _published_row_registered_over(published_rows, key)))
         for key, entry in written.items()
     }
     unmatched: Final = _register_on_current_map(entries, persist_across_reloads, custom_llm_provider)
