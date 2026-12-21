@@ -249,12 +249,12 @@ async def store_for(auth: UserAPIKeyAuth) -> "MemoryStore":
 
 def _admitted(encode: Embedder, model: str, auth: UserAPIKeyAuth, router: "Router") -> Embedder:
     """Memory routes skip the inference checks, so run them for the paid embedding call they make."""
-    from litellm.llms.anthropic.messages.caller_model_checks import caller_can_call_model
+    from litellm.llms.anthropic.messages.caller_model_checks import caller_model_verdict
 
     embedding_caller: Final = auth.model_copy(update={"request_route": "/v1/embeddings"})
 
     async def checked(texts: Sequence[str]) -> Sequence[Vector]:
-        if await caller_can_call_model(embedding_caller, model, router) != "allowed":
+        if await caller_model_verdict(embedding_caller, model, router) != "allowed":
             raise HTTPException(403, "The memory embedding model is unavailable to this caller.")
         return await encode(texts)
 

@@ -6,10 +6,12 @@ import httpx
 import pytest
 
 import litellm
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_TeamTableCachedObj, UserAPIKeyAuth
 from litellm.proxy.common_utils.semantic_text_index import router_embedder
 from litellm.proxy.memory.search import MemoryVectors, embed, s3, space_tag
+from litellm.router import Router
 from litellm.types.router import AllowedModelRegion
+from tests.unit.llms.anthropic.messages.conftest import ProxyAuthState
 
 
 @pytest.mark.parametrize("region", ("eu", "us", None))
@@ -65,31 +67,50 @@ async def test_memory_uses_the_configured_index_and_filters_by_space(monkeypatch
     assert await s3("QueryVectors", {"queryVector": {"float32": [1.0]}}, client=TestVectors) is None
 
 
-@pytest.mark.parametrize(("verdict", "embedded"), (("allowed", True), ("denied", False), ("denied_for_now", False)))
+_EMBED: Final = "memory-embed"
+
+
+@pytest.mark.parametrize(
+    ("caller", "rows", "embedded"),
+    (
+        (UserAPIKeyAuth(api_key="sk-ok", user_id="user-1", spend=0.5, max_budget=1.0), (), True),
+        (UserAPIKeyAuth(api_key="sk-spent", user_id="user-1", spend=2.0, max_budget=1.0), (), False),
+        (
+            UserAPIKeyAuth(api_key="sk-team", user_id="user-1", team_id="t-1"),
+            (LiteLLM_TeamTableCachedObj(team_id="t-1", models=[_EMBED], spend=2.0, max_budget=1.0),),
+            False,
+        ),
+        (UserAPIKeyAuth(api_key="sk-other", user_id="user-1", models=["chat-only"]), (), False),
+    ),
+    ids=("within-budget", "key-budget-spent", "team-budget-spent", "model-not-allowed"),
+)
 @pytest.mark.asyncio
-async def test_memory_embeds_only_when_the_caller_may_call_the_embedding_model(
-    monkeypatch: pytest.MonkeyPatch, verdict: str, embedded: bool
+async def test_memory_embeds_only_for_callers_the_embeddings_route_would_serve(
+    proxy_auth_state: ProxyAuthState,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: UserAPIKeyAuth,
+    rows: tuple[LiteLLM_TeamTableCachedObj, ...],
+    embedded: bool,
 ) -> None:
-    from litellm.llms.anthropic.messages import caller_model_checks
-    from litellm.proxy import proxy_server
     from litellm.proxy.memory import scoped
 
-    checked: Final = AsyncMock(return_value=verdict)
-    router: Final = MagicMock()
-    router.aembedding = AsyncMock(return_value=MagicMock())
-    router.aembedding.return_value.model_dump.return_value = {"data": [{"embedding": [1.0]}]}
-    hooks: Final = MagicMock()
-    hooks.pre_call_hook = AsyncMock(return_value={"model": "embed", "input": ["note"], "metadata": {}})
-    monkeypatch.setattr(caller_model_checks, "caller_can_call_model", checked)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": _EMBED,
+                "litellm_params": {"model": "openai/embed", "api_key": "sk-fake", "input_cost_per_token": 0.001},
+            }
+        ]
+    )
+    provider: Final = AsyncMock(return_value=MagicMock())
+    provider.return_value.model_dump.return_value = {"data": [{"embedding": [1.0]}]}
+    monkeypatch.setattr(router, "aembedding", provider)
+    proxy_auth_state.serve(router)
+    proxy_auth_state.seed(*rows)
     monkeypatch.setattr(litellm, "beta_memory_features_enabled", True)
-    monkeypatch.setattr(litellm, "memory_embedding_model", "embed")
-    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
-    monkeypatch.setattr(proxy_server, "llm_router", router)
-    monkeypatch.setattr(proxy_server, "proxy_logging_obj", hooks)
+    monkeypatch.setattr(litellm, "memory_embedding_model", _EMBED)
 
-    store: Final = await scoped.store_for(UserAPIKeyAuth(user_id="user-1", request_route="/v1/memory"))
+    store: Final = await scoped.store_for(caller.model_copy(update={"request_route": "/v1/memory"}))
 
     assert await embed("note", store.encode) == ((1.0,) if embedded else ())
-    assert router.aembedding.await_count == (1 if embedded else 0)
-    caller, model, used_router = checked.await_args.args
-    assert (caller.user_id, caller.request_route, model, used_router) == ("user-1", "/v1/embeddings", "embed", router)
+    assert provider.await_count == (1 if embedded else 0)
