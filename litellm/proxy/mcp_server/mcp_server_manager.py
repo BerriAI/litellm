@@ -339,6 +339,7 @@ _USER_ENV_VARS_CACHE_MAX_SIZE: Final = 4096  # cap to prevent unbounded growth
 
 _ListedToolsByCaller: TypeAlias = Mapping[str | None, Mapping[str, MCPTool]]
 _LISTED_TOOLS_CALLERS_PER_SERVER: Final = 256
+_INITIALIZE_INSTRUCTIONS_PROBE_COOLDOWN_SECONDS: Final = 60.0
 _UNTYPED_VALUE: Final = TypeAdapter(object)
 _GUARDRAIL_NAMES: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[str, ...] | None)
 _TOOLSET_PERMISSIONS: Final[TypeAdapter[dict[str, list[str]] | None]] = TypeAdapter(dict[str, list[str]] | None)
@@ -2917,11 +2918,9 @@ class MCPServerManager:
           - YAML/DB instructions are set on the server record,
           - server is OpenAPI (spec_path),
           - non-empty upstream instructions are already cached,
-          - a prior probe attempt for this server ended within
-            MCP_HEALTH_CHECK_TIMEOUT seconds (the probe is a health-check-shaped
-            op and already uses this knob for its inner call timeout; reusing it
-            as the cooldown avoids reconnecting on every gateway initialize when
-            upstream returns empty or fails).
+          - a prior probe attempt for this server ended within the cooldown, so a
+            gateway initialize does not reopen an upstream that returns empty,
+            fails, or hangs.
         """
         if server.spec_path:
             return
@@ -2938,7 +2937,10 @@ class MCPServerManager:
             if self._upstream_initialize_instructions_by_server_id.get(server.server_id):
                 return
             last_probed_at: Final = self._upstream_initialize_instructions_probed_at.get(server.server_id)
-            if last_probed_at is not None and (time.monotonic() - last_probed_at) < MCP_HEALTH_CHECK_TIMEOUT:
+            if (
+                last_probed_at is not None
+                and (time.monotonic() - last_probed_at) < _INITIALIZE_INSTRUCTIONS_PROBE_COOLDOWN_SECONDS
+            ):
                 return
             caller_was_refused = False
             try:
