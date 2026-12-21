@@ -290,9 +290,14 @@ def target_keeps_claude_code_billing_header(
     if names_no_model and base_model is None:
         return True
     capability_model: Final = get_bedrock_base_model(bedrock_capability_model(model, base_model))
-    if names_no_model:
-        return "claude" in capability_model.lower()
-    return capability_model.startswith("anthropic.claude")
+    return capability_model.startswith("anthropic.claude") or (
+        names_no_model and _cost_map_lists_as_anthropic(capability_model)
+    )
+
+
+def _cost_map_lists_as_anthropic(base_model: str) -> bool:
+    entry: Final = as_str_mapping(litellm.model_cost.get(base_model.removeprefix("anthropic/")))
+    return entry is not None and entry.get("litellm_provider") == "anthropic"
 
 
 def _billing_header_as_own_block(system: str, *, only_claude_code_fields: bool) -> str | Sequence[object]:
