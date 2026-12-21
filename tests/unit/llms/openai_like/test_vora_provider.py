@@ -94,7 +94,7 @@ def test_vora_chat_completion_request():
             model=_CHAT_MODEL,
             messages=[{"role": "user", "content": "Say hello"}],
             max_completion_tokens=64,
-            reasoning_effort="medium",
+            reasoning_effort="high",
             api_key="vora-test-key",
         )
 
@@ -105,9 +105,27 @@ def test_vora_chat_completion_request():
     assert body["model"] == "qwen4-35b-a3b"
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     assert body["max_completion_tokens"] == 64
-    assert body["reasoning_effort"] == "medium"
+    assert body["reasoning_effort"] == "high"
     assert response.choices[0].message.content == "Hello from Vora Compute"
     assert response.choices[0].message.reasoning_content == "Greet the user concisely."
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("model", sorted(_VORA_ROWS))
+def test_vora_sends_every_declared_reasoning_effort_unchanged(model: str):
+    declared: Final = _COST_MAP_ROWS[model]["reasoning_effort_levels"]
+    with respx.mock() as upstream:
+        route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
+        for effort in declared:
+            litellm.completion(
+                model=model,
+                messages=[{"role": "user", "content": "Say hello"}],
+                reasoning_effort=effort,
+                api_key="vora-test-key",
+            )
+
+    assert declared
+    assert [json.loads(call.request.content)["reasoning_effort"] for call in route.calls] == declared
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
