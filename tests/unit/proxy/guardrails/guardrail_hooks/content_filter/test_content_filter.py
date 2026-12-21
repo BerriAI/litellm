@@ -1555,6 +1555,41 @@ class TestContentFilterGuardrail:
             await guardrail.apply_guardrail(inputs={"texts": ["The bomb went off."]}, request_data={}, input_type="request")
         assert "'bomb'" in str(raised.value.detail)
 
+    @pytest.mark.asyncio
+    async def test_topic_listed_again_with_another_file_does_not_excuse_the_first_files_keywords(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("LITELLM_CONTENT_FILTER_ALLOW_EXTERNAL_PATHS", "true")
+        files: Final = {"first": ("omega", []), "second": ("sigma", ["omega ray"])}
+        for name, (keyword, exceptions) in files.items():
+            (tmp_path / f"{name}.yaml").write_text(
+                yaml.safe_dump(
+                    {
+                        "category_name": "custom_twice",
+                        "description": "one topic name listed with two different files",
+                        "default_action": "BLOCK",
+                        "keywords": [{"keyword": keyword, "severity": "high"}],
+                        "exceptions": exceptions,
+                    }
+                )
+            )
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-topic-two-files",
+            categories=[
+                {
+                    "category": "custom_twice",
+                    "enabled": True,
+                    "action": "BLOCK",
+                    "category_file": str(tmp_path / f"{name}.yaml"),
+                }
+                for name in files
+            ],
+        )
+
+        with pytest.raises(HTTPException) as raised:
+            await guardrail.apply_guardrail(inputs={"texts": ["omega ray"]}, request_data={}, input_type="request")
+        assert "'omega'" in str(raised.value.detail)
+
     @pytest.mark.parametrize(
         ("text", "masked"),
         [

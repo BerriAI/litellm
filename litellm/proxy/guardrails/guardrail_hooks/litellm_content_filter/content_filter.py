@@ -709,6 +709,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                 category_config_obj.enforced_keywords = (
                     earlier.enforced_keywords
                     if (earlier := self.loaded_categories.get(category_name)) is not None
+                    and earlier.exceptions == category_config_obj.exceptions
                     else frozenset[str]()
                 )
                 self.loaded_categories[category_name] = category_config_obj
