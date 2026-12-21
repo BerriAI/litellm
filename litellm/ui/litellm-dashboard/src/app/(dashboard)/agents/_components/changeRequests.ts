@@ -2,8 +2,10 @@ import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import type { Team } from "@/components/key_team_helpers/key_list";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import type { Agent } from "@/components/agents/types";
-import { getAgentsList } from "@/components/networking";
+import { getAgentsList, teamListCall } from "@/components/networking";
 import { backgroundFetchClient as client } from "@/lib/http/api";
 import { ApiError } from "@/lib/http/client";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
@@ -25,6 +27,18 @@ const pageOptions = {
   initialPageParam: undefined as string | undefined,
   getNextPageParam: (page: components["schemas"]["AgentChangePage"]) => page.next_cursor,
 };
+
+export function useProposalTeams(userId: string) {
+  const { accessToken } = useAuthorized();
+  const plane = useControlPlane();
+  const options = {
+    ...readOptions,
+    enabled: Boolean(accessToken && userId),
+    queryKey: ["agentChangeTeams", plane?.selected, userId],
+    queryFn: () => teamListCall(accessToken ?? "", null, userId),
+  };
+  return useQuery<Team[]>(options);
+}
 
 export function useManagedAgents() {
   const { accessToken } = useAuthorized();
@@ -63,12 +77,15 @@ export function useChangeDetail(id: string) {
 }
 
 export type Action =
+  | { type: "propose"; body: Proposal }
   | { type: "withdraw"; id: string }
   | { type: "decide"; id: string; deploy: boolean; note: string }
   | { type: "restore"; agentId: string; source: number; expected: number };
 
 function submit(action: Action) {
   switch (action.type) {
+    case "propose":
+      return client.POST("/v1/change_requests", { body: action.body });
     case "withdraw":
       return client.POST("/v1/change_requests/{id}/withdraw", { params: { path: { id: action.id } } });
     case "decide":

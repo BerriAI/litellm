@@ -377,10 +377,15 @@
       "queue": "变更请求",
       "mine": "我的提案",
       "history": "版本历史",
+      "propose": "提出变更",
       "queueHint": "提案需经另一位代理管理员审核后才能生效。",
       "historyHint": "选择智能体或输入其 ID 可查看历史版本，包括已删除的智能体。",
+      "submitHint": "仅提交修改的字段以供审核。批准前，线上智能体保持不变。",
       "loading": "正在加载变更…",
       "loadFailed": "无法加载变更请求。请刷新后重试。",
+      "teamsFailed": "无法验证您的团队。",
+      "noTeams": "请先加入活跃团队再提出变更。",
+      "selectTeam": "选择您的团队",
       "emptyQueue": "没有符合此筛选条件的提案。",
       "emptyHistory": "此智能体没有已保存的版本。",
       "retry": "重试",
@@ -442,7 +447,24 @@
         "admin_edit": "由管理员编辑",
         "delete": "已删除",
         "rollback": "已恢复"
-      }
+      },
+      "fields": {
+        "name": "智能体名称",
+        "description": "描述",
+        "url": "新上游 URL",
+        "streaming": "支持流式传输",
+        "model": "模型",
+        "cost": "每次查询费用",
+        "skills": "技能（JSON 数组）",
+        "options": "其他 LiteLLM 选项（JSON 对象）",
+        "headers": "静态请求头变更（JSON 对象）",
+        "forward": "转发的请求头名称（JSON 数组）"
+      },
+      "advanced": "技能、选项和请求头",
+      "advancedHint": "留空可保留现有值。对象按键更新，数组会替换整个列表。",
+      "emptyChange": "请至少修改一个字段再提交。",
+      "invalid": "请检查{{field}}的值。",
+      "submit": "提交审核"
     },
     "killSwitchConfig": {
       "authTypes": {

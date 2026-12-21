@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Team } from "@/components/key_team_helpers/key_list";
@@ -120,6 +120,13 @@ beforeEach(() => {
     const request = new Request(url instanceof Request ? url : new URL(String(url), window.location.origin), init);
     const { pathname, search } = new URL(request.url);
     const body = await request.text();
+    if (
+      control.selected &&
+      pathname.endsWith("/team/list") &&
+      new URL(request.url).searchParams.get("user_id") !== "member"
+    ) {
+      return Response.json({}, { status: 403 });
+    }
     await server.ready;
     return surroundings(pathname) ?? requested(request.method, pathname + search, body ? JSON.parse(body) : null);
   });
@@ -155,6 +162,8 @@ describe("agent change requests", () => {
     expect(await screen.findByRole("button", { name: "My proposals" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Version history" })).not.toBeInTheDocument();
     expect(requested).toHaveBeenCalledWith("GET", "/management/v1/users/me", null);
+    await userEvent.click(screen.getByRole("button", { name: "Propose a change" }));
+    expect(await screen.findByRole("option", { name: "Engineers" })).toHaveValue("t");
   });
 
   it("keeps the second page and the status filter when returning from a review", async () => {
@@ -266,6 +275,48 @@ describe("agent change requests", () => {
     expect(onDeployed).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Back to list" }));
     expect(await screen.findByRole("combobox", { name: "Status" })).toHaveValue("proposed");
+  });
+
+  it("proposes a new agent for the chosen team", async () => {
+    const user = userEvent.setup();
+    asMember();
+    renderWithProviders(ui);
+    await user.click(await screen.findByRole("button", { name: "Propose a change" }));
+    fireEvent.change(await screen.findByLabelText("Agent name"), { target: { value: "Billing" } });
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "gpt-5" } });
+    expect(screen.getByRole("button", { name: "Submit for review" })).toBeDisabled();
+    await user.selectOptions(screen.getByRole("combobox", { name: "Team" }), "t");
+    expect(screen.getByRole("button", { name: "Submit for review" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("New upstream URL"), { target: { value: "https://example.com/api" } });
+    await user.click(screen.getByLabelText("Supports streaming"));
+    await user.click(screen.getByRole("button", { name: "Submit for review" }));
+    const change = {
+      agent_name: "Billing",
+      litellm_params: { model: "gpt-5" },
+      agent_card_params: {
+        name: "Billing",
+        version: "1.0.0",
+        description: "",
+        capabilities: { streaming: true },
+        skills: [],
+        defaultInputModes: ["text"],
+        defaultOutputModes: ["text"],
+        url: "https://example.com/api",
+      },
+    };
+    const sent = { resource_type: "agent", team_id: "t", change };
+    await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", root, sent));
+  });
+
+  it("keeps the member's draft when their teams fail to refresh", async () => {
+    const user = userEvent.setup();
+    asMember();
+    renderWithProviders(ui, { searchParams: { changes: "propose" } });
+    await user.selectOptions(await screen.findByRole("combobox", { name: "Team" }), "t");
+    fireEvent.change(screen.getByLabelText("Agent name"), { target: { value: "my draft" } });
+    server.teams = null;
+    await act(() => testQueryClient.refetchQueries());
+    expect(screen.getByLabelText("Agent name")).toHaveValue("my draft");
   });
 
   it("distinguishes failure from empty, then follows the cursor without losing the filter", async () => {
