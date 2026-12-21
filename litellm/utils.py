@@ -8659,6 +8659,8 @@ def _build_model_info(
     custom_llm_provider: str | None = None,
     api_base: str | None = None,
     api_key: str | None = None,
+    *,
+    catalog_only: bool = False,
 ) -> ModelInfo | FailedLookup[ModelInfo]:
     supported_openai_params = litellm.get_supported_openai_params(model=model, custom_llm_provider=custom_llm_provider)
 
@@ -8667,6 +8669,7 @@ def _build_model_info(
         custom_llm_provider=custom_llm_provider,
         api_base=api_base,
         api_key=api_key,
+        catalog_only=catalog_only,
         declared_keys=_PUBLIC_MODEL_INFO_KEYS,
     )
     _model_info: Final = looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
@@ -8725,6 +8728,12 @@ def _cached_get_model_info(
     api_key: str | None = None,
 ) -> ModelInfo | FailedLookup[ModelInfo]:
     return _build_model_info(model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, api_key=api_key)
+
+
+@VersionCached
+def get_catalog_model_info(model: str, custom_llm_provider: str | None = None) -> ModelInfo | FailedLookup[ModelInfo]:
+    """``get_model_info`` read from the cost map alone, never asking a provider's server about the model."""
+    return _build_model_info(model=model, custom_llm_provider=custom_llm_provider, catalog_only=True)
 
 
 def get_model_info(
