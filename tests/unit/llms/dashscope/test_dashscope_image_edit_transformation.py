@@ -356,3 +356,84 @@ def test_a_deployment_token_price_keeps_the_shared_per_image_billing() -> None:
     )
 
     assert cost == pytest.approx(2 * prices.get("input_cost_per_image", 0.0) + prices["output_cost_per_image"])
+
+
+DASHSCOPE_FAMILY_IMAGE_EDIT_ENV_VARS: Final = (
+    "DASHSCOPE_API_BASE",
+    "DASHSCOPE_API_BASE_IMAGE",
+    "QWENCLOUD_API_BASE",
+    "QWENCLOUD_API_BASE_IMAGE",
+    "QWEN_AI_PLATFORM_API_BASE",
+    "QWEN_AI_PLATFORM_API_BASE_IMAGE",
+)
+
+
+@pytest.mark.parametrize(
+    ("provider", "expected_config"),
+    [
+        (litellm.LlmProviders.DASHSCOPE, "DashScopeImageEditConfig"),
+        (litellm.LlmProviders.QWENCLOUD, "QwenCloudImageEditConfig"),
+        (litellm.LlmProviders.QWEN_AI_PLATFORM, "QwenAIPlatformImageEditConfig"),
+    ],
+)
+def test_image_edit_config_is_routed_for_every_dashscope_family_provider(
+    provider: litellm.LlmProviders, expected_config: str
+) -> None:
+    config = litellm.ProviderConfigManager.get_provider_image_edit_config(
+        model="qwen-image-3.0-pro", provider=provider
+    )
+
+    assert isinstance(config, DashScopeImageEditConfig)
+    assert type(config).__name__ == expected_config
+
+
+@pytest.mark.parametrize(
+    ("provider", "expected_base"),
+    [
+        (
+            litellm.LlmProviders.DASHSCOPE,
+            "https://dashscope-intl.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+        ),
+        (
+            litellm.LlmProviders.QWENCLOUD,
+            "https://dashscope-intl.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+        ),
+        (
+            litellm.LlmProviders.QWEN_AI_PLATFORM,
+            "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+        ),
+    ],
+)
+def test_image_edit_config_defaults_to_the_family_image_api_base(
+    monkeypatch: pytest.MonkeyPatch, provider: litellm.LlmProviders, expected_base: str
+) -> None:
+    for env_var in DASHSCOPE_FAMILY_IMAGE_EDIT_ENV_VARS:
+        monkeypatch.delenv(env_var, raising=False)
+    config = litellm.ProviderConfigManager.get_provider_image_edit_config(
+        model="qwen-image-3.0-pro", provider=provider
+    )
+
+    assert config.get_complete_url(model="qwen-image-3.0-pro", api_base=None, litellm_params={}) == expected_base
+
+
+@pytest.mark.parametrize(
+    ("provider", "env_var"),
+    [
+        (litellm.LlmProviders.DASHSCOPE, "DASHSCOPE_API_BASE_IMAGE"),
+        (litellm.LlmProviders.QWENCLOUD, "QWENCLOUD_API_BASE_IMAGE"),
+        (litellm.LlmProviders.QWEN_AI_PLATFORM, "QWEN_AI_PLATFORM_API_BASE_IMAGE"),
+    ],
+)
+def test_image_edit_config_reads_only_its_family_image_api_base_env_var(
+    monkeypatch: pytest.MonkeyPatch, provider: litellm.LlmProviders, env_var: str
+) -> None:
+    for other in DASHSCOPE_FAMILY_IMAGE_EDIT_ENV_VARS:
+        monkeypatch.delenv(other, raising=False)
+    monkeypatch.setenv(env_var, "https://family.example.com/edit")
+    config = litellm.ProviderConfigManager.get_provider_image_edit_config(
+        model="qwen-image-3.0-pro", provider=provider
+    )
+
+    assert config.get_complete_url(model="qwen-image-3.0-pro", api_base=None, litellm_params={}) == (
+        "https://family.example.com/edit"
+    )
