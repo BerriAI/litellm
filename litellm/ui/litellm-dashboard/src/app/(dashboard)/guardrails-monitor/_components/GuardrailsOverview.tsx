@@ -47,11 +47,18 @@ const EMPTY_METRICS = {
   totalRequests: 0,
   totalBlocked: 0,
   passRate: "0",
-  avgLatency: 0,
+  avgLatency: null as number | null,
   count: 0,
   totalCost: null as number | null,
   untracked: {} as UsageUnits,
 };
+
+function latencyColor(ms: number | null) {
+  if (ms == null) return "text-muted-foreground";
+  if (ms > 150) return "text-destructive";
+  if (ms > 50) return "text-warning";
+  return "text-success";
+}
 
 function UsageUnitsCell({ units }: { units: GuardrailUsageOverviewRow["usageUnits"] }) {
   const counters = Object.entries(units);
@@ -136,13 +143,12 @@ export function GuardrailsOverview({
   const activeData: GuardrailUsageOverviewRow[] = useMemo(() => guardrailsData?.rows ?? [], [guardrailsData]);
   const metrics = useMemo(() => {
     if (!guardrailsData) return EMPTY_METRICS;
+    const latencies = activeData.flatMap((r) => (r.avgLatency == null ? [] : [r.avgLatency]));
     return {
       totalRequests: guardrailsData.totalRequests,
       totalBlocked: guardrailsData.totalBlocked,
       passRate: String(guardrailsData.passRate),
-      avgLatency: activeData.length
-        ? Math.round(activeData.reduce((s, r) => s + (r.avgLatency ?? 0), 0) / activeData.length)
-        : 0,
+      avgLatency: latencies.length ? Math.round(latencies.reduce((s, v) => s + v, 0) / latencies.length) : null,
       count: activeData.length,
       totalCost: guardrailsData.totalCost,
       untracked: guardrailsData.totalUntrackedUsageUnits,
@@ -249,17 +255,7 @@ export function GuardrailsOverview({
       meta: { numeric: true },
       sortDescFirst: false,
       cell: ({ row }) => (
-        <span
-          className={
-            row.original.avgLatency == null
-              ? "text-muted-foreground"
-              : row.original.avgLatency > 150
-                ? "text-destructive"
-                : row.original.avgLatency > 50
-                  ? "text-warning"
-                  : "text-success"
-          }
-        >
+        <span className={latencyColor(row.original.avgLatency)}>
           {row.original.avgLatency != null
             ? t("guardrailsMonitor.overview.columns.latencyValue", { value: row.original.avgLatency })
             : "—"}
@@ -331,10 +327,12 @@ export function GuardrailsOverview({
         />
         <MetricCard
           label={t("guardrailsMonitor.overview.metrics.avgLatency")}
-          value={t("guardrailsMonitor.overview.metrics.latencyValue", { value: metrics.avgLatency })}
-          valueColor={
-            metrics.avgLatency > 150 ? "text-destructive" : metrics.avgLatency > 50 ? "text-warning" : "text-success"
+          value={
+            metrics.avgLatency == null
+              ? "—"
+              : t("guardrailsMonitor.overview.metrics.latencyValue", { value: metrics.avgLatency })
           }
+          valueColor={latencyColor(metrics.avgLatency)}
         />
         <MetricCard
           label={t("guardrailsMonitor.overview.metrics.guardrailCost")}
@@ -374,6 +372,7 @@ export function GuardrailsOverview({
           isLoading={isLoading}
           noDataMessage={t("guardrailsMonitor.overview.empty")}
           onRowClick={(row) => onSelectGuardrail(row.id)}
+          getRowLabel={(row) => t("guardrailsMonitor.overview.openGuardrailRowLabel", { name: row.name })}
           rowClassName={() => "cursor-pointer"}
           sortingMode="server"
           sorting={sorting}

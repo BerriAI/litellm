@@ -154,11 +154,11 @@ pub(crate) enum CredentialsType {
 impl CredentialsType {
     /// The type `info` declares, `None` when it declares none or one google-auth does not know.
     pub(crate) fn declared_by(info: &Map<String, Value>) -> Option<Self> {
-        Self::named(info.get("type").and_then(Value::as_str))
+        Self::from_name(info.get("type").and_then(Value::as_str))
     }
 
     /// The type `kind` names, `None` when it is absent or not one google-auth knows.
-    pub(crate) fn named(kind: Option<&str>) -> Option<Self> {
+    pub(crate) fn from_name(kind: Option<&str>) -> Option<Self> {
         kind.and_then(|kind| kind.parse().ok())
     }
 }

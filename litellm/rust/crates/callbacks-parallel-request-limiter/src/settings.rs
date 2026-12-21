@@ -20,27 +20,17 @@ impl TokenRateLimitType {
     }
 }
 
-/// Pydantic's lax `bool`, where `None` is unset rather than refused.
-fn lax_bool(raw: &Value) -> Result<Option<bool>, ()> {
-    if raw.is_null() {
-        return Ok(None);
-    }
-    pydantic::lax_bool(&from_json(raw.clone()))
-        .map(Some)
-        .ok_or(())
-}
-
 pub fn fail_closed(raw: &Value) -> bool {
-    match lax_bool(raw) {
-        Ok(flag) => flag == Some(true),
-        Err(()) => {
-            tracing::warn!(
-                value = %raw,
-                "general_settings.fail_closed_rate_limit_enforcement is not a boolean, treating it as disabled"
-            );
-            false
-        }
+    if raw.is_null() {
+        return false;
     }
+    pydantic::validate_bool(&from_json(raw.clone())).unwrap_or_else(|| {
+        tracing::warn!(
+            value = %raw,
+            "general_settings.fail_closed_rate_limit_enforcement is not a boolean, treating it as disabled"
+        );
+        false
+    })
 }
 
 pub fn force_grouping(raw: &Value) -> bool {

@@ -10,9 +10,11 @@ MCP Spec Reference:
     https://modelcontextprotocol.io/specification/2025-11-25/client/sampling
 """
 
+import asyncio
 import typing
 from collections.abc import Mapping, Sequence
-from typing import Any, Final, NamedTuple, Optional, Protocol, Union, runtime_checkable
+from itertools import chain
+from typing import Final, NamedTuple, Optional, Protocol, Union, runtime_checkable
 
 if typing.TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -31,12 +33,15 @@ if typing.TYPE_CHECKING:
 
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
     from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import RequestRateLimiterStash
     from litellm.types.utils import ModelResponse
 
+import anyio
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import length_of, require_attributes
 
 # Guard imports that require the mcp package
 try:
@@ -97,7 +102,7 @@ def _resolve_model_from_preferences(
                 name = entry.get("model_name")
                 if name:
                     available_model_names.append(name)
-            elif isinstance(entry, str):
+            else:
                 available_model_names.append(entry)
     if model_preferences and model_preferences.hints:
         for hint in model_preferences.hints:
@@ -295,14 +300,12 @@ def _convert_mcp_content_to_openai(
     - List of mixed content → list of content parts
     """
     if isinstance(content, list):
-        parts: Final = []
-        for item in content:
-            converted = _convert_single_content(item)
-            if isinstance(converted, list):
-                parts.extend(converted)
-            else:
-                parts.append(converted)
-        return parts
+        converted_items: Final = [_convert_single_content(item) for item in content]
+        return list(
+            chain.from_iterable(
+                converted if isinstance(converted, list) else [converted] for converted in converted_items
+            )
+        )
     return _convert_single_content(content)
 
 
@@ -441,9 +444,9 @@ def _convert_mcp_messages_to_openai(
         )
 
         # Separate marker items from regular content parts
-        tool_call_markers = []
-        tool_result_markers = []
-        regular_parts = []
+        tool_call_markers: list[Mapping[str, object]] = []
+        tool_result_markers: list[Mapping[str, object]] = []
+        regular_parts: list[Mapping[str, object]] = []
         for part in converted_parts:
             marker = part.get("_marker_type") if isinstance(part, dict) else None
             if marker == "tool_use":
@@ -501,20 +504,18 @@ def _extract_tool_calls(
     import json
 
     items: Final = content if isinstance(content, list) else [content]
-    tool_calls: Final = []
-    for item in items:
-        if getattr(item, "type", None) == "tool_use":
-            tool_calls.append(
-                {
-                    "id": getattr(item, "id", f"call_{id(item)}"),
-                    "type": "function",
-                    "function": {
-                        "name": getattr(item, "name", ""),
-                        "arguments": json.dumps(getattr(item, "input", {}), default=str),
-                    },
-                }
-            )
-    return tool_calls
+    return [
+        {
+            "id": getattr(item, "id", f"call_{id(item)}"),
+            "type": "function",
+            "function": {
+                "name": getattr(item, "name", ""),
+                "arguments": json.dumps(getattr(item, "input", {}), default=str),
+            },
+        }
+        for item in items
+        if getattr(item, "type", None) == "tool_use"
+    ]
 
 
 def _extract_text_parts(
@@ -522,10 +523,7 @@ def _extract_text_parts(
 ) -> str | None:
     """Extract text parts from mixed content."""
     items: Final = content if isinstance(content, list) else [content]
-    texts: Final = []
-    for item in items:
-        if getattr(item, "type", None) == "text":
-            texts.append(getattr(item, "text", ""))
+    texts: Final = [getattr(item, "text", "") for item in items if getattr(item, "type", None) == "text"]
     return "\n".join(texts) if texts else None
 
 
@@ -534,7 +532,7 @@ def _extract_tool_results(
 ) -> "Sequence[Mapping[str, object]]":
     """Extract OpenAI-format tool messages from MCP ToolResultContent."""
     items: Final = content if isinstance(content, list) else [content]
-    results: Final = []
+    results: Final[list[Mapping[str, object]]] = []
     for item in items:
         if getattr(item, "type", None) == "tool_result":
             tool_use_id = getattr(item, "tool_use_id", "")
@@ -565,9 +563,8 @@ def _convert_mcp_tools_to_openai(
     """
     if not tools:
         return None
-    openai_tools: Final = []
-    for tool in tools:
-        openai_tool = {
+    return [
+        {
             "type": "function",
             "function": {
                 "name": tool.name,
@@ -579,8 +576,8 @@ def _convert_mcp_tools_to_openai(
                 },
             },
         }
-        openai_tools.append(openai_tool)
-    return openai_tools
+        for tool in tools
+    ]
 
 
 def _convert_mcp_tool_choice_to_openai(
@@ -1062,7 +1059,7 @@ async def _build_completion_kwargs(
     user_api_key_auth: "UserAPIKeyAuth",
     raw_headers: dict[str, str] | None,
     client_ip: str | None,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     openai_messages: Final = _convert_mcp_messages_to_openai(
         messages=params.messages,
         system_prompt=params.system_prompt,
@@ -1104,7 +1101,7 @@ class _AcompletionCall(NamedTuple):
 async def _run_guardrails_and_call_llm(
     completion_kwargs: dict[str, object],
     user_api_key_auth: "UserAPIKeyAuth",
-) -> Any:
+) -> "ModelResponse | CustomStreamWrapper":
     try:
         from litellm.proxy.proxy_server import proxy_logging_obj as _plo
 
@@ -1135,6 +1132,35 @@ async def _run_guardrails_and_call_llm(
         return await _AcompletionCall(fn=litellm.acompletion).fn(**completion_kwargs)
 
 
+async def _release_holds(
+    request_data: Mapping[str, object], failure: Exception, user_api_key_auth: "UserAPIKeyAuth"
+) -> None:
+    from litellm.proxy.common_request_processing import release_pre_call_hold
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    with anyio.CancelScope(shield=True):
+        await release_pre_call_hold(proxy_logging_obj, request_data, failure, user_api_key_auth)
+
+
+async def _releasing_holds_on_failure(
+    sampling: "Awaitable[ModelResponse | CustomStreamWrapper]",
+    request_data: Mapping[str, object],
+    user_api_key_auth: "UserAPIKeyAuth",
+) -> "ModelResponse | CustomStreamWrapper":
+    try:
+        return await sampling
+    except asyncio.CancelledError:
+        await _release_holds(
+            request_data,
+            HTTPException(status_code=499, detail="MCP sampling was cancelled before it finished"),
+            user_api_key_auth,
+        )
+        raise
+    except Exception as failure:
+        await _release_holds(request_data, failure, user_api_key_auth)
+        raise
+
+
 async def handle_sampling_create_message(
     context: "ClientRequestContext",
     params: "CreateMessageRequestParams",
@@ -1142,6 +1168,7 @@ async def handle_sampling_create_message(
     user_api_key_auth: "UserAPIKeyAuth | None" = None,
     raw_headers: dict[str, str] | None = None,
     client_ip: str | None = None,
+    slot_lender: "RequestRateLimiterStash | None" = None,
 ) -> Union["CreateMessageResult", "CreateMessageResultWithTools", "ErrorData"]:
     """
     Handle an MCP sampling/createMessage request by routing through LiteLLM.
@@ -1158,6 +1185,7 @@ async def handle_sampling_create_message(
             correlation, and forward_llm_provider_auth_headers
             work correctly for sampling sub-calls.
         client_ip: Original client IP address for IP-based guardrails.
+        slot_lender: Limiter stash of the tool call that triggered sampling, whose parallel slot it runs on.
     Returns:
         CreateMessageResult with the LLM's response, or ErrorData on failure.
     """
@@ -1209,19 +1237,29 @@ async def handle_sampling_create_message(
             client_ip=client_ip,
         )
 
-        openai_messages: Final[Sequence[Mapping[str, object]]] = completion_kwargs["messages"]
+        openai_messages: Final = completion_kwargs["messages"]
         openai_tools: Final = completion_kwargs.get("tools")
         verbose_logger.debug(
             "MCP sampling: calling litellm.acompletion with model=%s, num_messages=%d, has_tools=%s",
             model,
-            len(openai_messages),
+            length_of(openai_messages),
             bool(openai_tools),
         )
 
-        response: Final[_SamplingCompletionResponse] = await _run_guardrails_and_call_llm(
-            completion_kwargs=completion_kwargs,
-            user_api_key_auth=user_api_key_auth,
-        )
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import borrowing_request_slot
+
+        with borrowing_request_slot(slot_lender):
+            response: Final = require_attributes(
+                await _releasing_holds_on_failure(
+                    _run_guardrails_and_call_llm(
+                        completion_kwargs=completion_kwargs, user_api_key_auth=user_api_key_auth
+                    ),
+                    completion_kwargs,
+                    user_api_key_auth,
+                ),
+                _SamplingCompletionResponse,
+                "choices",
+            )
 
         result: Final = _convert_openai_response_to_mcp_result(response=response, model_name=model)
         verbose_logger.info(
