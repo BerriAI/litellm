@@ -91,11 +91,6 @@ func resourceLiteLLMTeamMemberCreate(d *schema.ResourceData, m interface{}) erro
 		return err
 	}
 
-	// Set a composite ID since there's no specific member ID returned
-	d.SetId(fmt.Sprintf("%s:%s", d.Get("team_id").(string), d.Get("user_id").(string)))
-
-	log.Printf("[INFO] Team member created with ID: %s", d.Id())
-
 	if maxBudget != nil && !memberAddCreatedMembership(resp.Body) {
 		budgetResp, err := MakeRequest(client, "POST", "/team/member_update", map[string]interface{}{
 			"team_id":            d.Get("team_id").(string),
@@ -111,6 +106,11 @@ func resourceLiteLLMTeamMemberCreate(d *schema.ResourceData, m interface{}) erro
 			return err
 		}
 	}
+
+	// Set a composite ID since there's no specific member ID returned
+	d.SetId(fmt.Sprintf("%s:%s", d.Get("team_id").(string), d.Get("user_id").(string)))
+
+	log.Printf("[INFO] Team member created with ID: %s", d.Id())
 
 	return resourceLiteLLMTeamMemberRead(d, m)
 }

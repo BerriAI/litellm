@@ -442,3 +442,15 @@ func TestTeamMemberCreateFailsOnNonNumericBudget(t *testing.T) {
 		t.Fatal("create with a non-numeric budget must fail instead of adding the member without one")
 	}
 }
+
+func TestTeamMemberCreateLeavesNoStateWhenBudgetFails(t *testing.T) {
+	two := 2.0
+	srv, _ := newTeamMemberBudgetServer(t, true, true)
+	d := teamMemberCreateData(t, &two)
+	if err := resourceLiteLLMTeamMemberCreate(d, NewClient(srv.URL, "test-key", true)); err == nil {
+		t.Fatal("create must fail when the budget cannot be set")
+	}
+	if d.Id() != "" {
+		t.Fatalf("id %q is set, so Terraform taints the existing member and deletes it on the next apply", d.Id())
+	}
+}
