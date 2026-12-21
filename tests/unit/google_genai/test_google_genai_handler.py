@@ -23,6 +23,7 @@ from litellm._logging import verbose_logger
 from litellm.google_genai.adapters.handler import GenerateContentToCompletionHandler
 from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter, GoogleGenAIStreamWrapper
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.types.utils import Delta, ModelResponseStream, StandardLoggingPayload, StreamingChoices, Usage
 from tests._wait_helpers import await_until, wait_until
 
@@ -495,11 +496,19 @@ class _AsyncCacheHitFlags(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.cache_hits: list[object] = []
+        self.call_returned: Final = asyncio.Event()
+        self.hooks_waiting = 0
 
     async def async_logging_hook(
         self, kwargs: dict[str, object], result: object, call_type: str
     ) -> tuple[dict[str, object], object]:
-        await asyncio.sleep(0.3)
+        self.hooks_waiting += 1
+        await self.call_returned.wait()
+        await await_until(
+            lambda: self.hooks_waiting >= GLOBAL_LOGGING_WORKER.pending_count,
+            message="every queued success log reached the logging hook",
+        )
+        self.hooks_waiting -= 1
         return kwargs, result
 
     async def async_log_success_event(
@@ -945,9 +954,11 @@ async def test_async_generate_content_adapter_cache_hit_reaches_callbacks_as_a_c
     prompts: Final = ("first", "second", "third")
 
     async def call(prompt: str, logged_count: int) -> None:
+        logged.call_returned.clear()
         await router.agenerate_content(
             model="grok-group", contents=[{"role": "user", "parts": [{"text": prompt}]}], caching=True
         )
+        logged.call_returned.set()
         await await_until(lambda: len(logged.cache_hits) == logged_count, message="the call's success callback ran")
 
     with respx.mock() as upstream:
