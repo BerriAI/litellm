@@ -266,6 +266,7 @@ async def upsert_agent_policy(
         prisma_client,
         scope_type=body.scope_type,
         scope_id=normalized_id,
+        use_writer=True,
     )
     saved: Final = await service.upsert_policy(
         prisma_client,
@@ -301,6 +302,7 @@ async def delete_agent_policy(
         prisma_client,
         scope_type=scope_type,
         scope_id=normalized_id,
+        use_writer=True,
     )
     deleted: Final = await service.delete_policy(prisma_client, scope_type=scope_type, scope_id=normalized_id)
     if not deleted:

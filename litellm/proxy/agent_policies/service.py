@@ -85,9 +85,10 @@ async def get_policy(
     *,
     scope_type: ScopeType,
     scope_id: str = "",
+    use_writer: bool = False,
 ) -> StoredAgentPolicy | None:
     normalized_id: Final = _normalize_scope_id(scope_type, scope_id)
-    row: Final = await AgentPolicyRepository(prisma_client).table.find_unique(
+    row: Final = await AgentPolicyRepository(prisma_client, use_writer=use_writer).table.find_unique(
         where={"scope_type_scope_id": {"scope_type": scope_type, "scope_id": normalized_id}}
     )
     return _to_stored(row) if row is not None else None
@@ -134,7 +135,7 @@ async def delete_policy(
     scope_id: str = "",
 ) -> bool:
     normalized_id: Final = _normalize_scope_id(scope_type, scope_id)
-    existing: Final = await get_policy(prisma_client, scope_type=scope_type, scope_id=normalized_id)
+    existing: Final = await get_policy(prisma_client, scope_type=scope_type, scope_id=normalized_id, use_writer=True)
     if existing is None:
         return False
     await AgentPolicyRepository(prisma_client, use_writer=True).table.delete(
