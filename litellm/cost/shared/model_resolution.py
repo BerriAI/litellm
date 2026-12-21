@@ -222,7 +222,9 @@ def provider_base_model_key(base_model: object, model: object, custom_llm_provid
         custom_llm_provider if isinstance(custom_llm_provider, str) else None,
     )
     key: Final = f"{provider}/{base_model}"
-    return key if provider and cost_map_key_prices_anything(key) else None
+    entry: Final = raw_cost_map_entry(key) if provider else None
+    served_by_provider: Final = entry is not None and entry.get("litellm_provider") == provider
+    return key if served_by_provider and cost_map_key_prices_anything(key) else None
 
 
 def subscription_api_rate_model(model: str | None, custom_llm_provider: object) -> str | None:

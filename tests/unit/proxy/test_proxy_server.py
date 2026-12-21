@@ -3703,6 +3703,14 @@ def _register_base_model_rows(provider_row: Mapping[str, object]) -> None:
             3e-06,
             id="provider row without rates keeps the base model's own row",
         ),
+        pytest.param(
+            {"model": "github_copilot/base-model-60121"},
+            {"litellm_provider": "text-completion-openai", "input_cost_per_token": 1e-06},
+            "base-model-60121",
+            2000,
+            3e-06,
+            id="provider-prefixed row served by another provider keeps the base model's own row",
+        ),
     ],
 )
 def test_model_info_reads_unprefixed_base_model_under_the_deployment_provider(
