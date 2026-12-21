@@ -9,7 +9,8 @@ import litellm
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.proxy._types import LiteLLM_TeamTable, LiteLLM_UserTable, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth import core as auth_core
-from litellm.proxy.auth.auth_checks import can_team_access_model
+from litellm.models.end_user import LiteLLM_EndUserTable
+from litellm.proxy.auth.auth_checks import can_customer_access_model, can_team_access_model
 from litellm.proxy.auth.auth_utils import get_model_from_request
 from litellm.proxy.auth.user_api_key_auth import (
     _resolve_latest_alias_before_jwt_auth,
@@ -718,7 +719,39 @@ async def test_a_name_the_caller_aliases_to_a_latest_name_the_operator_maps_is_l
     router: Final = _operator_router(mapping, ALIAS) or litellm.Router(model_list=[OURS])
     key: Final = _caller_aliasing(monkeypatch, "key aliases", OTHER_ALIAS, ALIAS)
     assert await _model_auth_sees(monkeypatch, router, OTHER_ALIAS, key) == OTHER_ALIAS
-    assert alias_target_model(ALIAS, router) == ALIAS
+    assert alias_target_model(ALIAS, router, "team-1") == ALIAS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("models", "authorized"), [((VERSIONED,), True), (("ours",), False)], ids=["versioned", "other"]
+)
+async def test_another_teams_team_model_named_after_a_latest_name_leaves_an_alias_to_it_on_the_versioned_model(
+    monkeypatch: pytest.MonkeyPatch, models: tuple[str, ...], authorized: bool
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    router: Final = litellm.Router(model_list=[OURS, _team_model("team-2", ALIAS)])
+    key: Final = _caller_aliasing(monkeypatch, "global model_alias_map", "my-chain", ALIAS, models=models)
+    assert alias_target_model(ALIAS, router, "team-1") == VERSIONED
+    assert await is_model_allowed_for_key("my-chain", key, router) is authorized
+
+
+@pytest.mark.parametrize(
+    ("models", "authorized"), [((VERSIONED,), False), ((ALIAS,), True)], ids=["versioned", "latest"]
+)
+def test_a_customer_grant_sees_the_callers_team_model_an_alias_to_a_latest_name_is_served_by(
+    monkeypatch: pytest.MonkeyPatch, models: tuple[str, ...], authorized: bool
+) -> None:
+    router: Final = litellm.Router(model_list=[OURS, _team_model("team-1", ALIAS)])
+    key: Final = _caller_aliasing(monkeypatch, "key aliases", "my-chain", ALIAS)
+    customer: Final = LiteLLM_EndUserTable(user_id="customer-1", blocked=False, models=list(models))
+    try:
+        can_customer_access_model("my-chain", customer, router, key)
+    except ProxyException:
+        assert not authorized
+        return
+    assert authorized
 
 
 async def _team_may_call(model: str, team: LiteLLM_TeamTable, router: litellm.Router) -> bool:

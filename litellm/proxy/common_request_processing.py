@@ -1531,7 +1531,7 @@ def _alias_served_model(
     if not isinstance(prepared, str):
         return prepared
     target: Final = global_then_key_alias_target(prepared, user_api_key_dict)
-    return target if target == unaliased else alias_target_model(target, llm_router)
+    return target if target == unaliased else alias_target_model(target, llm_router, user_api_key_dict.team_id)
 
 
 async def hierarchical_router_settings_updates(

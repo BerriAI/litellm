@@ -5202,6 +5202,7 @@ def _can_object_call_model(
     key_model_aliases: Mapping[str, str] | None = None,
     object_type: Literal["user", "customer", "team", "key", "org", "project", "agent"] = "user",
     fallback_depth: int = 0,
+    requester_team_id: str | None = None,
 ) -> Literal[True]:
     """
     Checks if token can call a given model
@@ -5232,6 +5233,7 @@ def _can_object_call_model(
                 key_model_aliases=key_model_aliases,
                 object_type=object_type,
                 fallback_depth=fallback_depth + 1,
+                requester_team_id=requester_team_id,
             )
         return True
 
@@ -5239,6 +5241,7 @@ def _can_object_call_model(
     from litellm.router_strategy.complexity_router.context_compaction import native_compaction_parent
 
     resolved_target: Final = isinstance(model, ResolvedModelTarget)
+    alias_team_id: Final = team_id if requester_team_id is None else requester_team_id
     compaction_parent: Final = None if resolved_target else native_compaction_parent(model)
     global_alias_target: Final = None if resolved_target else litellm.model_alias_map.get(model)
     router_alias_target: Final = (
@@ -5247,7 +5250,7 @@ def _can_object_call_model(
         else None
     )
     alias_targets: Final = (
-        (alias_target_model(global_alias_target, llm_router),)
+        (alias_target_model(global_alias_target, llm_router, alias_team_id),)
         if global_alias_target
         else ((router_alias_target,) if router_alias_target else ())
     )
@@ -5269,7 +5272,7 @@ def _can_object_call_model(
     )
     key_alias_applied: Final = after_key_alias != after_team_alias or dispatched_model != after_global_alias
     potential_models: Final = (
-        (alias_target_model(dispatched_model, llm_router),)
+        (alias_target_model(dispatched_model, llm_router, alias_team_id),)
         if key_alias_applied
         else (*((model, compaction_parent) if compaction_parent is not None else (model,)), *alias_targets)
     )
@@ -5342,7 +5345,7 @@ def _live_team_alias_target(
         and target.startswith(f"model_name_{team_id}_")
         and target not in llm_router.registry().index("model_name")
     )
-    return model if deleted_team_deployment else alias_target_model(target, llm_router)
+    return model if deleted_team_deployment else alias_target_model(target, llm_router, team_id)
 
 
 async def can_agent_call_model(
@@ -6192,6 +6195,7 @@ def _can_customer_scope_call_model(
             models=list(models),
             key_model_aliases=key_model_aliases,
             object_type="customer",
+            requester_team_id=team_id,
         )
 
     for name in (model,) if isinstance(model, str) else model:

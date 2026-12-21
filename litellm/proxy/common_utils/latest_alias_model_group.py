@@ -50,11 +50,16 @@ def _router_mapped_names(model: str, registry: RouterRegistry) -> tuple[str, ...
     return None if group is None else tuple(group.models)
 
 
+def _served_by_team(model: str, registry: RouterRegistry, team_id: str | None) -> bool:
+    return team_id is not None and registry.resolve(model, kind="team_model", team_id=team_id) is not None
+
+
+def _named_by(model: str, registry: RouterRegistry, team_id: str | None) -> bool:
+    return bool(registry.deployments(model, source="named")) or _served_by_team(model, registry, team_id)
+
+
 def _own_deployments(model: str, registry: RouterRegistry, team_id: str | None) -> Sequence[Mapping[str, object]]:
-    served_by_team: Final = (
-        team_id is not None and registry.resolve(model, kind="team_model", team_id=team_id) is not None
-    )
-    if not served_by_team and not registry.deployments(model, source="named"):
+    if not _named_by(model, registry, team_id):
         return ()
     return registry.deployments(model, team_id=team_id) or ()
 
@@ -159,19 +164,14 @@ def latest_alias_versioned_models(
     )
 
 
-def _named_by(model: str, registry: RouterRegistry) -> bool:
-    return bool(registry.deployments(model, source="named")) or any(
-        public_name == model for _, public_name in registry.index("team_model")
-    )
-
-
-def alias_target_model(target: str, llm_router: RegistryReader | None) -> str:
-    """The model a caller's alias to ``target`` is served as, for every caller alike: the versioned model of a latest
-    alias no config model, team model, ``model_group_alias`` or routing group answers to, else ``target`` itself"""
+def alias_target_model(target: str, llm_router: RegistryReader | None, team_id: str | None) -> str:
+    """The model an alias to ``target`` is served as for a caller from ``team_id``: the versioned model of a latest
+    alias no config model, team model of that team, ``model_group_alias`` or routing group answers to, else
+    ``target`` itself"""
     if llm_router is None or not is_model_latest_alias(target):
         return target
     registry: Final = llm_router.registry()
-    if _router_mapped_names(target, registry) is not None or _named_by(target, registry):
+    if _router_mapped_names(target, registry) is not None or _named_by(target, registry, team_id):
         return target
     return expand_model_latest_alias(target)[-1]
 

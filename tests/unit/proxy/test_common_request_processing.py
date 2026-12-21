@@ -20275,13 +20275,17 @@ async def _authorized_then_served(
     requested: str,
     config_models: tuple[tuple[str, str], ...],
     google_action: str | None = None,
+    team_models: tuple[dict[str, object], ...] = (),
 ) -> tuple[object, object, list[object]]:
     from litellm.proxy import proxy_server
 
     router: Final = Router(
         model_list=[
-            {"model_name": name, "litellm_params": {"model": underlying, "api_key": "k"}}
-            for name, underlying in config_models
+            *(
+                {"model_name": name, "litellm_params": {"model": underlying, "api_key": "k"}}
+                for name, underlying in config_models
+            ),
+            *team_models,
         ]
     )
     monkeypatch.setattr(proxy_server, "llm_router", router)
@@ -20430,3 +20434,24 @@ async def test_a_google_native_url_naming_a_key_alias_to_a_latest_name_is_served
         _LATEST_NAME_VERSION,
         [_LATEST_NAME_VERSION],
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("owner", "served"),
+    [("team-2", _LATEST_NAME_VERSION), ("team-1", _LATEST_NAME)],
+    ids=["another team's team model", "the caller's team model"],
+)
+@pytest.mark.parametrize("mapping", ["key aliases", "team model_aliases", "global model_alias_map"])
+async def test_an_alias_to_a_latest_name_a_team_model_is_named_after_is_served_by_it_only_for_that_team(
+    monkeypatch: pytest.MonkeyPatch, mapping: str, owner: str, served: str
+) -> None:
+    team_model: Final[dict[str, object]] = {
+        "model_name": f"model_name_{owner}_1",
+        "litellm_params": {"model": "openai/gpt-x", "api_key": "k"},
+        "model_info": {"team_id": owner, "team_public_model_name": _LATEST_NAME},
+    }
+    key: Final = _alias_caller(monkeypatch, mapping, _LATEST_NAME, ())
+    assert await _authorized_then_served(
+        monkeypatch, key, "my-chain", _VERSIONED_CONFIG_MODELS, team_models=(team_model,)
+    ) == ("my-chain", served, [served])
