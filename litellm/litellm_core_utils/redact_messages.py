@@ -989,6 +989,11 @@ def _redact_standard_logging_object(
     model_parameters: Final = _as_mapping(standard_logging_object.get("model_parameters"))
     if model_parameters is not None and redact_shared_fields:
         standard_logging_object["model_parameters"] = _with_redacted_request_fields(model_parameters)
+    metadata: Final = _as_mapping(standard_logging_object.get("metadata"))
+    if metadata is not None and redact_shared_fields and metadata.get("requester_metadata"):
+        # The proxy copies the client's request metadata into requester_metadata;
+        # loggers that ship the whole payload would otherwise leak it in clear text.
+        standard_logging_object["metadata"] = {**metadata, "requester_metadata": redacted_str}
     recovered_errors: Final = _redacted_recovered_provider_errors(
         standard_logging_object.get("recovered_provider_errors"), redacted_str
     )

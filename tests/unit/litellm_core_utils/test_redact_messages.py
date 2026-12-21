@@ -159,6 +159,7 @@ def test_redaction_covers_system_tools_and_metadata() -> None:
         "standard_logging_object": {
             "messages": [{"role": "user", "content": SECRET}],
             "model_parameters": {"tools": [{"description": SECRET}], "metadata": {"note": SECRET}},
+            "metadata": {"requester_metadata": {"note": SECRET}, "user_api_key": "kept-hash"},
             "response": {
                 "output": [],
                 "instructions": SECRET,
@@ -180,6 +181,8 @@ def test_redaction_covers_system_tools_and_metadata() -> None:
     assert standard["model_parameters"]["tools"] == "redacted-by-litellm"
     assert standard["response"]["tools"] == "redacted-by-litellm"
     assert standard["response"]["metadata"] == "redacted-by-litellm"
+    assert standard["metadata"]["requester_metadata"] == "redacted-by-litellm"
+    assert standard["metadata"]["user_api_key"] == "kept-hash"
 
 
 def _reasoning_items() -> list[dict[str, object]]:
