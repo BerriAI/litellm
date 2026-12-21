@@ -3605,7 +3605,7 @@ async def test_update_config_success_callback_normalization(monkeypatch):
                 "litellm_params": {"model": "azure/gpt-4.1-mini"},
                 "model_info": {"base_model": "gpt-4.1-mini"},
             },
-            "expected": "gpt-4.1-mini",
+            "expected": "azure/gpt-4.1-mini",
         },
         {
             "model": {
@@ -3652,6 +3652,80 @@ def test_get_litellm_model_info(data):
     ):
         get_litellm_model_info(model=model)
         get_info_mock.assert_called_once_with(data["expected"])
+
+
+def _register_base_model_rows(provider_row: Mapping[str, object]) -> None:
+    litellm.register_model(
+        {
+            "base-model-60121": {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "max_input_tokens": 2000,
+                "input_cost_per_token": 3e-06,
+                "output_cost_per_token": 6e-06,
+            },
+            "github_copilot/base-model-60121": {
+                "litellm_provider": "github_copilot",
+                "mode": "chat",
+                "max_input_tokens": 1000,
+                **provider_row,
+            },
+        },
+        persist_across_reloads=False,
+        add_to_provider_model_sets=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("provider_row", "expected_key", "expected_max_input_tokens", "expected_input_cost"),
+    [
+        pytest.param(
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06},
+            "github_copilot/base-model-60121",
+            1000,
+            1e-06,
+            id="provider row with rates is the row billing uses",
+        ),
+        pytest.param(
+            {}, "base-model-60121", 2000, 3e-06, id="provider row without rates keeps the base model's own row"
+        ),
+    ],
+)
+def test_model_info_reads_unprefixed_base_model_under_the_deployment_provider(
+    local_model_cost_map: None,
+    provider_row: Mapping[str, object],
+    expected_key: str,
+    expected_max_input_tokens: int,
+    expected_input_cost: float,
+) -> None:
+    from litellm.proxy.proxy_server import get_litellm_model_info, get_model_group_info
+    from litellm.proxy.utils import create_model_info_response
+
+    _register_base_model_rows(provider_row)
+    deployment: Final = {
+        "model_name": "copilot-model",
+        "litellm_params": {"model": "github_copilot/base-model-60121"},
+        "model_info": {"id": "copilot-deployment", "base_model": "base-model-60121"},
+    }
+    router: Final = litellm.Router(model_list=[deployment])
+
+    model_info: Final = get_litellm_model_info(model=deployment)
+    group: Final = get_model_group_info(router, ["copilot-model"], None)[0]
+    listing: Final = router.get_model_listing_info("copilot-model")
+    listed: Final = create_model_info_response(model_id="copilot-model", provider="openai", llm_router=router)
+
+    assert listing is not None
+    assert (
+        (model_info["max_input_tokens"], model_info["input_cost_per_token"]),
+        (group.max_input_tokens, group.input_cost_per_token),
+        listing.cost_map_keys,
+        listed["max_input_tokens"],
+    ) == (
+        (expected_max_input_tokens, expected_input_cost),
+        (expected_max_input_tokens, expected_input_cost),
+        (expected_key,),
+        expected_max_input_tokens,
+    )
 
 
 def test_live_session_accept_failure_releases_reservations(

@@ -35,7 +35,7 @@ from typing_extensions import overload
 import litellm
 from litellm._logging import verbose_router_logger
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.cost.shared.model_resolution import unpriced_bedrock_arn
+from litellm.cost.shared.model_resolution import provider_base_model_key, unpriced_bedrock_arn
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     apply_quality_router_decision_headers,
     apply_remaining_usage_headers,
@@ -156,6 +156,23 @@ def _configured_model_info(deployment: Mapping[str, object]) -> Mapping[str, obj
 def _configured_deployment_id(deployment: Mapping[str, object]) -> str | None:
     deployment_id: Final = _configured_model_info(deployment).get("id")
     return deployment_id if isinstance(deployment_id, str) else None
+
+
+def _provider_base_model_key(deployment: Mapping[str, object]) -> tuple[str, str | None] | None:
+    base_model: Final = _configured_model_info(deployment).get("base_model")
+    params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    if not isinstance(base_model, str):
+        return None
+    return base_model, provider_base_model_key(base_model, params.get("model"), params.get("custom_llm_provider"))
+
+
+def _provider_base_model_keys(deployments: Sequence[Mapping[str, object]]) -> Mapping[str, str]:
+    """Each ``model_info.base_model`` that every deployment configuring it prices under one provider row,
+    by that row's cost-map key."""
+    agreed: Final[dict[str, str | None]] = {}  # mutable-ok: built here
+    for base_model, key in filter(None, map(_provider_base_model_key, deployments)):
+        agreed[base_model] = key if agreed.get(base_model, key) == key else None
+    return {base_model: key for base_model, key in agreed.items() if key is not None}
 
 
 def _without_unreadable_mode(entry: object) -> object:
@@ -486,7 +503,10 @@ class HostModelInfo:
             model_id: Final = model_info_dict.get("id", None)
             model_info = (  # rebind-ok: one branch binds it
                 self._core_get_deployment_model_info(
-                    model_id=model_id, model_name=litellm_params.model, ignore_unreadable_mode=True
+                    model_id=model_id,
+                    model_name=litellm_params.model,
+                    custom_llm_provider=litellm_params.custom_llm_provider,
+                    ignore_unreadable_mode=True,
                 )
                 if model_id is not None
                 else None
@@ -639,7 +659,12 @@ class HostModelInfo:
         return merged  # pyright: ignore[reportReturnType]  # the merged map, as the core builds it
 
     def _core_get_deployment_model_info(
-        self, model_id: str, model_name: str, *, ignore_unreadable_mode: bool = False
+        self,
+        model_id: str,
+        model_name: str,
+        *,
+        custom_llm_provider: str | None = None,
+        ignore_unreadable_mode: bool = False,
     ) -> ModelInfo | None:
         """
         For a given model id, return the model info
@@ -653,7 +678,11 @@ class HostModelInfo:
         wire: Final = _Wire()
         call: Final = self._core_handle().deployment_model_info(model_id, wire.to_wire(model_name))
         answer: Final = partial(
-            self._answer_model_info_lookup, wire=wire, model=model_name, ignore_unreadable_mode=ignore_unreadable_mode
+            self._answer_model_info_lookup,
+            wire=wire,
+            model=model_name,
+            base_model_key=partial(provider_base_model_key, model=model_name, custom_llm_provider=custom_llm_provider),
+            ignore_unreadable_mode=ignore_unreadable_mode,
         )
         done: Final = _drive_model_info(call, answer)
         return wire.from_wire(done["info"])  # pyright: ignore[reportReturnType]  # the merged map, as the core builds it
@@ -676,12 +705,17 @@ class HostModelInfo:
         wire: "_Wire",
         model: str | None = None,
         *,
+        base_model_key: Callable[[object], str | None] | None = None,
         ignore_unreadable_mode: bool = False,
     ) -> object:
         """One cost-map lookup of a model-info merge, answered from this process."""
         match step["lookup"]:
             case "model_info":
-                return self._model_info_row(wire.from_wire(step["model"]), wire, step)
+                looked_up: Final = wire.from_wire(step["model"])
+                provider_key: Final = (
+                    base_model_key(looked_up) if base_model_key is not None and looked_up != model else None
+                )
+                return self._model_info_row(provider_key or looked_up, wire, step)
             case "cost_entry":
                 key: Final = str(step["key"])
                 model_cost: Final = litellm.model_cost if step["process"] else self._host.dynamic().model_cost
@@ -779,8 +813,14 @@ class HostModelInfo:
         call: Final = self._core_handle().model_listing_info([wire.to_wire(deployment) for deployment in deployments])
         done: Final = _drive_model_info(call, partial(self._answer_model_info_lookup, wire=wire))
         listing: Final = as_str_mapping(done["value"]) or {}
+        provider_keys: Final = _provider_base_model_keys(deployments)
         return DeploymentModelListingInfo(
-            cost_map_keys=tuple(cast(list[str], listing["cost_map_keys"])),  # cast-ok: router-core's key list
+            cost_map_keys=tuple(
+                dict.fromkeys(
+                    provider_keys.get(key, key)
+                    for key in cast(list[str], listing["cost_map_keys"])  # cast-ok: router-core's key list
+                )
+            ),
             max_input_tokens=cast("int | None", listing["max_input_tokens"]),  # cast-ok: router-core's limit
             max_output_tokens=cast("int | None", listing["max_output_tokens"]),  # cast-ok: router-core's limit
         )

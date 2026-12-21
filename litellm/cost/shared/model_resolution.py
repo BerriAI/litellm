@@ -14,7 +14,10 @@ from litellm.cost.shared.model_info import model_info_for_cost as cost_map_model
 from litellm.cost.shared.response_usage import get_response_model as _get_response_model
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
-from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.get_llm_provider_logic import (
+    declared_provider,
+    resolve_model_and_provider_for_metadata,
+)
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.types.utils import LlmProvidersSet, ModelInfo, ModelInfoBase, is_server_derived_pricing_key
 from litellm.utils import (
@@ -207,6 +210,19 @@ def base_model_pricing_provider(base_model: str, custom_llm_provider: str | None
     if own_model_info is None or not _declares_rates(own_model_info):
         return None
     return own_model_info["litellm_provider"]
+
+
+def provider_base_model_key(base_model: object, model: object, custom_llm_provider: object) -> str | None:
+    """The cost map key of the deployment provider's own row for an explicit base_model when that row
+    declares rates, so model info reads the row that billing prices the deployment under"""
+    if not isinstance(base_model, str) or not base_model:
+        return None
+    provider: Final = declared_provider(
+        model if isinstance(model, str) else None,
+        custom_llm_provider if isinstance(custom_llm_provider, str) else None,
+    )
+    key: Final = f"{provider}/{base_model}"
+    return key if provider and cost_map_key_prices_anything(key) else None
 
 
 def subscription_api_rate_model(model: str | None, custom_llm_provider: object) -> str | None:
