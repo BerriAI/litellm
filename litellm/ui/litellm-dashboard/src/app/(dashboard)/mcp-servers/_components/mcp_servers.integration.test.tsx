@@ -276,24 +276,39 @@ describe("MCPServers URL state", () => {
     expect(screen.queryByRole("button", { name: /Back to All Servers/ })).not.toBeInTheDocument();
   });
 
-  it("reopens the saved limit before the server list finishes refreshing", async () => {
-    const server = { ...urlServers[0], alias: "alpha_alias", available_on_public_internet: true, allowed_tools: [] };
+  it.each([
+    { source: "legacy", timestamp: null, annotation: null, connected: true },
+    { source: "dated", timestamp: URL_BASE_SERVER.updated_at, annotation: undefined, connected: true },
+    { source: "revoked", timestamp: URL_BASE_SERVER.updated_at, annotation: false, connected: false },
+  ])("reopens a saved $source server while the list is refreshing", async ({ timestamp, annotation, connected }) => {
+    const server = {
+      ...urlServers[0],
+      alias: "alpha_alias",
+      available_on_public_internet: true,
+      allowed_tools: [],
+      is_byok: true,
+      has_user_credential: true,
+      updated_at: timestamp,
+    };
     const refresh = Promise.withResolvers<MCPServer[]>();
     vi.mocked(networking.fetchMCPServers).mockResolvedValueOnce([server]).mockReturnValue(refresh.promise);
-    vi.mocked(networking.updateMCPServer).mockResolvedValue({ ...server, rpm: 7 });
+    const updated = { ...server, rpm: 7, updated_at: "2026-01-02T00:00:00Z", has_user_credential: annotation };
+    vi.mocked(networking.updateMCPServer).mockResolvedValue(updated);
     const openSettings = async () => {
-      await screen.findByTestId("mcp-servers-grid");
       await userEvent.click(cardFor("Alpha"));
       await userEvent.click(await screen.findByRole("tab", { name: "Settings" }));
       return screen.findByRole("spinbutton", { name: "RPM limit (all callers)" });
     };
     renderPage("");
+    await screen.findByTestId("mcp-servers-grid");
     fireEvent.change(await openSettings(), { target: { value: "7" } });
     await userEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    const grid = await screen.findByTestId("mcp-servers-grid");
+    expect(within(grid).getByRole("button", { name: connected ? "Update" : "Connect" })).toBeVisible();
     const limit = await openSettings();
     expect(networking.updateMCPServer).toHaveBeenCalledWith(urlProps.accessToken, { server_id: "alpha", rpm: 7 });
     expect(limit).toHaveValue(7);
-    refresh.resolve([{ ...server, rpm: 7 }]);
+    refresh.resolve([{ ...updated, has_user_credential: connected }]);
   });
 
   it("leaves a bare URL untouched until the user opens a server", async () => {

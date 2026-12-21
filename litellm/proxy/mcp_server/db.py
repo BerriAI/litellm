@@ -1428,7 +1428,13 @@ async def _update_mcp_server_row(
             return None
         update_data: Final = _stamped_data(stored) if stored is not None else data_dict
         if stored is not None and snapshot_before:
-            snapshot_before(readable_mcp_server(stored))
+            try:
+                before: Final = readable_mcp_server(stored)
+            except ValueError:
+                verbose_proxy_logger.warning("Cannot snapshot MCP server %s for audit", server_id)
+                snapshot_before(None)
+            else:
+                snapshot_before(before)
         if stored is not None and protocol_write:
             _validate_mcp_protocol_write(stored, update_data)
         if expected_updated_at is not None:
