@@ -924,13 +924,28 @@ async def create_realtime_transcription_session(
         with _invalid_request_body_answers_400():
             req: Final = RealtimeTranscriptionSessionRequest.model_validate(body)
 
-        model: Final[str] = req.resolved_model() or "gpt-realtime-whisper"
-        await can_key_call_resolved_model(
-            model=model,
-            valid_token=user_api_key_dict,
-            llm_model_list=llm_model_list,
-            llm_router=llm_router,
-        )
+        requested_model: Final = req.resolved_model()
+        model: Final[str] = requested_model or _DEFAULT_TRANSCRIPTION_MODEL
+        try:
+            await can_key_call_resolved_model(
+                model=model,
+                valid_token=user_api_key_dict,
+                llm_model_list=llm_model_list,
+                llm_router=llm_router,
+            )
+        except ProxyException as default_model_denied:
+            if requested_model:
+                raise
+            raise ProxyException(
+                message=(
+                    "model is required. Set model, input_audio_transcription.model, or audio.input.transcription.model "
+                    "at the top level of the request body. No model was read from this request, and the caller does not "
+                    f"have access to the default '{_DEFAULT_TRANSCRIPTION_MODEL}'."
+                ),
+                type="invalid_request_error",
+                param="model",
+                code=400,
+            ) from default_model_denied
 
         transcription_session: Final = {k: v for k, v in body.items() if k != "model"}
         _set_transcription_model_on_session(session=transcription_session, model=model, create_if_missing=True)

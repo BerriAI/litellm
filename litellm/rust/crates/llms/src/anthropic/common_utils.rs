@@ -692,11 +692,16 @@ pub fn filter_billing_headers_from_system(
 pub fn strip_billing_metadata_from_system(
     system: Recognized<SystemPrompt>,
 ) -> Option<Recognized<SystemPrompt>> {
-    filter_billing_headers_from_system(system).filter(|kept| match kept {
-        Recognized::Known(SystemPrompt::Text(text)) => !text.is_empty(),
-        Recognized::Unrecognized(Value::Object(fields)) => !fields.is_empty(),
-        _ => true,
-    })
+    filter_billing_headers_from_system(system).and_then(non_empty_system)
+}
+
+/// The system prompt Python pops instead of sending: an empty string or an empty object.
+pub fn non_empty_system(system: Recognized<SystemPrompt>) -> Option<Recognized<SystemPrompt>> {
+    match &system {
+        Recognized::Known(SystemPrompt::Text(text)) if text.is_empty() => None,
+        Recognized::Unrecognized(Value::Object(fields)) if fields.is_empty() => None,
+        _ => Some(system),
+    }
 }
 
 /// Blocks carrying another provider's encrypted reasoning go, and a message left with no blocks
@@ -1470,11 +1475,9 @@ pub fn is_anthropic_thinking_binding_mismatch_error(error_text: &str) -> bool {
         .contains("bound to a different conversation")
 }
 
-pub fn anthropic_request_errors_on_thinking_binding_mismatch(request_body: &Value) -> bool {
-    request_body
-        .pointer("/thinking/block_binding/prefix_mismatch_behavior")
-        .and_then(Value::as_str)
-        == Some("error")
+pub fn is_anthropic_thinking_strip_error(error_text: &str) -> bool {
+    is_anthropic_invalid_thinking_block_error(error_text)
+        && !is_anthropic_thinking_binding_mismatch_error(error_text)
 }
 
 fn is_thinking_value_block(block: &Value) -> bool {
@@ -3704,22 +3707,6 @@ mod tests {
             .map(|(name, _, _)| name)
             .collect();
         assert_eq!(mismatched, Vec::<&String>::new());
-    }
-
-    #[rstest]
-    #[case::pinned(json!({"thinking": {"block_binding": {"prefix_mismatch_behavior": "error"}}}), true)]
-    #[case::other_behavior(json!({"thinking": {"block_binding": {"prefix_mismatch_behavior": "drop"}}}), false)]
-    #[case::string_binding(json!({"thinking": {"block_binding": "strict"}}), false)]
-    #[case::no_thinking(json!({"messages": []}), false)]
-    #[case::not_an_object(json!(["thinking"]), false)]
-    fn a_pinned_binding_is_the_caller_asking_for_the_error(
-        #[case] body: Value,
-        #[case] expected: bool,
-    ) {
-        assert_eq!(
-            anthropic_request_errors_on_thinking_binding_mismatch(&body),
-            expected
-        );
     }
 
     #[rstest]

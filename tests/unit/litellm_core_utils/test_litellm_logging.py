@@ -183,7 +183,8 @@ def test_per_call_free_prices_override_catalog_unless_pricing_failed(
                 **litellm.get_model_info(model=model, custom_llm_provider="openai"),
                 "input_cost_per_token": rate,
                 "output_cost_per_token": rate,
-            }
+            },
+            False,
         )
     else:
         obj.custom_cost_per_token = {"input_cost_per_token": rate, "output_cost_per_token": rate}
@@ -18608,7 +18609,7 @@ def test_standard_logging_payload_reports_the_per_call_prices_the_request_was_bi
     logging_obj.update_environment_variables(
         model="gpt-5.4-nano", user="", optional_params={}, litellm_params=rates, custom_llm_provider="openai"
     )
-    logging_obj.set_per_call_pricing(per_call_model_info("gpt-5.4-nano", "openai", rates, "chat"))
+    logging_obj.set_per_call_pricing(per_call_model_info("gpt-5.4-nano", "openai", rates, "chat"), False)
     response: Final = ModelResponse(
         model="gpt-5.4-nano",
         choices=[litellm.Choices(message=litellm.Message(role="assistant", content="hi"))],

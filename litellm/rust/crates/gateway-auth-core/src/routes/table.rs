@@ -78,3 +78,12 @@ pub(crate) static MANAGED_MODEL_PATHS: RouteSet = RouteSet::new(&[
 ]);
 /// MCP inference routes a managed agent may call; the OAuth token endpoints are not among them.
 pub(crate) const MANAGED_MCP_EXCLUDED: &[&str] = &["/token", "/introspect"];
+
+/// `RouteChecks.is_raw_provider_fine_tuning_job_route`: the routes that read one fine-tuning job.
+pub(crate) static FINE_TUNING_JOB_ROUTES: RouteSet = RouteSet::new(&[
+    "/fine_tuning/jobs/{fine_tuning_job_id}",
+    "/v1/fine_tuning/jobs/{fine_tuning_job_id}",
+]);
+
+/// `SpecialEnums.LITELM_MANAGED_FILE_ID_PREFIX`
+pub(crate) const MANAGED_ID_PREFIX: &str = "litellm_proxy";

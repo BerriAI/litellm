@@ -37,6 +37,7 @@ from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
 from litellm.litellm_core_utils.get_litellm_params import SUPPLEMENTAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider, inferred_provider
+from litellm.litellm_core_utils.per_call_pricing import model_info_with_request_prices
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
 from litellm.litellm_core_utils.request_timeout_resolver import get_service_tier_timeout
 from litellm.litellm_core_utils.routing_common_utils import (
@@ -811,6 +812,7 @@ def update_kwargs_with_deployment(
     model_info = model_info_with_tpm_counts_cached_tokens(  # rebind-ok: rebound as the Python router rebinds it
         deployment_params, model_info
     )
+    call_model_info: Final = model_info_with_request_prices(model_info, kwargs)
 
     metadata_variable_name: Final = get_router_metadata_variable_name(function_name=function_name)
     routing: Final = deployment.get(KUBERNETES_POD_ROUTING_KEY)
@@ -902,7 +904,7 @@ def update_kwargs_with_deployment(
         )
 
     kwargs["model_info"] = (  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
-        model_info
+        call_model_info
     )
     _set_timeouts(shaping, deployment_params, kwargs, function_name, splits_stream_timeout)
     ttft_timeout: Final = stream_ttft_timeout(kwargs, deployment_params)

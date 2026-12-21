@@ -588,6 +588,7 @@ class ModelInfo(ModelInfoBase, CostMapCapabilityInfo, total=False):
     """
 
     supported_openai_params: Required[list[str] | None]
+    batch_pricing_from_base_model: ReadOnly[bool]
 
 
 class GenericStreamingChunk(TypedDict, total=False):
@@ -4844,6 +4845,7 @@ class LlmProviders(str, Enum):
     STRANDS_DECIDER = "strands_decider"
     LAYA = "laya"
     BESPOKE = "bespoke"
+    BIVIA = "bivia"
     EMPIRIOLABS = "empiriolabs"
     EU_JEV = "eu_jev"
     MISTRAL = "mistral"
