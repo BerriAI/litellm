@@ -24,7 +24,7 @@ export function proposalDraft(agent?: ManagedAgent, earlier?: ChangeDetail) {
     description: text(card.description ?? agent?.agent_card_params.description),
     // Members see the proxy URL, not the upstream. Send a URL only when explicitly entered.
     url: text(card.url),
-    streaming: String(record(card.capabilities).streaming === true),
+    streaming: String(!agent && record(card.capabilities).streaming === true),
     skills: pretty(card.skills ?? agent?.agent_card_params.skills),
     model: text(model === undefined ? agent?.litellm_params?.model : model),
     cost: cost == null ? "" : pretty(cost),
@@ -54,6 +54,7 @@ function parse<T>(input: string, schema: z.ZodType<T>) {
 }
 
 function cardChanges(draft: Draft, original: Draft, creating: boolean, suggested: unknown): Section {
+  if (!creating && draft.streaming === "true") return { invalid: "streaming" };
   const card = record(suggested);
   const skillsChanged = draft.skills.trim() !== "" && draft.skills !== original.skills;
   const skills = skillsChanged ? parse(draft.skills, z.array(object)) : undefined;
