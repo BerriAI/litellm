@@ -181,6 +181,26 @@ async def test_malformed_multipart_upload_is_a_400_on_the_file_param(form: dict[
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "form_pages, pages",
+    [("-2", "-2"), ("3", "3"), ("27-", "27-"), ("[0, 2]", [0, 2]), ('"1-3"', "1-3")],
+    ids=["open-start-range", "bare-page", "open-end-range", "index-list", "quoted-range"],
+)
+async def test_multipart_pages_keeps_a_bare_number_as_page_range_text(form_pages: str, pages: object) -> None:
+    form: Final = {
+        "model": "azure-doc-intelligence",
+        "file": UploadFile(file=io.BytesIO(b"%PDF-1.7"), filename="scan.pdf"),
+        "pages": form_pages,
+        "image_limit": "5",
+    }
+
+    data: Final = await _parse_ocr_request(_multipart_request(form))
+
+    assert data["pages"] == pages
+    assert data["image_limit"] == 5
+
+
+@pytest.mark.asyncio
 async def test_unparseable_multipart_form_is_a_400() -> None:
     request: Final = _multipart_request({})
     request.form = AsyncMock(side_effect=ValueError("missing boundary"))

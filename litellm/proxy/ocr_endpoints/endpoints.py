@@ -1,12 +1,12 @@
 #### OCR Endpoints #####
 
 import io
-import json
 from collections.abc import Mapping
 from typing import Final, cast
 
 import meteorjson
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, UploadFile
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.llms.base_llm.ocr.transformation import (
@@ -23,6 +23,7 @@ from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 
 router: Final = APIRouter()
 _MAX_FILE_BYTES: Final = 50 * 1024 * 1024
+_JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 
 
 class _NamedUpload(io.BytesIO):
@@ -96,6 +97,16 @@ def _native_response(response: object, fastapi_response: Response) -> Response |
     )
 
 
+def _decode_form_field(field_name: str, field_value: str) -> JsonValue:
+    try:
+        decoded: Final = _JSON.validate_json(field_value)
+    except ValidationError:
+        return field_value
+    if field_name == "pages" and isinstance(decoded, int | float):
+        return field_value
+    return decoded
+
+
 async def _parse_multipart_form(request: Request) -> dict[str, object]:
     """
     Extract OCR data from a multipart form request.
@@ -143,14 +154,7 @@ async def _parse_multipart_form(request: Request) -> dict[str, object]:
     for field_name, field_value in form.items():
         if field_name in ("file", "document"):
             continue
-        # Try to parse JSON values (e.g. pages=[0,1,2])
-        if isinstance(field_value, str):
-            try:
-                data[field_name] = json.loads(field_value)
-            except (json.JSONDecodeError, ValueError):
-                data[field_name] = field_value
-        else:
-            data[field_name] = field_value
+        data[field_name] = _decode_form_field(field_name, field_value) if isinstance(field_value, str) else field_value
 
     verbose_proxy_logger.debug(
         "OCR multipart form request parsed - model: %s, document_type: %s, filename: %s",

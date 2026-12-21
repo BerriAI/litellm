@@ -1,3 +1,4 @@
+import re
 from io import BytesIO
 from typing import Final
 
@@ -5,6 +6,7 @@ import pytest
 from pydantic import JsonValue
 
 import litellm
+from litellm.constants import DROP_UNSUPPORTED_PARAMS_HINT
 from litellm.types.utils import admin_api_key_secret_reference
 from tests.test_litellm_rust.ocr.data import (
     OCR_DOCUMENT,
@@ -179,6 +181,24 @@ def test_azure_document_intelligence_drop_params_drops_an_invalid_option(
     assert response.pages[0].markdown == "hello"
     assert f"{option}=" not in server.requests[0].path
     assert "drop_params" not in server.requests[0].path
+
+
+@pytest.mark.parametrize(
+    "option,value",
+    [("outputContentFormat", "html"), ("pages", [-1]), ("features", [1])],
+    ids=["output_content_format", "negative_page", "numeric_feature"],
+)
+def test_azure_document_intelligence_invalid_option_without_drop_params_is_a_400_naming_both_drop_settings(
+    server: RecordingServer,
+    monkeypatch: pytest.MonkeyPatch,
+    option: str,
+    value: JsonValue,
+) -> None:
+    server.expected_requests = 0
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.BadRequestError, match=re.escape(DROP_UNSUPPORTED_PARAMS_HINT)):
+        call_ocr(server, model="azure_ai/doc-intelligence/prebuilt-layout", **{option: value})
 
 
 @pytest.mark.asyncio

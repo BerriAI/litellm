@@ -14,6 +14,9 @@ pub struct UpstreamResponse<'a> {
     pub headers: &'a HeaderMap,
 }
 
+const DROP_PARAMS_HINT: &str = "To drop unsupported params, set `litellm.drop_params = True`, \
+     or `drop_params: true` under `litellm_settings` in the proxy config.";
+
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
     #[error("upstream OCR error ({status}): {body}")]
@@ -63,19 +66,13 @@ pub enum Error {
     InvalidDataUri,
     #[error("inline OCR document exceeds the size limit")]
     InlineDocumentTooLarge,
-    #[error(
-        "invalid OCR pages: {0}. To drop unsupported params, set `litellm.drop_params = True`."
-    )]
+    #[error("invalid OCR pages: {0}. {hint}", hint = DROP_PARAMS_HINT)]
     Pages(PagesFault),
-    #[error("invalid OCR features. To drop unsupported params, set `litellm.drop_params = True`.")]
+    #[error("invalid OCR features. {hint}", hint = DROP_PARAMS_HINT)]
     Features,
-    #[error(
-        "invalid OCR outputContentFormat, expected text or markdown. To drop unsupported params, set `litellm.drop_params = True`."
-    )]
+    #[error("invalid OCR outputContentFormat, expected text or markdown. {hint}", hint = DROP_PARAMS_HINT)]
     OutputContentFormat,
-    #[error(
-        "unsupported OCR param {param}: {reason}. To drop unsupported params, set `litellm.drop_params = True`."
-    )]
+    #[error("unsupported OCR param {param}: {reason}. {hint}", hint = DROP_PARAMS_HINT)]
     UnsupportedParam { param: String, reason: &'static str },
     #[error("OCR model cannot be a dot segment")]
     DotModel,
