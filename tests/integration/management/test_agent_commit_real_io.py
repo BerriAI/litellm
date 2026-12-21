@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import TYPE_CHECKING, Final
 
 import psycopg
@@ -11,12 +11,16 @@ from fastapi import HTTPException
 from litellm.proxy.agent_endpoints.agent_commit import is_outage, transaction
 from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
 from litellm.proxy.agent_endpoints.change_refusal import Refused
-from litellm.types.agents import AgentConfig, AgentResponse
+from litellm.types.agents import AgentConfig, AgentResponse, PatchAgentRequest
 from tests.integration._support.agent_database import migrated_database
+from tests.integration._support.client import eventually
 from tests.integration._support.prisma_clients import connected_proxy_prisma
 
 if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaTransaction
+    from litellm.proxy.utils import PrismaClient
+
+_BLOCKED_BY: Final = "SELECT 1 FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))"
 
 
 @pytest.fixture(scope="module")
@@ -74,6 +78,125 @@ async def test_a_save_that_fails_its_check_of_the_current_agent_writes_nothing(a
     with psycopg.connect(agent_database) as observer:
         live: Final = 'SELECT agent_name, rpm_limit FROM "LiteLLM_AgentsTable" WHERE agent_id=%s'
         assert observer.execute(live, (saved.agent_id,)).fetchall() == [("checked", 1)]
+
+
+Save = Callable[[AgentRegistry, "PrismaClient", str], Awaitable[AgentResponse | Mapping[str, object]]]
+_SAVES: Final[Mapping[str, Save]] = {
+    "admin_edit": lambda registry, client, agent: registry.update_agent_in_db(
+        agent, {"agent_name": f"put-{agent}", "agent_card_params": {}}, client, "bob"
+    ),
+    "delete": lambda registry, client, agent: registry.delete_agent_from_db(agent, client, "bob"),
+}
+
+
+async def _race(
+    database: str, registry: AgentRegistry, client: PrismaClient, agent: str, save: Save, first: str
+) -> None:
+    """Start ``save`` and let ``first`` commit after it has read the agent but before it can write."""
+    with psycopg.connect(database) as winner, psycopg.connect(database, autocommit=True) as observer:
+        winner.execute('SELECT 1 FROM "LiteLLM_AgentsTable" WHERE agent_id=%s FOR UPDATE', (agent,))
+        pending: Final = asyncio.create_task(asyncio.wait_for(save(registry, client, agent), timeout=20))
+        held_by: Final = (winner.info.backend_pid,)
+        await asyncio.to_thread(
+            eventually,
+            lambda: observer.execute(_BLOCKED_BY, held_by).fetchall(),
+            lambda rows: len(rows) == 1,
+            seconds=2.5,
+        )
+        winner.execute(first, (agent,))
+        winner.commit()
+        await pending
+
+
+@pytest.mark.parametrize("kind", tuple(_SAVES))
+@pytest.mark.asyncio
+async def test_an_admin_save_that_loses_one_race_still_succeeds(
+    agent_database: str, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
+    registry: Final = AgentRegistry()
+    async with connected_proxy_prisma(agent_database) as client:
+        saved: Final = await registry.add_agent_to_db({"agent_name": f"raced-{kind}"}, client, "alice")
+        bump: Final = 'UPDATE "LiteLLM_AgentsTable" SET version = version + 1 WHERE agent_id=%s'
+        await _race(agent_database, registry, client, saved.agent_id, _SAVES[kind], bump)
+    with psycopg.connect(agent_database) as observer:
+        live: Final = 'SELECT version FROM "LiteLLM_AgentsTable" WHERE agent_id=%s'
+        assert observer.execute(live, (saved.agent_id,)).fetchall() == ([] if kind == "delete" else [(3,)])
+
+
+@pytest.mark.asyncio
+async def test_admins_who_lose_the_same_race_keep_every_independent_edit(agent_database: str) -> None:
+    registry: Final = AgentRegistry()
+    edits: Final[tuple[PatchAgentRequest, ...]] = (
+        {"rpm_limit": 11},
+        {"tpm_limit": 22},
+        {"session_rpm_limit": 33},
+        {"session_tpm_limit": 44},
+    )
+    async with connected_proxy_prisma(agent_database) as client:
+        saved: Final = await registry.add_agent_to_db({"agent_name": "simultaneous-edits"}, client, "alice")
+        agent: Final = (saved.agent_id,)
+        with psycopg.connect(agent_database) as winner, psycopg.connect(agent_database, autocommit=True) as observer:
+            winner.execute('UPDATE "LiteLLM_AgentsTable" SET version = version + 1 WHERE agent_id=%s', agent)
+            pending: Final = asyncio.gather(
+                *(registry.patch_agent_in_db(saved.agent_id, edit, client, "bob") for edit in edits),
+                return_exceptions=True,
+            )
+            waiting: Final = (
+                "SELECT pid FROM pg_stat_activity WHERE datname = current_database() "
+                "AND wait_event_type = 'Lock' AND query LIKE 'UPDATE \"LiteLLM_AgentsTable\"%'"
+            )
+            try:
+                await asyncio.to_thread(
+                    eventually, lambda: observer.execute(waiting).fetchall(), lambda rows: len(rows) == len(edits), 2.5
+                )
+            finally:
+                winner.commit()
+                results = await pending
+            assert all(isinstance(result, AgentResponse) for result in results), results
+            live: Final = (
+                "SELECT version, rpm_limit, tpm_limit, session_rpm_limit, session_tpm_limit "
+                'FROM "LiteLLM_AgentsTable" WHERE agent_id=%s'
+            )
+            assert observer.execute(live, agent).fetchall() == [(2 + len(edits), 11, 22, 33, 44)]
+
+
+@pytest.mark.parametrize("kind", tuple(_SAVES))
+@pytest.mark.asyncio
+async def test_a_save_that_loses_to_a_deletion_finds_no_agent(
+    agent_database: str, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
+    registry: Final = AgentRegistry()
+    async with connected_proxy_prisma(agent_database) as client:
+        saved: Final = await registry.add_agent_to_db({"agent_name": f"deleted-under-{kind}"}, client, "alice")
+        with pytest.raises(HTTPException) as failure:
+            await _race(
+                agent_database,
+                registry,
+                client,
+                saved.agent_id,
+                _SAVES[kind],
+                'DELETE FROM "LiteLLM_AgentsTable" WHERE agent_id=%s',
+            )
+    assert failure.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_a_value_the_column_cannot_hold_is_not_reported_as_an_outage(
+    agent_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from prisma.errors import DataError
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
+    registry: Final = AgentRegistry()
+    async with connected_proxy_prisma(agent_database) as client:
+        saved: Final = await registry.add_agent_to_db({"agent_name": "limits"}, client, "alice")
+        with pytest.raises(DataError, match="3000000000"):
+            await registry.patch_agent_in_db(saved.agent_id, {"tpm_limit": 3_000_000_000}, client, "alice")
+    with psycopg.connect(agent_database) as observer:
+        live: Final = 'SELECT version, tpm_limit FROM "LiteLLM_AgentsTable" WHERE agent_id=%s'
+        assert observer.execute(live, (saved.agent_id,)).fetchall() == [(1, None)]
 
 
 @pytest.mark.asyncio

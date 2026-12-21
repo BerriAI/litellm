@@ -1388,7 +1388,7 @@ async def test_late_publication_cannot_resurrect_a_deleted_agent_or_replace_its_
     primary: Final = MagicMock(litellm_agentstable=MagicMock(find_unique=AsyncMock(return_value=None)))
     client: Final = MagicMock(writer_db=primary)
     old: Final = AgentResponse(agent_id="retired", agent_name="shared", agent_card_params={})
-    late: Final = Saved(old.agent_id, old)
+    late: Final = Saved(old.agent_id, 4, old)
     registry.register_agent_from_db(old.model_dump())
     await late.publish(client, registry)
     assert registry.get_agent_list() == ()
@@ -1413,7 +1413,7 @@ async def test_delayed_publication_and_periodic_reload_use_the_latest_primary_ve
     replica: Final = MagicMock(litellm_agentstable=MagicMock(find_many=AsyncMock(return_value=[stale])))
     client: Final = MagicMock(db=RoutingPrismaWrapper(primary, replica), writer_db=primary)
     registry.register_agent_from_db(old.model_dump())
-    await Saved(old.agent_id, old).publish(client, registry)
+    await Saved(old.agent_id, 4, old).publish(client, registry)
     assert [(a.agent_name, a.rpm_limit) for a in registry.get_agent_list()] == [("after", 50)]
     registry.load_agents_from_db_and_config(db_agents=await registry.get_all_agents_from_db(client))
     assert [(a.agent_name, a.rpm_limit) for a in registry.get_agent_list()] == [("after", 50)]
@@ -1937,7 +1937,7 @@ async def test_caller_can_defer_team_cache_eviction_until_its_transaction_commit
         assert cache.get_cache(team) == "cached changed team"
 
     client.db.litellm_agentstable.find_unique = AsyncMock(return_value=None)
-    await Saved(saved.agent_id, saved, bindings).publish(client, registry, team_cache_keys=(team.key,))
+    await Saved(saved.agent_id, 1, saved, bindings).publish(client, registry, team_cache_keys=(team.key,))
 
     assert cache.get_cache(team) is None
     assert cache.get_cache(other_team) == "cached unchanged team"
@@ -1971,7 +1971,7 @@ async def test_a_failed_cache_step_stops_no_other_step_and_fails_no_save(
         monkeypatch.setattr(agent_commit, name, step(name))
     registry: Final = MagicMock(apply_committed_agent=step("refresh"))
     agent: Final = AgentResponse(agent_id="agent-123", agent_name="agent", agent_card_params={})
-    saved: Final = Saved("agent-123", agent, (("microsoft_entra", "tenant", "client"),), ("staff",))
+    saved: Final = Saved("agent-123", 2, agent, (("microsoft_entra", "tenant", "client"),), ("staff",))
     await saved.publish(MagicMock(), registry, team_cache_keys=("team_id:changed",))
     assert ran == [*steps, "refresh"]
 

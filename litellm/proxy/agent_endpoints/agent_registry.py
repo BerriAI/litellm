@@ -16,7 +16,8 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
-from litellm.proxy.agent_endpoints.agent_commit import BindingKeys, Saved
+from litellm.proxy.agent_endpoints.agent_commit import BindingKeys, Create, Delete, Patch, Replace, commit
+from litellm.proxy.agent_endpoints.change_refusal import Refused
 from litellm.proxy.agent_endpoints.kill_switch import restore_kill_switch
 from litellm.proxy.agent_endpoints.managed_identity import (
     IdentityHistoryEntry,
@@ -24,7 +25,6 @@ from litellm.proxy.agent_endpoints.managed_identity import (
     raise_identity_failure,
 )
 from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
-from litellm.proxy.management_helpers.access_group_member_sync import drop_agent_from_access_groups
 from litellm.proxy.management_helpers.object_permission_utils import (
     prepare_object_permission_upsert,
 )
@@ -738,12 +738,15 @@ class AgentRegistry:
         created_by: str,
         agent_id: str | None = None,
     ) -> AgentResponse:
-        async with prisma_client.db.tx() as tx:
-            written, bindings = await self.add_agent_in_transaction(
-                agent, tx, created_by, agent_id or str(uuid.uuid4())
-            )
-        await Saved(written.agent_id, written, bindings).publish(prisma_client, self)
-        return written
+        return await self._saved_row(prisma_client, Create(agent_id or str(uuid.uuid4()), agent), created_by)
+
+    async def _saved_row(
+        self, prisma_client: PrismaClient, change: Create | Replace | Patch, actor: str
+    ) -> AgentResponse:
+        outcome: Final = await commit(prisma_client, self, change, actor)
+        if isinstance(outcome, Refused):
+            raise HTTPException(outcome.status, detail=outcome.detail)
+        return AgentResponse.model_validate(outcome.row)
 
     async def add_agent_in_transaction(
         self,
@@ -826,15 +829,13 @@ class AgentRegistry:
             written: Final = AgentResponse.model_validate(created_agent.model_dump())
             return written, _binding_keys(written.identity)
 
-    async def delete_agent_from_db(self, agent_id: str, prisma_client: PrismaClient) -> Mapping[str, object]:
-        async with prisma_client.db.tx() as tx:
-            groups: Final = await drop_agent_from_access_groups(
-                tx,  # pyright: ignore[reportArgumentType]  # untyped Prisma client behind the pin
-                agent_id,
-            )
-            deleted, bindings = await self.delete_agent_in_transaction(agent_id, tx)
-        await Saved(agent_id, deleted, bindings, groups).publish(prisma_client, self)
-        return deleted
+    async def delete_agent_from_db(
+        self, agent_id: str, prisma_client: PrismaClient, deleted_by: str = "unknown"
+    ) -> Mapping[str, object]:
+        outcome: Final = await commit(prisma_client, self, Delete(agent_id), deleted_by)
+        if isinstance(outcome, Refused):
+            raise HTTPException(outcome.status, detail=outcome.detail)
+        return dict(outcome.row)
 
     async def delete_agent_in_transaction(
         self, agent_id: str, tx: "PrismaTransaction"
@@ -880,12 +881,7 @@ class AgentRegistry:
         Returns:
             The patched agent
         """
-        async with prisma_client.db.tx() as tx:
-            written, bindings = await self.patch_agent_in_transaction(
-                agent_id, agent, tx, updated_by, validate=validate
-            )
-        await Saved(agent_id, written, bindings).publish(prisma_client, self)
-        return written
+        return await self._saved_row(prisma_client, Patch(agent_id, agent, validate), updated_by)
 
     async def patch_agent_in_transaction(
         self,
@@ -967,12 +963,7 @@ class AgentRegistry:
         updated_by: str,
         validate: Callable[[AgentResponse], None] | None = None,
     ) -> AgentResponse:
-        async with prisma_client.db.tx() as tx:
-            written, bindings = await self.update_agent_in_transaction(
-                agent_id, agent, tx, updated_by, validate=validate
-            )
-        await Saved(agent_id, written, bindings).publish(prisma_client, self)
-        return written
+        return await self._saved_row(prisma_client, Replace(agent_id, agent, validate), updated_by)
 
     async def update_agent_in_transaction(
         self,
