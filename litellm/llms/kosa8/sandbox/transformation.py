@@ -84,8 +84,10 @@ class Kosa8SandboxConfig(BaseSandboxConfig):
                 "persistent": True,
                 **egress,
             },
+            stream=True,
         )
-        sandbox: Final = _JSON_OBJECT.validate_python(_JSON_OBJECT.validate_python(response.json())["sandbox"])
+        created: Final = _JSON_OBJECT.validate_python(json.loads(await self._read_capped_body(response)))
+        sandbox: Final = _JSON_OBJECT.validate_python(created["sandbox"])
 
         handle: Final = ContainerHandle.model_validate({"id": sandbox["id"], "provider": "kosa8"})
         handle.hidden_params = {"api_key": key, "api_base": base}
