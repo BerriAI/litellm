@@ -39,7 +39,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup, get_standard_logging_object_payload
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, safe_json_structure
 from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
-from litellm.proxy._types import SpendLogsMetadata, SpendLogsMetadataFields, SpendLogsPayload, UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, SpendLogsMetadata, SpendLogsMetadataFields, SpendLogsPayload, UserAPIKeyAuth
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_litellm_data_to_request
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_passthrough_router_request_metadata
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
@@ -3414,6 +3414,34 @@ def test_spend_logs_redacts_request_and_response_when_turn_off_message_logging_e
     parsed_response = json.loads(response_result)
     assert parsed_response["choices"][0]["message"]["content"] == "redacted-by-litellm"
     assert parsed_response["choices"][0]["message"]["role"] == "assistant"
+
+
+@patch("litellm.proxy.spend_tracking.spend_tracking_utils.should_store_prompts_and_responses_in_spend_logs")
+def test_redacted_request_stores_the_same_user_role_as_the_unredacted_request(mock_should_store: MagicMock) -> None:
+    mock_should_store.return_value = True
+    litellm_params: Final = {
+        "proxy_server_request": {
+            "body": {
+                "messages": [{"role": "user", "content": "secret message"}],
+                "model": "gpt-4",
+                "metadata": {"user_api_key_auth": {"user_role": LitellmUserRoles.INTERNAL_USER}},
+            }
+        }
+    }
+
+    def stored_request(redact: bool) -> dict[str, object]:
+        kwargs: Final = {
+            "litellm_params": litellm_params,
+            "standard_callback_dynamic_params": {"turn_off_message_logging": redact},
+        }
+        return json.loads(
+            _get_proxy_server_request_for_spend_logs_payload(metadata={}, litellm_params=litellm_params, kwargs=kwargs)
+        )
+
+    redacted: Final = stored_request(redact=True)
+    assert redacted["messages"] == [{"role": "user", "content": "redacted-by-litellm"}], redacted
+    assert redacted["metadata"] == stored_request(redact=False)["metadata"], redacted
+    assert redacted["metadata"] == {"user_api_key_auth": {"user_role": "internal_user"}}, redacted
 
 
 @patch("litellm.secret_managers.main.get_secret_bool")
