@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQueryClient } from "@tanstack/react-query";
+import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import { mcpServersKeys } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
 import { ArrowLeft, Eye, EyeOff } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -84,7 +85,17 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
   const showStdioBanner = mcpServer.transport === TRANSPORT.STDIO && !stdioEnabled && !editFormShowsStdioBanner;
   const canRevokeUserCredentials = userRole !== null && isProxyAdminRole(userRole) && !isViewOnly;
 
+  const sameSession = captureProxySession();
   const handleSuccess = (updated: MCPServer) => {
+    if (sameSession() && updated.server_id === mcpServer.server_id) {
+      queryClient.setQueryData<MCPServer[]>(mcpServersKeys.list(), (servers) =>
+        servers?.map((server) =>
+          server.server_id === updated.server_id && Date.parse(updated.updated_at) >= Date.parse(server.updated_at)
+            ? updated
+            : server,
+        ),
+      );
+    }
     void queryClient.invalidateQueries({ queryKey: mcpServersKeys.all });
     void queryClient.invalidateQueries({ queryKey: ["mcpTools", updated.server_id] });
     setEditing(false);

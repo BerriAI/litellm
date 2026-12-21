@@ -51,35 +51,95 @@ def test_stream_response_when_stream_requested_sync():
 
 
 @pytest.mark.asyncio
-async def test_stream_response_when_stream_requested_async():
-    """
-    Test that when a stream response is returned and streaming was requested,
-    the async handler correctly transforms it to generate_content streaming format.
-    """
-    # Mock a stream response
-    mock_stream = MagicMock()
-    mock_stream.__aiter__ = AsyncMock(return_value=iter([]))  # Return an empty async iterator
+async def test_bridged_stream_generate_content_returns_litellm_headers_without_provider_headers(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+):
+    from fastapi import FastAPI
 
-    # Mock the GoogleGenAIAdapter's translate_completion_output_params_streaming method
-    with patch.object(
-        GoogleGenAIAdapter,
-        "translate_completion_output_params_streaming",
-        return_value=mock_stream,
-    ) as mock_translate:
-        with patch("litellm.acompletion", return_value=mock_stream):
-            # Call the handler with stream=True
-            result = await GenerateContentToCompletionHandler.async_generate_content_handler(
-                model="gemini-pro",
-                contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
-                litellm_params={},  # Empty dict for params
-                stream=True,
+    from litellm.proxy import proxy_server
+    from litellm.proxy.google_endpoints.endpoints import router
+
+    api_base: Final = "http://upstream.test/v1"
+    deployment: Final = {"model": "openai/gpt-5.4-mini", "api_base": api_base, "api_key": "local"}
+    llm_router: Final = litellm.Router(model_list=[{"model_name": "chat", "litellm_params": deployment}])
+    monkeypatch.setattr(proxy_server, "llm_router", llm_router)
+    app: Final = FastAPI()
+    app.include_router(router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
+        with respx.mock() as upstream:
+            upstream.post(f"{api_base}/chat/completions").respond(
+                text=_CHAT_SSE_WITH_USAGE, headers={"content-type": "text/event-stream", "x-request-id": "upstream"}
+            )
+            response: Final = await client.post(
+                "/v1beta/models/chat:streamGenerateContent?alt=sse",
+                json={"contents": [{"role": "user", "parts": [{"text": "12 * 12"}]}]},
             )
 
-            # Verify that translate_completion_output_params_streaming was called
-            mock_translate.assert_called_once_with(mock_stream)
-            # Verify the result is the transformed stream
-            assert result == mock_stream
+    assert response.status_code == 200, response.text
+    assert "144" in response.text and "STOP" in response.text
+    assert response.headers["x-litellm-model-api-base"] == api_base
+    assert "llm_provider-x-request-id" not in response.headers
 
+
+@pytest.mark.asyncio
+async def test_bridged_stream_generate_content_sends_no_cost_headers_before_the_stream_is_priced(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+):
+    from fastapi import FastAPI
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.google_endpoints.endpoints import router
+
+    api_base: Final = "http://upstream.test/v1"
+    deployment: Final = {"model": "openai/gpt-5.4-mini", "api_base": api_base, "api_key": "local"}
+    llm_router: Final = litellm.Router(model_list=[{"model_name": "chat", "litellm_params": deployment}])
+    monkeypatch.setattr(proxy_server, "llm_router", llm_router)
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": 0.001}})
+    app: Final = FastAPI()
+    app.include_router(router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
+        with respx.mock() as upstream:
+            upstream.post(f"{api_base}/chat/completions").respond(
+                text=_CHAT_SSE_WITH_USAGE, headers={"content-type": "text/event-stream"}
+            )
+            response: Final = await client.post(
+                "/v1beta/models/chat:streamGenerateContent?alt=sse",
+                json={"contents": [{"role": "user", "parts": [{"text": "12 * 12"}]}]},
+            )
+
+    assert response.status_code == 200, response.text
+    assert "144" in response.text and "STOP" in response.text
+    assert response.headers["x-litellm-model-api-base"] == api_base
+    assert [key for key in response.headers if key.startswith("x-litellm-response-cost")] == []
+    assert "x-litellm-callback-duration-ms" not in response.headers
+    assert float(response.headers["x-litellm-key-spend"]) == 0.0
+
+
+
+@pytest.mark.asyncio
+async def test_bridged_sdk_stream_supports_async_generator_protocol(_httpx_transport: None):
+    from collections.abc import AsyncGenerator
+
+    from litellm.google_genai import agenerate_content_stream
+
+    api_base: Final = "http://upstream.test/v1"
+    with respx.mock() as upstream:
+        upstream.post(f"{api_base}/chat/completions").respond(
+            text=_CHAT_SSE_WITH_USAGE, headers={"content-type": "text/event-stream"}
+        )
+        stream: Final = await agenerate_content_stream(
+            model="openai/gpt-5.4-mini",
+            api_base=api_base,
+            api_key="local",
+            contents=[{"role": "user", "parts": [{"text": "12 * 12"}]}],
+        )
+        assert isinstance(stream, AsyncGenerator)
+        first: Final = await stream.asend(None)
+        assert first.startswith(b"data: ")
+        with pytest.raises(RuntimeError, match="caller stopped"):
+            await stream.athrow(RuntimeError("caller stopped"))
+        with pytest.raises(StopAsyncIteration):
+            await stream.__anext__()
 
 def test_stream_transformation_error_sync():
     """
