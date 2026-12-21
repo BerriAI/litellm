@@ -2327,6 +2327,7 @@
       "loading": "Loading comments…",
       "error": "Couldn’t load comments. Try again.",
       "empty": "No open comments",
+      "saveError": "Couldn’t save changes. Try again.",
       "unavailable": "This thread is unavailable. Copy your reply or cancel.",
       "noResolved": "No resolved comments"
     },
