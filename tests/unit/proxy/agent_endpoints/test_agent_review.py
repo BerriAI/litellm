@@ -379,3 +379,30 @@ def test_an_author_sees_their_own_changes_but_not_what_the_agents_api_keeps_from
     own: Final = json.loads(canonical_json_bytes(displayed_to_author(live, moved)))
     assert own["agent_card_params"]["url"] == "https://new.example.com/a"
     assert (own["static_headers"], own["extra_headers"]) == ({"X-Mine": MARKER}, ["X-Mine-Too"])
+
+
+def test_restoring_an_agentcore_qualifier_uses_the_previous_endpoint_with_the_current_aws_identity() -> None:
+    from litellm.llms.bedrock.chat.agentcore.transformation import AmazonAgentCoreConfig
+
+    model: Final = "agentcore/arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/test"
+    target: Final = {"custom_llm_provider": "bedrock", "model": model}
+    live: Final = {**target, "qualifier": "green", "aws_role_name": "current", "aws_access_key_id": "live"}
+    prior: Final = {**target, "qualifier": "blue", "aws_role_name": "previous", "aws_access_key_id": "old"}
+    result: Final = restored(agent(litellm_params=live), agent(litellm_params=prior))
+    assert isinstance(result, AgentSnapshot)
+    assert result.litellm_params == {**live, "qualifier": "blue"}
+    endpoint: Final = AmazonAgentCoreConfig().get_complete_url(None, None, model, result.litellm_params, {})
+    assert endpoint.endswith("/invocations?qualifier=blue")
+
+
+@pytest.mark.parametrize("nested_now", [False, True])
+def test_restore_keeps_the_live_databricks_sign_in_when_oauth_changes_shape(nested_now: bool) -> None:
+    target: Final = {"custom_llm_provider": "databricks_agent", "api_base": "https://app.example.com"}
+    flat: Final = {"client_id": "flat", "client_secret": "current", "workspace_url": "https://dbc.example.com"}
+    now, then = (_OAUTH, flat) if nested_now else (flat, _OAUTH)
+    result: Final = restored(
+        agent(litellm_params={**target, **now, "timeout": 5}),
+        agent(litellm_params={**target, **then, "timeout": 15}),
+    )
+    assert isinstance(result, AgentSnapshot)
+    assert result.litellm_params == {**target, **now, "timeout": 15}

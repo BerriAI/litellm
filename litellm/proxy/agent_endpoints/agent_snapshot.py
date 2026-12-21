@@ -4,7 +4,7 @@ from dataclasses import dataclass, fields, replace
 from hashlib import sha256
 from json import dumps
 from math import isfinite
-from os import urandom
+from os import getenv, urandom
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -164,8 +164,13 @@ def same_configuration(left: AgentSnapshot, right: AgentSnapshot) -> bool:
     return canonical_json_bytes(left.normalized()) == canonical_json_bytes(right.normalized())
 
 
+def configured_history_key() -> str | None:
+    key: Final = getenv("LITELLM_SALT_KEY") if fips_mode_active() else _enc.get_salt_key()
+    return key if isinstance(key, str) and key.strip() else None
+
+
 def _usable_key(signing_key: str | None) -> str:
-    key: Final = _enc.get_salt_key() if signing_key is None else signing_key
+    key: Final = configured_history_key() if signing_key is None else signing_key
     if not isinstance(key, str) or not key.strip():
         raise HistoryKeyUnavailable("Encryption key is unavailable.")
     return key
