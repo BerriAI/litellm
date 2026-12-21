@@ -51,6 +51,12 @@ pub struct Failed {
 /// Where a cost map document comes from
 pub trait Source {
     fn fetch(&self) -> impl Future<Output = Result<Fetched, Failed>> + Send;
+
+    /// Fetches from a fallback location when the primary document failed validation.
+    /// Returns `None` when no fallback is configured.
+    fn fetch_fallback(&self) -> impl Future<Output = Option<Result<Fetched, Failed>>> + Send {
+        async { None }
+    }
 }
 
 /// A document behind an http(s), `s3://` or `gs://` URL, fetched with retries
@@ -147,6 +153,15 @@ impl Source for RemoteSource {
                 self.fetch_url(fallback_url).await.map_err(|_| primary_err)
             }
         }
+    }
+
+    async fn fetch_fallback(&self) -> Option<Result<Fetched, Failed>> {
+        let fallback_url = self.fallback_url.as_deref()?;
+        tracing::warn!(
+            "LiteLLM: primary model cost map failed validation; falling back to {}",
+            redact_url(fallback_url),
+        );
+        Some(self.fetch_url(fallback_url).await)
     }
 }
 

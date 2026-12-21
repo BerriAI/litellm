@@ -67,7 +67,20 @@ pub async fn refresh(source: &impl Source, limits: IntegrityLimits) -> Refreshed
     };
     match CostMap::read(&fetched.body, fetched.etag, limits) {
         Ok(cost_map) => Refreshed::Replaced(cost_map),
-        Err(error) => Refreshed::Rejected(error),
+        Err(primary_error) => {
+            let Some(fallback_result) = source.fetch_fallback().await else {
+                return Refreshed::Rejected(primary_error);
+            };
+            match fallback_result {
+                Ok(fallback_fetched) => {
+                    match CostMap::read(&fallback_fetched.body, fallback_fetched.etag, limits) {
+                        Ok(cost_map) => Refreshed::Replaced(cost_map),
+                        Err(_) => Refreshed::Rejected(primary_error),
+                    }
+                }
+                Err(_) => Refreshed::Rejected(primary_error),
+            }
+        }
     }
 }
 
@@ -234,5 +247,72 @@ mod tests {
             )
         );
         assert!(!kept.detail.is_empty());
+    }
+
+    struct ScriptedWithFallback {
+        primary: Result<Fetched, Failed>,
+        fallback: Result<Fetched, Failed>,
+    }
+
+    impl Source for ScriptedWithFallback {
+        async fn fetch(&self) -> Result<Fetched, Failed> {
+            self.primary.clone()
+        }
+
+        async fn fetch_fallback(&self) -> Option<Result<Fetched, Failed>> {
+            Some(self.fallback.clone())
+        }
+    }
+
+    #[rstest]
+    #[case::invalid_json(b"not-json".as_slice())]
+    #[case::failed_integrity(br#"{"only": {"litellm_provider": "openai"}}"#.as_slice())]
+    #[tokio::test]
+    async fn a_rejected_primary_document_falls_back_to_a_valid_fallback_document(
+        limits: IntegrityLimits,
+        #[case] bad_primary: &[u8],
+    ) {
+        let source = ScriptedWithFallback {
+            primary: Ok(Fetched {
+                body: bad_primary.to_vec(),
+                etag: Some("\"bad\"".into()),
+            }),
+            fallback: Ok(Fetched {
+                body: BUNDLED_REGISTRY.to_vec(),
+                etag: Some("\"good\"".into()),
+            }),
+        };
+        let Refreshed::Replaced(cost_map) = refresh(&source, limits).await else {
+            panic!("expected fallback document to replace the served catalog");
+        };
+        assert_eq!(cost_map.provenance().etag.as_deref(), Some("\"good\""));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_rejected_primary_returns_the_primary_error_when_fallback_also_fails(
+        limits: IntegrityLimits,
+    ) {
+        let source = ScriptedWithFallback {
+            primary: Ok(Fetched {
+                body: b"[1, 2]".to_vec(),
+                etag: None,
+            }),
+            fallback: Err(Failed {
+                reason: "HTTP 503 from fallback".to_owned(),
+                retryable: true,
+                retry_after: None,
+            }),
+        };
+        let kept = refresh(&source, limits)
+            .await
+            .or_kept(PRESIGNED)
+            .unwrap_err();
+        assert!(
+            kept.reason
+                .starts_with(&format!("invalid JSON from {SHOWN}")),
+            "{}",
+            kept.reason
+        );
     }
 }
