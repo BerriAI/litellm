@@ -32,7 +32,10 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
 )
 from litellm.proxy.mcp_server.oauth_utils import (
     build_upstream_oauth2_token_request,
+    post_mcp_oauth_endpoint,
     resolve_upstream_resource,
+    should_follow_mcp_oauth_redirects,
+    validate_mcp_oauth_endpoint,
 )
 from litellm.proxy.mcp_server.outbound_credentials.oauth_token_store import OAuthToken
 from litellm.proxy.mcp_server.outbound_credentials.token_cache_codec import OAuthTokenCacheCodec
@@ -155,8 +158,17 @@ class MCPOAuth2TokenCache(InMemoryCache):
             server.server_id,
         )
 
+        pinned_ips: Final = await validate_mcp_oauth_endpoint(token_url, server, "token")
+
         try:
-            response: Final = await client.post(token_url, data=data, headers=token_request.headers or None)
+            response: Final = await post_mcp_oauth_endpoint(
+                client,
+                token_url,
+                pinned_ips=pinned_ips,
+                data=data,
+                headers=token_request.headers or None,
+                follow_redirects=should_follow_mcp_oauth_redirects(),
+            )
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             raise ValueError(
@@ -308,7 +320,7 @@ class MCPPerUserTokenCache:
     async def delete(self, user_id: str, server_id: str) -> None:
         """Invalidate the cached token in Redis, here, and in every peer worker's in-memory layer."""
         try:
-            from litellm.proxy.common_utils.auth_cache_invalidation_pubsub import (  # noqa: PLC0415  # proxy import cycle
+            from litellm.proxy.common_utils.cache_invalidation_pubsub import (  # noqa: PLC0415  # proxy import cycle
                 evict_state_and_broadcast,
             )
             from litellm.proxy.proxy_server import mcp_state_cache  # noqa: PLC0415

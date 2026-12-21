@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/hashicorp/go-cty/cty"
@@ -396,6 +397,332 @@ func TestResourceLiteLLMModelReadDisplayName(t *testing.T) {
 	}
 }
 
+func TestResourceLiteLLMModelReadRoutingBaseModel(t *testing.T) {
+	cases := []struct {
+		name       string
+		params     map[string]string
+		pricing    string
+		wantModel  string
+		wantVendor string
+	}{
+		{
+			name:       "import without pricing metadata",
+			params:     map[string]string{"model": "azure_ai/gpt-6-astra", "custom_llm_provider": "azure_ai"},
+			wantModel:  "gpt-6-astra",
+			wantVendor: "azure_ai",
+		},
+		{
+			name:       "import with independent pricing metadata and nested model name",
+			params:     map[string]string{"model": "openrouter/anthropic/sonnet"},
+			pricing:    "anthropic/claude-sonnet",
+			wantModel:  "anthropic/sonnet",
+			wantVendor: "openrouter",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			info := map[string]string{"id": "model-123"}
+			if tc.pricing != "" {
+				info["base_model"] = tc.pricing
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/model/info" || r.URL.Query().Get("litellm_model_id") != "model-123" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+				}
+				err := json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]any{{"model_name": "imported-model", "litellm_params": tc.params, "model_info": info}},
+				})
+				if err != nil {
+					t.Errorf("write model response: %v", err)
+				}
+			}))
+			defer srv.Close()
+
+			d := schema.TestResourceDataRaw(t, resourceLiteLLMModel().Schema, nil)
+			d.SetId("model-123")
+			if err := resourceLiteLLMModelRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("read imported model: %v", err)
+			}
+			if got := d.Get("base_model"); got != tc.wantModel {
+				t.Errorf("base_model = %q, want %q", got, tc.wantModel)
+			}
+			if got := d.Get("custom_llm_provider"); got != tc.wantVendor {
+				t.Errorf("custom_llm_provider = %q, want %q", got, tc.wantVendor)
+			}
+		})
+	}
+}
+
+func TestResourceLiteLLMModelCreateRejectsEmptyRoutingSuffix(t *testing.T) {
+	for _, baseModel := range []string{"", " "} {
+		d := schema.TestResourceDataRaw(t, resourceLiteLLMModel().Schema, map[string]any{
+			"model_name": "invalid-model", "custom_llm_provider": "anthropic", "base_model": baseModel,
+		})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("unexpected request for base_model %q: %s %s", baseModel, r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		err := resourceLiteLLMModelCreate(d, NewClient(srv.URL, "test-key", true))
+		srv.Close()
+		if err == nil {
+			t.Errorf("expected an error for base_model %q", baseModel)
+		}
+	}
+}
+
+func TestResourceLiteLLMModelUpdateWritesRoutingOnlyWhenItChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		baseModel string
+		wantRoute string
+		wantPrice string
+	}{
+		{name: "rate limit change preserves external routing and pricing", baseModel: "claude-sonnet-4-5"},
+		{name: "deployment change writes the new routing and default pricing", baseModel: "new-deployment", wantRoute: "anthropic/new-deployment", wantPrice: "new-deployment"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var update struct {
+				Params map[string]json.RawMessage `json:"litellm_params"`
+				Info   map[string]json.RawMessage `json:"model_info"`
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/model/update":
+					if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
+						t.Errorf("decode model update: %v", err)
+					}
+				case r.Method == http.MethodGet && r.URL.Path == "/model/info":
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				_, _ = w.Write([]byte(modelInfoBody("")))
+			}))
+			defer srv.Close()
+
+			res := resourceLiteLLMModel()
+			config := map[string]any{
+				"model_name": "sonnet-4-5-anthropic", "custom_llm_provider": "anthropic", "base_model": tc.baseModel, "rpm": 7,
+			}
+			d := schema.TestResourceDataRaw(t, res.Schema, nil)
+			d.SetId("model-123")
+			client := NewClient(srv.URL, "test-key", true)
+			if err := resourceLiteLLMModelRead(d, client); err != nil {
+				t.Fatalf("read imported model: %v", err)
+			}
+			state := d.State()
+			diff, err := res.Diff(context.Background(), state, terraform.NewResourceConfigRaw(config), nil)
+			if err != nil {
+				t.Fatalf("plan model update: %v", err)
+			}
+			d, err = schema.InternalMap(res.Schema).Data(state, diff)
+			if err != nil {
+				t.Fatalf("prepare model update: %v", err)
+			}
+			if err := resourceLiteLLMModelUpdate(d, client); err != nil {
+				t.Fatalf("update model: %v", err)
+			}
+			if got := string(update.Params["rpm"]); got != "7" {
+				t.Errorf("litellm_params.rpm = %s, want 7", got)
+			}
+			for _, field := range []struct {
+				key  string
+				got  json.RawMessage
+				want string
+			}{
+				{"litellm_params.model", update.Params["model"], tc.wantRoute},
+				{"model_info.base_model", update.Info["base_model"], tc.wantPrice},
+			} {
+				if field.want == "" {
+					if field.got != nil {
+						t.Errorf("expected %s to be omitted, got %s", field.key, field.got)
+					}
+				} else if encoded, _ := json.Marshal(field.want); string(field.got) != string(encoded) {
+					t.Errorf("%s = %s, want %s", field.key, field.got, encoded)
+				}
+			}
+		})
+	}
+}
+
+func TestResourceLiteLLMModelUpdateSendsNullForRemovedParams(t *testing.T) {
+	var update struct {
+		Params map[string]json.RawMessage `json:"litellm_params"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/model/update" {
+			if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
+				t.Errorf("decode model update: %v", err)
+			}
+		}
+		_, _ = w.Write([]byte(modelInfoBody("")))
+	}))
+	defer srv.Close()
+
+	res := resourceLiteLLMModel()
+	base := map[string]any{"model_name": "sonnet-4-5-anthropic", "custom_llm_provider": "anthropic", "base_model": "claude-sonnet-4-5"}
+	applied := maps.Clone(base)
+	applied["thinking_enabled"] = true
+	applied["reasoning_effort"] = "high"
+	applied["additional_litellm_params"] = map[string]any{"guardrails": `["pii-mask"]`, "request_timeout": "600"}
+	planned := maps.Clone(base)
+	planned["additional_litellm_params"] = map[string]any{"request_timeout": "600"}
+
+	created, err := res.Diff(context.Background(), nil, terraform.NewResourceConfigRaw(applied), nil)
+	if err != nil {
+		t.Fatalf("plan model create: %v", err)
+	}
+	d, err := schema.InternalMap(res.Schema).Data(nil, created)
+	if err != nil {
+		t.Fatalf("prepare model create: %v", err)
+	}
+	d.SetId("model-123")
+	state := d.State()
+	diff, err := res.Diff(context.Background(), state, terraform.NewResourceConfigRaw(planned), nil)
+	if err != nil {
+		t.Fatalf("plan model update: %v", err)
+	}
+	d, err = schema.InternalMap(res.Schema).Data(state, diff)
+	if err != nil {
+		t.Fatalf("prepare model update: %v", err)
+	}
+	if err := resourceLiteLLMModelUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("update model: %v", err)
+	}
+
+	got := map[string]string{}
+	for _, key := range []string{"thinking", "reasoning_effort", "guardrails", "request_timeout"} {
+		got[key] = string(update.Params[key])
+	}
+	want := map[string]string{"thinking": "null", "reasoning_effort": "null", "guardrails": "null", "request_timeout": "600"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("litellm_params = %v, want %v", got, want)
+	}
+}
+
+func TestResourceLiteLLMModelRefreshAndUpdateWithRoutingOverride(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		override map[string]any
+		route    string
+	}{
+		{"keep the routing override", map[string]any{"model": "openai/deployment"}, "openai/deployment"},
+		{"remove the routing override", map[string]any{}, "openai/gpt-4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := map[string]any{"model": "openai/deployment", "custom_llm_provider": "openai", "rpm": 5}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/model/update":
+					var update ModelRequest
+					if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
+						t.Errorf("decode model update: %v", err)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if got := update.LiteLLMParams["model"]; got != tc.route {
+						t.Errorf("updated route = %q, want %q", got, tc.route)
+					}
+					maps.Copy(params, update.LiteLLMParams)
+				case r.Method == http.MethodGet && r.URL.Path == "/model/info":
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if err := json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]any{{"model_name": "example", "litellm_params": params, "model_info": map[string]string{"id": "model-123"}}},
+				}); err != nil {
+					t.Errorf("write model response: %v", err)
+				}
+			}))
+			defer srv.Close()
+
+			res := resourceLiteLLMModel()
+			config := map[string]any{
+				"model_name": "example", "custom_llm_provider": "openai", "base_model": "gpt-4", "rpm": 5,
+				"additional_litellm_params": map[string]any{"model": "openai/deployment"},
+			}
+			d := schema.TestResourceDataRaw(t, res.Schema, config)
+			d.SetId("model-123")
+			client := NewClient(srv.URL, "test-key", true)
+			if err := resourceLiteLLMModelRead(d, client); err != nil {
+				t.Fatalf("refresh model: %v", err)
+			}
+			state := d.State()
+			config["rpm"] = 7
+			config["additional_litellm_params"] = tc.override
+			diff, err := res.Diff(context.Background(), state, terraform.NewResourceConfigRaw(config), nil)
+			if err != nil {
+				t.Fatalf("plan model update: %v", err)
+			}
+			if change, ok := diff.Attributes["base_model"]; ok {
+				t.Errorf("unexpected base_model change: %+v", change)
+			}
+			d, err = schema.InternalMap(res.Schema).Data(state, diff)
+			if err != nil {
+				t.Fatalf("prepare model update: %v", err)
+			}
+			if err := resourceLiteLLMModelUpdate(d, client); err != nil {
+				t.Fatalf("update model: %v", err)
+			}
+			if got := d.Get("base_model"); got != "gpt-4" {
+				t.Errorf("base_model after update = %q, want gpt-4", got)
+			}
+		})
+	}
+}
+
+func TestResourceLiteLLMModelCreateOmitsEmptyTier(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/model/new" {
+			var payload struct {
+				ModelInfo map[string]json.RawMessage `json:"model_info"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode model request: %v", err)
+			}
+			if tier, exists := payload.ModelInfo["tier"]; exists {
+				t.Errorf("expected tier to be omitted, got %s", tier)
+			}
+		}
+		_, _ = w.Write([]byte(modelInfoBody("")))
+	}))
+	defer srv.Close()
+
+	d := schema.TestResourceDataRaw(t, resourceLiteLLMModel().Schema, map[string]any{
+		"model_name": "sonnet-4-5-anthropic", "custom_llm_provider": "anthropic", "base_model": "claude-sonnet-4-5", "tier": "",
+	})
+	if err := resourceLiteLLMModelCreate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("create without tier: %v", err)
+	}
+}
+
+func TestResourceLiteLLMModelPlanKeepsStoredModeWhenUnset(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(modelInfoDataEnvelope("")))
+	}))
+	defer srv.Close()
+
+	res := resourceLiteLLMModel()
+	config := map[string]any{
+		"model_name": "sonnet-4-5-anthropic", "custom_llm_provider": "anthropic", "base_model": "claude-sonnet-4-5",
+	}
+	d := schema.TestResourceDataRaw(t, res.Schema, config)
+	d.SetId("model-123")
+	if err := resourceLiteLLMModelRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("read model: %v", err)
+	}
+	diff, err := res.Diff(context.Background(), d.State(), terraform.NewResourceConfigRaw(config), nil)
+	if err != nil {
+		t.Fatalf("plan model: %v", err)
+	}
+	if diff != nil && diff.Attributes["mode"] != nil {
+		t.Errorf("unexpected mode change: %+v", diff.Attributes["mode"])
+	}
+}
+
 func TestResourceLiteLLMModelReadEmptyBodyKeepsState(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -523,6 +850,26 @@ func TestResourceLiteLLMModelUpdateSkipsPatchWhenDisplayNameUnchanged(t *testing
 	}
 }
 
+func TestResourceLiteLLMModel_ModeValidation(t *testing.T) {
+	validateMode := resourceLiteLLMModel().Schema["mode"].ValidateFunc
+
+	valid := []string{
+		"completion", "embedding", "image_generation", "chat", "moderation",
+		"audio_transcription", "audio_speech", "rerank",
+		"responses", "realtime", "image_edit", "ocr", "search", "video_generation",
+		"decisions", "extraction",
+	}
+	for _, mode := range valid {
+		if _, errs := validateMode(mode, "mode"); len(errs) != 0 {
+			t.Errorf("mode %q: expected no validation error, got %v", mode, errs)
+		}
+	}
+
+	if _, errs := validateMode("not_a_real_mode", "mode"); len(errs) == 0 {
+		t.Error(`mode "not_a_real_mode": expected a validation error, got none`)
+	}
+}
+
 func TestResourceLiteLLMModelCreateSendsWriteOnlySecrets(t *testing.T) {
 	var createPayload map[string]interface{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -619,5 +966,738 @@ func TestResourceLiteLLMModelSchemaRejectsSecretInStateAndWriteOnly(t *testing.T
 				t.Fatalf("wantErr=%v, got diags %v", tc.wantErr, diags)
 			}
 		})
+	}
+}
+
+func TestResourceLiteLLMModelCreateSendsTokenCosts(t *testing.T) {
+	var createdParams map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/model/new":
+			var req struct {
+				LiteLLMParams map[string]interface{} `json:"litellm_params"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode create payload: %v", err)
+			}
+			createdParams = req.LiteLLMParams
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_name":     "cache-model",
+				"litellm_params": createdParams,
+				"model_info":     map[string]any{"id": "model-123"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/model/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{
+					"model_name":     "cache-model",
+					"litellm_params": createdParams,
+					"model_info":     map[string]any{"id": "model-123"},
+				}},
+			})
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	d := resourceLiteLLMModel().Data(&terraform.InstanceState{
+		Attributes: map[string]string{
+			"model_name":                                   "cache-model",
+			"custom_llm_provider":                          "anthropic",
+			"base_model":                                   "claude-sonnet-4-5",
+			"input_cost_per_million_tokens":                "3",
+			"output_cost_per_million_tokens":               "15",
+			"cache_read_input_cost_per_million_tokens":     "0.29",
+			"cache_creation_input_cost_per_million_tokens": "3.75",
+		},
+		RawConfig: cty.ObjectVal(map[string]cty.Value{
+			"input_cost_per_million_tokens":                cty.NumberFloatVal(3),
+			"output_cost_per_million_tokens":               cty.NumberFloatVal(15),
+			"cache_read_input_cost_per_million_tokens":     cty.NumberFloatVal(0.29),
+			"cache_creation_input_cost_per_million_tokens": cty.NumberFloatVal(3.75),
+		}),
+	})
+
+	if err := resourceLiteLLMModelCreate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("create model: %v", err)
+	}
+
+	wantSent := map[string]float64{
+		"input_cost_per_token":            3.0 / 1e6,
+		"output_cost_per_token":           15.0 / 1e6,
+		"cache_read_input_token_cost":     0.29 / 1e6,
+		"cache_creation_input_token_cost": 3.75 / 1e6,
+	}
+	for k, want := range wantSent {
+		got, ok := createdParams[k].(float64)
+		if !ok || got != want {
+			t.Errorf("litellm_params[%q] = %v, want %v", k, createdParams[k], want)
+		}
+	}
+
+	wantState := map[string]float64{
+		"input_cost_per_million_tokens":                3,
+		"output_cost_per_million_tokens":               15,
+		"cache_read_input_cost_per_million_tokens":     0.29,
+		"cache_creation_input_cost_per_million_tokens": 3.75,
+	}
+	for attr, want := range wantState {
+		if got := d.Get(attr).(float64); got != want {
+			t.Errorf("state[%q] = %.17g, want %.17g", attr, got, want)
+		}
+	}
+}
+
+func TestResourceLiteLLMModelCreateSendsExplicitZeroTokenCosts(t *testing.T) {
+	var createdParams map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/model/new":
+			var req struct {
+				LiteLLMParams map[string]interface{} `json:"litellm_params"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode create payload: %v", err)
+			}
+			createdParams = req.LiteLLMParams
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_name":     "zero-cost-model",
+				"litellm_params": createdParams,
+				"model_info":     map[string]any{"id": "model-123"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/model/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{
+					"model_name":     "zero-cost-model",
+					"litellm_params": createdParams,
+					"model_info":     map[string]any{"id": "model-123"},
+				}},
+			})
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	d := resourceLiteLLMModel().Data(&terraform.InstanceState{
+		Attributes: map[string]string{
+			"model_name":                               "zero-cost-model",
+			"custom_llm_provider":                      "anthropic",
+			"base_model":                               "claude-sonnet-4-5",
+			"input_cost_per_million_tokens":            "0",
+			"cache_read_input_cost_per_million_tokens": "0",
+		},
+		RawConfig: cty.ObjectVal(map[string]cty.Value{
+			"input_cost_per_million_tokens":                cty.NumberFloatVal(0),
+			"output_cost_per_million_tokens":               cty.NullVal(cty.Number),
+			"cache_read_input_cost_per_million_tokens":     cty.NumberFloatVal(0),
+			"cache_creation_input_cost_per_million_tokens": cty.NullVal(cty.Number),
+		}),
+	})
+
+	if err := resourceLiteLLMModelCreate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("create model: %v", err)
+	}
+
+	for _, key := range []string{"input_cost_per_token", "cache_read_input_token_cost"} {
+		val, exists := createdParams[key]
+		if !exists {
+			t.Errorf("expected explicit zero %q to be sent", key)
+		} else if got, ok := val.(float64); !ok || got != 0 {
+			t.Errorf("litellm_params[%q] = %v, want 0", key, val)
+		}
+	}
+	for _, key := range []string{"output_cost_per_token", "cache_creation_input_token_cost"} {
+		if val, exists := createdParams[key]; exists {
+			t.Errorf("expected unset %q to be omitted, got %v", key, val)
+		}
+	}
+}
+
+func TestResourceLiteLLMModelReadDetectsTokenCostDrift(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{{
+				"model_name": "drift-model",
+				"litellm_params": map[string]any{
+					"model":                       "anthropic/claude-sonnet-4-5",
+					"custom_llm_provider":         "anthropic",
+					"input_cost_per_token":        9e-6,
+					"output_cost_per_token":       0.0,
+					"cache_read_input_token_cost": 0.45 / 1e6,
+				},
+				"model_info": map[string]any{"id": "model-123"},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	config := map[string]any{
+		"model_name":                                   "drift-model",
+		"custom_llm_provider":                          "anthropic",
+		"base_model":                                   "claude-sonnet-4-5",
+		"input_cost_per_million_tokens":                3.0,
+		"output_cost_per_million_tokens":               15.0,
+		"cache_read_input_cost_per_million_tokens":     0.3,
+		"cache_creation_input_cost_per_million_tokens": 3.75,
+	}
+	res := resourceLiteLLMModel()
+	d := schema.TestResourceDataRaw(t, res.Schema, config)
+	d.SetId("model-123")
+
+	if err := resourceLiteLLMModelRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("read model: %v", err)
+	}
+
+	if got := d.Get("input_cost_per_million_tokens").(float64); got != 9.0 {
+		t.Errorf("input_cost_per_million_tokens = %v, want 9", got)
+	}
+	if got := d.Get("output_cost_per_million_tokens").(float64); got != 0.0 {
+		t.Errorf("output_cost_per_million_tokens = %v, want 0", got)
+	}
+	if got := d.Get("cache_read_input_cost_per_million_tokens").(float64); got != 0.45 {
+		t.Errorf("cache_read_input_cost_per_million_tokens = %v, want 0.45", got)
+	}
+	if got := d.Get("cache_creation_input_cost_per_million_tokens").(float64); got != 0.0 {
+		t.Errorf("removed cache_creation_input_cost_per_million_tokens = %v, want cleared (0)", got)
+	}
+
+	diff, err := res.Diff(context.Background(), d.State(), terraform.NewResourceConfigRaw(config), nil)
+	if err != nil {
+		t.Fatalf("plan drift diff: %v", err)
+	}
+	for _, attr := range []string{
+		"input_cost_per_million_tokens",
+		"output_cost_per_million_tokens",
+		"cache_read_input_cost_per_million_tokens",
+		"cache_creation_input_cost_per_million_tokens",
+	} {
+		if diff == nil || diff.Attributes[attr] == nil {
+			t.Errorf("expected drift diff for %s", attr)
+		}
+	}
+}
+
+func TestResourceLiteLLMModelReadSkipsOverriddenTokenCost(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{{
+				"model_name": "override-model",
+				"litellm_params": map[string]any{
+					"model":                       "anthropic/claude-sonnet-4-5",
+					"custom_llm_provider":         "anthropic",
+					"cache_read_input_token_cost": 3e-7,
+				},
+				"model_info": map[string]any{"id": "model-123"},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	d := schema.TestResourceDataRaw(t, resourceLiteLLMModel().Schema, map[string]any{
+		"model_name":                "override-model",
+		"custom_llm_provider":       "anthropic",
+		"base_model":                "claude-sonnet-4-5",
+		"additional_litellm_params": map[string]any{"cache_read_input_token_cost": "0.0000003"},
+	})
+	d.SetId("model-123")
+
+	if err := resourceLiteLLMModelRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("read model: %v", err)
+	}
+	if got := d.Get("cache_read_input_cost_per_million_tokens").(float64); got != 0 {
+		t.Errorf("expected dedicated cache_read_input_cost_per_million_tokens to stay unset when overridden via additional_litellm_params, got %v", got)
+	}
+}
+
+func TestResourceLiteLLMModelUpdateClearsRemovedTokenCostsViaPatch(t *testing.T) {
+	storedParams := map[string]any{
+		"model":                           "anthropic/claude-sonnet-4-5",
+		"custom_llm_provider":             "anthropic",
+		"input_cost_per_token":            0.0,
+		"cache_read_input_token_cost":     0.3 / 1e6,
+		"cache_creation_input_token_cost": 3.75 / 1e6,
+	}
+	var patchPayloads []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/model/update":
+			var req struct {
+				LiteLLMParams map[string]any `json:"litellm_params"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode update payload: %v", err)
+			}
+			for k, v := range req.LiteLLMParams {
+				if v != nil {
+					storedParams[k] = v
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "updated"})
+		case r.Method == http.MethodPatch && r.URL.Path == "/model/model-123/update":
+			var req map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode patch payload: %v", err)
+			}
+			patchPayloads = append(patchPayloads, req)
+			if lp, ok := req["litellm_params"].(map[string]any); ok {
+				for k, v := range lp {
+					if v == nil {
+						delete(storedParams, k)
+					} else {
+						storedParams[k] = v
+					}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "patched"})
+		case r.Method == http.MethodGet && r.URL.Path == "/model/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{
+					"model_name":     "cache-model",
+					"litellm_params": storedParams,
+					"model_info":     map[string]any{"id": "model-123"},
+				}},
+			})
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	state := &terraform.InstanceState{
+		ID: "model-123",
+		Attributes: map[string]string{
+			"id":                            "model-123",
+			"model_name":                    "cache-model",
+			"custom_llm_provider":           "anthropic",
+			"base_model":                    "claude-sonnet-4-5",
+			"input_cost_per_million_tokens": "0",
+			"cache_read_input_cost_per_million_tokens":     "0.3",
+			"cache_creation_input_cost_per_million_tokens": "3.75",
+		},
+		RawState: cty.ObjectVal(map[string]cty.Value{
+			"input_cost_per_million_tokens":                cty.NumberFloatVal(0),
+			"cache_read_input_cost_per_million_tokens":     cty.NumberFloatVal(0.3),
+			"cache_creation_input_cost_per_million_tokens": cty.NumberFloatVal(3.75),
+		}),
+		RawConfig: cty.ObjectVal(map[string]cty.Value{
+			"input_cost_per_million_tokens":                cty.NullVal(cty.Number),
+			"cache_read_input_cost_per_million_tokens":     cty.NullVal(cty.Number),
+			"cache_creation_input_cost_per_million_tokens": cty.NumberFloatVal(5.0),
+		}),
+	}
+	diff := &terraform.InstanceDiff{
+		Attributes: map[string]*terraform.ResourceAttrDiff{
+			"input_cost_per_million_tokens":                {Old: "0", New: "", NewRemoved: true},
+			"cache_read_input_cost_per_million_tokens":     {Old: "0.3", New: "", NewRemoved: true},
+			"cache_creation_input_cost_per_million_tokens": {Old: "3.75", New: "5"},
+		},
+	}
+
+	d, err := schema.InternalMap(resourceLiteLLMModel().Schema).Data(state, diff)
+	if err != nil {
+		t.Fatalf("prepare update data: %v", err)
+	}
+	if err := resourceLiteLLMModelUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("update model: %v", err)
+	}
+
+	if len(patchPayloads) != 1 {
+		t.Fatalf("expected 1 PATCH call for removed token costs, got %d", len(patchPayloads))
+	}
+	patchedParams, ok := patchPayloads[0]["litellm_params"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected litellm_params in PATCH body, got %v", patchPayloads[0])
+	}
+	for _, key := range []string{"input_cost_per_token", "cache_read_input_token_cost"} {
+		if val, exists := patchedParams[key]; !exists || val != nil {
+			t.Errorf("PATCH litellm_params[%q] = %v (exists=%v), want explicit nil", key, val, exists)
+		}
+	}
+	if _, exists := patchedParams["cache_creation_input_token_cost"]; exists {
+		t.Errorf("kept cache_creation_input_token_cost should not be cleared in PATCH")
+	}
+	if got := d.Get("cache_creation_input_cost_per_million_tokens").(float64); got != 5.0 {
+		t.Errorf("cache_creation_input_cost_per_million_tokens = %v, want 5", got)
+	}
+	if _, exists := storedParams["cache_read_input_token_cost"]; exists {
+		t.Errorf("expected cache_read_input_token_cost to be removed from server params")
+	}
+	if _, exists := storedParams["input_cost_per_token"]; exists {
+		t.Errorf("expected input_cost_per_token (previously 0) to be removed from server params")
+	}
+}
+
+func TestResourceLiteLLMModelSchemaRejectsNegativeTokenCosts(t *testing.T) {
+	for _, attr := range []string{
+		"input_cost_per_million_tokens",
+		"output_cost_per_million_tokens",
+		"cache_read_input_cost_per_million_tokens",
+		"cache_creation_input_cost_per_million_tokens",
+	} {
+		t.Run(attr, func(t *testing.T) {
+			negDiags := resourceLiteLLMModel().Validate(terraform.NewResourceConfigRaw(map[string]any{
+				"model_name":          "m",
+				"custom_llm_provider": "anthropic",
+				"base_model":          "claude-sonnet-4-5",
+				attr:                  -0.01,
+			}))
+			if !negDiags.HasError() {
+				t.Errorf("expected validation error for negative %s", attr)
+			}
+			zeroDiags := resourceLiteLLMModel().Validate(terraform.NewResourceConfigRaw(map[string]any{
+				"model_name":          "m",
+				"custom_llm_provider": "anthropic",
+				"base_model":          "claude-sonnet-4-5",
+				attr:                  0.0,
+			}))
+			if zeroDiags.HasError() {
+				t.Errorf("expected 0 to be valid for %s, got %v", attr, zeroDiags)
+			}
+		})
+	}
+}
+
+func TestResourceLiteLLMModelUpdateClearsRemovedAdditionalTokenCostViaPatch(t *testing.T) {
+	storedParams := map[string]any{
+		"model":                       "anthropic/claude-sonnet-4-5",
+		"cache_read_input_token_cost": 0.29 / 1e6,
+	}
+	var patchPayloads []map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/model/update":
+			var payload map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode update: %v", err)
+			}
+			_, _ = w.Write([]byte(`{"status":"success"}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/model/model-123/update":
+			var payload map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode patch: %v", err)
+			}
+			patchPayloads = append(patchPayloads, payload)
+			if params, ok := payload["litellm_params"].(map[string]any); ok {
+				for k, v := range params {
+					if v == nil {
+						delete(storedParams, k)
+					} else {
+						storedParams[k] = v
+					}
+				}
+			}
+			_, _ = w.Write([]byte(`{"status":"success"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/model/info":
+			resp := map[string]any{
+				"data": []map[string]any{
+					{
+						"model_name":     "cache-model",
+						"litellm_params": storedParams,
+						"model_info": map[string]any{
+							"id":         "model-123",
+							"base_model": "claude-sonnet-4-5",
+							"tier":       "free",
+						},
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	state := &terraform.InstanceState{
+		ID: "model-123",
+		Attributes: map[string]string{
+			"id":                          "model-123",
+			"model_name":                  "cache-model",
+			"custom_llm_provider":         "anthropic",
+			"base_model":                  "claude-sonnet-4-5",
+			"additional_litellm_params.%": "1",
+			"additional_litellm_params.cache_read_input_token_cost": "0.00000029",
+		},
+	}
+	diff := &terraform.InstanceDiff{
+		Attributes: map[string]*terraform.ResourceAttrDiff{
+			"additional_litellm_params.%":                           {Old: "1", New: "0"},
+			"additional_litellm_params.cache_read_input_token_cost": {Old: "0.00000029", New: "", NewRemoved: true},
+		},
+	}
+
+	d, err := schema.InternalMap(resourceLiteLLMModel().Schema).Data(state, diff)
+	if err != nil {
+		t.Fatalf("prepare update data: %v", err)
+	}
+	if err := resourceLiteLLMModelUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("update model: %v", err)
+	}
+
+	if len(patchPayloads) != 1 {
+		t.Fatalf("expected 1 PATCH call for removed additional token cost, got %d", len(patchPayloads))
+	}
+	patchedParams, ok := patchPayloads[0]["litellm_params"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected litellm_params in PATCH body, got %v", patchPayloads[0])
+	}
+	if val, exists := patchedParams["cache_read_input_token_cost"]; !exists || val != nil {
+		t.Errorf("PATCH litellm_params[cache_read_input_token_cost] = %v (exists=%v), want explicit nil", val, exists)
+	}
+	if _, exists := storedParams["cache_read_input_token_cost"]; exists {
+		t.Errorf("expected cache_read_input_token_cost to be removed from server params")
+	}
+}
+
+func TestResourceLiteLLMModelHighPrecisionTokenCostNoSpuriousDiff(t *testing.T) {
+	highPrecision := 0.3333333333333333
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp := map[string]any{
+			"data": []map[string]any{
+				{
+					"model_name": "precision-model",
+					"litellm_params": map[string]any{
+						"model":                       "anthropic/claude-sonnet-4-5",
+						"input_cost_per_token":        0.29 / 1e6,
+						"cache_read_input_token_cost": highPrecision / 1e6,
+					},
+					"model_info": map[string]any{
+						"id":         "model-123",
+						"base_model": "claude-sonnet-4-5",
+						"tier":       "free",
+					},
+				},
+			},
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	res := resourceLiteLLMModel()
+	config := map[string]any{
+		"model_name":                               "precision-model",
+		"custom_llm_provider":                      "anthropic",
+		"base_model":                               "claude-sonnet-4-5",
+		"input_cost_per_million_tokens":            0.29,
+		"cache_read_input_cost_per_million_tokens": highPrecision,
+	}
+	d := schema.TestResourceDataRaw(t, res.Schema, config)
+	d.SetId("model-123")
+	if err := resourceLiteLLMModelRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("read model: %v", err)
+	}
+	if got := d.Get("input_cost_per_million_tokens").(float64); got != 0.29 {
+		t.Errorf("input_cost_per_million_tokens = %.17g, want 0.29", got)
+	}
+	if got := d.Get("cache_read_input_cost_per_million_tokens").(float64); got != highPrecision {
+		t.Errorf("cache_read_input_cost_per_million_tokens = %.17g, want %.17g", got, highPrecision)
+	}
+
+	diff, err := res.Diff(context.Background(), d.State(), terraform.NewResourceConfigRaw(config), nil)
+	if err != nil {
+		t.Fatalf("plan model: %v", err)
+	}
+	for _, attr := range []string{"input_cost_per_million_tokens", "cache_read_input_cost_per_million_tokens"} {
+		if diff != nil && diff.Attributes[attr] != nil {
+			t.Errorf("unexpected diff on %s: %+v", attr, diff.Attributes[attr])
+		}
+	}
+
+	if tokenCostDiffSuppress("", "", "0", nil) {
+		t.Errorf("expected empty vs 0 not to be suppressed")
+	}
+	if tokenCostDiffSuppress("", "0", "", nil) {
+		t.Errorf("expected 0 vs empty not to be suppressed")
+	}
+	if tokenCostDiffSuppress("", "0.29", "0.9", nil) {
+		t.Errorf("expected real price drift 0.29 vs 0.9 not to be suppressed")
+	}
+}
+
+func modelInfoBodyWithGroups(groups []string) string {
+	var body map[string]interface{}
+	_ = json.Unmarshal([]byte(modelInfoBody("")), &body)
+	body["model_info"].(map[string]interface{})["access_groups"] = groups
+	b, _ := json.Marshal(body)
+	return string(b)
+}
+
+func TestResourceLiteLLMModelCreateAccessGroups(t *testing.T) {
+	cases := map[string]struct {
+		config  map[string]interface{}
+		want    []interface{}
+		present bool
+	}{
+		"configured groups are sent": {config: map[string]interface{}{"access_groups": []interface{}{"team-a", "team-b"}}, want: []interface{}{"team-a", "team-b"}, present: true},
+		"unset sends nothing":        {config: map[string]interface{}{}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var createPayload map[string]interface{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/model/new":
+					_ = json.NewDecoder(r.Body).Decode(&createPayload)
+					w.Write([]byte(modelInfoBody("")))
+				case "/model/info":
+					w.Write([]byte(modelInfoBodyWithGroups([]string{"team-b", "team-a"})))
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+			}))
+			defer srv.Close()
+
+			cfg := map[string]interface{}{
+				"model_name":          "sonnet-4-5-anthropic",
+				"custom_llm_provider": "anthropic",
+				"base_model":          "claude-sonnet-4-5",
+				"model_api_key":       "<API_KEY>",
+			}
+			maps.Copy(cfg, tc.config)
+			d := schema.TestResourceDataRaw(t, resourceLiteLLMModel().Schema, cfg)
+			if err := resourceLiteLLMModelCreate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("create failed: %v", err)
+			}
+			modelInfo := createPayload["model_info"].(map[string]interface{})
+			got, present := modelInfo["access_groups"]
+			if present != tc.present {
+				t.Fatalf("access_groups present=%v, want %v (%v)", present, tc.present, got)
+			}
+			if present {
+				sent := got.([]interface{})
+				slices.SortFunc(sent, func(a, b interface{}) int { return compareStrings(a.(string), b.(string)) })
+				if !reflect.DeepEqual(sent, tc.want) {
+					t.Errorf("sent %v, want %v", sent, tc.want)
+				}
+			}
+			if n := d.Get("access_groups").(*schema.Set).Len(); n != 2 {
+				t.Errorf("expected 2 groups read back into state regardless of order, got %d", n)
+			}
+		})
+	}
+}
+
+func compareStrings(a, b string) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+func updateResourceDataWithGroups(t *testing.T, oldGroups, newGroups []interface{}) *schema.ResourceData {
+	t.Helper()
+	res := resourceLiteLLMModel()
+	attrs := map[string]string{
+		"model_name":          "sonnet-4-5-anthropic",
+		"custom_llm_provider": "anthropic",
+		"base_model":          "claude-sonnet-4-5",
+		"access_groups.#":     "0",
+	}
+	for _, g := range oldGroups {
+		attrs["access_groups.#"] = "1"
+		attrs["access_groups."+strconv.Itoa(schema.HashSchema(&schema.Schema{Type: schema.TypeString})(g))] = g.(string)
+	}
+	state := &terraform.InstanceState{ID: "model-123", Attributes: attrs}
+	cfg := map[string]interface{}{
+		"model_name":          "sonnet-4-5-anthropic",
+		"custom_llm_provider": "anthropic",
+		"base_model":          "claude-sonnet-4-5",
+	}
+	if newGroups != nil {
+		cfg["access_groups"] = newGroups
+	}
+	diff, err := res.Diff(context.Background(), state, &terraform.ResourceConfig{Config: cfg}, nil)
+	if err != nil {
+		t.Fatalf("diff failed: %v", err)
+	}
+	d, err := schema.InternalMap(res.Schema).Data(state, diff)
+	if err != nil {
+		t.Fatalf("data failed: %v", err)
+	}
+	return d
+}
+
+func TestResourceLiteLLMModelUpdateAccessGroups(t *testing.T) {
+	var patches []map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPatch:
+			var p map[string]interface{}
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			patches = append(patches, p)
+			w.Write([]byte(modelInfoBody("")))
+		case r.URL.Path == "/model/update":
+			w.Write([]byte(modelInfoBody("")))
+		case r.URL.Path == "/model/info":
+			w.Write([]byte(modelInfoDataEnvelope("")))
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	client := NewClient(srv.URL, "test-key", true)
+
+	d := updateResourceDataWithGroups(t, []interface{}{"old"}, []interface{}{"new"})
+	if err := resourceLiteLLMModelUpdate(d, client); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+	if len(patches) != 1 {
+		t.Fatalf("expected 1 PATCH, got %d", len(patches))
+	}
+	mi := patches[0]["model_info"].(map[string]interface{})
+	if !reflect.DeepEqual(mi["access_groups"], []interface{}{"new"}) {
+		t.Errorf("patched access_groups %v, want [new]", mi["access_groups"])
+	}
+	if _, has := mi["display_name"]; has {
+		t.Errorf("access_groups patch must not carry display_name, got %v", mi["display_name"])
+	}
+
+	patches = nil
+	d = updateResourceDataWithGroups(t, []interface{}{"old"}, []interface{}{})
+	if err := resourceLiteLLMModelUpdate(d, client); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+	mi = patches[0]["model_info"].(map[string]interface{})
+	if !reflect.DeepEqual(mi["access_groups"], []interface{}{}) {
+		t.Errorf("expected explicit [] to clear groups, got %v", mi["access_groups"])
+	}
+}
+
+func TestResourceLiteLLMModelUpdateOmittedAccessGroupsNoPatchNoDiff(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			t.Errorf("unexpected PATCH %s", r.URL.Path)
+		}
+		if r.URL.Path == "/model/update" {
+			var p map[string]interface{}
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			if _, has := p["model_info"].(map[string]interface{})["access_groups"]; has {
+				t.Errorf("access_groups must not be sent when omitted from config")
+			}
+			w.Write([]byte(modelInfoBody("")))
+			return
+		}
+		w.Write([]byte(`{"data": [` + modelInfoBodyWithGroups([]string{"from-access-group-resource"}) + `]}`))
+	}))
+	defer srv.Close()
+
+	d := updateResourceDataWithGroups(t, []interface{}{"from-access-group-resource"}, nil)
+	if d.HasChange("access_groups") {
+		t.Fatalf("omitted access_groups must not plan a change when the server reports groups")
+	}
+	if err := resourceLiteLLMModelUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+	if got := d.Get("access_groups").(*schema.Set).List(); !reflect.DeepEqual(got, []interface{}{"from-access-group-resource"}) {
+		t.Errorf("state groups %v", got)
 	}
 }

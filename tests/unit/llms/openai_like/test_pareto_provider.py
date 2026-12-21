@@ -15,8 +15,8 @@ from litellm.types.utils import Usage
 
 GLM: Final = "z-ai/glm-5.3-flash"
 DEEPSEEK: Final = "deepseek/deepseek-v4.1-flash"
-KIMI: Final = "moonshotai/kimi-k3.1-pro"
-PARETO_MODELS: Final = tuple(sorted(f"pareto/{model}" for model in (GLM, DEEPSEEK, KIMI)))
+DEEPSEEK_1214: Final = "deepseek/deepseek-v4.1-flash-1214"
+PARETO_MODELS: Final = tuple(sorted(f"pareto/{model}" for model in (GLM, DEEPSEEK, DEEPSEEK_1214)))
 PACKAGE_ROOT: Final = Path(litellm.__file__).parent
 COST_MAPS: Final = (
     PACKAGE_ROOT.parent / "model_prices_and_context_window.json",
@@ -206,15 +206,16 @@ def test_pareto_is_available_in_add_model_form() -> None:
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("deepseek", [DEEPSEEK, DEEPSEEK_1214])
 @pytest.mark.parametrize(("when", "off_peak"), [(PEAK, False), (OFF_PEAK, True), (SATURDAY, True)])
-def test_deepseek_bills_the_off_peak_rate_outside_peak_hours(when: datetime, off_peak: bool) -> None:
-    from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
+def test_deepseek_bills_the_off_peak_rate_outside_peak_hours(deepseek: str, when: datetime, off_peak: bool) -> None:
+    from litellm.cost.shared.token_cost import generic_cost_per_token
 
-    entry: Final = litellm.model_cost[f"pareto/{DEEPSEEK}"]
+    entry: Final = litellm.model_cost[f"pareto/{deepseek}"]
     rates: Final = entry["off_peak_pricing"] if off_peak else entry
 
     prompt_cost, completion_cost = generic_cost_per_token(
-        model=DEEPSEEK,
+        model=deepseek,
         usage=Usage(prompt_tokens=1_000_000, completion_tokens=1_000_000, total_tokens=2_000_000),
         custom_llm_provider="pareto",
         current_time=when,

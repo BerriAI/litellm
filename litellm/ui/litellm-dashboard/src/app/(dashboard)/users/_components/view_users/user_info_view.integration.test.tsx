@@ -230,7 +230,7 @@ describe("UserInfoView add-to-team form", () => {
 
     const openEditor = async (user: ReturnType<typeof userEvent.setup>) => {
       await user.click(await screen.findByRole("button", { name: /edit settings/i }));
-      return screen.findByPlaceholderText("Max spend ($)");
+      return screen.findByPlaceholderText("Max Budget");
     };
 
     beforeEach(() => {
@@ -286,7 +286,77 @@ describe("UserInfoView add-to-team form", () => {
       await openEditor(user);
       expect(screen.getByRole("combobox", { name: "Reset Budget" })).toHaveTextContent("Never resets");
     });
+
+    it("renders configured budget_limits and model_max_budget in Details and persists budget_limits edits and clears", async () => {
+      mockUserGetInfoV2.mockResolvedValue({
+        ...MOCK_USER_DATA,
+        budget_limits: [{ budget_duration: "24h", max_budget: 15, reset_at: "2026-12-12T00:00:00Z" }],
+        budget_limits_usage: { "24h": { current_spend: 1.5 } },
+        model_max_budget: { "gpt-4": { budget_limit: 5, time_period: "30d" } },
+        model_max_budget_usage: { "gpt-4": { current_spend: 0.75, budget_limit: 5, time_period: "30d" } },
+      });
+
+      const user = setup();
+      render(<UserInfoView {...budgetProps} />);
+
+      await user.click(await screen.findByRole("tab", { name: "Details" }));
+      expect(await screen.findByText(/\$15 per 24h, spent \$1\.5/i)).toBeVisible();
+      expect(screen.getByText(/gpt-4: \$5 per 30d, spent \$0\.75/i)).toBeVisible();
+
+      await user.click(screen.getByRole("button", { name: /edit settings/i }));
+      const inputs = await screen.findAllByPlaceholderText("Max Budget");
+      expect(inputs[0]).toHaveValue(15);
+
+      fireEvent.change(inputs[0], { target: { value: "30" } });
+      await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+      await waitFor(() => expect(mockUserUpdateUserCall).toHaveBeenCalledTimes(1));
+      expect(mockUserUpdateUserCall.mock.calls[0][1].budget_limits).toEqual([
+        { budget_duration: "24h", max_budget: 30 },
+      ]);
+      expect(await screen.findByText(/\$30 per 24h/i)).toBeVisible();
+
+      await user.click(screen.getByRole("button", { name: /edit settings/i }));
+      await user.click(await screen.findByRole("button", { name: "✕" }));
+      await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+      await waitFor(() => expect(mockUserUpdateUserCall).toHaveBeenCalledTimes(2));
+      expect(mockUserUpdateUserCall.mock.calls[1][1].budget_limits).toEqual([]);
+      expect(screen.queryByText(/\$30 per 24h/i)).not.toBeInTheDocument();
+    });
   });
+
+  it.each([
+    { typed: "10", sent: 10, stored: 10 },
+    { typed: "", sent: null, stored: 5 },
+  ])(
+    "sends max parallel requests '$typed' as $sent and reopens the form on the stored $stored",
+    async ({ typed, sent, stored }) => {
+      mockUserGetInfoV2
+        .mockResolvedValueOnce({ ...MOCK_USER_DATA, max_parallel_requests: 5 })
+        .mockResolvedValue({ ...MOCK_USER_DATA, max_parallel_requests: stored });
+      mockUserUpdateUserCall.mockResolvedValue({});
+      const user = setup();
+
+      render(<UserInfoView {...defaultProps} initialTab={1} startInEditMode />);
+
+      const input = await screen.findByRole("spinbutton", { name: /max parallel requests/i });
+      expect(input).toHaveValue(5);
+      fireEvent.change(input, { target: { value: typed } });
+      await user.click(screen.getByRole("button", { name: /save changes/i }));
+      await waitFor(() => {
+        expect(mockUserUpdateUserCall).toHaveBeenCalledWith(
+          "test-token",
+          expect.objectContaining({ max_parallel_requests: sent }),
+          null,
+        );
+      });
+
+      await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+
+      expect(await screen.findByRole("spinbutton", { name: /max parallel requests/i })).toHaveValue(stored);
+    },
+  );
 
   it("offers only the teams the user is not already a member of", async () => {
     const user = setup();

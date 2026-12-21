@@ -1704,6 +1704,44 @@ def test_create_credential_still_answers_200_for_a_name_that_is_free(credential_
     find_by_name.assert_not_awaited(), "the unique index is the guard; create must not add a lookup"
 
 
+def test_create_credential_stores_the_name_without_surrounding_whitespace(credential_store):
+    """Regression for #46598: a padded name was stored verbatim, so the trimmed name a browser
+    sends on delete and update never matched it."""
+    create: Final = AsyncMock(return_value=None)
+    credential_store(create=create)
+
+    response: Final = _create_credential(
+        {
+            "credential_name": "  Openrouter 11/08 ",
+            "credential_values": {"api_base": "https://example.com"},
+            "credential_info": {},
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert create.await_args.kwargs["data"]["credential_name"] == "Openrouter 11/08"
+    served_names: Final = [credential.credential_name for credential in litellm.credential_list]
+    assert served_names == ["Openrouter 11/08"], f"memory must serve the stored name: {served_names}"
+
+
+@pytest.mark.parametrize("blank_name", ("", "   ", "\t\n"))
+def test_create_credential_rejects_a_blank_name(credential_store, blank_name):
+    create: Final = AsyncMock(return_value=None)
+    credential_store(create=create)
+
+    response: Final = _create_credential(
+        {
+            "credential_name": blank_name,
+            "credential_values": {"api_base": "https://example.com"},
+            "credential_info": {},
+        },
+    )
+
+    assert response.status_code == 400, f"blank name answered {response.status_code}: {response.text}"
+    assert response.json()["error"]["param"] == "credential_name", response.text
+    create.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "host",
     ["https://x.ghe.com", "ghes.example.com", "x.ghe.com:443", "a.b.ghe.com"],
@@ -1821,9 +1859,10 @@ def test_update_credential_purges_connections_when_github_host_changes(monkeypat
             return cached_values.get(key)
 
         redis_cache: Final = MagicMock()
+        redis_cache.store_settings = None
         redis_cache.async_set_cache = AsyncMock(side_effect=set_cache)
         redis_cache.async_get_cache = AsyncMock(side_effect=get_cache)
-        monkeypatch.setattr(proxy_server, "user_api_key_cache", shared_cache(connection=redis_cache)[0])
+        monkeypatch.setattr(proxy_server, "user_api_key_cache", _auth_cache_on(redis_cache))
 
         session_key: Final = _session_cache_key("user-a", "copilot", "github.com")
         _SESSION_CACHE.set_cache(
@@ -2088,6 +2127,12 @@ _COPILOT_API_BASE = "https://api.githubcopilot.com"
 _COPILOT_MODELS_URL = f"{_COPILOT_API_BASE}/models"
 _COPILOT_USER_RESPONSE = {"endpoints": {"api": _COPILOT_API_BASE}}
 _GITHUB_USER_URL = "https://api.github.com/user"
+
+
+def _auth_cache_on(redis: object) -> UserApiKeyCache:
+    cache: Final = shared_cache()[0]
+    cache.attach_redis_cache(redis)  # pyright: ignore[reportArgumentType]  # duck-typed Redis stand-in
+    return cache
 
 
 def _as_user(user_id="user-a"):
@@ -2924,11 +2969,12 @@ def test_delete_user_connection_fails_closed_when_the_tombstone_write_fails(monk
     from litellm.proxy import proxy_server
 
     failing_redis = SimpleNamespace(
+        store_settings=None,
         async_set_cache=AsyncMock(side_effect=ConnectionError("redis down")),
         async_get_cache=AsyncMock(return_value=None),
         async_delete_cache=AsyncMock(return_value=None),
     )
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", shared_cache(connection=failing_redis)[0])
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", _auth_cache_on(failing_redis))
 
     response = _call_as("DELETE", "/credentials/copilot-cred/user_connection", auth=_as_user())
     assert response.status_code == 503, response.text
@@ -2946,11 +2992,12 @@ def test_delete_user_connection_fails_when_the_tombstone_write_silently_noops(mo
 
     store: dict = {}
     silent_redis = SimpleNamespace(
+        store_settings=None,
         async_set_cache=AsyncMock(return_value=None),  # reports success, writes nothing
         async_get_cache=AsyncMock(side_effect=lambda key: store.get(key)),
         async_delete_cache=AsyncMock(return_value=None),
     )
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", shared_cache(connection=silent_redis)[0])
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", _auth_cache_on(silent_redis))
 
     response = _call_as("DELETE", "/credentials/copilot-cred/user_connection", auth=_as_user())
     assert response.status_code == 503, response.text
@@ -2967,11 +3014,12 @@ def test_user_connection_poll_reports_503_when_the_cache_overwrite_cannot_land(m
     from litellm.proxy import proxy_server
 
     stale_redis = SimpleNamespace(
+        store_settings=None,
         async_set_cache=AsyncMock(return_value=None),
         async_get_cache=AsyncMock(return_value="stale-value"),
         async_delete_cache=AsyncMock(return_value=None),
     )
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", shared_cache(connection=stale_redis)[0])
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", _auth_cache_on(stale_redis))
 
     with _github_http(
         {
