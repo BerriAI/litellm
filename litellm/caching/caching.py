@@ -290,6 +290,10 @@ def _level_holds_large_str(level: tuple[object, ...], visited: frozenset[int], d
 
 
 def _format_fragments(value: object) -> Iterator[str]:
+    if type(value) is str:
+        value.encode()  # keep lone surrogates raising, as the plain formatting did when hashed
+        yield repr(value)
+        return
     if type(value) not in _WALKED_TYPES:
         yield f"{value}"
         return
@@ -302,9 +306,7 @@ def _format_fragments(value: object) -> Iterator[str]:
 def _hash_cache_key_fragments(fragments: Iterable[str]) -> str:
     digest: Final = hashlib.sha256()
     for fragment in fragments:
-        encoded: Final = fragment.encode()
-        digest.update(f"{len(encoded)}:".encode())
-        digest.update(encoded)
+        digest.update(fragment.encode())
     hash_hex: Final = digest.hexdigest()
     verbose_logger.debug("Hashed cache key (SHA-256): %s", hash_hex)
     return hash_hex
