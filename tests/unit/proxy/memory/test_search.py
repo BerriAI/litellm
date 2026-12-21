@@ -148,10 +148,23 @@ async def test_memory_embeds_only_for_callers_the_embeddings_route_would_serve(
     assert provider.await_count == (1 if embedded else 0)
 
 
-@pytest.mark.parametrize(("allowed", "shared"), ((False, False), (True, False), (True, True)))
+@pytest.mark.parametrize(
+    ("allowed", "shared", "limits"),
+    (
+        (False, False, {"replacement": 1}),
+        (True, False, {"replacement": 1}),
+        (True, True, {_EMBED: 1}),
+        (True, True, {_EMBED: 100, "replacement": 1}),
+    ),
+    ids=("denied", "separate", "shared", "stricter-alias"),
+)
 @pytest.mark.asyncio
 async def test_memory_checks_the_model_selected_by_a_hook(
-    proxy_auth_state: ProxyAuthState, monkeypatch: pytest.MonkeyPatch, allowed: bool, shared: bool
+    proxy_auth_state: ProxyAuthState,
+    monkeypatch: pytest.MonkeyPatch,
+    allowed: bool,
+    shared: bool,
+    limits: Mapping[str, int],
 ) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook
@@ -188,7 +201,7 @@ async def test_memory_checks_the_model_selected_by_a_hook(
         api_key=hash_token("memory-test"),
         models=[_EMBED, "replacement"] if allowed else [_EMBED],
         request_route="/v1/memory",
-        metadata={"model_rpm_limit": {_EMBED if shared else "replacement": 1}},
+        metadata={"model_rpm_limit": limits},
     )
     store: Final = await scoped.store_for(caller)
 

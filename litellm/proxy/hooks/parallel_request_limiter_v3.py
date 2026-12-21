@@ -2674,13 +2674,49 @@ async def _release_request_capacity_when_admitted(
 
 async def replacement_model_allowed(limiter: ParallelRequestLimiterHook, caller: UserAPIKeyAuth, model: str) -> bool:
     """Reserve only model limits the pre-call hook did not already charge, including when aliases share a group."""
-    state: Final = _native_state(limiter, get_request_stash())
-    admitted: Final = () if state is None else limiter.native_companion.descriptors(state)
-    charged: Final = frozenset((entry["key"], entry["value"]) for entry in admitted)
+    stash: Final = get_request_stash()
+    admitted: Final = stash.rate_limit_response if stash is not None else None
+    statuses: Final = admitted["statuses"] if admitted is not None else ()
+    usage: Final = {
+        (s["descriptor_key"], s.get("descriptor_value"), s["rate_limit_type"]): s["current_limit"]
+        - s["limit_remaining"]
+        for s in statuses
+    }
     target: Final = await run_scoped(
         limiter, caller, {"model": model}, {"kind": "fallback_target"}, {"kind": "build"}, call_type="aembedding"
     )
-    remaining: Final = tuple(d for d in target.descriptors if (d["key"], d["value"]) not in charged)
+
+    def outstanding(descriptor: RateLimitDescriptor) -> RateLimitDescriptor | None:
+        limits: Final = descriptor["rate_limit"] or RateLimitDescriptorRateLimitObject()
+        identity: Final = descriptor["key"], descriptor["value"]
+        requests: Final = usage.get((*identity, "requests"))
+        tokens: Final = usage.get((*identity, "tokens"))
+        rpm: Final = limits.get("requests_per_unit")
+        tpm: Final = limits.get("tokens_per_unit")
+        if requests is not None and rpm is not None and requests > rpm:
+            return None
+        if tokens is not None and tpm is not None and tokens > tpm:
+            return None
+        return RateLimitDescriptor(
+            key=descriptor["key"],
+            value=descriptor["value"],
+            rate_limit=RateLimitDescriptorRateLimitObject(
+                requests_per_unit=rpm if requests is None else None,
+                tokens_per_unit=tpm if tokens is None else None,
+                window_size=limits.get("window_size"),
+            ),
+        )
+
+    checked: Final = tuple(outstanding(d) for d in target.descriptors)
+    if None in checked:
+        return False
+    remaining: Final = tuple(
+        d
+        for d in checked
+        if d is not None
+        and d["rate_limit"]
+        and (d["rate_limit"].get("requests_per_unit") is not None or d["rate_limit"].get("tokens_per_unit") is not None)
+    )
     if not remaining:
         return True
     response: Final = await should_rate_limit(limiter, remaining, skip_parallel_check=True)
