@@ -13384,7 +13384,7 @@
         "blockedCount": "已拦截 {{value}}",
         "avgLatency": "平均增加的延迟",
         "latencyValue": "{{value}}ms",
-        "perRequest": "平均每次请求",
+        "perRequest": "平均每次运行",
         "noData": "暂无数据"
       }
     },
