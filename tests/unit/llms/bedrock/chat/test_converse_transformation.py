@@ -12133,6 +12133,9 @@ def test_update_optional_params_with_thinking_tokens_bool_thinking_does_not_cras
         ("us.anthropic.claude-fable-5", None),
         ("us.anthropic.claude-opus-5-5", None),
         ("us.anthropic.claude-sonnet-5-5", {"type": "between_tools"}),
+        ("anthropic.claude-sonnet-5-6", None),
+        ("us.anthropic.claude-sonnet-5-6", None),
+        ("global.anthropic.claude-sonnet-5-6", None),
         ("us.anthropic.claude-opus-4-8", {"type": "disabled"}),
     ],
 )

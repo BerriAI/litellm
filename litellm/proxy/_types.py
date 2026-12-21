@@ -691,6 +691,7 @@ class LiteLLMRoutes(enum.Enum):
     team_service_account_key_routes = (
         KeyManagementRoutes.KEY_GENERATE.value,
         KeyManagementRoutes.KEY_UPDATE.value,
+        KeyManagementRoutes.KEY_DELETE.value,
     )
 
     management_routes = (
@@ -943,6 +944,8 @@ class LiteLLMRoutes(enum.Enum):
         # sharing or deleting needs the owner or a proxy admin.
         "/artifact/list",
         "/artifact/{artifact_id}",
+        "/artifact/{artifact_id}/comments",
+        "/artifact/{artifact_id}/comments/{comment_id}",
         "/lens",
         "/lens/{path:path}",
         "/telemetry/ui_events",
@@ -5760,6 +5763,12 @@ class DefaultInternalUserParams(LiteLLMPydanticObjectBase):
     max_parallel_requests: int | None = Field(
         default=None, ge=0, le=2_147_483_647, description="Default maximum parallel requests for new users"
     )
+    tpm_limit: int | None = Field(
+        default=None, ge=0, le=2**53 - 1, description="Default tokens per minute limit for new users"
+    )
+    rpm_limit: int | None = Field(
+        default=None, ge=0, le=2**53 - 1, description="Default requests per minute limit for new users"
+    )
     models: list[str] | None = Field(default=None, description="Default list of models that new users can access")
 
     teams: list[str] | list[NewUserRequestTeam] | None = Field(
@@ -5772,7 +5781,7 @@ class StoredDefaultInternalUserParams(DefaultInternalUserParams):
     __doc__ = DefaultInternalUserParams.__doc__
     model_config = ConfigDict(frozen=True)
 
-    _read_parallel_limit = field_validator("max_parallel_requests", mode="wrap")(_none_when_invalid)
+    _read_limits = field_validator("max_parallel_requests", "tpm_limit", "rpm_limit", mode="wrap")(_none_when_invalid)
 
 
 class BaseDailySpendTransaction(TypedDict):

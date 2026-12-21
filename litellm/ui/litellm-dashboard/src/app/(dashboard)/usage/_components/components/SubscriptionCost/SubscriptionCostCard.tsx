@@ -168,6 +168,35 @@ const actionsColumn = (actions: FeeActions): ColumnDef<SubscriptionAccountUsage>
   cell: ({ row }) => <ActionsCell account={row.original} {...actions} />,
 });
 
+const FeePrompt = ({
+  accounts,
+  onSetFee,
+}: {
+  accounts: readonly SubscriptionAccountUsage[];
+  onSetFee: FeeActions["onSetFee"];
+}) => {
+  const { t } = useTranslation();
+  const signedIn = accounts.filter((account) => account.account_id !== null);
+  if (signedIn.length === 0) return null;
+  return (
+    <ul className="flex flex-col gap-2 text-sm text-muted-foreground">
+      {signedIn.map((account) => (
+        <li key={accountRowId(account)} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span>
+            {t("usage.subscriptionCost.card.feeNotSet", {
+              provider: account.custom_llm_provider,
+              accountId: account.account_id,
+            })}
+          </span>
+          <Button variant="outline" size="xs" onClick={() => onSetFee(account)}>
+            {t("usage.subscriptionCost.card.setFee")}
+          </Button>
+        </li>
+      ))}
+    </ul>
+  );
+};
+
 const SubscriptionCostCard: React.FC<SubscriptionCostCardProps> = ({
   loading,
   failed,
@@ -180,9 +209,11 @@ const SubscriptionCostCard: React.FC<SubscriptionCostCardProps> = ({
   onRemoveFee,
 }) => {
   const { t } = useTranslation();
-  if (!failed && (usage === null || usage.accounts.length === 0)) return null;
-  const columns = canEdit ? [...baseColumns, actionsColumn({ onSetFee, onEditFee, onRemoveFee })] : baseColumns;
   const accounts = usage?.accounts ?? [];
+  if (!failed && accounts.every((account) => account.fee === null)) {
+    return canEdit ? <FeePrompt accounts={accounts} onSetFee={onSetFee} /> : null;
+  }
+  const columns = canEdit ? [...baseColumns, actionsColumn({ onSetFee, onEditFee, onRemoveFee })] : baseColumns;
   const totals = fixedCostByCurrency(accounts);
 
   return (
