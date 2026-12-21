@@ -597,6 +597,7 @@ if MCP_AVAILABLE:
     from litellm.proxy.mcp_server.auth_profile_selection import resolve_effective_servers
     from litellm.proxy.mcp_server.contracts import OperationContext
     from litellm.proxy.mcp_server.interactions import InteractionOperation
+    from litellm.proxy.mcp_server.legacy_callbacks import get_client_extensions_key_for_upstream
     from litellm.proxy.mcp_server.operations import (
         _invalidate_byok_cred_cache,
         _mcp_session_id_from_headers,
@@ -998,6 +999,7 @@ if MCP_AVAILABLE:
                     if isinstance(request, StarletteRequest)
                     else None
                 ),
+                client_extensions_key=get_client_extensions_key_for_upstream(),
             )
 
     def _sse_message_team_id(
@@ -1219,6 +1221,7 @@ if MCP_AVAILABLE:
                     initial.wire_compat,
                     initial.protocol_version,
                     incoming_bearer_token=MCPRequestHandler.get_guardrail_bearer_token(request.headers, auth),
+                    client_extensions_key=initial.client_extensions_key,
                 )
 
             authorization: Final = SubscriptionAuthorization(initial, authorize, _owner_fingerprint_for)
