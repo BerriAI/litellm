@@ -279,6 +279,8 @@ class LlmPassthroughRouteHandler(BaseTranslation):
     Unknown providers are skipped with a debug log.
     """
 
+    delivers_ended_stream_rewrites = True
+
     async def process_input_messages(
         self,
         data: dict,

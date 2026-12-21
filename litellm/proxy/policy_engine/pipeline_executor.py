@@ -131,6 +131,7 @@ class StreamRewriteObserver(CustomGuardrail):
         self.inner: Final = inner
         self.keeps_tool_calls: Final = keeps_tool_calls
         self.scan_tool_calls_as_text = inner.scan_tool_calls_as_text
+        self.reads_stream_marks: Final = getattr(inner, "reads_stream_marks", False) is True
         self.rewrote_texts = False
         self.rewrote_tool_calls = False
         self.tool_call_count_change: tuple[int, int] | None = None

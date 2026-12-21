@@ -1297,6 +1297,8 @@ async def _guardrail_buffered_invoke_stream(
 
 
 class BedrockPassthroughGuardrailHandler(BaseTranslation):
+    delivers_ended_stream_rewrites = True
+
     @staticmethod
     def is_event_stream_content_type(content_type: str) -> bool:
         return _EVENT_STREAM_CONTENT_TYPE in content_type
