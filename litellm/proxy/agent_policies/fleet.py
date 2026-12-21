@@ -125,6 +125,8 @@ async def record_fetch_state(
 
     now_utc: Final = datetime.now(timezone.utc)
     layers_list: Final = list(layers_applied)
+    from prisma.errors import PrismaError
+
     try:
         table: Final = AgentPolicyFetchStateRepository(prisma_client, use_writer=True).table
         await table.upsert(
@@ -154,15 +156,16 @@ async def record_fetch_state(
                 },
             },
         )
+    except (PrismaError, OSError, RuntimeError, TimeoutError, ValueError) as exc:
+        verbose_proxy_logger.warning("Failed to record agent policy fetch state: %s", exc)
+        return False
+    else:
         _mark_fetch_state_written(
             key_hash=key_hash,
             harness=harness,
             policy_checksum=policy_checksum,
         )
         return True
-    except Exception as exc:
-        verbose_proxy_logger.warning("Failed to record agent policy fetch state: %s", exc)
-        return False
 
 
 def schedule_fetch_state_write(
@@ -211,16 +214,6 @@ def schedule_fetch_state_write(
         return
 
 
-def _scope_filter(scope_type: ScopeType, scope_id: str) -> dict[str, object]:
-    if scope_type == "team" and scope_id:
-        return {"team_id": scope_id}
-    if scope_type == "org" and scope_id:
-        return {"org_id": scope_id}
-    if scope_type == "user" and scope_id:
-        return {"user_id": scope_id}
-    return {}
-
-
 def _token_scope_filter(scope_type: ScopeType, scope_id: str) -> dict[str, object]:
     if scope_type == "team" and scope_id:
         return {"team_id": scope_id}
@@ -264,6 +257,25 @@ def _classify_item(fetched_checksum: str | None, expected_checksum: str | None) 
     return "stale"
 
 
+def _is_token_active(tok: object, now_utc: datetime) -> bool:
+    if bool(getattr(tok, "blocked", False)):
+        return False
+    expires: object = getattr(tok, "expires", None)
+    if isinstance(expires, datetime):
+        exp_utc = expires if expires.tzinfo is not None else expires.replace(tzinfo=timezone.utc)
+        if exp_utc <= now_utc:
+            return False
+    elif isinstance(expires, str) and expires.strip():
+        try:
+            parsed = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+        except ValueError:
+            return True
+        exp_utc = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+        if exp_utc <= now_utc:
+            return False
+    return True
+
+
 async def get_fleet_status(
     prisma_client: "PrismaClient",
     *,
@@ -272,8 +284,10 @@ async def get_fleet_status(
     scope_id: str = "",
     harness: str = "claude_code",
     limit: int = 200,
+    now_utc: datetime | None = None,
 ) -> FleetStatusResponse:
     normalized_id: Final = "" if scope_type == "global" else scope_id.strip()
+    effective_now: Final = datetime.now(timezone.utc) if now_utc is None else now_utc
     checksum_cache: dict[tuple[str | None, str | None, str | None], str | None] = {}
 
     current_checksum: Final = await _resolve_checksum_for_tuple(
@@ -285,30 +299,35 @@ async def get_fleet_status(
         cache=checksum_cache,
     )
 
-    fetch_where: dict[str, object] = {"harness": harness}
-    fetch_where.update(_scope_filter(scope_type, normalized_id))
-    fetch_rows: Final = await AgentPolicyFetchStateRepository(prisma_client).table.find_many(
-        where=fetch_where,
-        take=limit,
-    )
-    fetch_by_hash: Final = {str(getattr(row, "key_hash", "")): row for row in fetch_rows}
-
     token_rows: list[object] = []
     verification_table: Final[object] = getattr(prisma_client.db, "litellm_verificationtoken", None)
     if verification_table is not None and hasattr(verification_table, "find_many"):
-        token_where: Final = _token_scope_filter(scope_type, normalized_id)
+        token_where: dict[str, object] = {
+            **_token_scope_filter(scope_type, normalized_id),
+            "NOT": {"blocked": True},
+            "OR": [{"expires": None}, {"expires": {"gt": effective_now}}],
+        }
         found_tokens = await verification_table.find_many(where=token_where, take=limit)
         if isinstance(found_tokens, list):
-            token_rows = found_tokens
+            token_rows = [tok for tok in found_tokens if _is_token_active(tok, effective_now)][:limit]
+
+    selected_hashes: Final = [
+        str(getattr(tok, "token", "") or "") for tok in token_rows if getattr(tok, "token", None)
+    ]
+
+    fetch_by_hash: dict[str, object] = {}
+    if selected_hashes:
+        fetch_rows: Final = await AgentPolicyFetchStateRepository(prisma_client).table.find_many(
+            where={"harness": harness, "key_hash": {"in": selected_hashes}},
+        )
+        fetch_by_hash = {str(getattr(row, "key_hash", "")): row for row in fetch_rows}
 
     items: list[FleetItemStatus] = []
-    seen_hashes: set[str] = set()
 
     for tok in token_rows:
         key_hash = str(getattr(tok, "token", "") or "")
         if not key_hash:
             continue
-        seen_hashes.add(key_hash)
         state = fetch_by_hash.get(key_hash)
         tok_org = getattr(tok, "organization_id", None)
         tok_team = getattr(tok, "team_id", None)
@@ -337,40 +356,6 @@ async def get_fleet_status(
                 layers_applied=layers,
                 last_status_code=getattr(state, "last_status_code", None) if state is not None else None,
                 last_fetched_at=getattr(state, "last_fetched_at", None) if state is not None else None,
-                status=status,
-            )
-        )
-
-    for key_hash, state in fetch_by_hash.items():
-        if not key_hash or key_hash in seen_hashes:
-            continue
-        state_org = getattr(state, "org_id", None)
-        state_team = getattr(state, "team_id", None)
-        state_user = getattr(state, "user_id", None)
-        expected = await _resolve_checksum_for_tuple(
-            prisma_client=prisma_client,
-            general_settings=general_settings,
-            org_id=str(state_org) if state_org else None,
-            team_id=str(state_team) if state_team else None,
-            user_id=str(state_user) if state_user else None,
-            cache=checksum_cache,
-        )
-        fetched_checksum = str(getattr(state, "policy_checksum", ""))
-        raw_layers_extra: object = getattr(state, "layers_applied", ()) or ()
-        layers = _STR_TUPLE_ADAPTER.validate_python(raw_layers_extra)
-        status = _classify_item(fetched_checksum, expected)
-        items.append(
-            FleetItemStatus(
-                key_hash=key_hash,
-                key_alias=getattr(state, "key_alias", None),
-                user_id=str(state_user) if state_user else None,
-                team_id=str(state_team) if state_team else None,
-                org_id=str(state_org) if state_org else None,
-                fetched_checksum=fetched_checksum,
-                expected_checksum=expected,
-                layers_applied=layers,
-                last_status_code=getattr(state, "last_status_code", None),
-                last_fetched_at=getattr(state, "last_fetched_at", None),
                 status=status,
             )
         )

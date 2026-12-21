@@ -222,3 +222,90 @@ async def test_fleet_endpoint_requires_proxy_admin_read() -> None:
         )
     assert resp.targeted == 0
     assert resp.on_latest == 0
+
+
+@pytest.mark.asyncio
+async def test_get_fleet_status_excludes_deleted_blocked_and_expired_keys_and_joins_by_selected_hashes() -> None:
+    expected_checksum = fleet.compute_harness_checksum({"allowManagedMcpServersOnly": True})
+    fixed_now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc)
+    policies = [
+        SimpleNamespace(
+            policy_id="pol-1",
+            scope_type="global",
+            scope_id="",
+            config={"claude_code": {"allowManagedMcpServersOnly": True}},
+            locked_keys=[],
+        )
+    ]
+    tokens = [
+        SimpleNamespace(
+            token="hash-active",
+            key_alias="active",
+            user_id="u1",
+            team_id=None,
+            organization_id=None,
+            blocked=False,
+            expires=datetime(2026, 12, 22, 12, 0, 0, tzinfo=timezone.utc),
+        ),
+        SimpleNamespace(
+            token="hash-blocked",
+            key_alias="blocked",
+            user_id="u2",
+            team_id=None,
+            organization_id=None,
+            blocked=True,
+            expires=None,
+        ),
+        SimpleNamespace(
+            token="hash-expired",
+            key_alias="expired",
+            user_id="u3",
+            team_id=None,
+            organization_id=None,
+            blocked=False,
+            expires=datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc),
+        ),
+    ]
+    fetch_states = [
+        SimpleNamespace(
+            key_hash="hash-active",
+            harness="claude_code",
+            key_alias="active",
+            user_id="u1",
+            team_id=None,
+            org_id=None,
+            policy_checksum=expected_checksum,
+            layers_applied=["global"],
+            last_status_code=200,
+            last_fetched_at=fixed_now,
+        ),
+        SimpleNamespace(
+            key_hash="hash-deleted",
+            harness="claude_code",
+            key_alias="deleted",
+            user_id="u4",
+            team_id=None,
+            org_id=None,
+            policy_checksum=expected_checksum,
+            layers_applied=["global"],
+            last_status_code=200,
+            last_fetched_at=fixed_now,
+        ),
+    ]
+    prisma = _make_fake_prisma(policies=policies, fetch_states=fetch_states, tokens=tokens)
+
+    result = await fleet.get_fleet_status(
+        prisma,
+        general_settings={},
+        scope_type="global",
+        scope_id="",
+        harness="claude_code",
+        limit=10,
+        now_utc=fixed_now,
+    )
+
+    assert result.targeted == 1
+    assert result.on_latest == 1
+    assert [item.key_hash for item in result.items] == ["hash-active"]
+    fetch_call_kwargs = prisma.db.litellm_agentpolicyfetchstate.find_many.await_args.kwargs
+    assert fetch_call_kwargs == {"where": {"harness": "claude_code", "key_hash": {"in": ["hash-active"]}}}
