@@ -3276,11 +3276,17 @@ async def test_gateway_initialize_never_serves_a_profile_caller_the_instructions
     assert (cached_by_a_default_caller, served) == ("instructions for default_credential", None)
 
 
-class _UpstreamKnowingOneCaller(ProfileUpstream):
-    def __call__(self, request: httpx2.Request) -> httpx2.Response:
-        if request.headers.get("authorization") != "Bearer caller-credential":
-            return httpx2.Response(401)
-        return super().__call__(request)
+def _bearer(credential: str) -> str:
+    return " ".join(("Bearer", credential))
+
+
+def _install_a_server_forwarding_the_callers_authorization(
+    monkeypatch: pytest.MonkeyPatch, upstream: ProfileUpstream
+) -> None:
+    forwards_caller_authorization: Final = plain_server().model_copy(
+        update={"auth_type": MCPAuth.none, "extra_headers": ["authorization"]}
+    )
+    install_profile_manager(monkeypatch, profile_manager(forwards_caller_authorization, upstream))
 
 
 async def _gateway_initialize_instructions_forwarding(authorization: str) -> str | None:
@@ -3296,17 +3302,29 @@ async def _gateway_initialize_instructions_forwarding(authorization: str) -> str
 async def test_gateway_initialize_serves_the_instructions_of_a_server_only_the_callers_credential_can_reach(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    upstream: Final = _UpstreamKnowingOneCaller()
-    forwards_caller_authorization: Final = plain_server().model_copy(
-        update={"auth_type": MCPAuth.none, "extra_headers": ["authorization"]}
-    )
-    install_profile_manager(monkeypatch, profile_manager(forwards_caller_authorization, upstream))
+    accepted: Final = _bearer("caller-credential")
+    upstream: Final = ProfileUpstream(only_accepts=accepted)
+    _install_a_server_forwarding_the_callers_authorization(monkeypatch, upstream)
 
-    to_a_rejected_caller: Final = await _gateway_initialize_instructions_forwarding("Bearer stranger")
-    to_the_next_caller: Final = await _gateway_initialize_instructions_forwarding("Bearer caller-credential")
+    to_a_refused_caller: Final = await _gateway_initialize_instructions_forwarding(_bearer("stranger"))
+    to_the_next_caller: Final = await _gateway_initialize_instructions_forwarding(accepted)
 
-    assert (to_a_rejected_caller, to_the_next_caller) == (None, "instructions for caller_credential")
-    assert {authorization for _, authorization in upstream.requests} == {"Bearer caller-credential"}
+    assert (to_a_refused_caller, to_the_next_caller) == (None, "instructions for caller_credential")
+    assert upstream.credentials_seen() == {accepted}
+
+
+@pytest.mark.asyncio
+async def test_gateway_initialize_serves_upstream_instructions_to_callers_connecting_at_the_same_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    accepted: Final = _bearer("caller-credential")
+    upstream: Final = ProfileUpstream(only_accepts=accepted)
+    _install_a_server_forwarding_the_callers_authorization(monkeypatch, upstream)
+
+    served: Final = await asyncio.gather(*(_gateway_initialize_instructions_forwarding(accepted) for _ in range(3)))
+
+    assert served == ["instructions for caller_credential"] * 3
+    assert upstream.authorizations("initialize") == (accepted,)
 
 
 def _oauth_scope() -> dict[str, object]:
