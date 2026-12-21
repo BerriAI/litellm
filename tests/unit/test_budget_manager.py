@@ -203,3 +203,27 @@ def test_projected_cost_sizes_an_inline_file_whose_filename_is_a_url(manager: li
     )
 
     assert large > small > _CURRENT_COST
+
+
+def test_create_budget_uses_call_time_instead_of_import_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm import budget_manager as budget_manager_module
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(litellm.BudgetManager, "_save_data_thread", lambda self: None)
+    call_time: Final = 2_000_000_000.0
+    monkeypatch.setattr(budget_manager_module.time, "time", lambda: call_time)
+
+    bm: Final = litellm.BudgetManager(project_name="call-time")
+    budget: Final = bm.create_budget(total_budget=10.0, user="alice", duration="daily")
+
+    assert budget["created_at"] == call_time
+    assert budget["last_updated_at"] == call_time
+
+    bm.user_dict["alice"]["current_cost"] = 5.0
+    bm.reset_on_duration("alice")
+    assert bm.get_current_cost("alice") == 5.0
+
+    explicit_time: Final = 1_900_000_000.0
+    explicit_budget: Final = bm.create_budget(total_budget=10.0, user="bob", duration="daily", created_at=explicit_time)
+    assert explicit_budget["created_at"] == explicit_time
+    assert explicit_budget["last_updated_at"] == explicit_time
