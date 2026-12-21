@@ -3427,9 +3427,10 @@ class _NonStringEnum(Enum):
     MEMBER = 1
 
 
-@patch("litellm.proxy.spend_tracking.spend_tracking_utils.should_store_prompts_and_responses_in_spend_logs")
-def test_redacted_request_stores_the_same_user_role_as_the_unredacted_request(mock_should_store: MagicMock) -> None:
-    mock_should_store.return_value = True
+def test_redacted_request_stores_the_same_user_role_as_the_unredacted_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
     litellm_params: Final = {
         "proxy_server_request": {
             "body": {
