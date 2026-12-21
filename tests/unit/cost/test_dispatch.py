@@ -6461,6 +6461,111 @@ def test_anthropic_us_data_residency_uplift_on_claude_4_6_and_later_models(_loca
     assert geo_completion_cost == pytest.approx(base_completion_cost * 1.1)
 
 
+_WINDOWED_ROW: Final = MappingProxyType(
+    {
+        "litellm_provider": "openai",
+        "mode": "responses",
+        "input_cost_per_token": 4e-6,
+        "cache_read_input_token_cost": 1e-6,
+        "cache_creation_input_token_cost": 5e-6,
+        "output_cost_per_token": 8e-6,
+        "input_cost_per_token_priority": 8e-6,
+        "cache_read_input_token_cost_priority": 2e-6,
+        "cache_creation_input_token_cost_priority": 10e-6,
+        "output_cost_per_token_priority": 16e-6,
+        "background_completion_window_discount_multiplier_2h": 0.75,
+        "background_completion_window_discount_multiplier_8h": 0.5,
+        "regional_processing_uplift_multiplier_eu": 1.5,
+    }
+)
+_WINDOWED_STANDARD_COST: Final = 1_000 * 4e-6 + 2_000 * 1e-6 + 3_000 * 5e-6 + 500 * 8e-6
+
+
+def _windowed_responses_cost(optional_params: Mapping[str, object], data_residency: str | None = None) -> float:
+    return completion_cost(
+        completion_response=ResponsesAPIResponse(
+            id="resp_windowed",
+            object="response",
+            status="completed",
+            created_at=1,
+            model="windowed-test",
+            output=[],
+            usage=ResponseAPIUsage(
+                input_tokens=6_000,
+                input_tokens_details={"cached_tokens": 2_000, "cache_write_tokens": 3_000},
+                output_tokens=500,
+                output_tokens_details={"reasoning_tokens": 200},
+                total_tokens=6_500,
+            ),
+        ),
+        model="openai/windowed-test",
+        custom_llm_provider="openai",
+        call_type="aresponses",
+        optional_params=dict(optional_params),
+        data_residency=data_residency,
+    )
+
+
+@pytest.mark.parametrize(
+    ("optional_params", "expected_factor"),
+    [
+        pytest.param({"background_options": {"completion_window": "2h"}}, 0.75, id="2h"),
+        pytest.param({"background_options": {"completion_window": "8h"}}, 0.5, id="8h"),
+        pytest.param(
+            {"background_options": {"completion_window": "2h"}, "service_tier": "default"},
+            0.75,
+            id="2h_default_tier",
+        ),
+        pytest.param({"background_options": {"completion_window": "soonest"}}, 1.0, id="soonest"),
+        pytest.param({"background_options": {"completion_window": "24h"}}, 1.0, id="unknown_window"),
+        pytest.param({"background_options": {"continuation_id": "bgc_1"}}, 1.0, id="options_without_a_window"),
+        pytest.param({"background_options": None}, 1.0, id="null_options"),
+        pytest.param({}, 1.0, id="no_options"),
+        pytest.param(
+            {"background_options": {"completion_window": "8h"}, "service_tier": "priority"},
+            2.0,
+            id="8h_priority_tier_is_not_discounted",
+        ),
+    ],
+)
+def test_openai_background_completion_window_discounts_every_token_rate_on_standard_processing(
+    _local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    optional_params: Mapping[str, object],
+    expected_factor: float,
+) -> None:
+    """A background Responses call is billed below Standard by the window its create request named, on input, cache
+    read, cache write, and output (reasoning included) alike, and only on Standard processing. The row here has its
+    own rates, where priority is twice Standard, so the factor is the only thing that moves."""
+    monkeypatch.setitem(litellm.model_cost, "openai/windowed-test", dict(_WINDOWED_ROW))
+
+    assert _windowed_responses_cost(optional_params) == pytest.approx(_WINDOWED_STANDARD_COST * expected_factor)
+
+
+def test_openai_background_completion_window_discount_compounds_with_the_regional_uplift(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "openai/windowed-test", dict(_WINDOWED_ROW))
+
+    cost: Final = _windowed_responses_cost({"background_options": {"completion_window": "8h"}}, data_residency="eu")
+
+    assert cost == pytest.approx(_WINDOWED_STANDARD_COST * 0.5 * 1.5)
+
+
+def test_a_row_without_completion_window_discounts_bills_a_windowed_call_at_standard(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/windowed-test",
+        {field: rate for field, rate in _WINDOWED_ROW.items() if not field.startswith("background_")},
+    )
+
+    cost: Final = _windowed_responses_cost({"background_options": {"completion_window": "8h"}})
+
+    assert cost == pytest.approx(_WINDOWED_STANDARD_COST)
+
+
 def test_gemini_cache_tokens_details_no_negative_values():
     """Ensure issue #18750 cache details remain non-negative after cost parsing."""
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (

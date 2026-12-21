@@ -602,14 +602,15 @@ async def responses_api(
                             response.id,
                         )
                         raise Exception("No model_id found in response hidden params")
+                    request_data: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(processor.data)
                     await managed_files_obj.store_unified_object_id(
                         unified_object_id=response.id,
-                        file_object=response,
+                        file_object=_with_requested_background_options(response, request_data),
                         litellm_parent_otel_span=None,
                         model_object_id=decrypted_response_id(response.id),
                         file_purpose="response",
                         user_api_key_dict=user_api_key_dict,
-                        request_tags=_background_response_spend_tags(processor.data),
+                        request_tags=_background_response_spend_tags(request_data),
                         persist_attribution=True,
                     )
 
@@ -1245,6 +1246,17 @@ def _without_managed_background_marker(request_data: Mapping[str, object]) -> Ma
             if key != MANAGED_BACKGROUND_RESPONSE_METADATA_KEY
         },
     }
+
+
+def _with_requested_background_options(
+    response: ResponsesAPIResponse, data: Mapping[str, object]
+) -> ResponsesAPIResponse:
+    """The response as it is stored for billing. The provider does not report the completion window back, and it
+    picks the rate the finished response is billed at."""
+    background_options: Final = data.get("background_options")
+    if not isinstance(background_options, dict):
+        return response
+    return response.model_copy(update={"background_options": background_options})
 
 
 def _streamed_background_data_generator(

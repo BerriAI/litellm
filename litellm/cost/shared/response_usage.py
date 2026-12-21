@@ -100,6 +100,14 @@ def normalize_service_tier(service_tier: object) -> str | None:
     return service_tier
 
 
+def requested_completion_window(optional_params: Mapping[str, object] | None) -> str | None:
+    """The `background_options.completion_window` a Responses API request asked for, which the provider's
+    response does not report back."""
+    background_options: Final = as_str_mapping(optional_params.get("background_options")) if optional_params else None
+    completion_window: Final = background_options.get("completion_window") if background_options else None
+    return completion_window if isinstance(completion_window, str) else None
+
+
 def served_image_service_tier(completion_response: object, usage_object: Usage | None) -> str | None:
     """Image requests never send a tier upstream, so only the tier the provider reports can price them."""
     return resolve_billable_service_tier(
