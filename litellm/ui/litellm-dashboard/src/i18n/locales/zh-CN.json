@@ -2076,6 +2076,7 @@
       "loading": "正在加载评论…",
       "error": "无法加载评论。请重试。",
       "empty": "没有未解决的评论",
+      "saveError": "无法保存更改。请重试。",
       "unavailable": "此讨论已不可用。请复制回复或取消。",
       "noResolved": "没有已解决的评论"
     },
@@ -20611,7 +20612,7 @@
         "unknownDate": "日期未知"
       },
       "costs": {
-        "perSecondTooltip": "每百万 Token 成本，/s 表示每秒输出成本",
+        "perSecondTooltip": "每百万 Token 成本，/s 表示每秒输入或输出成本",
         "tooltip": "每百万 Token 成本",
         "input": "输入",
         "output": "输出"
@@ -21396,6 +21397,7 @@
     "overridesCostMap": "覆盖模型定价表中的 {{fields}}",
     "inputPerMillion": "输入：{{cost}} 美元/百万 Token",
     "outputPerMillion": "输出：{{cost}} 美元/百万 Token",
+    "inputPerSecond": "输入：{{cost}}",
     "outputPerSecond": "输出：{{cost}}",
     "outputPerSecondTier": "输出（{{resolution}}）：{{cost}}"
   },

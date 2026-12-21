@@ -146,7 +146,7 @@ from litellm.litellm_core_utils.mock_functions import (
     mock_embedding,
     mock_image_generation,
 )
-from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
+from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response as get_content_from_model_response,  # noqa: PLC0414  # public re-export
 )
@@ -5162,7 +5162,9 @@ def completion(
                 "aws_region_name", None
             )  # support region-based pricing for bedrock
 
-        logging.set_per_call_pricing(per_call_model_info(model, custom_llm_provider, kwargs, "chat"))
+        logging.set_per_call_pricing(
+            per_call_model_info(model, custom_llm_provider, kwargs, "chat"), request_set_prices(kwargs)
+        )
         ### BUILD CUSTOM PROMPT TEMPLATE -- IF GIVEN ###
         custom_prompt_dict: dict[str, dict[str, object]] = {}  # mutable-ok: filled in per template field below
         if initial_prompt_value or roles or final_prompt_value or bos_token or eos_token:
@@ -6147,7 +6149,9 @@ def embedding(
     )
 
     logging: Final[LiteLLMLoggingObj] = litellm_logging_obj
-    logging.set_per_call_pricing(per_call_model_info(model, custom_llm_provider, request_kwargs, "embedding"))
+    logging.set_per_call_pricing(
+        per_call_model_info(model, custom_llm_provider, request_kwargs, "embedding"), request_set_prices(request_kwargs)
+    )
     logging.update_environment_variables(
         model=model,
         user=user,

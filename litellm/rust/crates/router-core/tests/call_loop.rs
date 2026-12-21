@@ -554,6 +554,17 @@ fn a_responses_message_without_a_role() -> AttemptError {
     failed
 }
 
+fn thinking_bound_to_another_conversation() -> AttemptError {
+    let mut failed = failure(FailureKind::BadRequest, 400);
+    failed.classes = ["BadRequestError".into()].into();
+    failed.names_provider = true;
+    failed.detail = Some(
+        "litellm.BadRequestError: AnthropicException - messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."
+            .into(),
+    );
+    failed
+}
+
 fn create_may_exist() -> AttemptError {
     let mut failed = failure(FailureKind::Timeout, 408);
     failed.create_may_exist = true;
@@ -2794,6 +2805,30 @@ async fn a_responses_message_without_a_role_is_neither_retried_nor_falls_back(
     let refused = router.call(Op::from("aresponses"), request()).await;
     assert!(
         matches!(refused, Err(Error::Attempt { failure: failed, .. }) if failed.is_a("MissingResponsesMessageRoleError"))
+    );
+    assert_eq!((host.retries(), host.selected().len()), (0, 1));
+}
+
+#[rstest]
+#[case::fallbacks(json!({"num_retries": 3, "fallbacks": [{"primary": ["backup"]}]}))]
+#[case::default_fallbacks(json!({"num_retries": 3, "default_fallbacks": ["backup"]}))]
+#[tokio::test]
+async fn thinking_bound_to_another_conversation_is_neither_retried_nor_falls_back(
+    config: RouterConfig,
+    #[case] dynamic: Value,
+) {
+    let mut config = config;
+    config.retry_policy = serde_json::from_value(json!({"BadRequestErrorRetries": 2})).unwrap();
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![thinking_bound_to_another_conversation()],
+    ));
+    let router = router(config, dynamic, host.clone());
+    let refused = router
+        .call(Op::from("aanthropic_messages"), request())
+        .await;
+    assert!(
+        matches!(refused, Err(Error::Attempt { failure: failed, .. }) if failed.status == Some(400))
     );
     assert_eq!((host.retries(), host.selected().len()), (0, 1));
 }

@@ -2327,6 +2327,7 @@
       "loading": "Loading comments…",
       "error": "Couldn’t load comments. Try again.",
       "empty": "No open comments",
+      "saveError": "Couldn’t save changes. Try again.",
       "unavailable": "This thread is unavailable. Copy your reply or cancel.",
       "noResolved": "No resolved comments"
     },
@@ -21022,7 +21023,7 @@
         "unknownDate": "Unknown date"
       },
       "costs": {
-        "perSecondTooltip": "Cost per 1M tokens; /s is cost per second of output",
+        "perSecondTooltip": "Cost per 1M tokens; /s is cost per second of input or output",
         "tooltip": "Cost per 1M tokens",
         "input": "IN",
         "output": "OUT"
@@ -21807,6 +21808,7 @@
     "overridesCostMap": "Overrides the model cost map for {{fields}}",
     "inputPerMillion": "Input: ${{cost}}/1M tokens",
     "outputPerMillion": "Output: ${{cost}}/1M tokens",
+    "inputPerSecond": "Input: {{cost}}",
     "outputPerSecond": "Output: {{cost}}",
     "outputPerSecondTier": "Output ({{resolution}}): {{cost}}"
   },
