@@ -148,6 +148,8 @@ _SPEND_LOGS_PK_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 
+MEMORY_OWNER_DELETION_MIGRATION: Final = "20261221010000_memory_owner_deletion"
+
 PARTITIONED_SPEND_LOGS_PUSH_ERROR = (
     "LiteLLM_SpendLogs is a partitioned table (see litellm/scripts/db/partition_spend_logs.sql), "
     'so its primary key must include the partition key ("startTime"). `prisma db push` '
@@ -1489,6 +1491,38 @@ class ProxyExtrasDBManager:
         )
 
     @staticmethod
+    def apply_memory_owner_deletion_triggers() -> None:
+        """`prisma db push` applies the schema without running migrations, so the
+        owner-delete triggers that clear scoped memory notes have to be installed
+        directly after a push. Safe to re-run: the migration drops and recreates them."""
+        migration: Final = (
+            Path(ProxyExtrasDBManager._get_prisma_dir()) / "migrations" / MEMORY_OWNER_DELETION_MIGRATION / "migration.sql"
+        )
+        if not migration.is_file():
+            return
+        schema_path: Final = ProxyExtrasDBManager._get_prisma_dir() + "/schema.prisma"
+        try:
+            prisma_toolchain.run_prisma(
+                [
+                    _get_prisma_command(),
+                    "db",
+                    "execute",
+                    "--schema",
+                    schema_path,
+                    "--file",
+                    str(migration),
+                ],
+                timeout=prisma_command_timeout(),
+                env=_get_prisma_env(),
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+            logger.warning(
+                "Could not install the memory owner deletion triggers after prisma db push, so deleting a "
+                "user, team, or organization leaves its memory notes behind until a migrate deploy runs: %s",
+                e,
+            )
+
+    @staticmethod
     def setup_database(use_migrate: bool = False, use_v2_resolver: bool = False) -> bool:
         """
         Set up the database using either prisma migrate or prisma db push
@@ -1515,6 +1549,8 @@ class ProxyExtrasDBManager:
             return False
         ProxyExtrasDBManager.repair_invalid_indexes()
         ProxyExtrasDBManager.apply_replica_identity_full_if_requested()
+        if not use_migrate:
+            ProxyExtrasDBManager.apply_memory_owner_deletion_triggers()
         return True
 
     @staticmethod
