@@ -344,22 +344,27 @@ async def _load_active_tokens(
         {"OR": [{"blocked": None}, {"blocked": False}]},
         {"OR": [{"expires": None}, {"expires": {"gt": effective_now}}]},
     )
-    if scope_type == "org" and normalized_id and org_team_ids:
-        org_clause: Final[Mapping[str, object]] = {
-            "OR": [
-                {"organization_id": normalized_id},
+    token_where: Final[Mapping[str, object]] = (
+        {
+            "AND": [
+                *base_clauses,
                 {
-                    "organization_id": None,
-                    "team_id": {"in": list(org_team_ids)},  # bounded-ok: capped by _MAX_ORG_TEAMS (1000)
+                    "OR": [
+                        {"organization_id": normalized_id},
+                        {
+                            "organization_id": None,
+                            "team_id": {"in": list(org_team_ids)},  # bounded-ok: capped by _MAX_ORG_TEAMS (1000)
+                        },
+                    ]
                 },
             ]
         }
-        token_where: Final[Mapping[str, object]] = {"AND": [*base_clauses, org_clause]}
-    else:
-        token_where = {
+        if scope_type == "org" and normalized_id and org_team_ids
+        else {
             **_token_scope_filter(scope_type, normalized_id),
             "AND": list(base_clauses),
         }
+    )
     found_tokens: Final[Sequence[object]] = await verification_table.find_many(where=token_where, take=limit)
     return tuple(tok for tok in found_tokens if _is_token_active(tok, effective_now))[:limit]
 
