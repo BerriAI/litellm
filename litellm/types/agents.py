@@ -311,7 +311,12 @@ class AgentKeySummary(LiteLLMBaseModel):
     key_name: str | None = None
 
 
+def _unversioned(value: object) -> bool:
+    return value is None
+
+
 class AgentResponse(LiteLLMBaseModel):
+    version: int | None = Field(default=None, ge=0, exclude_if=_unversioned)
     identity: AgentIdentityBinding | None = None
     identity_managed: bool = False
     enabled: bool = True

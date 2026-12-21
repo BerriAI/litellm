@@ -25,6 +25,7 @@ from litellm.proxy.agent_endpoints.managed_identity import (
     raise_identity_failure,
 )
 from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
+from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.proxy.management_helpers.object_permission_utils import (
     prepare_object_permission_upsert,
 )
@@ -142,7 +143,7 @@ class AgentTableClient(Protocol):
     ) -> AgentRecord | None: ...
 
 
-def agents_table(prisma_client: PrismaClient) -> AgentTableClient:
+def agents_table(prisma_client: PrismaClient | WriterPinnedClient) -> AgentTableClient:
     table: Final[AgentTableClient] = AgentsRepository(prisma_client).table  # pyright: ignore[reportAssignmentType]  # prisma rows type model_dump() as dict[str, Any]
     return table
 
@@ -528,38 +529,35 @@ class AgentRegistry:
     def register_agent(self, agent_config: AgentResponse):
         self.agent_list.append(agent_config)
 
-    def detach_access_group(self, agent_ids: Sequence[str], access_group_id: str) -> None:
+    async def detach_access_group(self, agent_ids: Sequence[str], access_group_id: str) -> None:
         if not agent_ids:
             return
         affected: Final = frozenset(agent_ids)
-        for index, agent in enumerate(self.agent_list):
-            if agent.agent_id in affected:
-                remaining = tuple(group for group in (agent.access_group_ids or ()) if group != access_group_id)
-                self.agent_list[index] = agent.model_copy(update={"access_group_ids": remaining})
+        async with AGENT_RECONCILE_LOCK:
+            for index, agent in enumerate(self.agent_list):
+                if agent.agent_id in affected:
+                    remaining = tuple(group for group in (agent.access_group_ids or ()) if group != access_group_id)
+                    self.agent_list[index] = agent.model_copy(update={"access_group_ids": remaining})
 
     async def apply_committed_agent(
         self, prisma_client: PrismaClient, agent_id: str, committed: AgentResponse | None
     ) -> None:
         # Commit acknowledgements can arrive out of order, including after a delete, so the newest row wins.
         async with AGENT_RECONCILE_LOCK:
-            row: Final = await self._newest_agent(prisma_client, agent_id, committed)
+            try:
+                row: Final = await AgentsRepository(prisma_client, use_writer=True).table.find_unique(
+                    where={"agent_id": agent_id}, include={"object_permission": True, "identity": True}
+                )
+            except Exception as exc:  # noqa: BLE001  # a subsequent cache miss retries the primary read
+                verbose_proxy_logger.warning("Agent reload after a save failed: %s", type(exc).__name__)
+                current: Final = self.get_agent_by_id(agent_id)
+                if committed is None or (current and (current.version or 0) < (committed.version or 0)):
+                    self._evict_db_agent(agent_id)
+                return
             if row is None:
                 self._evict_db_agent(agent_id)
             else:
-                self.register_agent_from_db(row)
-
-    @staticmethod
-    async def _newest_agent(
-        prisma_client: PrismaClient, agent_id: str, committed: AgentResponse | None
-    ) -> Mapping[str, object] | None:
-        try:
-            row: Final = await AgentsRepository(prisma_client, use_writer=True).table.find_unique(
-                where={"agent_id": agent_id}, include={"object_permission": True, "identity": True}
-            )
-        except Exception as exc:  # noqa: BLE001  # what this worker just saved still beats what it served before
-            verbose_proxy_logger.warning("Agent reload after a save failed: %s", type(exc).__name__)
-            return None if committed is None else committed.model_dump()
-        return None if row is None else row.model_dump()
+                self.register_agent_from_db(row.model_dump())
 
     def deregister_agent(self, agent_name: str):
         self.agent_list = [agent for agent in self.agent_list if agent.agent_name != agent_name]
@@ -653,7 +651,11 @@ class AgentRegistry:
             # create a stable hash id for config item
             config_hash = self._create_agent_id(agent_config_item)
 
-            self.register_agent(agent_config=AgentResponse(agent_id=config_hash, **agent_config_item))
+            self.register_agent(
+                agent_config=AgentResponse.model_validate(
+                    {**agent_config_item, "agent_id": config_hash, "version": None}
+                )
+            )
 
     def load_agents_from_db_and_config(
         self,
@@ -1085,7 +1087,7 @@ class AgentRegistry:
         Get all agents from the database
         """
         try:
-            agents_from_db: Final = await agents_table(prisma_client).find_many(
+            agents_from_db: Final = await agents_table(WriterPinnedClient(prisma_client.db)).find_many(
                 order={"created_at": "desc"},
                 include={"object_permission": True, "identity": True},
             )

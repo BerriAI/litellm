@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, NonCallableMagicMock
 
 import pytest
 from fastapi import HTTPException
@@ -1400,13 +1400,59 @@ async def test_late_publication_cannot_resurrect_a_deleted_agent_or_replace_its_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("current_version", (None, 4, 5))
+async def test_failed_reread_does_not_undo_a_rename_a_group_removal_or_a_deletion(
+    current_version: int | None,
+) -> None:
+    registry: Final = AgentRegistry()
+    old: Final = AgentResponse(
+        agent_id="stable", agent_name="before", agent_card_params={}, access_group_ids=["removed"], version=4
+    )
+    current: Final = old.model_copy(
+        update={
+            "agent_name": "after" if current_version == 5 else "before",
+            "version": current_version,
+            "access_group_ids": [],
+        }
+    )
+    if current_version is not None:
+        registry.register_agent_from_db(current.model_dump())
+    client: Final = MagicMock()
+    client.writer_db.litellm_agentstable.find_unique = AsyncMock(side_effect=TimeoutError)
+    await Saved(old.agent_id, 4, old).publish(client, registry)
+    assert registry.get_agent_list() == (() if current_version is None else (current,))
+
+
+@pytest.mark.asyncio
+async def test_failed_reread_invalidates_a_known_stale_version_until_refresh() -> None:
+    registry: Final = AgentRegistry()
+    cached: Final = AgentResponse(agent_id="stable", agent_name="before", agent_card_params={}, version=2)
+    registry.register_agent_from_db(cached.model_dump())
+    client: Final = MagicMock()
+    client.writer_db.litellm_agentstable.find_unique = AsyncMock(side_effect=TimeoutError)
+    await Saved(cached.agent_id, 3, cached).publish(client, registry)
+    assert registry.get_agent_list() == ()
+
+
+def test_unreadable_rename_cannot_route_the_previous_identity_or_a_shadow_config() -> None:
+    registry: Final = AgentRegistry()
+    before: Final = AgentResponse(agent_id="stable", agent_name="before", agent_card_params={})
+    registry.register_agent_from_db(before.model_dump())
+    assert not registry.register_agent_from_db(
+        {**before.model_dump(), "agent_name": "after", "execution_mode": "future-mode"}
+    )
+    registry.load_agents_from_config([{"agent_name": "after", "agent_card_params": _sample_agent_card_params()}])
+    assert registry.get_agent_list() == ()
+
+
+@pytest.mark.asyncio
 async def test_delayed_publication_and_periodic_reload_use_the_latest_primary_version() -> None:
     registry: Final = AgentRegistry()
     old: Final = AgentResponse(agent_id="agent-123", agent_name="before", agent_card_params={}, rpm_limit=40)
     latest: Final = _stored_agent_row({"agent_name": "after", "rpm_limit": 50})
     stale: Final = _stored_agent_row(old.model_dump(exclude_none=True))
     primary: Final = MagicMock(
-        litellm_agentstable=MagicMock(
+        litellm_agentstable=NonCallableMagicMock(
             find_unique=AsyncMock(return_value=latest), find_many=AsyncMock(return_value=[latest])
         )
     )
