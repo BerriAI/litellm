@@ -29,7 +29,7 @@ export function ModelPricingSummary({ model }: { model: PricingFields }) {
   const { t } = useTranslation();
   const { inputCost, outputCost, inputPerSecond, outputPerSecond: perSecond } = shownCosts(model);
 
-  const hasPrice = inputCost != null || outputCost != null || inputPerSecond != null || perSecond != null;
+  const hasPrice = [inputCost, outputCost, inputPerSecond, perSecond].some((cost) => cost != null);
 
   if (!hasPrice) {
     return <p className="mt-2 text-sm text-muted-foreground">-</p>;
@@ -37,7 +37,9 @@ export function ModelPricingSummary({ model }: { model: PricingFields }) {
 
   return (
     <div className="mt-2">
-      {inputCost != null && <p className="text-sm">{t("modelPricingSummary.inputPerMillion", { cost: model.input_cost })}</p>}
+      {inputCost != null && (
+        <p className="text-sm">{t("modelPricingSummary.inputPerMillion", { cost: model.input_cost })}</p>
+      )}
       {outputCost != null && (
         <p className="text-sm">{t("modelPricingSummary.outputPerMillion", { cost: model.output_cost })}</p>
       )}
