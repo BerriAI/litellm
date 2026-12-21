@@ -387,7 +387,7 @@ def test_semantic_cache_key_still_separates_models_and_params():
 
 
 _SKY_QUESTION: Final = [{"role": "user", "content": "What color is the sky?"}]
-_SKY_QUESTION_UNSCOPED_KEY: Final = "7bf42ca0dec52841b822287d80d3bf69ad075bc5ee9b491923c2121c3b9ed4ed"
+_SKY_QUESTION_UNSCOPED_KEY: Final = "41df9a38c46e9e3a3a12f86589da339ceeca68d420c8da61133d5aee14867537"
 _TEAM_A_PARTITION: Final = "e7ca10db5f804c755b85896a23adb4d3d79a0cf2f96f47f698019dee5b926264"
 _TEAM_A_SKY_KEY: Final = f"{_SKY_QUESTION_UNSCOPED_KEY}:{_TEAM_A_PARTITION}"
 
@@ -548,6 +548,18 @@ def test_exact_cache_key_keeps_field_boundaries():
     assert with_temperature == cache.get_cache_key(
         model="gpt-4o-mini", prompt="Tell me the refund policy", temperature=0.7
     )
+
+
+def test_exact_cache_key_keeps_user_and_temperature_boundaries():
+    cache = Cache(type=LiteLLMCacheType.LOCAL)
+    messages = [{"role": "user", "content": "hi"}]
+    with_temperature = cache.get_cache_key(
+        model="gpt-4o-mini", messages=messages, user="alice", temperature=0.7
+    )
+    temperature_in_user = cache.get_cache_key(
+        model="gpt-4o-mini", messages=messages, user="alicetemperature: 0.7"
+    )
+    assert with_temperature != temperature_in_user
 
 
 @pytest.mark.parametrize(
@@ -2787,7 +2799,7 @@ _KEY_PREIMAGE_CASES: Final = MappingProxyType(
 
 @pytest.mark.parametrize("case", _KEY_PREIMAGE_CASES.values(), ids=_KEY_PREIMAGE_CASES.keys())
 def test_cache_key_stays_the_sha256_of_the_formatted_request(case: object) -> None:
-    expected: Final = hashlib.sha256(f"model: mmessages: {case}stream: True".encode()).hexdigest()
+    expected: Final = hashlib.sha256(f"model: 'm'messages: {case}stream: True".encode()).hexdigest()
 
     assert Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(model="m", messages=case, stream=True) == expected
 
@@ -2799,7 +2811,7 @@ def test_extra_body_cache_key_formats_any_accepted_value_like_the_request(
 ) -> None:
     monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", provider_specific_params_keyed)
     extra_body: Final = {"payload": case}
-    expected: Final = hashlib.sha256(f"model: mmessages: hiextra_body: {extra_body}".encode()).hexdigest()
+    expected: Final = hashlib.sha256(f"model: 'm'messages: 'hi'extra_body: {extra_body}".encode()).hexdigest()
 
     assert Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(model="m", messages="hi", extra_body=extra_body) == expected
 
