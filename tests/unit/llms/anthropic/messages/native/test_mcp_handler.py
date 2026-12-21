@@ -204,7 +204,7 @@ async def test_anthropic_messages_with_mcp_forwards_the_callers_mcp_credentials(
         guardrail_context={"metadata": {"guardrails": ("block-all",)}},
     )
 
-    process = AsyncMock(return_value=([], {}))
+    process = AsyncMock(return_value=([], {"t": "deepwiki"}))
     execute = AsyncMock(return_value=[{"tool_call_id": "toolu_1", "result": "ok", "name": "t"}])
     responses = [
         {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "toolu_1", "name": "t", "input": {}}]},
@@ -482,3 +482,128 @@ async def test_anthropic_messages_with_mcp_loads_a_filtered_routes_beta_map_off_
 @pytest.mark.asyncio
 async def test_anthropic_messages_with_mcp_never_loads_the_beta_map_for_first_party_anthropic():
     assert await _mcp_safeguards_turn_recording_beta_map_loads("anthropic", "claude-sonnet-4-6") == ()
+
+
+def _served_gateway(tool_name: str = "image_understand"):
+    """Gateway listing stubs: one injected tool, mapped to its server."""
+    from mcp.types import Tool
+
+    served = [Tool(name=tool_name, description="Describe an image", inputSchema={"type": "object"})]
+    return AsyncMock(return_value=(served, {tool_name: "image-server"}))
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_with_mcp_returns_a_client_owned_turn_instead_of_executing_it():
+    """
+    Regression test (#37031): a turn that carries a client-owned tool_use must go back to the client.
+
+    Given: The model asks for one injected tool and one tool the client owns, in the same turn
+    When:  The gateway loop handles that turn
+    Then:  Nothing is executed server-side and the client receives only its own block
+
+    Handing the whole turn to the executor is what produced the swallowed
+    ``Error executing tool: 'Read'``: the client's tools have no server in ``tool_server_map``, so the lookup
+    raised and the model was told its own tools were broken.
+    """
+    from litellm.llms.anthropic.messages.native import mcp_handler
+    from litellm.responses.mcp.request_context import MCPRequestContext
+
+    execute = AsyncMock()
+    mixed_turn = {
+        "stop_reason": "tool_use",
+        "content": [
+            {"type": "tool_use", "id": "toolu_mcp", "name": "image_understand", "input": {"image": "a.png"}},
+            {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hosts"}},
+        ],
+    }
+    anthropic_messages_mock = AsyncMock(return_value=mixed_turn)
+
+    with (
+        patch.object(MCPRequestContext, "resolve", return_value=MCPRequestContext(user_api_key_auth="auth")),
+        patch.object(
+            import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
+            "process_mcp_tools_without_openai_transform",
+            new=_served_gateway(),
+        ),
+        patch.object(
+            import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
+            "execute_tool_calls",
+            new=execute,
+        ),
+        patch("litellm.anthropic_messages", new=anthropic_messages_mock),
+    ):
+        result = await mcp_handler.anthropic_messages_with_mcp(
+            max_tokens=100,
+            messages=[{"role": "user", "content": "summarise the image and read the file"}],
+            model="claude-sonnet-4-5",
+            tools=[MCP_REFERENCE],
+        )
+
+    assert not execute.called, "The client's own tool_use must never reach the gateway executor"
+    assert anthropic_messages_mock.await_count == 1, "The turn goes back to the client, so the model is not called again"
+    assert [block["name"] for block in result["content"]] == ["Read"], (
+        "The client must receive its own tool_use and nothing else"
+    )
+    assert result["stop_reason"] == "tool_use"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_with_mcp_passes_a_client_only_turn_through_untouched():
+    """
+    Regression test (#37031): a turn with no injected tool_use is the client's business.
+
+    Given: The model asks only for a tool the client owns
+    When:  The gateway loop handles that turn
+    Then:  The turn is returned unchanged and nothing is executed
+    """
+    from litellm.llms.anthropic.messages.native import mcp_handler
+    from litellm.responses.mcp.request_context import MCPRequestContext
+
+    execute = AsyncMock()
+    client_turn = {
+        "stop_reason": "tool_use",
+        "content": [{"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hosts"}}],
+    }
+
+    with (
+        patch.object(MCPRequestContext, "resolve", return_value=MCPRequestContext(user_api_key_auth="auth")),
+        patch.object(
+            import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
+            "process_mcp_tools_without_openai_transform",
+            new=_served_gateway(),
+        ),
+        patch.object(
+            import_module("litellm.responses.mcp.litellm_proxy_mcp_handler").LiteLLM_Proxy_MCP_Handler,
+            "execute_tool_calls",
+            new=execute,
+        ),
+        patch("litellm.anthropic_messages", new=AsyncMock(return_value=client_turn)),
+    ):
+        result = await mcp_handler.anthropic_messages_with_mcp(
+            max_tokens=100,
+            messages=[{"role": "user", "content": "read the file"}],
+            model="claude-sonnet-4-5",
+            tools=[MCP_REFERENCE],
+        )
+
+    assert not execute.called
+    assert result == client_turn
+
+
+def test_without_owned_blocks_strips_only_injected_tool_use_blocks():
+    """The client must never see a tool_use block for a tool the gateway injected and ran."""
+    from litellm.llms.anthropic.messages.native.mcp_handler import _without_owned_blocks
+
+    response = {
+        "stop_reason": "tool_use",
+        "content": [
+            {"type": "text", "text": "here you go"},
+            {"type": "tool_use", "id": "toolu_mcp", "name": "image_understand", "input": {}},
+            {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {}},
+        ],
+    }
+
+    stripped = _without_owned_blocks(response, {"image_understand": "image-server"})
+
+    assert [block.get("id") for block in stripped["content"]] == [None, "toolu_read"]
+    assert stripped["stop_reason"] == "tool_use"
