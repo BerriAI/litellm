@@ -858,6 +858,20 @@ class AgentRegistry:
         prisma_client: PrismaClient,
         updated_by: str,
     ) -> AgentResponse:
+        """
+        Patch an agent in the database.
+
+        Get the existing agent from the database and patch it with the new values.
+
+        Args:
+            agent_id: The ID of the agent to patch
+            agent: The new agent values to patch
+            prisma_client: The Prisma client to use
+            updated_by: The user ID of the user who is patching the agent
+
+        Returns:
+            The patched agent
+        """
         async with prisma_client.db.tx() as tx:
             written, effects = await self.patch_agent_in_transaction(agent_id, agent, tx, updated_by)
         await effects.run_after_commit()
