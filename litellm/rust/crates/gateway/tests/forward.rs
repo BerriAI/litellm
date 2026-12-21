@@ -354,12 +354,31 @@ fn serving(provider: &wiremock::MockServer, settings: &str) -> String {
     )
 }
 
+const REGISTERED_ROUTES: &str = "  pass_through_endpoints: [{path: /external, target: https://upstream.invalid, include_subpath: true}]\nsearch_tools: [{search_tool_name: docs, litellm_params: {search_provider: tavily}}]";
+
 #[rstest]
+#[case::no_registrations("")]
+#[case::beside_registered_routes(REGISTERED_ROUTES)]
+#[case::general_search_tools(
+    "  search_tools: [{search_tool_name: docs, litellm_params: {search_provider: tavily}}]"
+)]
+#[case::another_segment(
+    "  pass_through_endpoints: [{path: /v, target: https://upstream.invalid, include_subpath: true}]"
+)]
+#[case::parent_without_subpaths(
+    "  pass_through_endpoints: [{path: /v1, target: https://upstream.invalid}]"
+)]
+#[case::integer_parameter(
+    "  pass_through_endpoints: [{path: '/v1/{id:int}', target: https://upstream.invalid}]"
+)]
+#[case::pass_through_under_a_root_with_a_trailing_slash(
+    "  pass_through_endpoints: [{path: /messages, target: https://upstream.invalid}]\nenvironment_variables: {SERVER_ROOT_PATH: /v1/}"
+)]
 #[tokio::test]
-async fn a_master_key_callers_messages_request_is_answered_in_rust() {
+async fn a_master_key_callers_messages_request_is_answered_in_rust(#[case] settings: &str) {
     let (python, mut received) = python().await;
     let provider = provider().await;
-    let gateway = configured_gateway(python, &serving(&provider, "")).await;
+    let gateway = configured_gateway(python, &serving(&provider, settings)).await;
 
     let response = post_as(gateway, "/v1/messages", MASTER_KEY).await;
 
@@ -405,6 +424,76 @@ const GPT: &str = r#"{"model":"gpt","max_tokens":8,"messages":[{"role":"user","c
 const NOPE: &str = r#"{"model":"nope","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
 
 #[rstest]
+#[case::pass_through_under_the_server_root(
+    "  pass_through_endpoints: [{path: /messages, target: https://upstream.invalid}]\nenvironment_variables: {SERVER_ROOT_PATH: /v1}",
+    "/v1/messages",
+    MASTER_KEY,
+    CLAUDE,
+    "python; reason=route"
+)]
+#[case::registered_search(
+    REGISTERED_ROUTES,
+    "/v1/search/docs",
+    MASTER_KEY,
+    "{}",
+    "python; reason=route"
+)]
+#[case::registered_pass_through(
+    REGISTERED_ROUTES,
+    "/external",
+    MASTER_KEY,
+    "{}",
+    "python; reason=route"
+)]
+#[case::registered_child(
+    REGISTERED_ROUTES,
+    "/external/nested",
+    MASTER_KEY,
+    "{}",
+    "python; reason=route"
+)]
+#[case::exact_overlap(
+    "  pass_through_endpoints: [{path: /v1/messages, target: https://upstream.invalid}]",
+    "/v1/messages",
+    MASTER_KEY,
+    CLAUDE,
+    "python; reason=settings"
+)]
+#[case::matching_auth_without_a_target(
+    "  pass_through_endpoints: [{path: /v1/messages, methods: [GET]}]",
+    "/v1/messages",
+    MASTER_KEY,
+    CLAUDE,
+    "python; reason=settings"
+)]
+#[case::parameter_overlap(
+    "  pass_through_endpoints: [{path: '/v1/{action}', target: https://upstream.invalid}]",
+    "/v1/messages",
+    MASTER_KEY,
+    CLAUDE,
+    "python; reason=settings"
+)]
+#[case::catch_all(
+    "  pass_through_endpoints: [{path: '/{rest:path}', target: https://upstream.invalid}]",
+    "/v1/messages",
+    MASTER_KEY,
+    CLAUDE,
+    "python; reason=settings"
+)]
+#[case::templated_subtree(
+    "  pass_through_endpoints: [{path: '/{version}', target: https://upstream.invalid, include_subpath: true}]",
+    "/v1/messages",
+    MASTER_KEY,
+    CLAUDE,
+    "python; reason=settings"
+)]
+#[case::search_interception(
+    "search_tools: [{search_tool_name: docs}]\nlitellm_settings: {callbacks: [websearch_interception]}",
+    "/v1/messages",
+    MASTER_KEY,
+    r#"{"model":"claude","messages":[],"tools":[{"type":"web_search_20250305","name":"web_search"}]}"#,
+    "python; reason=settings"
+)]
 #[case::another_route("", "/v1/chat/completions", MASTER_KEY, CLAUDE, "python; reason=route")]
 #[case::another_caller(
     "",
@@ -681,4 +770,258 @@ async fn an_admitted_virtual_key_is_looked_up_once() {
     );
     assert_eq!(held.key_reads(), 1);
     assert!(received.try_recv().is_err());
+}
+
+/// Caches the customer app definition Python read before the outage.
+async fn cache_apps(
+    cache: &litellm_redis_store::auth_cache::AuthCache,
+    resource_type: Option<&str>,
+) {
+    let definition =
+        litellm_python_compat::json::from_json(serde_json::json!({"resource_type": resource_type}));
+    cache
+        .set(
+            None,
+            &litellm_redis_store::auth_cache::AuthObject::CustomerAppDefinition,
+            definition,
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+#[rstest]
+#[case::allowed_while_the_database_is_unavailable(
+    "  allow_requests_on_db_unavailable: true\n",
+    None,
+    "rust",
+    1
+)]
+#[case::not_allowed("", None, "python; reason=credential", 0)]
+#[case::allowed_while_customer_apps_are_defined(
+    "  allow_requests_on_db_unavailable: true\n",
+    Some("team"),
+    "python; reason=settings",
+    0
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_first_presented_during_an_outage_is_served_in_rust_only_when_the_operator_allows_it(
+    #[case] settings: &str,
+    #[case] apps_over: Option<&str>,
+    #[case] served_by: &str,
+    #[case] provider_calls: usize,
+) {
+    let (python, mut forwarded) = python().await;
+    let provider = provider().await;
+    let cache = keys::memory_cache();
+    cache_apps(&cache, apps_over).await;
+    let store = AuthStore::new(cache, keys::unreachable());
+    let gateway = holding_keys(python, &serving(&provider, settings), Some(store)).await;
+    let credential = format!("Bearer {}", ["sk", "unread"].join("-"));
+
+    let response = post_as(gateway, "/v1/messages", &credential).await;
+
+    assert_eq!(
+        (
+            response.status(),
+            response.headers()[SERVED_BY_HEADER].to_str().unwrap()
+        ),
+        (StatusCode::OK, served_by)
+    );
+    assert_eq!(
+        (
+            provider.received_requests().await.unwrap().len(),
+            forwarded.try_recv().is_ok()
+        ),
+        (provider_calls, provider_calls == 0)
+    );
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_key_whose_object_permission_is_unread_during_an_outage_stays_blocked() {
+    let (python, mut forwarded) = python().await;
+    let provider = provider().await;
+    let token = ["sk", "blocked"].join("-");
+    let held = keys::Held::start().await;
+    held.insert_named(
+        "LiteLLM_ObjectPermissionTable",
+        &serde_json::json!({"object_permission_id": "permission-1"}),
+    )
+    .await;
+    held.key(
+        &token,
+        serde_json::json!({"blocked": true, "object_permission_id": "permission-1"}),
+    )
+    .await;
+    let cache = keys::memory_cache();
+    cache_apps(&cache, None).await;
+    let gateway = holding_keys(
+        python,
+        &serving(&provider, "  allow_requests_on_db_unavailable: true\n"),
+        Some(AuthStore::new(cache, held.database())),
+    )
+    .await;
+    let _locked = held.locking("LiteLLM_ObjectPermissionTable").await;
+    let credential = format!("Bearer {token}");
+    let response = tokio::spawn(async move { post_as(gateway, "/v1/messages", &credential).await });
+    while !response.is_finished() {
+        held.end_reads_waiting_on("LiteLLM_ObjectPermissionTable")
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let response = response.await.unwrap();
+
+    assert_eq!(
+        (
+            response.status(),
+            response.headers()[SERVED_BY_HEADER].to_str().unwrap()
+        ),
+        (StatusCode::UNAUTHORIZED, "rust")
+    );
+    assert!(forwarded.try_recv().is_err());
+    assert!(provider.received_requests().await.unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cached_key_whose_owner_is_unread_uses_the_companion_for_outage_handling() {
+    let (python, mut forwarded) = python().await;
+    let provider = provider().await;
+    let token = ["sk", "unresolved"].join("-");
+    let cache = keys::memory_cache();
+    let hash = litellm_gateway_auth_core::Token::new(token.clone()).hash();
+    let object = litellm_redis_store::auth_cache::AuthObject::Key(hash.as_str().to_owned());
+    let entry = litellm_python_compat::json::from_json(
+        serde_json::json!({"token": hash.as_str(), "user_id": "owner"}),
+    );
+    cache.set(None, &object, entry, None).await.unwrap();
+    let store = AuthStore::new(cache, keys::unreachable());
+    let gateway = holding_keys(
+        python,
+        &serving(&provider, "  allow_requests_on_db_unavailable: true\n"),
+        Some(store),
+    )
+    .await;
+    let credential = format!("Bearer {token}");
+    let response = post_as(gateway, "/v1/messages", &credential).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[SERVED_BY_HEADER],
+        "python; reason=credential"
+    );
+    let request = forwarded.try_recv().unwrap();
+    assert_eq!(request.headers[header::AUTHORIZATION], credential);
+    assert_eq!(request.body.as_ref(), CLAUDE.as_bytes());
+    assert!(provider.received_requests().await.unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_verified_cached_key_reaches_the_provider_during_an_outage() {
+    let (python, mut forwarded) = python().await;
+    let provider = provider().await;
+    let token = ["sk", "cached"].join("-");
+    let hash = litellm_gateway_auth_core::Token::new(token.clone()).hash();
+    let cache = keys::memory_cache();
+    let object = litellm_redis_store::auth_cache::AuthObject::Key(hash.as_str().to_owned());
+    let entry = litellm_python_compat::json::from_json(
+        serde_json::json!({"token": hash.as_str(), "models": ["claude"]}),
+    );
+    cache.set(None, &object, entry, None).await.unwrap();
+    cache_apps(&cache, None).await;
+    let gateway = holding_keys(
+        python,
+        &serving(&provider, "  allow_requests_on_db_unavailable: true\n"),
+        Some(AuthStore::new(cache, keys::unreachable())),
+    )
+    .await;
+    let credential = format!("Bearer {token}");
+    let allowed = post_as(gateway, "/v1/messages", &credential).await;
+    let unresolved = post(gateway, "/v1/messages", &credential,
+        r#"{"model":"claude","max_tokens":8,"metadata":{"user_id":"uncached"},"messages":[{"role":"user","content":"hi"}]}"#).await;
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(allowed.headers()[SERVED_BY_HEADER], "rust");
+    assert_eq!(unresolved.status(), StatusCode::OK);
+    assert_eq!(
+        unresolved.headers()[SERVED_BY_HEADER],
+        "python; reason=body"
+    );
+    assert_eq!(forwarded.try_recv().unwrap().path, "/v1/messages");
+    assert!(forwarded.try_recv().is_err());
+    assert_eq!(provider.received_requests().await.unwrap().len(), 1);
+}
+
+/// The status, type, `litellm_error_type` and message opening Python's exception handler
+/// answers each refusal with.
+#[rstest]
+#[case::a_blocked_key(
+    serde_json::json!({"blocked": true}),
+    StatusCode::UNAUTHORIZED,
+    "authentication_error",
+    "auth_error",
+    "Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin."
+)]
+#[case::an_expired_key(
+    serde_json::json!({"expires": "2000-01-01T00:00:00+00:00"}),
+    StatusCode::UNAUTHORIZED,
+    "authentication_error",
+    "expired_key",
+    "Authentication Error - Expired Key. Key Expiry time "
+)]
+#[case::a_model_the_key_may_not_call(
+    serde_json::json!({"models": ["gpt"]}),
+    StatusCode::FORBIDDEN,
+    "permission_error",
+    "key_model_access_denied",
+    "The requested model 'claude' is not available for this API key, or the model name is invalid. \
+     Check the models available to you and try again."
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_messages_caller_refused_in_rust_gets_the_anthropic_error_envelope(
+    #[case] columns: serde_json::Value,
+    #[case] status: StatusCode,
+    #[case] error_type: &str,
+    #[case] litellm_error_type: &str,
+    #[case] message: &str,
+) {
+    let (python, mut forwarded) = python().await;
+    let provider = provider().await;
+    let token = ["sk", "refused"].join("-");
+    let hash = litellm_gateway_auth_core::Token::new(token.clone()).hash();
+    let cache = keys::memory_cache();
+    let object = litellm_redis_store::auth_cache::AuthObject::Key(hash.as_str().to_owned());
+    let mut row = columns;
+    row["token"] = serde_json::json!(hash.as_str());
+    let entry = litellm_python_compat::json::from_json(row);
+    cache.set(None, &object, entry, None).await.unwrap();
+    let gateway = holding_keys(
+        python,
+        &serving(&provider, "  allow_requests_on_db_unavailable: true\n"),
+        Some(AuthStore::new(cache, keys::unreachable())),
+    )
+    .await;
+
+    let response = post_as(gateway, "/v1/messages", &format!("Bearer {token}")).await;
+
+    assert_eq!(response.status(), status);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    let body: serde_json::Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        (
+            &body["type"],
+            &body["error"]["type"],
+            &body["error"]["litellm_error_type"],
+        ),
+        (
+            &serde_json::json!("error"),
+            &serde_json::json!(error_type),
+            &serde_json::json!(litellm_error_type),
+        )
+    );
+    let said = body["error"]["message"].as_str().unwrap();
+    assert!(said.starts_with(message), "{said}");
+    assert!(forwarded.try_recv().is_err());
+    assert!(provider.received_requests().await.unwrap().is_empty());
 }

@@ -8,8 +8,6 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-
-
 # NOTE: do NOT patch sys.modules["prisma"] file-wide via an autouse fixture.
 # Doing so leaks across pytest-xdist test scheduling: when a worker runs a
 # routing test, then later runs test_exception_handler.py, the cached MagicMock
@@ -103,11 +101,11 @@ def test_per_model_reads_route_to_reader_writes_to_writer():
 
 
 def test_reads_route_to_the_writer_while_cache_refills_must_fail_closed() -> None:
-    from litellm.proxy.common_utils.strict_cache_refill import (
+    from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
+    from litellm.repositories.strict_cache_refill import (
         release_strict_cache_refill,
         require_strict_cache_refill,
     )
-    from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 
     writer, writer_inner, reader, reader_inner = _make_wrappers()
     writer_inner.litellm_usertable = _model_actions_mock("writer_users")

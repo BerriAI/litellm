@@ -60,7 +60,9 @@ from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.proxy.auth.dpop import DPOP_ALGORITHM, DPOP_PROOF_WINDOW_SECONDS, DpopProof, open_dpop_proof
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+    decrypt_bearer_token,
     decrypt_value_helper,
+    encrypt_bearer_token,
     encrypt_value_helper,
 )
 from litellm.proxy.common_utils.html_forms.native_client_consent import (
@@ -520,7 +522,10 @@ def _seal(prefix: str, payload: BaseModel) -> str:
     whose strict models forbid unknown keys. This holds for every sealed artifact and every
     future optional claim by construction; it requires each optional field to default to
     ``None`` so reopening restores exactly what was sealed."""
-    return prefix + encrypt_value_helper(payload.model_dump_json(exclude_none=True))
+    serialized: Final = payload.model_dump_json(exclude_none=True)
+    if prefix == GATEWAY_AUTH_CODE_PREFIX:
+        return encrypt_bearer_token(serialized, prefix=prefix)
+    return prefix + encrypt_value_helper(serialized)
 
 
 _SealedModelT = TypeVar("_SealedModelT", bound=BaseModel)
@@ -531,7 +536,11 @@ def _open_sealed(value: str, prefix: str, model: type[_SealedModelT], debug_key:
     or does not validate returns ``None`` for the caller to map onto an OAuth error."""
     if not value.startswith(prefix):
         return None
-    decrypted: Final = decrypt_value_helper(value[len(prefix) :], debug_key, return_original_value=False)
+    decrypted: Final = (
+        decrypt_bearer_token(value, prefix=prefix)
+        if prefix == GATEWAY_AUTH_CODE_PREFIX
+        else decrypt_value_helper(value[len(prefix) :], debug_key, return_original_value=False)
+    )
     if not isinstance(decrypted, str):
         return None
     try:
@@ -805,6 +814,16 @@ def aggregate_authorize(
     return response
 
 
+def _hinted_team_id(teams: tuple[ConsentTeam, ...], team_hint: str | None) -> str | None:
+    if not team_hint:
+        return None
+    by_id: Final = tuple(team.team_id for team in teams if team.team_id == team_hint)
+    by_alias: Final = tuple(team.team_id for team in teams if team.team_alias == team_hint)
+    if by_id:
+        return by_id[0]
+    return by_alias[0] if len(by_alias) == 1 else None
+
+
 async def _no_hosted_redirect_origin() -> str | None:
     return None
 
@@ -839,6 +858,7 @@ async def native_client_authorize(
     lookup_consent_teams: LookupConsentTeams,
     lookup_teams_from_database: LookupConsentTeams,
     lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] = _no_hosted_redirect_origin,
+    team_hint: str | None = None,
 ) -> Response:
     """The authorize verb for a native client that named the proxy API itself as its
     RFC 8707 ``resource``: the same client, redirect, PKCE, and sign-in checks as the
@@ -890,6 +910,7 @@ async def native_client_authorize(
         flow_handle=handle,
         complete_url=f"{base_url}/authorize/complete",
         team_choice_only=hosted,
+        selected_team_id=_hinted_team_id(teams, team_hint),
     )
     response: Final = HTMLResponse(page, headers=_CONSENT_PAGE_HEADERS)
     _set_flow_cookie(response, request, handle, flow)
