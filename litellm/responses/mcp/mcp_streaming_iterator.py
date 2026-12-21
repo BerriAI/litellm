@@ -7,6 +7,7 @@ from typing_extensions import TypedDict as ExtraItemsTypedDict
 
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.agentic_loop_settings import validated_max_agentic_loops
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     NO_GATEWAY_TOOLS,
@@ -66,6 +67,19 @@ ROUND_CAP_NOTE: Final = EasyInputMessageParam(
 class _FollowUpRequest(ExtraItemsTypedDict, total=False, extra_items=object):
     input: ReadOnly[str | ResponseInputParam]
     model: ReadOnly[str]
+
+
+async def _capped_follow_up(
+    request_with_note: _FollowUpRequest, request_without_note: _FollowUpRequest
+) -> ResponsesAPIResponse | BaseResponsesAPIStreamingIterator:
+    from litellm.responses.main import aresponses  # noqa: TID251  # follow-up call without MCP logic
+
+    try:
+        return await aresponses(**request_with_note)
+    except BadRequestError:
+        # Some chat templates reject a system message after the first turn.
+        verbose_logger.warning("The provider rejected the round cap note; retrying the follow-up without it.")
+        return await aresponses(**request_without_note)
 
 
 def _output_items(response: ResponsesAPIResponse) -> Sequence[object]:
@@ -1077,12 +1091,12 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
                 return
             follow_up_params.pop("tool_choice", None)
 
-            if self.tool_call_round >= self.max_tool_call_rounds:
+            round_cap_reached: Final = self.tool_call_round >= self.max_tool_call_rounds
+            if round_cap_reached:
                 # Hit the round cap: drop tools entirely so the model must
                 # answer in text instead of emitting another (unexecuted)
                 # tool call that would otherwise end the stream in silence.
                 follow_up_params.pop("tools", None)
-                follow_up_params.update({"input": [*follow_up_input, ROUND_CAP_NOTE]})
                 verbose_logger.warning(
                     "MCP auto-execute hit max_agentic_loops=%s; forcing a text-only follow-up.",
                     self.max_tool_call_rounds,
@@ -1092,7 +1106,13 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
                     allowed_tools_tool_choice_kept_on_follow_up(self.original_request_params.get("tool_choice"))
                 )
 
-            follow_up_response: Final = await aresponses(**_FollowUpRequest(**follow_up_params))
+            noted_params: Final = follow_up_params.copy()
+            noted_params.update({"input": [*follow_up_input, ROUND_CAP_NOTE]})
+            follow_up_response: Final = await (
+                _capped_follow_up(_FollowUpRequest(**noted_params), _FollowUpRequest(**follow_up_params))
+                if round_cap_reached
+                else aresponses(**_FollowUpRequest(**follow_up_params))
+            )
 
             # Route the follow-up through the same base_iterator machinery as
             # the initial call so its completion is checked for further tool
