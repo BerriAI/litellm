@@ -19,7 +19,10 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params, get_hidden_params
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, openai_service_tier
-from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
+from litellm.llms.anthropic.common_utils import (
+    claude_code_billing_header_text,
+    system_without_claude_code_billing_header,
+)
 from litellm.llms.anthropic.messages.convertible_blocks import tool_result_text_part
 from litellm.llms.anthropic.messages.deferred_tools import is_deferred, routed_deferred_tools_mode
 from litellm.llms.anthropic.messages.utils import (
@@ -286,7 +289,19 @@ def target_keeps_claude_code_billing_header(
     names_no_model: Final = is_bedrock_application_inference_profile_arn(model)
     if names_no_model and base_model is None:
         return True
-    return get_bedrock_base_model(bedrock_capability_model(model, base_model)).startswith("anthropic.claude")
+    capability_model: Final = get_bedrock_base_model(bedrock_capability_model(model, base_model))
+    if names_no_model:
+        return "claude" in capability_model.lower()
+    return capability_model.startswith("anthropic.claude")
+
+
+def _billing_header_as_own_block(system: str, *, only_claude_code_fields: bool) -> str | Sequence[object]:
+    """Bedrock drops a whole text block that starts with the billing header, so the instructions need their own."""
+    header: Final = claude_code_billing_header_text(system, only_claude_code_fields=only_claude_code_fields)
+    instructions: Final = system.partition("\n")[2]
+    if header is None or not instructions:
+        return system
+    return [{"type": "text", "text": header}, {"type": "text", "text": instructions}]
 
 
 def _system_sent_to_target(
@@ -299,7 +314,9 @@ def _system_sent_to_target(
 ) -> str | Sequence[object] | None:
     if not target_keeps_claude_code_billing_header(model, custom_llm_provider, base_model):
         return system_without_claude_code_billing_header(system, only_claude_code_fields=only_claude_code_fields)
-    return system if isinstance(system, str) else as_object_list(system)
+    if isinstance(system, str):
+        return _billing_header_as_own_block(system, only_claude_code_fields=only_claude_code_fields)
+    return as_object_list(system)
 
 
 def target_supports_mid_conversation_system(model: str | None, custom_llm_provider: str | None) -> bool:
