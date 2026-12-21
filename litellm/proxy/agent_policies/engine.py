@@ -57,14 +57,12 @@ def _canonical_json(value: JsonValue) -> str:
 
 
 def _concat_dedup(base: Sequence[JsonValue], override: Sequence[JsonValue]) -> Sequence[JsonValue]:
-    seen_base: Final = frozenset(_canonical_json(item) for item in base)
-    extra_pairs: Final = tuple(
-        (_canonical_json(item), item) for item in override if _canonical_json(item) not in seen_base
-    )
-    deduped_extra: Final = tuple(
-        item for idx, (key, item) in enumerate(extra_pairs) if key not in {k for k, _ in extra_pairs[:idx]}
-    )
-    return [*base, *deduped_extra]
+    deduped: Final[dict[str, JsonValue]] = {}
+    for item in (*base, *override):
+        key = _canonical_json(item)
+        if key not in deduped:
+            deduped[key] = item
+    return list(deduped.values())
 
 
 def _iter_leaf_paths(value: JsonValue, root_path: str) -> tuple[str, ...]:
@@ -107,7 +105,7 @@ def _merge_value(
         return dict(merged_dict), prov
     if isinstance(base, list) and isinstance(override, list):
         combined: Final = _concat_dedup(base, override)
-        changed: Final = len(combined) != len(base)
+        changed: Final = list(combined) != list(base)
         prov_update: Final[Mapping[str, KeyProvenance]] = (
             MappingProxyType({path: KeyProvenance(set_by=layer_label)}) if changed else MappingProxyType({})
         )

@@ -556,3 +556,21 @@ def test_locked_keys_enforced_inside_new_child_objects_and_null_replacements() -
     assert merged.provenance["claude_code.env.TEAM_REGION"].set_by == "team:team-payments"
     assert merged.provenance["claude_code.custom.allowedField"].set_by == "team:team-payments"
     assert "claude_code.custom" not in merged.provenance
+
+
+def test_list_merge_deduplicates_inherited_base_duplicates() -> None:
+    global_layer: Final = PolicyLayer(
+        scope_type="global",
+        scope_id="",
+        config={"claude_code": {"permissions": {"deny": ["Bash(rm -rf *)", "Bash(rm -rf *)"]}}},
+    )
+    team_layer: Final = PolicyLayer(
+        scope_type="team",
+        scope_id="team-payments",
+        config={"claude_code": {"permissions": {"deny": ["Edit(migrations/**)", "Bash(rm -rf *)"]}}},
+    )
+
+    merged: Final = merge_policy_layers((global_layer, team_layer))
+    claude_code: Final = extract_claude_code_settings(merged)
+    assert claude_code is not None
+    assert claude_code["permissions"] == {"deny": ["Bash(rm -rf *)", "Edit(migrations/**)"]}
