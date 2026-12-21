@@ -3,6 +3,11 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
+from pydantic_core import PydanticCustomError
+
+# The message of a validation error of this type is shown to the caller.
+EXPLAINED: Final = "explained"
+
 RefusalCode: TypeAlias = Literal[
     "invalid_field",
     "forbidden_field",
@@ -88,3 +93,14 @@ def stale(current_version: int | None) -> Refused:
     return Refused(
         "stale_version", "This agent changed. Reload it and review the changes.", current_version=current_version
     )
+
+
+def explain(message: str) -> PydanticCustomError:
+    return PydanticCustomError(EXPLAINED, "{reason}", {"reason": message})
+
+
+def storable(value: str) -> str:
+    """Postgres cannot store a NUL character, so a request that holds one is a mistake and not an outage."""
+    if "\x00" in value:
+        raise explain("Remove the NUL character.")
+    return value

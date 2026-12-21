@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaTransaction
 
 T = TypeVar("T")
+TEAM_CHANGED: Final = Refused("team_changed", "Team access changed. Check the team and review again.")
 MEMBERSHIP_REQUIRED: Final = Refused("membership_required", "Select an active team you belong to.", "team_id")
 _AGENT_NOT_ALLOWED: Final = Refused("agent_not_allowed", "Choose an agent your team and key can access.", "resource_id")
 _VIEWERS: Final = (LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY)

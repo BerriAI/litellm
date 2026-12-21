@@ -8,12 +8,13 @@ from typing import TYPE_CHECKING, Final
 import psycopg
 import pytest
 
-from litellm.proxy.agent_endpoints import agent_history, change_views
+from litellm.proxy.agent_endpoints import agent_history, change_requests, change_views
 from litellm.proxy.agent_endpoints.agent_commit import transaction
 from litellm.proxy.agent_endpoints.agent_history import Revision, TeamIdentity
 from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot
 from litellm.proxy.agent_endpoints.change_refusal import Refused
+from litellm.proxy.agent_endpoints.change_requests import Submit
 from litellm.proxy.agent_endpoints.change_views import NOT_FOUND, Actor, AgentChangeDetail
 from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.prisma_clients import connected_proxy_prisma
@@ -121,3 +122,56 @@ async def test_each_person_sees_the_part_of_a_change_that_is_theirs_to_see(datab
         assert not isinstance(outdated, Refused) and not isinstance(revisable, Refused)
         assert (outdated.current_version, outdated.actions) == (2, ("reject",))
         assert revisable.suggested_change == {"agent_card_params": {"description": "new"}}
+
+
+@pytest.mark.asyncio
+async def test_proposing_stores_a_change_and_leaves_the_live_agent_alone(database: str) -> None:
+    registry: Final = AgentRegistry()
+    registry.load_agents_from_config([{"agent_name": "from-file", "agent_card_params": {"name": "File agent"}}])
+    (configured,) = registry.get_agent_list()
+    async with connected_proxy_prisma(database) as client:
+        live: Final = await registry.add_agent_to_db(
+            {"agent_name": "proposed-to", "agent_card_params": {"description": "old"}}, client, "reviewer"
+        )
+
+        async def propose(
+            agent: str | None, version: int | None, change: dict[str, object], actor: Actor = _ALICE
+        ) -> AgentChangeDetail | Refused:
+            request: Final = Submit.model_validate(
+                {
+                    "resource_type": "agent",
+                    "team_id": "team",
+                    "change": change,
+                    **({} if agent is None else {"resource_id": agent, "made_from": version}),
+                }
+            )
+            return await change_requests.propose(
+                client, registry, actor, request, proxy_url="https://proxy.example.com"
+            )
+
+        description: Final[dict[str, object]] = {"agent_card_params": {"description": "new"}}
+        edit: Final = await propose(live.agent_id, 1, description)
+        new: Final = await propose(None, None, {"agent_name": "brand-new"})
+        assert not isinstance(edit, Refused) and not isinstance(new, Refused)
+        assert (edit.kind, edit.status, edit.made_from) == ("proposal_edit", "proposed", 1)
+        assert (new.kind, new.status, new.made_from) == ("proposal_create", "proposed", None)
+        refusals: Final = [
+            await propose(live.agent_id, 0, description),
+            await propose(configured.agent_id, 1, description),
+            await propose("no such agent", 1, description),
+            await propose(live.agent_id, 1, {"rpm_limit": 5}),
+            await propose(live.agent_id, 1, description, Actor("bob", admin=False)),
+        ]
+        assert [refusal.code for refusal in refusals if isinstance(refusal, Refused)] == [
+            "stale_version",
+            "read_only_agent",
+            "not_found",
+            "forbidden_field",
+            "membership_required",
+        ]
+    with psycopg.connect(database) as db:
+        assert db.execute(
+            """SELECT agent_name, version, agent_card_params->>'description' FROM "LiteLLM_AgentsTable"
+               WHERE agent_id = ANY(%s)""",
+            ([live.agent_id, new.resource_id],),
+        ).fetchall() == [("proposed-to", 1, "old")]
