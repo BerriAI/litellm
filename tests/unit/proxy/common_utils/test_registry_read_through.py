@@ -221,7 +221,7 @@ async def test_get_agent_with_read_through_recovers_agent_created_on_sibling_rep
 
     agent_id: Final = "read-through-db-agent-id"
     prisma_client: Final = MagicMock()
-    prisma_client.db.litellm_agentstable.find_unique = AsyncMock(
+    prisma_client.writer_db.litellm_agentstable.find_unique = AsyncMock(
         return_value=FakeAgentRow(agent_id, "read-through-db-agent")
     )
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
@@ -232,7 +232,7 @@ async def test_get_agent_with_read_through_recovers_agent_created_on_sibling_rep
 
     assert agent is not None
     assert agent.agent_id == agent_id
-    prisma_client.db.litellm_agentstable.find_unique.assert_awaited_once_with(
+    prisma_client.writer_db.litellm_agentstable.find_unique.assert_awaited_once_with(
         where={"agent_id": agent_id},
         include={"object_permission": True, "identity": True},
     )
@@ -247,7 +247,7 @@ async def test_get_agent_with_read_through_recovers_agent_by_name(clean_agent_re
 
     agent_name: Final = "read-through-db-agent-by-name"
     prisma_client: Final = MagicMock()
-    prisma_client.db.litellm_agentstable.find_unique = AsyncMock(
+    prisma_client.writer_db.litellm_agentstable.find_unique = AsyncMock(
         side_effect=[None, FakeAgentRow("read-through-name-lookup-id", agent_name)]
     )
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
@@ -257,7 +257,7 @@ async def test_get_agent_with_read_through_recovers_agent_by_name(clean_agent_re
 
     assert agent is not None
     assert agent.agent_name == agent_name
-    prisma_client.db.litellm_agentstable.find_unique.assert_awaited_with(
+    prisma_client.writer_db.litellm_agentstable.find_unique.assert_awaited_with(
         where={"agent_name": agent_name},
         include={"object_permission": True, "identity": True},
     )
@@ -283,7 +283,7 @@ async def test_agent_read_through_keeps_database_name_precedence_after_a_config_
         "agent_card_params": {"name": "shared-agent", "url": "http://db-agent"} if readable else "future-card-format",
     }
     prisma_client: Final = MagicMock()
-    prisma_client.db.litellm_agentstable.find_unique = AsyncMock(return_value=row)
+    prisma_client.writer_db.litellm_agentstable.find_unique = AsyncMock(return_value=row)
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
     monkeypatch.setattr(proxy_server, "store_model_in_db", True)
 
@@ -306,12 +306,12 @@ async def test_get_agent_with_read_through_returns_none_for_unknown_agent(
     from litellm.proxy.common_utils.registry_read_through import get_agent_with_read_through
 
     prisma_client: Final = MagicMock()
-    prisma_client.db.litellm_agentstable.find_unique = AsyncMock(return_value=None)
+    prisma_client.writer_db.litellm_agentstable.find_unique = AsyncMock(return_value=None)
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
     monkeypatch.setattr(proxy_server, "store_model_in_db", True)
 
     assert await get_agent_with_read_through("agent-nobody-created") is None
-    assert prisma_client.db.litellm_agentstable.find_unique.await_count == 2
+    assert prisma_client.writer_db.litellm_agentstable.find_unique.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -323,7 +323,7 @@ async def test_resync_agents_already_registered_skips_db(clean_agent_registry, m
 
     agent_id: Final = "read-through-dedup-agent-id"
     prisma_client: Final = MagicMock()
-    prisma_client.db.litellm_agentstable.find_unique = AsyncMock(
+    prisma_client.writer_db.litellm_agentstable.find_unique = AsyncMock(
         return_value=FakeAgentRow(agent_id, "read-through-dedup-agent")
     )
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
@@ -331,7 +331,7 @@ async def test_resync_agents_already_registered_skips_db(clean_agent_registry, m
 
     assert await _resync_agents(agent_id) is True
     assert await _resync_agents(agent_id) is True
-    assert prisma_client.db.litellm_agentstable.find_unique.await_count == 1
+    assert prisma_client.writer_db.litellm_agentstable.find_unique.await_count == 1
     assert len(clean_agent_registry.agent_list) == 1
 
 
@@ -748,7 +748,7 @@ async def test_resync_agents_respects_supported_db_objects(clean_agent_registry,
     from litellm.proxy.common_utils.registry_read_through import _resync_agents
 
     prisma_client: Final = MagicMock()
-    prisma_client.db.litellm_agentstable.find_unique = AsyncMock(
+    prisma_client.writer_db.litellm_agentstable.find_unique = AsyncMock(
         side_effect=AssertionError("db hit for an object type this replica does not load")
     )
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
@@ -769,7 +769,7 @@ async def test_resync_agents_waits_for_agent_reload_and_skips_duplicate_registra
 
     agent_id: Final = "reload-race-agent-id"
     prisma_client: Final = MagicMock()
-    prisma_client.db.litellm_agentstable.find_unique = AsyncMock(
+    prisma_client.writer_db.litellm_agentstable.find_unique = AsyncMock(
         side_effect=AssertionError("db hit while the agent reload held the reconcile lock")
     )
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
@@ -851,7 +851,7 @@ async def test_agent_read_through_hydrates_identity_binding(
         return SimpleNamespace(model_dump=lambda: {**row, "identity": binding if include.get("identity") else None})
 
     prisma = MagicMock()
-    prisma.db.litellm_agentstable.find_unique = AsyncMock(side_effect=load_row)
+    prisma.writer_db.litellm_agentstable.find_unique = AsyncMock(side_effect=load_row)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
     agent = await get_agent_with_read_through(lookup)
@@ -1699,3 +1699,23 @@ async def test_resync_model_deployments_by_ids_installs_the_ordinary_rows_queued
     assert table.reads == 1
     assert db.other_tables_read == []
     assert not proxy_server.DB_RECONCILE_LOCK.locked()
+
+
+@pytest.mark.usefixtures("fresh_agent_read_through")
+@pytest.mark.asyncio
+async def test_lookup_of_a_renamed_agent_cannot_reinstate_the_replica_row(clean_agent_registry, monkeypatch):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.registry_read_through import get_agent_with_read_through
+
+    client: Final = MagicMock()
+    saved: Final = FakeAgentRow("stable", "renamed")
+    stale: Final = FakeAgentRow("stable", "original")
+    client.writer_db.litellm_agentstable.find_unique = AsyncMock(side_effect=[saved, None, None])
+    client.db.litellm_agentstable.find_unique = AsyncMock(side_effect=[None, stale])
+    monkeypatch.setattr(proxy_server, "prisma_client", client)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    await clean_agent_registry.apply_committed_agent(client, "stable", None)
+    assert await get_agent_with_read_through("original") is None
+    current: Final = await get_agent_with_read_through("stable")
+    assert current is not None and current.agent_name == "renamed"
+    assert await get_agent_with_read_through("renamed") == current

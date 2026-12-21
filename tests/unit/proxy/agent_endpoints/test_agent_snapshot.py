@@ -225,3 +225,13 @@ def test_each_mode_reads_only_the_form_it_writes(monkeypatch: pytest.MonkeyPatch
     assert unseal(standard, signing_key=key) == snapshot
     with pytest.raises(UnreadableRevision):
         unseal(sealed, signing_key=key)
+
+
+def test_fips_history_does_not_fall_back_to_the_master_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(agent_snapshot, "fips_mode_active", lambda: True)
+    monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
+    monkeypatch.setattr(proxy_server, "master_key", _key())
+    with pytest.raises(HistoryKeyUnavailable, match="Encryption key is unavailable"):
+        seal(AgentSnapshot("agent"))
