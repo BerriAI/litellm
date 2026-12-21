@@ -153672,6 +153672,43 @@
             "video"
         ]
     },
+    "fal_ai/bytedance/seedance-2.6/flash/text-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"fal bills $0.0094 per 1k tokens (720p) and $0.0084 per 1k tokens (1080p) with tokens = h*w*seconds*24/1024; per second rates derived from that formula at 1280x720 and 1920x1080; output_cost_per_second is the default resolution 720p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.20304,
+        "output_cost_per_second_1080p": 0.40824,
+        "output_cost_per_second_720p": 0.20304,
+        "source": "https://fal.ai/models/bytedance/seedance-2.6/flash/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/bytedance/seedance-2.6/flash/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"fal bills $0.0094 per 1k tokens (720p) and $0.0084 per 1k tokens (1080p) with tokens = h*w*seconds*24/1024; per second rates derived from that formula at 1280x720 and 1920x1080; output_cost_per_second is the default resolution 720p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.20304,
+        "output_cost_per_second_1080p": 0.40824,
+        "output_cost_per_second_720p": 0.20304,
+        "source": "https://fal.ai/models/bytedance/seedance-2.6/flash/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
     "runwayml/seedance2_6": {
         "litellm_provider": "runwayml",
         "metadata": {"comment":"Output: 32/72/117 credits per second at 720p/1080p/4K @ $0.01 per credit; input and reference video billed additionally at 16/36/61 credits per input second and the 128 credit minimum per generation are not modeled"},
