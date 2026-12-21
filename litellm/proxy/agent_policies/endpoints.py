@@ -19,7 +19,7 @@ from litellm.proxy._types import (
     LitellmUserRoles,
     UserAPIKeyAuth,
 )
-from litellm.proxy.agent_policies import service
+from litellm.proxy.agent_policies import fleet, service
 from litellm.proxy.agent_policies.engine import (
     KeyProvenance,
     ScopeType,
@@ -349,4 +349,25 @@ async def get_effective_agent_policy(
         provenance=merged.provenance,
         locked_keys=merged.locked_keys,
         harness_output=harness_output,
+    )
+
+
+@router.get("/fleet", response_model=fleet.FleetStatusResponse)
+async def get_agent_policy_fleet_status(
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    scope_type: Annotated[ScopeType, Query()] = "global",
+    scope_id: Annotated[str, Query()] = "",
+    harness: Annotated[Literal["claude_code"], Query()] = "claude_code",
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+) -> fleet.FleetStatusResponse:
+    _require_proxy_admin_read(user_api_key_dict)
+    prisma_client: Final = _require_db()
+    normalized_id: Final = _validate_scope(scope_type, scope_id)
+    return await fleet.get_fleet_status(
+        prisma_client,
+        general_settings=_general_settings(),
+        scope_type=scope_type,
+        scope_id=normalized_id,
+        harness=harness,
+        limit=limit,
     )
