@@ -5865,7 +5865,7 @@ class ProxyBaseLLMRequestProcessing:
         if isinstance(failure, litellm.ModelBlockedError):
             raise ModelBlockedProxyException(
                 message=redacted_client_message,
-                headers=cast(dict[str, str], safe_headers),  # cast-ok: ProxyException coerces header values to strings
+                headers=response_headers,
                 provider_specific_fields=provider_specific_fields,
             )
         if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES and is_provider_overload(failure):
