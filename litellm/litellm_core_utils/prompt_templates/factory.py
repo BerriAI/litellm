@@ -3539,6 +3539,34 @@ def _without_trailing_empty_text(blocks: Sequence[_Replayed]) -> tuple[_Replayed
     return tuple(blocks[: len(blocks) - trailing_empty])
 
 
+def _cache_control_of(block: object) -> object:
+    fields: Final = _dict_block(block)
+    return None if fields is None else fields.get("cache_control")
+
+
+def _accepts_cache_control(block: object) -> bool:
+    match _dict_block(block):
+        case None | {"type": "thinking" | "redacted_thinking"}:
+            return False
+        case _:
+            return True
+
+
+def _final_assistant_blocks(blocks: Sequence[_Replayed]) -> tuple[_Replayed, ...]:
+    kept: Final = _without_trailing_empty_text(blocks)
+    dropped_breakpoint: Final = next(
+        (fields for fields in map(_dict_block, reversed(blocks[len(kept) :])) if _cache_control_of(fields) is not None),
+        None,
+    )
+    cacheable: Final = next((block for block in reversed(kept) if _accepts_cache_control(block)), None)
+    if dropped_breakpoint is not None and _cache_control_of(cacheable) is None and isinstance(cacheable, dict):
+        add_cache_control_to_content(
+            anthropic_content_element=cast("dict[str, object]", cacheable),  # cast-ok: narrowed by isinstance
+            original_content_element=dropped_breakpoint,
+        )
+    return kept
+
+
 def _interleave(
     content: Sequence[_Replayed],
     before: Mapping[int, Sequence[_Replayed]],
@@ -4455,7 +4483,7 @@ def anthropic_messages_pt(
         if isinstance(new_messages[-1]["content"], str):
             new_messages[-1]["content"] = new_messages[-1]["content"].rstrip()
         elif isinstance(new_messages[-1]["content"], list):
-            new_messages[-1]["content"] = list(_without_trailing_empty_text(new_messages[-1]["content"]))
+            new_messages[-1]["content"] = list(_final_assistant_blocks(new_messages[-1]["content"]))
             for content in new_messages[-1]["content"][-1:]:
                 if isinstance(content, dict) and content["type"] == "text":
                     content["text"] = content["text"].rstrip()  # no trailing whitespace for final assistant message

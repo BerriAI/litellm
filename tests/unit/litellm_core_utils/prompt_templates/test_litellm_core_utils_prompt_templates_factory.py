@@ -10596,6 +10596,42 @@ def test_anthropic_messages_pt_trims_only_the_end_of_a_recorded_search_turn_that
     ]
 
 
+@pytest.mark.parametrize("ends_on_thinking", [False, True], ids=["after_text", "after_thinking"])
+def test_anthropic_messages_pt_keeps_the_cache_breakpoint_when_a_final_recorded_turn_ends_on_whitespace(
+    ends_on_thinking: bool,
+):
+    turn: Final = _recorded_search_turn(
+        content="Plan first. The answer is 42.\n\n", cache_control={"type": "ephemeral"}
+    )
+    fields: Final = turn["provider_specific_fields"]
+    late_thinking: Final = [{"type": "thinking", "thinking": "Check the answer.", "signature": "sig_4"}]
+    order: Final = [
+        *fields["content_block_order"],
+        *([{"type": "thinking"}] if ends_on_thinking else []),
+        {"type": "text", "length": 2},
+    ]
+    replayed: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "What is the answer?"},
+            {
+                **turn,
+                "thinking_blocks": [*turn["thinking_blocks"], *(late_thinking if ends_on_thinking else [])],
+                "provider_specific_fields": {**fields, "content_block_order": order},
+            },
+        ],
+        model="claude-opus-5-5",
+        llm_provider="anthropic",
+    )
+    content: Final = replayed[-1]["content"]
+
+    assert [(block["text"], block.get("cache_control")) for block in content if block["type"] == "text"] == [
+        ("Plan first. ", None),
+        ("The answer is 42.", {"type": "ephemeral"}),
+    ]
+    assert not any("cache_control" in block for block in content if block["type"] == "thinking")
+    assert content[-1]["type"] == ("thinking" if ends_on_thinking else "text")
+
+
 def test_anthropic_messages_pt_adds_tool_calls_missing_from_the_block_order_at_the_end():
     turn: Final = _recorded_search_turn()
     weather_call: Final = {
