@@ -261,8 +261,34 @@ async def test_info_key_fn_v2_returns_only_the_calling_service_account_key(monke
         "litellm.proxy.management_helpers.team_member_permission_checks.get_team_object", AsyncMock(return_value=team)
     )
     caller: Final = UserAPIKeyAuth(api_key="caller-key", team_id=team.team_id, metadata={"service_account_id": "sa-1"})
-    own: Final = LiteLLM_VerificationToken(token="caller-key", team_id=team.team_id, key_alias="own")
-    other: Final = LiteLLM_VerificationToken(token="other-key", team_id=team.team_id, key_alias="other")
+    own: Final = SimpleNamespace(
+        token="caller-key",
+        user_id=None,
+        team_id=team.team_id,
+        metadata={"service_account_id": "sa-1"},
+        model_dump=lambda: {
+            "token": "caller-key",
+            "user_id": None,
+            "team_id": team.team_id,
+            "metadata": {"service_account_id": "sa-1"},
+            "key_alias": "own",
+            "key_alias_generated": True,
+        },
+    )
+    other: Final = SimpleNamespace(
+        token="other-key",
+        user_id=None,
+        team_id=team.team_id,
+        metadata={"service_account_id": "sa-2"},
+        model_dump=lambda: {
+            "token": "other-key",
+            "user_id": None,
+            "team_id": team.team_id,
+            "metadata": {"service_account_id": "sa-2"},
+            "key_alias": "other",
+            "key_alias_generated": True,
+        },
+    )
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(get_data=AsyncMock(return_value=[own, other]))
     )
@@ -270,6 +296,7 @@ async def test_info_key_fn_v2_returns_only_the_calling_service_account_key(monke
     response: Final = await info_key_fn_v2(data=KeyRequest(keys=["caller-key", "other-key"]), user_api_key_dict=caller)
 
     assert [row["key_alias"] for row in response["info"]] == ["own"]
+    assert "key_alias_generated" not in response["info"][0]
 
 
 @pytest.mark.asyncio
@@ -1502,6 +1529,7 @@ async def test_key_info_returns_object_permission(monkeypatch):
         "user_id": "user123",
         "team_id": None,
         "litellm_budget_table": None,
+        "key_alias_generated": True,
     }
     mock_key_info.dict.return_value = mock_key_info.model_dump.return_value
 
@@ -1544,6 +1572,7 @@ async def test_key_info_returns_object_permission(monkeypatch):
     assert "info" in result
     assert "object_permission_id" in result["info"]
     assert result["info"]["object_permission_id"] == test_object_permission_id
+    assert "key_alias_generated" not in result["info"]
 
     # CRITICAL: Verify that object_permission object is included in response
     assert "object_permission" in result["info"], (
@@ -7553,6 +7582,7 @@ async def test_info_key_fn_reports_live_key_status(monkeypatch, blocked, expires
         "user_id": "user-x",
         "team_id": None,
         "object_permission_id": None,
+        "key_alias_generated": True,
         "blocked": blocked,
         "expires": expires,
     }
@@ -7564,6 +7594,7 @@ async def test_info_key_fn_reports_live_key_status(monkeypatch, blocked, expires
     )
 
     assert result["info"]["status"] == expected_status
+    assert "key_alias_generated" not in result["info"]
     mock_prisma_client.db.litellm_deletedverificationtoken.find_first.assert_not_called()
 
 
@@ -18052,6 +18083,7 @@ async def test_info_key_fn_v2_includes_model_max_budget_usage(monkeypatch):
         "user_id": "user-v2",
         "team_id": None,
         "litellm_budget_table": None,
+        "key_alias_generated": True,
     }
     mock_key.dict.return_value = mock_key.model_dump.return_value
 
@@ -18070,6 +18102,7 @@ async def test_info_key_fn_v2_includes_model_max_budget_usage(monkeypatch):
 
     assert len(result["info"]) == 1
     key_info = result["info"][0]
+    assert "key_alias_generated" not in key_info
     assert "model_max_budget_usage" in key_info
     usage = key_info["model_max_budget_usage"]
     assert usage["gpt-4o"]["current_spend"] == 0.55
@@ -24066,6 +24099,31 @@ async def test_key_generation_default_budget_does_not_reject_project_budget(monk
     assert response.team_id == "team-a"
 
 
+@pytest.mark.parametrize("generated_marker", [True, False])
+@pytest.mark.asyncio
+async def test_update_key_response_omits_internal_generated_alias_marker(
+    monkeypatch: pytest.MonkeyPatch, generated_marker: bool
+) -> None:
+    token: Final = "f1b2c3d4e5f6789012345678901234567890123456789012345678901234abcd"
+    existing_key_row: Final = LiteLLM_VerificationToken(token=token, user_id="internal_user")
+    prisma_client: Final = _wire_update_key_fn(monkeypatch, existing_key_row)
+    prisma_client.update_data = AsyncMock(
+        return_value={"data": {"key_alias_generated": generated_marker, "max_budget": 3.5}}
+    )
+
+    result: Final = await update_key_fn(
+        request=MagicMock(query_params={}),
+        data=UpdateKeyRequest(key=token, max_budget=3.5),
+        user_api_key_dict=UserAPIKeyAuth(
+            user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-admin", user_id="admin-user"
+        ),
+        litellm_changed_by=None,
+    )
+
+    assert "key_alias_generated" not in result
+    assert result["max_budget"] == 3.5
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("rust_auth_stores")
 async def test_key_update_rejects_team_change_for_project_bound_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -26895,3 +26953,246 @@ async def test_bulk_update_team_keys_refuses_a_team_member_opting_keys_out_of_a_
     assert (len(response.successful_updates), len(response.failed_updates)) == (0, 1)
     assert "opted_out_global_guardrails" in response.failed_updates[0].failed_reason
     mock.update_data.assert_not_called()
+
+
+
+class TestAutomaticKeyAliasGeneration:
+    @pytest.mark.asyncio
+    async def test_appends_hashed_user_id_without_revalidating_generated_suffix(self, monkeypatch):
+        import hashlib
+        import re
+        from unittest.mock import AsyncMock, MagicMock
+
+        from litellm.proxy.management_endpoints import key_management_endpoints as key_module
+
+        monkeypatch.setattr(litellm, "key_alias_generation", {"enabled": True})
+        # The user's raw alias matches this pattern; the generated suffix intentionally does not.
+        monkeypatch.setattr(litellm, "key_alias_pattern", r"^[a-z]+$")
+        key_module._validate_key_alias_format("minimax")
+        prisma_table = MagicMock()
+        prisma_table.find_first = AsyncMock(return_value=None)
+        prisma_client = object()
+        monkeypatch.setattr(key_module, "_prisma_table", lambda _repository: prisma_table)
+
+        alias = await key_module._prepare_key_alias_for_generation(
+            key_alias="minimax",
+            user_id="user-123",
+            team_id=None,
+            actor_user_id="admin-user",
+            prisma_client=prisma_client,
+        )
+
+        expected_hash = hashlib.sha256(b"user-123").hexdigest()[:8]
+        assert alias is not None
+        assert re.fullmatch(rf"minimax-u{expected_hash}-[0-9a-f]{{6}}", alias)
+        prisma_table.find_first.assert_awaited_once_with(where={"key_alias": alias})
+
+    @pytest.mark.asyncio
+    async def test_team_owned_key_hash_is_stable_across_different_actors(self, monkeypatch):
+        import hashlib
+        import re
+        from unittest.mock import AsyncMock, MagicMock
+
+        from litellm.proxy.management_endpoints import key_management_endpoints as key_module
+
+        monkeypatch.setattr(litellm, "key_alias_generation", {"enabled": True})
+        prisma_table = MagicMock()
+        prisma_table.find_first = AsyncMock(return_value=None)
+        monkeypatch.setattr(key_module, "_prisma_table", lambda _repository: prisma_table)
+
+        aliases = []
+        for actor_user_id in ("admin-one", "admin-two"):
+            alias = await key_module._prepare_key_alias_for_generation(
+                key_alias="minimax",
+                user_id=None,
+                team_id="team-shared",
+                actor_user_id=actor_user_id,
+                prisma_client=object(),
+            )
+            assert alias is not None
+            aliases.append(alias)
+
+        expected_team_hash = hashlib.sha256(b"team-shared").hexdigest()[:8]
+        for alias in aliases:
+            assert re.fullmatch(rf"minimax-u{expected_team_hash}-[0-9a-f]{{6}}", alias)
+        assert aliases[0] != aliases[1]
+        assert prisma_table.find_first.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_retries_when_generated_alias_collides(self, monkeypatch):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from litellm.proxy.management_endpoints import key_management_endpoints as key_module
+
+        monkeypatch.setattr(litellm, "key_alias_generation", {"enabled": True})
+        prisma_table = MagicMock()
+        prisma_table.find_first = AsyncMock(side_effect=[object(), None])
+        monkeypatch.setattr(key_module, "_prisma_table", lambda _repository: prisma_table)
+
+        alias = await key_module._prepare_key_alias_for_generation(
+            key_alias="minimax",
+            user_id="user-123",
+            team_id=None,
+            actor_user_id=None,
+            prisma_client=object(),
+        )
+
+        assert alias is not None
+        assert prisma_table.find_first.await_count == 2
+        first_alias = prisma_table.find_first.await_args_list[0].kwargs["where"]["key_alias"]
+        second_alias = prisma_table.find_first.await_args_list[1].kwargs["where"]["key_alias"]
+        assert first_alias != second_alias
+
+    @pytest.mark.asyncio
+    async def test_disabled_generation_preserves_alias_and_existing_uniqueness_check(self, monkeypatch):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from litellm.proxy.management_endpoints import key_management_endpoints as key_module
+
+        monkeypatch.setattr(litellm, "key_alias_generation", {})
+        prisma_table = MagicMock()
+        prisma_table.find_first = AsyncMock(return_value=None)
+        monkeypatch.setattr(key_module, "_prisma_table", lambda _repository: prisma_table)
+
+        alias = await key_module._prepare_key_alias_for_generation(
+            key_alias="minimax",
+            user_id="user-123",
+            team_id=None,
+            actor_user_id=None,
+            prisma_client=object(),
+        )
+
+        assert alias == "minimax"
+        prisma_table.find_first.assert_awaited_once_with(where={"key_alias": "minimax"})
+
+    def test_generated_alias_is_copied_to_request_for_secret_manager_hook(self):
+        from litellm.proxy._types import GenerateKeyRequest
+        from litellm.proxy.management_endpoints import key_management_endpoints as key_module
+
+        data = GenerateKeyRequest(key_alias="minimax")
+        data_json = data.model_dump(exclude_unset=True, exclude_none=True)
+        generated_alias = "minimax-u12345678-abcdef"
+
+        key_module._apply_generated_key_alias(data=data, data_json=data_json, key_alias=generated_alias)
+
+        assert data.key_alias == generated_alias
+        assert data_json["key_alias"] == generated_alias
+
+    def test_generated_alias_unique_violation_is_identified_for_retry(self):
+        from litellm.proxy.management_endpoints import key_management_endpoints as key_module
+
+        class UniqueViolationError(Exception):
+            def __init__(self, target):
+                super().__init__("Unique constraint failed")
+                self.meta = {"target": target}
+
+        assert key_module._is_generated_key_alias_unique_conflict(
+            UniqueViolationError(["key_alias"]), key_alias_generated=True
+        )
+        assert not key_module._is_generated_key_alias_unique_conflict(
+            UniqueViolationError(["key_alias"]), key_alias_generated=False
+        )
+        assert not key_module._is_generated_key_alias_unique_conflict(
+            UniqueViolationError(["token"]), key_alias_generated=True
+        )
+
+    @pytest.mark.asyncio
+    async def test_user_creation_retries_after_database_alias_conflict_without_reinserting_user(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from copy import deepcopy
+        from types import SimpleNamespace
+
+        from litellm.proxy._types import NewUserRequest
+        from litellm.proxy.management_endpoints import key_management_endpoints as key_module
+
+        monkeypatch.setattr(litellm, "key_alias_generation", {"enabled": True})
+        prisma_client: Final = _configure_key_endpoints(monkeypatch, UserApiKeyCache())
+        prisma_client.db.litellm_verificationtoken.find_first = AsyncMock(return_value=None)
+
+        class UniqueViolationError(Exception):
+            def __init__(self) -> None:
+                super().__init__("Unique constraint failed")
+                self.meta = {"target": ["key_alias"]}
+
+        inserted_rows: list[tuple[str, dict[str, object]]] = []
+
+        async def insert_data(*, data: Mapping[str, object], table_name: str, **kwargs: object) -> SimpleNamespace:
+            inserted_rows.append((table_name, deepcopy(dict(data))))
+            if table_name == "user":
+                return SimpleNamespace(models=[])
+            if sum(name == "key" for name, _ in inserted_rows) == 1:
+                raise UniqueViolationError()
+            return SimpleNamespace(token="hashed-token", litellm_budget_table=None, object_permission=None)
+
+        prisma_client.insert_data = AsyncMock(side_effect=insert_data)
+        data: Final = NewUserRequest(user_id="new-user", key_alias="dashboard")
+        data_json: Final = data.model_dump(exclude_unset=True)
+
+        result: Final = await key_module._generate_key_with_alias_retry(
+            data=data,
+            data_json=data_json,
+            actor_user_id="admin-user",
+            prisma_client=prisma_client,
+            request_type="user",
+            generate_key_kwargs={"actor": None, "llm_router": None, "key_writer": None},
+        )
+
+        assert tuple(name for name, _ in inserted_rows) == ("user", "key", "key")
+        first_key_data: Final = inserted_rows[1][1]
+        second_key_data: Final = inserted_rows[2][1]
+        first_key_alias: Final = first_key_data["key_alias"]
+        second_key_alias: Final = second_key_data["key_alias"]
+        assert first_key_alias != second_key_alias
+        assert first_key_data["key_alias_generated"] is True
+        assert second_key_data["key_alias_generated"] is True
+        assert result["user_id"] == "new-user"
+        assert result["token_id"] == "hashed-token"
+        assert data.key_alias == second_key_alias
+        assert data_json["key_alias"] == second_key_alias
+
+    @pytest.mark.asyncio
+    async def test_retries_when_database_rejects_concurrent_generated_alias(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from litellm.proxy._types import GenerateKeyRequest
+        from litellm.proxy.management_endpoints import key_management_endpoints as key_module
+
+        monkeypatch.setattr(litellm, "key_alias_generation", {"enabled": True})
+        prisma_client: Final = _configure_key_endpoints(monkeypatch, UserApiKeyCache())
+        prisma_client.db.litellm_verificationtoken.find_first = AsyncMock(return_value=None)
+
+        class UniqueViolationError(Exception):
+            def __init__(self):
+                super().__init__("Unique constraint failed")
+                self.meta = {"target": ["key_alias"]}
+
+        prisma_client.insert_data = AsyncMock(
+            side_effect=[
+                SimpleNamespace(models=[]),
+                UniqueViolationError(),
+                SimpleNamespace(models=[]),
+                SimpleNamespace(token="hashed-token", litellm_budget_table=None, object_permission=None),
+            ]
+        )
+        data: Final = GenerateKeyRequest(key_alias="minimax")
+        data_json: Final = data.model_dump(exclude_unset=True, exclude_none=True)
+
+        result: Final = await key_module._generate_key_with_alias_retry(
+            data=data,
+            data_json=data_json,
+            actor_user_id="admin-user",
+            prisma_client=prisma_client,
+            generate_key_kwargs={},
+        )
+
+        key_insert_calls: Final = tuple(
+            call for call in prisma_client.insert_data.await_args_list if call.kwargs["table_name"] == "key"
+        )
+        assert len(key_insert_calls) == 2
+        first_alias: Final = key_insert_calls[0].kwargs["data"]["key_alias"]
+        second_alias: Final = key_insert_calls[1].kwargs["data"]["key_alias"]
+        assert first_alias != second_alias
+        assert result["token_id"] == "hashed-token"
+        assert data.key_alias == second_alias
+        assert data_json["key_alias"] == second_alias
