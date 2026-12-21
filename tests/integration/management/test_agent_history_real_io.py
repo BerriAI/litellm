@@ -151,3 +151,23 @@ async def test_a_cursor_only_continues_the_list_it_came_from(agent_database: str
                 client, lambda tx, actor=actor, filters=filters: change_views.page(tx, actor, filters)
             )
             assert isinstance(refused, Refused) and (refused.code, refused.field) == ("invalid_page", "cursor")
+
+
+@pytest.mark.asyncio
+async def test_reusing_an_author_id_does_not_transfer_the_original_proposals(agent_database: str) -> None:
+    alice: Final = ACTORS[1]
+    old: Final = next(p for p in PROPOSALS if p.author == alice.user_id and p.status == "proposed")
+    with psycopg.connect(agent_database, autocommit=True) as db:
+        db.execute(
+            'INSERT INTO "LiteLLM_UserTable" (user_id, created_at) VALUES (%s, %s)',
+            (alice.user_id, START + timedelta(days=1)),
+        )
+        try:
+            async with connected_proxy_prisma(agent_database) as client:
+                assert await _walk(client, alice, None, None, 10) == []
+                assert (
+                    await transaction(client, lambda tx: change_views.read(tx, alice, old.id)) == change_views.NOT_FOUND
+                )
+                assert old.id in await _walk(client, ADMIN, None, None, 10)
+        finally:
+            db.execute('DELETE FROM "LiteLLM_UserTable" WHERE user_id=%s', (alice.user_id,))
