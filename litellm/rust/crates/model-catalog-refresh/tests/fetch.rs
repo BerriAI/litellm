@@ -9,7 +9,8 @@ use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{ProvideCredentials, future};
 use litellm_auth_gcp::{GcpAuthFuture, GcpTokenSource};
 use litellm_auth_types::{Error, ErrorDetail};
-use litellm_http::{Client, HttpSettings, Resolution};
+use litellm_http::media::PublicDnsResolver;
+use litellm_http::{Client, ClientVariant, HttpClientPool, HttpSettings, Resolution};
 use litellm_model_catalog_refresh::{
     Access, Failed, Fetched, GcsAccess, RemoteSource, RetryPolicy, S3Access, Source,
 };
@@ -802,12 +803,9 @@ async fn a_failing_primary_falls_back_to_the_fallback_url_with_client_user_agent
         ..HttpSettings::default()
     };
     let config = Resolution::from(&settings).config;
-    let client = Client::wrap_for_test(
-        reqwest::ClientBuilder::try_from(&config)
-            .unwrap()
-            .build()
-            .unwrap(),
-    );
+    let client = HttpClientPool::new(Arc::new(PublicDnsResolver))
+        .build_unpooled(&config, ClientVariant::Provider)
+        .unwrap();
     let source = RemoteSource::new(primary.url(), client, environment(), POLICY)
         .with_fallback_url(fallback.url());
 
