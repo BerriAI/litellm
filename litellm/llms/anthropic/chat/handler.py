@@ -23,11 +23,11 @@ from litellm.anthropic_beta_headers_manager import (
     update_request_with_filtered_beta,
 )
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.exceptions import with_provider_reply
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.json_fragment_accumulator import JSONFragmentAccumulator
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.llms.base_llm.base_utils import (
     RESPONSE_FORMAT_ENVELOPE_NAME_KEYS,
     ResponseFormatSchema,
@@ -568,7 +568,14 @@ class AnthropicChatCompletion(BaseLLM):
         optional_params.pop("vertex_count_tokens_location", None)
         _is_function_call: Final = False
         messages = copy.deepcopy(messages)
-        headers = AnthropicConfig().validate_environment(
+        from litellm.llms.claude_subscription import ClaudeSubscriptionConfig
+
+        auth_config: Final = (
+            ClaudeSubscriptionConfig()
+            if _STR_KEYED_MAPPING.validate_python(litellm_params).get("anthropic_auth_type") == "claude_subscription"
+            else AnthropicConfig()
+        )
+        headers = auth_config.validate_environment(
             api_key=api_key,
             headers=headers,
             model=model,
@@ -1055,7 +1062,7 @@ class ModelResponseIterator:
 
     def _complete_web_search_call(self, result: dict[str, object], tool_name: str) -> None:
         tool_use_id: Final = result.get("tool_use_id")
-        if not isinstance(tool_use_id, str) or tool_use_id not in self._web_search_calls:
+        if not isinstance(tool_use_id, str):
             return
         self._web_search_calls[tool_use_id] = build_web_search_call(
             tool_id=tool_use_id,
@@ -1138,7 +1145,9 @@ class ModelResponseIterator:
                 if self.current_content_block_type in _THINKING_BLOCK_TYPES:
                     self.thinking_block_index += 1
                 if content_block_start["content_block"]["type"] == "text":
-                    text = self._release_answer_close() + self._hold_prose(content_block_start["content_block"]["text"])
+                    text = self._release_answer_close() + self._hold_prose(
+                        content_block_start["content_block"].get("text") or ""
+                    )
                 elif (
                     content_block_start["content_block"]["type"] == "tool_use"
                     or content_block_start["content_block"]["type"] == "server_tool_use"

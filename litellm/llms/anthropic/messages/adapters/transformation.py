@@ -16,9 +16,14 @@ from litellm.litellm_core_utils.core_helpers import (
     normalize_drop_params,
     require_attributes,
 )
-from litellm.litellm_core_utils.hidden_params import get_hidden_params
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params, get_hidden_params
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
-from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig, openai_service_tier
+from litellm.llms.anthropic.common_utils import (
+    claude_code_billing_header_text,
+    system_without_claude_code_billing_header,
+)
 from litellm.llms.anthropic.messages.convertible_blocks import tool_result_text_part
 from litellm.llms.anthropic.messages.deferred_tools import is_deferred, routed_deferred_tools_mode
 from litellm.llms.anthropic.messages.utils import (
@@ -40,6 +45,12 @@ from litellm.llms.anthropic.messages.utils import (
     reasoning_off_level,
     thinking_off_switch,
     unset_reasoning_effort,
+)
+from litellm.llms.bedrock.common_utils import (
+    bedrock_capability_model,
+    get_bedrock_base_model,
+    is_bedrock_application_inference_profile_arn,
+    strip_bedrock_routing_prefix,
 )
 from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary
 from litellm.responses.utils import auto_reasoning_summary
@@ -271,6 +282,49 @@ class _CarriesUsage(Protocol):
     def usage(self) -> Usage: ...
 
 
+def target_keeps_claude_code_billing_header(
+    model: str | None, custom_llm_provider: str | None, base_model: str | None = None
+) -> bool:
+    if custom_llm_provider != "bedrock" or model is None:
+        return False
+    names_no_model: Final = is_bedrock_application_inference_profile_arn(model)
+    if names_no_model and base_model is None:
+        return True
+    capability_model: Final = get_bedrock_base_model(bedrock_capability_model(model, base_model))
+    return capability_model.startswith("anthropic.claude") or (
+        names_no_model and _cost_map_lists_as_anthropic(capability_model)
+    )
+
+
+def _cost_map_lists_as_anthropic(base_model: str) -> bool:
+    entry: Final = GetModelCostMap.loaded_model_cost_map().get(base_model.removeprefix("anthropic/"))
+    return entry is not None and entry.get("litellm_provider") == "anthropic"
+
+
+def _billing_header_as_own_block(system: str, *, only_claude_code_fields: bool) -> str | Sequence[object]:
+    """Bedrock drops a whole text block that starts with the billing header, so the instructions need their own."""
+    header: Final = claude_code_billing_header_text(system, only_claude_code_fields=only_claude_code_fields)
+    instructions: Final = system.partition("\n")[2]
+    if header is None or not instructions:
+        return system
+    return [{"type": "text", "text": header}, {"type": "text", "text": instructions}]
+
+
+def _system_sent_to_target(
+    system: object,
+    model: str,
+    custom_llm_provider: str | None,
+    base_model: str | None,
+    *,
+    only_claude_code_fields: bool = False,
+) -> str | Sequence[object] | None:
+    if not target_keeps_claude_code_billing_header(model, custom_llm_provider, base_model):
+        return system_without_claude_code_billing_header(system, only_claude_code_fields=only_claude_code_fields)
+    if isinstance(system, str):
+        return _billing_header_as_own_block(system, only_claude_code_fields=only_claude_code_fields)
+    return as_object_list(system)
+
+
 def target_supports_mid_conversation_system(model: str | None, custom_llm_provider: str | None) -> bool:
     if not model:
         return False
@@ -296,21 +350,31 @@ def _inferred_provider(model: str) -> str | None:
         return None
 
 
+def _registered_model_info(model: str, custom_llm_provider: str) -> Mapping[str, object] | None:
+    try:
+        return litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    except Exception:
+        return None
+
+
 def openai_thinking_routes_to_responses(
     model: str | None,
     custom_llm_provider: str | None,
     thinking: Mapping[str, object] | None,
+    deployment_model_info: Mapping[str, object] | None = None,
+    api_base: str | None = None,
 ) -> bool:
+    from litellm.responses.bridge_check import openai_compatible_backend_is_pinned_to_chat
+
     if not model or thinking is None or thinking.get("type") != "enabled":
         return False
     provider: Final = custom_llm_provider if custom_llm_provider is not None else _inferred_provider(model)
     if provider != "openai":
         return False
-    try:
-        model_info: Final = litellm.get_model_info(model=model, custom_llm_provider=provider)
-    except Exception:
-        return True
-    return model_info.get("supports_reasoning") is not False
+    model_info: Final = _registered_model_info(model, provider)
+    if openai_compatible_backend_is_pinned_to_chat(model, api_base, deployment_model_info, model_info or {}):
+        return False
+    return model_info is None or model_info.get("supports_reasoning") is not False
 
 
 def _keeps_encrypted_reasoning_for_responses(
@@ -322,7 +386,7 @@ def _keeps_encrypted_reasoning_for_responses(
     from litellm.responses.bridge_check import chat_completion_ends_in_responses_api
 
     return openai_thinking_routes_to_responses(
-        model, custom_llm_provider, route.thinking
+        model, custom_llm_provider, route.thinking, deployment_model_info, route.api_base
     ) or chat_completion_ends_in_responses_api(
         model,
         custom_llm_provider,
@@ -431,7 +495,12 @@ class AnthropicAdapter:
         if not model:
             raise ValueError("Bad Request: model is required for Anthropic Messages Request")
         if not messages:
-            raise ValueError("Bad Request: messages is required for Anthropic Messages Request")
+            raise litellm.MalformedRequestFieldError(
+                message="messages: at least one message with content is required",
+                model=model if isinstance(model, str) else None,
+                llm_provider=custom_llm_provider,
+                body={"type": "invalid_request_error", "param": "messages"},
+            )
 
         #########################################################
         # Created Typed Request Body
@@ -519,7 +588,7 @@ class AnthropicAdapter:
         )
         # Return the SSE-wrapped version for proper event formatting.
         if is_async:
-            return AnthropicSSEStream(anthropic_wrapper)
+            return AnthropicSSEStream(anthropic_wrapper, fireworks_provider_headers_hidden_params(completion_stream))
         return anthropic_wrapper.anthropic_sse_wrapper()
 
 
@@ -527,12 +596,27 @@ _BlockT = TypeVar("_BlockT", bound=Mapping[str, object])
 
 
 _CLAUDE_OVER_REASONING_EFFORT_PROVIDERS: Final = frozenset({LlmProviders.KYMA.value})
+UNRESOLVED_ARN_EFFORT_WITHOUT_THINKING_WARNING: Final = (
+    "Dropping `output_config.effort` for model=%s: an application inference profile ARN does not name its model, "
+    "so LiteLLM cannot tell whether it takes an effort without a `thinking` block. Set `base_model` on the "
+    "deployment (for example `us.anthropic.claude-opus-4-8`) to send it."
+)
+EFFORT_UNSUPPORTED_WITHOUT_THINKING_WARNING: Final = (
+    "Dropping `output_config.effort` for model=%s: the model does not take an effort parameter."
+)
 
 
 class LiteLLMAnthropicMessagesAdapter:
-    def __init__(self, *, keep_cache_control: bool = False, keep_tool_errors: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        keep_cache_control: bool = False,
+        keep_tool_errors: bool = False,
+        only_claude_code_billing_fields: bool = False,
+    ) -> None:
         self.keep_cache_control: Final = keep_cache_control
         self.keep_tool_errors: Final = keep_tool_errors
+        self.only_claude_code_billing_fields: Final = only_claude_code_billing_fields
 
     ### FOR [BETA] `/v1/messages` endpoint support
 
@@ -621,6 +705,7 @@ class LiteLLMAnthropicMessagesAdapter:
             "output_format",
             "output_config",
             "stop_sequences",
+            "service_tier",
         ]
 
     def _is_web_search_tool(self, tool: Mapping[str, object]) -> bool:
@@ -871,6 +956,11 @@ class LiteLLMAnthropicMessagesAdapter:
         return "arn:" in model_lower and ":bedrock:" in model_lower
 
     @classmethod
+    def _is_bedrock_claude_target(cls, model: str) -> bool:
+        is_bedrock_route: Final = model.startswith(("bedrock/", "converse/", "invoke/"))
+        return cls.is_bedrock_arn_model(model) or (is_bedrock_route and cls.is_anthropic_claude_model(model))
+
+    @classmethod
     def target_consumes_cache_control(cls, model: str) -> bool:
         from litellm.llms.bedrock.common_utils import bedrock_model_known_to_accept_cache_points
 
@@ -1090,11 +1180,19 @@ class LiteLLMAnthropicMessagesAdapter:
         self,
         new_messages: list[AllMessageValues],
         anthropic_message_request: AnthropicMessagesRequest,
+        custom_llm_provider: str | None,
+        base_model: str | None = None,
     ) -> None:
         """Add system message to messages list if present in request."""
         if "system" not in anthropic_message_request:
             return
-        system_content: Final = system_without_claude_code_billing_header(anthropic_message_request["system"])
+        system_content: Final = _system_sent_to_target(
+            anthropic_message_request["system"],
+            anthropic_message_request["model"],
+            custom_llm_provider,
+            base_model,
+            only_claude_code_fields=self.only_claude_code_billing_fields,
+        )
         if not system_content:
             return
         # Handle system as string or array of content blocks
@@ -1122,7 +1220,7 @@ class LiteLLMAnthropicMessagesAdapter:
                 )
 
     @staticmethod
-    def _supports_prompt_cache_key(
+    def supports_prompt_cache_key(
         prompt_cache_key: str, model: str | None, custom_llm_provider: str | None, api_base: str | None
     ) -> bool:
         if not model or not custom_llm_provider:
@@ -1160,7 +1258,7 @@ class LiteLLMAnthropicMessagesAdapter:
         resolve the provider through a lookup that runs an OAuth device flow for two of them, and
         this runs inside a logging callback as well as on the request path.
 
-        Unlike ``_supports_prompt_cache_key`` this does not exclude a provider that proxies an
+        Unlike ``supports_prompt_cache_key`` this does not exclude a provider that proxies an
         unknown backend, because that provider declares this param and forwards it to a proxy
         that resolves the real target itself, where a derived cache key has no such guarantee.
         """
@@ -1185,7 +1283,7 @@ class LiteLLMAnthropicMessagesAdapter:
             if metadata and "user_id" in metadata:
                 new_kwargs["user"] = metadata["user_id"]
                 prompt_cache_key: Final = prompt_cache_key_from_user_id(metadata["user_id"])
-                if prompt_cache_key is not None and self._supports_prompt_cache_key(
+                if prompt_cache_key is not None and self.supports_prompt_cache_key(
                     prompt_cache_key, anthropic_message_request.get("model"), custom_llm_provider, api_base
                 ):
                     new_kwargs["prompt_cache_key"] = prompt_cache_key
@@ -1404,8 +1502,9 @@ class LiteLLMAnthropicMessagesAdapter:
         ``reasoning_effort``, so its Claude models get the non-Claude mapping. Carrying its adaptive effort tier alongside takes two different params,
         because the two are not interchangeable at the provider mapping below.
 
-        Bedrock takes ``output_config`` directly, which attaches the tier and leaves ``thinking``
-        alone. Another bridged Claude target takes ``reasoning_effort`` if it declares that param,
+        Bedrock takes ``output_config`` directly (see ``_translate_output_config_to_openai``), which
+        attaches the tier and leaves ``thinking`` alone. Another bridged Claude target takes
+        ``reasoning_effort`` if it declares that param,
         and used to be sent no tier at all, so an adaptive request arrived byte-identical whichever
         effort the caller asked for. That tier stays a plain string there, since the summary it
         would otherwise be wrapped with already travels inside the forwarded ``thinking`` block,
@@ -1425,18 +1524,11 @@ class LiteLLMAnthropicMessagesAdapter:
         output_config: Final = anthropic_message_request.get("output_config")
         output_effort: Final = output_config.get("effort") if isinstance(output_config, dict) else None
         thinking: Final = anthropic_message_request.get("thinking")
-        is_bedrock_target: Final = model.startswith(("bedrock/", "converse/", "invoke/")) or self.is_bedrock_arn_model(
-            model
-        )
         is_claude_target: Final = self._is_claude_target(model, custom_llm_provider)
 
         if thinking and is_claude_target:
             new_kwargs["thinking"] = thinking
-            if is_bedrock_target:
-                if isinstance(output_config, dict):
-                    effort_config: Final = {k: v for k, v in output_config.items() if k != "format"}
-                    if effort_config:
-                        new_kwargs["output_config"] = effort_config  # rebind-ok: out-param store like thinking above
+            if self._is_bedrock_claude_target(model):
                 return
             if not self._target_declares_reasoning_effort(model, custom_llm_provider):
                 return
@@ -1526,6 +1618,68 @@ class LiteLLMAnthropicMessagesAdapter:
         if target_effort is None or target_effort is ClientEffort.DROPPED:
             return
         new_kwargs["reasoning_effort"] = target_effort
+
+    def _translate_output_config_to_openai(
+        self,
+        anthropic_message_request: AnthropicMessagesRequest,
+        new_kwargs: ChatCompletionRequest,
+        custom_llm_provider: str | None,
+        deployment_model_info: Mapping[str, object] | None,
+        translate_bare_output_effort: bool,
+    ) -> None:
+        """Forward the effort-bearing part of ``output_config`` to a Bedrock Claude target.
+
+        Bedrock Converse takes the tier in ``output_config`` with or without a ``thinking`` block, so
+        it travels on its own instead of only alongside ``thinking``. ``format`` stays behind, since
+        ``_translate_output_format_to_openai`` carries it as ``response_format``. Without ``thinking``
+        only ``effort`` goes, since the other keys (``task_budget``) never reached Converse there and
+        it rejects them, and only through the ``bedrock`` provider, since an ARN-named model on another
+        (``litellm_proxy``) never got it there. It also goes only when ``translate_bare_output_effort``
+        says the deployment pins no ``reasoning_effort``, since that pin outranks a bare client effort
+        here as on every other target.
+
+        Without ``thinking`` the effort also goes only to a model known to take it. Clients like Claude
+        Code send it with ``thinking`` off, and to model names they don't recognize, and the effort was
+        always dropped there, so a model without effort support or a profile ARN that names no model
+        keeps that drop instead of turning those requests into Bedrock 400s.
+        """
+        if "output_config" not in anthropic_message_request or not self._is_bedrock_claude_target(new_kwargs["model"]):
+            return
+
+        output_config: Final = anthropic_message_request["output_config"]
+        if not isinstance(output_config, dict):
+            return
+
+        has_thinking: Final = bool(anthropic_message_request.get("thinking"))
+        if not has_thinking and (custom_llm_provider != "bedrock" or not translate_bare_output_effort):
+            return
+        effort_config: Final = {
+            k: v for k, v in output_config.items() if k == "effort" or (has_thinking and k != "format")
+        }
+        if not effort_config:
+            return
+        model: Final = new_kwargs["model"]
+        unsupported_effort_warning: Final = (
+            None if has_thinking else self._bedrock_effort_unsupported_warning(model, deployment_model_info)
+        )
+        if unsupported_effort_warning is not None:
+            litellm.verbose_logger.warning(unsupported_effort_warning, model)
+            return
+        new_kwargs["output_config"] = effort_config  # rebind-ok: out-param store like its sibling translators
+
+    @staticmethod
+    def _bedrock_effort_unsupported_warning(
+        model: str, deployment_model_info: Mapping[str, object] | None
+    ) -> str | None:
+        capability_model: Final = strip_bedrock_routing_prefix(
+            bedrock_capability_model(model, deployment_base_model(deployment_model_info))
+        )
+        if is_bedrock_application_inference_profile_arn(capability_model):
+            return UNRESOLVED_ARN_EFFORT_WITHOUT_THINKING_WARNING
+        takes_effort: Final = AnthropicConfig.model_supports_effort_param(
+            capability_model, "bedrock"
+        ) or AnthropicConfig.is_adaptive_thinking_model(capability_model, "bedrock")
+        return None if takes_effort else EFFORT_UNSUPPORTED_WITHOUT_THINKING_WARNING
 
     def _translate_output_format_to_openai(
         self,
@@ -1631,6 +1785,13 @@ class LiteLLMAnthropicMessagesAdapter:
             deployment_model_info=deployment_model_info,
             default_effort=default_effort,
         )
+        self._translate_output_config_to_openai(
+            anthropic_message_request=anthropic_message_request,
+            new_kwargs=new_kwargs,
+            custom_llm_provider=custom_llm_provider,
+            deployment_model_info=deployment_model_info,
+            translate_bare_output_effort=translate_bare_output_effort,
+        )
         ## CONVERT ANTHROPIC MESSAGES TO OPENAI, after tools and thinking pick the route
         new_messages: Final = self.translate_anthropic_messages_to_openai(
             messages=messages_list,
@@ -1647,7 +1808,9 @@ class LiteLLMAnthropicMessagesAdapter:
             ),
         )
         ## ADD SYSTEM MESSAGE TO MESSAGES
-        self._add_system_message_to_messages(new_messages, anthropic_message_request)
+        self._add_system_message_to_messages(
+            new_messages, anthropic_message_request, custom_llm_provider, deployment_base_model(deployment_model_info)
+        )
         new_kwargs["messages"] = new_messages
         ## CONVERT STOP_SEQUENCES
         self._translate_stop_sequences_to_openai(
@@ -1659,6 +1822,8 @@ class LiteLLMAnthropicMessagesAdapter:
             anthropic_message_request=anthropic_message_request,
             new_kwargs=new_kwargs,
         )
+        if "service_tier" in anthropic_message_request and anthropic_message_request["service_tier"] is not None:
+            new_kwargs["service_tier"] = openai_service_tier(anthropic_message_request["service_tier"])
         self._copy_untranslated_anthropic_params(
             anthropic_message_request=anthropic_message_request,
             new_kwargs=new_kwargs,
@@ -1892,9 +2057,7 @@ class LiteLLMAnthropicMessagesAdapter:
 
     @classmethod
     def _get_web_search_request_count(cls, usage: Usage) -> int:
-        from litellm.litellm_core_utils.llm_cost_calc.utils import (
-            get_web_search_requests_from_usage,
-        )
+        from litellm.cost.shared.web_search_requests import get_web_search_requests_from_usage
 
         from_server_tool_use: Final = cls._positive_int(get_web_search_requests_from_usage(usage))
         if from_server_tool_use > 0:

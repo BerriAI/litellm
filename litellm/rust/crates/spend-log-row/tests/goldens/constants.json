@@ -15,6 +15,7 @@
   "billing_agent_id",
   "agent_execution_mode",
   "verified_human_user_id",
+  "agent_actor_chain",
   "autorouter_baseline_observation",
   "additional_usage_values",
   "user_api_key",
@@ -86,6 +87,18 @@
   "retrievalQuery",
   "retrieval_query"
  ],
+ "_REDACTED_RERANK_REQUEST_FIELDS": [
+  "query",
+  "queries",
+  "documents",
+  "texts",
+  "passages",
+  "inputs",
+  "records",
+  "sources",
+  "instruction",
+  "task"
+ ],
  "_NESTED_REQUEST_FIELDS": [
   "extra_body",
   "additional_args",
@@ -116,6 +129,7 @@
   "x-litellm-enable-message-redaction"
  ],
  "_STAMPED_METADATA_KEYS": [
+  "agent_actor_chain",
   "autorouter_baseline_observation",
   "autorouter_savings",
   "autorouter_savings_estimate",
@@ -150,6 +164,10 @@
   "aretrieve_batch",
   "create_batch",
   "retrieve_batch"
+ ],
+ "_RERANK_CALL_TYPES": [
+  "arerank",
+  "rerank"
  ],
  "BATCH_COST_REQUEST_ID_SUFFIX": [
   "_batch_cost"

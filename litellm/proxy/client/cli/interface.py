@@ -1,84 +1,23 @@
 # stdlib imports
 import functools
-import os
 import re
 from typing import Final, TypeAlias
 
 # third party imports
 import click
 
-from litellm._logging import verbose_logger
-from litellm.proxy.common_utils.banner import show_banner
-
 from .commands.auth import cli_context_obj, context_secret_vault
+from .presentation import ACCENT, show_banner
 
 ShellScope: TypeAlias = tuple[str, ...]
 SHELL_WORD: Final = re.compile(r"""(?P<prefix>[\w-]+=)?(?P<quoted>"[^"]*"|'[^']*')(?P<rest>\S*)|\S+""")
 OPENING_QUOTE: Final = re.compile(r"""(?:[\w-]+=)?["']""")
 
 
-def styled_prompt(scope: ShellScope = ()):
-    """Create a styled blue box prompt for user input, labelled with the group the shell is in."""
-
-    # Get terminal height to ensure we have enough space
-    try:
-        terminal_height: Final = os.get_terminal_size().lines
-        # Ensure we have at least 5 lines of space (for the box + some buffer)
-        if terminal_height < 10:
-            # If terminal is too small, just add some newlines to push content up
-            click.echo("\n" * 3)
-    except Exception as e:
-        # Fallback if we can't get terminal size
-        verbose_logger.debug("Error getting terminal size: %s", e)
-        click.echo("\n" * 3)
-
-    # ASCII box drawing characters
-    top_left: Final = "+"
-    top_right: Final = "+"
-    bottom_left: Final = "+"
-    bottom_right: Final = "+"
-    horizontal: Final = "-"
-    vertical: Final = "|"
-
-    # Create the box with increased width
-    width: Final = 80
-    top_line: Final = top_left + horizontal * (width - 2) + top_right
-    bottom_line: Final = bottom_left + horizontal * (width - 2) + bottom_right
-
-    # Create styled elements
-    left_border: Final = click.style(vertical, fg="blue", bold=True)
-    right_border: Final = click.style(vertical, fg="blue", bold=True)
-    prompt_text: Final = click.style(" ".join((*scope, "> ")), fg="cyan", bold=True)
-
-    # Display the complete box structure first to reserve space
-    click.echo(click.style(top_line, fg="blue", bold=True))
-
-    # Create empty space in the box for input
-    empty_space: Final = " " * (width - 4)
-    click.echo(f"{left_border} {empty_space} {right_border}")
-
-    # Display bottom border to complete the box
-    click.echo(click.style(bottom_line, fg="blue", bold=True))
-
-    # Now move cursor up to the input line and get input
-    click.echo("\033[2A", nl=False)  # Move cursor up 2 lines
-    click.echo(f"\r{left_border} {prompt_text}", nl=False)  # Position at start of input line
-
-    try:
-        # Get user input
-        user_input: Final = input().strip()
-
-        # Move cursor down to after the box
-        click.echo("\033[1B")  # Move cursor down 1 line
-        click.echo("")  # Add some space after
-
-    except (KeyboardInterrupt, EOFError):
-        # Move cursor down and add space
-        click.echo("\033[1B")
-        click.echo("")
-        raise
-
-    return user_input
+def styled_prompt(scope: ShellScope = ()) -> str:
+    label: Final = " ".join(scope) if scope else "lite"
+    click.echo(f"{click.style(label, bold=True)} {click.style('>', fg=ACCENT, bold=True)} ", nl=False)
+    return input().strip()
 
 
 def show_commands():
@@ -93,6 +32,7 @@ def show_commands():
         ("models", "Manage and view model configurations"),
         ("credentials", "Manage API credentials"),
         ("chat", "Interactive streaming chat with models"),
+        ("configure", "Set up Claude Code, Codex, or Antigravity"),
         ("http", "Make HTTP requests to the proxy"),
         ("keys", "Manage API keys"),
         ("teams", "Manage teams and team assignments"),
@@ -114,15 +54,11 @@ def show_commands():
     click.echo()
 
 
-def setup_shell(ctx: click.Context):
-    """Set up the interactive shell with banner and initial info."""
-    show_banner()
-
-    # Show server connection info
-    base_url: Final = cli_context_obj(ctx).get("base_url")
-    click.secho(f"Connected to LiteLLM server: {base_url}\n", fg="green")
-
-    show_commands()
+def setup_shell(ctx: click.Context) -> None:
+    show_banner("Gateway console")
+    click.echo(f"Connected to LiteLLM server: {cli_context_obj(ctx).get('base_url')}")
+    click.echo(f"  {click.style('Start', dim=True)}    login   |   models list   |   configure   |   help")
+    click.echo()
 
 
 def handle_special_commands(user_input: str) -> bool:
@@ -136,7 +72,7 @@ def handle_special_commands(user_input: str) -> bool:
         return True
     elif user_input.lower() == "clear":
         click.clear()
-        show_banner()
+        show_banner("Gateway console")
         show_commands()
         return True
 
@@ -239,10 +175,6 @@ def interactive_shell(ctx: click.Context, cli: click.Group):
 
     while True:
         try:
-            # Add some space before the input box to ensure it's positioned well
-            click.echo("\n")  # Extra spacing
-
-            # Show styled prompt
             user_input = styled_prompt(scope)
 
             if not user_input:
@@ -256,6 +188,7 @@ def interactive_shell(ctx: click.Context, cli: click.Group):
                 continue
 
             scope = run_shell_line(user_input, scope, ctx, cli)
+            click.echo()
 
         except (KeyboardInterrupt, EOFError):
             click.echo("\nGoodbye!")

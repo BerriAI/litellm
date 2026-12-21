@@ -28,7 +28,7 @@ const isListedAsDecisionsModel = async (
   const body: { data?: { model_group?: string; mode?: string }[] } =
     await listed.json();
   return (body.data ?? []).some(
-    (group) => group.model_group === name && group.mode === "evaluation",
+    (group) => group.model_group === name && group.mode === "decisions",
   );
 };
 
@@ -55,7 +55,7 @@ const isRoutable = async (
 
 const test = base.extend<{ decisionsModel: string }>({
   decisionsModel: async ({ request }, use) => {
-    const name = `e2e-decisions-header-${uniqueSuffix()}`;
+    const name = `e2e-dec-${uniqueSuffix().slice(-6)}`;
     const created = await request.post("/model/new", {
       headers: adminHeaders(),
       data: {
@@ -65,6 +65,7 @@ const test = base.extend<{ decisionsModel: string }>({
           api_base: MOCK_LLM_BASE,
           api_key: "fake-key",
         },
+        model_info: { mode: "decisions" },
       },
     });
     expect(

@@ -52,6 +52,9 @@ def auto_registered_key(
             "jwt_claims": dict(claims),
             "user_email": user_email,
             "user_model_max_budget": None if user is None else user.model_max_budget,
+            "user_max_parallel_requests": (
+                user.max_parallel_requests if user is not None and user.user_id == key.user_id else None
+            ),
         }
     )
 
@@ -195,5 +198,6 @@ async def _virtual_key(host: PythonAuthHost, token: UserAPIKeyAuth, context: Rus
         start_time=host.call().start_time,
     )
     authenticated.via_virtual_key = True
+    authenticated.managed_agent_context = token.managed_agent_context
     host.call().request.state.requires_key_model_check = True
     return authenticated

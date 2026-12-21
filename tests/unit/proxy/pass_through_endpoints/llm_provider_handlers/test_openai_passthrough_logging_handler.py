@@ -1,4 +1,3 @@
-from dataclasses import dataclass, field, replace
 import asyncio
 import contextlib
 import importlib
@@ -6,6 +5,7 @@ import json
 import logging
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, Dict, Final, List
@@ -16,25 +16,22 @@ import pytest
 from prisma.errors import TableNotFoundError, UniqueViolationError
 from pydantic import BaseModel, ConfigDict
 
-
 import litellm
-from litellm.proxy import proxy_server
+from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.interactions.background_cost_polling import PollSchedule
 from litellm.litellm_core_utils.litellm_logging import EnterpriseCallbackControls
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.token_counter import high_detail_image_token_upper_bound
-from litellm.proxy.pass_through_endpoints.llm_provider_handlers.openai_passthrough_logging_handler import (
-    OpenAIPassthroughLoggingHandler,
-    count_relayed_prompt_tokens,
-)
+from litellm.proxy import proxy_server
 from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
-from litellm.redis.stores.auth_cache import AuthObject
-from litellm.interactions.background_cost_polling import PollSchedule
+from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
 from litellm.proxy.pass_through_endpoints.background_response_creator import (
-    BackgroundResponseCreator,
     BackgroundResponseCreateContext,
+    BackgroundResponseCreator,
     PrismaBackgroundResponseCreatorStore,
 )
 from litellm.proxy.pass_through_endpoints.background_response_polling import (
@@ -48,24 +45,26 @@ from litellm.proxy.pass_through_endpoints.background_response_polling import (
 from litellm.proxy.pass_through_endpoints.background_response_settlement import (
     PrismaBackgroundResponseSettlementStore,
 )
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.proxy.pass_through_endpoints.llm_provider_handlers.openai_passthrough_logging_handler import (
+    OpenAIPassthroughLoggingHandler,
+    count_relayed_prompt_tokens,
+)
 from litellm.proxy.pass_through_endpoints.managed_id_codec import new_managed_id
-from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamContext, PassThroughStreamingHandler
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import TeamCallbackWiring
+from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamContext, PassThroughStreamingHandler
 from litellm.proxy.pass_through_endpoints.success_handler import (
     CreatorLoggingWiring,
     PassThroughEndpointLogging,
     proxy_creator_logging_wiring,
 )
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
-from litellm.caching.caching import DualCache
-from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
 from litellm.proxy.utils import InternalUsageCache
-from litellm.types.utils import ModelResponse, Usage
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     EndpointType,
     PassthroughStandardLoggingPayload,
 )
+from litellm.types.utils import ModelResponse, Usage
 
 
 class TestOpenAIPassthroughLoggingHandler:
@@ -1638,7 +1637,7 @@ class TestOpenAIPassthroughIntegration:
         # Assert - Should call the base handler, not our OpenAI handler
         self.handler.handle_logging.assert_called_once()
 
-    @patch("litellm.cost_calculator.default_image_cost_calculator")
+    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
     def test_calculate_image_generation_cost(self, mock_image_cost_calculator):
         """Test image generation cost calculation"""
         # Arrange
@@ -1679,7 +1678,7 @@ class TestOpenAIPassthroughIntegration:
             model_info=None,
         )
 
-    @patch("litellm.cost_calculator.default_image_cost_calculator")
+    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
     def test_calculate_image_editing_cost(self, mock_image_cost_calculator):
         """Test image editing cost calculation"""
         # Arrange
@@ -1752,7 +1751,7 @@ class TestOpenAIPassthroughIntegration:
 
         assert calculated_cost == test_cost, f"Expected {test_cost}, got {calculated_cost}"
 
-    @patch("litellm.cost_calculator.default_image_cost_calculator")
+    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
     def test_openai_passthrough_handler_image_generation(self, mock_image_cost_calculator):
         """Test successful cost tracking for OpenAI image generation"""
         # Arrange
@@ -1815,7 +1814,7 @@ class TestOpenAIPassthroughIntegration:
         assert mock_logging_obj.model_call_details["model"] == "dall-e-3"
         assert mock_logging_obj.model_call_details["custom_llm_provider"] == "openai"
 
-    @patch("litellm.cost_calculator.default_image_cost_calculator")
+    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
     def test_openai_passthrough_handler_image_editing(self, mock_image_cost_calculator):
         """Test successful cost tracking for OpenAI image editing"""
         # Arrange
@@ -5401,12 +5400,46 @@ def _fal_settling_passthrough_logging(
     )
 
 
+SHARED_GATEWAY: Final = "https://my-resource.openai.azure.com"
+
+
+def _shared_gateway_passthrough_logging(
+    rows: _DispatchedSpendRows,
+    settlements: _SettlementTable,
+    creators: _CreatorTable,
+    openai_fetch: _ScriptedFetch,
+    fal_fetch: _ScriptedFetch,
+    polls: bool,
+    now: datetime = CREATOR_RECORDED_AT + timedelta(seconds=1),
+    schedule: PollSchedule = FAST_POLLS,
+) -> PassThroughEndpointLogging:
+    return PassThroughEndpointLogging(
+        log_dispatch=rows,
+        background_response_settlement=PrismaBackgroundResponseSettlementStore(
+            table=lambda: settlements, timeout_seconds=5
+        ),
+        background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: creators, timeout_seconds=5),
+        background_response_poller=BackgroundResponsePoller(
+            fetch=openai_fetch, schedule=schedule, database_configured=lambda: polls, now=lambda: now
+        ),
+        fal_ai_job_poller_=BackgroundResponsePoller(
+            fetch=fal_fetch, schedule=schedule, database_configured=lambda: polls, now=lambda: now
+        ),
+    )
+
+
+async def _resumed_fal_poll_headers(api_base: str) -> Mapping[str, str]:
+    return {"authorization": "Key resumed-fal-key"}
+
+
 def _fal_unit_rate() -> float:
     return float(litellm.model_cost[f"fal_ai/{FAL_MODEL}"]["output_cost_per_billable_unit"])
 
 
-async def _fal_submit(passthrough_logging: PassThroughEndpointLogging) -> None:
-    url: Final = f"https://queue.fal.run/{FAL_MODEL}"
+async def _fal_submit(
+    passthrough_logging: PassThroughEndpointLogging, queue_base: str = "https://queue.fal.run"
+) -> None:
+    url: Final = f"{queue_base}/{FAL_MODEL}"
     request_body: Final = {"prompt": "a small wooden chair"}
     await _passed_through(
         passthrough_logging,
@@ -5521,3 +5554,57 @@ class TestFalAIJobSettlement:
         (billed,) = rows.billed()
         assert billed.spend_row["team_id"] == CREATOR_METADATA["user_api_key_team_id"]
         assert billed.spend_row["spend"] == pytest.approx(FAL_UNITS * _fal_unit_rate())
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fal_sweeps_first", [True, False])
+    async def test_openai_and_fal_behind_one_gateway_host_each_resume_only_their_own_jobs_after_a_restart(
+        self, local_model_cost_map, monkeypatch: pytest.MonkeyPatch, fal_sweeps_first: bool
+    ):
+        openai_base: Final = f"{SHARED_GATEWAY}/openai/v1"
+        fal_base: Final = f"{SHARED_GATEWAY}/fal"
+        monkeypatch.setenv("FAL_AI_QUEUE_API_BASE", fal_base)
+        rows: Final = _DispatchedSpendRows()
+        settlements: Final = _SettlementTable()
+        creators: Final = _CreatorTable()
+        before_restart: Final = _shared_gateway_passthrough_logging(
+            rows, settlements, creators, _ScriptedFetch(), _ScriptedFetch(), polls=False
+        )
+        await _background_create(before_restart, f"{openai_base}/responses")
+        await _fal_submit(before_restart, fal_base)
+        openai_fetch: Final = _ScriptedFetch()
+        fal_fetch: Final = _ScriptedFetch()
+        after_restart: Final = _shared_gateway_passthrough_logging(
+            rows,
+            settlements,
+            creators,
+            openai_fetch,
+            fal_fetch,
+            polls=True,
+            now=LEASE_LAPSED_AT,
+            schedule=RESUMED_POLLS,
+        )
+
+        async def sweep_fal() -> tuple["asyncio.Task[None]", ...]:
+            return await after_restart.sweep_fal_ai_jobs(api_base=fal_base, poll_headers=_resumed_fal_poll_headers)
+
+        async def sweep_openai() -> tuple["asyncio.Task[None]", ...]:
+            return await after_restart.sweep_background_response_polls(
+                api_base=openai_base, poll_headers=_resumed_poll_headers
+            )
+
+        first, second = (sweep_fal, sweep_openai) if fal_sweeps_first else (sweep_openai, sweep_fal)
+        polls: Final = (*await first(), *await second())
+        openai_fetch.outcomes.put_nowait(Fetched(body=_stored_response("completed", True, RESPONSES_USAGE)))
+        fal_fetch.outcomes.put_nowait(Fetched(body={"status": "COMPLETED", "x-fal-billable-units": str(FAL_UNITS)}))
+        await asyncio.wait_for(asyncio.gather(*polls), timeout=5)
+
+        assert [str(request.url) for request in openai_fetch.requests] == [
+            f"{openai_base}/responses/{STORED_RESPONSE_ID}"
+        ]
+        assert [str(request.url) for request in fal_fetch.requests] == [
+            f"{fal_base}/tripo3d/h3.1/requests/{FAL_JOB_ID}"
+        ]
+        assert sorted(row.spend_row["model"] for row in rows.billed()) == sorted(
+            [FAL_MODEL, rows.spend_rows()[0]["model"]]
+        )
+        assert creators.rows == {}

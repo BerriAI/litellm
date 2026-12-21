@@ -41,7 +41,6 @@ def until(description: str, condition: Callable[[], bool], seconds: float = 150)
 @dataclass(frozen=True, slots=True)
 class Replica:
     name: str
-    identity: str
     transport: HttpTransport
     output: Path
 
@@ -63,6 +62,15 @@ class Replica:
         result: Final = subprocess.run(("docker", "logs", self.name), capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, result.stderr
         return result.stdout + result.stderr
+
+    @step("Pause the proxy container")
+    @contextmanager
+    def paused(self) -> Generator[None]:
+        docker("pause", self.name)
+        try:
+            yield
+        finally:
+            docker("unpause", self.name)
 
     @step("Kill the proxy container")
     def kill(self) -> None:
@@ -134,13 +142,18 @@ def failed(replicas: tuple[Replica, ...], marker: str) -> None:
         assert marker in replica.logs(), f"Startup failed outside the expected migration: {marker}"
 
 
+@step("Check that no proxy container exited or served early")
+def assert_contending(replicas: tuple[Replica, ...]) -> None:
+    assert all(item.exit_code is None and not item.ready for item in (replica.observe() for replica in replicas)), (
+        "Contending replica exited or served early"
+    )
+
+
 @step("Check that every proxy container keeps waiting without serving for {seconds}s")
 def waiting(replicas: tuple[Replica, ...], seconds: float) -> None:
     deadline: Final = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        assert all(item.exit_code is None and not item.ready for item in (replica.observe() for replica in replicas)), (
-            "Contending replica exited or served early"
-        )
+        assert_contending(replicas)
         time.sleep(0.25)
 
 
@@ -172,7 +185,7 @@ class Containers:
             "model_list: []\ngeneral_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n"
         )
         env: Final = {
-            "DATABASE_URL": prisma_url(database.container_url, database.schema, application_name=name),
+            "DATABASE_URL": prisma_url(database.container_url, database.schema),
             "LITELLM_MASTER_KEY": MASTER_KEY,
             "LITELLM_SALT_KEY": MASTER_KEY,
             "LITELLM_LOCAL_MODEL_COST_MAP": "True",
@@ -212,7 +225,6 @@ class Containers:
             port: Final = int(docker("port", name, "4000/tcp").rsplit(":", 1)[1])
             replica: Final = Replica(
                 name=name,
-                identity=name,
                 transport=HttpTransport(f"http://127.0.0.1:{port}", MASTER_KEY, 15),
                 output=directory,
             )

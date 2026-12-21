@@ -351,6 +351,34 @@ class TestOllamaChatConfigResponseFormat:
         assert result["messages"][0]["images"] == []
 
 
+class TestOllamaChatPenaltyParams:
+    @pytest.mark.parametrize(
+        "sampling_params",
+        [
+            {"frequency_penalty": 0},
+            {"frequency_penalty": 0.5},
+            {"presence_penalty": 0},
+            {"presence_penalty": 0.5},
+            {"frequency_penalty": 0.5, "presence_penalty": 0.2, "repeat_penalty": 1.3},
+        ],
+    )
+    def test_penalties_reach_ollama_under_their_own_names(self, sampling_params: dict[str, float]):
+        optional_params: Final = get_optional_params(
+            model="test-model",
+            custom_llm_provider="ollama_chat",
+            **sampling_params,
+        )
+        request: Final = OllamaChatConfig().transform_request(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            optional_params=optional_params,
+            litellm_params={},
+            headers={},
+        )
+
+        assert request["options"] == sampling_params
+
+
 class TestOllamaToolCalling:
     """Tests for Ollama tool calling fixes.
 
@@ -1584,6 +1612,64 @@ def test_ollama_chat_drop_params_sends_only_the_tools_ollama_can_call(
     assert response.choices[0].message.content == "Sunny"
 
 
+_VOICEMAIL: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+
+
+def test_ollama_chat_answers_400_for_audio_it_cannot_send(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = _ollama_chat_route(respx_mock)
+
+    with pytest.raises(litellm.BadRequestError, match="remove input_audio from the message"):
+        litellm.completion(model="ollama_chat/qwen3:0.6b", messages=_VOICEMAIL, api_base="http://ollama.test:11434")
+
+    assert not route.called
+
+
+def test_ollama_chat_estimates_prompt_tokens_without_the_audio_it_dropped(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    respx_mock.post("http://ollama.test:11434/api/chat").respond(
+        json={"model": "qwen3:0.6b", "message": {"role": "assistant", "content": "Sunny"}, "done": True, "eval_count": 3}
+    )
+
+    response: Final = litellm.completion(
+        model="ollama_chat/qwen3:0.6b", messages=_VOICEMAIL, api_base="http://ollama.test:11434", drop_params=True
+    )
+
+    text_turn: Final = [{"role": "user", "content": [_VOICEMAIL[0]["content"][0]]}]
+    assert response.usage.prompt_tokens == litellm.token_counter(messages=text_turn)
+
+
+def test_ollama_chat_drop_params_sends_the_text_without_the_audio(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = _ollama_chat_route(respx_mock)
+
+    response: Final = litellm.completion(
+        model="ollama_chat/qwen3:0.6b", messages=_VOICEMAIL, api_base="http://ollama.test:11434", drop_params=True
+    )
+
+    assert json.loads(route.calls.last.request.content)["messages"] == [
+        {"role": "user", "content": "What does the audio say?", "images": []}
+    ]
+    assert response.choices[0].message.content == "Sunny"
+
+
 def _warnings_naming(caplog: pytest.LogCaptureFixture, param: str) -> tuple[str, ...]:
     return tuple(
         r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and f"Dropping {param}=" in r.getMessage()
@@ -1671,3 +1757,32 @@ def test_json_format_response_for_a_function_call_becomes_a_tool_call(
 def test_json_format_function_call_response_without_text_content_raises_type_error() -> None:
     with pytest.raises(TypeError):
         _transform_json_format_function_call(None)
+
+
+def test_ollama_chat_stream_raises_the_error_ollama_sent_in_a_chunk(respx_mock: respx.MockRouter) -> None:
+    ollama_error: Final = "error parsing tool call: invalid character ']' after object key:value pair"
+    stream_lines: Final = [
+        {"model": "qwen3:0.6b", "message": {"role": "assistant", "content": "Checking"}, "done": False},
+        {"error": ollama_error},
+    ]
+    respx_mock.post("http://ollama.test:11434/api/chat").respond(
+        content="".join(json.dumps(line) + "\n" for line in stream_lines),
+        headers={"Content-Type": "application/x-ndjson"},
+    )
+    stream: Final = litellm.completion(
+        model="ollama_chat/qwen3:0.6b",
+        messages=[{"role": "user", "content": "weather in Paris?"}],
+        api_base="http://ollama.test:11434",
+        stream=True,
+        num_retries=0,
+    )
+    received: Final = []
+
+    with pytest.raises(litellm.exceptions.MidStreamFallbackError) as raised:
+        received.extend(chunk.choices[0].delta.content for chunk in stream)
+
+    assert received == ["Checking"]
+    assert isinstance(raised.value.original_exception, litellm.InternalServerError)
+    assert raised.value.status_code == 500
+    assert ollama_error in str(raised.value)
+    assert "KeyError" not in str(raised.value)

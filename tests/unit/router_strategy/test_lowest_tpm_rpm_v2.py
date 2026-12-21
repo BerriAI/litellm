@@ -9,6 +9,7 @@ import os
 import threading
 import time
 import traceback
+import wave
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Dict, Final, Iterator
@@ -35,6 +36,8 @@ from litellm.redis.stores.router_usage import RouterUsageStore, UsageCounter
 from litellm.router_strategy.lowest_tpm_rpm_v2 import (
     LowestTPMLoggingHandler_v2 as LowestTPMLoggingHandler,
 )
+from litellm.litellm_core_utils.core_helpers import subscript
+from litellm.types.litellm_params import RoutingStrategyName
 from litellm.types.router import DeploymentTypedDict, RouterRateLimitError
 from litellm.types.utils import StandardLoggingPayload
 from litellm.utils import get_utc_datetime
@@ -111,6 +114,66 @@ def test_tpm_rpm_updated():
 
 
 # test_tpm_rpm_updated()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("deployment_setting", "minute_tokens"),
+    [
+        pytest.param({}, 50, id="unset-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": True}, 50, id="true-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": False}, 20, id="false-leaves-cache-reads-out"),
+    ],
+)
+async def test_tpm_counts_cached_tokens_decides_whether_cache_reads_count_in_usage_based_routing_tpm(
+    deployment_setting: dict[str, bool], minute_tokens: int, use_async: bool
+) -> None:
+    from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
+
+    usage: Final = _memory_usage()
+    handler: Final = LowestTPMLoggingHandler(usage=usage)
+    deployment: Final = "anthropic/claude-opus-5-5"
+    payload: Final = create_standard_logging_payload()
+    payload["model_group"] = "opus"
+    payload["model_id"] = "1234"
+    payload["total_tokens"] = 50
+    payload["hidden_params"]["litellm_model_name"] = deployment
+    payload["metadata"]["usage_object"] = {
+        "prompt_tokens": 45,
+        "completion_tokens": 5,
+        "total_tokens": 50,
+        "prompt_tokens_details": {"cached_tokens": 30},
+    }
+    call_args: Final = {
+        "kwargs": {
+            "litellm_params": {
+                "model": deployment,
+                "metadata": {
+                    "model_group": "opus",
+                    "deployment": deployment,
+                    "model_info": {"id": "1234", **deployment_setting},
+                },
+                "litellm_metadata": {"model_info": {"id": "another-deployment", "tpm_counts_cached_tokens": False}},
+                "model_info": {"id": "1234", "tpm_counts_cached_tokens": False},
+            },
+            "standard_logging_object": payload,
+        },
+        "response_obj": {},
+        "start_time": datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc),
+        "end_time": datetime(2026, 1, 1, 12, 0, 2, tzinfo=timezone.utc),
+    }
+
+    with patch(
+        "litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime",
+        return_value=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+    ):
+        if use_async:
+            await handler.async_log_success_event(**call_args)
+        else:
+            handler.log_success_event(**call_args)
+
+    assert usage.get_local(UsageCounter.for_deployment("1234", deployment, "tpm", "12-00")) == minute_tokens
 
 
 @pytest.mark.usefixtures("restore_verbose_logger_level")
@@ -413,6 +476,118 @@ async def test_deployment_tpm_counts_embedding_image_as_media_only_on_image_mode
     assert deployment["model_info"]["id"] in ("embedder-0", "embedder-1")
 
 
+def _voicemail(seconds: int) -> list[dict[str, object]]:
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(8000)
+        wav.writeframes(b"\0" * (seconds * 8000 * 2))
+    clip: Final = base64.b64encode(buffer.getvalue()).decode()
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Summarize this voicemail"},
+                {"type": "input_audio", "input_audio": {"data": clip, "format": "wav"}},
+            ],
+        }
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "routing_strategy",
+    ["usage-based-routing", "usage-based-routing-v2", "latency-based-routing", "cost-based-routing"],
+)
+@pytest.mark.parametrize(
+    ("model", "admitted"), [("gemini/gemini-3.8-flash", False), ("gpt-audio-1.5", True)], ids=["gemini", "openai"]
+)
+async def test_deployment_tpm_counts_audio_at_its_own_model_audio_rate(
+    routing_strategy: RoutingStrategyName, model: str, admitted: bool
+) -> None:
+    messages: Final = _voicemail(20)
+    openai_rate_tokens: Final = litellm.token_counter(messages=messages)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "voice",
+                "litellm_params": {"model": model, "api_key": "<API_KEY>", "tpm": openai_rate_tokens + 100},
+                "model_info": {"id": "voice-0"},
+            }
+        ],
+        routing_strategy=routing_strategy,
+    )
+
+    if not admitted:
+        with pytest.raises((litellm.RateLimitError, RouterRateLimitError)):
+            await router.select("voice", {}, messages=messages)
+        return
+    assert _selected_id(await router.select("voice", {}, messages=messages)) == "voice-0"
+
+
+def _selected_id(deployment: object) -> object:
+    return subscript(subscript(deployment, "model_info"), "id")
+
+
+_USAGE_AWARE_STRATEGIES: Final[tuple[RoutingStrategyName, ...]] = (
+    "usage-based-routing",
+    "usage-based-routing-v2",
+    "latency-based-routing",
+    "cost-based-routing",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routing_strategy", _USAGE_AWARE_STRATEGIES)
+async def test_a_mixed_group_counts_audio_at_each_deployments_own_rate(routing_strategy: RoutingStrategyName) -> None:
+    messages: Final = _voicemail(20)
+    tpm: Final = litellm.token_counter(messages=messages) + 100
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "voice",
+                "litellm_params": {"model": model, "api_key": "<API_KEY>", "tpm": tpm},
+                "model_info": {"id": id},
+            }
+            for id, model in (("voice-gemini", "gemini/gemini-3.8-flash"), ("voice-openai", "gpt-audio-1.5"))
+        ],
+        routing_strategy=routing_strategy,
+    )
+
+    picked: Final = {_selected_id(await router.select("voice", {}, messages=messages)) for _ in range(8)}
+
+    assert picked == {"voice-openai"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routing_strategy", _USAGE_AWARE_STRATEGIES)
+async def test_routing_counts_an_audio_request_off_the_event_loop(routing_strategy: RoutingStrategyName) -> None:
+    from tests.unit.litellm_core_utils.event_loop_lag import (
+        assert_loop_stayed_free,
+        timed_with_loop_lags,
+        uncounted_text,
+    )
+
+    litellm.token_counter(text="load the tokenizer before anything is timed")
+    messages: Final = [{"role": "system", "content": uncounted_text()}, *_voicemail(20)]
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "voice",
+                "litellm_params": {"model": "gpt-audio-1.5", "api_key": "<API_KEY>", "tpm": 10**9},
+                "model_info": {"id": "voice-0"},
+            }
+        ],
+        routing_strategy=routing_strategy,
+    )
+
+    deployment, took, lags = await timed_with_loop_lags(lambda: router.select("voice", {}, messages=messages))
+
+    assert _selected_id(deployment) == "voice-0"
+    assert_loop_stayed_free(took, lags)
+
+
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.asyncio
 async def test_multiple_potential_deployments(sync_mode):
@@ -622,7 +797,6 @@ def test_return_potential_deployments():
             "dd8e67fce56963bae6a60206b48d3f03faeb43be20cf0fd96a5f39b1a2bbd11d:tpm:02-17": 0,
             "e13a56981607e1749b1433e6968ffc7df5552540ad3faa44b0b44ba4f3443bfe:tpm:02-17": 0,
         },
-        "input_tokens": 98,
         "rpm_dict": {
             "dd8e67fce56963bae6a60206b48d3f03faeb43be20cf0fd96a5f39b1a2bbd11d": 1,
             "e13a56981607e1749b1433e6968ffc7df5552540ad3faa44b0b44ba4f3443bfe": None,
@@ -632,7 +806,7 @@ def test_return_potential_deployments():
     potential_deployments = lowest_tpm_logger._return_potential_deployments(
         healthy_deployments=args["healthy_deployments"],
         all_deployments=args["all_deployments"],
-        input_tokens=args["input_tokens"],
+        input_tokens=lambda _deployment: 98,
         rpm_dict=args["rpm_dict"],
     )
 
@@ -934,7 +1108,9 @@ async def test_request_within_a_cooling_deployments_tpm_limit_stays_retryable(
 
     with pytest.raises(litellm.RateLimitError) as refused:
         await router.async_get_available_deployment(
-            model="limited", messages=_OVER_TPM_MESSAGES, request_kwargs={"metadata": {"user_api_key_team_id": "team-1"}}
+            model="limited",
+            messages=_OVER_TPM_MESSAGES,
+            request_kwargs={"metadata": {"user_api_key_team_id": "team-1"}},
         )
 
     assert not isinstance(refused.value, litellm.RequestOverDeploymentTpmError)
@@ -1032,7 +1208,10 @@ def _deployment_with_tpm_in_region(deployment_id: str, tpm: int, region: str) ->
 @pytest.mark.asyncio
 async def test_request_over_every_tpm_limit_in_its_region_is_refused_while_another_regions_deployment_cools():
     router: Final = Router(
-        model_list=[_deployment_with_tpm_in_region("small", 100, "eu"), _deployment_with_tpm_in_region("big", 200_000, "us")],
+        model_list=[
+            _deployment_with_tpm_in_region("small", 100, "eu"),
+            _deployment_with_tpm_in_region("big", 200_000, "us"),
+        ],
         routing_strategy="usage-based-routing-v2",
         enable_pre_call_checks=True,
     )
@@ -1125,7 +1304,9 @@ def test_a_sync_image_refusal_counts_its_answered_tokens_toward_the_deployment_t
 
     with respx.mock(assert_all_called=False) as upstream:
         route: Final = upstream.post(url__startswith="https://image.invalid").mock(
-            return_value=httpx.Response(200, json={"candidates": [_IMAGE_REFUSAL], "usageMetadata": _BILLED_REFUSAL_USAGE})
+            return_value=httpx.Response(
+                200, json={"candidates": [_IMAGE_REFUSAL], "usageMetadata": _BILLED_REFUSAL_USAGE}
+            )
         )
         with pytest.raises(litellm.ContentPolicyViolationError):
             router.image_generation(model="image", prompt="a single small red dot")
@@ -1161,7 +1342,9 @@ async def test_an_image_refusal_from_a_fallback_counts_its_answered_tokens_towar
             return_value=httpx.Response(500, json={"error": {"code": 500, "message": "scripted outage"}})
         )
         refusing: Final = upstream.post(url__startswith="https://image.invalid").mock(
-            return_value=httpx.Response(200, json={"candidates": [_IMAGE_REFUSAL], "usageMetadata": _BILLED_REFUSAL_USAGE})
+            return_value=httpx.Response(
+                200, json={"candidates": [_IMAGE_REFUSAL], "usageMetadata": _BILLED_REFUSAL_USAGE}
+            )
         )
         with pytest.raises(litellm.ContentPolicyViolationError):
             await router.aimage_generation(**request, litellm_logging_obj=logging_obj)

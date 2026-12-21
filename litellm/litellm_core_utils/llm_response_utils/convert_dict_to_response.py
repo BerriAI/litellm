@@ -16,13 +16,14 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import (
+    LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     RESPONSE_FORMAT_TOOL_NAME,
     STREAM_CHUNK_CHOICE_FIELDS,
     STREAM_FINISH_CHOICE_FIELDS,
     VLLM_CHOICE_FIELDS,
 )
 from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_attributes, subscript
-from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extra_attribute
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extra_attribute, set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     extract_reasoning_content,
 )
@@ -697,7 +698,7 @@ def handle_invalid_parallel_tool_calls(
         shift = 0
         for i, replacement in replacements.items():
             tool_calls[:] = tool_calls[: i + shift] + replacement + tool_calls[i + shift + 1 :]
-            shift += len(replacement)
+            shift += len(replacement) - 1
 
         return tool_calls
     except json.JSONDecodeError:
@@ -807,7 +808,16 @@ class LiteLLMResponseObjectHandler:
         text_completion_response["choices"] = choices_list
         text_completion_response["usage"] = response.get("usage", None)
         response_hidden_params: Final = get_hidden_params(response) or {}
-        text_completion_response.hidden_params = HiddenParams.model_validate(response_hidden_params)
+        generated_audio_outputs: Final = sum(
+            1
+            for choice in iter_items(subscript(response, "choices"))
+            if getattr(subscript(choice, "message"), "audio", None) is not None
+        )
+        text_completion_response.hidden_params = HiddenParams.model_validate(
+            {**response_hidden_params, "generated_audio_outputs": generated_audio_outputs}
+            if generated_audio_outputs
+            else response_hidden_params
+        )
         return text_completion_response
 
     @staticmethod
@@ -1042,6 +1052,8 @@ def convert_to_model_response_object(
             if "usage" in response_object and response_object["usage"] is not None:
                 usage_object: Final = litellm.Usage(**response_object["usage"])
                 setattr(model_response_object, "usage", usage_object)
+            else:
+                set_hidden_param(model_response_object, "usage_missing", True)
             if "created" in response_object:
                 model_response_object.created = safe_convert_created_field(response_object["created"])
 
@@ -1059,6 +1071,9 @@ def convert_to_model_response_object(
                 elif "/" in model_response_object.model and response_object["model"] is not None:
                     openai_compatible_provider: Final = model_response_object.model.split("/")[0]
                     model_response_object.model = openai_compatible_provider + "/" + response_object["model"]
+                    set_hidden_param(
+                        model_response_object, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, openai_compatible_provider + "/"
+                    )
 
             if start_time is not None and end_time is not None:
                 if isinstance(start_time, type(end_time)):

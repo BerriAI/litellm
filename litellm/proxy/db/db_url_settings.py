@@ -328,7 +328,9 @@ def connection_params_from_url(url: str) -> Mapping[str, str | int | float]:
 # reader allowlist it may also carry ``options``: that is where the server-side
 # timeouts (statement, lock, idle-in-transaction) live, and a refresh that
 # dropped them would leave the replacement engine's sessions unbounded.
-TOKEN_REFRESH_PARAM_KEYS: Final[frozenset[str]] = CONNECTION_PARAM_KEYS | PRISMA_TLS_PARAM_KEYS | frozenset({"options"})
+TOKEN_REFRESH_PARAM_KEYS: Final[frozenset[str]] = (
+    CONNECTION_PARAM_KEYS | PRISMA_TLS_PARAM_KEYS | frozenset({"libpq_sslmode", "options"})
+)
 
 
 def token_refresh_params_from_url(url: str) -> Mapping[str, str | int | float]:

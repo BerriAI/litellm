@@ -26,12 +26,14 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import Passthrou
 from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
 
 
+@pytest.mark.parametrize("api_rates", (False, True))
 @pytest.mark.parametrize("overage", (False, True, None))
 @pytest.mark.parametrize("metadata_key", ("metadata", "litellm_metadata"))
 @pytest.mark.parametrize("stream", (False, True))
 @pytest.mark.parametrize("credential_header", ("authorization", "x-api-key"))
 @pytest.mark.parametrize("client_oauth,operator_oauth", ((True, False), (False, False), (True, True), (False, True)))
-def test_oauth_passthrough_prices_only_subscription_overage(
+@pytest.mark.asyncio
+async def test_oauth_passthrough_prices_only_subscription_overage(
     monkeypatch: pytest.MonkeyPatch,
     overage: bool | None,
     metadata_key: str,
@@ -39,7 +41,9 @@ def test_oauth_passthrough_prices_only_subscription_overage(
     credential_header: str,
     client_oauth: bool,
     operator_oauth: bool,
+    api_rates: bool,
 ):
+    monkeypatch.setattr(litellm, "price_subscriptions_at_api_rates", api_rates)
     model: Final = "claude-subscription-passthrough-test"
     monkeypatch.setitem(
         litellm.model_cost,
@@ -70,7 +74,7 @@ def test_oauth_passthrough_prices_only_subscription_overage(
         }
     )
     authenticated: Final = UserAPIKeyAuth(api_key="sk-virtual")
-    headers_forwarded: Final = _upstream_headers_for_anthropic_route(
+    headers_forwarded: Final = await _upstream_headers_for_anthropic_route(
         request,
         authenticated,
         {"authorization": "Bearer sk-ant-oat-operator"} if operator_oauth else None,
@@ -128,7 +132,7 @@ def test_oauth_passthrough_prices_only_subscription_overage(
         end_time=datetime(2025, 1, 1),
         cache_hit=False,
     )
-    covered: Final = overage is False and client_oauth and not operator_oauth
+    covered: Final = overage is False and client_oauth and not operator_oauth and not api_rates
     assert result["kwargs"]["response_cost"] == pytest.approx(0.0 if covered else 100 * 0.01 + 10 * 0.02)
     assert logger.model_call_details["response_cost"] == result["kwargs"]["response_cost"]
 
@@ -986,7 +990,7 @@ class TestAnthropicBatchPassthroughCostTracking:
                 assert "anthropic/claude-sonnet-4-5-20250929" in decoded or "claude-sonnet-4-5-20250929" in decoded
 
     @pytest.mark.parametrize(
-        "kwargs,expected_user_id,expected_team_id",
+        "kwargs,expected_user_id,expected_team_id,expected_end_user_id",
         [
             (
                 {
@@ -994,13 +998,15 @@ class TestAnthropicBatchPassthroughCostTracking:
                         "metadata": {
                             "user_api_key_user_id": "real-user-123",
                             "user_api_key_team_id": "team-456",
+                            "user_api_key_end_user_id": "customer-789",
                         }
                     }
                 },
                 "real-user-123",
                 "team-456",
+                "customer-789",
             ),
-            ({}, "default-user", None),
+            ({}, "default-user", None, None),
         ],
     )
     def test_store_batch_managed_object_propagates_user_identity_from_metadata(
@@ -1009,6 +1015,7 @@ class TestAnthropicBatchPassthroughCostTracking:
         kwargs,
         expected_user_id,
         expected_team_id,
+        expected_end_user_id,
     ):
         """The fabricated UserAPIKeyAuth must inherit user_id/team_id from the
         request's litellm_params.metadata, not the (always-empty) top-level
@@ -1035,6 +1042,7 @@ class TestAnthropicBatchPassthroughCostTracking:
             call_kwargs = mock_managed_files_hook.store_unified_object_id.call_args[1]
             assert call_kwargs["user_api_key_dict"].user_id == expected_user_id
             assert call_kwargs["user_api_key_dict"].team_id == expected_team_id
+            assert call_kwargs["user_api_key_dict"].end_user_id == expected_end_user_id
 
     async def _store_with_metadata(self, mock_logging_obj, metadata):
         mock_managed_files_hook = MagicMock()

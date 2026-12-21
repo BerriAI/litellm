@@ -83,6 +83,10 @@ _WRITTEN: Final[tuple[tuple[object, str, str], ...]] = (
         (AuthObject.team_member_default_budget("b-1"), "team_member_default_budget:b-1"),
         (AuthObject.tag("prod"), "tag:prod"),
         (AuthObject.tag_registry(), "tag_registry"),
+        (
+            AuthObject.lens_user_privacy("user-1"),
+            "lens_user_privacy:\0c6c289e49e9c05b2145860387b73bcb18df43fb09a1e4a4a9713c76c88bb541b",
+        ),
         (AuthObject.model_access_group("beta"), "model_access_group:beta"),
         (AuthObject.model_access_group_registry(), "model_access_group_registry"),
         (AuthObject.access_group("ag-1"), "access_group_id:ag-1"),

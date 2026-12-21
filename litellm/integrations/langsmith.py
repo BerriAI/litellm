@@ -49,6 +49,23 @@ def is_serializable(value: object):
     return not isinstance(value, non_serializable_types)
 
 
+def _resolve_sampling_rate(constructor_value: float | None, env_value: str | None) -> float:
+    if constructor_value is not None:
+        return constructor_value
+    if env_value is None or not env_value.strip():
+        return 1.0
+    try:
+        rate: Final = float(env_value)
+        if 0.0 <= rate <= 1.0:
+            return rate
+    except ValueError:
+        pass
+    verbose_logger.warning(
+        "Ignoring invalid LANGSMITH_SAMPLING_RATE=%r, it must be a number from 0 to 1. Tracing every request", env_value
+    )
+    return 1.0
+
+
 class LangsmithLogger(CustomBatchLogger):
     preserve_events_added_during_flush = True
 
@@ -75,11 +92,8 @@ class LangsmithLogger(CustomBatchLogger):
             langsmith_base_url=langsmith_base_url,
             langsmith_tenant_id=langsmith_tenant_id,
         )
-        self.sampling_rate: float = (
-            langsmith_sampling_rate or float(os.getenv("LANGSMITH_SAMPLING_RATE"))
-            if os.getenv("LANGSMITH_SAMPLING_RATE") is not None
-            and os.getenv("LANGSMITH_SAMPLING_RATE").strip().isdigit()
-            else 1.0
+        self.sampling_rate: float = _resolve_sampling_rate(
+            langsmith_sampling_rate, os.getenv("LANGSMITH_SAMPLING_RATE")
         )
         self.langsmith_default_run_name = os.getenv("LANGSMITH_DEFAULT_RUN_NAME", "LLMRun")
         self.async_httpx_client = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)

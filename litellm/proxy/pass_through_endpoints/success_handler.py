@@ -116,6 +116,7 @@ from .llm_provider_handlers.transcribe_passthrough_logging_handler import (
     TranscribePassthroughLoggingHandler,
 )
 from .llm_provider_handlers.vertex_passthrough_logging_handler import (
+    DISCOVERY_RANK_URL,
     VertexPassthroughLoggingHandler,
 )
 from .managed_id_codec import decode as decode_managed_id
@@ -599,16 +600,20 @@ class PassThroughEndpointLogging:
             return
         await self.settle_polled_fal_ai_job(creator, polled)
 
+    async def sweep_fal_ai_jobs(self, api_base: str, poll_headers: PollHeaders) -> tuple["asyncio.Task[None]", ...]:
+        return await sweep_background_response_polls(
+            creators=self.background_response_creators,
+            poller=self.fal_ai_job_poller,
+            settle=self.settle_polled_fal_ai_job,
+            api_base=api_base,
+            poll_headers=poll_headers,
+            resumes=is_fal_ai_job,
+            resumes_interactions=False,
+        )
+
     async def sweep_fal_ai_jobs_periodically(self, api_base: str, poll_headers: PollHeaders) -> None:
         await sweep_periodically(
-            lambda: sweep_background_response_polls(
-                creators=self.background_response_creators,
-                poller=self.fal_ai_job_poller,
-                settle=self.settle_polled_fal_ai_job,
-                api_base=api_base,
-                poll_headers=poll_headers,
-                resumes_interactions=False,
-            ),
+            lambda: self.sweep_fal_ai_jobs(api_base, poll_headers),
             BACKGROUND_RESPONSE_SWEEP_INTERVAL_SECONDS,
         )
 
@@ -742,6 +747,7 @@ class PassThroughEndpointLogging:
             settle=self.settle_polled_background_response,
             api_base=api_base,
             poll_headers=poll_headers,
+            resumes=lambda creator: not is_fal_ai_job(creator),
         )
 
     async def sweep_background_response_polls_periodically(self, api_base: str, poll_headers: PollHeaders) -> None:
@@ -969,7 +975,7 @@ class PassThroughEndpointLogging:
             )
             standard_logging_response_object = transcribe_handler_result["result"]  # rebind-ok: elif-chain
             kwargs = transcribe_handler_result["kwargs"]  # rebind-ok: elif-chain contract
-        elif custom_llm_provider in ("eu_jev", "laya", "bespoke") or self.is_openrouter_decisions_route(
+        elif custom_llm_provider in ("eu_jev", "laya", "bespoke") or self.is_openrouter_typesafe_route(
             url_route, custom_llm_provider
         ):
             from .llm_provider_handlers.typesafe_passthrough_logging_handler import (
@@ -1294,7 +1300,9 @@ class PassThroughEndpointLogging:
             return True
         if any(resource in url_route for resource in self.TRACKED_VERTEX_RESOURCE_ROUTES):
             return True
-        return VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route)
+        return bool(
+            DISCOVERY_RANK_URL.match(url_route)
+        ) or VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route)
 
     def is_anthropic_route(self, url_route: str):
         for route in self.TRACKED_ANTHROPIC_ROUTES:
@@ -1323,8 +1331,10 @@ class PassThroughEndpointLogging:
     def is_transcribe_route(self, custom_llm_provider: str | None) -> bool:
         return custom_llm_provider == TRANSCRIBE_CUSTOM_LLM_PROVIDER
 
-    def is_openrouter_decisions_route(self, url_route: str, custom_llm_provider: str | None) -> bool:
-        return custom_llm_provider == "openrouter" and urlparse(url_route).path.endswith("/alpha/decisions")
+    def is_openrouter_typesafe_route(self, url_route: str, custom_llm_provider: str | None) -> bool:
+        return custom_llm_provider == "openrouter" and urlparse(url_route).path.endswith(
+            ("/alpha/decisions", "/alpha/extractions")
+        )
 
     def is_langfuse_route(self, url_route: str):
         parsed_url: Final = urlparse(url_route)
