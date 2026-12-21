@@ -30,7 +30,7 @@ resource "litellm_access_group" "pinned" {
 
 * `model_names` - (Optional) List of model names (the `model_name` of each deployment) to include in the group. At least one of `model_names` or `model_ids` must be set.
 
-* `model_ids` - (Optional) List of specific deployment model IDs to include in the group. Takes precedence over `model_names` when both are set.
+* `model_ids` - (Optional) List of specific deployment model IDs to include in the group. Takes precedence over `model_names` when both are set. Do not target a model whose `litellm_model` sets `access_groups`, since that attribute is the model's full list of groups and each resource would keep removing the other's groups.
 
 ## Attribute Reference
 
