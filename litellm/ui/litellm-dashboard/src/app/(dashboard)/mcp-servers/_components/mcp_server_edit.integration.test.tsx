@@ -195,6 +195,17 @@ describe("MCPServerEdit saves only what was edited", () => {
     });
   });
 
+  it("uses the completed server with the same ID as the baseline when reopening", async () => {
+    vi.mocked(networking.updateMCPServer).mockResolvedValue(BASE as never);
+    const { rerender } = render(editor({ ...BASE, transport: null, url: null, description: "" }));
+    rerender(editor(BASE));
+    expect(screen.getByLabelText("Description")).toHaveValue(BASE.description);
+    fireEvent.change(screen.getByPlaceholderText("e.g. 60"), { target: { value: "7" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Save Changes" })[0]);
+    await waitFor(() => expect(networking.updateMCPServer).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.updateMCPServer).mock.calls[0][1]).toStrictEqual({ server_id: "srv_1", rpm: 7 });
+  });
+
   it("leaves another person's change alone when the server is refetched behind an open form", async () => {
     vi.mocked(networking.updateMCPServer).mockResolvedValue(BASE as never);
     const { rerender } = render(editor(BASE));
@@ -255,7 +266,7 @@ describe("MCPServerEdit saves only what was edited", () => {
       teams: [{ team_id: "t1" }],
       allowed_tools: ["a"],
       has_user_credential: true,
-      approval_status: "approved",
+      approval_status: "active",
       submitted_by: "someone",
       submitted_at: "2024-01-01T00:00:00Z",
       reviewed_at: "2024-01-02T00:00:00Z",

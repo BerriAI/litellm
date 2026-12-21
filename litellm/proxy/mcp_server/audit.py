@@ -19,7 +19,14 @@ _STAMPED: Final = frozenset({"updated_at", "updated_by"})
 
 def _server_values(server: LiteLLM_MCPServerTable) -> Mapping[str, object]:
     shown: Final = server_for_role(server, frozenset({Permission.MCP_SERVER_CONFIG_READ}))
-    return shown.model_dump(mode="json", exclude=set(_MEASURED), exclude_none=True)
+    return shown.model_dump(
+        mode="json",
+        exclude={
+            **dict.fromkeys(_MEASURED | {"source_url", "byok_api_key_help_url"}, True),
+            "mcp_info": {"logo_url"},
+        },
+        exclude_none=True,
+    )
 
 
 def _compared_values(server: LiteLLM_MCPServerTable) -> Mapping[str, object]:

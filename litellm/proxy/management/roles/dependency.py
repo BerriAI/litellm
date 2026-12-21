@@ -6,7 +6,6 @@ from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.management.roles.authorize import CallerRoles, roles_of
 
-# Holds nothing and never reads: a proxy admin needs no role, and a handler called from Python has no request.
 NO_ROLES: Final = CallerRoles()
 
 

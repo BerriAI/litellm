@@ -801,44 +801,47 @@ describe("MCPServerEdit (tool allowlist)", () => {
     expect(screen.getByTestId("mcp-tool-config")).toHaveAttribute("data-existing-allowed-tools", "[]");
   });
 
-  it("saves an explicit empty allowlist after legacy unrestricted tools are disabled", async () => {
-    vi.mocked(networking.updateMCPServer).mockResolvedValue({
-      ...interactiveOAuthServer,
-      allowed_tools: [],
-      mcp_info: { server_name: "OAuthServer", tool_allowlist_enforced: true },
-    });
+  it.each([{ tools: [] }, { tools: ["alpha"] }])(
+    "enforces an empty allowlist after disabling legacy tools %j",
+    async ({ tools }) => {
+      vi.mocked(networking.updateMCPServer).mockResolvedValue({
+        ...interactiveOAuthServer,
+        allowed_tools: [],
+        mcp_info: { server_name: "OAuthServer", tool_allowlist_enforced: true },
+      });
 
-    render(
-      <MCPServerEdit
-        mcpServer={{
-          ...interactiveOAuthServer,
-          allowed_tools: [],
-          mcp_info: { server_name: "OAuthServer" },
-        }}
-        accessToken="access-token"
-        onCancel={vi.fn()}
-        onSuccess={vi.fn()}
-        availableAccessGroups={[]}
-      />,
-    );
+      render(
+        <MCPServerEdit
+          mcpServer={{
+            ...interactiveOAuthServer,
+            allowed_tools: tools,
+            mcp_info: { server_name: "OAuthServer" },
+          }}
+          accessToken="access-token"
+          onCancel={vi.fn()}
+          onSuccess={vi.fn()}
+          availableAccessGroups={[]}
+        />,
+      );
 
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Disable all tools" }));
-    });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Disable all tools" }));
+      });
 
-    const saveButtons = screen.getAllByRole("button", { name: "Save Changes" });
-    await act(async () => {
-      fireEvent.click(saveButtons[0]);
-    });
+      const saveButtons = screen.getAllByRole("button", { name: "Save Changes" });
+      await act(async () => {
+        fireEvent.click(saveButtons[0]);
+      });
 
-    await waitFor(() => {
-      expect(networking.updateMCPServer).toHaveBeenCalledTimes(1);
-    });
+      await waitFor(() => {
+        expect(networking.updateMCPServer).toHaveBeenCalledTimes(1);
+      });
 
-    const [, payload] = vi.mocked(networking.updateMCPServer).mock.calls[0];
-    expect(payload.mcp_info.tool_allowlist_enforced).toBe(true);
-    expect(payload.allowed_tools).toEqual([]);
-  });
+      const [, payload] = vi.mocked(networking.updateMCPServer).mock.calls[0];
+      expect(payload.mcp_info.tool_allowlist_enforced).toBe(true);
+      expect(payload.allowed_tools).toEqual([]);
+    },
+  );
 
   it("saves tool overrides for legacy unrestricted servers", async () => {
     vi.mocked(networking.updateMCPServer).mockResolvedValue({

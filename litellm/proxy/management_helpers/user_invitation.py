@@ -5,9 +5,10 @@ from typing import TYPE_CHECKING, Final
 from fastapi import HTTPException
 
 import litellm
-from litellm.proxy._types import CommonProxyErrors, InvitationNew, UserAPIKeyAuth
+from litellm.proxy._types import CommonProxyErrors, InvitationNew, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
 from litellm.proxy.management_helpers.audit_logs import is_audit_logging_enabled, track_audit_task
+from litellm.repositories.role_repository import may_invite_without_admin
 from litellm.repositories.user_repository import UserRepository
 
 _FOREIGN_KEY_FAILURE: Final = "Foreign key constraint failed on the field"
@@ -27,9 +28,17 @@ async def _create_user_if_missing(transaction: "PrismaTransaction", user_id: str
 
 
 async def _insert_invitation(
-    prisma_client: "PrismaClient", invitee: str, inviter: str, creates_inviter: bool, current_time: datetime
+    prisma_client: "PrismaClient",
+    invitee: str,
+    inviter: str,
+    creates_inviter: bool,
+    current_time: datetime,
+    *,
+    is_admin: bool,
 ) -> "tuple[LiteLLM_InvitationLink, LiteLLM_UserTable | None]":
     async with prisma_client.db.tx() as transaction:
+        if not is_admin and not await may_invite_without_admin(transaction, invitee):
+            raise HTTPException(status_code=403, detail={"error": "Only a proxy admin may invite a role holder."})
         created_inviter: Final = await _create_user_if_missing(transaction, inviter) if creates_inviter else None
         invitation: Final = await transaction.litellm_invitationlink.create(
             data={
@@ -45,14 +54,24 @@ async def _insert_invitation(
 
 
 async def _insert_invitation_after_any_concurrent_inviter_insert(
-    prisma_client: "PrismaClient", invitee: str, inviter: str, creates_inviter: bool, current_time: datetime
+    prisma_client: "PrismaClient",
+    invitee: str,
+    inviter: str,
+    creates_inviter: bool,
+    current_time: datetime,
+    *,
+    is_admin: bool,
 ) -> "tuple[LiteLLM_InvitationLink, LiteLLM_UserTable | None]":
     from prisma.errors import UniqueViolationError
 
     try:
-        return await _insert_invitation(prisma_client, invitee, inviter, creates_inviter, current_time)
+        return await _insert_invitation(
+            prisma_client, invitee, inviter, creates_inviter, current_time, is_admin=is_admin
+        )
     except UniqueViolationError:
-        return await _insert_invitation(prisma_client, invitee, inviter, creates_inviter, current_time)
+        return await _insert_invitation(
+            prisma_client, invitee, inviter, creates_inviter, current_time, is_admin=is_admin
+        )
 
 
 async def _missing_inviter_fits_seat_limit(prisma_client: "PrismaClient", inviter: str) -> bool:
@@ -100,7 +119,10 @@ async def create_invitation_for_user(
             inviter,
             creates_inviter,
             litellm.utils.get_utc_datetime(),
+            is_admin=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
         )
+    except HTTPException:
+        raise
     except Exception as e:
         message: Final = str(e)
         if _FOREIGN_KEY_FAILURE in message and any(key in message for key in _INVITER_FOREIGN_KEYS):

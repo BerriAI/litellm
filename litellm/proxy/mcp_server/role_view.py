@@ -61,7 +61,10 @@ _CONFIG_AS_STORED: Final = frozenset({"extra_headers", "audience", "subject_toke
 _CONFIG_NAMES_ONLY: Final = frozenset({"static_headers", "env_vars"})
 CONFIG: Final = _ADDRESSES | _CONFIG_AS_STORED | _CONFIG_NAMES_ONLY
 REWRITTEN: Final = frozenset({"mcp_info", "health_check_error"})
-NEVER: Final = frozenset({"credentials", "command", "args", "env", "pinned_tools", "oauth_identity_binding"})
+_ALWAYS_HIDDEN: Final = frozenset({"credentials", "command", "args", "env", "pinned_tools", "oauth_identity_binding"})
+# Catalog adds this admin-only response field independently of roles.
+_CATALOG_ADMIN_ONLY: Final = frozenset({"needs_oauth_client"}).intersection(LiteLLM_MCPServerTable.model_fields)
+NEVER: Final = _ALWAYS_HIDDEN | _CATALOG_ADMIN_ONLY
 _SHOWN_INFO: Final = frozenset(
     {
         "server_name",

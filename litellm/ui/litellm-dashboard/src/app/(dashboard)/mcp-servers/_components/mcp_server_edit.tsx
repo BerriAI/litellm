@@ -113,6 +113,8 @@ const identity = (row: MCPServer) => {
   return JSON.stringify([id, Boolean(row.delegate_auth_to_upstream)]);
 };
 
+const hasServerConfig = (server: MCPServer) => Boolean(server.transport === "stdio" || server.url || server.spec_path);
+
 const ServerEditForm: React.FC<MCPServerEditProps> = ({
   mcpServer: latest,
   accessToken,
@@ -360,7 +362,7 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
 
     try {
       const parsed = JSON.parse(storedState);
-      if (!parsed || parsed.serverId !== mcpServer.server_id) {
+      if (!parsed || parsed.serverId !== mcpServer.server_id || !hasServerConfig(mcpServer)) {
         return;
       }
       // The saved server may still be loading on the first render after the redirect.
@@ -1431,7 +1433,7 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
 };
 
 const MCPServerEdit: React.FC<MCPServerEditProps> = (props) => (
-  <ServerEditForm key={props.mcpServer.server_id} {...props} />
+  <ServerEditForm key={JSON.stringify([props.mcpServer.server_id, hasServerConfig(props.mcpServer)])} {...props} />
 );
 
 export default MCPServerEdit;
