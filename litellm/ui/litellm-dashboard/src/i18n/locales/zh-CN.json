@@ -15638,6 +15638,7 @@
         "evaluationDetails": "评估详情",
         "durationMs": "{{ms}}ms",
         "rawResponse": "护栏原始响应",
+        "detailsRedacted": "详细信息已隐藏（消息脱敏已开启）",
         "outcome": {
           "passed": "通过",
           "flagged": "已标记",

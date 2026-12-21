@@ -293,6 +293,8 @@ const DownloadIcon = () => (
 
 // ── Sub-components ──────────────────────────────────────────────────────────
 
+const REDACTED_GUARDRAIL_RESPONSE = "redacted-by-litellm";
+
 const structuredClassification = (value: GuardrailInformation["classification"]) =>
   value !== null && typeof value === "object" ? value : undefined;
 
@@ -549,6 +551,11 @@ const EvaluationCard = ({ entry }: { entry: GuardrailInformation }) => {
 
   const guardrailProvider = entry.guardrail_provider ?? "presidio";
   const guardrailResponse = entry.guardrail_response;
+  const responseRedacted = guardrailResponse === REDACTED_GUARDRAIL_RESPONSE;
+  const detailsRedacted = [guardrailResponse, entry.match_details, entry.classification].includes(
+    REDACTED_GUARDRAIL_RESPONSE,
+  );
+  const shownResponse = responseRedacted ? undefined : guardrailResponse;
   const classification = structuredClassification(entry.classification);
   const matchDetails = structuredMatchDetails(entry.match_details);
   const presidioEntities = Array.isArray(guardrailResponse) ? guardrailResponse : [];
@@ -733,8 +740,11 @@ const EvaluationCard = ({ entry }: { entry: GuardrailInformation }) => {
             </div>
           )}
 
-          {outcome === "not_run" && typeof guardrailResponse === "string" && (
-            <p className="text-sm text-muted-foreground">{guardrailResponse}</p>
+          {detailsRedacted && (
+            <p className="mt-3 text-sm text-muted-foreground">{t("logs.detail.guardrails.detailsRedacted")}</p>
+          )}
+          {outcome === "not_run" && typeof shownResponse === "string" && (
+            <p className="text-sm text-muted-foreground">{shownResponse}</p>
           )}
 
           {/* Provider-specific details */}
@@ -748,13 +758,13 @@ const EvaluationCard = ({ entry }: { entry: GuardrailInformation }) => {
               <BedrockGuardrailDetails response={bedrockResponse} />
             </div>
           )}
-          {guardrailProvider === "litellm_content_filter" && guardrailResponse && (
+          {guardrailProvider === "litellm_content_filter" && shownResponse && (
             <div className="mt-3">
-              <ContentFilterDetails response={guardrailResponse} />
+              <ContentFilterDetails response={shownResponse} />
             </div>
           )}
-          {guardrailProvider && !PROVIDERS_WITH_CUSTOM_RENDERERS.has(guardrailProvider) && guardrailResponse && (
-            <GenericGuardrailResponse response={guardrailResponse} />
+          {guardrailProvider && !PROVIDERS_WITH_CUSTOM_RENDERERS.has(guardrailProvider) && shownResponse && (
+            <GenericGuardrailResponse response={shownResponse} />
           )}
         </div>
       )}
