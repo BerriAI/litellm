@@ -855,7 +855,7 @@ func TestResourceLiteLLMModel_ModeValidation(t *testing.T) {
 	valid := []string{
 		"completion", "embedding", "image_generation", "chat", "moderation",
 		"audio_transcription", "audio_speech", "rerank",
-		"responses", "realtime", "image_edit", "ocr", "search", "video_generation", "evaluation",
+		"responses", "realtime", "image_edit", "ocr", "search", "video_generation",
 		"decisions", "extraction",
 	}
 	for _, mode := range valid {

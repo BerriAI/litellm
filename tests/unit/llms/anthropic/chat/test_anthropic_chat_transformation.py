@@ -2588,6 +2588,65 @@ def test_translate_system_message_skips_empty_list_content():
     assert result[0]["text"] == "Valid content"
 
 
+@pytest.mark.parametrize(
+    "system_content",
+    [
+        "   ",
+        "\n\t",
+        [{"type": "text", "text": "   "}],
+        [{"type": "text", "text": " \n"}, {"type": "text", "text": "\t"}],
+    ],
+)
+def test_transform_request_drops_whitespace_only_system_message(system_content: str | list[dict[str, str]]) -> None:
+    request: Final = AnthropicConfig().transform_request(
+        model="claude-haiku-4-5",
+        messages=[{"role": "system", "content": system_content}, {"role": "user", "content": "Hello"}],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "system" not in request
+    assert request["messages"] == [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}]
+
+
+def test_transform_request_keeps_only_non_whitespace_system_blocks() -> None:
+    request: Final = AnthropicConfig().transform_request(
+        model="claude-haiku-4-5",
+        messages=[
+            {"role": "system", "content": "  "},
+            {
+                "role": "system",
+                "content": [
+                    {"type": "text", "text": " \n "},
+                    {"type": "text", "text": "  Reply in French.  "},
+                ],
+            },
+            {"role": "user", "content": "Hello"},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["system"] == [{"type": "text", "text": "  Reply in French.  "}]
+
+
+def test_transform_request_keeps_non_string_system_text_for_provider_validation() -> None:
+    request: Final = AnthropicConfig().transform_request(
+        model="claude-haiku-4-5",
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": 123}]},
+            {"role": "user", "content": "Hello"},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["system"] == [{"type": "text", "text": 123}]
+
+
 def test_translate_system_message_preserves_valid_content():
     """
     Test that translate_system_message preserves valid system message content.
@@ -6353,6 +6412,26 @@ def test_transform_parsed_response_no_reverse_map_is_noop():
     assert out.choices[0].message.tool_calls[0].function.name == "plain_tool"
 
 
+@pytest.mark.parametrize("usage_fields", [{}, {"usage": None}], ids=["usage_missing", "usage_null"])
+def test_transform_parsed_response_without_reported_usage_returns_the_message_with_no_usage(
+    usage_fields: dict[str, object],
+) -> None:
+    out = AnthropicConfig().transform_parsed_response(
+        completion_response={
+            "id": "msg_x",
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "hello"}],
+            **usage_fields,
+        },
+        raw_response=httpx.Response(status_code=200),
+        model_response=ModelResponse(),
+    )
+
+    assert out.choices[0].message.content == "hello"
+    assert "usage" not in out.model_dump(), "a response the provider sent without usage must not report token counts"
+
+
 def test_streaming_iterator_reverse_maps_tool_use_name():
     """Streaming `content_block_start` for tool_use should reverse-map the name."""
     from litellm.llms.anthropic.chat.handler import ModelResponseIterator
@@ -6883,19 +6962,16 @@ def test_translate_system_message_keeps_billing_header_for_first_party_anthropic
     assert "You are Claude Code, Anthropic's official CLI for Claude." in texts
 
 
-def test_translate_system_message_strips_billing_header_for_bedrock():
+def test_translate_system_message_keeps_billing_header_for_claude_platform_on_aws():
     from litellm.llms.bedrock.claude_platform.transformation import (
         BedrockClaudePlatformConfig,
     )
 
-    config = BedrockClaudePlatformConfig()
-    assert config.should_strip_billing_metadata() is True
+    result = BedrockClaudePlatformConfig().translate_system_message(
+        messages=_system_with_billing_header("real system prompt")
+    )
 
-    result = config.translate_system_message(messages=_system_with_billing_header("real system prompt"))
-
-    texts = [block["text"] for block in result]
-    assert all(not t.startswith("x-anthropic-billing-header:") for t in texts)
-    assert "real system prompt" in texts
+    assert result == [BILLING_HEADER_BLOCK, {"type": "text", "text": "real system prompt"}]
 
 
 def test_anthropic_messages_request_keeps_billing_header_for_first_party():
@@ -6979,19 +7055,16 @@ def test_billing_header_strip_forwards_a_non_string_system_text_for_the_provider
     assert result["system"] == [{"type": "text", "text": None}, {"type": "text", "text": "real"}]
 
 
-def test_translate_system_message_strips_billing_header_for_bedrock_invoke():
+def test_translate_system_message_keeps_billing_header_first_for_bedrock_invoke():
     from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import (
         AmazonAnthropicClaudeConfig,
     )
 
-    config = AmazonAnthropicClaudeConfig()
-    assert config.should_strip_billing_metadata() is True
+    result: Final = AmazonAnthropicClaudeConfig().translate_system_message(
+        messages=_system_with_billing_header("real system prompt")
+    )
 
-    result = config.translate_system_message(messages=_system_with_billing_header("real system prompt"))
-
-    texts = [block["text"] for block in result]
-    assert all(not t.startswith("x-anthropic-billing-header:") for t in texts)
-    assert "real system prompt" in texts
+    assert [block["text"] for block in result] == [BILLING_HEADER_BLOCK["text"], "real system prompt"]
 
 
 @pytest.mark.parametrize(
@@ -7006,17 +7079,17 @@ def test_translate_system_message_strips_billing_header_for_bedrock_invoke():
         (
             "litellm.llms.bedrock.claude_platform.transformation",
             "BedrockClaudePlatformConfig",
-            True,
+            False,
         ),
         (
             "litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation",
             "AmazonAnthropicClaudeConfig",
-            True,
+            False,
         ),
         (
             "litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation",
             "AmazonAnthropicClaudeMessagesConfig",
-            True,
+            False,
         ),
         ("litellm.llms.databricks.messages.transformation", "DatabricksAnthropicMessagesConfig", False),
         (
@@ -7027,13 +7100,13 @@ def test_translate_system_message_strips_billing_header_for_bedrock_invoke():
         (
             "litellm.llms.azure_ai.anthropic.transformation",
             "AzureAnthropicConfig",
-            True,
+            False,
         ),
         ("litellm.llms.minimax.messages.transformation", "MinimaxMessagesConfig", True),
         (
             "litellm.llms.azure_ai.anthropic.messages_transformation",
             "AzureAnthropicMessagesConfig",
-            True,
+            False,
         ),
         (
             "litellm.llms.deepseek.messages.transformation",
@@ -7052,6 +7125,80 @@ def test_should_strip_billing_metadata_by_provider(module_path, class_name, expe
 
     config_cls = getattr(importlib.import_module(module_path), class_name)
     assert config_cls().should_strip_billing_metadata() is expected_strip
+
+
+_BILLING_KEEPING_HOSTS: Final = (
+    ("litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation", "AmazonAnthropicClaudeConfig"),
+    (
+        "litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation",
+        "AmazonAnthropicClaudeMessagesConfig",
+    ),
+)
+_VERTEX_HOSTS: Final = (
+    ("litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation", "VertexAIAnthropicConfig"),
+    (
+        "litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.messages.transformation",
+        "VertexAIPartnerModelsAnthropicMessagesConfig",
+    ),
+)
+_BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS: Final = (
+    "x-anthropic-billing-header: private",
+    "x-anthropic-billing-header: team=qa",
+    "x-anthropic-billing-header: cc_version=2.1.350.a1b; cch=1a2b3;",
+    "x-anthropic-billing-header: cc_entrypoint=cli; cch=1a2b3;",
+)
+
+
+def _system_sent_upstream(module_path: str, class_name: str, billing_text: str) -> list[str]:
+    """The system texts a host config sends for a billing-prefixed block followed by a real prompt."""
+    import importlib
+
+    from litellm.types.router import GenericLiteLLMParams
+
+    config: Final = getattr(importlib.import_module(module_path), class_name)()
+    billing_block: Final = {"type": "text", "text": billing_text}
+    if hasattr(config, "translate_system_message"):
+        return [
+            block["text"]
+            for block in config.translate_system_message(
+                messages=[
+                    {"role": "system", "content": [billing_block, {"type": "text", "text": "real system prompt"}]}
+                ]
+            )
+        ]
+    request: Final = config.transform_anthropic_messages_request(
+        model="claude-sonnet-4-5",
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 16,
+            "system": [billing_block, {"type": "text", "text": "real system prompt"}],
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+    return [block["text"] for block in request["system"]]
+
+
+@pytest.mark.parametrize(("module_path", "class_name"), _BILLING_KEEPING_HOSTS)
+@pytest.mark.parametrize("billing_text", _BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS)
+def test_bedrock_invoke_drops_a_billing_prefixed_block_that_is_not_claude_codes(module_path, class_name, billing_text):
+    """Bedrock Invoke answers 400 to a system prompt leading with the billing prefix without Claude Code's fields."""
+    assert _system_sent_upstream(module_path, class_name, billing_text) == ["real system prompt"]
+
+
+@pytest.mark.parametrize(("module_path", "class_name"), _BILLING_KEEPING_HOSTS)
+def test_bedrock_invoke_keeps_claude_codes_billing_block(module_path, class_name):
+    assert _system_sent_upstream(module_path, class_name, BILLING_HEADER_BLOCK["text"]) == [
+        BILLING_HEADER_BLOCK["text"],
+        "real system prompt",
+    ]
+
+
+@pytest.mark.parametrize(("module_path", "class_name"), _VERTEX_HOSTS)
+@pytest.mark.parametrize("billing_text", (BILLING_HEADER_BLOCK["text"], *_BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS))
+def test_vertex_ai_keeps_billing_blocks_out_of_the_cached_system_prefix(module_path, class_name, billing_text):
+    """Vertex AI hashes the block into the prompt cache prefix, so each conversation would rewrite the cache."""
+    assert _system_sent_upstream(module_path, class_name, billing_text) == ["real system prompt"]
 
 
 def test_namespace_tool_flat_nested_tools_are_extracted():
@@ -11251,9 +11398,7 @@ def test_json_mode_preamble_preserves_refusal_provider_fields():
 
 def test_json_mode_text_without_tool_call_is_unchanged():
     body: Final = _json_mode_message_body("tool_use", None)
-    result: Final = _transform_json_mode_body(
-        {**body, "content": [{"type": "text", "text": "A plain response."}]}
-    )
+    result: Final = _transform_json_mode_body({**body, "content": [{"type": "text", "text": "A plain response."}]})
 
     message: Final = result.choices[0].message
     assert message.content == "A plain response."

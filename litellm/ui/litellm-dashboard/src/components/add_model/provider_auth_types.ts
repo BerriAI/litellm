@@ -18,6 +18,23 @@ export const GITHUB_COPILOT_HOST_KEY = "github_copilot_host";
 export const GITHUB_COPILOT_PER_USER_AUTH_TYPE = "per_user_oauth";
 
 export const PROVIDER_AUTH_TYPES: Partial<Record<keyof typeof Providers, readonly ProviderAuthType[]>> = {
+  Anthropic: [
+    {
+      id: "api_key",
+      label: (t) => t("modelAdd.credentialModal.authMethods.apiKey"),
+      descriptionKey: "addModel.providerAuthTypes.anthropicApiKey.description",
+      fieldKeys: ["api_base", "api_key"],
+      requiredFieldKeys: [],
+    },
+    {
+      id: "claude_subscription",
+      label: (t) => t("addModel.providerAuthTypes.claudeSubscription.label"),
+      descriptionKey: "addModel.providerAuthTypes.claudeSubscription.description",
+      credentialOnly: true,
+      fieldKeys: [],
+      requiredFieldKeys: [],
+    },
+  ],
   GITHUB_COPILOT: [
     {
       id: "shared_device_login",

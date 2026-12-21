@@ -374,6 +374,7 @@ _PRISMA_MODELS: Final[frozenset[str]] = frozenset(
         "LiteLLM_ArtifactTable",
         "LiteLLM_ArtifactShareTable",
         "LiteLLM_ArtifactPageTable",
+        "LiteLLM_ArtifactCommentTable",
         "LiteLLM_AdaptiveRouterState",
         "LiteLLM_AdaptiveRouterSession",
         "LiteLLM_AutoRouterBaselineComparison",

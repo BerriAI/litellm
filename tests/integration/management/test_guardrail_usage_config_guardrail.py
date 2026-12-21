@@ -1,6 +1,8 @@
+import itertools
 import json
 import uuid
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Final
@@ -9,8 +11,8 @@ import pytest
 import yaml
 from pydantic import JsonValue
 
-from tests.integration._support.client import Gateway, eventually, object_value, string_value
-from tests.integration._support.database import scratch_database
+from tests.integration._support.client import Gateway, eventually, list_value, object_value, string_value
+from tests.integration._support.database import scratch_database, write_rows
 from tests.integration._support.process import owned_proxy
 from tests.integration._support.wire import Reply, Request, wire_server
 
@@ -193,3 +195,75 @@ def test_usage_detail_serves_the_stored_runs_of_a_guardrail_removed_from_config(
             assert (outside_window["requestsEvaluated"], outside_window["time_series"]) == (0, []), outside_window
             missing: Final = after.request("GET", f"/guardrails/usage/detail/{uuid.uuid4()}", params=window)
             assert missing.status_code == 404, missing.text
+
+
+SEEDED_RUNS: Final = 350
+RUNS_PER_TIMESTAMP: Final = 7
+PAGE_SIZES: Final = (10, 50)
+
+
+def _seed_runs_sharing_timestamps(database_url: str, prefix: str, guardrail_id: str, guardrail_name: str) -> None:
+    write_rows(
+        'INSERT INTO "LiteLLM_SpendLogGuardrailIndex" (request_id, guardrail_id, start_time) '
+        "SELECT %s || lpad(g::text, 4, '0'), CASE WHEN g %% 2 = 0 THEN %s ELSE %s END, "
+        "now() - ((g - 1) / %s::int) * interval '1 second' FROM generate_series(1, %s::int) AS g",
+        (prefix, guardrail_name, guardrail_id, str(RUNS_PER_TIMESTAMP), str(SEEDED_RUNS)),
+        database_url=database_url,
+    )
+    write_rows(
+        'INSERT INTO "LiteLLM_SpendLogs" (request_id, call_type, api_key, spend, "startTime", "endTime") '
+        "SELECT request_id, 'acompletion', 'integration-paging', 0, start_time, start_time "
+        'FROM "LiteLLM_SpendLogGuardrailIndex" WHERE starts_with(request_id, %s)',
+        (prefix,),
+        database_url=database_url,
+    )
+    write_rows('ANALYZE "LiteLLM_SpendLogGuardrailIndex"', (), database_url=database_url)
+
+
+def _logs_page(
+    gateway: Gateway, guardrail_id: str, window: dict[str, str], page_size: int, page: int
+) -> dict[str, JsonValue]:
+    return gateway.get(
+        "/guardrails/usage/logs",
+        {**window, "guardrail_id": guardrail_id, "page": str(page), "page_size": str(page_size)},
+    )
+
+
+def _paged_request_ids(gateway: Gateway, guardrail_id: str, window: dict[str, str], page_size: int) -> list[str]:
+    total: Final = _logs_page(gateway, guardrail_id, window, page_size, 1)["total"]
+    assert isinstance(total, int), total
+    pages: Final = (
+        list_value(_logs_page(gateway, guardrail_id, window, page_size, page)["logs"])
+        for page in range(1, -(-total // page_size) + 1)
+    )
+    return [string_value(object_value(entry)["id"]) for entry in itertools.chain.from_iterable(pages)]
+
+
+def _paging_gaps(shown: Sequence[str], seeded: frozenset[str]) -> dict[str, list[str]]:
+    counts: Final = Counter(shown)
+    return {
+        "repeated": sorted(request_id for request_id, times in counts.items() if times > 1),
+        "missing": sorted(seeded - counts.keys()),
+        "unexpected": sorted(counts.keys() - seeded),
+    }
+
+
+def test_usage_logs_pages_reach_every_run_once_when_runs_share_a_timestamp(gateway: Gateway, tmp_path: Path) -> None:
+    guardrail_name: Final = "api-token-redact-" + uuid.uuid4().hex
+    prefix: Final = f"paging-{uuid.uuid4().hex}-"
+    today: Final = datetime.now(timezone.utc).date()
+    window: Final = {
+        "start_date": (today - timedelta(days=1)).isoformat(),
+        "end_date": (today + timedelta(days=1)).isoformat(),
+    }
+    seeded: Final = frozenset(f"{prefix}{index:04d}" for index in range(1, SEEDED_RUNS + 1))
+    with scratch_database("logs_paging") as database_url:
+        declared: Final = _config_file(tmp_path / "declared", _content_filter(guardrail_name))
+        with owned_proxy(gateway, declared.parent, {"DATABASE_URL": database_url}, config=declared) as candidate:
+            guardrail_id: Final = string_value(listed_guardrail(candidate, guardrail_name)["guardrail_id"])
+            _seed_runs_sharing_timestamps(database_url, prefix, guardrail_id, guardrail_name)
+            gaps: Final = {
+                page_size: _paging_gaps(_paged_request_ids(candidate, guardrail_id, window, page_size), seeded)
+                for page_size in PAGE_SIZES
+            }
+    assert gaps == {page_size: {"repeated": [], "missing": [], "unexpected": []} for page_size in PAGE_SIZES}
