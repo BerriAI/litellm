@@ -36,3 +36,9 @@ def cache_byok_credential(user_id: str, server_id: str, credential: str | None) 
         byok_credential_cache_key(user_id, server_id),
         CachedByokCredential(credential=credential),
     )
+
+
+def evict_cached_byok_credential(user_id: str, server_id: str) -> str:
+    key: Final = byok_credential_cache_key(user_id, server_id)
+    byok_credential_cache.delete_cache(key)
+    return key

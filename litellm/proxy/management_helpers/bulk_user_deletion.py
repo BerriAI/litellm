@@ -49,7 +49,7 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
     TEAM_ADVISORY_LOCK_SQL,
     USER_ROWS_LOCK_SQL,
 )
-from litellm.proxy.mcp_server.byok_credential_cache import byok_credential_cache, byok_credential_cache_key
+from litellm.proxy.mcp_server.byok_credential_cache import evict_cached_byok_credential
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.spend_counters import user_counter
@@ -627,9 +627,7 @@ async def _delete_users_on_current_teams(
 async def _evict_deleted_mcp_credentials(credentials: Sequence[_DeletedMCPCredential]) -> None:
     if not credentials:
         return
-    byok_keys: Final = tuple(byok_credential_cache_key(c.user_id, c.server_id) for c in credentials)
-    for key in byok_keys:
-        byok_credential_cache.delete_cache(key)
+    byok_keys: Final = tuple(evict_cached_byok_credential(c.user_id, c.server_id) for c in credentials)
     try:
         await broadcast_evictions(byok_keys)
     except Exception as exc:  # noqa: BLE001  # best-effort: DB rows are gone; TTL is the backstop
