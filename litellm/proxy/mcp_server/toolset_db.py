@@ -1,5 +1,5 @@
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Final, Protocol
 
@@ -137,10 +137,37 @@ def _set_fields(data: UpdateMCPToolsetRequest) -> Mapping[str, object]:
     return data.model_dump(exclude_unset=True)
 
 
+class _SnapshotUnavailable(Exception):
+    pass
+
+
+async def _update_with_snapshot(
+    prisma_client: PrismaClient,
+    toolset_id: str,
+    changes: Mapping[str, object],
+    snapshot_before: Callable[[MCPToolset], None],
+) -> MCPToolsetRow:
+    where: Final = {"toolset_id": toolset_id}
+    async with prisma_client.tx() as tx:
+        table: Final[MCPToolsetTable] = getattr(tx, MCPToolsetRepository.table_name)
+        try:
+            await tx.execute_raw(
+                'SELECT toolset_id FROM "LiteLLM_MCPToolsetTable" WHERE toolset_id = $1 FOR UPDATE', toolset_id
+            )
+            before: Final = await table.find_unique(where=where)
+            if before is not None:
+                snapshot_before(_toolset_from_row(before))
+        except Exception as exc:
+            raise _SnapshotUnavailable from exc
+        return await table.update(where=where, data=changes)
+
+
 async def update_mcp_toolset(
     prisma_client: PrismaClient,
     data: UpdateMCPToolsetRequest,
     touched_by: str,
+    *,
+    snapshot_before: Callable[[MCPToolset], None] | None = None,
 ) -> MCPToolset | None:
     """A partial update: absent keeps, null clears. A toolset always has a name and a
     tool list, so a null ``toolset_name`` or ``tools`` is a no-op rather than a clear;
@@ -155,6 +182,12 @@ async def update_mcp_toolset(
         updated_by=touched_by,
     )
     try:
+        if snapshot_before is not None:
+            try:
+                saved: Final = await _update_with_snapshot(prisma_client, data.toolset_id, data_dict, snapshot_before)
+                return _toolset_from_row(saved)
+            except _SnapshotUnavailable:
+                verbose_proxy_logger.warning("Cannot snapshot MCP toolset %s for audit", data.toolset_id)
         row: Final = await _toolset_table(prisma_client).update(
             where={"toolset_id": data.toolset_id},
             data=data_dict,

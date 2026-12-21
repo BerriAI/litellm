@@ -24,7 +24,7 @@ from litellm.cost.shared.model_resolution import (
 from litellm.cost.shared.reported_cost import adjusted_provider_billed_cost, has_registered_rerank_price
 from litellm.cost.shared.response_costs import adjusted_stored_cost, response_time_ms_for_cost
 from litellm.cost.shared.tool_call_cost_tracking import StandardBuiltInToolCostTracking
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, billed_usage_cost
+from litellm.litellm_core_utils.core_helpers import billed_usage_cost
 from litellm.litellm_core_utils.token_counter import input_audio_tokens
 from litellm.types.rerank import RerankBilledUnits
 from litellm.types.utils import PromptTokensDetailsWrapper, Usage
@@ -114,11 +114,6 @@ def token_cost(
         data_residency=request.data_residency,
         vertex_location=request.vertex_location,
         response=request.completion_response,
-        response_headers=(
-            as_str_mapping(request.litellm_logging_obj.model_call_details.get("response_headers"))
-            if candidate_provider == "claude_subscription" and request.litellm_logging_obj is not None
-            else None
-        ),
         custom_model_info=ocr_model_info(request.litellm_logging_obj, request.custom_pricing, request.router_model_id),
         bedrock_model_info=request.bedrock_model_info,
         api_base=api_base,

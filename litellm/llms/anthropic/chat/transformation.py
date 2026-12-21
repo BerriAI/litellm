@@ -46,6 +46,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
     subscript,
 )
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     defs_unpacked,
     invalid_type_message,
@@ -163,6 +164,7 @@ from ..common_utils import (
     disables_thinking,
     drop_clear_thinking_edits_for_model,
     eager_input_streaming_flag,
+    is_malformed_billing_header,
     process_anthropic_headers,
     refusal_params,
     requests_thinking,
@@ -2582,6 +2584,19 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         """
         return False
 
+    def should_strip_malformed_billing_metadata(self) -> bool:
+        """
+        Whether to drop system blocks that carry the billing prefix without Claude Code's fields.
+
+        Hosts that keep Claude Code's block and answer 400 to any other use of the prefix override this to True.
+        """
+        return False
+
+    def _strips_billing_metadata(self, text: str) -> bool:
+        if self.should_strip_billing_metadata():
+            return text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+        return self.should_strip_malformed_billing_metadata() and is_malformed_billing_header(text)
+
     def translate_system_message(self, messages: list[AllMessageValues]) -> list[AnthropicSystemMessageContent]:
         """
         Translate system message to anthropic format.
@@ -2598,9 +2613,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 if isinstance(system_message_block["content"], str):
                     if not system_message_block["content"].strip():
                         continue
-                    if self.should_strip_billing_metadata() and system_message_block["content"].startswith(
-                        ANTHROPIC_BILLING_METADATA_PREFIX
-                    ):
+                    if self._strips_billing_metadata(system_message_block["content"]):
                         continue
                     anthropic_system_message_content = AnthropicSystemMessageContent(
                         type="text",
@@ -2616,10 +2629,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                         if _content.get("type") == "text" and is_blank_text:
                             continue
                         if (
-                            self.should_strip_billing_metadata()
-                            and _content.get("type") == "text"
-                            and text_value
-                            and text_value.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+                            _content.get("type") == "text"
+                            and isinstance(text_value, str)
+                            and self._strips_billing_metadata(text_value)
                         ):
                             continue
                         anthropic_system_message_content = AnthropicSystemMessageContent(
@@ -3768,8 +3780,6 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         model_response.model = completion_response["model"]
 
         _hidden_params["provider_specific_fields"] = provider_specific_fields
-        if self.custom_llm_provider == "claude_subscription":
-            _hidden_params["custom_llm_provider"] = self.custom_llm_provider
         model_response.hidden_params = _hidden_params
         return model_response
 
@@ -3851,6 +3861,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             tool_name_reverse_map=tool_name_reverse_map,
             response_format_schema=response_format_schema,
         )
+        if litellm_params.get("anthropic_auth_type") == "claude_subscription":
+            set_hidden_param(model_response, "custom_llm_provider", "anthropic")
+            set_hidden_param(model_response, "anthropic_auth_type", "claude_subscription")
         return model_response
 
     @staticmethod
