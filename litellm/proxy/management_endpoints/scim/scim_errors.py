@@ -197,8 +197,6 @@ class ScimRoute(APIRoute):
                 if is_user_create:
                     await _log_refused_create(request, answered)
                 raise answered from exc
-            # Assignment replaces any Content-Type already on the response. A header set
-            # through a dependency's injected Response is appended to it, which sent two.
             response.headers["content-type"] = SCIM_CONTENT_TYPE
             return response
 
