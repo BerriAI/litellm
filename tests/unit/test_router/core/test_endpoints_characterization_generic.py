@@ -532,6 +532,7 @@ async def test_a_response_id_that_names_no_deployment_is_not_found(
         await _call(core, endpoint, {"response_id": response_id, "model": None})
     assert raised.value.status_code == 404
     assert response_id in raised.value.message
+    assert "cannot tell which deployment holds this response id" in raised.value.message
     assert host.calls == []
 
 

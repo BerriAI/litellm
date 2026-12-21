@@ -2179,7 +2179,10 @@ class RustEndpoints:
                 if name == "acompact_responses" or response_id is None or not refused_for_no_model:
                     raise
                 raise NotFoundError(
-                    message=f"Response '{response_id}' not found. Its id names no deployment on this router",
+                    message=(
+                        f"Response '{response_id}' not found. LiteLLM cannot tell which deployment holds this response id, "
+                        "so it was not sent to a provider"
+                    ),
                     model=None,
                     llm_provider=custom_llm_provider,
                 ) from error
