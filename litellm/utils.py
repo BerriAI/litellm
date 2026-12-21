@@ -12605,7 +12605,7 @@ class ProviderConfigManager:
 
             return LiteLLMProxyImageEditConfig()
         elif LlmProviders.DASHSCOPE == provider:
-            from litellm.llms.dashscope.image_edit.transformation import (
+            from litellm.llms.dashscope.common_utils import (
                 DashScopeImageEditConfig,
             )
 
