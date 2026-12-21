@@ -216,12 +216,14 @@ async def _run_relay(
     legacy: "LegacyNotifications",
     lost_upstream_is_tolerated: Callable[[Exception], bool],
     start: _RelayStart,
+    lost: Mapping[str, anyio.Event],
 ) -> None:
     try:
         await target.client.run_with_session(connected, on_notification=legacy.receive)
     except Exception as error:  # noqa: BLE001  # a legacy client is never told, so a lost upstream must not end its siblings' relays
-        if not lost_upstream_is_tolerated(error):
+        if not lost_upstream_is_tolerated(error) or sum(event.is_set() for event in lost.values()) + 1 >= len(lost):
             raise
+        lost[target.server.server_id].set()
         verbose_proxy_logger.warning("MCP subscription relay lost server %s: %r", target.server.name, error)
         start.skip()
 
@@ -638,6 +640,8 @@ class GatewaySubscriptions:
                 raise MCPError(code=-32001, message="Subscription authorization or upstream configuration changed")
             return fresh
 
+        lost: Final[Mapping[str, anyio.Event]] = {item.server.server_id: anyio.Event() for item in targets}
+
         async def relay(target: SubscriptionTarget, *, task_status: TaskStatus[SubscriptionFilter]) -> None:
             await admit(context, target.server)
 
@@ -710,10 +714,10 @@ class GatewaySubscriptions:
                     legacy,
                     lambda error: (
                         ctx.protocol_version != "2026-07-28"
-                        and not params.notifications.resource_subscriptions
                         and _upstream_is_lost(error, session_opened=reached.is_set())
                     ),
                     start,
+                    lost,
                 )
             finally:
                 self._upstream_slots.release()

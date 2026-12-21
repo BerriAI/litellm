@@ -745,6 +745,38 @@ async def test_only_a_lost_upstream_of_a_legacy_client_leaves_sibling_relays_run
 
 
 @pytest.mark.asyncio
+async def test_a_legacy_listener_frees_its_caller_slot_once_every_upstream_is_lost() -> None:
+    def target(server_id: str) -> subscriptions.SubscriptionTarget:
+        client: Final = Mock(spec=MCPClient)
+        client.run_with_session = AsyncMock(side_effect=_refuse_connection)
+        server: Final = MCPServer(server_id=server_id, name=server_id, url="http://localhost/mcp", transport="http")
+        return subscriptions.SubscriptionTarget(server, client, "synthetic-fingerprint")
+
+    targets: Final = (target("first"), target("second"))
+
+    async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return targets
+
+    service: Final = subscriptions.GatewaySubscriptions(max_per_caller=1, resolve_targets=resolve)
+    caller: Final = OperationContext(_caller=UserAPIKeyAuth(user_id="alice"))
+    authorize: Final = AsyncMock(return_value=caller)
+    for _ in range(2):
+        session = Mock(spec=ServerSession)
+        session.client_params = Mock()
+        with pytest.RaisesGroup(
+            pytest.RaisesExc(ConnectionError, match="All connection attempts failed"), flatten_subgroups=True
+        ):
+            await asyncio.wait_for(
+                service.legacy_session(
+                    context(session, "2025-11-25"),
+                    subscriptions.SubscriptionAuthorization(caller, authorize, lambda *_: "alice"),
+                ),
+                1,
+            )
+    assert [item.client.run_with_session.await_count for item in targets] == [2, 2]
+
+
+@pytest.mark.asyncio
 async def test_legacy_resource_subscribe_reports_an_unreachable_upstream() -> None:
     client: Final = Mock(spec=MCPClient)
     client.run_with_session = AsyncMock(side_effect=_refuse_connection)
