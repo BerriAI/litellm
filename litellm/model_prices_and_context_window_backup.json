@@ -47210,6 +47210,8 @@
         ],
         "regional_processing_uplift_multiplier_eu": 1.1,
         "regional_processing_uplift_multiplier_us": 1.1,
+        "background_completion_window_discount_multiplier_2h": 0.7,
+        "background_completion_window_discount_multiplier_8h": 0.6,
         "fedramp_uplift_multiplier": 1.1,
         "search_context_cost_per_query": {
             "search_context_size_high": 0.01,
@@ -47282,6 +47284,8 @@
             ]
         },
         "openai_provider_config": {
+            "background_completion_window_discount_multiplier_2h": 0.7,
+            "background_completion_window_discount_multiplier_8h": 0.6,
             "cache_creation_input_token_cost_above_272k_tokens_batches": 1.25e-07,
             "cache_creation_input_token_cost_above_272k_tokens_decisions": 2.5e-07,
             "cache_creation_input_token_cost_decisions": 1.25e-07,
@@ -103278,6 +103282,8 @@
         ],
         "regional_processing_uplift_multiplier_eu": 1.1,
         "regional_processing_uplift_multiplier_us": 1.1,
+        "background_completion_window_discount_multiplier_2h": 0.7,
+        "background_completion_window_discount_multiplier_8h": 0.6,
         "fedramp_uplift_multiplier": 1.1,
         "search_context_cost_per_query": {"search_context_size_high":0.01,"search_context_size_low":0.01,"search_context_size_medium":0.01},
         "source": "https://developers.openai.com/api/docs/pricing",
@@ -103345,6 +103351,8 @@
             ]
         },
         "openai_provider_config": {
+            "background_completion_window_discount_multiplier_2h": 0.7,
+            "background_completion_window_discount_multiplier_8h": 0.6,
             "cache_creation_input_token_cost_above_272k_tokens_batches": 1.25e-06,
             "fedramp_uplift_multiplier": 1.1,
             "regional_processing_uplift_multiplier_eu": 1.1,
@@ -126834,6 +126842,8 @@
         "cache_read_input_token_cost_above_272k_tokens_priority": 1.6e-06,
         "cache_read_input_token_cost_batches": 2e-07,
         "cache_read_input_token_cost_priority": 8e-07,
+        "background_completion_window_discount_multiplier_2h": 0.7,
+        "background_completion_window_discount_multiplier_8h": 0.6,
         "fedramp_uplift_multiplier": 1.1,
         "input_cost_per_token": 8e-06,
         "input_cost_per_token_above_272k_tokens": 1.6e-05,
@@ -126871,6 +126881,8 @@
             ]
         },
         "openai_provider_config": {
+            "background_completion_window_discount_multiplier_2h": 0.7,
+            "background_completion_window_discount_multiplier_8h": 0.6,
             "cache_creation_input_token_cost_above_272k_tokens_batches": 1e-05,
             "fedramp_uplift_multiplier": 1.1,
             "regional_processing_uplift_multiplier_eu": 1.1,
@@ -126959,6 +126971,8 @@
         "cache_read_input_token_cost_batches": 2e-07,
         "cache_read_input_token_cost_priority": 8e-07,
         "cache_read_input_token_cost_ultrafast": 1.2e-06,
+        "background_completion_window_discount_multiplier_2h": 0.7,
+        "background_completion_window_discount_multiplier_8h": 0.6,
         "fedramp_uplift_multiplier": 1.1,
         "input_cost_per_token": 8e-06,
         "input_cost_per_token_above_272k_tokens": 1.6e-05,
@@ -127001,6 +127015,8 @@
             ]
         },
         "openai_provider_config": {
+            "background_completion_window_discount_multiplier_2h": 0.7,
+            "background_completion_window_discount_multiplier_8h": 0.6,
             "cache_creation_input_token_cost_above_272k_tokens_batches": 1e-05,
             "fedramp_uplift_multiplier": 1.1,
             "regional_processing_uplift_multiplier_eu": 1.1,
@@ -127119,6 +127135,8 @@
         "cache_read_input_token_cost_batches": 5e-08,
         "cache_read_input_token_cost_priority": 2e-07,
         "cache_read_input_token_cost_ultrafast": 3e-07,
+        "background_completion_window_discount_multiplier_2h": 0.7,
+        "background_completion_window_discount_multiplier_8h": 0.6,
         "fedramp_uplift_multiplier": 1.1,
         "input_cost_per_token": 2e-06,
         "input_cost_per_token_above_272k_tokens": 4e-06,
@@ -127161,6 +127179,8 @@
             ]
         },
         "openai_provider_config": {
+            "background_completion_window_discount_multiplier_2h": 0.7,
+            "background_completion_window_discount_multiplier_8h": 0.6,
             "cache_creation_input_token_cost_above_272k_tokens_batches": 2.5e-06,
             "fedramp_uplift_multiplier": 1.1,
             "regional_processing_uplift_multiplier_eu": 1.1,
