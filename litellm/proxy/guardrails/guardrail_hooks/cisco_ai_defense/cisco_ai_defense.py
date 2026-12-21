@@ -23,6 +23,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import chain
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
 
 import httpx
@@ -106,6 +107,8 @@ class _ScanContext:
 
     surface: str
     direction: str
+    earlier_assistant_turns: tuple[tuple[int, Mapping[str, str]], ...] = ()
+    message_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -798,7 +801,10 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         response_obj: object = None,
     ) -> object:
         url: Final = f"{self.api_base}{self.inspect_path}"
-        payload: Final = self._build_chat_payload(messages, request_data, user_api_key_dict)
+        earlier_assistant_turns: Final = self._earlier_assistant_turns(messages) if direction == "input" else ()
+        left_out: Final = frozenset(index for index, _ in earlier_assistant_turns)
+        inspected_messages: Final = [message for index, message in enumerate(messages) if index not in left_out]
+        payload: Final = self._build_chat_payload(inspected_messages, request_data, user_api_key_dict)
         start_time: Final = datetime.now()
         try:
             inspect_response: Final = await self._post_inspection(url=url, payload=payload, surface="chat")
@@ -818,7 +824,12 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         return self._finalize_inspection(
             inspect_response=inspect_response,
             request_data=request_data,
-            context=_ScanContext(surface="chat", direction=direction),
+            context=_ScanContext(
+                surface="chat",
+                direction=direction,
+                earlier_assistant_turns=earlier_assistant_turns,
+                message_count=len(messages),
+            ),
             start_time=start_time,
             response_obj=response_obj,
         )
@@ -834,6 +845,45 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             "metadata": self._build_metadata(request_data, user_api_key_dict),
             "config": self._build_config(),
         }
+
+    @classmethod
+    def _earlier_assistant_turns(
+        cls, messages: Sequence[Mapping[str, str]]
+    ) -> tuple[tuple[int, Mapping[str, str]], ...]:
+        newest_prompt: Final = max(
+            (index for index, message in enumerate(messages) if cls._is_prompt_role(message.get("role"))),
+            default=0,
+        )
+        return tuple(
+            (index, message)
+            for index, message in enumerate(messages[:newest_prompt])
+            if cls._is_assistant_role(message.get("role"))
+        )
+
+    @classmethod
+    def _is_prompt_role(cls, role: object) -> bool:
+        return not (cls._is_assistant_role(role) or cls._is_instruction_role(role))
+
+    @staticmethod
+    def _is_assistant_role(role: object) -> bool:
+        return isinstance(role, str) and role.lower() == "assistant"
+
+    @staticmethod
+    def _with_earlier_assistant_turns(verdict: _CiscoVerdict, context: _ScanContext) -> _CiscoVerdict:
+        sanitized_messages: Final = verdict.sanitized_messages
+        if not sanitized_messages or not context.earlier_assistant_turns:
+            return verdict
+        if len(sanitized_messages) + len(context.earlier_assistant_turns) != context.message_count:
+            return replace(verdict, sanitized_messages=None)
+        left_out: Final = MappingProxyType(dict(context.earlier_assistant_turns))
+        inspected: Final = iter(sanitized_messages)
+        return replace(
+            verdict,
+            sanitized_messages=[
+                dict(left_out[index]) if index in left_out else next(inspected)
+                for index in range(context.message_count)
+            ],
+        )
 
     # ------------------------------------------------------------------
     # Shared HTTP / metadata helpers
@@ -1402,7 +1452,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 return self._set_mcp_tool_response_text(response_obj, verdict.sanitized_text)
             return False
         if context.surface == "chat" and context.direction == "input":
-            return self._redact_chat_input(request_data, verdict.sanitized_text, verdict.sanitized_messages)
+            full_verdict: Final = self._with_earlier_assistant_turns(verdict, context)
+            return self._redact_chat_input(request_data, full_verdict.sanitized_text, full_verdict.sanitized_messages)
         if context.surface == "chat" and context.direction == "output":
             return self._redact_chat_output(response_obj, verdict.sanitized_text, verdict.sanitized_messages)
         return False
