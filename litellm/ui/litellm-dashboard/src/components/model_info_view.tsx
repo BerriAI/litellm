@@ -755,7 +755,12 @@ export default function ModelInfoView({
           </TabsContent>
 
           <TabsContent value="activity">
-            <ResourceActivity scope="model" id={modelData.litellm_model_name} activity={activityDateRange} />
+            <ResourceActivity
+              scope="model"
+              id={isAnyAutoRouter ? modelData.model_name : modelData.litellm_model_name}
+              modelGroup={isAnyAutoRouter ? modelData.model_name : undefined}
+              activity={activityDateRange}
+            />
           </TabsContent>
 
           <TabsContent value="raw" keepMounted>

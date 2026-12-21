@@ -1284,7 +1284,7 @@ async def get_daily_activity_aggregated(
                 page_dates=page_dates,
             ),
             _guardrail_spend_or_empty(repository, page_scope)
-            if include_guardrail_breakdown and not scope.model
+            if include_guardrail_breakdown and not scope.model and not scope.model_group
             else asyncio.sleep(0, result=()),
         )
         records: Final = aggregated_rows.grouping_rows

@@ -46,6 +46,7 @@ class DailyActivityScope:
     team_ids: tuple[str, ...] | None = None
     app_id: str | None = None
     app_group_id: str | None = None
+    model_group: str | None = None
 
     def __post_init__(self) -> None:
         if self.app_id is not None and self.table is not DailyActivityTable.CUSTOMER_MEMBER:

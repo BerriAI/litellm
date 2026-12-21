@@ -30,6 +30,7 @@ def _scope(
     exclude_entity_ids: tuple[str, ...] = (),
     api_keys: tuple[str, ...] | None = None,
     model: str | None = None,
+    model_group: str | None = None,
     timezone_offset_minutes: int | None = None,
     include_current_utc_day: bool = False,
     start_date: str = "2026-01-01",
@@ -52,6 +53,7 @@ def _scope(
         start_date=start_date,
         end_date=end_date,
         model=model,
+        model_group=model_group,
         timezone_offset_minutes=timezone_offset_minutes,
         include_current_utc_day=include_current_utc_day,
     )
@@ -79,6 +81,19 @@ def test_where_clause_binds_each_filter_as_a_single_array_parameter() -> None:
         "gpt-test",
         ["key-1", "key-2"],
     )
+
+
+def test_where_clause_model_group_filter_matches_router_traffic() -> None:
+    scope = _scope(api_keys=("key-1",), model_group="smart-router")
+
+    sql, params = build_where_clause(scope)
+
+    assert sql == (
+        'date >= $1 AND date <= $2 AND "user_id" = ANY($3::text[]) '
+        "AND COALESCE(NULLIF(model_group, ''), NULLIF(model, ''), 'unknown-model-group') = $4 "
+        "AND api_key = ANY($5::text[])"
+    )
+    assert params == ("2026-01-01", "2026-01-31", ["user-1"], "smart-router", ["key-1"])
 
 
 def test_where_clause_exclusion_keeps_null_entity_rows() -> None:
