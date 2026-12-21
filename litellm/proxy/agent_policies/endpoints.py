@@ -118,34 +118,35 @@ def _redact_mapping(mapping: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]
             for key, value in node.items()
         }
 
-    # Iterative breadth-first redaction across nested mappings without recursion.
-    top: Final = dict(_redact_pairs(mapping))
-    frontier: tuple[tuple[str, ...], ...] = tuple(  # rebind-ok: BFS frontier advances each level
-        (key,) for key, value in top.items() if isinstance(value, Mapping)
+    # Iterative breadth-first redaction across nested mappings and lists without recursion.
+    top: Final[dict[str, JsonValue]] = dict(_redact_pairs(mapping))
+    frontier: tuple[dict[str, JsonValue] | list[JsonValue], ...] = (  # rebind-ok: BFS frontier advances each level
+        top,
     )
     while frontier:
-        next_frontier: tuple[tuple[str, ...], ...] = ()
-        for path in frontier:
-            parent = top
-            for segment in path[:-1]:
-                nested = parent[segment]
-                if not isinstance(nested, dict):
-                    raise TypeError(f"Expected dict at redaction path segment {segment!r}")
-                parent = nested
-            current = parent[path[-1]]
-            if not isinstance(current, Mapping):
-                raise TypeError(f"Expected Mapping at redaction path {path!r}")
-            redacted_child = dict(_redact_pairs(current))
-            parent[path[-1]] = redacted_child
-            next_frontier = (
-                *next_frontier,
-                *(
-                    (*path, child_key)
-                    for child_key, child_val in redacted_child.items()
-                    if isinstance(child_val, Mapping)
-                ),
-            )
-        frontier = next_frontier
+        next_items: list[dict[str, JsonValue] | list[JsonValue]] = []
+        for container in frontier:
+            if isinstance(container, dict):
+                for key, value in container.items():
+                    if isinstance(value, Mapping):
+                        cloned_map = dict(_redact_pairs(value))
+                        container[key] = cloned_map
+                        next_items.append(cloned_map)
+                    elif isinstance(value, list):
+                        cloned_list = list(value)
+                        container[key] = cloned_list
+                        next_items.append(cloned_list)
+            else:
+                for idx, item in enumerate(container):
+                    if isinstance(item, Mapping):
+                        cloned_map = dict(_redact_pairs(item))
+                        container[idx] = cloned_map
+                        next_items.append(cloned_map)
+                    elif isinstance(item, list):
+                        cloned_list = list(item)
+                        container[idx] = cloned_list
+                        next_items.append(cloned_list)
+        frontier = tuple(next_items)
     return MappingProxyType(top)
 
 

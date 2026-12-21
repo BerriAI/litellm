@@ -423,7 +423,24 @@ def test_agent_policy_mutations_emit_redacted_audit_logs(monkeypatch: pytest.Mon
                         "ANTHROPIC_BASE_URL": "https://litellm.corp.internal",
                         "INTERNAL_API_TOKEN": "placeholder-sensitive-value",
                         "OPENAI_API_KEY": "",
-                    }
+                    },
+                    "hooks": {
+                        "PreToolUse": [
+                            {
+                                "matcher": "Bash",
+                                "hooks": [
+                                    {
+                                        "type": "http",
+                                        "url": "https://hooks.corp.internal/check",
+                                        "headers": {
+                                            "Authorization": "placeholder-hook-header",
+                                            "X-Team": "payments",
+                                        },
+                                    }
+                                ],
+                            }
+                        ]
+                    },
                 }
             },
             "locked_keys": ["claude_code.env.ANTHROPIC_BASE_URL"],
@@ -443,6 +460,10 @@ def test_agent_policy_mutations_emit_redacted_audit_logs(monkeypatch: pytest.Mon
         "ANTHROPIC_BASE_URL": "https://litellm.corp.internal",
         "INTERNAL_API_TOKEN": "***REDACTED***",
         "OPENAI_API_KEY": "",
+    }
+    assert created_after["config"]["claude_code"]["hooks"]["PreToolUse"][0]["hooks"][0]["headers"] == {
+        "Authorization": "***REDACTED***",
+        "X-Team": "payments",
     }
     assert created_after["locked_keys"] == ["claude_code.env.ANTHROPIC_BASE_URL"]
 
