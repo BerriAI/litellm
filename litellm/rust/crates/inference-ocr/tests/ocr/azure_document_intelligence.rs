@@ -79,7 +79,10 @@ async fn pages_features_and_extra_options_map_to_the_analyze_call() {
 #[case::bad_top_level_pages_under_extra_body_pages(json!({"pages": "abc", "extra_body": {"pages": "2"}}), Error::Pages(PagesFault::Range))]
 #[case::extra_body_bad_query_fields(
     json!({"extra_body": {"queryFields": 5}}),
-    Error::RequestField { path: "extra_body.queryFields".into(), cause: None }
+    Error::UnsupportedParam {
+        param: "extra_body.queryFields".into(),
+        reason: "expected a list of non-empty field names",
+    }
 )]
 #[tokio::test]
 async fn invalid_pages_features_and_format_are_rejected_before_sending(

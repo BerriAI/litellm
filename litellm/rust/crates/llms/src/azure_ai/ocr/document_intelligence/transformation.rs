@@ -24,7 +24,7 @@ use crate::base_llm::ocr::{
         BaseOcrConfig, DROP_PARAMS_PARAM, DecodedOcrResponse, OCR_INLINE_MAX_BYTES,
         OCR_POLL_RETRY_SECS, OcrConnection, OcrCredentialInputs, OcrResponseContext,
         PreparedOcrRequest, ResolvedOcrCredentials, decode_and_normalize_response, decode_response,
-        drops_unsupported_params, response_format,
+        drop_if_invalid, drops_unsupported_params, response_format,
     },
 };
 use litellm_llms_types::formats::ocr::{
@@ -50,6 +50,9 @@ const MARKDOWN_MODEL_ID: &str = "prebuilt-layout";
 const UNRETURNABLE_OUTPUT_REASON: &str =
     "LiteLLM does not return the analyze result id that Azure serves figures and PDFs from";
 const UNSLICEABLE_INDEX_TYPE_REASON: &str = "LiteLLM splits prebuilt-layout markdown into pages only with unicodeCodePoint or utf16CodeUnit offsets";
+const STRING_INDEX_TYPE_REASON: &str = "expected textElements, unicodeCodePoint or utf16CodeUnit";
+const LOCALE_REASON: &str = "expected one locale such as en-US";
+const QUERY_FIELDS_REASON: &str = "expected a list of non-empty field names";
 
 #[derive(
     Clone,
@@ -533,16 +536,6 @@ fn resolve_query_option<T>(
     }
 }
 
-fn drop_if_invalid<T>(
-    arguments: &CallArguments,
-    parsed: Result<Option<T>, Error>,
-) -> Result<Option<T>, Error> {
-    match parsed {
-        Err(_) if drops_unsupported_params(arguments) => Ok(None),
-        parsed => parsed,
-    }
-}
-
 fn query_option<T>(
     arguments: &CallArguments,
     name: &str,
@@ -560,10 +553,10 @@ fn query_option<T>(
     )
 }
 
-fn invalid_field(path: &str) -> Error {
-    Error::RequestField {
-        path: path.to_owned(),
-        cause: None,
+fn invalid_field(path: &str, reason: &'static str) -> Error {
+    Error::UnsupportedParam {
+        param: path.to_owned(),
+        reason,
     }
 }
 
@@ -600,7 +593,7 @@ fn parse_string_index_type(
             value
                 .as_str()
                 .and_then(|name| name.trim().parse::<StringIndexType>().ok())
-                .ok_or_else(|| invalid_field(path))
+                .ok_or_else(|| invalid_field(path, STRING_INDEX_TYPE_REASON))
         })
         .transpose()?;
     match parsed {
@@ -627,13 +620,13 @@ fn normalize_locale(value: Option<&Value>, path: &str) -> Result<Option<String>,
                             .all(|character| character.is_ascii_alphanumeric() || character == '-')
                 })
                 .map(str::to_owned)
-                .ok_or_else(|| invalid_field(path))
+                .ok_or_else(|| invalid_field(path, LOCALE_REASON))
         })
         .transpose()
 }
 
 fn normalize_query_list(value: Option<&Value>, path: &str) -> Result<Option<String>, Error> {
-    let invalid = || invalid_field(path);
+    let invalid = || invalid_field(path, QUERY_FIELDS_REASON);
     let tokens = match value {
         None => return Ok(None),
         Some(Value::Array(items)) => items
@@ -1119,6 +1112,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::base_llm::ocr::error::DROP_PARAMS_HINT;
 
     #[rstest]
     #[case::succeeded("succeeded", OperationStatus::Succeeded)]
@@ -1462,14 +1456,26 @@ mod tests {
     #[case::bad_range(json!({"pages": "abc"}), Error::Pages(PagesFault::Range))]
     #[case::bad_features(json!({"features": 5}), Error::Features)]
     #[case::bad_format(json!({"outputContentFormat": "html"}), Error::OutputContentFormat)]
-    #[case::bad_locale(json!({"locale": 5}), extra_body_field_error("locale"))]
-    #[case::bad_query_fields(json!({"queryFields": ["Total", 7]}), extra_body_field_error("queryFields"))]
-    #[case::blank_query_field(json!({"queryFields": "Total,,Vendor"}), extra_body_field_error("queryFields"))]
-    #[case::locale_list(json!({"locale": ["en-US", "fr-FR"]}), extra_body_field_error("locale"))]
-    #[case::locale_comma(json!({"locale": "en-US,fr-FR"}), extra_body_field_error("locale"))]
+    #[case::bad_locale(json!({"locale": 5}), extra_body_field_error("locale", LOCALE_REASON))]
+    #[case::bad_query_fields(
+        json!({"queryFields": ["Total", 7]}),
+        extra_body_field_error("queryFields", QUERY_FIELDS_REASON)
+    )]
+    #[case::blank_query_field(
+        json!({"queryFields": "Total,,Vendor"}),
+        extra_body_field_error("queryFields", QUERY_FIELDS_REASON)
+    )]
+    #[case::locale_list(
+        json!({"locale": ["en-US", "fr-FR"]}),
+        extra_body_field_error("locale", LOCALE_REASON)
+    )]
+    #[case::locale_comma(
+        json!({"locale": "en-US,fr-FR"}),
+        extra_body_field_error("locale", LOCALE_REASON)
+    )]
     #[case::bad_string_index_type(
         json!({"stringIndexType": "bytes"}),
-        extra_body_field_error("stringIndexType")
+        extra_body_field_error("stringIndexType", STRING_INDEX_TYPE_REASON)
     )]
     #[case::output(json!({"output": "figures"}), unsupported_output_error("extra_body.output"))]
     fn invalid_extra_body_query_option_is_a_request_error(
@@ -1480,6 +1486,7 @@ mod tests {
 
         assert_eq!(format!("{error:?}"), format!("{expected:?}"));
         assert_eq!(error.http_status_code(), Some(400));
+        assert!(error.to_string().ends_with(DROP_PARAMS_HINT), "{error}");
     }
 
     #[rstest]
@@ -1575,8 +1582,8 @@ mod tests {
         assert_eq!(serde_json::to_value(mapped).unwrap(), expected);
     }
 
-    fn extra_body_field_error(name: &str) -> Error {
-        invalid_field(&format!("extra_body.{name}"))
+    fn extra_body_field_error(name: &str, reason: &'static str) -> Error {
+        invalid_field(&format!("extra_body.{name}"), reason)
     }
 
     fn unsupported_output_error(param: &str) -> Error {
@@ -1598,15 +1605,15 @@ mod tests {
     )]
     #[case::bad_locale(
         json!({"locale": ["en-US"], "extra_body": {"locale": "fr-FR"}}),
-        invalid_field("locale")
+        invalid_field("locale", LOCALE_REASON)
     )]
     #[case::bad_query_fields(
         json!({"queryFields": 7, "extra_body": {"queryFields": "Total"}}),
-        invalid_field("queryFields")
+        invalid_field("queryFields", QUERY_FIELDS_REASON)
     )]
     #[case::bad_string_index_type(
         json!({"stringIndexType": "bytes", "extra_body": {"stringIndexType": "textElements"}}),
-        invalid_field("stringIndexType")
+        invalid_field("stringIndexType", STRING_INDEX_TYPE_REASON)
     )]
     fn invalid_top_level_option_is_a_request_error_when_extra_body_sets_it(
         #[case] options: Value,
@@ -1616,6 +1623,7 @@ mod tests {
 
         assert_eq!(format!("{error:?}"), format!("{expected:?}"));
         assert_eq!(error.http_status_code(), Some(400));
+        assert!(error.to_string().ends_with(DROP_PARAMS_HINT), "{error}");
     }
 
     #[rstest]
