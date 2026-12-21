@@ -2968,13 +2968,13 @@ class BaseLLMHTTPHandler:
         if native_output_rebuild:
             return "native_output_rebuild"
         from litellm.llms.anthropic.common_utils import (
-            is_anthropic_invalid_thinking_block_error,
             is_anthropic_missing_leading_thinking_error,
+            is_anthropic_thinking_strip_error,
             is_anthropic_tool_use_id_pattern_error,
             is_claude_strict_tools_rejection,
         )
 
-        strips_thinking: Final = is_anthropic_invalid_thinking_block_error(
+        strips_thinking: Final = is_anthropic_thinking_strip_error(
             error_text
         ) or is_anthropic_missing_leading_thinking_error(error_text)
         triggers: Final = tuple(
