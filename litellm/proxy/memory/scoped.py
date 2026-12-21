@@ -1,7 +1,7 @@
 """/v1/memory content operations shared by REST and the native MCP tools."""
 
 import json
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapte
 import litellm
 from litellm._uuid import uuid
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.common_utils.semantic_text_index import Embedder, Vector, router_embedder
+from litellm.proxy.common_utils.semantic_text_index import Embedder, router_embedder
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.memory.search import embed, pg_vector, s3, space_tag
 from litellm.types.memory_management import LiteLLM_MemoryRow, MemoryDeleteResponse
@@ -255,25 +255,26 @@ async def store_for(auth: UserAPIKeyAuth) -> "MemoryStore":
         db=proxy_server.prisma_client.writer_db,
         auth=caller,
         config_agent=configured,
-        encode=_admitted(router_embedder(router, model, caller, proxy_server.proxy_logging_obj), model, caller, router)
+        encode=router_embedder(
+            router, model, caller, proxy_server.proxy_logging_obj, check_model=_embedding_check(caller, router)
+        )
         if model and router
         else None,
     )
 
 
-def _admitted(encode: Embedder, model: str, auth: UserAPIKeyAuth, router: "Router") -> Embedder:
+def _embedding_check(auth: UserAPIKeyAuth, router: "Router") -> Callable[[str], Awaitable[None]]:
     """Memory routes skip the inference checks, so run them for the paid embedding call they make."""
     from litellm.llms.anthropic.messages.caller_model_checks import caller_model_verdict
 
     embedding_caller: Final = auth.model_copy(update={"request_route": "/v1/embeddings"})
 
-    async def checked(texts: Sequence[str]) -> Sequence[Vector]:
+    async def check(model: str) -> None:
         # Memory routes are not held to a team's trace requirement, so the embedding they make gets its own trace.
         if await caller_model_verdict(embedding_caller, model, router, parent_trace_id=str(uuid.uuid4())) != "allowed":
             raise HTTPException(403, "The memory embedding model is unavailable to this caller.")
-        return await encode(texts)
 
-    return checked
+    return check
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,9 +319,10 @@ class MemoryStore:
         return fact.model_copy(update={"can_edit": False}) if self._view_only else fact
 
     async def _caller_for_key(self, key: str) -> tuple[str | bool | None, ...]:
-        agent: Final = await self.db.query_first(
-            """SELECT 1 FROM "LiteLLM_MemoryTable" WHERE key=$1 AND scope='agent'""", key
-        )
+        async with db_span("find_unique", "LiteLLM_MemoryTable"):
+            agent: Final = await self.db.query_first(
+                """SELECT 1 FROM "LiteLLM_MemoryTable" WHERE key=$1 AND scope='agent'""", key
+            )
         return await self._caller(include_agents=agent is not None)
 
     async def get(self, key: str) -> MemoryFact | None:

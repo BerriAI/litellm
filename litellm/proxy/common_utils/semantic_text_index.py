@@ -92,11 +92,18 @@ def embedding_spend_metadata(user_api_key_dict: UserAPIKeyAuth) -> dict[str, obj
 
 
 def router_embedder(
-    router: Router, embedding_model: str, user_api_key_dict: UserAPIKeyAuth, proxy_logging_obj: ProxyLogging
+    router: Router,
+    embedding_model: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_logging_obj: ProxyLogging,
+    *,
+    check_model: Callable[[str], Awaitable[None]] | None = None,
 ) -> Embedder:
     """Run embedding pre-call hooks and route within the caller's allowed region."""
 
     async def embed(texts: Sequence[str]) -> Sequence[Vector]:
+        if check_model is not None:
+            await check_model(embedding_model)
         request: Final = {
             "model": embedding_model,
             "input": list(texts),
@@ -107,6 +114,8 @@ def router_embedder(
                 user_api_key_dict=user_api_key_dict, data=request, call_type="aembedding"
             )
         )
+        if check_model is not None and processed.model != embedding_model:
+            await check_model(processed.model)
         region: Final = user_api_key_dict.allowed_model_region
         routing: Final[EndUserParams] = {} if region is None else {"allowed_model_region": region}
         response: Final = await router.aembedding(

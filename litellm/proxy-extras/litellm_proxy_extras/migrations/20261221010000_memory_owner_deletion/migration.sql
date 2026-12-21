@@ -12,6 +12,7 @@ BEGIN
         owner_id := OLD.organization_id;
     END IF;
 
+    -- data-migration-ok: Only runs after an owner deletion, never during migration. Indexed by scope and scope_id.
     DELETE FROM "LiteLLM_MemoryTable" WHERE scope = TG_ARGV[0] AND scope_id = owner_id;
     RETURN NULL;
 END;

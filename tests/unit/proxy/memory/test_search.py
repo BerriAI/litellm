@@ -1,4 +1,5 @@
 import json
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -6,6 +7,7 @@ import httpx
 import pytest
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import LiteLLM_TeamMembership, LiteLLM_TeamTableCachedObj, LiteLLM_UserTable, UserAPIKeyAuth
 from litellm.proxy.common_utils.semantic_text_index import embedding_spend_metadata, router_embedder
 from litellm.proxy.memory.search import MemoryVectors, embed, s3, space_tag
@@ -143,3 +145,36 @@ async def test_memory_embeds_only_for_callers_the_embeddings_route_would_serve(
 
     assert await embed("note", store.encode) == ((1.0,) if embedded else ())
     assert provider.await_count == (1 if embedded else 0)
+
+
+@pytest.mark.parametrize("allowed", (False, True))
+@pytest.mark.asyncio
+async def test_memory_checks_the_model_selected_by_a_hook(
+    proxy_auth_state: ProxyAuthState, monkeypatch: pytest.MonkeyPatch, allowed: bool
+) -> None:
+    from litellm.proxy.memory import scoped
+
+    class ReplaceModel(CustomLogger):
+        async def async_pre_call_hook(self, data: Mapping[str, object], **kwargs: object) -> Mapping[str, object]:
+            return {**data, "model": "replacement"}
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/embed", "api_key": "placeholder"}}
+            for name in (_EMBED, "replacement")
+        ]
+    )
+    provider: Final = AsyncMock(return_value=MagicMock())
+    provider.return_value.model_dump.return_value = {"data": [{"embedding": [1.0]}]}
+    monkeypatch.setattr(router, "aembedding", provider)
+    proxy_auth_state.serve(router)
+    monkeypatch.setattr(litellm, "callbacks", [ReplaceModel()])
+    monkeypatch.setattr(litellm, "beta_memory_features_enabled", True)
+    monkeypatch.setattr(litellm, "memory_embedding_model", _EMBED)
+    caller: Final = UserAPIKeyAuth(
+        user_id="user-1", models=[_EMBED, "replacement"] if allowed else [_EMBED], request_route="/v1/memory"
+    )
+    store: Final = await scoped.store_for(caller)
+
+    assert await embed("note", store.encode) == ((1.0,) if allowed else ())
+    assert [call.kwargs["model"] for call in provider.await_args_list] == (["replacement"] if allowed else [])
