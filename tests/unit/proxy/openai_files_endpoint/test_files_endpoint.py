@@ -33,7 +33,7 @@ from litellm.litellm_core_utils.batch_utils import rewrite_rows_naming_model
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import extract_file_data
 from litellm.llms.openai.common_utils import CreatedOnSomeDeployments
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
-from litellm.proxy._types import LiteLLM_UserTableFiltered, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_UserTableFiltered, LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.hooks import get_proxy_hook
 from litellm.proxy.management_endpoints.internal_user_endpoints import ui_view_users
 from litellm.proxy.openai_files_endpoints.file_content_streaming_handler import (
@@ -729,6 +729,22 @@ def test_create_file_tells_the_caller_not_to_resend_only_an_upload_the_provider_
     assert response.json()["error"]["message"] == getattr(error, "message", str(error)) + notice
 
 
+def _busy_guardrail() -> HTTPException:
+    return HTTPException(
+        status_code=429, detail="busy", headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"}
+    )
+
+
+def _busy_proxy_rejection() -> ProxyException:
+    return ProxyException(message="busy", type="throttling_error", param=None, code=429, headers={"Retry-After": "3"})
+
+
+_BUSY_REJECTIONS: Final = pytest.mark.parametrize(
+    "rejection", [_busy_guardrail, _busy_proxy_rejection], ids=["http_exception", "proxy_exception"]
+)
+
+
+@_BUSY_REJECTIONS
 @pytest.mark.parametrize(
     ("method", "route"),
     [
@@ -740,7 +756,7 @@ def test_create_file_tells_the_caller_not_to_resend_only_an_upload_the_provider_
     ids=["lookup", "download", "delete", "list"],
 )
 def test_a_guardrails_retry_after_reaches_the_caller_of_every_file_route(
-    monkeypatch: pytest.MonkeyPatch, llm_router: Router, method: str, route: str
+    monkeypatch: pytest.MonkeyPatch, llm_router: Router, method: str, route: str, rejection: Callable[[], Exception]
 ):
     import litellm.proxy.proxy_server as ps
 
@@ -751,11 +767,7 @@ def test_a_guardrails_retry_after_reaches_the_caller_of_every_file_route(
     monkeypatch.setattr(
         proxy_logging,
         "pre_call_hook",
-        AsyncMock(
-            side_effect=HTTPException(
-                status_code=429, detail="busy", headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"}
-            )
-        ),
+        AsyncMock(side_effect=rejection()),
     )
     monkeypatch.setitem(
         app.dependency_overrides,

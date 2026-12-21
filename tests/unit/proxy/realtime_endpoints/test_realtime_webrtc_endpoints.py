@@ -25,7 +25,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.realtime_errors import close_after_upstream_handshake_refusal
 from litellm.litellm_core_utils.realtime_streaming import TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE
 from litellm.proxy._lazy_features import LAZY_FEATURES, attach_lazy_features, reserve_lazy_slot
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
@@ -2499,6 +2499,22 @@ def _realtime_calls_request() -> Mapping[str, object]:
     return {"headers": {"Authorization": f"Bearer {token}"}, "content": b"v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\n"}
 
 
+def _busy_guardrail() -> HTTPException:
+    return HTTPException(
+        status_code=429, detail="busy", headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"}
+    )
+
+
+def _busy_proxy_rejection() -> ProxyException:
+    return ProxyException(message="busy", type="throttling_error", param=None, code=429, headers={"Retry-After": "3"})
+
+
+_BUSY_REJECTIONS: Final = pytest.mark.parametrize(
+    "rejection", [_busy_guardrail, _busy_proxy_rejection], ids=["http_exception", "proxy_exception"]
+)
+
+
+@_BUSY_REJECTIONS
 @pytest.mark.parametrize(
     ("route", "request_kwargs"),
     [
@@ -2521,13 +2537,10 @@ def test_a_guardrails_retry_after_reaches_the_realtime_client(
     monkeypatch: pytest.MonkeyPatch,
     route: str,
     request_kwargs: Callable[[], Mapping[str, object]],
+    rejection: Callable[[], Exception],
 ):
     proxy_logging = MagicMock()
-    proxy_logging.pre_call_hook = AsyncMock(
-        side_effect=HTTPException(
-            status_code=429, detail="busy", headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"}
-        )
-    )
+    proxy_logging.pre_call_hook = AsyncMock(side_effect=rejection())
     proxy_logging.post_call_failure_hook = AsyncMock()
     monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", mock_add_litellm_data)
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
