@@ -3902,6 +3902,43 @@ def test_a_deployment_bills_the_same_when_its_id_is_a_catalog_row_of_its_model(
     )
 
 
+def _speech_cost_on_a_deployment_with_id(deployment_id: str, model: str, prices: Mapping[str, float]) -> float:
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced-speech-deployment",
+                "litellm_params": {"model": f"openai/{model}", "api_key": "<API_KEY>", **prices},
+                "model_info": {"id": deployment_id},
+            }
+        ]
+    )
+    return completion_cost(
+        completion_response=None,
+        model=model,
+        custom_llm_provider="openai",
+        call_type="aspeech",
+        prompt="a" * 1000,
+        custom_pricing=True,
+        router_model_id=deployment_id,
+    )
+
+
+@pytest.mark.parametrize("per_second_price", ("output_cost_per_second", "input_cost_per_second"))
+def test_speech_on_a_deployment_with_only_a_per_second_price_bills_the_same_when_its_id_is_the_model_name(
+    monkeypatch: pytest.MonkeyPatch, per_second_price: str
+) -> None:
+    model: Final = "tts-1"
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    billed_under_its_own_id: Final = _speech_cost_on_a_deployment_with_id(
+        "an-id-of-its-own", model, {per_second_price: 0.5}
+    )
+
+    billed: Final = _speech_cost_on_a_deployment_with_id(model, model, {per_second_price: 0.5})
+
+    assert billed > 0
+    assert billed == pytest.approx(billed_under_its_own_id)
+
+
 def _groq_whisper_clip_cost_on_a_deployment_with_id(deployment_id: str, seconds: float) -> float:
     litellm.Router(
         model_list=[

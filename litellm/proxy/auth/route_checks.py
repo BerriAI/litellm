@@ -7,6 +7,7 @@ from typing import Final, cast
 import httpx
 from fastapi import HTTPException, Request, status
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.file_id_codec import is_base64_encoded_unified_file_id
 from litellm.proxy._types import (
@@ -493,7 +494,7 @@ class RouteChecks:
             )
         ):
             pass
-        elif valid_token.allowed_routes is not None:
+        elif valid_token.allowed_routes:
             # check if route is in allowed_routes (exact match or prefix match)
             route_allowed = False
             for allowed_route in valid_token.allowed_routes:
@@ -507,6 +508,8 @@ class RouteChecks:
 
             if not route_allowed:
                 RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)
+        elif litellm.beta_memory_features_enabled and valid_token.user_id and re.match(r"^/v1/memory(?:/|$)", route):
+            request.state.scoped_memory_only = True  # rebind-ok: request-local grant for scoped handlers
         else:
             RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)
 

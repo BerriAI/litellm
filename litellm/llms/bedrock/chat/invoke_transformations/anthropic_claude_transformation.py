@@ -137,9 +137,6 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
     def custom_llm_provider(self) -> str | None:
         return "bedrock"
 
-    def should_strip_billing_metadata(self) -> bool:
-        return True
-
     def inlines_remote_media(self, media: RemoteMedia) -> bool:
         return inline_every_remote_url(media)
 
