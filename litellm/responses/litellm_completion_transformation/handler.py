@@ -186,7 +186,10 @@ def _bridged_request(
     responses_api_request: ResponsesAPIOptionalRequestParams,
     loaded_earlier: Sequence[Mapping[str, object]],
 ) -> _BridgedRequest:
-    searched: Final = bridge_client_tool_search(hoisted.input, hoisted.tools, loaded_earlier)
+    tool_choice: Final[object] = responses_api_request.get(  # pyright: ignore[reportUnknownMemberType]  # ToolChoice has an untyped member
+        "tool_choice"
+    )
+    searched: Final = bridge_client_tool_search(hoisted.input, hoisted.tools, loaded_earlier, tool_choice=tool_choice)
     return _BridgedRequest(
         input=searched.input,
         responses_api_request=(

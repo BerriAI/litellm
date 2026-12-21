@@ -2071,7 +2071,10 @@ def _build_log_messages(log_text: JsonValue) -> list[dict[str, JsonValue]]:
 
 
 async def _count_on_a_model_without_a_count_api(
-    monkeypatch: pytest.MonkeyPatch, body: Mapping[str, object], router_defaults: dict[str, JsonValue] | None = None
+    monkeypatch: pytest.MonkeyPatch,
+    body: Mapping[str, object],
+    router_defaults: dict[str, JsonValue] | None = None,
+    deployment_params: Mapping[str, object] = MappingProxyType({}),
 ) -> JSONResponse | dict[str, JsonValue]:
     import litellm.proxy.proxy_server as proxy_server
 
@@ -2079,7 +2082,7 @@ async def _count_on_a_model_without_a_count_api(
         model_list=[
             {
                 "model_name": "mistral-tool-result",
-                "litellm_params": {"model": "mistral/mistral-large-4", "api_key": "sk-test"},
+                "litellm_params": {"model": "mistral/mistral-large-4", "api_key": "sk-test", **deployment_params},
             }
         ],
         default_litellm_params=router_defaults,
@@ -2134,6 +2137,26 @@ async def test_count_tokens_honors_router_default_drop_params_unless_the_body_ov
         monkeypatch,
         {"model": "mistral-tool-result", "messages": _build_log_messages(None), **body_drop_params},
         router_defaults={"drop_params": True},
+    )
+
+    match response:
+        case JSONResponse():
+            assert response.status_code == expected_status
+        case _:
+            assert expected_status is None
+            assert isinstance(response["input_tokens"], int) and response["input_tokens"] > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("body_drop_params", "expected_status"), (({}, None), ({"drop_params": False}, 400)))
+async def test_count_tokens_keeps_deployment_drop_params_true_over_router_default_false(
+    monkeypatch: pytest.MonkeyPatch, body_drop_params: dict[str, JsonValue], expected_status: int | None
+) -> None:
+    response: Final = await _count_on_a_model_without_a_count_api(
+        monkeypatch,
+        {"model": "mistral-tool-result", "messages": _build_log_messages(None), **body_drop_params},
+        router_defaults={"drop_params": False},
+        deployment_params={"drop_params": True},
     )
 
     match response:

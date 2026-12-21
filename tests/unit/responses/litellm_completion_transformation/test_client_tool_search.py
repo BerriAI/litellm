@@ -109,3 +109,47 @@ def test_a_loaded_tool_that_was_never_deferred_stays_undeferred() -> None:
     bridged: Final = bridge_client_tool_search([_SEARCH_CALL, _search_output(loaded_lint)], [_CODEX_TOOL_SEARCH])
 
     assert bridged.tools == (_CODEX_TOOL_SEARCH, loaded_lint)
+
+
+def test_a_forced_tool_choice_keeps_its_deferred_tool_in_the_bridged_request() -> None:
+    deferred_deploy: Final = {**_SHELL, "name": "deploy", "defer_loading": True}
+    deferred_other: Final = {**_SHELL, "name": "rollback", "defer_loading": True}
+
+    bridged: Final = bridge_client_tool_search(
+        "hi",
+        [_CODEX_TOOL_SEARCH, _SHELL, deferred_deploy, deferred_other],
+        tool_choice={"type": "function", "name": "deploy"},
+    )
+
+    assert bridged.tools == (_CODEX_TOOL_SEARCH, _SHELL, deferred_deploy)
+
+
+def test_an_allowed_tools_choice_keeps_each_deferred_target_in_the_bridged_request() -> None:
+    deferred_member: Final = {**_SHELL, "name": "get_doc", "defer_loading": True}
+    other_member: Final = {**_SHELL, "name": "delete_doc", "defer_loading": True}
+    namespace_tool: Final = {
+        "type": "namespace",
+        "name": "docs",
+        "description": "Document tools",
+        "tools": [deferred_member, other_member],
+    }
+
+    bridged: Final = bridge_client_tool_search(
+        "hi",
+        [_CODEX_TOOL_SEARCH, namespace_tool],
+        tool_choice={
+            "type": "allowed_tools",
+            "mode": "required",
+            "tools": [{"type": "function", "name": "docs.get_doc"}],
+        },
+    )
+
+    assert bridged.tools == (
+        _CODEX_TOOL_SEARCH,
+        {
+            "type": "namespace",
+            "name": "docs",
+            "description": "Document tools",
+            "tools": (deferred_member,),
+        },
+    )

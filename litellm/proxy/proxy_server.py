@@ -15082,32 +15082,37 @@ def _count_options_with_defaults(
     return MappingProxyType(without_dropped_paths({**default_options, **count_options}, additional_drop_params))
 
 
+_DROP_SETTINGS_OVERRIDE_FIELDS: Final = (
+    *_REQUEST_DROP_SETTINGS,
+    "store",
+    "extra_body",
+    "previous_response_id",
+    "conversation",
+    "truncation",
+    "instructions",
+    "stop_sequences",
+    "reasoning_effort",
+    "reasoning_summary",
+    "reasoningSummary",
+)
+
+
 def _deployment_with_request_drop_settings(
     deployment: dict[str, object] | None,  # mutable-ok: BaseTokenCounter.count_tokens takes a dict deployment
     sent_params: Mapping[str, object],
+    router_defaults: Mapping[str, object] = MappingProxyType({}),
 ) -> dict[str, object] | None:  # mutable-ok: BaseTokenCounter.count_tokens takes a dict deployment
-    overrides: Final = {
-        name: sent_params[name]
-        for name in (
-            *_REQUEST_DROP_SETTINGS,
-            "store",
-            "extra_body",
-            "previous_response_id",
-            "conversation",
-            "truncation",
-            "instructions",
-            "stop_sequences",
-            "reasoning_effort",
-            "reasoning_summary",
-            "reasoningSummary",
-        )
-        if name in sent_params
+    default_overrides: Final = {
+        name: router_defaults[name] for name in _DROP_SETTINGS_OVERRIDE_FIELDS if name in router_defaults
     }
-    if not overrides:
+    request_overrides: Final = {
+        name: sent_params[name] for name in _DROP_SETTINGS_OVERRIDE_FIELDS if name in sent_params
+    }
+    if not default_overrides and not request_overrides:
         return deployment
     resolved_deployment: Final = deployment or {}
     litellm_params: Final = _DEPLOYMENT_LITELLM_PARAMS.validate_python(resolved_deployment.get("litellm_params") or {})
-    return {**resolved_deployment, "litellm_params": {**litellm_params, **overrides}}
+    return {**resolved_deployment, "litellm_params": {**default_overrides, **litellm_params, **request_overrides}}
 
 
 def _counted_request_messages(
@@ -16404,12 +16409,14 @@ async def _count_request_tokens(
         if _model is not None:
             model_to_use = _model
 
-    sent_params: Final[Mapping[str, object]] = {**_router_default_litellm_params(llm_router), **request_litellm_params}
-    count_deployment: Final = _deployment_with_request_drop_settings(deployment, sent_params)
+    router_defaults: Final = _router_default_litellm_params(llm_router)
+    count_deployment: Final = _deployment_with_request_drop_settings(
+        deployment, request_litellm_params, router_defaults
+    )
     count_litellm_params: Final = _DEPLOYMENT_LITELLM_PARAMS.validate_python(
         (count_deployment or {}).get("litellm_params") or {}
     )
-    deployment_defaults: Final = {**count_litellm_params, **_router_default_litellm_params(llm_router)}
+    deployment_defaults: Final = {**router_defaults, **count_litellm_params}
     conversation_empty: Final = not messages and not contents
     if prompt and not conversation_empty and not deployment_drops_params(count_deployment):
         raise ProxyException(

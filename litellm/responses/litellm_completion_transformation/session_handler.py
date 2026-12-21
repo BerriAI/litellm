@@ -548,6 +548,7 @@ def _tool_names_sent_with(
     searched: Final = bridge_client_tool_search(
         cast(ResponseInputParam, request_input),  # cast-ok: forwarded as sent, as inference does
         cast("list[ALL_RESPONSES_API_TOOL_PARAMS] | None", tools),  # cast-ok: forwarded as sent
+        tool_choice=hoisted.get("tool_choice"),
     )
     own: Final = _tool_names(list(searched.tools))
     if not searched.bridged:

@@ -401,8 +401,11 @@ def _write_back_web_search_block(content_block: object, rewrites: Sequence[tuple
 def _split_web_search_texts(
     guardrailed: Sequence[str], web_search_count: int, reply_count: int
 ) -> tuple[Sequence[str], Sequence[str]]:
-    split_at: Final = web_search_count if len(guardrailed) == web_search_count + reply_count else 0
-    return guardrailed[:split_at], guardrailed[split_at:]
+    if len(guardrailed) == web_search_count + reply_count:
+        return guardrailed[:web_search_count], guardrailed[web_search_count:]
+    if web_search_count == 0:
+        return (), guardrailed[:reply_count]
+    return (), ()
 
 
 def _web_search_rewrites_by_block(

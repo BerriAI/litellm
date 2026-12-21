@@ -4844,3 +4844,55 @@ async def test_structured_rewrite_keeps_client_cache_control_on_a_claude_alias()
     assert data["system"] == [{"type": "text", "text": "Triage [BLOCKED] tickets.", "cache_control": ephemeral}]
     assert data["tools"][0]["cache_control"] == ephemeral
     assert data["messages"][-1]["content"] == [{"type": "text", "text": "Which are P1?", "cache_control": ephemeral}]
+
+
+@pytest.mark.asyncio
+async def test_web_search_reply_stays_intact_when_guardrail_changes_text_count() -> None:
+    class ShorterTextsGuardrail(CustomGuardrail):
+        def __init__(self) -> None:
+            super().__init__(guardrail_name="shorter-texts")
+
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict,
+            input_type: Literal["request", "response"],
+            logging_obj: Optional[Any] = None,
+        ) -> GenericGuardrailAPIInputs:
+            texts = inputs.get("texts") or []
+            return {**inputs, "texts": texts[:1]}
+
+    response: Final[dict[str, Any]] = {
+        "id": "msg_ws_count",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4-5",
+        "content": [
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_1",
+                "name": "web_search",
+                "input": {"query": "weather in paris"},
+            },
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [
+                    {
+                        "type": "web_search_result",
+                        "title": "Paris forecast",
+                        "url": "https://example.com/paris",
+                        "encrypted_content": "enc",
+                    }
+                ],
+            },
+            {"type": "text", "text": "Sunny and 20C in Paris."},
+        ],
+    }
+
+    result: Final = await AnthropicMessagesHandler().process_output_response(
+        response=response, guardrail_to_apply=ShorterTextsGuardrail()
+    )
+
+    assert result["content"][2]["text"] == "Sunny and 20C in Paris."
+    assert result["content"][0]["input"]["query"] == "weather in paris"
