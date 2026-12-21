@@ -115,6 +115,7 @@ from litellm.proxy.mcp_server.faults.list_outcomes import (
     ServerListOk,
     ServerOutcome,
     classify_list_exception,
+    list_fault_http_status,
     outcome_wire_value,
 )
 from litellm.proxy.mcp_server.interactions import (
@@ -137,6 +138,7 @@ from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: F401  # legac
     client_forwarded_authorization_headers,
     global_mcp_server_manager,
     listed_tools_caller_for,
+    oauth_endpoints_unresolved,
     resolve_openapi_tool_auth,
     should_strip_caller_authorization,
 )
@@ -2285,10 +2287,21 @@ async def _list_tools_before_first_call(
         )
     except ProfileUnavailable:
         raise
-    except Exception as e:  # noqa: BLE001  # best effort: resolution below answers as it did before
+    except Exception as e:  # noqa: BLE001  # best effort: the caller decides what the outcome means for the call
         verbose_logger.debug("MCP tools/call: listing %s before its first call failed: %s", server.name, e)
-        return None
+        return classify_list_exception(e)
     return listing.outcomes.get(_aggregate_server_key(server))
+
+
+def _is_credential_outage(server: MCPServer, outcome: ServerOutcome | None) -> bool:
+    if not isinstance(outcome, ServerListFault) or list_fault_http_status(outcome) != 503:
+        return False
+    # OAuth endpoint discovery answers 503 too, for a setup that retrying does not fix.
+    # Read live: this request's snapshot can predate the endpoints discovery found.
+    registered: Final = global_mcp_server_manager.live_registry().get(server.server_id, server)
+    return registered.is_client_forwarded_token or not oauth_endpoints_unresolved(
+        registered, include_client_metadata=False
+    )
 
 
 async def execute_mcp_tool(
@@ -2481,8 +2494,18 @@ async def _execute_mcp_tool(
                 server_name = requested_server.name
                 original_tool_name = resolve_native_tool_name_for_server(name, requested_server, allowed_mcp_servers)
 
+    unavailable_server: Final = (
+        first_call_target
+        if first_call_target is not None
+        and (mcp_server or first_call_target).server_id == first_call_target.server_id
+        and _is_credential_outage(first_call_target, first_call_outcome)
+        and global_mcp_tool_registry.get_tool(name) is None
+        and global_mcp_tool_registry.get_tool(original_tool_name) is None
+        else None
+    )
+
     # Only enforce server-level permissions when we can resolve a server
-    if server_name:
+    if server_name and unavailable_server is None:
         if not MCPRequestHandler.is_tool_allowed(
             allowed_mcp_servers=[server.name for server in allowed_mcp_servers],
             server_name=server_name,
@@ -2503,6 +2526,12 @@ async def _execute_mcp_tool(
         litellm_logging_obj.model_call_details["mcp_tool_call_metadata"] = standard_logging_mcp_tool_call
         litellm_logging_obj.model = f"MCP: {name}"
         litellm_logging_obj.model_call_details["model"] = f"MCP: {name}"
+    if unavailable_server is not None:
+        raise HTTPException(
+            status_code=503,
+            detail=f"MCP server {get_server_prefix(unavailable_server)} is temporarily unavailable",
+        )
+
     # Resolve the MCP server early so BYOK checks and credential injection
     # apply to ALL dispatch paths (local tool registry AND managed MCP server).
     if mcp_server is None:
