@@ -242,8 +242,101 @@ def _with_only_new_output(
     return replayed_turn
 
 
+class _ToolCallRequest(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str | None = None
+    arguments: object = None
+
+
+class _ToolCallResultText(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    text: str | None = None
+
+
+class _ToolCallResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    content: tuple[_ToolCallResultText, ...] = ()
+
+
+class _ToolCallRow(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    litellm_call_id: str
+    mcp_namespaced_tool_name: str | None = None
+    proxy_server_request: _ToolCallRequest
+    response: _ToolCallResult
+
+
+_LINKED_MCP_CALLS: Final = "linked_mcp_calls"
+
+
+_JSON_VALUE: Final = TypeAdapter(object)
+
+
+def _json_column(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    try:
+        return _JSON_VALUE.validate_json(value)
+    except ValidationError:
+        return value
+
+
+def _tool_call_row(spend_log: Mapping[str, object]) -> _ToolCallRow | None:
+    if spend_log.get("call_type") != CallTypes.call_mcp_tool.value:
+        return None
+    try:
+        return _ToolCallRow.model_validate(
+            {
+                **spend_log,
+                "proxy_server_request": _json_column(spend_log.get("proxy_server_request")),
+                "response": _json_column(spend_log.get("response")),
+            }
+        )
+    except ValidationError:
+        return None
+
+
+def _linked_mcp_call(index: int, row: _ToolCallRow) -> Mapping[str, object]:
+    arguments: Final = row.proxy_server_request.arguments
+    return MappingProxyType(
+        {
+            "type": "mcp_call",
+            "id": f"mcp_{row.litellm_call_id}_{index}",
+            "name": row.mcp_namespaced_tool_name or row.proxy_server_request.name,
+            "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments or {}),
+            "output": "\n".join(part.text for part in row.response.content if part.text),
+        }
+    )
+
+
+def _with_linked_mcp_calls(turn: Mapping[str, object], tool_rows: Sequence[_ToolCallRow]) -> Mapping[str, object]:
+    if _stored_responses_api_output(_stored_response(turn)) is not None:
+        return turn
+    linked: Final = tuple(row for row in tool_rows if row.litellm_call_id == turn.get("litellm_call_id"))
+    if not linked:
+        return turn
+    return {**turn, _LINKED_MCP_CALLS: tuple(_linked_mcp_call(index, row) for index, row in enumerate(linked))}
+
+
+_LINKED_MCP_CALL_ITEMS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+
+
+def _linked_mcp_calls_of(turn: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    try:
+        return _LINKED_MCP_CALL_ITEMS.validate_python(turn.get(_LINKED_MCP_CALLS, ()))
+    except ValidationError:
+        return ()
+
+
 def _conversation_turns(spend_logs: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
-    turns: Final = tuple(filter(_is_a_conversation_turn, spend_logs))
+    tool_rows: Final = tuple(row for row in map(_tool_call_row, spend_logs) if row is not None)
+    turns: Final = tuple(
+        _with_linked_mcp_calls(turn, tool_rows) for turn in filter(_is_a_conversation_turn, spend_logs)
+    )
     turn_replaying: Final = _turn_replaying_each_item(turns)
     latest_copy: Final = _latest_read_copy_of_each_item(turns)
     replayed: Final = (
@@ -997,7 +1090,15 @@ class ResponsesSessionHandler:
                     [_response_input_param],
                 )
 
-        output_messages: Final = ResponsesSessionHandler._stored_output_messages(
+        linked_tool_messages: Final = tuple(
+            chain.from_iterable(
+                map(
+                    LiteLLMCompletionResponsesConfig.mcp_call_to_chat_completion_messages,
+                    _linked_mcp_calls_of(spend_log),
+                )
+            )
+        )
+        stored_output_messages: Final = ResponsesSessionHandler._stored_output_messages(
             _stored_response(spend_log),
             tool_names,
             declared_tool_names,
@@ -1007,6 +1108,7 @@ class ResponsesSessionHandler:
             if custom_tool_names is None
             else custom_tool_names,
         )
+        output_messages: Final = (*linked_tool_messages, *stored_output_messages)
         if response_input_param is not None:
             stored_input: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
                 input=bridged_client_tool_search_input(response_input_param),

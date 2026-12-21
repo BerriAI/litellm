@@ -789,7 +789,12 @@ async def test_message_history_replays_the_mcp_tools_a_turn_ran_before_its_answe
     stored: Final = _StoredSpendLogs(
         (
             {
+                **_mcp_tool_row("replay-turn-call-id", "pallets/flask", "Flask wiki: 11 sections"),
+                "session_id": "mcp-replay-session",
+            },
+            {
                 "request_id": client_response_id,
+                "litellm_call_id": "replay-turn-call-id",
                 "call_type": "aresponses",
                 "session_id": "mcp-replay-session",
                 "proxy_server_request": {"input": "Look up pallets/flask.", "model": "ergo"},
@@ -820,7 +825,82 @@ async def test_message_history_replays_the_mcp_tools_a_turn_ran_before_its_answe
         ("assistant", (("mcp_flask", "deepwiki-read_wiki_structure", {"repoName": "pallets/flask"}),), None, None),
         ("tool", (), "mcp_flask", "Flask wiki: 11 sections"),
         ("assistant", (), None, "done"),
+    ], "a turn that stored its tool items must not replay its call_mcp_tool rows a second time"
+
+
+def _mcp_tool_row(litellm_call_id: str, repo: str, result_text: str) -> dict:
+    return {
+        "request_id": litellm_call_id,
+        "litellm_call_id": litellm_call_id,
+        "call_type": "call_mcp_tool",
+        "session_id": "streamed-mcp-session",
+        "mcp_namespaced_tool_name": "deepwiki-read_wiki_structure",
+        "proxy_server_request": json.dumps({"name": "read_wiki_structure", "arguments": {"repoName": repo}}),
+        "response": {"content": [{"type": "text", "text": result_text}], "is_error": False},
+    }
+
+
+@pytest.mark.asyncio
+async def test_message_history_replays_the_tool_rows_a_streamed_mcp_turn_logged_under_its_call_id():
+    """A streamed turn is logged as a chat answer, so its tools only survive in call_mcp_tool rows."""
+    client_response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
+        custom_llm_provider="bedrock",
+        model_id="e0f302a1412e78470ebb28cbed01fff5f88c0d331c667e9f2ba4b413c6fbd282",
+        response_id="chatcmpl-streamed-mcp",
+    )
+    stored: Final = _StoredSpendLogs(
+        (
+            _mcp_tool_row("turn-call-id", "pallets/flask", "Flask wiki: 11 sections"),
+            _mcp_tool_row("turn-call-id", "no-such-org/no-such-repo", "Repository not found"),
+            _mcp_tool_row("another-turn-call-id", "psf/requests", "Requests wiki"),
+            {
+                "request_id": client_response_id,
+                "litellm_call_id": "turn-call-id",
+                "call_type": "aresponses",
+                "session_id": "streamed-mcp-session",
+                "proxy_server_request": {"input": "Look up both repos.", "model": "ergo", "stream": True},
+                "response": {
+                    "id": client_response_id,
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "ergo",
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
+                },
+            },
+        )
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        result = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            client_response_id
+        )
+
+    replayed: Final = [
+        (
+            message.get("role"),
+            tuple(
+                (call["function"]["name"], json.loads(call["function"]["arguments"]))
+                for call in message.get("tool_calls") or []
+            ),
+            _text_of(message.get("content")),
+        )
+        for message in result["messages"]
     ]
+    assert replayed == [
+        ("user", (), "Look up both repos."),
+        ("assistant", (("deepwiki-read_wiki_structure", {"repoName": "pallets/flask"}),), None),
+        ("tool", (), "Flask wiki: 11 sections"),
+        ("assistant", (("deepwiki-read_wiki_structure", {"repoName": "no-such-org/no-such-repo"}),), None),
+        ("tool", (), "Repository not found"),
+        ("assistant", (), "done"),
+    ], "only the tool rows sharing the turn's litellm_call_id belong to it, in the order they ran"
+    tool_call_ids: Final = [
+        call["id"] for message in result["messages"] for call in message.get("tool_calls") or []
+    ]
+    assert [message.get("tool_call_id") for message in result["messages"] if message.get("role") == "tool"] == (
+        tool_call_ids
+    )
+    assert len(set(tool_call_ids)) == 2, tool_call_ids
 
 
 def _text_of(content: object) -> object:

@@ -2980,7 +2980,7 @@ class LiteLLMCompletionResponsesConfig:
                 LiteLLMCompletionResponsesConfig._transform_web_search_call_item(input_item, late_hosted_tool_results)
             )
         if input_item.get("type") == "mcp_call":
-            return list(LiteLLMCompletionResponsesConfig._transform_mcp_call_to_chat_completion_messages(input_item))
+            return list(LiteLLMCompletionResponsesConfig.mcp_call_to_chat_completion_messages(input_item))
         if LiteLLMCompletionResponsesConfig._is_input_item_tool_call_output(input_item):
             # handle executed tool call results
             return (
@@ -3306,7 +3306,7 @@ class LiteLLMCompletionResponsesConfig:
         )
 
     @staticmethod
-    def _transform_mcp_call_to_chat_completion_messages(
+    def mcp_call_to_chat_completion_messages(
         mcp_call: Mapping[str, object],
     ) -> tuple[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage, ...]:
         call_id: Final = mcp_call.get("id")
