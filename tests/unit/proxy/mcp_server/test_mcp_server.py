@@ -3332,6 +3332,21 @@ async def test_gateway_initialize_serves_upstream_instructions_to_callers_connec
 
 
 @pytest.mark.asyncio
+async def test_gateway_initialize_leaves_an_upstream_that_timed_out_alone_for_the_next_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream(times_out=True)
+    _install_a_server_forwarding_the_callers_authorization(monkeypatch, upstream)
+
+    await _gateway_initialize_instructions_forwarding(_bearer("caller-credential"))
+    sent_for_the_first_caller: Final = len(upstream.requests)
+    to_the_next_caller: Final = await _gateway_initialize_instructions_forwarding(_bearer("caller-credential"))
+
+    assert sent_for_the_first_caller > 0
+    assert (to_the_next_caller, len(upstream.requests)) == (None, sent_for_the_first_caller)
+
+
+@pytest.mark.asyncio
 async def test_gateway_initialize_serves_upstream_instructions_to_a_caller_waiting_on_one_that_disconnects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

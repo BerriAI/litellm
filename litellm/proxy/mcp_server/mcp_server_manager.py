@@ -2991,6 +2991,10 @@ class MCPServerManager:
         except asyncio.TimeoutError:
             self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
             return
+        except MCPServerListError as e:
+            if isinstance(e.fault, ServerListFault) and e.fault.tag == "timeout":
+                self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
+            raise
         if not self._upstream_initialize_instructions_by_server_id.get(server.server_id):
             self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
 
