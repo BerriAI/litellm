@@ -555,12 +555,12 @@ async def test_from_db_still_never_reads_the_end_user_row():
 @pytest.mark.parametrize(
     ("toggle", "expected_total"),
     [
-        (None, 2.0),
-        (False, 2.0),
-        (True, 6.0),
+        (None, 6.5),
+        (False, 6.5),
+        (True, 2.5),
     ],
 )
-async def test_window_from_spend_logs_excludes_team_key_rows_from_user_total_by_default(
+async def test_window_from_spend_logs_counts_only_personal_rows_toward_a_user_when_team_spend_is_excluded(
     monkeypatch: pytest.MonkeyPatch,
     toggle: bool | None,
     expected_total: float,
@@ -570,16 +570,20 @@ async def test_window_from_spend_logs_excludes_team_key_rows_from_user_total_by_
     import litellm.proxy.proxy_server as ps
 
     if toggle is None:
-        monkeypatch.delitem(ps.general_settings, "apply_user_budget_to_team_keys", raising=False)
+        monkeypatch.delitem(ps.general_settings, "exclude_team_spend_from_user_spend", raising=False)
     else:
-        monkeypatch.setitem(ps.general_settings, "apply_user_budget_to_team_keys", toggle)
+        monkeypatch.setitem(ps.general_settings, "exclude_team_spend_from_user_spend", toggle)
 
     window_start: Final = datetime(2026, 12, 15, 0, 0, tzinfo=timezone.utc)
-    rows: Final = (
-        {"user": "user-1", "team_id": None, "startTime": datetime(2026, 12, 15, 1, 0, tzinfo=timezone.utc), "spend": 1.25},
-        {"user": "user-1", "team_id": "", "startTime": datetime(2026, 12, 15, 2, 0, tzinfo=timezone.utc), "spend": 0.75},
-        {"user": "user-1", "team_id": "team-1", "startTime": datetime(2026, 12, 15, 3, 0, tzinfo=timezone.utc), "spend": 4.00},
-        {"user": "user-2", "team_id": None, "startTime": datetime(2026, 12, 15, 3, 0, tzinfo=timezone.utc), "spend": 9.00},
+    rows: Final = tuple(
+        {"user": user, "team_id": team_id, "startTime": window_start + timedelta(hours=hour), "spend": spend}
+        for user, team_id, hour, spend in (
+            ("user-1", None, 1, 1.25),
+            ("user-1", "", 2, 0.75),
+            ("user-1", "team-1", 3, 4.00),
+            ("user-1", "litellm-dashboard", 3, 0.50),
+            ("user-2", None, 3, 9.00),
+        )
     )
 
     def _matches(row: dict[str, object], clause: dict[str, object]) -> bool:
@@ -596,10 +600,9 @@ async def test_window_from_spend_logs_excludes_team_key_rows_from_user_total_by_
         return True
 
     async def fake_group_by(**kwargs: object) -> list[dict[str, object]]:
-        where_arg = kwargs["where"]
-        assert isinstance(where_arg, dict)
-        matched_spend = sum(float(r["spend"]) for r in rows if _matches(r, where_arg))
-        return [{"_sum": {"spend": matched_spend}}]
+        where: Final = kwargs["where"]
+        assert isinstance(where, dict)
+        return [{"_sum": {"spend": sum(float(row["spend"]) for row in rows if _matches(row, where))}}]
 
     fake_prisma: Final = MagicMock()
     fake_prisma.db.litellm_spendlogs.group_by = AsyncMock(side_effect=fake_group_by)

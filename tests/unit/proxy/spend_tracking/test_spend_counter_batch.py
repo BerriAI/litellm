@@ -39,12 +39,6 @@ from tests.unit.proxy.spend_tracking.native_budgets_replica import (
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
 
-
-@pytest.fixture(autouse=True)
-def _apply_user_budget_to_team_keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(ps.general_settings, "apply_user_budget_to_team_keys", True)
-
-
 TOKEN = UserAPIKeyAuth(token="hashed", team_id="team", user_id="user", org_id="org")
 TOKEN_KEYS = frozenset(
     {
@@ -788,70 +782,27 @@ async def test_should_raise_503_when_counter_increment_fails_and_fail_closed(mon
 
 
 @pytest.mark.parametrize(
-    ("team_id", "toggle", "expected"),
+    ("team_id", "exclude", "apply", "expected"),
     [
-        ("team-1", None, True),
-        ("team-1", False, True),
-        ("team-1", True, False),
-        (None, None, False),
-        ("", None, False),
-        (123, None, False),
+        ("team-1", True, None, True),
+        ("team-1", True, True, True),
+        ("team-1", None, None, False),
+        ("team-1", False, None, False),
+        ("team-1", None, True, False),
+        ("litellm-dashboard", True, None, False),
+        (None, True, None, False),
+        ("", True, None, False),
+        (123, True, None, False),
     ],
 )
-def test_is_team_key_exempt_from_user_budget(
-    monkeypatch: pytest.MonkeyPatch, team_id: object, toggle: bool | None, expected: bool
+def test_only_a_real_team_is_excluded_from_user_spend_and_only_when_opted_in(
+    monkeypatch: pytest.MonkeyPatch, team_id: object, exclude: bool | None, apply: bool | None, expected: bool
 ) -> None:
-    import litellm.proxy.proxy_server as ps
-    from litellm.proxy.spend_tracking.spend_counter_batch import is_team_key_exempt_from_user_budget
+    from litellm.proxy.spend_tracking.spend_counter_batch import excludes_team_spend_from_user
 
-    if toggle is None:
-        monkeypatch.delitem(ps.general_settings, "apply_user_budget_to_team_keys", raising=False)
-    else:
-        monkeypatch.setitem(ps.general_settings, "apply_user_budget_to_team_keys", toggle)
-    assert is_team_key_exempt_from_user_budget(team_id) is expected
-    if isinstance(team_id, str) and team_id:
-        assert is_team_key_exempt_from_user_budget(team_id, settings={"apply_user_budget_to_team_keys": True}) is False
-        assert is_team_key_exempt_from_user_budget(team_id, settings={"apply_user_budget_to_team_keys": False}) is True
-
-
-@pytest.mark.parametrize(
-    ("team_id", "toggle", "expect_user_counter"),
-    [
-        ("team-1", None, False),
-        ("team-1", False, False),
-        ("team-1", True, True),
-        (None, None, True),
-    ],
-)
-def test_admission_and_post_call_counter_keys_gate_user_counter(
-    monkeypatch: pytest.MonkeyPatch,
-    team_id: str | None,
-    toggle: bool | None,
-    expect_user_counter: bool,
-) -> None:
-    import litellm.proxy.proxy_server as ps
-
-    if toggle is None:
-        monkeypatch.delitem(ps.general_settings, "apply_user_budget_to_team_keys", raising=False)
-    else:
-        monkeypatch.setitem(ps.general_settings, "apply_user_budget_to_team_keys", toggle)
-
-    token: Final = UserAPIKeyAuth(token="hashed-key", team_id=team_id, user_id="user-1", org_id="org-1")
-    admission: Final = admission_counter_keys(token, end_user_id="eu-1")
-    post_call: Final = post_call_counter_keys(
-        token=token.token,
-        team_id=token.team_id,
-        user_id=token.user_id,
-        org_id=token.org_id,
-        end_user_id="eu-1",
-        tags=None,
-        model_access_groups=None,
-    )
-
-    assert ("spend:user:user-1" in admission) is expect_user_counter
-    assert ("spend:user:user-1" in post_call) is expect_user_counter
-    if team_id is not None:
-        assert "spend:team:team-1" in admission
-        assert "spend:team_member:user-1:team-1" in admission
-        assert "spend:team:team-1" in post_call
-        assert "spend:team_member:user-1:team-1" in post_call
+    for setting, value in (("exclude_team_spend_from_user_spend", exclude), ("apply_user_budget_to_team_keys", apply)):
+        if value is None:
+            monkeypatch.delitem(ps.general_settings, setting, raising=False)
+        else:
+            monkeypatch.setitem(ps.general_settings, setting, value)
+    assert excludes_team_spend_from_user(team_id) is expected

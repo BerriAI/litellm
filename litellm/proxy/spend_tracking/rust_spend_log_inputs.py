@@ -35,6 +35,7 @@ from litellm.proxy.spend_tracking.customer_cost_margin import (
     request_customer_cost_margin,
 )
 from litellm.proxy.spend_tracking.rust_spend_log_rows import spend_log_row_config, spend_log_row_input
+from litellm.proxy.spend_tracking.spend_counter_batch import excludes_team_spend_from_user
 from litellm.proxy.spend_tracking.spend_tracking_utils import (
     configured_spend_logs_metadata_fields,
     get_request_model_access_groups,
@@ -85,7 +86,6 @@ def _settings() -> Mapping[str, object]:
         "row_config": spend_log_row_config()._asdict(),
         "proxy_budget_name": litellm_proxy_budget_name if litellm.max_budget > 0 else None,
         "apply_search_free_tier": litellm.apply_search_free_tier is True,
-        "apply_user_budget_to_team_keys": general.get("apply_user_budget_to_team_keys") is True,
         "background_interaction_cost_polling": bool(BACKGROUND_INTERACTION_COST_POLLING_ENABLED),
         "spend_logs_metadata_fields": None if retention is None else retention.model_dump(mode="json"),
     }
@@ -180,6 +180,7 @@ def spend_log_success_input(args: HookArgs) -> SpendLogCall | None:
             "token": _text(metadata.get("user_api_key")),
             "user_id": _text(metadata.get("user_api_key_user_id")),
             "team_id": _text(metadata.get("user_api_key_team_id")),
+            "exclude_user_spend": excludes_team_spend_from_user(metadata.get("user_api_key_team_id")),
             "org_id": _text(metadata.get("user_api_key_org_id")),
             "project_id": _text(metadata.get("user_api_key_project_id")),
             "end_user_id": get_end_user_id_for_cost_tracking(dict(_mapping(kwargs.get("litellm_params")))),
@@ -232,6 +233,7 @@ def spend_log_failure_input(args: HookArgs) -> SpendLogCall | None:
             "token": LiteLLMProxyRequestSetup.get_logged_api_key(auth),
             "user_id": auth.user_id,
             "team_id": auth.team_id,
+            "exclude_user_spend": excludes_team_spend_from_user(auth.team_id),
             "org_id": auth.org_id,
             "project_id": auth.project_id,
             "end_user_id": None if litellm.disable_end_user_cost_tracking else auth.end_user_id,

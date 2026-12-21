@@ -3499,6 +3499,16 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "(see GitHub issue #12905)."
         ),
     )
+    exclude_team_spend_from_user_spend: bool | None = Field(
+        None,
+        description=(
+            "If True, a request made with a team-scoped key is not added to the key owner's personal spend "
+            "(LiteLLM_UserTable.spend, the user spend counter and the user's budget windows), so only requests made "
+            "with the user's own keys count toward their personal max_budget. Team, team-member, key and "
+            "organization spend, spend logs and daily user activity still record the request. "
+            "Independent of apply_user_budget_to_team_keys. Defaults to False."
+        ),
+    )
     agent_access_default_deny: bool = Field(
         False,
         description=(

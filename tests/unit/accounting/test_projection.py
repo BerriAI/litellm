@@ -328,7 +328,6 @@ async def test_entity_projection_matches_real_request_queues(monkeypatch: pytest
     monkeypatch.setattr(proxy_server, "prisma_client", client)
     monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
     monkeypatch.setitem(proxy_server.general_settings, "use_spend_logs_ledger", False)
-    monkeypatch.setitem(proxy_server.general_settings, "apply_user_budget_to_team_keys", True)
     monkeypatch.setattr(client, "spend_log_transactions", [])
     monkeypatch.setattr(client, "model_usage_transactions", [])
     writer: Final = DBSpendUpdateWriter()
@@ -621,11 +620,8 @@ def test_guardrail_usage_is_dated_in_utc() -> None:
     ],
 )
 def test_untrusted_analytics_values_never_block_the_charge(
-    monkeypatch: pytest.MonkeyPatch, untrusted: Mapping[str, str], metadata: Mapping[str, object]
+    untrusted: Mapping[str, str], metadata: Mapping[str, object]
 ) -> None:
-    from litellm.proxy import proxy_server
-
-    monkeypatch.setitem(proxy_server.general_settings, "apply_user_budget_to_team_keys", True)
     row: Final[Mapping[str, object]] = {
         "request_id": "untrusted",
         "startTime": _NOW,
@@ -832,34 +828,40 @@ def test_receipts_without_customer_identity_do_not_create_customer_daily_rows() 
 
 
 @pytest.mark.parametrize(
-    ("team_id", "apply_user_budget", "expect_user_projection"),
+    ("recorded", "live_setting", "user_charged"),
     [
-        ("team-1", None, False),
-        ("team-1", False, False),
-        ("team-1", True, True),
         (None, None, True),
-        ("", None, True),
+        (None, True, True),
+        ("false", True, True),
+        ("true", None, False),
+        ("true", False, False),
     ],
 )
-def test_team_key_ledger_projection_exempts_user_table_and_user_windows(
-    monkeypatch: pytest.MonkeyPatch,
-    team_id: str | None,
-    apply_user_budget: bool | None,
-    expect_user_projection: bool,
+def test_projection_leaves_the_user_out_only_when_the_delivery_recorded_it(
+    monkeypatch: pytest.MonkeyPatch, recorded: str | None, live_setting: bool | None, user_charged: bool
 ) -> None:
     from litellm.proxy import proxy_server
 
-    if apply_user_budget is None:
-        monkeypatch.delitem(proxy_server.general_settings, "apply_user_budget_to_team_keys", raising=False)
+    if live_setting is None:
+        monkeypatch.delitem(proxy_server.general_settings, "exclude_team_spend_from_user_spend", raising=False)
     else:
-        monkeypatch.setitem(proxy_server.general_settings, "apply_user_budget_to_team_keys", apply_user_budget)
-
+        monkeypatch.setitem(proxy_server.general_settings, "exclude_team_spend_from_user_spend", live_setting)
+    windows: Final = [
+        {
+            "entity_type": entity_type,
+            "entity_id": entity_id,
+            "window_duration": "7d",
+            "window_start": _NOW.isoformat(),
+            "reset_at": None,
+        }
+        for entity_type, entity_id in (("user", "user-1"), ("team", "team-1"))
+    ]
     row: Final[Mapping[str, object]] = {
-        "request_id": "team-key-exemption",
+        "request_id": "team-spend",
         "startTime": _NOW,
         "api_key": "key-1",
         "user": "user-1",
-        "team_id": team_id,
+        "team_id": "team-1",
         "end_user": "end-user-1",
         "model": "gpt-4o",
         "model_group": "gpt-4o",
@@ -870,112 +872,20 @@ def test_team_key_ledger_projection_exempts_user_table_and_user_windows(
                 "api_key": "key-1",
                 "user": "user-1",
                 "proxy_budget_name": "litellm-proxy-budget",
-                "team_id": team_id,
+                "team_id": "team-1",
                 "end_user": "end-user-1",
+                **({"user_spend_excluded": recorded} if recorded is not None else {}),
             },
-            "accounting_windows": [
-                {
-                    "entity_type": "user",
-                    "entity_id": "user-1",
-                    "window_duration": "7d",
-                    "window_start": _NOW.isoformat(),
-                    "reset_at": None,
-                },
-                {
-                    "entity_type": "team",
-                    "entity_id": "team-1",
-                    "window_duration": "7d",
-                    "window_start": _NOW.isoformat(),
-                    "reset_at": None,
-                },
-            ],
+            "accounting_windows": windows,
         },
     }
     contributions: Final = project(row)
-    user_table_ids: Final = {
-        dict(item.key)["user_id"] for item in contributions if item.table == "LiteLLM_UserTable"
-    }
-    window_entity_types: Final = {
+    users: Final = {dict(item.key)["user_id"] for item in contributions if item.table == "LiteLLM_UserTable"}
+    window_owners: Final = {
         dict(item.key)["entity_type"] for item in contributions if item.table == "LiteLLM_BudgetWindowSpend"
     }
     tables: Final = {item.table for item in contributions}
 
-    assert ("user-1" in user_table_ids) is expect_user_projection
-    assert "litellm-proxy-budget" in user_table_ids
-    assert ("user" in window_entity_types) is expect_user_projection
-    assert "team" in window_entity_types
-    assert "LiteLLM_DailyUserSpend" in tables
-    assert "LiteLLM_EndUserTable" in tables
-    if team_id:
-        assert "LiteLLM_TeamTable" in tables
-        assert "LiteLLM_TeamMembership" in tables
-
-
-@pytest.mark.parametrize(
-    ("recorded_exempt", "current_toggle", "expect_user_projection"),
-    [
-        ("true", True, False),
-        ("false", False, True),
-    ],
-)
-def test_project_honors_recorded_user_budget_exempt_even_after_toggle_flips(
-    monkeypatch: pytest.MonkeyPatch,
-    recorded_exempt: str,
-    current_toggle: bool,
-    expect_user_projection: bool,
-) -> None:
-    import litellm.proxy.proxy_server as ps
-
-    monkeypatch.setitem(ps.general_settings, "apply_user_budget_to_team_keys", current_toggle)
-    row: Final[dict[str, object]] = {
-        "request_id": "req-queued-flip",
-        "call_type": "acompletion",
-        "api_key": "hashed-key",
-        "spend": 2.5,
-        "prompt_tokens": 10,
-        "completion_tokens": 5,
-        "startTime": _NOW.isoformat(),
-        "model": "gpt-4o",
-        "model_group": "gpt-4o",
-        "custom_llm_provider": "openai",
-        "user": "user-1",
-        "team_id": "team-1",
-        "end_user": "eu-1",
-        "metadata": {
-            "accounting_entities": {
-                "api_key": "hashed-key",
-                "user": "user-1",
-                "team_id": "team-1",
-                "end_user": "eu-1",
-                "proxy_budget_name": "litellm-proxy-budget",
-                "user_budget_exempt": recorded_exempt,
-            },
-            "accounting_windows": [
-                {
-                    "entity_type": "user",
-                    "entity_id": "user-1",
-                    "window_duration": "7d",
-                    "window_start": _NOW.isoformat(),
-                    "reset_at": None,
-                },
-                {
-                    "entity_type": "team",
-                    "entity_id": "team-1",
-                    "window_duration": "7d",
-                    "window_start": _NOW.isoformat(),
-                    "reset_at": None,
-                },
-            ],
-        },
-    }
-    contributions: Final = project(row)
-    user_table_ids: Final = {
-        dict(item.key)["user_id"] for item in contributions if item.table == "LiteLLM_UserTable"
-    }
-    window_entity_types: Final = {
-        dict(item.key)["entity_type"] for item in contributions if item.table == "LiteLLM_BudgetWindowSpend"
-    }
-    assert ("user-1" in user_table_ids) is expect_user_projection
-    assert ("user" in window_entity_types) is expect_user_projection
-    assert "litellm-proxy-budget" in user_table_ids
-    assert "team" in window_entity_types
+    assert users == ({"user-1", "litellm-proxy-budget"} if user_charged else {"litellm-proxy-budget"})
+    assert window_owners == ({"user", "team"} if user_charged else {"team"})
+    assert {"LiteLLM_DailyUserSpend", "LiteLLM_TeamTable", "LiteLLM_TeamMembership", "LiteLLM_EndUserTable"} <= tables

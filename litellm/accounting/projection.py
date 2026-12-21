@@ -22,7 +22,6 @@ from litellm.proxy.route_llm_request import spend_endpoint
 from litellm.proxy.spend_tracking.compression_savings import extract_compression_saved_tokens
 from litellm.proxy.spend_tracking.customer_cache_cost import recorded_customer_cache_cost
 from litellm.proxy.spend_tracking.savings import extract_cache_creation_tokens, extract_cache_read_tokens
-from litellm.proxy.spend_tracking.spend_counter_batch import is_team_key_exempt_from_user_budget
 from litellm.types.utils import BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN
 
 _FIELDS: Final = TypeAdapter(dict[str, object])
@@ -95,23 +94,18 @@ def _customer_ids(metadata: Mapping[str, object]) -> Mapping[str, str | None]:
     }
 
 
-def _is_user_budget_exempt(entities: Mapping[str, object]) -> bool:
-    recorded: Final = entities.get("user_budget_exempt")
-    if recorded == "true":
-        return True
-    if recorded == "false":
-        return False
-    return is_team_key_exempt_from_user_budget(entities.get("team_id"))
+def _user_spend_excluded(entities: Mapping[str, object]) -> bool:
+    return entities.get("user_spend_excluded") == "true"
 
 
 def _entity_contributions(row: Mapping[str, object], metadata: Mapping[str, object]) -> tuple[Contribution, ...]:
     spend: Final = _number(row.get("spend"))
     entities: Final = _fields(metadata.get("accounting_entities"))
     customer: Final = _customer_ids(metadata)
-    exempt_user: Final = _is_user_budget_exempt(entities)
+    user_excluded: Final = _user_spend_excluded(entities)
     identities: Final = (
         ("LiteLLM_VerificationToken", "token", entities.get("api_key")),
-        ("LiteLLM_UserTable", "user_id", None if exempt_user else entities.get("user")),
+        ("LiteLLM_UserTable", "user_id", None if user_excluded else entities.get("user")),
         ("LiteLLM_UserTable", "user_id", entities.get("proxy_budget_name")),
         ("LiteLLM_TeamTable", "team_id", entities.get("team_id")),
         ("LiteLLM_OrganizationTable", "organization_id", entities.get("organization_id")),
@@ -311,8 +305,7 @@ def _daily_rows(
 
 def _window_contributions(row: Mapping[str, object], metadata: Mapping[str, object]) -> tuple[Contribution, ...]:
     windows: Final = _ROWS.validate_python(metadata.get("accounting_windows", ()))
-    entities: Final = _fields(metadata.get("accounting_entities"))
-    exempt_user: Final = _is_user_budget_exempt(entities)
+    user_excluded: Final = _user_spend_excluded(_fields(metadata.get("accounting_entities")))
     return tuple(
         Contribution(
             "LiteLLM_BudgetWindowSpend",
@@ -325,7 +318,7 @@ def _window_contributions(row: Mapping[str, object], metadata: Mapping[str, obje
             ),
         )
         for window in windows
-        if not (exempt_user and _text(window.get("entity_type")) == "user")
+        if not (user_excluded and _text(window.get("entity_type")) == "user")
     )
 
 

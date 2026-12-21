@@ -74,7 +74,11 @@ from litellm.proxy.spend_tracking.native_budgets import (
     reserve_native,
     settle_native_reservation,
 )
-from litellm.proxy.spend_tracking.spend_counter_batch import PendingSpendIncrement, spend_counter_batch_scope
+from litellm.proxy.spend_tracking.spend_counter_batch import (
+    PendingSpendIncrement,
+    excludes_team_spend_from_user,
+    spend_counter_batch_scope,
+)
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import (
@@ -783,7 +787,10 @@ async def _get_budget_counters(
         )
 
     is_team_key: Final = team_object is not None and team_object.team_id is not None
-    if (not is_team_key or apply_user_budget_to_team_keys) and user_object is not None:
+    holds_user: Final = (not is_team_key or apply_user_budget_to_team_keys) and not excludes_team_spend_from_user(
+        valid_token.team_id
+    )
+    if holds_user and user_object is not None:
         counters.extend(
             _get_budget_limit_counters(
                 window_counter=partial(user_window_counter, user_object.user_id),
@@ -795,7 +802,7 @@ async def _get_budget_counters(
         )
     user_budget: Final = user_object.effective_max_budget() if user_object is not None else None
     if (
-        (not is_team_key or apply_user_budget_to_team_keys)
+        holds_user
         and user_object is not None
         and user_object.user_id is not None
         and user_budget is not None

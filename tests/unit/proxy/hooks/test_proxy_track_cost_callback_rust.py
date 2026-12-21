@@ -51,11 +51,6 @@ _KEYED: Final[Mapping[str, object]] = {
 }
 
 
-@pytest.fixture(autouse=True)
-def _apply_user_budget_to_team_keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(ps.general_settings, "apply_user_budget_to_team_keys", True)
-
-
 @dataclass
 class AfterWrite:
     calls: list[Mapping[str, object]]
@@ -94,11 +89,7 @@ async def proxy(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Proxy]:
     assert isinstance(handle, SpendCounters)
     after_write: Final = AfterWrite([])
     monkeypatch.setattr(ps, "prisma_client", client)
-    monkeypatch.setattr(
-        ps,
-        "general_settings",
-        {"use_spend_logs_ledger": True, "apply_user_budget_to_team_keys": True},
-    )
+    monkeypatch.setattr(ps, "general_settings", {"use_spend_logs_ledger": True})
     monkeypatch.setattr(ps.proxy_logging_obj.slack_alerting_instance, "alerting", [])
     monkeypatch.setattr(ps.proxy_logging_obj.db_spend_update_writer, "record_after_ledger_row", after_write.record)
     logger: Final = spend_logger(writer, handle)
@@ -567,6 +558,69 @@ async def test_a_billed_failure_row_raises_the_spend_counters_through_the_proxy(
 
     assert len(await proxy.rows()) == 1
     assert ps.spend_counter_store.handle.get_local("spend:user:user-1") == 2.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True], ids=["success", "failure"])
+@pytest.mark.parametrize(
+    ("team_id", "exclude", "user_charged"),
+    [("team-1", None, True), ("team-1", True, False), ("litellm-dashboard", True, True)],
+)
+async def test_a_charged_row_leaves_the_user_counter_alone_only_for_excluded_team_spend(
+    proxy: Proxy,
+    monkeypatch: pytest.MonkeyPatch,
+    failed: bool,
+    team_id: str,
+    exclude: bool | None,
+    user_charged: bool,
+) -> None:
+    if exclude is not None:
+        monkeypatch.setitem(ps.general_settings, "exclude_team_spend_from_user_spend", exclude)
+    if failed:
+        await bill_failure_in_rust(
+            UserAPIKeyAuth(api_key="hashed-key", user_id="user-1", team_id=team_id, request_route="/v1/responses"),
+            ValueError("the stream broke"),
+            {"model": "gpt-4o", "metadata": {}, "response_cost": 2.0, "combined_usage_object": litellm.Usage()},
+        )
+    else:
+        await _complete({**_KEYED, "user_api_key_team_id": team_id})
+
+    assert len(await proxy.rows()) == 1
+    counters: Final = ps.spend_counter_store.handle
+    for _ in range(300):
+        if counters.get_local(f"spend:team:{team_id}") is not None:
+            break
+        await asyncio.sleep(0.01)
+    team_spend: Final = counters.get_local(f"spend:team:{team_id}")
+    assert isinstance(team_spend, float) and team_spend > 0
+    assert counters.get_local("spend:user:user-1") == (team_spend if user_charged else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("exclude", "user_tracked"), [(None, True), (True, False)])
+async def test_the_user_committed_counter_is_tracked_only_when_team_spend_reaches_the_user(
+    monkeypatch: pytest.MonkeyPatch, exclude: bool | None, user_tracked: bool
+) -> None:
+    from litellm.proxy.spend_tracking import committed_spend
+    from litellm.redis.stores.connection import connect
+    from litellm.redis.stores.spend_counters import SpendCounterStore
+
+    if exclude is not None:
+        monkeypatch.setitem(ps.general_settings, "exclude_team_spend_from_user_spend", exclude)
+    monkeypatch.setattr(committed_spend, "committed_spend_tracked", lambda: True)
+    store: Final = SpendCounterStore(connect(None).spend_counters())
+    for twin in ("spend:committed:user:user-1", "spend:committed:team:team-1"):
+        store.set_local(twin, 1.0)
+    monkeypatch.setattr(ps, "spend_counter_store", store)
+
+    context: Final = await SpendLogHost().accounting_context(
+        {"warm_committed": True, "token": "hashed-key", "team_id": "team-1", "user_id": "user-1"}
+    )
+
+    tracked: Final = context["committed_tracked"]
+    assert isinstance(tracked, list)
+    assert "spend:team:team-1" in tracked
+    assert ("spend:user:user-1" in tracked) is user_tracked
 
 
 def _attempt(outcome: Outcome, metadata: Mapping[str, object]) -> HookArgs:

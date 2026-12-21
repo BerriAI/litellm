@@ -9,7 +9,7 @@ from typing import Final
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.redis_batch import Batch, RequestRedisBatches, active_request_redis_batches
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import UI_TEAM_ID, UserAPIKeyAuth
 from litellm.redis.stores.spend_counters import (
     SpendCounterStore,
     end_user_counter,
@@ -183,18 +183,16 @@ def release_spend_counter_batch() -> None:
         batch.close()
 
 
-def is_team_key_exempt_from_user_budget(
-    team_id: object,
-    *,
-    settings: Mapping[str, object] | None = None,
-) -> bool:
-    if not isinstance(team_id, str) or not team_id:
-        return False
-    if settings is not None:
-        return settings.get("apply_user_budget_to_team_keys") is not True
+def team_spend_excluded_from_user_spend() -> bool:
     from litellm.proxy.proxy_server import general_settings_view
 
-    return general_settings_view().get("apply_user_budget_to_team_keys") is not True
+    return general_settings_view().get("exclude_team_spend_from_user_spend") is True
+
+
+def excludes_team_spend_from_user(team_id: object) -> bool:
+    """Whether a request under ``team_id`` stays out of its user's personal spend. A UI session key's team is the
+    user's own."""
+    return isinstance(team_id, str) and team_id not in ("", UI_TEAM_ID) and team_spend_excluded_from_user_spend()
 
 
 def _iter_entity_counter_keys(
@@ -213,7 +211,7 @@ def _iter_entity_counter_keys(
         yield team_counter(team_id)
         if isinstance(user_id, str):
             yield team_member_counter(user_id, team_id)
-    if isinstance(user_id, str) and not is_team_key_exempt_from_user_budget(team_id):
+    if isinstance(user_id, str):
         yield user_counter(user_id)
     if isinstance(end_user_id, str):
         yield end_user_counter(end_user_id)

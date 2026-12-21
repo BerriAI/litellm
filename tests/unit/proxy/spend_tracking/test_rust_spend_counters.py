@@ -31,11 +31,6 @@ from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reserv
 
 pytestmark = pytest.mark.usefixtures("native_budgets_on")
 
-
-@pytest.fixture(autouse=True)
-def _apply_user_budget_to_team_keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(ps.general_settings, "apply_user_budget_to_team_keys", True)
-
 _ENTRIES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _EVERY_BUCKET: Final = (
     "spend:key:hashed",
@@ -153,6 +148,24 @@ async def test_warm_counters_take_the_charge_without_reading_stored_spend(
 
     assert store.snapshot() == dict.fromkeys(_EVERY_BUCKET, 1.5)
     read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("exclude", "user_spend"), [(None, 1.5), (False, 1.5), (True, 1.0)])
+async def test_the_user_counter_skips_the_charge_only_when_team_spend_is_excluded(
+    monkeypatch: pytest.MonkeyPatch, store: SpendCounterStore, exclude: bool | None, user_spend: float
+) -> None:
+    if exclude is None:
+        monkeypatch.delitem(ps.general_settings, "exclude_team_spend_from_user_spend", raising=False)
+    else:
+        monkeypatch.setitem(ps.general_settings, "exclude_team_spend_from_user_spend", exclude)
+    for counter in _EVERY_BUCKET:
+        store.set_local(counter, 1.0)
+    _stored_spend(monkeypatch, {})
+
+    await _charge_every_bucket(0.5)
+
+    assert store.snapshot() == {**dict.fromkeys(_EVERY_BUCKET, 1.5), "spend:user:user-1": user_spend}
 
 
 @pytest.mark.asyncio

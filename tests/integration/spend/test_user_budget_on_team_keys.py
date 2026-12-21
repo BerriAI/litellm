@@ -1,16 +1,33 @@
 import uuid
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import Final
 
 import httpx
+import jwt
 import pytest
 import yaml
-from integration._support.client import Gateway, eventually
+from integration._support.client import Gateway, Scenario, eventually, gateway_from_environment, string_value
 from integration._support.database import read_rows
 from integration._support.process import owned_proxy
+from pydantic import JsonValue
 
 pytestmark: Final = pytest.mark.shares_worker_state
+
+_BASE_CONFIG: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
+_TEAM_RATES: Final = (0.001, 0.002)
+_PERSONAL_RATES: Final = (0.0001, 0.0002)
+_OVER_BUDGET_PERSONAL_RATES: Final = (0.002, 0.004)
+_PERSONAL_BUDGET: Final = 0.05
+_USER_SPEND: Final = 'SELECT spend FROM "LiteLLM_UserTable" WHERE user_id=%s'
+_TEAM_SPEND: Final = (
+    'SELECT t.spend AS team_spend, m.spend AS member_spend FROM "LiteLLM_TeamTable" t '
+    'JOIN "LiteLLM_TeamMembership" m ON m.team_id = t.team_id WHERE t.team_id=%s AND m.user_id=%s'
+)
+_DAILY_USER_SPEND: Final = 'SELECT COALESCE(SUM(spend), 0) AS spend FROM "LiteLLM_DailyUserSpend" WHERE user_id=%s'
 
 
 @pytest.mark.covers("spend.user_budget.opted_in_team_key_is_denied_once_owner_budget_is_exhausted")
@@ -54,3 +71,186 @@ def test_team_key_is_denied_before_provider_once_owner_personal_budget_is_exhaus
         )
         assert denied.status_code == 422 and denied.json()["error"]["type"] == "budget_exceeded", denied.text
         assert upstream.get("/__observations").json()["requests"] == []
+
+
+@contextmanager
+def _owned_gateway(directory: Path, general_settings: Mapping[str, JsonValue]) -> Iterator[Gateway]:
+    base: Final = yaml.safe_load(_BASE_CONFIG.read_text())
+    config: Final = directory / "team-spend.yaml"
+    config.write_text(yaml.safe_dump({**base, "general_settings": {**base["general_settings"], **general_settings}}))
+    with gateway_from_environment() as shared, owned_proxy(shared, directory, {}, config=config) as proxy:
+        yield proxy
+
+
+@pytest.fixture(scope="module", params=(True, False), ids=("ledger_on", "ledger_off"))
+def excluding_gateway(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    with _owned_gateway(
+        tmp_path_factory.mktemp("exclude-team-spend"),
+        {"exclude_team_spend_from_user_spend": True, "use_spend_logs_ledger": request.param},
+    ) as proxy:
+        yield proxy
+
+
+@pytest.fixture(scope="module")
+def both_flags_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    with _owned_gateway(
+        tmp_path_factory.mktemp("exclude-team-spend-checked"),
+        {"exclude_team_spend_from_user_spend": True, "apply_user_budget_to_team_keys": True},
+    ) as proxy:
+        yield proxy
+
+
+@dataclass(frozen=True, slots=True)
+class Owner:
+    user: str
+    team: str
+    team_model: str
+    personal_model: str
+    team_key: str
+    personal_key: str
+
+
+def _owner(proxy: Gateway, scenario: Scenario, personal_rates: tuple[float, float]) -> Owner:
+    team_model: Final = scenario.model(input_cost_per_token=_TEAM_RATES[0], output_cost_per_token=_TEAM_RATES[1])
+    personal_model: Final = scenario.model(
+        input_cost_per_token=personal_rates[0], output_cost_per_token=personal_rates[1]
+    )
+    user: Final = scenario.user(max_budget=_PERSONAL_BUDGET)
+    team: Final = scenario.team(models=[team_model])
+    proxy.post("/team/member_add", {"team_id": team, "member": {"user_id": user, "role": "user"}})
+    return Owner(
+        user=user,
+        team=team,
+        team_model=team_model,
+        personal_model=personal_model,
+        team_key=scenario.key(team_id=team, user_id=user, models=[team_model]),
+        personal_key=scenario.key(user_id=user, models=[personal_model]),
+    )
+
+
+def _cost(response: Mapping[str, JsonValue], rates: tuple[float, float]) -> float:
+    usage: Final = response["usage"]
+    assert isinstance(usage, dict)
+    prompt: Final = usage["prompt_tokens"]
+    completion: Final = usage["completion_tokens"]
+    assert isinstance(prompt, int) and isinstance(completion, int)
+    return prompt * rates[0] + completion * rates[1]
+
+
+def _chat(proxy: Gateway, model: str, key: str) -> httpx.Response:
+    return proxy.request(
+        "POST",
+        "/v1/chat/completions",
+        {"model": model, "messages": [{"role": "user", "content": f"team spend {uuid.uuid4().hex}"}]},
+        key=key,
+    )
+
+
+def _spend(proxy: Gateway, query: str, *parameters: str) -> float:
+    rows: Final = proxy.rows(query, parameters)
+    assert len(rows) == 1, rows
+    spend: Final = rows[0]["spend"]
+    assert isinstance(spend, int | float), rows
+    return float(spend)
+
+
+def _team_charged(proxy: Gateway, owner: Owner, cost: float) -> None:
+    eventually(
+        lambda: proxy.rows(_TEAM_SPEND, (owner.team, owner.user)),
+        lambda rows: len(rows) == 1
+        and float(str(rows[0]["team_spend"])) == pytest.approx(cost)
+        and float(str(rows[0]["member_spend"])) == pytest.approx(cost),
+        seconds=70,
+    )
+
+
+def _user_charged(proxy: Gateway, owner: Owner, *possible: float) -> float:
+    """The user's spend once it reaches one of `possible`, so an assertion on it never reads a half-flushed total."""
+    return eventually(
+        lambda: _spend(proxy, _USER_SPEND, owner.user),
+        lambda spend: any(spend == pytest.approx(total) for total in possible),
+        seconds=70,
+    )
+
+
+def test_team_key_spend_stays_out_of_the_owner_personal_spend_when_excluded(excluding_gateway: Gateway) -> None:
+    proxy: Final = excluding_gateway
+    with proxy.scenario() as scenario:
+        owner: Final = _owner(proxy, scenario, _PERSONAL_RATES)
+        team_call: Final = _chat(proxy, owner.team_model, owner.team_key)
+        assert team_call.status_code == 200, team_call.text
+        team_cost: Final = _cost(team_call.json(), _TEAM_RATES)
+        assert team_cost > _PERSONAL_BUDGET
+        _team_charged(proxy, owner, team_cost)
+
+        personal_call: Final = _chat(proxy, owner.personal_model, owner.personal_key)
+        assert personal_call.status_code == 200, personal_call.text
+        personal_cost: Final = _cost(personal_call.json(), _PERSONAL_RATES)
+        assert _user_charged(proxy, owner, personal_cost, personal_cost + team_cost) == pytest.approx(personal_cost)
+        eventually(
+            lambda: _spend(proxy, _DAILY_USER_SPEND, owner.user),
+            lambda spend: spend == pytest.approx(team_cost + personal_cost),
+            seconds=70,
+        )
+        assert proxy.rows(
+            'SELECT "user", team_id FROM "LiteLLM_SpendLogs" WHERE api_key=%s',
+            (sha256(owner.team_key.encode()).hexdigest(),),
+        ) == [{"user": owner.user, "team_id": owner.team}]
+
+
+def test_a_ui_session_request_still_charges_the_signed_in_user_when_excluded(excluding_gateway: Gateway) -> None:
+    proxy: Final = excluding_gateway
+    login: Final = proxy.client.post("/v2/login", json={"username": "admin", "password": proxy.key})
+    assert login.status_code == 200, login.text
+    session_key: Final = string_value(
+        jwt.decode(string_value(login.json()["token"]), options={"verify_signature": False})["key"]
+    )
+    session: Final = proxy.rows(
+        'SELECT user_id, team_id FROM "LiteLLM_VerificationToken" WHERE token=%s',
+        (sha256(session_key.encode()).hexdigest(),),
+    )
+    assert len(session) == 1 and session[0]["team_id"] == "litellm-dashboard", session
+    user: Final = string_value(session[0]["user_id"])
+    with proxy.scenario() as scenario:
+        model: Final = scenario.model(input_cost_per_token=_TEAM_RATES[0], output_cost_per_token=_TEAM_RATES[1])
+        before: Final = _spend(proxy, _USER_SPEND, user)
+        call: Final = _chat(proxy, model, session_key)
+        assert call.status_code == 200, call.text
+        cost: Final = _cost(call.json(), _TEAM_RATES)
+        eventually(lambda: _spend(proxy, _USER_SPEND, user), lambda spend: spend >= before + cost - 1e-9, seconds=70)
+
+
+def test_team_key_spend_still_counts_toward_the_owner_personal_spend_by_default(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        owner: Final = _owner(gateway, scenario, _PERSONAL_RATES)
+        team_call: Final = _chat(gateway, owner.team_model, owner.team_key)
+        assert team_call.status_code == 200, team_call.text
+        team_cost: Final = _cost(team_call.json(), _TEAM_RATES)
+        _team_charged(gateway, owner, team_cost)
+        _user_charged(gateway, owner, team_cost)
+
+
+def test_personal_budget_still_gates_team_keys_on_personal_spend_only_when_both_are_on(
+    both_flags_gateway: Gateway,
+) -> None:
+    proxy: Final = both_flags_gateway
+    with proxy.scenario() as scenario:
+        owner: Final = _owner(proxy, scenario, _OVER_BUDGET_PERSONAL_RATES)
+        first: Final = _chat(proxy, owner.team_model, owner.team_key)
+        assert first.status_code == 200, first.text
+        first_cost: Final = _cost(first.json(), _TEAM_RATES)
+        assert first_cost > _PERSONAL_BUDGET
+        _team_charged(proxy, owner, first_cost)
+
+        second: Final = _chat(proxy, owner.team_model, owner.team_key)
+        assert second.status_code == 200, second.text
+        team_cost: Final = first_cost + _cost(second.json(), _TEAM_RATES)
+        _team_charged(proxy, owner, team_cost)
+
+        personal: Final = _chat(proxy, owner.personal_model, owner.personal_key)
+        assert personal.status_code == 200, personal.text
+        personal_cost: Final = _cost(personal.json(), _OVER_BUDGET_PERSONAL_RATES)
+        assert _user_charged(proxy, owner, personal_cost, personal_cost + team_cost) == pytest.approx(personal_cost)
+
+        denied: Final = _chat(proxy, owner.team_model, owner.team_key)
+        assert denied.status_code == 422 and denied.json()["error"]["type"] == "budget_exceeded", denied.text

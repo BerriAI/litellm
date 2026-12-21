@@ -127,7 +127,6 @@ fn settings(config: &Json) -> Json {
         "disable_responses_id_security": false,
         "row_config": config,
         "proxy_budget_name": "litellm-proxy-budget",
-        "apply_user_budget_to_team_keys": true,
     })
 }
 
@@ -362,18 +361,19 @@ fn call<'a>(calls: &'a [(String, Json)], name: &str) -> &'a Json {
 }
 
 #[rstest]
-#[case::toggle_off(false, None)]
-#[case::toggle_on(true, Some(0.25))]
+#[case::charged(false, Some(0.25), None)]
+#[case::excluded(true, None, Some("true"))]
 #[tokio::test]
-async fn team_key_user_counter_follows_apply_user_budget_to_team_keys(
+async fn spend_excluded_from_the_user_skips_their_counter_and_marks_the_delivery(
     golden: (Json, Json),
-    #[case] apply_user_budget_to_team_keys: bool,
-    #[case] expected_user_counter: Option<f64>,
+    #[case] exclude_user_spend: bool,
+    #[case] user_counter: Option<f64>,
+    #[case] marker: Option<&str>,
 ) {
     let (config, row) = golden;
     let harness = harness(Store::default());
     let mut request = success(&config, row);
-    request["settings"]["apply_user_budget_to_team_keys"] = json!(apply_user_budget_to_team_keys);
+    request["identity"]["exclude_user_spend"] = json!(exclude_user_spend);
 
     let _ = run(
         &harness,
@@ -382,15 +382,16 @@ async fn team_key_user_counter_follows_apply_user_budget_to_team_keys(
     )
     .await;
 
-    assert_eq!(
-        counter(&harness, "spend:user:user-1"),
-        expected_user_counter
-    );
+    assert_eq!(counter(&harness, "spend:user:user-1"), user_counter);
     assert_eq!(counter(&harness, "spend:team:team-1"), Some(0.25));
     assert_eq!(
         counter(&harness, "spend:team_member:user-1:team-1"),
         Some(0.25)
     );
+    let rows = queued(&harness);
+    let entities = &row_json(&rows[0])["accounting_payload"]["metadata"]["accounting_entities"];
+    assert_eq!(entities["user"], json!("user-1"));
+    assert_eq!(entities["user_spend_excluded"].as_str(), marker);
 }
 
 #[rstest]

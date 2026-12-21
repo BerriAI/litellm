@@ -9,7 +9,7 @@ from litellm.models.organization import LiteLLM_OrganizationTable
 from litellm.models.team import LiteLLM_TeamTable
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.spend_tracking.spend_counter_batch import is_team_key_exempt_from_user_budget
+from litellm.proxy.spend_tracking.spend_counter_batch import excludes_team_spend_from_user
 from litellm.types.proxy.carried_budget_state import (
     CommittedBudgetSpend,
     EntitySpendCounterKeys,
@@ -67,7 +67,7 @@ async def carry_committed_budget_spend(
             user_object.user_id
             if user_object is not None
             and user_object.max_budget is not None
-            and not is_team_key_exempt_from_user_budget(valid_token.team_id)
+            and not excludes_team_spend_from_user(valid_token.team_id)
             else None
         ),
         org_id=_budgeted_org_id(valid_token=valid_token, team_object=team_object),

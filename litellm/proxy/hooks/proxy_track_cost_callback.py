@@ -72,7 +72,7 @@ from litellm.proxy.spend_tracking.customer_cost_margin import (
     snapshotless_cost_with_customer_margin,
 )
 from litellm.proxy.spend_tracking.spend_counter_batch import (
-    is_team_key_exempt_from_user_budget,
+    excludes_team_spend_from_user,
     post_call_counter_keys,
     spend_counter_batch_scope,
 )
@@ -1840,7 +1840,7 @@ async def _committed_spend_scope_of_row(
         EntitySpendCounterKeys.of(
             token=token,
             team_id=team_id,
-            user_id=None if is_team_key_exempt_from_user_budget(team_id) else user_id,
+            user_id=None if excludes_team_spend_from_user(team_id) else user_id,
             org_id=org_id,
             end_user_id=end_user_id,
         ),

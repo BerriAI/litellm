@@ -24,12 +24,13 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_COUNTER_RESEED_LOCKS_MAX_SIZE
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
-from litellm.proxy._types import Litellm_EntityType
+from litellm.proxy._types import UI_TEAM_ID, Litellm_EntityType
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
 from litellm.proxy.management_helpers.customer_hierarchy import customer_row_reset_at
 from litellm.proxy.spend_tracking.spend_counter_batch import (
     read_batched_spend_counter,
     record_spend_counter_value,
+    team_spend_excluded_from_user_spend,
 )
 from litellm.redis.stores.spend_counters import END_USER_COUNTER_PREFIX, SPEND_COUNTERS_TARGET, SpendCounterStore
 from litellm.redis.stores.spend_counters.types import parse_customer_window_counter
@@ -480,15 +481,11 @@ class SpendCounterReseed:
         group_field: Final = _WINDOW_SPEND_LOG_FIELDS.get(entity_type)
         if group_field is None:
             return None
-        from litellm.proxy.proxy_server import general_settings_view
-
-        personal_only: Final = (
-            entity_type == "User" and general_settings_view().get("apply_user_budget_to_team_keys") is not True
-        )
+        personal_only: Final = entity_type == "User" and team_spend_excluded_from_user_spend()
         where: Final[Mapping[str, object]] = {
             group_field: entity_id,
             "startTime": {"gte": window_start},
-            **({"OR": [{"team_id": None}, {"team_id": ""}]} if personal_only else {}),
+            **({"OR": [{"team_id": None}, {"team_id": ""}, {"team_id": UI_TEAM_ID}]} if personal_only else {}),
         }
 
         try:

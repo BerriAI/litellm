@@ -86,13 +86,6 @@ from litellm.types.utils import (
 from litellm.types.videos.main import VideoObject
 
 
-@pytest.fixture(autouse=True)
-def _apply_user_budget_to_team_keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm.proxy import proxy_server
-
-    monkeypatch.setitem(proxy_server.general_settings, "apply_user_budget_to_team_keys", True)
-
-
 @pytest.mark.asyncio
 async def test_async_post_call_failure_hook():
     # Setup
@@ -1820,6 +1813,50 @@ async def test_charge_with_no_auth_on_its_row_moves_the_committed_counters_that_
     assert cached("spend:committed:org:test_org_id") == expected_org
     assert cached("spend:committed:team:test_team_id") is None
     assert cached("spend:committed:user:test_user_id") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("exclude", "user_committed"), [(None, pytest.approx(1.2)), (True, 1.0)])
+async def test_a_charge_without_auth_leaves_the_user_committed_counter_alone_only_for_excluded_team_spend(
+    monkeypatch: pytest.MonkeyPatch, exclude: bool | None, user_committed: float
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.proxy_server import increment_spend_counters
+
+    if exclude is not None:
+        monkeypatch.setitem(proxy_server.general_settings, "exclude_team_spend_from_user_spend", exclude)
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.db_spend_update_writer.update_database = AsyncMock()
+    spend_counter_store: Final = SpendCounterStore(connect(None).spend_counters())
+    spend_counter_store.set_local("spend:committed:user:test_user_id", 1.0)
+    spend_counter_store.set_local("spend:committed:team:test_team_id", 2.0)
+
+    with (
+        patch("litellm.proxy.hooks.proxy_track_cost_callback.committed_spend_tracked", return_value=True),
+        patch("litellm.proxy.proxy_server.spend_counter_store", spend_counter_store),
+        patch(
+            "litellm.proxy.spend_tracking.committed_spend.SpendCounterReseed.from_db",
+            AsyncMock(return_value=50.0),
+        ),
+    ):
+        await _update_database_and_spend_counters(
+            proxy_logging_obj=proxy_logging_obj,
+            increment_spend_counters=increment_spend_counters,
+            user_api_key="test_api_key",
+            user_id="test_user_id",
+            end_user_id=None,
+            team_id="test_team_id",
+            org_id=None,
+            kwargs={"litellm_params": {"metadata": {"user_api_key_hash": "test_api_key"}}},
+            completion_response=None,
+            start_time=datetime.now(),
+            end_time=datetime.now(),
+            response_cost=0.2,
+            budget_reservation=None,
+        )
+
+    assert spend_counter_store.get_local("spend:committed:team:test_team_id") == pytest.approx(2.2)
+    assert spend_counter_store.get_local("spend:committed:user:test_user_id") == user_committed
 
 
 @pytest.mark.asyncio
@@ -3696,10 +3733,7 @@ async def test_a_billed_failure_raises_the_live_spend_counters_while_error_logs_
 ):
     from litellm.proxy.proxy_server import increment_spend_counters
 
-    monkeypatch.setattr(
-        "litellm.proxy.proxy_server.general_settings",
-        {"disable_error_logs": True, "apply_user_budget_to_team_keys": True},
-    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"disable_error_logs": True})
     for key, spend in _LIVE_COUNTERS.items():
         live_spend_counters.set_local(key, spend)
 

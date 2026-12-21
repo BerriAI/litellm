@@ -1109,8 +1109,8 @@ from litellm.proxy.spend_tracking.spend_capture_rate import (
 from litellm.proxy.spend_tracking.spend_counter_batch import (
     PendingSpendIncrement,
     active_spend_counter_batch,
+    excludes_team_spend_from_user,
     forget_spend_counter,
-    is_team_key_exempt_from_user_budget,
     post_call_counter_keys,
     read_batched_spend_counter,
     record_spend_counter_value,
@@ -3883,11 +3883,7 @@ async def accounting_window_keys(
         for entity_type, entity_id, cache_key in (
             (Litellm_EntityType.KEY, token, AuthObject.virtual_key(token) if token is not None else None),
             (Litellm_EntityType.TEAM, team_id, AuthObject.team(team_id) if team_id is not None else None),
-            (
-                Litellm_EntityType.USER,
-                None if is_team_key_exempt_from_user_budget(team_id) else user_id,
-                AuthObject.user(user_id) if user_id is not None else None,
-            ),
+            (Litellm_EntityType.USER, user_id, AuthObject.user(user_id) if user_id is not None else None),
         )
         if entity_id is not None and cache_key is not None
     )
@@ -4341,7 +4337,7 @@ async def update_cache(
     if response_cost is None:
         return
 
-    if user_id is not None and not is_team_key_exempt_from_user_budget(team_id):
+    if user_id is not None and not excludes_team_spend_from_user(team_id):
         _add_spend(AuthObject.user(user_id), LiteLLM_UserTable, response_cost)
     if end_user_id is not None:
         _add_spend(AuthObject.end_user(end_user_id), LiteLLM_EndUserTable, response_cost)
@@ -8569,6 +8565,7 @@ class ProxyConfig:
             "disable_error_logs",
             "disable_auto_add_proxy_admin_to_teams",
             "apply_user_budget_to_team_keys",
+            "exclude_team_spend_from_user_spend",
         ):
             if key not in db_values or self.settings.owned_by_config(key):
                 continue
@@ -21459,6 +21456,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "cancel_on_disconnect": "Boolean",
         "disable_auto_add_proxy_admin_to_teams": "Boolean",
         "apply_user_budget_to_team_keys": "Boolean",
+        "exclude_team_spend_from_user_spend": "Boolean",
         "agent_access_default_deny": "Boolean",
         "user_api_key_cache_max_size": "Integer",
         "transcribe_media_buckets": "List",

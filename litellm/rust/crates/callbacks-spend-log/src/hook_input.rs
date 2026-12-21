@@ -74,8 +74,6 @@ pub struct Settings {
     pub proxy_budget_name: Option<String>,
     /// `litellm.apply_search_free_tier`.
     pub apply_search_free_tier: bool,
-    /// `general_settings.apply_user_budget_to_team_keys`.
-    pub apply_user_budget_to_team_keys: bool,
     /// `BACKGROUND_INTERACTION_COST_POLLING_ENABLED`.
     pub background_interaction_cost_polling: bool,
     /// `general_settings.spend_logs_metadata_fields`, read on each request like the Python
@@ -114,6 +112,7 @@ pub struct Identity {
     pub token: Option<String>,
     pub user_id: Option<String>,
     pub team_id: Option<String>,
+    pub exclude_user_spend: bool,
     pub org_id: Option<String>,
     pub project_id: Option<String>,
     pub end_user_id: Option<String>,

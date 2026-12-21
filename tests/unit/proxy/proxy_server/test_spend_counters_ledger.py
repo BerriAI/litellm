@@ -36,7 +36,6 @@ globals().update(ledger_scenarios(scenarios, lambda name: name not in _FAKE_ONLY
 @pytest.fixture(autouse=True)
 def ledger_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     force_ledger_windows(monkeypatch)
-    monkeypatch.setitem(ps.general_settings, "apply_user_budget_to_team_keys", True)
 
 
 # The scenarios below are the original ones whose store was FakeSpendCounters, redefined under the same name on the
@@ -390,12 +389,13 @@ async def test_a_budgeted_team_whose_id_names_a_window_keeps_its_charge_and_gets
 @pytest.mark.parametrize(
     ("team_id", "toggle", "expect_user_spend"),
     [
-        ("team-1", None, False),
-        ("team-1", True, True),
-        (None, None, True),
+        ("team-1", True, False),
+        ("team-1", None, True),
+        ("litellm-dashboard", True, True),
+        (None, True, True),
     ],
 )
-async def test_increment_spend_counters_gates_user_lifetime_and_window_counters(
+async def test_increment_spend_counters_leaves_the_user_counters_out_only_for_excluded_team_spend(
     monkeypatch: pytest.MonkeyPatch,
     native_budgets_on: None,
     team_id: str | None,
@@ -404,17 +404,11 @@ async def test_increment_spend_counters_gates_user_lifetime_and_window_counters(
 ) -> None:
     from datetime import datetime, timezone
 
-    from litellm.models.user import LiteLLM_UserTable
-    from litellm.redis.stores.auth_cache import AuthObject
-    from litellm.redis.stores.spend_counters import user_window_counter
-    from tests.unit.proxy.spend_counters_ledger_twin import force_ledger_windows
-
     _ = native_budgets_on
-    force_ledger_windows(monkeypatch)
     if toggle is None:
-        monkeypatch.delitem(ps.general_settings, "apply_user_budget_to_team_keys", raising=False)
+        monkeypatch.delitem(ps.general_settings, "exclude_team_spend_from_user_spend", raising=False)
     else:
-        monkeypatch.setitem(ps.general_settings, "apply_user_budget_to_team_keys", toggle)
+        monkeypatch.setitem(ps.general_settings, "exclude_team_spend_from_user_spend", toggle)
     window_reset: Final = datetime(2026, 12, 15, 0, 0, tzinfo=timezone.utc)
     user_win_key: Final = user_window_counter("user-1", "7d")
     store: Final = rust_memory_store(
@@ -457,6 +451,6 @@ async def test_increment_spend_counters_gates_user_lifetime_and_window_counters(
     assert store.get_local("spend:key:hashed") == pytest.approx(2.5)
     assert store.get_local("spend:user:user-1") == pytest.approx(2.5 if expect_user_spend else 0.0)
     assert store.get_local(user_win_key) == pytest.approx(2.5 if expect_user_spend else 0.0)
-    if team_id is not None:
+    if team_id == "team-1":
         assert store.get_local("spend:team:team-1") == pytest.approx(2.5)
         assert store.get_local("spend:team_member:user-1:team-1") == pytest.approx(2.5)

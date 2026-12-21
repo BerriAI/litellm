@@ -34242,6 +34242,11 @@ export interface components {
              */
             enforce_fallback_model_access?: boolean | null;
             /**
+             * Exclude Team Spend From User Spend
+             * @description If True, a request made with a team-scoped key is not added to the key owner's personal spend (LiteLLM_UserTable.spend, the user spend counter and the user's budget windows), so only requests made with the user's own keys count toward their personal max_budget. Team, team-member, key and organization spend, spend logs and daily user activity still record the request. Independent of apply_user_budget_to_team_keys. Defaults to False.
+             */
+            exclude_team_spend_from_user_spend?: boolean | null;
+            /**
              * Fail Closed Rate Limit Enforcement
              * @description reject requests with a 503 while the rate limit counters in Redis are unreachable, instead of enforcing tpm/rpm/max_parallel_requests limits per pod from memory (which admits up to N times the limit across N pods)
              */

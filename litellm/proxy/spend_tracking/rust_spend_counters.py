@@ -22,6 +22,7 @@ from litellm.caching.redis_batch import flush_post_call_redis_batches
 from litellm.constants import AUTH_OBJECTS_TARGET
 from litellm.proxy.auth.customer_spend import customer_spend_counter
 from litellm.proxy.db.spend_counter_reseed import SpendCounterReseed
+from litellm.proxy.spend_tracking.spend_counter_batch import excludes_team_spend_from_user
 from litellm.redis.stores._route import post_call_request
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import END_USER_COUNTER_PREFIX
@@ -254,7 +255,7 @@ async def charge_spend_counters(
     customer_hierarchy: object,
 ) -> None:
     """The ledger's whole post-call counter step for one charge, run by the Rust engine on the proxy's store."""
-    from litellm.proxy.proxy_server import general_settings_view, spend_counter_store
+    from litellm.proxy.proxy_server import spend_counter_store
     from litellm.proxy.spend_tracking.native_budgets import native_budgets, reservation_inputs
 
     budgets: Final = native_budgets()
@@ -271,7 +272,7 @@ async def charge_spend_counters(
         "tags": _names(tags),
         "model_access_groups": _names(model_access_groups),
         "response_cost": response_cost,
-        "apply_user_budget_to_team_keys": general_settings_view().get("apply_user_budget_to_team_keys") is True,
+        "exclude_user_spend": excludes_team_spend_from_user(team_id),
         "committed_tracked": () if committed_spend_scope is None else tuple(committed_spend_scope.tracked()),
         "customer_windows": tuple(
             {
