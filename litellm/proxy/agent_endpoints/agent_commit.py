@@ -234,7 +234,7 @@ async def _record_previous(tx: PrismaTransaction, agent_id: str, version: int) -
     row: Final = await tx.litellm_agentstable.find_unique(where={"agent_id": agent_id})
     if row is None:
         raise UnreadableRevision("The agent disappeared while its version was locked.")
-    actor: Final = row.updated_by if version else row.created_by
+    actor: Final = row.updated_by
     await agent_history.record(
         tx,
         agent_id=agent_id,
