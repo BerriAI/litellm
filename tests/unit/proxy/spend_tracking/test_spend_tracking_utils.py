@@ -7249,19 +7249,24 @@ def test_get_logging_payload_redacts_stored_provider_prompts_when_redaction_is_o
 
     monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
     monkeypatch.setattr(litellm, "turn_off_message_logging", turn_off_globally)
+    error_information: Final = {
+        "error_class": "BadRequestError",
+        "error_message": "Provider returned error",
+        "provider_specific_fields": {
+            "metadata": {"raw": {"detail": [{"type": "literal_error", "input": [{"content": "private user prompt"}]}]}},
+        },
+    }
     kwargs: Final = {
         "call_type": "acompletion",
         "litellm_params": {
-            "metadata": {
-                "headers": headers,
-                "error_information": {
-                    "error_class": "BadRequestError",
-                    "error_message": "Provider returned error",
-                    "provider_specific_fields": {
-                        "metadata": {"raw": {"detail": [{"type": "literal_error", "input": [{"content": "private user prompt"}]}]}},
-                    },
-                },
-            }
+            "metadata": {"headers": headers, "error_information": error_information},
+            "proxy_server_request": {
+                "body": {
+                    "model": "gpt-4o",
+                    "messages": [{"role": "user", "content": "private user prompt"}],
+                    "metadata": {"error_information": error_information},
+                }
+            },
         },
     }
 
@@ -7272,5 +7277,7 @@ def test_get_logging_payload_redacts_stored_provider_prompts_when_redaction_is_o
         end_time=datetime.datetime.now(timezone.utc),
     )
 
-    stored: Final = json.loads(payload["metadata"])["error_information"]["provider_specific_fields"]
-    assert stored == {"metadata": {"raw": {"detail": [{"type": "literal_error", "input": expected_input}]}}}
+    expected: Final = {"metadata": {"raw": {"detail": [{"type": "literal_error", "input": expected_input}]}}}
+    stored_row: Final = json.loads(payload["metadata"])["error_information"]["provider_specific_fields"]
+    stored_request: Final = json.loads(payload["proxy_server_request"])["metadata"]["error_information"]
+    assert (stored_row, stored_request["provider_specific_fields"]) == (expected, expected)

@@ -1573,6 +1573,33 @@ def _stored_error_information_with_requested_redaction(
     )
 
 
+def _request_body_with_requested_provider_redaction(
+    request_body: Mapping[str, object], kwargs: object
+) -> Mapping[str, object]:
+    body_metadata: Final = request_body.get("metadata")
+    if not isinstance(body_metadata, Mapping):
+        return request_body
+    error_information: Final = _OBJECT_MAPPING.validate_python(body_metadata).get("error_information")
+    if not isinstance(error_information, Mapping):
+        return request_body
+    return MappingProxyType(
+        {
+            **request_body,
+            "metadata": MappingProxyType(
+                {
+                    **_OBJECT_MAPPING.validate_python(body_metadata),
+                    "error_information": _stored_error_information_with_requested_redaction(
+                        cast(  # cast-ok: the stored body keeps the error_information the failure hook wrote
+                            StandardLoggingPayloadErrorInformation, error_information
+                        ),
+                        kwargs,
+                    ),
+                }
+            ),
+        }
+    )
+
+
 def _convert_to_json_serializable_dict(obj: object, visited: set[int] | None = None, max_depth: int = 20) -> object:
     """
     Convert object to JSON-serializable dict, handling Pydantic models safely.
@@ -1926,7 +1953,14 @@ def _get_proxy_server_request_for_spend_logs_payload(
                     _request_body = _convert_mapping_to_json_serializable(without_classifier_audit(_request_body))
                     perform_redaction(model_call_details=_request_body, result=None)
 
-            _request_body = _sanitize_request_body_for_spend_logs_payload(_request_body)
+            _request_body = _sanitize_request_body_for_spend_logs_payload(
+                _request_body
+                if kwargs is None
+                else _request_body_with_requested_provider_redaction(
+                    _request_body,  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request body
+                    kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs, validated inside
+                )
+            )
             stored_request_body: Final = _OBJECT_MAPPING.validate_python(_request_body)
             _request_body_json_str: Final = safe_dumps(
                 _stored_request_without_requester_ip_address(stored_request_body)
