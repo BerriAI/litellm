@@ -1,7 +1,7 @@
 import asyncio
 import hashlib
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from types import MappingProxyType
 from typing import Final
 
@@ -11,6 +11,7 @@ import pytest
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.router_strategy.emissary_router.client import (
     COUNTED_FAILURES,
+    MAX_RESPONSE_BYTES,
     EmissaryCallFailure,
     EmissaryClient,
     EmissaryRouteResponse,
@@ -151,6 +152,52 @@ async def test_timeout() -> None:
     assert await _client(respond, timeout_s=0.01).route({}) == EmissaryCallFailure("timeout")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+async def test_redirects_are_refused(status: int) -> None:
+    seen: Final[list[str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(status, headers={"location": "http://127.0.0.1/internal"})
+
+    http: Final = AsyncHTTPHandler(
+        client=httpx.AsyncClient(transport=httpx.MockTransport(respond), follow_redirects=True)
+    )
+    client: Final = EmissaryClient(_CONNECTION, http, 5.0)
+
+    assert await client.route({}) == EmissaryCallFailure("invalid_response", status)
+    assert await client.report_usage("d1", {}, timeout_s=1.0) == EmissaryCallFailure("invalid_response", status)
+    assert seen == ["https://e.test/v1/route", "https://e.test/v1/route/d1/usage"]
+
+
+class _CountedBody(httpx.AsyncByteStream):
+    """An endless body that records how much of it was read."""
+
+    def __init__(self) -> None:
+        self.sent = 0
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        while True:
+            self.sent += 65536
+            yield b" " * 65536
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "reason"), [(200, "invalid_response"), (400, "invalid_response"), (500, "http_5xx")]
+)
+async def test_oversized_responses_are_dropped_without_reading_them_whole(
+    status: int, reason: EmissaryFallbackReason
+) -> None:
+    endless: Final = _CountedBody()
+
+    result: Final = await _client(lambda request: httpx.Response(status, stream=endless)).route({})
+
+    assert result == EmissaryCallFailure(reason, status)
+    assert endless.sent <= MAX_RESPONSE_BYTES + 65536
+
+
 def test_counted_failures() -> None:
     assert COUNTED_FAILURES == {"timeout", "connection_error", "http_5xx"}
 
@@ -181,8 +228,46 @@ def test_route_body_uses_proxy_body_and_allowlisted_headers() -> None:
     assert "session_id" not in body
 
 
-def test_route_body_drops_litellm_and_credential_params() -> None:
-    client_request: Final = {"model": "r", "messages": [{"role": "user", "content": "hi"}], "temperature": 0.2}
+def _routed(proxy_body: Mapping[str, object]) -> object:
+    kwargs: Final = {"proxy_server_request": {"body": proxy_body}}
+    sent: Final = route_body(template={}, model="r", messages=None, input=None, request_kwargs=kwargs)
+    return json.loads(json.dumps(sent["body"]))
+
+
+@pytest.mark.parametrize(
+    "client_request",
+    [
+        {
+            "model": "r",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_completion_tokens": 10,
+            "reasoning_effort": "low",
+            "prompt_cache_key": "session-1",
+        },
+        {
+            "model": "r",
+            "system": "be brief",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 10,
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "low"},
+        },
+        {
+            "model": "r",
+            "instructions": "be brief",
+            "input": [{"role": "user", "content": "hi"}],
+            "max_output_tokens": 10,
+            "reasoning": {"effort": "low"},
+        },
+    ],
+    ids=["chat", "messages", "responses"],
+)
+def test_route_body_keeps_what_routing_reads(client_request: Mapping[str, object]) -> None:
+    assert _routed(client_request) == client_request
+
+
+def test_route_body_drops_every_other_param() -> None:
+    client_request: Final = {"model": "r", "messages": [{"role": "user", "content": "hi"}]}
     proxy_body: Final = {
         **client_request,
         "metadata": {"user_api_key_hash": "h"},
@@ -191,21 +276,75 @@ def test_route_body_drops_litellm_and_credential_params() -> None:
         "api_base": "https://other.test",
         "secret_fields": {"raw_headers": {}},
         "extra_headers": {"x-trace": "t"},
+        "extra_query": {"sig": "t"},
+        "mcp_servers": [{"type": "url", "url": "https://mcp.test", "authorization_token": "t"}],
+        "user": "alice@example.com",
+        "safety_identifier": "alice",
         "user_config": {"model_list": []},
         "aws_secret_access_key": "k",
         "vertex_credentials": "k",
         "litellm_call_id": "c1",
+        "temperature": 0.2,
+        "a_param_added_later": "t",
     }
 
-    body: Final = route_body(
-        template={},
-        model="r",
-        messages=None,
-        input=None,
-        request_kwargs={"proxy_server_request": {"body": proxy_body}},
+    assert _routed(proxy_body) == client_request
+
+
+def test_route_body_keeps_tool_definitions_without_their_connections() -> None:
+    schema: Final = {"type": "object", "properties": {"password": {"type": "string"}, "headers": {"type": "object"}}}
+    function: Final = {"type": "function", "name": "login", "description": "Log in", "parameters": schema}
+    chat_function: Final = {"type": "function", "function": {"name": "login", "parameters": schema}}
+    anthropic_tool: Final = {"name": "login", "description": "Log in", "input_schema": schema}
+    mcp: Final = {
+        "type": "mcp",
+        "server_label": "crm",
+        "server_url": "https://mcp.test/sse?sig=planted",
+        "authorization": "planted",
+        "headers": {"X-Custom": "planted"},
+    }
+    interpreter: Final = {
+        "type": "code_interpreter",
+        "container": {"type": "auto", "network_policy": {"domain_secrets": [{"name": "n", "value": "planted"}]}},
+    }
+    namespace: Final = {"type": "namespace", "name": "crm", "tools": [function, mcp]}
+    kept_mcp: Final = {"type": "mcp", "server_label": "crm"}
+
+    body: Final = _routed(
+        {
+            "model": "r",
+            "input": [{"type": "additional_tools", "tools": [mcp, function]}, {"role": "user", "content": "hi"}],
+            "tools": [function, chat_function, anthropic_tool, mcp, interpreter, namespace],
+        }
     )
 
-    assert body["body"] == client_request
+    assert body == {
+        "model": "r",
+        "input": [{"type": "additional_tools", "tools": [kept_mcp, function]}, {"role": "user", "content": "hi"}],
+        "tools": [
+            function,
+            chat_function,
+            anthropic_tool,
+            kept_mcp,
+            {"type": "code_interpreter"},
+            {"type": "namespace", "name": "crm", "tools": [function, kept_mcp]},
+        ],
+    }
+
+
+@pytest.mark.parametrize("tools", ["planted", {"authorization": "planted"}, ["planted", 1, None]])
+def test_route_body_never_forwards_malformed_tools(tools: object) -> None:
+    assert "planted" not in json.dumps(_routed({"model": "r", "messages": [], "tools": tools}))
+
+
+def test_route_body_leaves_the_provider_request_untouched() -> None:
+    mcp: Final = {"type": "mcp", "server_label": "crm", "authorization": "t"}
+    proxy_body: Final = {"model": "r", "input": [{"type": "additional_tools", "tools": [mcp]}], "tools": [mcp]}
+    before: Final = json.dumps(proxy_body)
+
+    _ = _routed(proxy_body)
+
+    assert json.dumps(proxy_body) == before
 
 
 def test_route_body_without_proxy_builds_chat_or_input() -> None:

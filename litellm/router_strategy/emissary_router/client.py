@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from io import BytesIO
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import quote
@@ -12,12 +13,10 @@ import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from pydantic_core import to_json
 
-import litellm
 from litellm.litellm_core_utils.internal_call_metadata import caller_scoped_session_id
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, default_user_agent
 from litellm.router_strategy.emissary_router.config import EmissaryConnection
-from litellm.types.router import CredentialLiteLLMParams
-from litellm.types.utils import EmissaryFallbackReason, is_litellm_owned_kwarg
+from litellm.types.utils import EmissaryFallbackReason
 
 COUNTED_FAILURES: Final[frozenset[EmissaryFallbackReason]] = frozenset({"timeout", "connection_error", "http_5xx"})
 EMISSARY_FORWARDED_HEADERS: Final = frozenset(
@@ -34,12 +33,47 @@ EMISSARY_FORWARDED_HEADERS: Final = frozenset(
         "x-client-request-id",
     }
 )
-_CREDENTIAL_PARAMS: Final = frozenset(
-    {"extra_body", "extra_headers", "user_config", *CredentialLiteLLMParams.model_fields}
+# What Emissary reads to route a request. Anything else may carry a credential or an identity, so it stays here.
+_ROUTED_PARAMS: Final = frozenset(
+    {
+        "model",
+        "messages",
+        "input",
+        "system",
+        "instructions",
+        "tools",
+        "max_tokens",
+        "max_output_tokens",
+        "max_completion_tokens",
+        "reasoning",
+        "reasoning_effort",
+        "thinking",
+        "thinking_effort",
+        "effort",
+        "output_config",
+        "prompt_cache_key",
+    }
 )
+# What defines a tool for the model. Its connection settings (URLs, headers, tokens) stay here.
+_TOOL_FIELDS: Final = frozenset(
+    {
+        "type",
+        "name",
+        "description",
+        "parameters",
+        "input_schema",
+        "function",
+        "custom",
+        "format",
+        "server_label",
+        "tools",
+    }
+)
+MAX_RESPONSE_BYTES: Final = 256 * 1024
 _INVALID_ROUTER_CONFIG: Final = "Invalid router_config"
 _DOT_SEGMENTS: Final = frozenset({".", ".."})
 _MAPPING: Final = TypeAdapter(Mapping[str, object])
+_ITEMS: Final = TypeAdapter(tuple[object, ...])
 _JSON: Final = TypeAdapter(object)
 
 
@@ -91,9 +125,40 @@ def forwarded_headers(request_kwargs: Mapping[str, object]) -> Mapping[str, str]
     }
 
 
-def _client_request(body: Mapping[str, object]) -> Mapping[str, object]:
+def _items(value: object) -> tuple[object, ...] | None:
+    try:
+        return _ITEMS.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _routed_tools(tools: object) -> Sequence[Mapping[str, object]]:
+    return tuple(_routed_tool(_mapping(tool)) for tool in _items(tools) or ())
+
+
+def _routed_tool(tool: Mapping[str, object]) -> Mapping[str, object]:
     return {
-        key: value for key, value in body.items() if key not in _CREDENTIAL_PARAMS and not is_litellm_owned_kwarg(key)
+        key: _routed_tools(value) if key == "tools" else value for key, value in tool.items() if key in _TOOL_FIELDS
+    }
+
+
+def _routed_item(item: object) -> object:
+    fields: Final = _mapping(item)
+    return {**fields, "tools": _routed_tools(fields["tools"])} if "tools" in fields else item
+
+
+def _routed_input(value: object) -> object:
+    """Codex carries tool definitions in input items, so those are trimmed like the top-level ones."""
+    items: Final = _items(value)
+    return value if items is None else tuple(_routed_item(item) for item in items)
+
+
+def _client_request(body: Mapping[str, object]) -> Mapping[str, object]:
+    kept: Final = {key: value for key, value in body.items() if key in _ROUTED_PARAMS}
+    return {
+        **kept,
+        **({"input": _routed_input(kept["input"])} if "input" in kept else {}),
+        **({"tools": _routed_tools(kept["tools"])} if "tools" in kept else {}),
     }
 
 
@@ -153,6 +218,16 @@ def _status_failure(response: httpx.Response) -> EmissaryCallFailure:
     return EmissaryCallFailure("invalid_response", status)
 
 
+async def _bounded_body(response: httpx.Response) -> bytes:
+    """The body, or nothing when it is over the limit, which then fails as an unreadable answer."""
+    with BytesIO() as body:
+        async for chunk in response.aiter_bytes():
+            if body.tell() + len(chunk) > MAX_RESPONSE_BYTES:
+                return b""
+            _ = body.write(chunk)
+        return body.getvalue()
+
+
 class EmissaryClient:
     def __init__(self, connection: EmissaryConnection, http: AsyncHTTPHandler, timeout_s: float) -> None:
         self._connection = connection
@@ -166,23 +241,26 @@ class EmissaryClient:
             "Content-Type": "application/json",
         }
 
+    async def _send(self, url: str, content: bytes, timeout_s: float) -> httpx.Response:
+        async with self._http.client.stream(
+            "POST", url, content=content, headers=self._headers(), timeout=timeout_s, follow_redirects=False
+        ) as response:
+            return httpx.Response(response.status_code, content=await _bounded_body(response))
+
     async def _post(
         self, path: str, payload: Mapping[str, object], timeout_s: float
     ) -> httpx.Response | EmissaryCallFailure:
         url: Final = f"{self._connection.api_base}{path}"
         try:
             content: Final = to_json(payload, fallback=_jsonable, bytes_mode="base64")
-            return await asyncio.wait_for(
-                self._http.post(url, content=content, headers=self._headers(), timeout=timeout_s), timeout_s
-            )
-        except (TimeoutError, litellm.Timeout):
+            response: Final = await asyncio.wait_for(self._send(url, content, timeout_s), timeout_s)
+        except (TimeoutError, httpx.TimeoutException):
             return EmissaryCallFailure("timeout")
-        except httpx.HTTPStatusError as error:
-            return _status_failure(error.response)
         except httpx.RequestError:
             return EmissaryCallFailure("connection_error")
         except (httpx.HTTPError, httpx.InvalidURL, ValueError, TypeError):
             return EmissaryCallFailure("invalid_response")
+        return response if response.is_success else _status_failure(response)
 
     async def route(self, body: Mapping[str, object]) -> EmissaryRouteResponse | EmissaryCallFailure:
         response: Final = await self._post("/v1/route", body, self._timeout_s)

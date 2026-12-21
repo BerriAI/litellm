@@ -265,6 +265,47 @@ async def test_invalid_router_config_logs_detail_at_error(caplog: pytest.LogCapt
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("message_logging_off", [False, True])
+@pytest.mark.parametrize(
+    ("result", "service_text", "kept"),
+    [
+        (EmissaryCallFailure("invalid_router_config", 400, "quoted-text"), "quoted-text", "status 400"),
+        (answer(SONNET), "no session found", "no_session"),
+        (answer(SONNET, ("x", "quoted-group", None)), "quoted-group", "dropped 1 candidates"),
+    ],
+    ids=["failure-detail", "warning-message", "unmapped-group"],
+)
+async def test_service_text_is_logged_only_with_message_logging_on(
+    result: Result, service_text: str, kept: str, message_logging_off: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    kwargs: Final = {
+        **request(),
+        "standard_callback_dynamic_params": {"turn_off_message_logging": message_logging_off},
+    }
+
+    with caplog.at_level("DEBUG", logger=verbose_router_logger.name):
+        await hook(emissary(FakeClient(result)), kwargs)
+    logged: Final = "\n".join(record.getMessage() for record in caplog.records)
+
+    assert kept in logged
+    assert (service_text in logged) is not message_logging_off
+
+
+@pytest.mark.asyncio
+async def test_repeated_groups_are_picked_once() -> None:
+    fake: Final = FakeClient(answer(SONNET, *([("sonnet", "claude-sonnet", "high")] * 500), HAIKU))
+    router: Final = emissary(fake)
+    kwargs: Final = request()
+
+    first: Final = await hook(router, kwargs)
+    second: Final = await hook(router, kwargs)
+
+    assert (first.model, second.model) == ("claude-sonnet", "claude-haiku")
+    assert first.litellm_params is None
+    assert [c["model_group"] for c in decision(first)["emissary_candidates"]] == ["claude-sonnet", "claude-haiku"]
+
+
+@pytest.mark.asyncio
 async def test_unexpected_routing_error_fails_open(caplog: pytest.LogCaptureFixture) -> None:
     fake: Final = BrokenClient()
     router: Final = emissary(fake)

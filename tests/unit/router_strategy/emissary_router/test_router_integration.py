@@ -336,7 +336,7 @@ async def test_proxy_request_is_routed_without_litellm_internals(emissary_http: 
 
     assert response.choices[0].message.content == "sonnet"  # pyright: ignore[reportAttributeAccessIssue]  # non-streaming response
     assert route.call_count == 1
-    assert json.loads(sent.content)["body"] == CLIENT_REQUEST
+    assert json.loads(sent.content)["body"] == {"model": ROUTER, "messages": MESSAGES}
     assert [leak for leak in (IDENTITY_MARKER, *CLIENT_HEADER_MARKERS.values()) if leak in wire] == []
 
 

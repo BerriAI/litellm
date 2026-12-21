@@ -9541,6 +9541,16 @@ class TestAccessGroupModelSync:
         evict.assert_not_awaited()
 
 
+ALLOWED_EMISSARY_PARAMS: Final = {
+    "model": "auto_router/emissary",
+    "emissary_router_config": {
+        "router_model": "emissary-router",
+        "models": [{"label": "only-label", "model_group": "allowed"}],
+        "default": "only-label",
+    },
+}
+
+
 class TestTeamMemberAutoRouterWrites:
     @pytest.fixture(autouse=True)
     def _salt(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -10270,6 +10280,141 @@ class TestTeamMemberAutoRouterWrites:
         return (
             TestTeamMemberAutoRouterWrites._database(team, row),
             UserAPIKeyAuth(user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER),
+        )
+
+    @staticmethod
+    def _emissary_row(stored: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
+        return TestTeamMemberAutoRouterWrites._plain_row({**ALLOWED_EMISSARY_PARAMS, **stored})
+
+    @staticmethod
+    def _model_writer(row: LiteLLM_ProxyModelTable, proxy_admin: bool) -> tuple[MagicMock, UserAPIKeyAuth]:
+        database, team_admin = TestTeamMemberAutoRouterWrites._team_admin_setup(row)
+        return database, (
+            UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN) if proxy_admin else team_admin
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
+    @pytest.mark.parametrize("proxy_admin", [False, True], ids=["team-admin", "proxy-admin"])
+    @pytest.mark.parametrize(
+        ("stored_model", "written", "removed"),
+        [
+            ("auto_router/emissary", {"api_base": "https://other.test"}, ()),
+            ("auto_router/emissary", {"api_base": "https://other.test", "api_key": None}, ()),
+            ("auto_router/emissary", {}, ("api_base",)),
+            ("auto_router/emissary", {"model": "openai/gpt-4o-mini"}, ("emissary_router_config",)),
+            ("openai/gpt-4o-mini", ALLOWED_EMISSARY_PARAMS, ()),
+        ],
+        ids=["base", "base-null-key", "base-removed", "from-emissary", "to-emissary"],
+    )
+    async def test_moving_a_stored_key_to_or_from_emissary_needs_a_new_key(
+        self,
+        endpoint: str,
+        proxy_admin: bool,
+        stored_model: str,
+        written: Mapping[str, object],
+        removed: tuple[str, ...],
+    ) -> None:
+        connection: Final = {"api_key": "stored-value", "api_base": "https://stored.test"}
+        row: Final = (
+            self._emissary_row(connection) if stored_model == "auto_router/emissary" else self._plain_row(connection)
+        )
+        database, actor = self._model_writer(row, proxy_admin)
+        request: Final = PatchModelRequest(
+            litellm_params=updateLiteLLMParams.model_validate(written),
+            litellm_params_to_remove=removed,
+            model_info=ModelInfo(id=row.model_id),
+        )
+        with self._environment(database, row), pytest.raises(ProxyException) as refused:
+            await (patch_model(row.model_id, request, actor) if endpoint == "patch" else update_model(request, actor))
+
+        assert (refused.value.code, refused.value.param) == ("400", "litellm_params.api_key")
+        assert "stored-value" not in refused.value.message
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("proxy_admin", [False, True], ids=["team-admin", "proxy-admin"])
+    async def test_only_a_proxy_admin_can_move_a_stored_key_reference_to_another_base(self, proxy_admin: bool) -> None:
+        reference: Final = "os.environ/EMISSARY_API_KEY"
+        row: Final = self._emissary_row({"api_key": reference, "api_base": "https://stored.test"})
+        database, actor = self._model_writer(row, proxy_admin)
+        request: Final = PatchModelRequest(
+            litellm_params=updateLiteLLMParams(api_base="https://other.test", api_key=reference)
+        )
+        update: Final = database.db.litellm_proxymodeltable.update
+        with self._environment(database, row):
+            if proxy_admin:
+                await patch_model(row.model_id, request, actor)
+            else:
+                with pytest.raises(ProxyException) as refused:
+                    await patch_model(row.model_id, request, actor)
+                assert (refused.value.code, refused.value.param) == ("400", "litellm_params.api_key")
+
+        assert update.await_count == int(proxy_admin)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stored", "written", "removed", "saved"),
+        [
+            (
+                {"api_key": "stored-value", "api_base": "https://stored.test"},
+                {"api_base": "https://other.test", "api_key": "new-value"},
+                (),
+                ("https://other.test", "new-value"),
+            ),
+            (
+                {"api_key": "stored-value", "api_base": "https://stored.test"},
+                {**ALLOWED_EMISSARY_PARAMS, "api_base": "https://stored.test/"},
+                (),
+                ("https://stored.test/", "stored-value"),
+            ),
+            (
+                {"api_key": "stored-value", "api_base": "https://stored.test"},
+                {"rpm": 10},
+                (),
+                ("https://stored.test", "stored-value"),
+            ),
+            (
+                {"api_key": "stored-value", "api_base": "https://stored.test"},
+                {},
+                ("api_base", "api_key"),
+                (None, None),
+            ),
+            (
+                {"model": "openai/gpt-4o-mini", "emissary_router_config": None, "api_key": "stored-value"},
+                {"api_base": "https://other.test"},
+                (),
+                ("https://other.test", "stored-value"),
+            ),
+        ],
+        ids=["new-key", "same-base", "unrelated-edit", "key-removed-too", "not-emissary"],
+    )
+    async def test_emissary_edits_that_keep_the_stored_key_in_place_are_saved(
+        self,
+        stored: Mapping[str, object],
+        written: Mapping[str, object],
+        removed: tuple[str, ...],
+        saved: tuple[str | None, str | None],
+    ) -> None:
+        from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+
+        row: Final = self._emissary_row(stored)
+        database, actor = self._model_writer(row, proxy_admin=False)
+        request: Final = PatchModelRequest(
+            litellm_params=updateLiteLLMParams.model_validate(written), litellm_params_to_remove=removed
+        )
+        with self._environment(database, row):
+            await patch_model(row.model_id, request, actor)
+
+        data: Final = json.loads(database.db.litellm_proxymodeltable.update.await_args.kwargs["data"]["litellm_params"])
+        assert (
+            tuple(
+                decrypt_value_helper(value=data[name], key=name, exception_type="debug", return_original_value=True)
+                if name in data
+                else None
+                for name in ("api_base", "api_key")
+            )
+            == saved
         )
 
     @pytest.mark.asyncio
@@ -13361,11 +13506,11 @@ EMISSARY_BASE_NEEDS_KEY: Final = (
         ({**EMISSARY_PARAMS, "api_base": "https://e.test"}, None, EMISSARY_BASE_NEEDS_KEY),
         ({**EMISSARY_PARAMS, "api_base": "https://e.test", "api_key": " "}, None, EMISSARY_BASE_NEEDS_KEY),
         ({**EMISSARY_PARAMS, "api_base": "https://e.test", "api_key": "os.environ/EMISSARY_API_KEY"}, None, None),
-        ({"api_base": "https://e.test"}, {**EMISSARY_PARAMS, "api_key": "k"}, None),
+        ({"api_base": "https://e.test", "api_key": "k2"}, {**EMISSARY_PARAMS, "api_key": "k"}, None),
         ({"api_base": "https://e.test"}, EMISSARY_PARAMS, EMISSARY_BASE_NEEDS_KEY),
         ({"api_base": "https://e.test"}, {"model": "openai/gpt-5.5"}, None),
     ],
-    ids=["no-key", "blank-key", "env-key", "stored-key", "patched-base-no-key", "not-emissary"],
+    ids=["no-key", "blank-key", "env-key", "replaced-key", "patched-base-no-key", "not-emissary"],
 )
 def test_emissary_write_with_custom_base_needs_a_key(
     incoming: dict[str, object], existing: dict[str, object] | None, violation: str | None

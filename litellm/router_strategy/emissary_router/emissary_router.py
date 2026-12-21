@@ -8,6 +8,9 @@ from typing import Final, Protocol
 
 from litellm._logging import verbose_router_logger
 from litellm.caching.redis_cache import RedisTimeoutLogThrottle
+from litellm.litellm_core_utils.redact_messages import (
+    should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
+)
 from litellm.router_strategy.emissary_router.breaker import ConsecutiveFailureBreaker
 from litellm.router_strategy.emissary_router.client import (
     COUNTED_FAILURES,
@@ -58,6 +61,15 @@ def _outcome(state: EmissaryRouteState) -> StandardLoggingRoutingDecision:
     return {**decided, **reason, **fallback, **status}
 
 
+def _message_logging_off(request_kwargs: Mapping[str, object]) -> bool:
+    return should_redact_message_logging(
+        {
+            "litellm_params": request_kwargs,
+            "standard_callback_dynamic_params": request_kwargs.get("standard_callback_dynamic_params"),
+        }
+    )
+
+
 class EmissaryRouter:
     def __init__(
         self,
@@ -105,7 +117,7 @@ class EmissaryRouter:
             calls=0,
         )
 
-    def _failed(self, trace_id: str | None, failure: EmissaryCallFailure) -> EmissaryRouteState:
+    def _failed(self, trace_id: str | None, failure: EmissaryCallFailure, redact: bool) -> EmissaryRouteState:
         if self._breaker is not None and failure.reason in COUNTED_FAILURES:
             self._breaker.record_failure()
         elif self._breaker is not None:
@@ -117,11 +129,11 @@ class EmissaryRouter:
                 self.model_name,
                 failure.reason,
                 failure.status,
-                failure.detail,
+                "details hidden because message logging is off" if redact else failure.detail,
             )
         return self._fallback(trace_id, failure.reason, error_status=failure.status)
 
-    def _decided(self, trace_id: str | None, response: EmissaryRouteResponse) -> EmissaryRouteState:
+    def _decided(self, trace_id: str | None, response: EmissaryRouteResponse, redact: bool) -> EmissaryRouteState:
         if self._breaker is not None:
             self._breaker.record_success()
         if response.warnings:
@@ -129,18 +141,24 @@ class EmissaryRouter:
                 logging.WARNING,
                 "emissary router %s: Emissary warnings: %s",
                 self.model_name,
-                "; ".join(f"{warning.code}: {warning.message}" for warning in response.warnings),
+                "; ".join(
+                    warning.code if redact else f"{warning.code}: {warning.message}" for warning in response.warnings
+                ),
             )
         labels: Final = self.config.label_by_group
         dropped: Final = tuple(c.model_id for c in response.candidates if c.model_id not in labels)
         if dropped:
             verbose_router_logger.warning(
-                "emissary router %s: dropped candidates for unmapped model groups %s", self.model_name, dropped
+                "emissary router %s: dropped %d candidates for unmapped model groups%s",
+                self.model_name,
+                len(dropped),
+                "" if redact else f" {dropped}",
             )
+        first_by_group: Final = {c.model_id: c for c in reversed(response.candidates)}
         picks: Final = tuple(
             EmissaryPick(label=labels[c.model_id], model_group=c.model_id, confidence=c.confidence, effort=c.effort)
             for c in response.candidates
-            if c.model_id in labels
+            if c.model_id in labels and first_by_group[c.model_id] is c
         )
         if not picks:
             return self._fallback(trace_id, "no_mapped_candidate", decided=response)
@@ -184,9 +202,9 @@ class EmissaryRouter:
             return self._fallback(trace_id, "invalid_response")
         match outcome:
             case EmissaryCallFailure() as failure:
-                return self._failed(trace_id, failure)
+                return self._failed(trace_id, failure, _message_logging_off(request_kwargs))
             case EmissaryRouteResponse() as response:
-                return self._decided(trace_id, response)
+                return self._decided(trace_id, response, _message_logging_off(request_kwargs))
 
     async def _new_state(
         self,
