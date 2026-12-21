@@ -768,7 +768,7 @@ async def delete_access_group(
 
             await tx.litellm_accessgrouptable.delete(where={"access_group_id": access_group_id})
 
-        global_agent_registry.detach_access_group(detached_agent_ids, access_group_id)
+        await global_agent_registry.detach_access_group(detached_agent_ids, access_group_id)
         await _evict_cached_assignments(
             affected_team_ids, team_aliases, affected_key_tokens, (AuthObject.access_group(access_group_id).key,)
         )

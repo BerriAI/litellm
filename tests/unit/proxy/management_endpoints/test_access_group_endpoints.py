@@ -784,6 +784,44 @@ def test_delete_access_group_detaches_group_from_agents(client_and_mocks, rename
         global_agent_registry.deregister_agent("detach-renamed")
 
 
+@pytest.mark.asyncio
+async def test_deletion_detaches_the_group_even_if_an_older_agent_read_finishes_later(
+    client_and_mocks: _ClientAndMocks, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.agent_endpoints import agent_registry
+    from litellm.proxy.management_endpoints.access_group_endpoints import delete_access_group
+
+    monkeypatch.setattr(agent_registry, "AGENT_RECONCILE_LOCK", asyncio.Lock())
+    _, client, groups, _, _ = client_and_mocks
+    agent: Final = AgentResponse(
+        agent_id="pending", agent_name="pending", agent_card_params={}, access_group_ids=["removed", "kept"]
+    )
+    started: Final = asyncio.Event()
+    deleted: Final = asyncio.Event()
+
+    async def read(*, where: object, include: object) -> AgentResponse:
+        started.set()
+        await deleted.wait()
+        return agent
+
+    client.writer_db.litellm_agentstable.find_unique = read
+    client.db.litellm_agentstable.find_many.return_value = [agent]
+    groups.find_unique.return_value = _make_access_group_record(access_group_id="removed")
+    groups.delete.side_effect = lambda **_: deleted.set()
+    admin: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    pending: Final = asyncio.create_task(global_agent_registry.apply_committed_agent(client, agent.agent_id, agent))
+    try:
+        await started.wait()
+        await delete_access_group("removed", admin)
+        await pending
+        cached: Final = global_agent_registry.get_agent_by_id(agent.agent_id)
+        assert cached is not None and tuple(cached.access_group_ids or ()) == ("kept",)
+    finally:
+        deleted.set()
+        await pending
+        global_agent_registry.deregister_agent(agent.agent_name)
+
+
 def test_delete_access_group_without_attached_agents_leaves_agents_untouched(client_and_mocks):
     client, mock_prisma, mock_access_group_table, _mock_cache, _mock_proxy_logging = client_and_mocks
     mock_agents_table = mock_prisma.db.litellm_agentstable

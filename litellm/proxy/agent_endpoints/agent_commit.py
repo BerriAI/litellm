@@ -116,7 +116,8 @@ class Saved:
         await _attempt("identity eviction", evict_cached_bindings(user_api_key_cache, self.stale_bindings))
         if team_cache_keys:
             await _attempt("team eviction", evict_and_broadcast(team_cache_keys, user_api_key_cache))
-        committed: Final = self.row if isinstance(self.row, AgentResponse) else None
+        row: Final = _versioned(self).row
+        committed: Final = row if isinstance(row, AgentResponse) else None
         await _attempt("registry refresh", registry.apply_committed_agent(client, self.agent_id, committed))
 
 
@@ -234,7 +235,7 @@ async def _record_previous(tx: PrismaTransaction, agent_id: str, version: int) -
     row: Final = await tx.litellm_agentstable.find_unique(where={"agent_id": agent_id})
     if row is None:
         raise UnreadableRevision("The agent disappeared while its version was locked.")
-    actor: Final = row.updated_by if version else row.created_by
+    actor: Final = row.updated_by
     await agent_history.record(
         tx,
         agent_id=agent_id,
