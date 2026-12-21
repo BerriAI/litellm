@@ -108,6 +108,9 @@ class AmazonAnthropicClaudeMessagesConfig(
         ``_ensure_thinking_for_clear_thinking_context_management`` add thinking back,
         and ``_filter_context_management_for_bedrock_invoke`` strips it before sending."""
 
+    def should_strip_malformed_billing_metadata(self) -> bool:
+        return True
+
     def tools_for_upstream(self, tools: Sequence[object], model: str, drop_params: object) -> Sequence[object]:
         return tools
 

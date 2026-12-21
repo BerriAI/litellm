@@ -705,6 +705,31 @@ async def test_native_messages_reports_an_unavailable_saved_credential_to_failur
 
 
 @pytest.mark.usefixtures("saved_subscriptions")
+@pytest.mark.parametrize(
+    ("credential", "auth_type", "error"),
+    [
+        ("unavailable", {}, "credential is unavailable"),
+        ("unavailable", {"anthropic_auth_type": "claude_subscription"}, "credential is unavailable"),
+        ("primary", {"anthropic_auth_type": "api_key"}, "must match the named credential"),
+    ],
+)
+@pytest.mark.parametrize("mock", [{}, {"mock_response": "mocked"}])
+def test_sync_native_messages_refuses_an_unusable_saved_credential(
+    credential: str, auth_type: dict[str, str], error: str, mock: dict[str, str]
+) -> None:
+    with respx.mock as transport, pytest.raises(litellm.BadRequestError, match=error):
+        litellm.anthropic.messages.create(
+            model=f"anthropic/{MODEL}",
+            litellm_credential_name=credential,
+            max_tokens=16,
+            **auth_type,
+            **mock,
+            messages=[{"role": "user", "content": "ping"}],
+        )
+    assert not transport.calls
+
+
+@pytest.mark.usefixtures("saved_subscriptions")
 def test_router_pins_subscription_credential() -> None:
     router: Final = Router(
         model_list=[

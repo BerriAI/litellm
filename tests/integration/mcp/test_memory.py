@@ -360,6 +360,49 @@ async def test_agent_grant_revoked_during_embedding_blocks_the_write(
                 await database.aclose()
 
 
+@pytest.mark.asyncio
+async def test_search_ranks_the_fact_closest_in_meaning_first_without_shared_words(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url: Final = gateway.database_url or os.environ["DATABASE_URL"]
+    meanings: Final = {
+        "Deploys freeze on Fridays": (1.0, 0.0, 0.0),
+        "The cafeteria closes at three": (0.0, 1.0, 0.0),
+        "Invoices go out on the first": (0.0, 0.0, 1.0),
+        "lunch": (0.1, 0.9, 0.1),
+    }
+
+    async def encode(texts: Sequence[str]) -> tuple[tuple[float, ...], ...]:
+        return tuple(meanings[text] for text in texts)
+
+    with gateway.scenario() as scenario:
+        user: Final = scenario.user(user_role="internal_user")
+        async with connected_proxy_prisma(url) as client:
+            database: Final = await Database.open(client, url, None, writer_connections=2, reader_connections=0)
+            try:
+                monkeypatch.setattr(proxy_server, "prisma_client", client)
+                monkeypatch.setattr(litellm, "beta_memory_features_enabled", True)
+                monkeypatch.setattr(litellm, "memory_embedding_model", "meaning")
+                store: Final = replace(await scoped.store_for(UserAPIKeyAuth(user_id=user)), encode=encode)
+                saved: Final = [
+                    await store.save(scoped.SaveMemory(content=content), str(uuid.uuid4()))
+                    for content in tuple(meanings)[:3]
+                ]
+                try:
+                    found: Final = await store.search(scoped.SearchMemory(query="lunch"))
+                    assert [fact.value for fact in found.memories] == [
+                        "The cafeteria closes at three",
+                        "Invoices go out on the first",
+                        "Deploys freeze on Fridays",
+                    ]
+                    assert found.total == 3
+                finally:
+                    for fact in saved:
+                        await store.delete(fact.key)
+            finally:
+                await database.aclose()
+
+
 def test_autonomous_agents_have_their_own_memory_without_a_user(
     signed_gateway: tuple[Gateway, rsa.RSAPrivateKey],
 ) -> None:

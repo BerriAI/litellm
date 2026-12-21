@@ -1,6 +1,7 @@
 """/v1/memory content operations shared by REST and the native MCP tools."""
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
@@ -10,13 +11,14 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapte
 import litellm
 from litellm._uuid import uuid
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.common_utils.semantic_text_index import Embedder, router_embedder
+from litellm.proxy.common_utils.semantic_text_index import Embedder, Vector, router_embedder
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.memory.search import embed, pg_vector, s3, space_tag
 from litellm.types.memory_management import LiteLLM_MemoryRow, MemoryDeleteResponse
 
 if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaWrapper
+    from litellm.router import Router
 
 Scope: TypeAlias = Literal["personal", "team", "org", "agent"]
 
@@ -111,14 +113,16 @@ _SEARCH: Final = (
     + """
 , candidates AS NOT MATERIALIZED (
     SELECT * FROM visible WHERE ($6::text IS NULL OR scope=$6) AND ($7::text IS NULL OR scope_id=$7)
+), query AS MATERIALIZED (
+    SELECT $9::text::float8[] AS vector
 ), words AS (
     SELECT memory_id, ts_rank_cd(to_tsvector('english',value),q) AS score
     FROM candidates, plainto_tsquery('english',$8) q
     WHERE $8<>'' AND to_tsvector('english',value) @@ q
     ORDER BY score DESC, memory_id LIMIT 20
 ), nearest AS (
-    SELECT memory_id, (SELECT sum(x*y) FROM unnest(embedding,$9::text::float8[]) AS pair(x,y)) AS score
-    FROM candidates WHERE embedding_model=$10 AND cardinality(embedding)=cardinality($9::text::float8[])
+    SELECT memory_id, (SELECT sum(x*y) FROM unnest(embedding,query.vector) AS pair(x,y)) AS score
+    FROM candidates, query WHERE embedding_model=$10 AND cardinality(embedding)=cardinality(query.vector)
     UNION ALL
     SELECT c.memory_id, -hit.value::float8 FROM jsonb_each_text($11::text::jsonb) hit JOIN candidates c ON c.vector_key=hit.key
     ORDER BY score DESC, memory_id LIMIT 20
@@ -251,10 +255,30 @@ async def store_for(auth: UserAPIKeyAuth) -> "MemoryStore":
         db=proxy_server.prisma_client.writer_db,
         auth=caller,
         config_agent=configured,
-        encode=router_embedder(router, model, caller, proxy_server.proxy_logging_obj, check_model_access=True)
+        encode=_admitted(
+            router_embedder(router, model, caller, proxy_server.proxy_logging_obj, check_model_access=True),
+            model,
+            caller,
+            router,
+        )
         if model and router
         else None,
     )
+
+
+def _admitted(encode: Embedder, model: str, auth: UserAPIKeyAuth, router: "Router") -> Embedder:
+    """Memory routes skip the inference checks, so run them for the paid embedding call they make."""
+    from litellm.llms.anthropic.messages.caller_model_checks import caller_model_verdict
+
+    embedding_caller: Final = auth.model_copy(update={"request_route": "/v1/embeddings"})
+
+    async def checked(texts: Sequence[str]) -> Sequence[Vector]:
+        # Memory routes are not held to a team's trace requirement, so the embedding they make gets its own trace.
+        if await caller_model_verdict(embedding_caller, model, router, parent_trace_id=str(uuid.uuid4())) != "allowed":
+            raise HTTPException(403, "The memory embedding model is unavailable to this caller.")
+        return await encode(texts)
+
+    return checked
 
 
 @dataclass(frozen=True, slots=True)

@@ -6365,3 +6365,42 @@ def test_create_model_info_response_omits_supported_endpoints_when_a_deployment_
     )
 
     assert "supported_endpoints" not in response
+
+
+def test_create_model_info_response_keeps_supported_endpoints_off_names_sharing_the_underlying_model():
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "shared-embed",
+                "litellm_params": {"model": "openai/custom-shared-backend", "api_key": "test-key"},
+                "model_info": {"supported_endpoints": ["/v1/embeddings"]},
+            },
+            {
+                "model_name": "shared-chat",
+                "litellm_params": {"model": "openai/custom-shared-backend", "api_key": "test-key"},
+            },
+            {
+                "model_name": "catalog-embed",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-key"},
+                "model_info": {"supported_endpoints": ["/v1/embeddings"]},
+            },
+            {
+                "model_name": "catalog-chat",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-key"},
+            },
+        ]
+    )
+
+    listed = {
+        name: create_model_info_response(model_id=name, provider="openai", llm_router=router).get(
+            "supported_endpoints"
+        )
+        for name in ("shared-embed", "shared-chat", "catalog-embed", "catalog-chat")
+    }
+
+    assert listed == {
+        "shared-embed": ("/v1/embeddings",),
+        "shared-chat": None,
+        "catalog-embed": ("/v1/embeddings",),
+        "catalog-chat": None,
+    }
