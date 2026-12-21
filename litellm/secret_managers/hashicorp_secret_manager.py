@@ -497,7 +497,7 @@ class HashicorpSecretManager(BaseSecretManager):
             # Prepare the secret data
             data: Final = {"data": {target["data_key"]: secret_value}}
 
-            if description:
+            if description and target["data_key"] != "description":
                 data["data"]["description"] = description
 
             response: Final = await async_client.post(

@@ -183,6 +183,19 @@ async def test_hcp_vault_data_key_names_the_field_read_and_written_unless_team_s
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_a_description_never_replaces_the_value_stored_under_that_field(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    manager: Final = _build_manager(monkeypatch, {"HCP_VAULT_DATA_KEY": "description"})
+    respx.post(f"{VAULT_ADDR}/v1/auth/approle/login").respond(json=LOGIN_RESPONSE)
+    write_route: Final = respx.post(f"{VAULT_ADDR}/v1/secret/data/DB_CREDS").respond(json={"data": {"version": 1}})
+
+    await manager.async_write_secret("DB_CREDS", "value-mock", description="Rotated from OLD_CREDS")
+
+    assert _JSON_OBJECT.validate_json(write_route.calls.last.request.content) == {"data": {"description": "value-mock"}}
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_async_delete_evicts_every_cached_field_of_the_secret_path(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     manager: Final = _build_manager(monkeypatch, {"HCP_VAULT_SECRET_NAMESPACE": "teams/team-a"})
