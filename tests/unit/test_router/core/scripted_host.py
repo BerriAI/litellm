@@ -16,6 +16,8 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from types import MethodType
 from typing import Final
 
+import httpx
+
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.agentic_followup_failure import mark_agentic_followup_failure
@@ -150,6 +152,19 @@ def timeout(model: str = "gpt-4o") -> litellm.Timeout:
 
 def auth_error(model: str = "gpt-4o") -> litellm.AuthenticationError:
     return litellm.AuthenticationError(message="bad key", llm_provider="openai", model=model)
+
+
+def permission_denied(model: str = "gpt-4o") -> litellm.PermissionDeniedError:
+    return litellm.PermissionDeniedError(
+        message="Access denied.",
+        llm_provider="openai",
+        model=model,
+        response=httpx.Response(403, request=httpx.Request("POST", "https://upstream.test/v1/responses")),
+    )
+
+
+def not_found(model: str = "gpt-4o") -> litellm.NotFoundError:
+    return litellm.NotFoundError(message="no such model", model=model, llm_provider="openai")
 
 
 def dynamic_config(**changes: object) -> RouterDynamicConfig:  # kwargs-ok: RouterDynamicConfig fields

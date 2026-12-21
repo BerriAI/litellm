@@ -343,6 +343,12 @@ _ERROR_CODE_HTTP_STATUS: Final[Mapping[str, int]] = MappingProxyType(
         "invalid_request_error": 400,
         "InvalidParameter": 400,
         "invalid_api_key": 401,
+        "authentication_error": 401,
+        "permission_error": 403,
+        "permission_denied_error": 403,
+        "access_denied": 403,
+        "not_found_error": 404,
+        "request_timeout": 408,
         "context_length_exceeded": 400,
         "content_policy_violation": 400,
         "cyber_policy": 400,
@@ -451,11 +457,23 @@ def _error_event_error_object(event: object) -> object:
     }
 
 
-def _mid_stream_fallback_eligible(mapped_exception: Exception) -> bool:
+_CODES_CONTINUED_BY_A_FALLBACK_AFTER_OUTPUT: Final = frozenset(
+    {"authentication_error", "not_found_error", "request_timeout"}
+)
+
+
+def _continued_by_a_fallback_after_output(error_obj: object) -> bool:
+    _, error_type, error_code = _error_event_fields(error_obj)
+    fields: Final = tuple(field for field in (error_code, error_type) if field is not None)
+    status_field: Final = next((field for field in fields if _status_code_for_error_field(field) is not None), None)
+    return status_field in _CODES_CONTINUED_BY_A_FALLBACK_AFTER_OUTPUT
+
+
+def _mid_stream_fallback_eligible(mapped_exception: Exception, continued_after_output: bool) -> bool:
     if isinstance(mapped_exception, litellm.ContentPolicyViolationError):
         return True
     status_code: Final = getattr(mapped_exception, "status_code", None)
-    return not isinstance(status_code, int) or status_code >= 500 or status_code == 429
+    return not isinstance(status_code, int) or status_code >= 500 or status_code == 429 or continued_after_output
 
 
 PRE_OUTPUT_LIFECYCLE_EVENT_TYPES: Final = frozenset({"response.created", "response.in_progress", "response.queued"})
@@ -973,7 +991,9 @@ class BaseResponsesAPIStreamingIterator:
         )
 
         mapped_exception: Final = self._map_error_event_exception(error_obj)
-        if not _mid_stream_fallback_eligible(mapped_exception):
+        if not _mid_stream_fallback_eligible(
+            mapped_exception, self._output_started and _continued_by_a_fallback_after_output(error_obj)
+        ):
             raise mapped_exception
         mapped_status: Final[object] = getattr(mapped_exception, "status_code", None)
         raise MidStreamFallbackError(

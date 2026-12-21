@@ -3836,6 +3836,34 @@ async fn a_failed_stream_is_answered_by_a_retry_in_its_group_under_the_budget_th
     );
 }
 
+#[rstest]
+#[case::permission_denied(failure(FailureKind::PermissionDenied, 403))]
+#[case::authentication(failure(FailureKind::Authentication, 401))]
+#[tokio::test]
+async fn a_stream_refused_before_content_is_retried_on_another_deployment_of_its_group(
+    config: RouterConfig,
+    #[case] refused: AttemptError,
+) {
+    let host = Arc::new(ScriptedHost::default());
+    let router = router(config, json!({"num_retries": 1}), host.clone());
+    let mut served_by = Vec::new();
+
+    for _ in 0..16 {
+        let retried = router
+            .retry_stream(
+                Op::from("aresponses"),
+                request(),
+                origin_on("a1"),
+                refused.clone(),
+            )
+            .await
+            .unwrap();
+        served_by.push(retried.output.response);
+    }
+
+    assert_eq!(served_by, vec!["a2".to_owned(); 16]);
+}
+
 /// Take over a stream of `primary`, then the stream of every answer `primary` gives in turn,
 /// each failing with a server error before content: the deployments that answered, and how the
 /// take-over `primary` did not answer went.

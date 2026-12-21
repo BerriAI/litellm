@@ -1810,6 +1810,10 @@ def _is_anthropic_preamble_chunk(chunk: object) -> bool:
     )
 
 
+_RETRIED_ON_ANOTHER_DEPLOYMENT_STATUSES: Final = frozenset({401, 403})
+_REFUSALS_RECOVERED_AS_A_CALL: Final = frozenset({401, 403, 404, 408})
+
+
 def _is_retriable_anthropic_status(status_code: int) -> bool:
     return status_code == 429 or status_code >= 500
 
@@ -1837,11 +1841,13 @@ def _stream_raised_error_status(error: Exception) -> int | None:
 def _stream_fallback_error_for_raised(
     attempt: StreamAttempt, error: Exception, model: str, has_generated_content: bool, llm_provider: str = "anthropic"
 ) -> MidStreamFallbackError | None:
-    """The pre-stream retry rule (408, 409, 429, 5xx); None means the raise propagates unchanged."""
+    """The pre-stream retry rule (408, 409, 429, 5xx), plus a 401, 403, 404 or 408 refusal, which retries in
+    its group and falls back as the same call without streaming does; None means the raise propagates
+    unchanged."""
     if has_generated_content:
         return None
     status_code: Final = _stream_raised_error_status(error)
-    if status_code is None or attempt.should_retry_status(status_code):
+    if status_code is None or status_code in _REFUSALS_RECOVERED_AS_A_CALL or attempt.should_retry_status(status_code):
         return _stream_pre_content_error(error, model, llm_provider)
     return None
 
@@ -1868,17 +1874,26 @@ def _anthropic_recoverable_frame_error(
     chunk: object,
     has_generated_content: bool,
     model_group: str,
+    bridged_failure: Exception | None,
 ) -> Exception | None:
     """The exception a provider ``event: error`` frame before content recovers through when a retry of
-    its class or a fallback can still take over; None forwards the frame as the provider sent it."""
+    its class or a fallback can still take over; None forwards the frame as the provider sent it. A frame
+    a bridge wrote for a 401, 403, 404 or 408 recovers too, through the provider's own error, as the same
+    call without streaming does."""
     from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
 
     if has_generated_content or error_event is None:
         return None
     error_type, message, status_code = error_event
-    if not _is_retriable_anthropic_status(status_code) or _anthropic_stream_error_is_gateway_verdict(chunk):
+    bridged_refusal: Final = bridged_failure if status_code in _REFUSALS_RECOVERED_AS_A_CALL else None
+    recovers: Final = _is_retriable_anthropic_status(status_code) or bridged_refusal is not None
+    if not recovers or _anthropic_stream_error_is_gateway_verdict(chunk):
         return None
-    frame_error: Final = anthropic_error_frame_exception(error_type, message, status_code, model_group)
+    frame_error: Final = (
+        bridged_refusal
+        if bridged_refusal is not None
+        else anthropic_error_frame_exception(error_type, message, status_code, model_group)
+    )
     budget, _ = attempt.retry_budget(frame_error)
     if budget > attempt.attempted_retries:
         return frame_error
@@ -2001,7 +2016,7 @@ def wrap_anthropic_stream(
                 if bridged_failure is not None:
                     attempt.report_failure(bridged_failure)
                 recoverable_frame_error = _anthropic_recoverable_frame_error(
-                    attempt, error_event, chunk, has_generated_content, model
+                    attempt, error_event, chunk, has_generated_content, model, bridged_failure
                 )
                 refusal_stop_details = (
                     parse_anthropic_refusal_stop_details(parse_window)
@@ -2680,9 +2695,24 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
                 async for recovered_item in recovered_stream:
                     yield recovered_item
         except Exception as stream_error:  # noqa: BLE001  # re-raised, with the walk's outcome on a fallback hop
-            for held_event in held:
-                yield held_event
-            _raise_stream_failure(attempt, stream_error, before_content=not output_started)
+            if not _responses_recovers_raised_refusal(stream_error, output_started or response_id_exposed):
+                for held_event in held:
+                    yield held_event
+                _raise_stream_failure(attempt, stream_error, before_content=not output_started)
+            async with contextlib.aclosing(
+                _responses_recover_stream_error(
+                    attempt,
+                    _stream_pre_content_error(
+                        stream_error, source_iterator.model or "", source_iterator.custom_llm_provider or ""
+                    ),
+                    source_iterator,
+                    wrapper_ref,
+                    held,
+                    output_started,
+                )
+            ) as recovered_stream:
+                async for recovered_item in recovered_stream:
+                    yield recovered_item
         finally:
             attempt.explain_failure = None  # it holds the walk, which holds this stream
             await _close_responses_source(attempt, source_iterator)
@@ -2764,6 +2794,12 @@ def _responses_continuation_request(
     }
 
 
+def _responses_recovers_raised_refusal(error: Exception, client_saw_events: bool) -> bool:
+    """A 401, 403, 404 or 408 the stream raised before the client saw an event is retried in its group and
+    falls back as the same call without streaming is."""
+    return not client_saw_events and _stream_raised_error_status(error) in _REFUSALS_RECOVERED_AS_A_CALL
+
+
 def _responses_stream_retries(
     attempt: StreamAttempt,
     e: MidStreamFallbackError,
@@ -2772,12 +2808,17 @@ def _responses_stream_retries(
 ) -> bool:
     """Whether a broken Responses stream retries in its own group first: it broke before the client
     received any event and before a tool call, with an error the retry rule takes (408, 409, 429, 5xx,
-    or no status), as a ``/v1/messages`` stream does. After output the continuation fallback takes over
+    or no status, plus 401 and 403, which the router retries only when the group has another
+    deployment), as a ``/v1/messages`` stream does. After output the continuation fallback takes over
     instead."""
     if output_started or not _mid_stream_error_before_output(e) or source_iterator.started_tool_call:
         return False
     status_code: Final = _stream_raised_error_status(_mid_stream_retry_trigger(e))
-    return status_code is None or attempt.should_retry_status(status_code)
+    return (
+        status_code is None
+        or status_code in _RETRIED_ON_ANOTHER_DEPLOYMENT_STATUSES
+        or attempt.should_retry_status(status_code)
+    )
 
 
 async def _close_superseded_responses_source(source_iterator: BaseResponsesAPIStreamingIterator) -> None:

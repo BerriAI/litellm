@@ -434,6 +434,11 @@ impl<H: RouterHost> Call<'_, H> {
             }
             _ => 0,
         };
+        if let (None, Some(status), Some(id)) = (&refusal, failure.status, refused_by)
+            && !should_retry_status(status)
+        {
+            inputs.skipped_ids.push(id.to_owned());
+        }
         let lookup = origin.lookup(snapshot, request);
         let mut newest = origin.to_failed(failure);
         let mut committed_budget = origin.committed_budget;
