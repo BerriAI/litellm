@@ -81,6 +81,7 @@ class _TagRecord(Protocol):
     description: str | None
     models: Sequence[str]
     model_info: object
+    spend: float
     budget_id: str | None
     created_at: datetime
     updated_at: datetime
@@ -622,6 +623,7 @@ async def info_tag(
                 "description": tag_record.description,
                 "models": tag_record.models,
                 "model_info": model_info,
+                "spend": tag_record.spend,
                 "created_at": tag_record.created_at.isoformat(),
                 "updated_at": tag_record.updated_at.isoformat(),
                 "created_by": tag_record.created_by,
@@ -747,6 +749,7 @@ async def list_tags(
                 "description": tag_record.description,
                 "models": tag_record.models,
                 "model_info": model_info,
+                "spend": tag_record.spend,
                 "created_at": tag_record.created_at.isoformat(),
                 "updated_at": tag_record.updated_at.isoformat(),
                 "created_by": tag_record.created_by,
