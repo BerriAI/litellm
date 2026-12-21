@@ -3,11 +3,11 @@ import datetime
 import itertools
 import json
 import threading
-from enum import Enum
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from datetime import timezone
 from decimal import Decimal
+from enum import Enum
 from types import MappingProxyType
 from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -40,7 +40,13 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup, get_standard_logging_object_payload
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, safe_json_structure
 from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
-from litellm.proxy._types import LitellmUserRoles, SpendLogsMetadata, SpendLogsMetadataFields, SpendLogsPayload, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LitellmUserRoles,
+    SpendLogsMetadata,
+    SpendLogsMetadataFields,
+    SpendLogsPayload,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_litellm_data_to_request
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_passthrough_router_request_metadata
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
