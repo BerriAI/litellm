@@ -25,9 +25,13 @@ def model_info_with_request_prices(
 def request_set_prices(kwargs: Mapping[str, object]) -> bool:
     """Whether a Router call's own request sent a price, which beats the provider's total even when it equals the
     deployment's price. The Router marks only the call's own ``model_info`` kwarg, never the request metadata the proxy
-    also stores as the request body."""
+    also stores as the request body, and only on a call it stamped with the deployment that served it."""
     model_info: Final = as_str_mapping(kwargs.get("model_info"))
-    return model_info is not None and model_info.get(_REQUEST_SET_PRICES) is True
+    return (
+        model_info is not None
+        and model_info.get(_REQUEST_SET_PRICES) is True
+        and _router_deployment_model_info(kwargs) is not None
+    )
 
 
 def without_request_price_mark(litellm_params: Mapping[str, object]) -> Mapping[str, object]:

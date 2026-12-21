@@ -2027,6 +2027,19 @@ def test_router_bills_explicit_rates_over_provider_cost_even_when_they_match_the
     assert response._hidden_params["response_cost"] == pytest.approx(expected_cost)
 
 
+def test_call_no_router_served_bills_the_provider_total_whatever_model_info_it_passes() -> None:
+    response: Final = litellm.completion(
+        model="openrouter/openai/gpt-4o-mini",
+        messages=[{"role": "user", "content": "hello"}],
+        mock_response=ModelResponse(
+            model="openrouter/openai/gpt-4o-mini",
+            usage=Usage(prompt_tokens=14, completion_tokens=1, total_tokens=15, cost=0.25),
+        ),
+        model_info={"_request_set_prices": True},
+    )
+    assert response._hidden_params["response_cost"] == pytest.approx(0.25)
+
+
 class _LoggedCallRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
