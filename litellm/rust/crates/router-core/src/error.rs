@@ -562,14 +562,17 @@ impl AttemptError {
         self.is_a("UnsupportedEndpointError") || self.is_a("DocumentFetchError")
     }
 
-    /// No retry can clear the failure: a failed agentic follow-up reruns every paid round, a
+    /// No retry can clear the failure: a guardrail block is the guardrail's answer to the caller,
+    /// a failed agentic follow-up reruns every paid round, a
     /// request alone over every deployment's tpm limit (`RequestOverDeploymentTpmError`) stays
     /// over it, a follow-up whose earlier turns cannot be found stays unanswerable, a request
     /// invalid as sent stays invalid, a queue rejection ends the request, and an image request the
     /// provider answered without an image is not sent again, since the provider bills each answer.
-    /// Its fallbacks still run, except a queue rejection's and those of a request invalid as sent.
+    /// Its fallbacks still run, except a guardrail block's, a queue rejection's and those of a
+    /// request invalid as sent.
     pub fn ends_retries(&self) -> bool {
-        self.agentic_followup
+        self.kind == FailureKind::GuardrailIntervention
+            || self.agentic_followup
             || self.is_a("RequestOverDeploymentTpmError")
             || self.is_a("UnresolvablePreviousResponseError")
             || self.is_a("ImageRefusalError")
@@ -578,11 +581,27 @@ impl AttemptError {
             || self.queue_rejected()
     }
 
-    /// The request itself is invalid as sent: a follow-up to a response no provider holds, or a
-    /// Responses message without a role, which OpenAI's API refuses too. A lenient deployment
-    /// would answer what the error refused, so neither a retry nor a fallback runs.
+    /// The request itself is invalid as sent: a follow-up to a response no provider holds, a
+    /// Responses message without a role, which OpenAI's API refuses too, or signed thinking from
+    /// another conversation. A lenient deployment would answer what the error refused, so neither
+    /// a retry nor a fallback runs.
     pub fn invalid_as_sent(&self) -> bool {
-        self.is_a("UnknownPreviousResponseError") || self.is_a("MissingResponsesMessageRoleError")
+        self.is_a("UnknownPreviousResponseError")
+            || self.is_a("MissingResponsesMessageRoleError")
+            || self.is_thinking_binding_mismatch()
+    }
+
+    /// Anthropic's 400 for a signed thinking block replayed under a different conversation
+    /// (`is_anthropic_thinking_binding_mismatch_error`): the caller gets it back to repair the
+    /// history, so a fallback must not answer the stale thinking on another group's spend.
+    fn is_thinking_binding_mismatch(&self) -> bool {
+        self.status == Some(400)
+            && self.kind == FailureKind::BadRequest
+            && self.detail.as_deref().is_some_and(|detail| {
+                detail
+                    .to_ascii_lowercase()
+                    .contains("bound to a different conversation")
+            })
     }
 
     /// The dynamic queue refused the attempt: the request ends with this error and runs no fallback.
@@ -620,6 +639,37 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    const BINDING_MISMATCH: &str = "litellm.BadRequestError: AnthropicException - messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.";
+
+    #[rstest]
+    #[case::a_binding_mismatch(FailureKind::BadRequest, 400, Some(BINDING_MISMATCH), true)]
+    #[case::another_bad_request(
+        FailureKind::BadRequest,
+        400,
+        Some("messages.1.content.0: Invalid `signature` in `thinking` block"),
+        false
+    )]
+    #[case::a_bad_request_without_text(FailureKind::BadRequest, 400, None, false)]
+    #[case::a_server_error_quoting_it(
+        FailureKind::InternalServer,
+        500,
+        Some(BINDING_MISMATCH),
+        false
+    )]
+    fn thinking_bound_to_another_conversation_is_invalid_as_sent(
+        #[case] kind: FailureKind,
+        #[case] status: u16,
+        #[case] detail: Option<&str>,
+        #[case] invalid: bool,
+    ) {
+        let mut failed = AttemptError::new(kind, Some(status));
+        failed.detail = detail.map(Into::into);
+        assert_eq!(
+            (failed.invalid_as_sent(), failed.ends_retries()),
+            (invalid, invalid)
+        );
+    }
 
     #[rstest]
     #[case::a_server_error(500, FailureKind::InternalServer)]

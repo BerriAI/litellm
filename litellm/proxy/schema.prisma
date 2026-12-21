@@ -1591,6 +1591,8 @@ model LiteLLM_DailyGuardrailMetrics {
   flagged_count       BigInt   @default(0)
   avg_score           Float?
   avg_latency_ms      Float?
+  total_latency_ms    Float    @default(0)
+  latency_count       BigInt   @default(0)
   created_at          DateTime @default(now())
   updated_at          DateTime @updatedAt
 
@@ -2030,6 +2032,11 @@ model LiteLLM_ClaudeCodePluginUpload {
 // `user_id` / `team_id` stamp ownership for visibility filtering, but do NOT
 // participate in the unique constraint.
 model LiteLLM_MemoryTable {
+  vector_key      String?
+  embedding_model String?
+  embedding       Float[] @default([])
+  scope       String?
+  scope_id    String?
   memory_id   String   @id @default(uuid())
   key         String   @unique
   value       String
@@ -2041,6 +2048,7 @@ model LiteLLM_MemoryTable {
   updated_at  DateTime @default(now()) @updatedAt
   updated_by  String?
 
+  @@index([scope, scope_id, updated_at])
   @@index([user_id])
   @@index([team_id])
 }
