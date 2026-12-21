@@ -1511,7 +1511,7 @@ async def test_add_deployment_hydrates_non_llm_objects_when_model_reconcile_fail
         async def _update_llm_router(self, new_models, proxy_logging_obj):
             raise RuntimeError("router update failed")
 
-        async def _init_non_llm_objects_in_db(self, prisma_client):
+        async def _init_non_llm_objects_in_db(self, prisma_client, *, skip_unchanged_mcp_catalog: bool = False):
             self.non_llm_hydrations += 1
 
     proxy_config = FailingReconcileProxyConfig()
@@ -1550,7 +1550,7 @@ async def test_add_deployment_survives_a_non_llm_hydration_failure():
             self.reconcile_ran = True
             return frozenset()
 
-        async def _init_non_llm_objects_in_db(self, prisma_client):
+        async def _init_non_llm_objects_in_db(self, prisma_client, *, skip_unchanged_mcp_catalog: bool = False):
             self.hydration_attempted = True
             raise RuntimeError("guardrail table unavailable")
 
@@ -2485,7 +2485,9 @@ async def test_proxy_startup_stops_when_the_requested_salt_key_migration_fails(
         async with proxy_startup_event(FastAPI()):
             pass
 
-    notices: Final = [record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message]
+    notices: Final = [
+        record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message
+    ]
     assert len(notices) == 1
     assert "Could not migrate stored values from the LITELLM_MIGRATE_FROM_SALT_KEY key" in notices[0]
     assert prisma.disconnect_calls == 1
@@ -2508,7 +2510,9 @@ async def test_proxy_startup_says_a_lingering_migrate_from_salt_key_variable_can
         async with proxy_startup_event(FastAPI()):
             pass
 
-    notices: Final = [record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message]
+    notices: Final = [
+        record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message
+    ]
     assert len(notices) == 1
     assert "you may now delete LITELLM_MIGRATE_FROM_SALT_KEY" in notices[0]
 
