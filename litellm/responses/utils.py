@@ -52,6 +52,7 @@ from litellm.types.llms.openai import (
     InputTokensDetails,
     OutputTokensDetails,
     ResponseAPIUsage,
+    ResponseCompactionItem,
     ResponseInputParam,
     ResponsesAPIOptionalRequestParams,
     ResponsesAPIResponse,
@@ -401,6 +402,15 @@ def _param_mapping_model(config: BaseResponsesAPIConfig, model: str, base_model:
         return model
     global_row: Final = base_model.rsplit("/", 1)[-1]
     return global_row if has_catalog_entry(global_row, provider) else base_model
+
+
+def is_responses_input(
+    input_data: object,
+) -> TypeIs["str | ResponseInputParam"]:  # guard-ok: str, or a list of Mapping items
+    if isinstance(input_data, str):
+        return True
+    items: Final = cast(list[object], input_data)  # cast-ok: isinstance narrows to list[Unknown] only
+    return isinstance(input_data, list) and all(isinstance(item, (Mapping, ResponseCompactionItem)) for item in items)
 
 
 class ResponsesAPIRequestUtils:

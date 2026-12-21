@@ -290,7 +290,7 @@ def _with_one_cache_writer(kwargs: Mapping[str, object], bridged_call_type: str)
     if (
         cache is None
         or messages_cache is None
-        or not messages_cache.should_store_result_in_cache(
+        or not messages_cache.caches_call(
             original_function=messages_cache.original_function, kwargs=messages_cache.request_kwargs
         )
     ):

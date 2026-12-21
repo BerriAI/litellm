@@ -226,7 +226,7 @@ def _handle_content_block_delta(data: dict, content_blocks: dict[int, dict]) -> 
 def _handle_content_block_stop(data: dict, content_blocks: dict[int, dict]) -> None:
     idx: Final = data.get("index", 0)
     block: Final = content_blocks.get(idx)
-    if block and block.get("type") in ("tool_use", "server_tool_use"):
+    if block:
         partial: Final = block.pop("_partial_json", "")
         if partial:
             try:

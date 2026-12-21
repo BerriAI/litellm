@@ -18,6 +18,7 @@ from litellm.llms.anthropic.messages.native.streaming_iterator import (
     is_message_stop_chunk,
     is_provider_error_chunk,
 )
+from litellm.llms.anthropic.messages.stream_assembly import anthropic_message_delta_fields
 from litellm.responses.streaming_iterator import partial_responses_incomplete_event_on_disconnect
 from litellm.types.caching import CACHED_STREAM_EVENTS_KEY
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
@@ -199,7 +200,9 @@ def message_from_stream_entry(entry: Mapping[str, object]) -> Mapping[str, objec
     events: Final = get_cached_stream_events(entry)
     if events is None:
         return None
-    return anthropic_message_from_sse([event.encode() for event in events])
+    frames: Final = [event.encode() for event in events]
+    message: Final = anthropic_message_from_sse(frames)
+    return None if message is None else {**message, **anthropic_message_delta_fields(frames)}
 
 
 def convert_cached_anthropic_messages_result(

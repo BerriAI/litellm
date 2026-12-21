@@ -1608,7 +1608,7 @@ def test_convert_cached_aresponses_bridge_chat_completion_stream():
     openai/responses chat-completions bridge caches ModelResponse JSON on aresponses
     cache keys; replay must not call ResponsesAPIResponse(**chatcmpl_dict).
     """
-    caching_handler = LLMCachingHandler(original_function=aresponses, request_kwargs={}, start_time=datetime.now())
+    caching_handler = _handler_serving_a_chat_call(aresponses, CallTypes.aresponses.value)
     logging_obj = LiteLLMLogging(
         litellm_call_id=str(datetime.now()),
         call_type=CallTypes.aresponses.value,
@@ -2177,7 +2177,7 @@ def test_convert_cached_responses_bridge_chat_completion_nonstream():
     from litellm import responses
     from litellm.types.utils import CallTypes, ModelResponse
 
-    caching_handler = LLMCachingHandler(original_function=responses, request_kwargs={}, start_time=datetime.now())
+    caching_handler = _handler_serving_a_chat_call(responses, CallTypes.responses.value)
     cached_result = {
         "id": "chatcmpl-bridge-nonstream",
         "object": "chat.completion",
@@ -2208,6 +2208,60 @@ def test_convert_cached_responses_bridge_chat_completion_nonstream():
 
     assert isinstance(result, ModelResponse)
     assert result.choices[0].message.content == "Hi!"
+
+
+@pytest.mark.parametrize(
+    ("original_function", "call_type"),
+    [(responses, CallTypes.responses.value), (aresponses, CallTypes.aresponses.value)],
+)
+def test_a_chat_entry_served_to_a_direct_responses_call_keeps_its_instructions_and_history_namespaces(
+    original_function: Callable[..., object], call_type: str
+) -> None:
+    handler: Final = LLMCachingHandler(original_function=original_function, request_kwargs={}, start_time=_FIXED_START)
+
+    reply: Final = handler._convert_cached_result_to_model_response(
+        cached_result={
+            "id": "chatcmpl-namespaced-call",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-5.4",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "call_1", "type": "function", "function": {"name": "crm__lookup", "arguments": "{}"}}
+                        ],
+                    },
+                }
+            ],
+        },
+        call_type=call_type,
+        kwargs={
+            "model": "gpt-5.4",
+            "stream": False,
+            "instructions": "answer briefly",
+            "input": [
+                {"type": "function_call", "call_id": "call_0", "namespace": "crm", "name": "lookup", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_0", "output": "found"},
+                {"role": "user", "content": "look it up again"},
+            ],
+        },
+        logging_obj=_completion_logging_obj(call_type),
+        model="gpt-5.4",
+        args=(),
+    )
+
+    assert isinstance(reply, ResponsesAPIResponse)
+    assert reply.instructions == "answer briefly"
+    assert [
+        (getattr(item, "name", None), getattr(item, "namespace", None))
+        for item in reply.output
+        if getattr(item, "type", None) == "function_call"
+    ] == [("lookup", "crm")]
 
 
 def test_convert_cached_responses_legacy_nonstream_path():
@@ -4038,6 +4092,20 @@ def _cached_tool_call_completion(stored_finish_reason: Mapping[str, object]) -> 
     }
 
 
+def _handler_serving_a_chat_call(original_function: Callable[..., object], call_type: str) -> LLMCachingHandler:
+    if call_type in (CallTypes.completion.value, CallTypes.acompletion.value):
+        return LLMCachingHandler(original_function=original_function, request_kwargs={}, start_time=_FIXED_START)
+    chat_call: Final = _completion_logging_obj(CallTypes.acompletion.value)
+    chat_call.llm_caching_handler = LLMCachingHandler(
+        original_function=litellm.acompletion, request_kwargs={}, start_time=_FIXED_START
+    )
+    return LLMCachingHandler(
+        original_function=original_function,
+        request_kwargs={"litellm_logging_obj": chat_call},
+        start_time=_FIXED_START,
+    )
+
+
 @pytest.mark.parametrize(
     ("original_function", "call_type"),
     [
@@ -4055,7 +4123,7 @@ async def test_cached_stream_replay_keeps_a_stored_finish_reason_and_derives_a_m
     stored_finish_reason: Mapping[str, object],
     replayed_finish_reason: str,
 ) -> None:
-    handler: Final = LLMCachingHandler(original_function=original_function, request_kwargs={}, start_time=_FIXED_START)
+    handler: Final = _handler_serving_a_chat_call(original_function, call_type)
 
     replay: Final = handler._convert_cached_result_to_model_response(
         cached_result=_cached_tool_call_completion(stored_finish_reason),
@@ -4086,7 +4154,7 @@ def test_cached_chat_completion_keeps_a_stored_finish_reason_and_derives_a_missi
     stored_finish_reason: Mapping[str, object],
     replayed_finish_reason: str,
 ) -> None:
-    handler: Final = LLMCachingHandler(original_function=original_function, request_kwargs={}, start_time=_FIXED_START)
+    handler: Final = _handler_serving_a_chat_call(original_function, call_type)
 
     result: Final = handler._convert_cached_result_to_model_response(
         cached_result=_cached_tool_call_completion(stored_finish_reason),
