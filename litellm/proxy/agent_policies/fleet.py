@@ -347,12 +347,17 @@ async def get_fleet_status(
     verification_table: Final = _get_find_many_table(prisma_client, "litellm_verificationtoken")
     if verification_table is not None:
         active_clauses: list[dict[str, object]] = [
-            {"NOT": {"blocked": True}},
+            {"OR": [{"blocked": None}, {"blocked": False}]},
             {"OR": [{"expires": None}, {"expires": {"gt": effective_now}}]},
         ]
         if scope_type == "org" and normalized_id and org_team_ids:
             active_clauses.append(
-                {"OR": [{"organization_id": normalized_id}, {"team_id": {"in": org_team_ids}}]}
+                {
+                    "OR": [
+                        {"organization_id": normalized_id},
+                        {"organization_id": None, "team_id": {"in": org_team_ids}},
+                    ]
+                }
             )
             token_where: dict[str, object] = {"AND": active_clauses}
         else:
@@ -386,9 +391,7 @@ async def get_fleet_status(
         cache=checksum_cache,
     )
 
-    selected_hashes: Final = [
-        str(getattr(tok, "token", "") or "") for tok in token_rows if getattr(tok, "token", None)
-    ]
+    selected_hashes: Final = [str(getattr(tok, "token", "") or "") for tok in token_rows if getattr(tok, "token", None)]
 
     fetch_by_hash: dict[str, object] = {}
     if selected_hashes:
@@ -407,17 +410,7 @@ async def get_fleet_status(
         tok_org = getattr(tok, "organization_id", None)
         tok_team = getattr(tok, "team_id", None)
         tok_user = getattr(tok, "user_id", None)
-        state_org = getattr(state, "org_id", None) if state is not None else None
-        effective_org: str | None = (
-            str(tok_org)
-            if tok_org
-            else (
-                team_org_map.get(str(tok_team))
-                if tok_team
-                else None
-            )
-            or (str(state_org) if state_org else None)
-        )
+        effective_org: str | None = str(tok_org) if tok_org else (team_org_map.get(str(tok_team)) if tok_team else None)
         expected = await _resolve_checksum_for_tuple(
             prisma_client=prisma_client,
             general_settings=general_settings,

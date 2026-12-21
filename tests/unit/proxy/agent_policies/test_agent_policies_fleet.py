@@ -379,3 +379,82 @@ async def test_get_fleet_status_resolves_inherited_team_organization_policy() ->
     assert result.stale == 0
     assert result.items[0].org_id == "org-acme"
     assert result.items[0].status == "on_latest"
+
+
+@pytest.mark.asyncio
+async def test_get_fleet_status_handles_null_blocked_org_scope_and_detached_team() -> None:
+    org_checksum = fleet.compute_harness_checksum({"allowManagedMcpServersOnly": True})
+    fixed_now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc)
+    policies = [
+        SimpleNamespace(
+            policy_id="pol-org",
+            scope_type="org",
+            scope_id="org-old",
+            config={"claude_code": {"allowManagedMcpServersOnly": True}},
+            locked_keys=[],
+        )
+    ]
+    # Team was detached from org-old (no team row with organization_id); key has blocked=None
+    tokens = [
+        SimpleNamespace(
+            token="hash-detached",
+            key_alias="detached-key",
+            user_id="u1",
+            team_id="eng",
+            organization_id=None,
+            blocked=None,
+            expires=None,
+        )
+    ]
+    fetch_states = [
+        SimpleNamespace(
+            key_hash="hash-detached",
+            harness="claude_code",
+            key_alias="detached-key",
+            user_id="u1",
+            team_id="eng",
+            org_id="org-old",
+            policy_checksum=org_checksum,
+            layers_applied=["org:org-old"],
+            last_status_code=200,
+            last_fetched_at=fixed_now,
+        )
+    ]
+    prisma = _make_fake_prisma(policies=policies, fetch_states=fetch_states, tokens=tokens, teams=[])
+
+    result = await fleet.get_fleet_status(
+        prisma,
+        general_settings={},
+        scope_type="team",
+        scope_id="eng",
+        harness="claude_code",
+        now_utc=fixed_now,
+    )
+
+    assert result.targeted == 1
+    assert result.stale == 1
+    assert result.on_latest == 0
+    assert result.items[0].org_id is None
+    assert result.items[0].expected_checksum is None
+    token_where = prisma.db.litellm_verificationtoken.find_many.await_args.kwargs["where"]
+    assert {"OR": [{"blocked": None}, {"blocked": False}]} in token_where["AND"]
+
+    # Org scope query only inherits team org for keys with organization_id=None
+    prisma_org = _make_fake_prisma(
+        teams=[SimpleNamespace(team_id="eng", organization_id="org-new")],
+    )
+    await fleet.get_fleet_status(
+        prisma_org,
+        general_settings={},
+        scope_type="org",
+        scope_id="org-new",
+        harness="claude_code",
+        now_utc=fixed_now,
+    )
+    org_where = prisma_org.db.litellm_verificationtoken.find_many.await_args.kwargs["where"]
+    assert {
+        "OR": [
+            {"organization_id": "org-new"},
+            {"organization_id": None, "team_id": {"in": ["eng"]}},
+        ]
+    } in org_where["AND"]
