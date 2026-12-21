@@ -571,3 +571,24 @@ async def test_an_unusable_profile_on_one_of_two_servers_refuses_subscription_ta
         await subscriptions._targets(prepare_context(caller_granted("ghost")))
 
     assert refused.value.status_code == 500
+
+
+@pytest.mark.asyncio
+async def test_openapi_servers_are_not_subscription_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager: Final = profile_manager(tickets_server(), ProfileUpstream())
+    rest_api: Final = tickets_server(
+        profiles=(),
+        overrides={
+            "server_id": "rest_api",
+            "name": "rest_api",
+            "alias": "rest_api",
+            "url": "https://api.example.com",
+            "spec_path": "https://api.example.com/openapi.json",
+        },
+    )
+    manager.config_mcp_servers = {**manager.config_mcp_servers, "rest_api": rest_api}
+    install_profile_manager(monkeypatch, manager)
+
+    targets: Final = await subscriptions._targets(prepare_context(caller_granted(None)))
+
+    assert [target.server.server_id for target in targets] == [tickets_server().server_id]

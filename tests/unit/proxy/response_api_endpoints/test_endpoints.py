@@ -30,6 +30,7 @@ import litellm
 from litellm.caching.base_cache import BaseCache
 from litellm.caching.caching import DualCache
 from litellm.constants import EMPTY_MAPPING
+from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
@@ -44,7 +45,7 @@ from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.router import RouterErrors
-from litellm.types.utils import CallTypesLiteral
+from litellm.types.utils import CallTypesLiteral, StandardLoggingGuardrailInformation
 from tests._master_key import MASTER_KEY
 from tests._support.clock_loops import AutojumpClockLoop
 
@@ -869,6 +870,80 @@ async def test_a_cache_polled_background_stream_is_priced_by_its_own_stream():
     assert is_unbilled_non_inference_call("aresponses", marked_by_the_hook["litellm_metadata"], finished)
     assert not is_unbilled_non_inference_call("aresponses", polled_metadata, finished)
     assert polled_metadata["user_api_key_alias"] == "creator"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "stored"),
+    [
+        pytest.param({"background_options": {"completion_window": "8h"}}, {"completion_window": "8h"}, id="8h"),
+        pytest.param(
+            {"extra_body": {"background_options": {"completion_window": "2h"}}},
+            {"completion_window": "2h"},
+            id="extra_body",
+        ),
+        pytest.param(
+            {
+                "background_options": {"completion_window": "8h"},
+                "extra_body": {"background_options": {"completion_window": "2h"}},
+            },
+            {"completion_window": "2h"},
+            id="extra_body_wins_over_top_level",
+        ),
+        pytest.param({}, None, id="no_options"),
+    ],
+)
+async def test_responses_api_background_create_stores_the_completion_window_the_provider_does_not_echo(
+    requested: Mapping[str, object], stored: Mapping[str, object] | None
+):
+    """OpenAI bills a background response by the `completion_window` of its create request and reports
+    `background_options: null` on the response, so the stored row the charge is priced from must keep the request's
+    options while the client still gets the provider's response untouched."""
+    from fastapi import Response as FastAPIResponse
+
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.response_api_endpoints.endpoints import responses_api
+
+    queued: Final = ResponsesAPIResponse(
+        id="resp_background", object="response", status="queued", created_at=1, output=[], usage=None
+    )
+    queued._hidden_params = {"model_id": "deployment-1"}
+    body: Final = {"model": "gpt-4o", "input": "hello", "background": True, **requested}
+    processor: Final = MagicMock()
+    processor.data = dict(body)
+    processor.base_process_llm_request = AsyncMock(return_value=queued)
+    managed_files: Final = MagicMock()
+    managed_files.store_unified_object_id = AsyncMock()
+    managed_files.track_untracked_background_response = AsyncMock(return_value=False)
+    proxy_logging: Final = MagicMock()
+    proxy_logging.get_proxy_hook = MagicMock(return_value=managed_files)
+
+    with (
+        patch(  # test-quality-ok: endpoint constructs the processor directly
+            "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+            return_value=processor,
+        ),
+        patch(  # test-quality-ok: polling decision is imported inside the endpoint
+            "litellm.proxy.response_polling.polling_handler.should_use_polling_for_request",
+            return_value=False,
+        ),
+        patch(  # test-quality-ok: the endpoint reads the proxy singletons at call time
+            "litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging
+        ),
+        patch(  # test-quality-ok: the endpoint reads the proxy singletons at call time
+            "litellm.proxy.proxy_server.llm_router", MagicMock()
+        ),
+    ):
+        result: Final = await responses_api(
+            request=_request_for("POST", "/v1/responses", json.dumps(body).encode()),
+            fastapi_response=FastAPIResponse(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+        )
+
+    assert result is queued
+    assert result.model_dump().get("background_options") is None
+    stored_response: Final = managed_files.store_unified_object_id.await_args.kwargs["file_object"]
+    assert stored_response.model_dump().get("background_options") == stored
 
 
 @pytest.mark.asyncio
@@ -1714,7 +1789,7 @@ async def test_a_streamed_background_create_bills_its_finished_response_once_und
             proxy_logging,
             stream,
             UserAPIKeyAuth(api_key="sk-creator"),
-            {"litellm_metadata": {"tags": ["nightly"]}},
+            {"litellm_metadata": {"tags": ["nightly"]}, "background_options": {"completion_window": "2h"}},
         ):
             billed_before_each_event.append(len(table.rows))
         await _bill_finished_background_response(
@@ -1730,6 +1805,7 @@ async def test_a_streamed_background_create_bills_its_finished_response_once_und
     (billed,) = spend_events.payloads
     assert billed["metadata"]["user_api_key_hash"] == hash_token("sk-creator")
     assert billed["request_tags"] == ["nightly"]
+    assert [row.file_object.get("background_options") for row in table.rows] == [{"completion_window": "2h"}]
 
 
 @pytest.mark.asyncio
@@ -3390,7 +3466,9 @@ class TestResponsesWSFirstFrameModelAuth:
         refusal = RateLimitError(message="crossed budget", llm_provider="", model="")
 
         async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
-            data["litellm_metadata"]["standard_logging_guardrail_information"] = [{"guardrail_cost": 0.5}]
+            data["litellm_metadata"]["standard_logging_guardrail_information"] = [
+                proxy_recorded(StandardLoggingGuardrailInformation(guardrail_cost=0.5))
+            ]
             if outcome == "blocked":
                 raise blocked
             return {**data, "input": "my email is <EMAIL_ADDRESS>"}
@@ -4648,7 +4726,9 @@ class TestResponsesWSFirstFrameModelAuth:
         clock_jumps = []
 
         async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
-            recorded = [{"guardrail_cost": guardrail_costs[data["input"]]}]
+            recorded = [
+                proxy_recorded(StandardLoggingGuardrailInformation(guardrail_cost=guardrail_costs[data["input"]]))
+            ]
             return {
                 **data,
                 "litellm_metadata": {**data["litellm_metadata"], "standard_logging_guardrail_information": recorded},
@@ -7209,6 +7289,26 @@ class TestResponsesInputTokens:
         }
         counter.assert_not_awaited()
 
+    def test_web_search_call_without_id_returns_400_naming_id(self):
+        response, counter = self._post_input_tokens(
+            {
+                "model": "gpt-4o",
+                "input": [
+                    {
+                        "type": "web_search_call",
+                        "status": "completed",
+                        "action": {"type": "open_page", "url": "https://example.com/"},
+                    }
+                ],
+            }
+        )
+
+        assert response.status_code == 400, response.text
+        error: Final = response.json()["error"]
+        assert (error["type"], error["param"]) == ("invalid_request_error", "input[0].id")
+        assert "input[0].id: Field required" in error["message"]
+        counter.assert_not_awaited()
+
     def test_invalid_tools_returns_openai_400(self):
         response, counter = self._post_input_tokens({"model": "gpt-4o", "input": "hi", "tools": "not-a-list"})
 
@@ -7219,9 +7319,10 @@ class TestResponsesInputTokens:
         assert error["message"].startswith("tools: ")
         counter.assert_not_awaited()
 
-    def test_invalid_tools_are_dropped_under_drop_params(self) -> None:
+    @pytest.mark.parametrize("flag", ("drop_params", "best_effort"))
+    def test_invalid_tools_are_dropped_under_drop_params(self, flag: str) -> None:
         response, counter = self._post_input_tokens(
-            {"model": "gpt-4o", "input": "hi", "tools": [5, {"type": "web_search"}], "drop_params": True}
+            {"model": "gpt-4o", "input": "hi", "tools": [5, {"type": "web_search"}], flag: True}
         )
 
         assert response.status_code == 200, response.text
