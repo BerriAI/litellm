@@ -3,6 +3,7 @@ Translate from OpenAI's `/v1/chat/completions` to Groq's `/v1/chat/completions`
 """
 
 from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Final, Literal, cast, overload
 
 import httpx
@@ -12,6 +13,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.common_utils import strip_litellm_internal_message_fields
+from litellm.llms.base_llm.chat.transformation import ChatCallTarget, with_class_defaults
 from litellm.llms.openai.chat.gpt_transformation import (
     OpenAIChatCompletionStreamingHandler,
 )
@@ -369,6 +371,18 @@ class GroqChatConfig(OpenAILikeChatConfig):
             return "auto"
 
         return cast(Literal["auto", "default", "flex"], original_service_tier)
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_base=target.api_base
+            or litellm.api_base
+            or get_secret_str("GROQ_API_BASE")
+            or "https://api.groq.com/openai/v1",
+            api_key=target.api_key or litellm.api_key or litellm.groq_key or get_secret_str("GROQ_API_KEY"),
+            headers=target.headers or litellm.headers,
+            optional_params=with_class_defaults(target.optional_params, type(self).get_config()),
+        )
 
 
 class GroqChatCompletionStreamingHandler(OpenAIChatCompletionStreamingHandler):

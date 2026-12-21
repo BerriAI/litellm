@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.core_helpers import (
     process_response_headers,
     stamp_litellm_bill_on_usage,
 )
+from litellm.litellm_core_utils.hidden_params import PricedAtStreamEnd
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.logging_utils import LiteLLMLoggingObject
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -122,6 +123,10 @@ def response_timing_metrics(
 
 _HIDDEN_PARAMS_DICT: Final = TypeAdapter(dict[str, object])
 _OPAQUE_REQUEST_KWARGS: Final = TypeAdapter(object)
+_DECISIONS_CALL_TYPES: Final = frozenset(
+    call_type.value
+    for call_type in (CallTypes.decisions, CallTypes.adecisions, CallTypes.systemone, CallTypes.asystemone)
+)
 
 
 def _hidden_params_mapping(hidden_params: object) -> Mapping[str, object]:
@@ -152,8 +157,19 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
 
 
-def _called_bedrock_url(logging_obj: LiteLLMLoggingObject) -> str | None:
-    if getattr(logging_obj, "custom_llm_provider", None) != "bedrock":
+def _is_vertex_decisions(logging_obj: LiteLLMLoggingObject) -> bool:
+    return (
+        getattr(logging_obj, "custom_llm_provider", None) == "vertex_ai"
+        and getattr(logging_obj, "call_type", None) in _DECISIONS_CALL_TYPES
+    )
+
+
+def _reports_called_url(logging_obj: LiteLLMLoggingObject) -> bool:
+    return getattr(logging_obj, "custom_llm_provider", None) == "bedrock" or _is_vertex_decisions(logging_obj)
+
+
+def _called_url(logging_obj: LiteLLMLoggingObject) -> str | None:
+    if not _reports_called_url(logging_obj):
         return None
     litellm_params: Final[object] = logging_obj.model_call_details.get("litellm_params")
     called: Final[object] = _hidden_params_mapping(litellm_params).get("api_base")
@@ -161,8 +177,10 @@ def _called_bedrock_url(logging_obj: LiteLLMLoggingObject) -> str | None:
 
 
 def _reported_api_base(configured: str | None, logging_obj: LiteLLMLoggingObject) -> str | None:
-    called: Final = _called_bedrock_url(logging_obj)
-    if configured is None or called is None or _origin(called) == _origin(configured):
+    called: Final = _called_url(logging_obj)
+    if called is None or (configured is None and not _is_vertex_decisions(logging_obj)):
+        return configured
+    if configured is not None and _origin(called) == _origin(configured):
         return configured
     return _origin(called)
 
@@ -178,6 +196,14 @@ def _defer_fresh_stream_cost(result: object, cache_hit: bool | None) -> None:
 
 def _is_fresh_stream_head(result: object, logging_obj: LiteLLMLoggingObject, cache_hit: bool | None) -> bool:
     return logging_obj.stream is True and cache_hit is not True and not isinstance(result, BaseModel)
+
+
+def _stream_start_cost(
+    result: object, logging_obj: LiteLLMLoggingObject, cache_hit: bool | None, response_cost: float | None
+) -> float | None:
+    if _is_fresh_stream_head(result, logging_obj, cache_hit):
+        return logging_obj.defer_fixed_margin_to_stream_end(response_cost)
+    return response_cost
 
 
 class ResponseMetadata:
@@ -212,11 +238,22 @@ class ResponseMetadata:
         ## ADD OTHER HIDDEN PARAMS
         model_info: Final = kwargs.get("model_info", {}) or {}
         model_id: Final = model_info.get("id", None)
-        response_cost: Final = logging_obj.response_cost_calculator(
-            result=self.result,
-            litellm_model_name=model,
-            router_model_id=model_id,
-            cache_hit=cache_hit,
+        cost_params: Final = (
+            {}
+            if isinstance(self.result, PricedAtStreamEnd)
+            else {
+                "response_cost": _stream_start_cost(
+                    self.result,
+                    logging_obj,
+                    cache_hit,
+                    logging_obj.response_cost_calculator(
+                        result=self.result,
+                        litellm_model_name=model,
+                        router_model_id=model_id,
+                        cache_hit=cache_hit,
+                    ),
+                )
+            }
         )
         new_params: Final = {
             "litellm_call_id": getattr(logging_obj, "litellm_call_id", None),
@@ -225,9 +262,7 @@ class ResponseMetadata:
                 logging_obj,
             ),
             "model_id": model_id,
-            "response_cost": logging_obj.defer_fixed_margin_to_stream_end(response_cost)
-            if _is_fresh_stream_head(self.result, logging_obj, cache_hit)
-            else response_cost,
+            **cost_params,
             "additional_headers": process_response_headers(
                 self._get_additional_headers_from_hidden_params() or {},
                 preserve_litellm_internal_headers=True,
@@ -282,7 +317,7 @@ class ResponseMetadata:
         # 2. Add callback processing duration
         #########################################################
         callback_duration_ms: Final[float | None] = getattr(logging_obj, "callback_duration_ms", None)
-        if callback_duration_ms is not None:
+        if callback_duration_ms is not None and not isinstance(self.result, PricedAtStreamEnd):
             self._update_hidden_params(
                 {
                     "callback_duration_ms": round(callback_duration_ms, 4),
