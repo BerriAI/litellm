@@ -9,7 +9,7 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm import verbose_logger
-from litellm.constants import SUBSCRIPTION_BACKED_PROVIDERS
+from litellm.constants import PROVIDERS_WHOSE_ROW_DESCRIBES_AN_UNPREFIXED_BASE_MODEL, SUBSCRIPTION_BACKED_PROVIDERS
 from litellm.cost.shared.model_info import model_info_for_cost as cost_map_model_info
 from litellm.cost.shared.response_usage import get_response_model as _get_response_model
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
@@ -221,8 +221,10 @@ def provider_base_model_key(base_model: object, model: object, custom_llm_provid
         model if isinstance(model, str) else None,
         custom_llm_provider if isinstance(custom_llm_provider, str) else None,
     )
+    if provider not in PROVIDERS_WHOSE_ROW_DESCRIBES_AN_UNPREFIXED_BASE_MODEL:
+        return None
     key: Final = f"{provider}/{base_model}"
-    entry: Final = raw_cost_map_entry(key) if provider else None
+    entry: Final = raw_cost_map_entry(key)
     served_by_provider: Final = entry is not None and cost_map_entry_foreign_provider(entry, provider) is None
     return key if served_by_provider and cost_map_key_prices_anything(key) else None
 

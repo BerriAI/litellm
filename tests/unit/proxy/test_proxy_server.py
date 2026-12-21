@@ -3605,7 +3605,7 @@ async def test_update_config_success_callback_normalization(monkeypatch):
                 "litellm_params": {"model": "azure/gpt-4.1-mini"},
                 "model_info": {"base_model": "gpt-4.1-mini"},
             },
-            "expected": "azure/gpt-4.1-mini",
+            "expected": "gpt-4.1-mini",
         },
         {
             "model": {
@@ -3714,12 +3714,12 @@ def _register_base_model_rows(
             id="provider-prefixed row served by another provider keeps the base model's own row",
         ),
         pytest.param(
-            {"model": "vertex_ai/base-model-60121"},
-            {"litellm_provider": "vertex_ai-anthropic_models", "input_cost_per_token": 1e-06},
-            "vertex_ai/base-model-60121",
-            1000,
-            1e-06,
-            id="provider row under a subtype of the deployment provider is the row billing uses",
+            {"model": "azure/base-model-60121"},
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06},
+            "base-model-60121",
+            2000,
+            3e-06,
+            id="another provider's priced row keeps the base model's own row",
         ),
     ],
 )
