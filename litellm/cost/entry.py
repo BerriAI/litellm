@@ -40,6 +40,7 @@ from litellm.cost.shared.candidates import (
 )
 from litellm.cost.shared.constants import (
     CALL_TYPES_WITH_DEDICATED_PRICING,
+    SPEECH_CALL_TYPES,
 )
 from litellm.cost.shared.cost_request import CostRequest, ResolvedCandidate
 from litellm.cost.shared.model_resolution import (
@@ -79,6 +80,12 @@ from litellm.cost.tools.a2a import A2ACostCalculator
 from litellm.cost.tools.mcp import MCPCostCalculator
 from litellm.cost.transcription.route import transcription_cost
 from litellm.cost.video.route import video_cost
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    attribute_or_none,
+    claude_subscription_covers_cost,
+    claude_subscription_usage,
+)
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
@@ -159,6 +166,14 @@ def _response_carries_usage(completion_response: object) -> bool:
         isinstance(completion_response, (BaseModel, dict))
         or isinstance(completion_response, HttpxBinaryResponseContent)
         and completion_response.usage is not None
+    )
+
+
+def _sets_a_speech_price(row: ModelInfo) -> bool:
+    """Whether ``row`` sets a price speech is billed by. Speech is never billed per second."""
+    return any(
+        row.get(key) is not None
+        for key in ("input_cost_per_character", "input_cost_per_token", "output_cost_per_token")
     )
 
 
@@ -252,7 +267,7 @@ def _cost_request(
         explicit_pricing,
     )
     request_pricing_provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else None
-    deployment_model_info: Final = (
+    deployment_row: Final = (
         foreign_deployment_model_info(
             router_model_id,
             custom_pricing,
@@ -260,6 +275,11 @@ def _cost_request(
         )
         if requested_model_info_override is None and call_type not in CALL_TYPES_WITH_DEDICATED_PRICING
         else None
+    )
+    deployment_model_info: Final = (
+        None
+        if deployment_row is not None and call_type in SPEECH_CALL_TYPES and not _sets_a_speech_price(deployment_row)
+        else deployment_row
     )
     model_info_override: Final = requested_model_info_override or deployment_model_info
     raw_candidates: Final = (
@@ -382,9 +402,16 @@ def completion_cost(
         custom_cost_per_token=custom_cost_per_token,
         custom_cost_per_second=custom_cost_per_second,
         requested_model_info_override=requested_model_info_override,
+        request_set_prices=getattr(litellm_logging_obj, "prices_set_by_request", False) is True,
         router_model_id=router_model_id,
         call_type=infer_call_type(call_type, completion_response),
     )
+    if not provider_cost_is_overridden and not custom_pricing and custom_llm_provider in (None, "anthropic"):
+        details: Final = as_str_mapping(attribute_or_none(litellm_logging_obj, "model_call_details"))
+        if claude_subscription_covers_cost(
+            claude_subscription_usage(details or {"custom_llm_provider": custom_llm_provider}, completion_response)
+        ):
+            return 0.0
     if not provider_cost_is_overridden:
         stated_cost: Final = _header_stated_cost(
             completion_response=completion_response,

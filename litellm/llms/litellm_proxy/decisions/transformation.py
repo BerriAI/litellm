@@ -7,6 +7,7 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
+from litellm.llms.bivia.decisions.transformation import BiviaDecisionsConfig
 from litellm.llms.openai.decisions.transformation import (
     OpenAIDecisionsConfig,
     ir_to_openai_request,
@@ -56,6 +57,7 @@ class _LiteLLMProxyHop(BaseDecisionsConfig):
     api_base_env = ("LITELLM_PROXY_API_BASE",)
     api_key_env = ("LITELLM_PROXY_API_KEY",)
     api_key_required = False
+    provider_request_fields = BiviaDecisionsConfig.provider_request_fields
 
     def get_default_api_base(self) -> str | None:
         return None
@@ -118,6 +120,7 @@ class LiteLLMProxySystemOneConfig(_LiteLLMProxyHop):
         return {
             **body,
             **({"safety_identifier": request.safety_identifier} if request.safety_identifier is not None else {}),
+            **request.provider_fields,
             **_drop_params_field(request),
         }
 
@@ -137,7 +140,7 @@ class LiteLLMProxyDecisionsConfig(_LiteLLMProxyHop, OpenAIDecisionsConfig):
         body: Final = ir_to_openai_request(self.request_model(model), replace(request, audio=(), videos=()))
         if isinstance(body, UnsupportedDecisionsRequest):
             return body
-        return {**body, **_media_fields(request), **_drop_params_field(request)}
+        return {**body, **_media_fields(request), **request.provider_fields, **_drop_params_field(request)}
 
     def parse_response(self, payload: object, request: DecisionsIRRequest) -> DecisionsIRResponse:
         response: Final = _RESPONSE_ADAPTER.validate_python(payload)
