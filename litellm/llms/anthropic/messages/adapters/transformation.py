@@ -16,6 +16,7 @@ from litellm.litellm_core_utils.core_helpers import (
     normalize_drop_params,
     require_attributes,
 )
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params, get_hidden_params
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, openai_service_tier
@@ -296,7 +297,7 @@ def target_keeps_claude_code_billing_header(
 
 
 def _cost_map_lists_as_anthropic(base_model: str) -> bool:
-    entry: Final = as_str_mapping(litellm.model_cost.get(base_model.removeprefix("anthropic/")))
+    entry: Final = GetModelCostMap.loaded_model_cost_map().get(base_model.removeprefix("anthropic/"))
     return entry is not None and entry.get("litellm_provider") == "anthropic"
 
 
