@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterable, Iterator
+from collections.abc import AsyncIterable, Iterator, Mapping
 from typing import Final
 
 import pytest
@@ -10,7 +10,10 @@ import litellm
 from litellm.caching.caching import Cache
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.llms.anthropic.messages.native.agentic_streaming_iterator import AgenticAnthropicStreamingIterator
+from litellm.llms.anthropic.messages.native.agentic_streaming_iterator import (
+    AgenticAnthropicStreamingIterator,
+    anthropic_message_from_sse,
+)
 from litellm.llms.anthropic.messages.native.response_cache import (
     AnthropicMessagesStreamCacheWriter,
     CachedAnthropicMessagesStreamIterator,
@@ -117,9 +120,15 @@ async def _keyed_chat_text(cache_key: str, mock_text: str) -> object:
     return reply.choices[0].message.content  # pyright: ignore[reportAttributeAccessIssue]  # a non-stream reply holds Choices
 
 
+async def _served_message(reply: object) -> Mapping[str, object] | None:
+    if isinstance(reply, AsyncIterable):
+        return anthropic_message_from_sse([b"".join([bytes(chunk) async for chunk in reply])])
+    return reply if isinstance(reply, Mapping) else None
+
+
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "streamed"])
 @pytest.mark.asyncio
-async def test_a_keyed_call_leaves_the_chat_entry_under_its_cache_key_serving_chat_calls(
+async def test_a_keyed_native_call_serves_the_chat_entry_under_its_cache_key_as_an_anthropic_message(
     monkeypatch: pytest.MonkeyPatch, server: RecordingServer, stream: bool
 ) -> None:
     monkeypatch.setattr(
@@ -128,16 +137,15 @@ async def test_a_keyed_call_leaves_the_chat_entry_under_its_cache_key_serving_ch
         Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["acompletion", "anthropic_messages"]),
     )
     assert await _keyed_chat_text("caller-key", "first answer") == "first answer"
-    server.expected_requests = 1
-    server.enqueue(_STREAM if stream else ResponseSpec(body=MESSAGES_RESPONSE))
+    server.expected_requests = 0
 
-    reply: Final = await _amessages(_azure_ai_call(server, stream=stream, cache_key="caller-key"))
-    if isinstance(reply, AsyncIterable):
-        assert b"".join([bytes(chunk) async for chunk in reply]) == _SENT
-    else:
-        assert reply == MESSAGES_RESPONSE
+    message: Final = await _served_message(
+        await _amessages(_azure_ai_call(server, stream=stream, cache_key="caller-key"))
+    )
     await _cache_writes()
 
+    assert message is not None
+    assert (message["type"], message["content"]) == ("message", [{"type": "text", "text": "first answer"}])
     assert await _keyed_chat_text("caller-key", "second answer") == "first answer"
 
 

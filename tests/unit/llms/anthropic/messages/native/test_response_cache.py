@@ -971,7 +971,7 @@ async def test_a_streamed_call_whose_cache_key_holds_an_entry_its_bridge_cannot_
 
 @pytest.mark.respx(assert_all_called=False)
 @pytest.mark.asyncio
-async def test_on_a_semantic_cache_a_streamed_call_near_a_chat_entry_streams_from_the_provider_and_stores_its_reply(
+async def test_on_a_semantic_cache_a_streamed_call_near_a_chat_entry_replays_it_as_an_anthropic_stream(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, caller_cache_key: str
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -985,11 +985,9 @@ async def test_on_a_semantic_cache_a_streamed_call_near_a_chat_entry_streams_fro
     text: Final = await _streamed_chat_bridge_text(caller_cache_key)
     await _await_cache_writes()
 
-    stored: Final = tuple(json.loads(call.request.content)["points"][0]["payload"] for call in stored_points.calls)
-    assert text == "BETA"
-    assert json.loads(provider.calls.last.request.content)["stream"] is True
-    assert len(stored) == 1
-    assert "BETA" in stored[0]["response"]
+    assert text == "ALPHA"
+    assert provider.call_count == 0
+    assert stored_points.call_count == 0
 
 
 async def _responses_call(cache_key: str) -> object:
@@ -1183,6 +1181,46 @@ async def test_a_streamed_messages_entry_under_the_caller_cache_key_is_replayed_
     assert upstream.call_count == 1
 
 
+async def _native_json_text(cache_key: str) -> tuple[str, ...]:
+    response: Final = await _native_json_call(cache_key=cache_key)
+    assert response["type"] == "message"
+    return tuple(block["text"] for block in response["content"])
+
+
+async def _native_streamed_text(cache_key: str) -> tuple[str, ...]:
+    return _text_deltas(_sse_payloads(await _native_stream_call(cache_key=cache_key)))
+
+
+@pytest.mark.parametrize(
+    "native_text", [pytest.param(_native_json_text, id="json"), pytest.param(_native_streamed_text, id="streamed")]
+)
+@pytest.mark.parametrize(
+    "cache_other_endpoints_entry",
+    [
+        pytest.param(_cache_a_chat_completion_entry, id="chat-entry"),
+        pytest.param(_cache_a_responses_api_entry, id="responses-entry"),
+    ],
+)
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_native_messages_call_serves_another_endpoints_entry_under_the_caller_cache_key_as_an_anthropic_message(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    cache_other_endpoints_entry: Callable[[str], Awaitable[None]],
+    native_text: Callable[[str], Awaitable[tuple[str, ...]]],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post(url__regex=_VLLM_CHAT_URL).mock(return_value=httpx.Response(200, json=_CHAT_BODY))
+    respx_mock.post(url__regex=_RESPONSES_URL).mock(return_value=httpx.Response(200, json=_RESPONSES_BODY))
+    messages_upstream: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(side_effect=_anthropic_reply)
+    await cache_other_endpoints_entry(caller_cache_key)
+    await _await_cache_writes()
+
+    assert await native_text(caller_cache_key) == ("ALPHA",)
+    assert messages_upstream.call_count == 0
+
+
 @pytest.mark.usefixtures("router_redis")
 @pytest.mark.asyncio
 async def test_a_chat_entry_under_messages_calls_keeps_serving_chat_calls_after_redis_goes_down(
@@ -1205,8 +1243,8 @@ async def test_a_chat_entry_under_messages_calls_keeps_serving_chat_calls_after_
     redis_backed.cache.async_redis_conn_pool.connection_kwargs["server"].connected = False
     after_redis_went_down: Final = await _chat_call(caller_cache_key)
 
-    assert [response["content"] for response in messages_replies] == [[{"type": "text", "text": "BRAVO"}]] * 2
-    assert messages_upstream.call_count == 2
+    assert [response["content"] for response in messages_replies] == [[{"type": "text", "text": "ALPHA"}]] * 2
+    assert messages_upstream.call_count == 0
     assert getattr(after_redis_went_down, "object", None) == "chat.completion"
     assert chat_upstream.call_count == 1
 
@@ -1279,6 +1317,73 @@ async def test_a_streamed_web_search_reply_replayed_to_a_json_call_keeps_its_sea
         {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "greek letters"}},
         {"type": "text", "text": "ALPHA", "citations": [_SEARCH_CITATION]},
     ]
+    assert upstream.call_count == 1
+
+
+_FULL_USAGE: Final = {
+    "input_tokens": 10,
+    "cache_creation_input_tokens": 2,
+    "cache_read_input_tokens": 3,
+    "cache_creation": {"ephemeral_5m_input_tokens": 2, "ephemeral_1h_input_tokens": 0},
+    "output_tokens": 3,
+    "server_tool_use": {"web_search_requests": 1},
+    "service_tier": "standard",
+}
+_START_USAGE: Final = {key: value for key, value in _FULL_USAGE.items() if key != "server_tool_use"}
+_DELTA_USAGE: Final = {key: value for key, value in _FULL_USAGE.items() if key not in ("cache_creation", "service_tier")}
+
+
+def _anthropic_full_usage_reply(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content).get("stream") is True:
+        events: Final = (
+            _sse(
+                {
+                    "type": "message_start",
+                    "message": {**_anthropic_response("msg_stream_1", ""), "content": [], "usage": _START_USAGE},
+                }
+            ),
+            *STREAM_EVENTS[1:4],
+            _sse({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": _DELTA_USAGE}),
+            STREAM_EVENTS[5],
+        )
+        return httpx.Response(200, content=b"".join(events), headers={"content-type": "text/event-stream"})
+    return httpx.Response(200, json={**_anthropic_response("msg_json", "BRAVO"), "usage": _FULL_USAGE})
+
+
+async def _json_usage(cache_key: str) -> Mapping[str, object]:
+    return (await _native_json_call(cache_key=cache_key))["usage"]
+
+
+async def _streamed_usage(cache_key: str) -> Mapping[str, object]:
+    events: Final = _sse_payloads(await _native_stream_call(cache_key=cache_key))
+    start: Final = next(event["message"]["usage"] for event in events if event["type"] == "message_start")
+    delta: Final = next(event["usage"] for event in events if event["type"] == "message_delta")
+    return {**start, **{key: value for key, value in delta.items() if value is not None}}
+
+
+@pytest.mark.parametrize(
+    "first_call, replayed_call",
+    [
+        pytest.param(_streamed_usage, _json_usage, id="stream-replayed-as-json"),
+        pytest.param(_json_usage, _streamed_usage, id="json-replayed-as-stream"),
+    ],
+)
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_reply_replayed_in_the_other_stream_mode_keeps_its_full_usage(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    first_call: Callable[[str], Awaitable[Mapping[str, object]]],
+    replayed_call: Callable[[str], Awaitable[Mapping[str, object]]],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(side_effect=_anthropic_full_usage_reply)
+
+    fresh: Final = await first_call(caller_cache_key)
+    replayed: Final = await replayed_call(caller_cache_key)
+
+    assert fresh == replayed == _FULL_USAGE
     assert upstream.call_count == 1
 
 

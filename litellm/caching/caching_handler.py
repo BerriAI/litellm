@@ -329,6 +329,61 @@ def _responses_reply_from_chat_entry(
     )
 
 
+def _messages_call_stays_native(kwargs: Mapping[str, object]) -> bool:
+    from litellm.messages.dispatch import messages_target
+    from litellm.rust_bridge.catalog import Target
+
+    model: Final = kwargs.get("model")
+    provider: Final = kwargs.get("custom_llm_provider")
+    api_base: Final = kwargs.get("api_base")
+    return isinstance(model, str) and messages_target(
+        model,
+        provider if isinstance(provider, str) else None,
+        kwargs.get("model_info"),
+        api_base if isinstance(api_base, str) else None,
+    ) in (Target.MESSAGES, Target.MESSAGES_PASSTHROUGH)
+
+
+def _anthropic_message_from_entry(entry: Mapping[str, object]) -> Mapping[str, object] | None:
+    if entry.get("object") == "response":
+        from litellm.llms.anthropic.messages.responses_adapters.transformation import (
+            LiteLLMAnthropicToResponsesAPIAdapter,
+        )
+
+        try:
+            response: Final = ResponsesAPIResponse.model_validate(entry)
+        except ValidationError:
+            return None
+        return LiteLLMAnthropicToResponsesAPIAdapter().translate_response(response)
+    if not _is_chat_completion_cached_dict(entry):
+        return None
+    from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
+    from litellm.utils import convert_to_model_response_object
+
+    chat_response: Final = convert_to_model_response_object(
+        response_object=dict(entry), model_response_object=ModelResponse(), preserve_stored_finish_reason=True
+    )
+    if not isinstance(chat_response, ModelResponse):
+        return None
+    return LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(chat_response)
+
+
+def _message_from_another_endpoints_entry(
+    call_type: str, kwargs: Mapping[str, object], cached_result: object
+) -> Mapping[str, object] | None:
+    cached: Final = as_str_mapping(cached_result)
+    cache: Final = litellm.cache
+    if cached is None or cache is None or call_type not in _MESSAGES_CALL_TYPES:
+        return None
+    if not cache.is_semantic_cache() and not _messages_call_stays_native(kwargs):
+        return None
+    message: Final = _anthropic_message_from_entry(
+        {key: value for key, value in cached.items() if key not in _STORED_ENTRY_FIELDS}
+    )
+    stored: Final = {key: value for key, value in cached.items() if key in _STORED_ENTRY_FIELDS}
+    return None if message is None else {**message, **stored}
+
+
 @dataclass(frozen=True, slots=True)
 class _UnservedEntry:
     cache_key: object
@@ -1348,11 +1403,14 @@ class LLMCachingHandler:
             verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
             self._forget_worker_copy()
             return None
-        if _cached_entry_does_not_fit(call_type, cached_result):
-            verbose_logger.debug("LiteLLM Cache: cached entry does not fit this call, treating it as a miss")
-            self._leave_unserved_entry(call_type, cached_result)
-            return None
-        return _in_requested_stream_mode(call_type, new_kwargs, cached_result)
+        if not _cached_entry_does_not_fit(call_type, cached_result):
+            return _in_requested_stream_mode(call_type, new_kwargs, cached_result)
+        message: Final = _message_from_another_endpoints_entry(call_type, new_kwargs, cached_result)
+        if message is not None:
+            return _in_requested_stream_mode(call_type, new_kwargs, message)
+        verbose_logger.debug("LiteLLM Cache: cached entry does not fit this call, treating it as a miss")
+        self._leave_unserved_entry(call_type, cached_result)
+        return None
 
     async def _read_entry_that_fits(self, call_type: str, request_kwargs: Mapping[str, object]) -> object:
         handed_over: Final = self.entry_from_calling_handler
