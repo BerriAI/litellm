@@ -1348,6 +1348,33 @@ async def test_unrelated_edit_does_not_backfill_legacy_oauth_binding():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_edit", [False, True], ids=["repair_events", "reject_incompatible_transport"])
+async def test_a_bad_event_snapshot_does_not_change_which_edits_are_allowed(protocol_edit: bool):
+    from litellm.types.mcp_server.mcp_server_manager import MCPServerEventsConfig
+
+    prisma = _mock_prisma()
+    table = prisma.db.litellm_mcpservertable
+    stored = models.LiteLLM_MCPServerTable.model_construct(
+        server_id="test-server", transport="sse", events="{", env={}, env_vars=[]
+    )
+    table.find_unique.return_value = stored
+    table.update.side_effect = lambda where, data: stored.model_copy(update=data)
+    snapshots = []
+    if protocol_edit:
+        edit = UpdateMCPServerRequest(server_id=stored.server_id, mcp_info={"protocol_version": "2026-07-28"})
+        with pytest.raises(HTTPException) as error:
+            await update_mcp_server(prisma, edit, "admin", snapshot_before=snapshots.append)
+        assert error.value.status_code == 400
+        assert "Modern MCP requires HTTP or stdio" in str(error.value.detail)
+        table.update.assert_not_awaited()
+    else:
+        replacement = MCPServerEventsConfig(enabled=False)
+        repair = UpdateMCPServerRequest(server_id=stored.server_id, events=replacement)
+        saved = await update_mcp_server(prisma, repair, "admin", snapshot_before=snapshots.append)
+        assert saved.events == replacement
+        assert snapshots == [None]
+
+@pytest.mark.asyncio
 async def test_issuer_edit_does_not_rebind_resubmitted_saved_client():
     prisma = _mock_prisma()
     existing = models.LiteLLM_MCPServerTable.model_construct(
