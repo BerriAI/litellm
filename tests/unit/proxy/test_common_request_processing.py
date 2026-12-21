@@ -4050,7 +4050,7 @@ class TestGuardrailBlockErrorPayloadNeverStringifiesNone:
         from litellm.exceptions import ContextWindowExceededError
         from litellm.proxy.common_request_processing import proxy_exception_from_route_error, sse_error_payload
 
-        overflow = ContextWindowExceededError(
+        overflow: Final = ContextWindowExceededError(
             message="prompt is too long: 1350057 tokens > 1000000 maximum", model="claude", llm_provider="anthropic"
         )
         error_status, streamed = sse_error_payload(overflow)
