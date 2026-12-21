@@ -406,7 +406,9 @@ def alerting_proxy() -> Iterator[AlertingProxy]:
 
 
 @pytest.mark.asyncio
-async def test_finished_mcp_tool_call_never_alerts_while_a_pending_completion_still_does(alerting_proxy):
+async def test_finished_mcp_tool_call_never_alerts_while_a_pending_completion_still_does(
+    alerting_proxy: AlertingProxy,
+) -> None:
     tool_call: Final = alerting_proxy.logger.convert_mcp_to_llm_format(
         MCPPreCallRequestObject(tool_name="echo", arguments={"text": "ok"}), {}
     )
