@@ -2202,6 +2202,8 @@ def _call_type_for_route(route: str | None, *, method: str | None = None) -> str
         return endpoint_call_type
     if normalized_route == "/videos" and method == "POST":
         return "avideo_generation"
+    if re.fullmatch(r"/realtime/calls/[^/]+/attach", normalized_route):
+        return CallTypes.arealtime_calls.value
     call_types: Final = get_call_types_for_route(route)
     if not call_types:
         return None
