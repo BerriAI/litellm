@@ -3,7 +3,7 @@ import secrets
 import signal
 import textwrap
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -17,6 +17,8 @@ from integration._support.client import Gateway, Scenario, eventually, gateway_f
 from integration._support.database import write_rows
 from integration._support.mcp import (
     INITIALIZE,
+    EntryPoint,
+    McpCaller,
     McpPeer,
     Outcome,
     ScriptedTool,
@@ -272,15 +274,15 @@ def _route_call(gateway: Gateway, headers: dict[str, str], name: str, tool: str)
     return _toolset_rpc(gateway, headers, name, "tools/call", {"name": tool, "arguments": dict(ADD)})
 
 
-def _strict_config(directory: Path) -> Path:
+def _config_with(directory: Path, section: str, settings: Mapping[str, bool]) -> Path:
     base: Final = yaml.safe_load((Path(__file__).resolve().parents[1] / "proxy_config.yaml").read_text())
-    strict: Final = {
-        **base,
-        "general_settings": {**base.get("general_settings", {}), "require_key_mcp_access_defined": True},
-    }
-    path: Final = directory / "require_key_mcp_access.yaml"
-    path.write_text(yaml.safe_dump(strict))
+    path: Final = directory / f"{section}.yaml"
+    path.write_text(yaml.safe_dump({**base, section: {**base.get(section, {}), **settings}}))
     return path
+
+
+def _strict_config(directory: Path) -> Path:
+    return _config_with(directory, "general_settings", {"require_key_mcp_access_defined": True})
 
 
 def test_mcp_rest_toolset_name_narrows_the_list_and_serves_the_call_for_a_team_key_and_a_dashboard_member(
@@ -580,6 +582,46 @@ def test_a_key_that_declares_toolsets_is_denied_while_the_toolset_table_is_unrea
         key: Final = _bearer(scenario.key(team_id=team_id, object_permission={"mcp_toolsets": [toolset_id]}))
         with _toolset_table_offline(private.database_url):
             _assert_denied_like_a_team(private, peer, key, first, second)
+
+
+@pytest.mark.parametrize("entry", ("mcp", "server_mcp", "root", "sse"))
+def test_a_key_whose_only_toolset_is_dead_reaches_no_team_server_on_any_entry_point(
+    gateway: Gateway, entry: EntryPoint
+) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        alias: Final = "lit12218e" + uuid.uuid4().hex[:6]
+        server_id: Final = register_mcp(scenario, peer, alias)
+        team_id: Final = scenario.team(object_permission={"mcp_servers": [server_id]})
+        key: Final = scenario.key(team_id=team_id, object_permission={"mcp_toolsets": [str(uuid.uuid4())]})
+        caller: Final = McpCaller(gateway, key, entry, alias)
+        peer.drain()
+        called: Final = caller.call(f"{alias}-add", ADD)
+        assert called.error is not None and called.text != "9", called.raw
+        assert tool_calls(peer.drain()) == ()
+        listed: Final = caller.list_tools()
+        assert not any(name.startswith(alias) for name in listed.tools), listed.raw
+
+
+def test_a_personal_key_whose_only_toolset_is_dead_inherits_no_team_server(gateway: Gateway, tmp_path: Path) -> None:
+    config: Final = _config_with(tmp_path, "litellm_settings", {"personal_key_model_access_from_teams": True})
+    with (
+        owned_proxy(gateway, tmp_path, {}, config=config) as personal,
+        mcp_peer() as peer,
+        personal.scenario() as scenario,
+    ):
+        server_id: Final = register_mcp(scenario, peer, "lit12218p" + uuid.uuid4().hex[:6])
+        user_id: Final = scenario.member(scenario.team(object_permission={"mcp_servers": [server_id]}))
+        dead: Final = _bearer(scenario.key(user_id=user_id, object_permission={"mcp_toolsets": [str(uuid.uuid4())]}))
+        control: Final = _bearer(scenario.key(user_id=user_id))
+
+        assert _server_tools(personal, dead, server_id).tools == ()
+        peer.drain()
+        refused: Final = _rest_call(personal, dead, "multiply", server_id)
+        assert not refused.ok and refused.text != "20", refused.raw
+        assert tool_calls(peer.drain()) == ()
+        assert set(_server_tools(personal, control, server_id).tools) == {"add", "multiply", "fail"}
+        served: Final = _rest_call(personal, control, "multiply", server_id)
+        assert served.ok and served.text == "20", served.raw
 
 
 def test_a_member_added_after_the_team_was_cached_sees_the_toolset_on_every_following_request(

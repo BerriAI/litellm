@@ -1047,6 +1047,21 @@ def test_ungranted_key_gets_no_gateway_tools_and_the_peer_is_never_reached(gatew
 
 
 @pytest.mark.parametrize("surface", ("chat", "responses", "messages"))
+def test_a_key_whose_only_toolset_is_dead_hands_the_model_no_team_tools(gateway: Gateway, surface: Surface) -> None:
+    with _rig(gateway, surface) as rig:
+        team: Final = rig.scenario.team(object_permission={"mcp_servers": [rig.server_id]})
+        dead: Final = rig.scenario.key(team_id=team, object_permission={"mcp_toolsets": [str(uuid.uuid4())]})
+        response: Final = rig.send(dead, [AUTO])
+        assert _peer_add_calls(rig.peer) == (), "a dead toolset reached the team's peer"
+        requests: Final = rig.upstream_tools()
+        assert requests and all(rig.tool not in names for names in requests), requests
+        assert response.status_code in (200, 400, 401, 403), response.text
+        rig.send(rig.scenario.key(team_id=team), [AUTO])
+        inherited: Final = rig.upstream_tools()
+        assert inherited and rig.tool in inherited[0], inherited
+
+
+@pytest.mark.parametrize("surface", ("chat", "responses", "messages"))
 def test_allowed_tools_narrows_the_tool_list_handed_to_the_model(gateway: Gateway, surface: Surface) -> None:
     with _rig(gateway, surface) as rig:
         key: Final = _granted_key(rig)
