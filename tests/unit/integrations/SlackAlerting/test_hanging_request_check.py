@@ -465,6 +465,33 @@ async def test_mcp_tool_call_alerts_only_while_it_is_still_running(
 
 
 @pytest.mark.asyncio
+async def test_cancelled_mcp_tool_call_never_alerts(
+    alerting_proxy: AlertingProxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def upstream_tool(**_: object) -> CallToolResult:
+        await asyncio.Event().wait()
+        return CallToolResult(content=[])
+
+    monkeypatch.setattr(operations, "_execute_mcp_tool", upstream_tool)
+
+    with time_machine.travel(START, tick=False):
+        abandoned: Final = asyncio.create_task(
+            operations.execute_mcp_tool(
+                name="abandoned", arguments={}, allowed_mcp_servers=[], start_time=datetime.now(tz=timezone.utc)
+            )
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+        abandoned.cancel()
+        with suppress(asyncio.CancelledError):
+            await abandoned
+
+    await alerting_proxy.tick_at(300)
+
+    assert alerting_proxy.alerted_models() == ()
+
+
+@pytest.mark.asyncio
 async def test_finished_rest_mcp_tool_call_never_alerts(alerting_proxy: AlertingProxy) -> None:
     with time_machine.travel(START, tick=False):
         await alerting_proxy.logger.pre_call_hook(

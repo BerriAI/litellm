@@ -3125,10 +3125,12 @@ class ProxyLogging:
         )
         try:
             yield
-        except BaseException:
-            await self.update_request_status(litellm_call_id=call_id, status="fail")
-            raise
-        await self.update_request_status(litellm_call_id=call_id, status="success")
+        finally:
+            await asyncio.shield(
+                self.update_request_status(
+                    litellm_call_id=call_id, status="success" if sys.exc_info()[1] is None else "fail"
+                )
+            )
 
     async def update_request_status(self, litellm_call_id: object, status: Literal["success", "fail"]):
         # only use this if slack alerting is being used
