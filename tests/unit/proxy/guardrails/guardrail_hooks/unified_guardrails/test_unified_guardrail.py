@@ -3691,6 +3691,35 @@ class TestStreamingScanDedup:
                 ("Checking the weather.", None, "\n[AI-generated] Still checking."),
                 "Checking the weather.\n\n[AI-generated]\n\n\n[AI-generated] Still checking.",
             ),
+            (
+                _MaskingDisclaimerGuardrail,
+                (
+                    "Still grabbing some BLOCKME.\n\n[AI-generated]",
+                    None,
+                    *("Still grabbing some BLOCKME.\n\n[AI-generated]",) * 2,
+                ),
+                "Still grabbing some [masked].\n\n[AI-generated]\n\n"
+                "Still grabbing some [masked].\n\nStill grabbing some [masked].",
+            ),
+            (
+                _MaskingDisclaimerGuardrail,
+                (
+                    "Still grabbing some BLOCKME.\n\n[AI-generated]",
+                    None,
+                    "Almost done with the BLOCKME.\n\n[AI-generated]",
+                ),
+                "Still grabbing some [masked].\n\n[AI-generated]\n\nAlmost done with the [masked].",
+            ),
+            (
+                _LineDisclaimerGuardrail,
+                (
+                    "Still grabbing some BLOCKME.\n[AI-generated]",
+                    None,
+                    *("Still grabbing some BLOCKME.\n[AI-generated]",) * 2,
+                ),
+                "Still grabbing some [masked].\n[AI-generated]\n\n"
+                "Still grabbing some [masked].\n\nStill grabbing some [masked].",
+            ),
         ],
         ids=[
             "note-before-the-answer",
@@ -3766,6 +3795,9 @@ class TestStreamingScanDedup:
             "note-ending-like-the-closing-that-holds-the-closing-text-once-more-sent-without-a-second-closing",
             "masked-note-holding-the-closing-text-sent-without-a-second-closing",
             "note-opening-on-a-new-line-with-the-closing-text-sent-without-a-second-closing",
+            "repeated-note-ending-in-a-masked-word-and-the-closing-text-sent-in-order",
+            "later-note-ending-in-a-masked-word-and-the-closing-text-sent-in-order",
+            "repeated-note-ending-in-a-masked-word-and-a-closing-line-sent-in-order",
         ],
     )
     async def test_chat_note_a_guardrail_rewrites_reaches_the_client_rewritten_while_the_answer_is_the_newest_text(

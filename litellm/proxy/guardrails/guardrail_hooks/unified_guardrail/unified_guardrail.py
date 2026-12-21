@@ -439,10 +439,8 @@ def _cuts_matching_held_whitespace(note: str, held: str) -> frozenset[int]:
     return frozenset((held_ending - note_ending, note_indent - held_indent - 2, note_indent - held_indent))
 
 
-def _note_before_gap(scanned: str, released: str, held: str, gap: re.Match[str], cuts_kept_around: range) -> str | None:
+def _note_before_gap(scanned: str, released: str, held: str, gap: re.Match[str], cuts_kept_around: range) -> str:
     first: Final = max(gap.start(), cuts_kept_around.start)
-    if first >= min(gap.end(), cuts_kept_around.stop):
-        return None
     shifts: Final = _cuts_matching_held_whitespace(scanned[first : len(scanned) - len(released) + first], held)
     later_cuts: Final = sorted(first + shift for shift in shifts if 0 < shift < gap.end() - first)
     cuts: Final = (first, *(cut for cut in later_cuts if _breaks_before_sent_trailer(scanned, released, held, cut)))
@@ -470,13 +468,16 @@ def _note_before_kept_trailer(scanned: str, released: str, held: str) -> str | N
         lambda gap: gap.end() > cuts_kept_around.start,
         reversed(tuple(re.finditer(r"\s+", released[: len(released.rstrip())]))),
     )
-    kept_gaps: Final = (
-        gap
-        for gap, opens_with_held in zip(gaps, _trailers_open_with_held_ending(released, held))
-        if not opens_with_held
+    trailers_open_with_held: Final = (
+        _trailers_open_with_held_ending(released, held) if held in scanned else itertools.repeat(False)
     )
+    gaps_in_window: Final = itertools.dropwhile(
+        lambda gap_and_trailer: gap_and_trailer[0].start() >= cuts_kept_around.stop,
+        zip(gaps, trailers_open_with_held),
+    )
+    kept_gaps: Final = (gap for gap, opens_with_held in gaps_in_window if not opens_with_held)
     notes: Final = (_note_before_gap(scanned, released, held, gap, cuts_kept_around) for gap in kept_gaps)
-    return next((note for note in notes if note is not None), None)
+    return next(notes, None)
 
 
 def _text_after_sent_words(scanned: str, released: str, held: str) -> str:
