@@ -61,6 +61,7 @@ def adls_safe_file_name(payload_id: str | None) -> str:
 
 _COLD_STORAGE_CALLBACK_NAME: Final = "azure_storage"
 _COLD_STORAGE_READ_TIMEOUT_SECONDS: Final = 5.0
+_COLD_STORAGE_SIGN_IN_WAIT_SECONDS: Final = 30.0
 
 
 def _alias_folder(alias: object) -> str | None:
@@ -163,7 +164,16 @@ def _cached_credential_chain_token_provider() -> Callable[[], str]:
     )
 
 
+def _read_refresh_failure(refresh: asyncio.Task[None]) -> None:
+    """Every caller may have stopped waiting by the time a refresh fails, and a failure nobody reads is reported by
+    asyncio as `Task exception was never retrieved`"""
+    if not refresh.cancelled():
+        _ = refresh.exception()
+
+
 class AzureBlobStorageLogger(CustomBatchLogger):
+    preserve_events_added_during_flush = True
+
     def __init__(
         self,
         build_credential_chain_token_provider: Callable[
@@ -210,7 +220,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
 
             asyncio.create_task(self.periodic_flush())
             self.flush_lock = asyncio.Lock()
-            self._cold_storage_token_lock: Final = asyncio.Lock()
+            self._token_refresh: asyncio.Task[None] | None = None
             self.log_queue: list[AzureStorageLogQueueItem] = []
             super().__init__(**kwargs, flush_lock=self.flush_lock)
         except Exception as e:
@@ -310,9 +320,11 @@ class AzureBlobStorageLogger(CustomBatchLogger):
     async def get_proxy_server_request_from_cold_storage_with_object_key(
         self, object_key: str
     ) -> dict[str, object] | None:  # mutable-ok: return type set by CustomLogger
-        """The log this logger wrote for the spend log row that records `object_key`, or None when the file
-        cannot be read in time"""
+        """The log this logger wrote for the spend log row that records `object_key`, or None when signing in
+        fails or the file cannot be read in time"""
         try:
+            if not self.azure_storage_account_key:
+                await asyncio.wait_for(self.set_valid_azure_ad_token(), timeout=_COLD_STORAGE_SIGN_IN_WAIT_SECONDS)
             content: Final = await asyncio.wait_for(
                 self._download_file(cold_storage_file_path(object_key)), timeout=_COLD_STORAGE_READ_TIMEOUT_SECONDS
             )
@@ -331,8 +343,6 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             )
             return await (await file_client.download_file()).readall()
 
-        async with self._cold_storage_token_lock:  # row opens ask for a token one at a time
-            await self.set_valid_azure_ad_token()
         async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
         response: Final = await async_client.get(
             self._file_url(file_path),
@@ -371,7 +381,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 len(self.log_queue),
             )
 
-            for item in self.log_queue:
+            for item in tuple(self.log_queue):
                 await self.async_upload_payload_to_azure_blob_storage(
                     payload=item.payload, file_name=item.file_name, cold_storage_path=item.cold_storage_path
                 )
@@ -474,9 +484,23 @@ class AzureBlobStorageLogger(CustomBatchLogger):
     ####### Helper methods to managing Authentication to Azure Storage #######
     ##########################################################################
 
-    async def set_valid_azure_ad_token(self):
+    async def set_valid_azure_ad_token(self) -> None:
+        """Callers share the refresh in flight, and one that gives up leaves it running for the next caller instead
+        of tying up another worker thread on an identity that has not answered"""
+        await asyncio.shield(self._token_refresh_in_flight())
+
+    def _token_refresh_in_flight(self) -> asyncio.Task[None]:
+        running: Final = self._token_refresh
+        if running is not None and not running.done():
+            return running
+        started: Final = asyncio.create_task(self._refresh_azure_ad_token())
+        started.add_done_callback(_read_refresh_failure)
+        self._token_refresh = started
+        return started
+
+    async def _refresh_azure_ad_token(self) -> None:
         """
-        Wrapper to set self.azure_auth_token to a valid Azure AD token, refreshing if necessary
+        Sets self.azure_auth_token to a valid Azure AD token, refreshing if necessary
 
         Without a service principal configured, the credential chain provider is read every
         time; it caches internally and refreshes against the token's real expiry. The read runs
@@ -490,7 +514,8 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         # Check if token needs refresh
         if self._azure_ad_token_is_expired() or self.azure_auth_token is None:
             verbose_logger.debug("Azure AD token needs refresh")
-            self.azure_auth_token = self.get_azure_ad_token_from_azure_storage(
+            self.azure_auth_token = await asyncio.to_thread(
+                self.get_azure_ad_token_from_azure_storage,
                 tenant_id=self.tenant_id,
                 client_id=self.client_id,
                 client_secret=self.client_secret,

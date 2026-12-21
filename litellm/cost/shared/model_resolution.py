@@ -528,7 +528,7 @@ def deployment_model_info(
         (
             model_info
             for metadata_key in ("metadata", "litellm_metadata")
-            if isinstance(metadata := litellm_params.get(metadata_key), dict)
+            if isinstance(metadata := litellm_params.get(metadata_key), Mapping)
             and (model_info := metadata.get("model_info")) is not None
         ),
         None,
