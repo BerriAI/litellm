@@ -176,6 +176,23 @@ describe("MCPServerView", () => {
     expect(await screen.findByText("edit form")).toBeInTheDocument();
   });
 
+  it.each(["2026-01-02T00:00:00Z", undefined])(
+    "keeps a concurrent list result when the older save returns with timestamp %s",
+    async (updated_at) => {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
+      const key = mcpServersKeys.list();
+      const server = { ...baseServer, updated_at };
+      const latest = { ...baseServer, alias: "someone_else", updated_at: "2026-01-03T00:00:00Z" };
+      queryClient.setQueryData(key, [latest]);
+      renderView(server, { existingServers: [server], isEditing: true }, queryClient);
+
+      await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+      await userEvent.click(await screen.findByRole("button", { name: "save edit" }));
+
+      expect(queryClient.getQueryData(key)).toEqual([latest]);
+    },
+  );
+
   it("drops the cached server list and tool catalog once the edit form saves", async () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
     const serversKey = mcpServersKeys.list();
