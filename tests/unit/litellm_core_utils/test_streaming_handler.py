@@ -3009,6 +3009,38 @@ def _incomplete_openai_chat_chunk() -> ModelResponseStream:
     )
 
 
+@pytest.mark.parametrize("custom_llm_provider", ["openai", "custom_openai"])
+@pytest.mark.parametrize(
+    ("upstream_finish_reason", "expected"),
+    [("repetition", "stop"), ("eos", "stop"), ("max_tokens", "length"), ("length", "length")],
+)
+def test_finish_reason_sent_with_the_last_content_delta_reaches_the_caller_as_an_openai_value(
+    logging_obj: Logging, custom_llm_provider: str, upstream_finish_reason: str, expected: str
+) -> None:
+    logging_obj.model_call_details["custom_llm_provider"] = custom_llm_provider
+    last_content_chunk: Final = ModelResponseStream(
+        id="chatcmpl-finish-with-content",
+        created=1742056047,
+        model="qwen",
+        object="chat.completion.chunk",
+        choices=[
+            StreamingChoices.model_construct(
+                index=0, delta=Delta(content=" loop", role="assistant"), finish_reason=upstream_finish_reason
+            )
+        ],
+    )
+    response: Final = CustomStreamWrapper(
+        completion_stream=iter([last_content_chunk]),
+        model="qwen",
+        logging_obj=logging_obj,
+        custom_llm_provider=custom_llm_provider,
+    )
+
+    streamed: Final = [(chunk.choices[0].delta.content, chunk.choices[0].finish_reason) for chunk in response]
+
+    assert streamed == [(" loop", None), (None, expected)]
+
+
 @pytest.mark.parametrize("custom_llm_provider", ["openai", "azure", "hosted_vllm"])
 @pytest.mark.asyncio
 async def test_async_openai_compatible_chat_clean_eof_without_finish_reason_raises_midstream_fallback(
