@@ -93,8 +93,7 @@ def _litellm_version() -> str:
 
 def _catalog_user_agent() -> str:
     is_proxy: Final[bool] = (
-        "litellm.proxy.proxy_server" in sys.modules
-        or Path(sys.argv[0]).stem in _PROXY_ENTRYPOINT_NAMES
+        "litellm.proxy.proxy_server" in sys.modules or Path(sys.argv[0]).stem in _PROXY_ENTRYPOINT_NAMES
     )
     surface: Final[str] = "litellm-proxy" if is_proxy else "litellm-sdk"
     return f"{surface}/{_litellm_version()}"
