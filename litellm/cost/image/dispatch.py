@@ -115,14 +115,18 @@ def _model_priced_image_cost_calculator(
             )
 
             return volcengine_image_cost_calculator
-        case litellm.LlmProviders.DASHSCOPE.value:
+        case (
+            litellm.LlmProviders.DASHSCOPE.value
+            | litellm.LlmProviders.QWENCLOUD.value
+            | litellm.LlmProviders.QWEN_AI_PLATFORM.value
+        ):
             if _deployment_prices_images_without_an_output_price(pricing):
                 return None
             from litellm.cost.image.providers.dashscope import (
                 cost_calculator as dashscope_image_cost_calculator,
             )
 
-            return dashscope_image_cost_calculator
+            return partial(dashscope_image_cost_calculator, custom_llm_provider=custom_llm_provider)
         case litellm.LlmProviders.MINIMAX.value:
             from litellm.cost.image.providers.openai import (
                 cost_calculator as openai_gpt_image_cost_calculator,

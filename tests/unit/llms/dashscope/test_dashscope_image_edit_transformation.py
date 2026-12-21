@@ -375,12 +375,15 @@ def test_a_deployment_image_price_bills_the_edit_the_way_it_bills_any_image_call
     assert cost == pytest.approx(expected_cost)
 
 
+@pytest.mark.parametrize("provider", ("dashscope", "qwencloud", "qwen_ai_platform"))
 @pytest.mark.usefixtures("local_model_cost_map")
-def test_a_deployment_that_copies_both_image_prices_bills_edited_and_input_images_at_its_own_prices() -> None:
+def test_a_deployment_that_copies_both_image_prices_bills_edited_and_input_images_at_its_own_prices(
+    provider: str,
+) -> None:
     cost: Final = CostCalculatorUtils.route_image_generation_cost_calculator(
         model="qwen-image-3.0",
         completion_response=_edited_images(count=2, input_images=3),
-        custom_llm_provider="dashscope",
+        custom_llm_provider=provider,
         call_type="aimage_edit",
         model_info=ModelInfo(input_cost_per_image=0.004, output_cost_per_image=0.04),
     )
