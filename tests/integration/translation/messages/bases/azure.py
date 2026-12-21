@@ -34,6 +34,14 @@ GPT_5_4_TEST_CASE: Final = TranslationTestCase(
         "choices": [
             {
                 "content_filter_results": {
+                    "defender_for_ai": {
+                        "detected": False,
+                        "filtered": False,
+                        "details": {
+                            "evaluation": "unavailable",
+                            "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                        },
+                    },
                     "hate": {"filtered": False, "severity": "safe"},
                     "protected_material_code": {"detected": False, "filtered": False},
                     "protected_material_text": {"detected": False, "filtered": False},
@@ -47,14 +55,22 @@ GPT_5_4_TEST_CASE: Final = TranslationTestCase(
                 "message": {"annotations": [], "content": "Hello.", "refusal": None, "role": "assistant"},
             }
         ],
-        "created": 1791231864,
-        "id": "chatcmpl-EVjWSpHSltjjRtiCWAwJpzcB7dyOQ",
+        "created": 1797864864,
+        "id": "chatcmpl-ExZ4KnqbQiPmnvyzUUquc4GRZvVbr",
         "model": "gpt-5.4-2026-03-05",
         "object": "chat.completion",
         "prompt_filter_results": [
             {
                 "prompt_index": 0,
                 "content_filter_results": {
+                    "defender_for_ai": {
+                        "detected": False,
+                        "filtered": False,
+                        "details": {
+                            "evaluation": "unavailable",
+                            "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                        },
+                    },
                     "hate": {"filtered": False, "severity": "safe"},
                     "jailbreak": {"detected": False, "filtered": False},
                     "self_harm": {"filtered": False, "severity": "safe"},
@@ -63,7 +79,7 @@ GPT_5_4_TEST_CASE: Final = TranslationTestCase(
                 },
             }
         ],
-        "routing": {"serving_pipereplica": "d20260919103649-bf00bd58-default-r2-dp0-default"},
+        "routing": {"serving_pipereplica": "d20261209011112-1322308d-default-r1-dp0-default"},
         "service_tier": "default",
         "system_fingerprint": None,
         "usage": {
@@ -74,23 +90,13 @@ GPT_5_4_TEST_CASE: Final = TranslationTestCase(
                 "reasoning_tokens": 0,
                 "rejected_prediction_tokens": 0,
             },
-            "latency_checkpoint": {
-                "engine_tbt_ms": 11,
-                "engine_ttft_ms": 84,
-                "engine_ttlt_ms": 152,
-                "pre_inference_ms": 63,
-                "service_tbt_ms": 12,
-                "service_ttft_ms": 516,
-                "service_ttlt_ms": 578,
-                "user_visible_ttft_ms": 453,
-            },
             "prompt_tokens": 19,
             "prompt_tokens_details": {"audio_tokens": 0, "cached_tokens": 0},
             "total_tokens": 24,
         },
     },
     expected_litellm_response={
-        "id": "chatcmpl-EVjWSpHSltjjRtiCWAwJpzcB7dyOQ",
+        "id": "chatcmpl-ExZ4KnqbQiPmnvyzUUquc4GRZvVbr",
         "type": "message",
         "role": "assistant",
         "model": "azure/gpt-5.4",
@@ -130,6 +136,14 @@ GPT_5_6_SOL_TEST_CASE: Final = TranslationTestCase(
         "choices": [
             {
                 "content_filter_results": {
+                    "defender_for_ai": {
+                        "detected": False,
+                        "filtered": False,
+                        "details": {
+                            "evaluation": "unavailable",
+                            "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                        },
+                    },
                     "hate": {"filtered": False, "severity": "safe"},
                     "protected_material_code": {"detected": False, "filtered": False},
                     "protected_material_text": {"detected": False, "filtered": False},
@@ -143,14 +157,22 @@ GPT_5_6_SOL_TEST_CASE: Final = TranslationTestCase(
                 "message": {"annotations": [], "content": "Hello.", "refusal": None, "role": "assistant"},
             }
         ],
-        "created": 1791231865,
-        "id": "chatcmpl-EVjWTALQyI0QnRBpbPzjE9NvDPIJG",
+        "created": 1797864868,
+        "id": "chatcmpl-ExZ4OKj8zkwzGJAmYL6qQzfY4cpj6",
         "model": "gpt-5.6-sol-2026-07-09",
         "object": "chat.completion",
         "prompt_filter_results": [
             {
                 "prompt_index": 0,
                 "content_filter_results": {
+                    "defender_for_ai": {
+                        "detected": False,
+                        "filtered": False,
+                        "details": {
+                            "evaluation": "unavailable",
+                            "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                        },
+                    },
                     "hate": {"filtered": False, "severity": "safe"},
                     "jailbreak": {"detected": False, "filtered": False},
                     "self_harm": {"filtered": False, "severity": "safe"},
@@ -159,7 +181,7 @@ GPT_5_6_SOL_TEST_CASE: Final = TranslationTestCase(
                 },
             }
         ],
-        "routing": {"serving_pipereplica": "d20260930154032-380c3f99-prefill-r9-dp0-prefill"},
+        "routing": {"serving_pipereplica": "d20261218110417-286d9ef3-prefill-r10-dp0-prefill"},
         "service_tier": "default",
         "system_fingerprint": None,
         "usage": {
@@ -170,23 +192,13 @@ GPT_5_6_SOL_TEST_CASE: Final = TranslationTestCase(
                 "reasoning_tokens": 0,
                 "rejected_prediction_tokens": 0,
             },
-            "latency_checkpoint": {
-                "engine_tbt_ms": 7,
-                "engine_ttft_ms": 144,
-                "engine_ttlt_ms": 186,
-                "pre_inference_ms": 66,
-                "service_tbt_ms": 4,
-                "service_ttft_ms": 267,
-                "service_ttlt_ms": 286,
-                "user_visible_ttft_ms": 201,
-            },
             "prompt_tokens": 19,
             "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 0, "cached_tokens": 0},
             "total_tokens": 24,
         },
     },
     expected_litellm_response={
-        "id": "chatcmpl-EVjWTALQyI0QnRBpbPzjE9NvDPIJG",
+        "id": "chatcmpl-ExZ4OKj8zkwzGJAmYL6qQzfY4cpj6",
         "type": "message",
         "role": "assistant",
         "model": "azure/gpt-5.6-sol",
@@ -226,6 +238,14 @@ GPT_5_6_LUNA_TEST_CASE: Final = TranslationTestCase(
         "choices": [
             {
                 "content_filter_results": {
+                    "defender_for_ai": {
+                        "detected": False,
+                        "filtered": False,
+                        "details": {
+                            "evaluation": "unavailable",
+                            "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                        },
+                    },
                     "hate": {"filtered": False, "severity": "safe"},
                     "protected_material_code": {"detected": False, "filtered": False},
                     "protected_material_text": {"detected": False, "filtered": False},
@@ -239,14 +259,22 @@ GPT_5_6_LUNA_TEST_CASE: Final = TranslationTestCase(
                 "message": {"annotations": [], "content": "Hello!", "refusal": None, "role": "assistant"},
             }
         ],
-        "created": 1791231867,
-        "id": "chatcmpl-EVjWVHRXX2btCuzlg1wSnpqkpZFQZ",
+        "created": 1797864866,
+        "id": "chatcmpl-ExZ4M5bp2aUtgiap3mqiTsoWexUzo",
         "model": "gpt-5.6-luna-2026-07-09",
         "object": "chat.completion",
         "prompt_filter_results": [
             {
                 "prompt_index": 0,
                 "content_filter_results": {
+                    "defender_for_ai": {
+                        "detected": False,
+                        "filtered": False,
+                        "details": {
+                            "evaluation": "unavailable",
+                            "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                        },
+                    },
                     "hate": {"filtered": False, "severity": "safe"},
                     "jailbreak": {"detected": False, "filtered": False},
                     "self_harm": {"filtered": False, "severity": "safe"},
@@ -255,7 +283,7 @@ GPT_5_6_LUNA_TEST_CASE: Final = TranslationTestCase(
                 },
             }
         ],
-        "routing": {"serving_pipereplica": "d20260925052750-47dc37a0-prefill-r12-dp0-prefill"},
+        "routing": {"serving_pipereplica": "d20261215062400-6920f2aa-prefill-r13-dp0-prefill"},
         "service_tier": "default",
         "system_fingerprint": None,
         "usage": {
@@ -266,23 +294,13 @@ GPT_5_6_LUNA_TEST_CASE: Final = TranslationTestCase(
                 "reasoning_tokens": 0,
                 "rejected_prediction_tokens": 0,
             },
-            "latency_checkpoint": {
-                "engine_tbt_ms": 12,
-                "engine_ttft_ms": 64,
-                "engine_ttlt_ms": 138,
-                "pre_inference_ms": 88,
-                "service_tbt_ms": 14,
-                "service_ttft_ms": 248,
-                "service_ttlt_ms": 317,
-                "user_visible_ttft_ms": 159,
-            },
             "prompt_tokens": 19,
             "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 0, "cached_tokens": 0},
             "total_tokens": 24,
         },
     },
     expected_litellm_response={
-        "id": "chatcmpl-EVjWVHRXX2btCuzlg1wSnpqkpZFQZ",
+        "id": "chatcmpl-ExZ4M5bp2aUtgiap3mqiTsoWexUzo",
         "type": "message",
         "role": "assistant",
         "model": "azure/gpt-5.6-luna",
