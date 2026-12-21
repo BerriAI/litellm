@@ -51,6 +51,13 @@ def delete_toolset(gateway: Gateway, identity: str) -> None:
     assert response.status_code in (200, 202, 204), response.text
 
 
+def forget_toolset(gateway: Gateway, identity: str) -> None:
+    found: Final = gateway.request("GET", f"/v1/mcp/toolset/{identity}")
+    assert found.status_code in (200, 404), found.text
+    if found.status_code == 200:
+        delete_toolset(gateway, identity)
+
+
 def create_toolset(scenario: Scenario, tools: tuple[tuple[str, str], ...], toolset_name: str | None = None) -> str:
     response: Final = scenario.gateway.request(
         "POST",
@@ -62,7 +69,7 @@ def create_toolset(scenario: Scenario, tools: tuple[tuple[str, str], ...], tools
     )
     assert response.status_code == 201, response.text
     identity: Final = string_value(response.json()["toolset_id"])
-    scenario.cleanups.callback(delete_toolset, scenario.gateway, identity)
+    scenario.cleanups.callback(forget_toolset, scenario.gateway, identity)
     return identity
 
 

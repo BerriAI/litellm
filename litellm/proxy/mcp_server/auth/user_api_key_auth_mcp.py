@@ -3272,6 +3272,19 @@ class MCPRequestHandler:
         return grants.get(server_id)
 
     @staticmethod
+    async def _key_toolset_tool_permissions(
+        key_object_permission: LiteLLM_ObjectPermissionTable | None, *, requires_fresh_policy: bool
+    ) -> Mapping[str, Sequence[str]]:
+        try:
+            return await MCPRequestHandler._toolset_tool_permissions(
+                key_object_permission, requires_fresh_policy=requires_fresh_policy
+            )
+        except UnloadableEntitlementError:
+            raise
+        except Exception as e:  # noqa: BLE001  # declared key toolsets we cannot read must deny, not inherit the team
+            raise UnloadableEntitlementError(f"key mcp_toolsets unreadable: {e}") from e
+
+    @staticmethod
     def _union_tool_grants(
         direct: Sequence[str] | None,
         via_toolsets: Sequence[str] | None,
@@ -3593,16 +3606,8 @@ class MCPRequestHandler:
         # Tools granted through the key's toolsets restrict this server exactly
         # as direct tool permissions do; union with any direct grants so the
         # tool-level check sees the key's full effective tool scope
-        key_toolset_ids: Final = (key_obj_perm.mcp_toolsets or []) if key_obj_perm else []
-        key_toolset_tools: Final = (
-            (
-                await global_mcp_server_manager.resolve_toolset_tool_permissions(
-                    toolset_ids=key_toolset_ids,
-                    requires_fresh_policy=user_api_key_auth.requires_fresh_policy,
-                )
-            ).get(server_id)
-            if key_toolset_ids
-            else None
+        key_toolset_tools: Final = await MCPRequestHandler._toolset_tools_for_server(
+            key_obj_perm, server_id, requires_fresh_policy=user_api_key_auth.requires_fresh_policy
         )
 
         key_group_tools: Final = await MCPRequestHandler._key_access_group_tools_for_server(
@@ -3894,23 +3899,19 @@ class MCPRequestHandler:
             # servers referenced by the key's toolset grants are part of the key's
             # scope on every path (list, call, REST), subject to the same team/org
             # ceilings as any other key-level grant
-            toolset_ids: Final = key_object_permission.mcp_toolsets or []
-            toolset_servers: Final = (
-                list(
-                    (
-                        await global_mcp_server_manager.resolve_toolset_tool_permissions(
-                            toolset_ids=toolset_ids,
-                            requires_fresh_policy=user_api_key_auth.requires_fresh_policy,
-                        )
-                    ).keys()
-                )
-                if toolset_ids
-                else []
+            toolset_servers: Final = list(
+                (
+                    await MCPRequestHandler._key_toolset_tool_permissions(
+                        key_object_permission, requires_fresh_policy=user_api_key_auth.requires_fresh_policy
+                    )
+                ).keys()
             )
 
             # Combine all lists
             all_servers: Final = direct_mcp_servers + access_group_servers + tool_perm_servers + toolset_servers
             return list(MCPRequestHandler._server_grants_with_group_scope(set(all_servers), key_object_permission))
+        except UnloadableEntitlementError:
+            raise
         except Exception as e:
             verbose_logger.warning("Failed to get allowed MCP servers for key: %s", e)
             return []

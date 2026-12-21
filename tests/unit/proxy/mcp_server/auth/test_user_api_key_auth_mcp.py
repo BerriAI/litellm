@@ -1165,6 +1165,42 @@ class TestMCPRequestHandler:
 
         assert result == []
 
+    @pytest.mark.parametrize(
+        "toolset_read",
+        [
+            pytest.param({"return_value": {}}, id="non_strict_fault_reads_as_no_grants"),
+            pytest.param({"side_effect": ConnectionError("toolset table unreachable")}, id="strict_fault_raises"),
+        ],
+    )
+    async def test_key_toolsets_that_cannot_be_read_deny_instead_of_inheriting_the_team(self, toolset_read):
+        """A key's declared toolsets that resolve to nothing are a known restriction with unknown contents,
+        so the key is denied on both axes like a team, never read as unrestricted and handed the team's grants"""
+        user_api_key_auth = UserAPIKeyAuth(
+            api_key="test-key",
+            team_id="team-1",
+            object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="perm-key", mcp_toolsets=["ts-1"]),
+        )
+        team = LiteLLM_TeamTable(
+            team_id="team-1",
+            object_permission=LiteLLM_ObjectPermissionTable(
+                object_permission_id="perm-team", mcp_servers=["server-a", "server-b"]
+            ),
+        )
+        manager = self._real_manager_with_toolsets({})
+        manager.resolve_toolset_tool_permissions = AsyncMock(**toolset_read)
+
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+            patch("litellm.proxy.auth.auth_checks.get_team_object", AsyncMock(return_value=team)),
+            patch("litellm.proxy.auth.auth_checks.get_mcp_server_ids_from_access_groups", AsyncMock(return_value=[])),
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager),
+        ):
+            servers = await MCPRequestHandler.get_allowed_mcp_servers(user_api_key_auth)
+            tools = await MCPRequestHandler.get_allowed_tools_for_server("server-a", user_api_key_auth)
+
+        assert servers == []
+        assert tools == []
+
     async def test_org_toolset_restricts_tools_on_granted_server(self):
         """An org's toolset must act as the org tool ceiling, unioned with the
         org's direct tool permissions"""
@@ -5286,6 +5322,7 @@ async def test_get_allowed_tools_for_server_ui_session_team_keeps_key_restrictio
         team_id=UI_TEAM_ID,
     )
     key_perm = MagicMock()
+    key_perm.mcp_toolsets = None
     key_perm.mcp_tool_permissions = {"server_1": ["tool_a"]}
 
     mock_prisma = MagicMock()
@@ -5851,6 +5888,7 @@ class TestAgentMCPPermissions:
             agent_id="agent-tools",
         )
         key_perm = MagicMock()
+        key_perm.mcp_toolsets = None
         key_perm.mcp_tool_permissions = {"server_1": ["tool_a", "tool_b"]}
         team_perm = None
         with patch.object(MCPRequestHandler, "_get_key_object_permission", return_value=key_perm):
@@ -5884,6 +5922,7 @@ class TestAgentMCPPermissions:
             agent_id="agent-no-tools",
         )
         key_perm = MagicMock()
+        key_perm.mcp_toolsets = None
         key_perm.mcp_tool_permissions = {"server_1": ["tool_a", "tool_b"]}
         with patch.object(MCPRequestHandler, "_get_key_object_permission", return_value=key_perm):
             with patch.object(
@@ -6154,6 +6193,7 @@ async def test_tool_permission_servers_included_in_allowed_servers():
         perm = MagicMock()
         perm.mcp_servers = []
         perm.mcp_access_groups = []
+        perm.mcp_toolsets = None
         perm.mcp_tool_permissions = {"server_id_123": ["tool_a", "tool_b"]}
 
         user_api_key_auth = UserAPIKeyAuth(
@@ -6392,6 +6432,7 @@ class TestOrgMCPPermissions:
         auth = self._make_auth(org_id="org-123")
 
         key_perm = MagicMock()
+        key_perm.mcp_toolsets = None
         key_perm.mcp_tool_permissions = {"server_1": ["tool_a", "tool_b", "tool_c"]}
 
         org_perm = MagicMock()
@@ -6423,6 +6464,7 @@ class TestOrgMCPPermissions:
         auth = self._make_auth(org_id="org-123")
 
         key_perm = MagicMock()
+        key_perm.mcp_toolsets = None
         key_perm.mcp_tool_permissions = {"server_1": ["tool_a", "tool_b"]}
 
         org_perm = MagicMock()
@@ -10354,6 +10396,23 @@ class TestUserSubjectTeamUnion:
             result = await MCPRequestHandler.get_allowed_mcp_servers(auth)
         assert set(result) == {"srv1"}, "the user's own opt-out must not zero their team's grants"
 
+    async def test_own_dead_toolsets_deny_only_that_source_while_the_team_still_serves(self):
+        from litellm.proxy._types import LiteLLM_ObjectPermissionTable
+        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+        auth = _make_admitted_subject("sso-user")
+        auth.object_permission = LiteLLM_ObjectPermissionTable(
+            object_permission_id="op-user", mcp_servers=["srv-own"], mcp_toolsets=["ts-gone"]
+        )
+        with (
+            self._patch(teams_by_id={"t1": _make_team("t1", ["srv1"])}, user_teams=["t1"]),
+            patch.object(global_mcp_server_manager, "resolve_toolset_tool_permissions", AsyncMock(return_value={})),
+        ):
+            servers = set(await MCPRequestHandler.get_allowed_mcp_servers(auth))
+            tools = await MCPRequestHandler.get_allowed_tools_for_server("srv1", auth)
+        assert servers == {"srv1"}, "dead own toolsets deny the own source, own direct grant included"
+        assert tools is None, "the team source still serves every tool on its server"
+
     async def test_sources_fan_out_per_team_and_drop_non_roster_teams(self):
         """The fan-out lives here now. One source per grant source: the user's own grants (no team_id,
         carrying their object_permission) plus each team they are a LIVE roster member of. A team that
@@ -12810,6 +12869,25 @@ async def test_personal_key_mcp_servers_are_the_union_of_its_owner_team_grants(
     personal_key_owner_teams: UserAPIKeyAuth, expected_servers: set[str]
 ) -> None:
     assert set(await MCPRequestHandler.get_allowed_mcp_servers(personal_key_owner_teams)) == expected_servers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("personal_key_owner_teams", [("team-a", "team-b")], indirect=True)
+async def test_personal_key_with_dead_toolsets_is_denied_through_every_owner_team(
+    monkeypatch: pytest.MonkeyPatch, personal_key_owner_teams: UserAPIKeyAuth
+) -> None:
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    monkeypatch.setattr(global_mcp_server_manager, "resolve_toolset_tool_permissions", AsyncMock(return_value={}))
+    auth: Final = personal_key_owner_teams.model_copy(
+        update={
+            "object_permission": LiteLLM_ObjectPermissionTable(
+                object_permission_id="perm-key", mcp_toolsets=["ts-gone"]
+            )
+        }
+    )
+    assert await MCPRequestHandler.get_allowed_mcp_servers(auth) == []
+    assert await MCPRequestHandler.get_allowed_tools_for_server("srv-open", auth) == []
 
 
 @pytest.mark.asyncio

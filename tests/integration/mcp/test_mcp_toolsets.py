@@ -4,6 +4,7 @@ import signal
 import textwrap
 import uuid
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Final
@@ -12,9 +13,11 @@ import httpx
 import pytest
 import yaml
 from pydantic import TypeAdapter
-from integration._support.client import Gateway, Scenario, gateway_from_environment, object_value
+from integration._support.client import Gateway, Scenario, eventually, gateway_from_environment, object_value
+from integration._support.database import write_rows
 from integration._support.mcp import (
     INITIALIZE,
+    McpPeer,
     Outcome,
     ScriptedTool,
     _outcome_from_rest,
@@ -25,8 +28,8 @@ from integration._support.mcp import (
     text_result,
     tool_calls,
 )
-from integration._support.mcp_grants import create_toolset
-from integration._support.process import owned_proxy, owned_proxy_process
+from integration._support.mcp_grants import create_toolset, delete_toolset
+from integration._support.process import OwnedState, owned_proxy, owned_proxy_process
 
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
@@ -471,6 +474,112 @@ def test_a_key_with_only_a_vector_store_grant_still_inherits_the_team_toolset(ga
         called: Final = _route_call(gateway, headers, granted_name, f"{alias}-add")
         assert called.ok and called.text == "9", called.raw
         assert len(tool_calls(peer.drain())) == 1
+
+
+def _server_tools(gateway: Gateway, headers: dict[str, str], server_id: str) -> Outcome:
+    return _outcome_from_rest(_rest_list(gateway, headers, {"server_id": server_id}))
+
+
+def _assert_denied_like_a_team(gateway: Gateway, peer: McpPeer, headers: dict[str, str], *server_ids: str) -> None:
+    for server_id in server_ids:
+        listed: Final = _server_tools(gateway, headers, server_id)
+        assert listed.status == 403 and "access_denied" in listed.raw, (server_id, listed.raw)
+        peer.drain()
+        called: Final = _rest_call(gateway, headers, "multiply", server_id)
+        assert not called.ok and called.text != "20", (server_id, called.raw)
+        assert tool_calls(peer.drain()) == (), server_id
+
+
+def _team_of_two_servers(scenario: Scenario, peer: McpPeer) -> tuple[str, str, str]:
+    first: Final = register_mcp(scenario, peer, "lit12218a" + uuid.uuid4().hex[:6])
+    second: Final = register_mcp(scenario, peer, "lit12218b" + uuid.uuid4().hex[:6])
+    return scenario.team(object_permission={"mcp_servers": [first, second]}), first, second
+
+
+def test_a_key_whose_toolset_never_existed_is_denied_like_a_team_instead_of_inheriting_the_team(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-integration-salt")
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        team_id, first, second = _team_of_two_servers(scenario, peer)
+        unknown: Final = str(uuid.uuid4())
+        dead_team: Final = scenario.team(object_permission={"mcp_servers": [first, second], "mcp_toolsets": [unknown]})
+        _assert_denied_like_a_team(gateway, peer, _bearer(scenario.key(team_id=dead_team)), first, second)
+        key: Final = _bearer(scenario.key(team_id=team_id, object_permission={"mcp_toolsets": [unknown]}))
+        _assert_denied_like_a_team(gateway, peer, key, first, second)
+
+        member: Final = scenario.user(
+            user_role="internal_user", teams=[team_id], object_permission={"mcp_toolsets": [unknown]}
+        )
+        session: Final = _bearer(_dashboard_ui_session_token(member))
+        served: Final = _server_tools(gateway, session, second)
+        assert set(served.tools) == {"add", "multiply", "fail"}, served.raw
+        called: Final = _rest_call(gateway, session, "multiply", second)
+        assert called.ok and called.text == "20", called.raw
+
+
+def test_a_key_narrowed_by_a_toolset_that_is_then_deleted_is_denied_instead_of_widening_to_the_team(
+    gateway: Gateway,
+) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        team_id, first, second = _team_of_two_servers(scenario, peer)
+        toolset_id, _ = _toolset(scenario, first, "add")
+        key: Final = _bearer(scenario.key(team_id=team_id, object_permission={"mcp_toolsets": [toolset_id]}))
+        narrowed: Final = _server_tools(gateway, key, first)
+        assert narrowed.tools == ("add",), narrowed.raw
+
+        delete_toolset(gateway, toolset_id)
+
+        eventually(lambda: _server_tools(gateway, key, first), lambda listed: listed.status == 403, seconds=70)
+        _assert_denied_like_a_team(gateway, peer, key, first, second)
+
+
+def test_a_key_with_a_direct_grant_and_a_dead_toolset_gets_no_tools_where_a_team_would_get_none(
+    gateway: Gateway,
+) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        direct: Final = register_mcp(scenario, peer, "lit12218d" + uuid.uuid4().hex[:6])
+        open_to_all: Final = register_mcp(scenario, peer, "lit12218o" + uuid.uuid4().hex[:6], allow_all_keys=True)
+        dead: Final = _bearer(
+            scenario.key(object_permission={"mcp_servers": [direct], "mcp_toolsets": [str(uuid.uuid4())]})
+        )
+        none_declared: Final = _bearer(scenario.key(object_permission={"mcp_servers": [direct], "mcp_toolsets": []}))
+
+        _assert_denied_like_a_team(gateway, peer, dead, direct)
+        reachable: Final = _server_tools(gateway, dead, open_to_all)
+        assert reachable.tools == (), reachable.raw
+        peer.drain()
+        refused: Final = _rest_call(gateway, dead, "multiply", open_to_all)
+        assert not refused.ok and refused.text != "20", refused.raw
+        assert tool_calls(peer.drain()) == ()
+        for server_id in (direct, open_to_all):
+            listed: Final = _server_tools(gateway, none_declared, server_id)
+            assert set(listed.tools) == {"add", "multiply", "fail"}, (server_id, listed.raw)
+
+
+@contextmanager
+def _toolset_table_offline(database: str) -> Iterator[None]:
+    write_rows('ALTER TABLE "LiteLLM_MCPToolsetTable" RENAME TO "lit12218_offline"', (), database_url=database)
+    try:
+        yield
+    finally:
+        write_rows('ALTER TABLE "lit12218_offline" RENAME TO "LiteLLM_MCPToolsetTable"', (), database_url=database)
+
+
+def test_a_key_that_declares_toolsets_is_denied_while_the_toolset_table_is_unreadable(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    with (
+        owned_proxy(gateway, tmp_path, {}, state=OwnedState.PRIVATE) as private,
+        mcp_peer() as peer,
+        private.scenario() as scenario,
+    ):
+        assert private.database_url is not None
+        team_id, first, second = _team_of_two_servers(scenario, peer)
+        toolset_id, _ = _toolset(scenario, first, "add")
+        key: Final = _bearer(scenario.key(team_id=team_id, object_permission={"mcp_toolsets": [toolset_id]}))
+        with _toolset_table_offline(private.database_url):
+            _assert_denied_like_a_team(private, peer, key, first, second)
 
 
 def test_a_member_added_after_the_team_was_cached_sees_the_toolset_on_every_following_request(
