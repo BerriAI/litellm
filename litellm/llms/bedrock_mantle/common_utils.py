@@ -14,14 +14,17 @@ global state.
 
 import re
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from functools import partial
 from types import MappingProxyType
 from typing import Final, Literal
 
+import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import drop_schema_keywords
+from litellm.llms.base_llm.chat.transformation import ChatCallTarget, with_class_defaults
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, SignsRequestsWithAWS
 from litellm.llms.bedrock.common_utils import AmazonBedrockGlobalConfig
 from litellm.secret_managers.main import get_secret_str
@@ -264,3 +267,13 @@ def mantle_base_segment(model: str | None, model_cost: Mapping[str, Mapping[str,
         model_cost.get(f"bedrock_mantle/{split_mantle_region_prefix(model)[1]}", {}) if model else {}
     )
     return "openai/v1" if entry.get("use_openai_responses_path") is True else "v1"
+
+
+def mantle_chat_call_target(target: ChatCallTarget, class_defaults: Mapping[str, object]) -> ChatCallTarget:
+    return replace(
+        target,
+        api_base=target.api_base or litellm.api_base or get_secret_str("BEDROCK_MANTLE_API_BASE"),
+        api_key=target.api_key or litellm.api_key or get_secret_str("BEDROCK_MANTLE_API_KEY"),
+        headers=target.headers or litellm.headers,
+        optional_params=with_class_defaults(target.optional_params, class_defaults),
+    )

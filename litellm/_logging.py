@@ -1134,7 +1134,7 @@ verbose_proxy_stdout_logger.addFilter(_diagnostic_filter)
 verbose_logger.addFilter(_diagnostic_filter)
 
 
-def print_startup_message(message: str) -> None:
+def print_startup_message(message: str, *, unencodable_fallback: str | None = None) -> None:
     """Write a boot-time message meant for the operator's terminal.
 
     LITELLM_SUPPRESS_STARTUP_OUTPUT or litellm_settings.suppress_startup_output turns every one of them
@@ -1146,11 +1146,15 @@ def print_startup_message(message: str) -> None:
     config gave that logger, with the ANSI color codes and surrounding blank lines removed, located at
     the caller and emitted at any log level, whole and unredacted as the print showed it; a blank
     spacer produces no record.
+    A plain-mode message the terminal's encoding cannot write is replaced by unencodable_fallback when
+    one is given, and any character still unwritable becomes "?".
     """
     if litellm.suppress_startup_output is True:
         return
     frame: Final = inspect.currentframe()
-    _write_startup_message(message, frame.f_back if frame is not None else None, logging.INFO)
+    _write_startup_message(
+        message, frame.f_back if frame is not None else None, logging.INFO, unencodable_fallback=unencodable_fallback
+    )
 
 
 def print_startup_warning(message: str) -> None:
@@ -1161,11 +1165,18 @@ def print_startup_warning(message: str) -> None:
     _write_startup_message(message, frame.f_back if frame is not None else None, logging.WARNING)
 
 
-def _write_startup_message(message: str, caller: FrameType | None, level: int) -> None:
+def _write_startup_message(
+    message: str, caller: FrameType | None, level: int, *, unencodable_fallback: str | None = None
+) -> None:
     if not litellm.json_logs:
         import click
 
-        click.echo(terminal_text(message))
+        try:
+            click.echo(terminal_text(message))
+        except UnicodeEncodeError:
+            encoding: Final = getattr(sys.stdout, "encoding", None) or "ascii"
+            fallback: Final = terminal_text(message if unencodable_fallback is None else unencodable_fallback)
+            click.echo(fallback.encode(encoding, errors="replace").decode(encoding))
         return
     text: Final = _ANSI_ESCAPE.sub("", message).strip("\n")
     if not text:

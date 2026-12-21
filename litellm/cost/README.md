@@ -16,7 +16,7 @@ This is the order a call's price is taken from. It is written as the target orde
 
 The whole cost of a call is settled by the first of these that applies.
 
-1. Free. A cache hit costs 0.
+1. Free. A cache hit costs 0. So does a call the deployment's reserved PTU capacity served (`call_is_covered_by_ptu` in `shared/ptu.py`), because the reservation's hourly cost already pays for it. A call Azure spilled over to pay-as-you-go capacity, and every call while PTU cost attribution is off, is not free and is priced by the levels below.
 2. Request price. A price passed for this one request (`custom_cost_per_token`, `custom_cost_per_second`, or `requested_model_info_override` on `completion_cost`, which the SDK and the proxy fill from the pricing fields on the request itself through `per_call_model_info` in `litellm/litellm_core_utils/per_call_pricing.py`) prices the call and beats a cost the provider returned.
 3. Provider returned cost. A total the provider stated, in the `llm_provider-x-litellm-response-cost` response header or in the usage block (`billed_usage_cost` in `litellm/litellm_core_utils/core_helpers.py`), is billed. It beats a deployment's custom price and the cost map row.
 
@@ -37,11 +37,11 @@ Upgrade note. A deployment that has a custom price on a provider that returns a 
 
 Two things are not covered by the setting. A request price always beats the provider's total. The image and video routes keep their own rule, where a deployment's price beats the cost xAI or a video provider reports.
 
-A `base_model` is not a price, and the setting does not change how it is handled. A total in the response header is billed over a `base_model`. A total in the usage block is not always billed over one. `_cost_request` counts a `base_model` that prices the call as a set price (`caller_set_prices`), so a direct `completion_cost(base_model=...)` call skips the usage block total and prices from the base model's row, as it did before the setting existed. Through the proxy an OpenRouter deployment with only a `base_model` was billed OpenRouter's total, with the setting on and off.
+A `base_model` is not a price, and the setting does not change how it is handled. A total in the response header or in the usage block is billed over a `base_model`, with the setting on and off. A deployment that has both a custom price and a `base_model` follows the custom price rule above.
 
 A custom price counts as the deployment's only when a Router deployment served the call (`router_model_id` is set). On a call no deployment served, such as `litellm.completion(..., input_cost_per_token=...)`, the price was passed for that request and beats the provider's total.
 
-One case is not built. `per_call_model_info` drops a request pricing field whose value equals the deployment's registered value, because the Router copies the deployment's fields into the same call kwargs and the two cannot be told apart there. A request that passes exactly the deployment's own rates is therefore treated as having passed none, and with the setting off it is billed the provider's total.
+Before the Router copies the deployment's pricing fields into the call kwargs, it marks the call's own `model_info` kwarg when the request itself sent one, leaving the request metadata the proxy also stores as the request body unmarked. `per_call_model_info` still drops a request field equal to the deployment's registered value, so a request that repeats the deployment's own rates is billed from the deployment's entry, tiers included. The routes that apply request prices (chat, embeddings, /v1/responses and generateContent) read the mark when they set the call's per-call pricing, so that price beats the provider's total there, and a route that never applies request prices keeps the provider's total. Loggers never receive the mark, since logging copies the call's params without it.
 
 ## Tracing a request
 
@@ -49,7 +49,7 @@ The proxy and the SDK price a call from `Logging.response_cost_calculator` in `l
 
 `completion_cost` in `entry.py` runs these steps in order.
 
-1. A cache hit returns 0.
+1. A cache hit returns 0, and so does a call its deployment's reserved PTU capacity served.
 2. A cost the provider stated in the `llm_provider-x-litellm-response-cost` response header is returned as is, unless a price passed for this request or a deployment's custom price overrides it (see [Price order](#price-order)).
 3. The call type is inferred from the response when it was not passed (`infer_call_type` in `shared/response_usage.py`), and it defaults to `completion`.
 4. A Responses WebSocket session is priced per service tier and returns early.
@@ -89,7 +89,7 @@ The A2A, MCP, and search routes price the call directly from the `CostRequest`. 
 
 The rerank, speech, and transcription routes read their billed units off the response (search units, characters, audio seconds) and then call `token_cost` with them. The image and realtime routes call `token_cost` when the response is not an `ImageResponse` or a realtime session.
 
-`cost_per_token` in `dispatch.py` picks the pricing function in this order, one named step each. Custom per-token or per-second prices come first (`_caller_priced_cost`), then a caller-supplied model info row (`_override_row_cost`). It then resolves the cost map key (`_cost_map_key`) and branches on call type (`_call_type_cost`, for decisions, speech, rerank, vector store search, OCR, batch retrieval, transcription, and search), then on per-second pricing, and then on provider (`_provider_cost`), where each branch calls that provider's `cost_per_token` in `chat/providers/`. A provider with no branch is priced by `generic_cost_per_token` in `shared/token_cost.py` when its row has token or tiered prices, and costs 0 otherwise.
+`cost_per_token` in `dispatch.py` picks the pricing function in this order, one named step each. Custom per-token or per-second prices come first (`_caller_priced_cost`), then a caller-supplied model info row or the deployment's own row when a lookup of its id would miss it (`_override_row_cost`). It then resolves the cost map key (`_cost_map_key`) and branches on call type (`_call_type_cost`, for decisions, speech, rerank, vector store search, OCR, batch retrieval, transcription, and search), then on per-second pricing, and then on provider (`_provider_cost`), where each branch calls that provider's `cost_per_token` in `chat/providers/`. A provider with no branch is priced by `generic_cost_per_token` in `shared/token_cost.py` when its row has token or tiered prices, and costs 0 otherwise.
 
 ## Layout
 

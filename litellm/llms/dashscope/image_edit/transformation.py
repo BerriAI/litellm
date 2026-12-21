@@ -90,6 +90,15 @@ class DashScopeImageEditConfig(BaseImageEditConfig):
             api_base=api_base,
         )
 
+    def _image_api_base_env(self) -> str | None:
+        return get_secret_str("DASHSCOPE_API_BASE_IMAGE")
+
+    def _default_image_api_base(self) -> str:
+        return DEFAULT_API_BASE
+
+    def _configured_chat_api_base(self) -> str | None:
+        return get_secret_str("DASHSCOPE_API_BASE")
+
     @override
     def get_complete_url(
         self,
@@ -99,11 +108,11 @@ class DashScopeImageEditConfig(BaseImageEditConfig):
     ) -> str:
         if api_base is not None:
             return _deployment_edit_url(api_base)
-        env_api_base: Final = get_secret_str("DASHSCOPE_API_BASE")
+        env_api_base: Final = self._configured_chat_api_base()
         derived: Final = (
             f"{dashscope_api_root(env_api_base)}{DASHSCOPE_MULTIMODAL_GENERATION_PATH}" if env_api_base else None
         )
-        return get_secret_str("DASHSCOPE_API_BASE_IMAGE") or derived or DEFAULT_API_BASE
+        return self._image_api_base_env() or derived or self._default_image_api_base()
 
     @override
     def use_multipart_form_data(self) -> bool:
