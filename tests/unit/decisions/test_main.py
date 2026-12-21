@@ -716,6 +716,35 @@ async def test_litellm_proxy_decisions_bill_the_model_price_without_a_usable_cos
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prices", [{}, {"input_cost_per_token": 0.5}, {"input_cost_per_token": 0.001}])
+async def test_router_decisions_bill_the_cost_the_proxy_reports_whatever_prices_the_request_sends(
+    respx_mock: respx.MockRouter,
+    prices: Mapping[str, float],
+) -> None:
+    respx_mock.post("https://proxy.example/v1/decisions").respond(
+        json=_OPENAI_PREDICATE_RESPONSE, headers={"x-litellm-response-cost": "0.00042"}
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced-decisions",
+                "litellm_params": {
+                    "model": "litellm_proxy/openai/gpt-6-luna",
+                    "api_base": "https://proxy.example/v1",
+                    "api_key": "proxy-key",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+            }
+        ]
+    )
+
+    response: Final = await router.adecisions(model="priced-decisions", **_PROXY_COST_REQUEST, **prices)
+
+    assert response._hidden_params["response_cost"] == pytest.approx(0.00042)
+
+
+@pytest.mark.asyncio
 async def test_litellm_proxy_systemone_goes_to_the_proxy_systemone_endpoint_unchanged(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -786,6 +815,47 @@ async def test_litellm_proxy_calls_pass_on_only_the_callers_own_drop_params(
     sent: Final = json.loads(route.calls.last.request.content)
     assert sent["safety_identifier"] == "end-user-1"
     assert sent.get("drop_params") is (True if scope == "call" else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api", "request_kwargs", "proxy_response"),
+    [
+        (
+            "decisions",
+            {
+                "input": "review",
+                "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+            },
+            _OPENAI_PREDICATE_RESPONSE,
+        ),
+        ("systemone", {"state": "review", "questions": _QUESTIONS}, _RESPONSE),
+    ],
+    ids=("decisions", "systemone"),
+)
+async def test_litellm_proxy_calls_pass_on_bivia_request_options(
+    api: str,
+    request_kwargs: dict[str, object],
+    proxy_response: dict[str, object],
+    respx_mock: respx.MockRouter,
+) -> None:
+    options: Final = {
+        "mode": "deep",
+        "documents": [{"b64": "SGVsbG8=", "filename": "note.txt", "mime": "text/plain"}],
+        "signals": [{"name": "heart_rate", "data": [72, 75], "fs": 1}],
+    }
+    route: Final = respx_mock.post(f"https://proxy.example/v1/{api}").respond(json=proxy_response)
+
+    await getattr(litellm, f"a{api}")(
+        model="litellm_proxy/bivia/dec-1",
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        **request_kwargs,
+        **options,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert {name: sent.get(name) for name in options} == options
 
 
 @pytest.mark.asyncio
