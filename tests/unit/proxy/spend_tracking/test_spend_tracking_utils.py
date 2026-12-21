@@ -7229,3 +7229,48 @@ def test_scrub_raw_model_from_error_information_scrubs_nested_provider_specific_
     assert innererror["code"] == "ContentFiltered"
     assert "private-deploy-42" not in str(innererror["deployment"])
     assert "private-deploy-42" not in str(innererror["details"])
+
+
+@pytest.mark.parametrize(
+    "headers,turn_off_globally,expected_input",
+    [
+        ({"x-litellm-enable-message-redaction": "true"}, False, "REDACTED_BY_LITELM"),
+        ({}, True, "REDACTED_BY_LITELM"),
+        ({}, False, [{"content": "private user prompt"}]),
+    ],
+)
+def test_get_logging_payload_redacts_stored_provider_prompts_when_redaction_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str],
+    turn_off_globally: bool,
+    expected_input: object,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    monkeypatch.setattr(litellm, "turn_off_message_logging", turn_off_globally)
+    kwargs: Final = {
+        "call_type": "acompletion",
+        "litellm_params": {
+            "metadata": {
+                "headers": headers,
+                "error_information": {
+                    "error_class": "BadRequestError",
+                    "error_message": "Provider returned error",
+                    "provider_specific_fields": {
+                        "metadata": {"raw": {"detail": [{"type": "literal_error", "input": [{"content": "private user prompt"}]}]}},
+                    },
+                },
+            }
+        },
+    }
+
+    payload: Final = get_logging_payload(
+        kwargs=kwargs,
+        response_obj=None,
+        start_time=datetime.datetime.now(timezone.utc),
+        end_time=datetime.datetime.now(timezone.utc),
+    )
+
+    stored: Final = json.loads(payload["metadata"])["error_information"]["provider_specific_fields"]
+    assert stored == {"metadata": {"raw": {"detail": [{"type": "literal_error", "input": expected_input}]}}}

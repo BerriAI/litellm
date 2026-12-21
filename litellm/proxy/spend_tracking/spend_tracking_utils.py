@@ -812,6 +812,10 @@ def get_logging_payload(
             if isinstance(cache_write_tokens, int) and cache_write_tokens > 0:
                 additional_usage_values["cache_creation_input_tokens"] = cache_write_tokens
     clean_metadata["additional_usage_values"] = additional_usage_values
+    clean_metadata["error_information"] = _stored_error_information_with_requested_redaction(
+        clean_metadata["error_information"],
+        kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs, validated inside
+    )
     drop_requester_ip_address: Final = requester_ip_address_logging_disabled()
     error_information: Final = clean_metadata["error_information"]
     if drop_requester_ip_address:
@@ -1510,19 +1514,10 @@ def sanitize_error_information_for_spend_logs(
             value = sanitized.get(field)
             if isinstance(value, str):
                 sanitized[field] = _redact_prompt_leaks_in_error_string(value)
-        provider_fields: Final[object] = _OBJECT_MAPPING.validate_python(sanitized).get("provider_specific_fields")
+        provider_fields: Final[object] = persisted.get("provider_specific_fields")
         if isinstance(provider_fields, Mapping):
-            from litellm.litellm_core_utils.provider_error_fields import (
-                PROMPT_BEARING_PROVIDER_ERROR_KEYS,
-                redact_prompt_fields_from_provider_error,
-            )
-
-            sanitized["provider_specific_fields"] = _map_nested_error_strings(
-                _OBJECT_MAPPING.validate_python(
-                    redact_prompt_fields_from_provider_error(_OBJECT_MAPPING.validate_python(provider_fields))
-                ),
-                _redact_prompt_leaks_in_error_string,
-                redacted_keys=PROMPT_BEARING_PROVIDER_ERROR_KEYS,
+            sanitized["provider_specific_fields"] = _redacted_provider_fields(
+                _OBJECT_MAPPING.validate_python(provider_fields)
             )
 
     sanitized = _sanitize_request_body_for_spend_logs_payload(sanitized)
@@ -1535,6 +1530,47 @@ def sanitize_error_information_for_spend_logs(
 
 
 _sanitize_error_information_for_spend_logs: Final = sanitize_error_information_for_spend_logs
+
+
+def _redacted_provider_fields(provider_fields: Mapping[object, object]) -> object:
+    from litellm.litellm_core_utils.provider_error_fields import (
+        PROMPT_BEARING_PROVIDER_ERROR_KEYS,
+        redact_prompt_fields_from_provider_error,
+    )
+
+    return _map_nested_error_strings(
+        _OBJECT_MAPPING.validate_python(redact_prompt_fields_from_provider_error(provider_fields)),
+        _redact_prompt_leaks_in_error_string,
+        redacted_keys=PROMPT_BEARING_PROVIDER_ERROR_KEYS,
+    )
+
+
+def _stored_error_information_with_requested_redaction(
+    error_information: StandardLoggingPayloadErrorInformation | None,
+    kwargs: object,
+) -> StandardLoggingPayloadErrorInformation | None:
+    if error_information is None or not should_store_prompts_and_responses_in_spend_logs():
+        return error_information
+    provider_fields: Final[object] = error_information.get("provider_specific_fields")
+    if not isinstance(provider_fields, Mapping):
+        return error_information
+    from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
+
+    fields: Final = _OBJECT_MAPPING.validate_python(kwargs)
+    if not should_redact_message_logging(
+        model_call_details={
+            "litellm_params": fields.get("litellm_params", {}),
+            "standard_callback_dynamic_params": fields.get("standard_callback_dynamic_params"),
+        }
+    ):
+        return error_information
+    return cast(  # cast-ok: same keys, only provider_specific_fields values are redacted
+        StandardLoggingPayloadErrorInformation,
+        {
+            **error_information,
+            "provider_specific_fields": _redacted_provider_fields(_OBJECT_MAPPING.validate_python(provider_fields)),
+        },
+    )
 
 
 def _convert_to_json_serializable_dict(obj: object, visited: set[int] | None = None, max_depth: int = 20) -> object:

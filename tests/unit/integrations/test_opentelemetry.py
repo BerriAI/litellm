@@ -5388,6 +5388,37 @@ class TestOpenTelemetryFailureHookStampsServerSpan(unittest.TestCase):
             "input": "REDACTED_BY_LITELM",
         }
 
+    def test_management_endpoint_failure_redacts_prompts_in_server_span_provider_fields(self):
+        from litellm.proxy._types import ManagementEndpointLoggingPayload
+
+        exporter: Final = InMemorySpanExporter()
+        provider: Final = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        tracer: Final = provider.get_tracer(__name__)
+        otel: Final = OpenTelemetry()
+        otel.tracer = tracer
+        server_span: Final = tracer.start_span("Received Proxy Server Request")
+        now: Final = datetime.now()
+
+        asyncio.run(
+            otel.async_management_endpoint_failure_hook(
+                logging_payload=ManagementEndpointLoggingPayload(
+                    route="/key/generate",
+                    request_data={},
+                    exception=self._exception_echoing_prompt(),
+                    start_time=now,
+                    end_time=now,
+                ),
+                parent_otel_span=server_span,
+            )
+        )
+
+        finished: Final = {s.name: s for s in exporter.get_finished_spans()}
+        assert self._stored_provider_fields(finished["Received Proxy Server Request"]) == {
+            "innererror": {"code": "ContentFiltered"},
+            "input": "REDACTED_BY_LITELM",
+        }
+
     def test_no_parent_span_is_noop(self):
         otel = OpenTelemetry()
         otel.tracer = MagicMock()
