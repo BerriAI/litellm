@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Machine-wide slot lock for this repo's heavy entrypoints.
 
-`make check`, `make lint`, and the standalone lint gates
+`make lint` and the standalone lint gates
 (litellm/scripts/ruff_strict_gate.py, litellm/scripts/type_discipline_gate.py,
 litellm/scripts/type_check_gate.py) each hold one of N machine-wide slots while they
 run, so however many sessions and worktrees share one machine, at most N of
@@ -17,7 +17,7 @@ Waiting is a blocking flock on a turnstile file plus a slow poll of the slots,
 so contenders queue roughly first-come-first-served without busy-spinning.
 A process that acquired (or deliberately skipped) a slot exports
 LITELLM_GATE_SLOT_HELD, and nested acquisitions under that marker are no-ops,
-so `make check` invoking the gates internally can never deadlock against
+so `make lint` invoking the gates internally can never deadlock against
 itself. Any filesystem error fails open and the command runs unlocked: the
 lock is a courtesy to the machine, never a gate that may break a build (CI
 runs one job per machine, so there it only ever takes the instant path).
