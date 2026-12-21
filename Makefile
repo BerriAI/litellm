@@ -9,7 +9,7 @@
 	lint-basedpyright lint-e2e-basedpyright lint-type-discipline \
 	lint-ruff-strict lint-gate lint-test-quality lint-openapi-docs \
 	install-dev install-proxy-dev install-test-deps install-hooks \
-	install-helm-unittest check-circular-imports check-import-safety \
+	install-helm-unittest check-circular-imports check-import-safety check check-inner pre-commit \
 	lint-install lint-fetch-base bootstrap run-proxy
 
 # Default target
@@ -24,6 +24,8 @@ help:
 	@echo "  make install-test-deps  - Install the full local test environment"
 	@echo "  make install-helm-unittest - Install helm unittest plugin"
 	@echo "  make install-hooks      - Install git hooks (Conventional Commits)"
+	@echo "  make check              - Run CI-equivalent lint on staged files, or on the diff vs the base branch when nothing is staged"
+	@echo "  make pre-commit         - Legacy alias for make check"
 	@echo "  make check-light        - Seconds-long pre-push lint over only the changed Python files (CI still runs the whole-tree gates)"
 	@echo "  make format             - Apply ruff format code formatting"
 	@echo "  make format-check       - Check ruff format code formatting (matches CI)"
@@ -57,7 +59,7 @@ help:
 	@echo "  make rust-sqlx-prepare  - Refresh litellm/rust/crates/repositories/.sqlx against a migrated Postgres container"
 	@echo "  make lint-rust-clippy   - Run clippy on the Rust workspace the way CI does (tests may spawn bare tasks)"
 	@echo ""
-	@echo "Heavy targets (lint) queue for LITELLM_GATE_SLOTS machine-wide"
+	@echo "Heavy targets (check, lint) queue for LITELLM_GATE_SLOTS machine-wide"
 	@echo "slots (default 2; 0 disables) so parallel sessions don't thrash one machine."
 
 UV := uv
@@ -267,11 +269,27 @@ lint-checks: lint-format-check-changed lint-ruff lint-gate lint-type-discipline 
 # Faster linting for local development (only checks changed code)
 lint-dev: lint-format-changed check-circular-imports check-import-safety
 
+# Run the gating CI checks against your changes. Scopes to staged files when anything
+# is staged (warning about changed files left unstaged); with nothing staged it falls
+# back to the working tree's diff against the merge base with the base branch, so a
+# fresh merge commit or an unstaged working tree still gets checked. Mirrors
+# test-linting.yml (Python, UI, and API types), skipping any whose files aren't in scope.
+# Not auto-installed as a git hook so it never slows an unrelated human commit.
+check:
+	@$(GATE_SLOT_LOCK) $(MAKE) check-inner
+
+check-inner: bootstrap
+	./litellm/scripts/pre_commit_lint.sh
+
 # The gates' "no rule may grow" comparison narrowed to the changed Python files, so it
 # takes seconds instead of minutes. It cannot see an error the change causes in a file
-# it didn't touch, so make lint and CI stay the final word.
+# it didn't touch, so make check and CI stay the final word.
 check-light: install-dev
 	@$(UV_RUN) python litellm/scripts/light_check.py --base "$(BASE_REF)"
+
+pre-commit:
+	@echo "make pre-commit is a legacy alias; use make check" >&2
+	@$(MAKE) check
 
 # Mirrors the rust-lint job in .github/workflows/test-rust.yml
 lint-rust-clippy:
