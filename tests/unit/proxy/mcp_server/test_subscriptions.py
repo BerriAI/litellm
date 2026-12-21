@@ -1,7 +1,8 @@
 import asyncio
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Final
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, PropertyMock
 
 import pytest
 from fastapi import HTTPException
@@ -594,25 +595,41 @@ async def test_openapi_servers_are_not_subscription_targets(monkeypatch: pytest.
     assert [target.server.server_id for target in targets] == [tickets_server().server_id]
 
 
+async def _refuse_connection(*_: object, **__: object) -> None:
+    raise ConnectionError("All connection attempts failed")
+
+
+async def _fail_after_connecting(connected, **_: object) -> None:
+    session: Final = Mock()
+    type(session).server_capabilities = PropertyMock(side_effect=MCPError(code=-32603, message="Upstream went away"))
+    await connected(session)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("revision", ["2025-11-25", "2026-07-28"])
-async def test_an_unreachable_upstream_only_ends_sibling_relays_for_clients_that_are_told(revision: str) -> None:
+@pytest.mark.parametrize(
+    ("revision", "failing_upstream", "healthy_relay_survives"),
+    [
+        ("2025-11-25", _refuse_connection, True),
+        ("2025-11-25", _fail_after_connecting, False),
+        ("2026-07-28", _refuse_connection, False),
+    ],
+)
+async def test_only_an_unreachable_upstream_of_a_legacy_client_leaves_sibling_relays_running(
+    revision: str, failing_upstream: Callable[..., Awaitable[None]], healthy_relay_survives: bool
+) -> None:
     opened: Final = asyncio.Event()
 
     async def hold_upstream(*_: object, **__: object) -> None:
         opened.set()
         await asyncio.Event().wait()
 
-    def target(server_id: str, run_with_session: AsyncMock) -> subscriptions.SubscriptionTarget:
+    def target(server_id: str, run_with_session: Callable[..., Awaitable[None]]) -> subscriptions.SubscriptionTarget:
         client: Final = Mock(spec=MCPClient)
-        client.run_with_session = run_with_session
+        client.run_with_session = AsyncMock(side_effect=run_with_session)
         server: Final = MCPServer(server_id=server_id, name=server_id, url="http://localhost/mcp", transport="http")
         return subscriptions.SubscriptionTarget(server, client, "synthetic-fingerprint")
 
-    targets: Final = (
-        target("down", AsyncMock(side_effect=ConnectionError("All connection attempts failed"))),
-        target("healthy", AsyncMock(side_effect=hold_upstream)),
-    )
+    targets: Final = (target("failing", failing_upstream), target("healthy", hold_upstream))
 
     async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
         return targets
@@ -628,13 +645,43 @@ async def test_an_unreachable_upstream_only_ends_sibling_relays_for_clients_that
         )
     )
     try:
-        if revision == "2026-07-28":
-            with pytest.raises(BaseException, match="unhandled errors in a TaskGroup"):
-                await asyncio.wait_for(listener, 5)
-            assert not opened.is_set()
-        else:
+        if healthy_relay_survives:
             await asyncio.wait_for(opened.wait(), 1)
             assert not listener.done()
+        else:
+            with pytest.raises(BaseException, match="unhandled errors in a TaskGroup"):
+                await asyncio.wait_for(listener, 1)
+            assert not opened.is_set()
+    finally:
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_legacy_resource_subscribe_reports_an_unreachable_upstream() -> None:
+    client: Final = Mock(spec=MCPClient)
+    client.run_with_session = AsyncMock(side_effect=_refuse_connection)
+    server: Final = MCPServer(server_id="down", name="down", url="http://localhost/mcp", transport="http")
+    target: Final = subscriptions.SubscriptionTarget(server, client, "synthetic-fingerprint")
+
+    async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return (target,)
+
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve)
+    caller: Final = OperationContext(_caller=UserAPIKeyAuth(user_id="alice"))
+    authorize: Final = AsyncMock(return_value=caller)
+    session: Final = Mock(spec=ServerSession)
+    session.client_params = Mock()
+    legacy: Final = context(session, "2025-11-25")
+    listener: Final = asyncio.create_task(
+        service.legacy_session(legacy, subscriptions.SubscriptionAuthorization(caller, authorize, lambda *_: "alice"))
+    )
+    try:
+        with pytest.RaisesGroup(
+            pytest.RaisesExc(ConnectionError, match="All connection attempts failed"), flatten_subgroups=True
+        ):
+            await asyncio.wait_for(service.legacy_resource(legacy, "test://value", subscribe=True), 1)
+        assert not listener.done()
     finally:
         listener.cancel()
         await asyncio.gather(listener, return_exceptions=True)

@@ -680,7 +680,11 @@ class GatewaySubscriptions:
                     connected,
                     legacy,
                     task_status,
-                    lambda: ctx.protocol_version != "2026-07-28" and not reached.is_set(),
+                    lambda: (
+                        ctx.protocol_version != "2026-07-28"
+                        and not params.notifications.resource_subscriptions
+                        and not reached.is_set()
+                    ),
                 )
             finally:
                 self._upstream_slots.release()
