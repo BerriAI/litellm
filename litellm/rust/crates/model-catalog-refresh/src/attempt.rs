@@ -8,7 +8,7 @@ use litellm_s3::S3Uri;
 use litellm_s3::sdk::config::retry::RetryConfig;
 use litellm_s3::sdk::config::timeout::TimeoutConfig;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use reqwest::header::{ETAG, HeaderMap, RETRY_AFTER};
+use reqwest::header::{ETAG, HeaderMap, RETRY_AFTER, USER_AGENT};
 use url::Url;
 
 use crate::{Error, GcsAccess, GcsUri, RETRYABLE_STATUSES, S3Access};
@@ -57,11 +57,16 @@ pub(crate) async fn http(
     client: &Client,
     url: Url,
     bearer: Option<&str>,
+    user_agent: Option<&str>,
     timeout: Duration,
 ) -> Result<Fetched, Rejected> {
     let request = match bearer {
         Some(token) => client.get(url).bearer_auth(token),
         None => client.get(url),
+    };
+    let request = match user_agent {
+        Some(ua) => request.header(USER_AGENT, ua),
+        None => request,
     };
     let transport = |error: litellm_http::Error| Rejected {
         cause: Cause::Transport(Error::from(error)),
@@ -194,6 +199,7 @@ pub(crate) async fn gcs(
         client,
         url,
         token.as_ref().map(|token| token.expose()),
+        None,
         timeout.saturating_sub(started.elapsed()),
     )
     .await

@@ -80,6 +80,19 @@ def _is_uwsgi_process() -> bool:
     return "uwsgi" in sys.modules
 
 
+_PROXY_ENTRYPOINT_NAMES: Final = frozenset({"litellm", "uvicorn", "gunicorn", "hypercorn"})
+
+
+def _catalog_user_agent() -> str:
+    try:
+        from litellm._version import version as litellm_version
+    except Exception:  # noqa: BLE001
+        litellm_version = "unknown"
+    is_proxy = "litellm.proxy.proxy_server" in sys.modules or Path(sys.argv[0]).stem in _PROXY_ENTRYPOINT_NAMES
+    surface = "litellm-proxy" if is_proxy else "litellm-sdk"
+    return f"{surface}/{litellm_version}"
+
+
 def _remote(url: str, use_http_settings: bool) -> CostMapSource | None:
     """The remote cost map, or ``None`` when this process serves the bundled one only."""
     # Can't use get_secret_bool here: this runs during litellm.__init__ before litellm._key_management_settings is set
@@ -88,6 +101,7 @@ def _remote(url: str, use_http_settings: bool) -> CostMapSource | None:
         local_only=os.getenv("LITELLM_LOCAL_MODEL_COST_MAP", "").lower() == "true",
         offline=is_offline_mode(),
         use_http_settings=use_http_settings,
+        user_agent=_catalog_user_agent(),
     )
 
 

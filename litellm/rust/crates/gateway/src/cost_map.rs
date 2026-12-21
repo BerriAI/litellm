@@ -5,7 +5,8 @@ use litellm_config::{Config, Environment};
 use litellm_http::ClientVariant;
 use litellm_model_catalog::IntegrityLimits;
 use litellm_model_catalog_refresh::{
-    Access, DEFAULT_REGISTRY_URL, GcsAccess, Remote, RemoteSource, RetryPolicy, S3Access, refresh,
+    Access, DEFAULT_REGISTRY_URL, FALLBACK_REGISTRY_URL, GcsAccess, Remote, RemoteSource,
+    RetryPolicy, S3Access, refresh,
 };
 use litellm_secret_value::SecretValue;
 
@@ -49,7 +50,11 @@ impl CostMapRefresh {
             },
             gcs: GcsAccess::Environment,
         };
-        let source = RemoteSource::new(url.expose(), client, access, RetryPolicy::DEFAULT);
+        let mut source = RemoteSource::new(url.expose(), client, access, RetryPolicy::DEFAULT)
+            .with_user_agent(format!("litellm-proxy/{}", env!("CARGO_PKG_VERSION")));
+        if url.expose() == DEFAULT_REGISTRY_URL {
+            source = source.with_fallback_url(FALLBACK_REGISTRY_URL);
+        }
         Ok(Some(Self {
             url,
             source,
