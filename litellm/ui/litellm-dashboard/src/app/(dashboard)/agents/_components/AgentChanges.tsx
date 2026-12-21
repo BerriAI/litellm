@@ -1,13 +1,15 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Inbox } from "lucide-react";
 import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import { useRef } from "react";
 import { useTranslation } from "react-i18next";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { backgroundFetchClient } from "@/lib/http/api";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { isProxyAdminRole } from "@/utils/roles";
+import { isProxyAdminRole, isViewOnlySessionRole } from "@/utils/roles";
 import { ChangeFilters, states } from "./ChangeFilters";
 import { ChangeList } from "./ChangeList";
 import { ChangeReview } from "./ChangeReview";
@@ -23,8 +25,23 @@ type Props = { admin: boolean };
 export default function AgentChanges() {
   const { userId, userRole, isViewOnly } = useAuthorized();
   const settings = useUISettings({ selectedDataplane: true, staleTime: 0 });
-  if (!settings.data?.enable_change_requests || isViewOnly || !userId) return null;
-  return <Changes admin={isProxyAdminRole(userRole ?? "")} />;
+  const plane = useControlPlane();
+  const identity = {
+    queryKey: ["agentChangeCaller", plane?.selected, userId],
+    enabled: Boolean(plane?.selected && settings.data?.enable_change_requests && !isViewOnly),
+    queryFn: async ({ signal }: { signal: AbortSignal }) => {
+      const { data } = await backgroundFetchClient.GET("/management/v1/users/me", { signal });
+      if (!data) throw new Error("Missing dataplane user");
+      return data;
+    },
+    gcTime: 0,
+  };
+  const { data: caller } = useQuery(identity);
+  const actorId = plane ? caller?.user_id : userId;
+  const role = plane ? caller?.user_role : userRole;
+  const enabled = settings.data?.enable_change_requests && !isViewOnly;
+  if (!enabled || !actorId || isViewOnlySessionRole(role ?? undefined)) return null;
+  return <Changes key={plane?.selected} admin={isProxyAdminRole(role ?? "")} />;
 }
 
 function Changes(props: Props) {

@@ -501,12 +501,15 @@ def test_a_proposal_that_can_no_longer_be_read_can_still_be_closed(review: Revie
     assert review.marker not in closed.text
 
 
-def test_a_team_can_use_the_agent_it_created_as_soon_as_it_deploys(review: Review) -> None:
+@pytest.mark.parametrize("explicit", [True, False])
+def test_a_team_can_use_the_agent_it_created_as_soon_as_it_deploys(review: Review, explicit: bool) -> None:
     proxy: Final = review.proxy
-    granted: Final = proxy.request(
-        "POST", "/team/update", {"team_id": review.team, "object_permission": {"agents": [review.agent]}}
-    )
-    assert granted.status_code == 200, granted.text
+    original: Final = (review.agent,) if explicit else ()
+    if explicit:
+        granted: Final = proxy.request(
+            "POST", "/team/update", {"team_id": review.team, "object_permission": {"agents": [review.agent]}}
+        )
+        assert granted.status_code == 200, granted.text
 
     def visible(_: int) -> tuple[str, frozenset[str]]:
         """What one worker lists. Both requests share a connection, so the same worker answers them."""
@@ -524,7 +527,7 @@ def test_a_team_can_use_the_agent_it_created_as_soon_as_it_deploys(review: Revie
         return lambda seen: len(seen) == proxy.workers and {found for _, found in seen} == {frozenset(agents)}
 
     # Every worker has to hold the team's old permission in memory before the deployment.
-    eventually(lists, every_worker_lists(review.agent), seconds=20)
+    eventually(lists, every_worker_lists(*original), seconds=20)
     proposed: Final = proxy.request(
         "POST",
         _ROOT,
@@ -536,7 +539,13 @@ def test_a_team_can_use_the_agent_it_created_as_soon_as_it_deploys(review: Revie
     created: Final = string_value(body["resource_id"])
     assert review.deploy(f"{_ROOT}/{string_value(body['id'])}").status_code == 200
     try:
-        eventually(lists, every_worker_lists(review.agent, created), seconds=20)
+        eventually(lists, every_worker_lists(*original, created), seconds=20)
+        scoped: Final = proxy.request("GET", "/v1/agents", params={"proposal_team_id": review.team}, key=review.owner)
+        assert scoped.status_code == 200, scoped.text
+        assert {object_value(row)["agent_id"] for row in list_value(scoped.json())} == {*original, created}
+        forbidden: Final = proxy.request("GET", "/v1/agents", params={"proposal_team_id": "other"}, key=review.owner)
+        assert forbidden.status_code == 403
+        assert review.propose(review.owner, "existing access stays intact")
     finally:
         assert proxy.request("DELETE", f"/v1/agents/{created}").status_code == 200
 
