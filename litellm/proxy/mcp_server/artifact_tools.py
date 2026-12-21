@@ -23,7 +23,7 @@ from litellm.proxy.artifacts.service import (
     Viewer,
 )
 from litellm.types.mcp import MCPAuth, MCPTransport
-from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.mcp_server.mcp_server_manager import BuiltinToolServer
 
 if TYPE_CHECKING:
     from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
@@ -410,8 +410,8 @@ class _ArtifactListing(BaseModel):
     next_offset: int | None
 
 
-class BuiltinArtifactsServer(MCPServer):
-    model_config = ConfigDict(frozen=True)
+class BuiltinArtifactsServer(BuiltinToolServer):
+    pass
 
 
 def artifact_database_connected() -> bool:

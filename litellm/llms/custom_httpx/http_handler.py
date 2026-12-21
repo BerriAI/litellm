@@ -2408,7 +2408,11 @@ def get_async_httpx_client(
         shared_session=shared_session,
         expected_keepalive_timeout=effective_keepalive_timeout,
     )
-    _shared_session_key_part: Final = f"shared_session_{id(_session_in_use)}" if _session_in_use is not None else ""
+    _shared_session_key_part: Final = (
+        f"shared_session_{id(_session_in_use)}"
+        if _session_in_use is not None and AsyncHTTPHandler.should_use_aiohttp_transport()
+        else ""
+    )
     _cache_key_name: Final = (
         "async_httpx_client" + _params_key_name + _keepalive_key_part + _shared_session_key_part + llm_provider
     )

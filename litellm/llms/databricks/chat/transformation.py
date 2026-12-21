@@ -130,12 +130,13 @@ def _is_hosted_reasoning_model(normalized_model: str) -> bool:
 def _should_replay_reasoning_as_content_block(model: str) -> bool:
     """Only hosted models known to reason get prior reasoning replayed as a public `reasoning` content block.
     Text-only hosted models 400 on any non-text content part, Databricks's Claude and Gemini translators mint
-    empty signatures for unsigned reasoning (which their upstreams 400 on), and OpenAI partner models reject
-    replayed reasoning outright."""
+    empty signatures for unsigned reasoning (which their upstreams 400 on), and OpenAI partner models and Grok
+    reject replayed reasoning outright."""
     normalized: Final = model.lower()
     return (
         "claude" not in normalized
         and "gemini" not in normalized
+        and "grok" not in normalized
         and not _is_openai_partner_model(normalized)
         and _is_hosted_reasoning_model(normalized)
     )

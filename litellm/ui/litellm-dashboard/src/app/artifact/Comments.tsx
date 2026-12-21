@@ -8,6 +8,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { backgroundFetchClient, fetchClient } from "@/lib/http/api";
+import { ApiError } from "@/lib/http/client";
 import type { components } from "@/lib/http/schema";
 import { toast } from "@/lib/toast";
 import { getLocalStorageItem, setLocalStorageItem } from "@/utils/localStorageUtils";
@@ -252,7 +253,17 @@ export function Comments({
         setDeleting(undefined);
       } else setDraft((current) => (current === change ? { body: "" } : { ...current, body: "" }));
     },
-    onError: () => void query.refetch(),
+    onError: (error, change) => {
+      const isReply = "parent_id" in change && change.parent_id;
+      if (error instanceof ApiError && error.status === 404 && isReply) {
+        toast.error(t("artifacts.comments.unavailable"));
+      } else if (error instanceof ApiError && typeof error.body === "string") {
+        toast.error(t("artifacts.comments.saveError"));
+      } else {
+        toast.error(error.message);
+      }
+      void query.refetch();
+    },
   });
 
   if (previous !== discussion) {
