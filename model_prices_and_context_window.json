@@ -149310,7 +149310,7 @@
         "thinking_always_on": true
     },
     "us-gov.anthropic.claude-sonnet-5-6": {
-        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000048,"supports_adaptive_thinking":true,"supports_between_tools_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
+        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000048,"supports_adaptive_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true},
@@ -149330,7 +149330,6 @@
         "supports_adaptive_thinking": true,
         "supports_assistant_prefill": false,
         "supports_bedrock_native_structured_output": true,
-        "supports_between_tools_thinking": true,
         "supports_computer_use": true,
         "supports_forced_tool_use": false,
         "supports_function_calling": true,
@@ -149352,7 +149351,7 @@
         "thinking_always_on": true
     },
     "bedrock/us-gov-east-1/anthropic.claude-sonnet-5-6": {
-        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000048,"supports_adaptive_thinking":true,"supports_between_tools_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
+        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000048,"supports_adaptive_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true},
@@ -149372,7 +149371,6 @@
         "supports_adaptive_thinking": true,
         "supports_assistant_prefill": false,
         "supports_bedrock_native_structured_output": true,
-        "supports_between_tools_thinking": true,
         "supports_computer_use": true,
         "supports_forced_tool_use": false,
         "supports_function_calling": true,
@@ -149394,7 +149392,7 @@
         "thinking_always_on": true
     },
     "bedrock/us-gov-west-1/anthropic.claude-sonnet-5-6": {
-        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000048,"supports_adaptive_thinking":true,"supports_between_tools_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
+        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000048,"supports_adaptive_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true},
@@ -149414,7 +149412,6 @@
         "supports_adaptive_thinking": true,
         "supports_assistant_prefill": false,
         "supports_bedrock_native_structured_output": true,
-        "supports_between_tools_thinking": true,
         "supports_computer_use": true,
         "supports_forced_tool_use": false,
         "supports_function_calling": true,
@@ -149436,7 +149433,7 @@
         "thinking_always_on": true
     },
     "in.anthropic.claude-sonnet-5-6": {
-        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000044,"supports_adaptive_thinking":true,"supports_between_tools_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
+        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000044,"supports_adaptive_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true},
@@ -149457,7 +149454,6 @@
         "supports_adaptive_thinking": true,
         "supports_assistant_prefill": false,
         "supports_bedrock_native_structured_output": true,
-        "supports_between_tools_thinking": true,
         "supports_computer_use": true,
         "supports_forced_tool_use": false,
         "supports_function_calling": true,
