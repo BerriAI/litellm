@@ -8,7 +8,7 @@ import respx
 import litellm
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
 
 CYSUO_API_BASE: Final = "https://api.cysuo.com/v1"
 CYSUO_MODEL_ID: Final = "deepseek-v4.1-flash-1017"
@@ -63,6 +63,15 @@ def _messages_body() -> dict[str, object]:
         "stop_sequence": None,
         "usage": {"input_tokens": 4, "output_tokens": 3},
     }
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_cysuo_wildcard_lists_every_cysuo_row() -> None:
+    expected: Final = sorted(
+        model for model, info in litellm.model_cost.items() if info.get("litellm_provider") == "cysuo"
+    )
+    assert expected
+    assert sorted(get_known_models_from_wildcard("cysuo/*")) == expected
 
 
 def test_cysuo_provider_resolution(monkeypatch: pytest.MonkeyPatch):
@@ -163,11 +172,3 @@ async def test_cysuo_anthropic_messages_request_is_sent_natively():
     assert request.headers["authorization"] == "Bearer cysuo-test-key"
     assert body["model"] == CYSUO_MODEL_ID
     assert response["content"][0]["text"] == "Hello from Cysuo"
-
-
-def test_cysuo_registers_the_three_native_endpoints():
-    provider: Final = JSONProviderRegistry.get("cysuo")
-
-    assert provider is not None
-    assert provider.base_url == CYSUO_API_BASE
-    assert set(provider.supported_endpoints) == {"/v1/chat/completions", "/v1/responses", "/v1/messages"}

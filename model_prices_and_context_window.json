@@ -19123,10 +19123,12 @@
         "supports_vision": false
     },
     "cysuo/deepseek-v4-pro": {
+        "input_cost_per_token": 1.32e-06,
         "litellm_provider": "cysuo",
         "max_input_tokens": 1000000,
         "max_output_tokens": 393216,
         "mode": "chat",
+        "output_cost_per_token": 3.96e-06,
         "source": "https://cysuo.com/model-market/deepseek-v4-pro",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -19161,10 +19163,12 @@
         "supports_vision": false
     },
     "cysuo/deepseek-v4.1-flash": {
+        "input_cost_per_token": 3e-07,
         "litellm_provider": "cysuo",
         "max_input_tokens": 1000000,
         "max_output_tokens": 393216,
         "mode": "chat",
+        "output_cost_per_token": 1.2e-06,
         "source": "https://cysuo.com/model-market/deepseek-v4.1-flash",
         "supported_endpoints": [
             "/v1/chat/completions",

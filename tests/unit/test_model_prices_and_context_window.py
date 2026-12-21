@@ -90,14 +90,22 @@ def test_gemini_live_translate_bills_only_audio_tokens(local_model_cost_map: Non
     )
 
 
-@pytest.mark.parametrize("model", ("cysuo/deepseek-v4.1-flash-1017", "cysuo/ernie-5.5-flash-preview"))
+@pytest.mark.parametrize(
+    "model",
+    (
+        "cysuo/deepseek-v4-pro",
+        "cysuo/deepseek-v4.1-flash",
+        "cysuo/deepseek-v4.1-flash-1017",
+        "cysuo/ernie-5.5-flash-preview",
+    ),
+)
 def test_cysuo_estimates_cost_from_its_catalog_rates(local_model_cost_map: None, prices: CostMap, model: str) -> None:
     input_tokens: Final = 19
     output_tokens: Final = 11
     input_rate: Final = prices[model]["input_cost_per_token"]
     output_rate: Final = prices[model]["output_cost_per_token"]
-    assert isinstance(input_rate, (int, float))
-    assert isinstance(output_rate, (int, float))
+    assert isinstance(input_rate, (int, float)) and input_rate > 0
+    assert isinstance(output_rate, (int, float)) and output_rate > 0
 
     costs: Final = litellm.cost_per_token(model=model, prompt_tokens=input_tokens, completion_tokens=output_tokens)
 
