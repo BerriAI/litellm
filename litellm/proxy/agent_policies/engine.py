@@ -168,12 +168,9 @@ def _apply_layer(
 ) -> tuple[Mapping[str, JsonValue], Mapping[str, KeyProvenance], Mapping[str, str]]:
     current_config, current_prov, current_locks = state
     next_config, prov_updates = _merge_dicts(current_config, layer.config, "", layer.label, current_locks)
-    replaced_parents: Final = frozenset(
-        path for path in current_prov if any(new_path.startswith(f"{path}.") for new_path in prov_updates)
-    )
+    active_leaves: Final = frozenset(_iter_leaf_paths(dict(next_config), ""))
     merged_prov: Final = {
-        **{path: prov for path, prov in current_prov.items() if path not in replaced_parents},
-        **prov_updates,
+        path: prov for path, prov in {**current_prov, **prov_updates}.items() if path in active_leaves
     }
     new_locks: Final = {
         key: layer.label for key in layer.locked_keys if key and not _is_path_locked(key, current_locks)

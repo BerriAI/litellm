@@ -574,3 +574,20 @@ def test_list_merge_deduplicates_inherited_base_duplicates() -> None:
     claude_code: Final = extract_claude_code_settings(merged)
     assert claude_code is not None
     assert claude_code["permissions"] == {"deny": ["Bash(rm -rf *)", "Edit(migrations/**)"]}
+
+
+def test_dotted_sibling_key_preserves_inherited_provenance() -> None:
+    global_layer: Final = PolicyLayer(
+        scope_type="global",
+        scope_id="",
+        config={"claude_code": {"enabledPlugins": {"plugin": True}}},
+    )
+    team_layer: Final = PolicyLayer(
+        scope_type="team",
+        scope_id="team-payments",
+        config={"claude_code": {"enabledPlugins": {"plugin.extra": True}}},
+    )
+
+    merged: Final = merge_policy_layers((global_layer, team_layer))
+    assert merged.provenance["claude_code.enabledPlugins.plugin"].set_by == "global"
+    assert merged.provenance["claude_code.enabledPlugins.plugin.extra"].set_by == "team:team-payments"
