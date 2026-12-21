@@ -3,12 +3,16 @@
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from enum import Enum
 from typing import Final, Protocol
 
 from pydantic import TypeAdapter
 from typing_extensions import LiteralString
 
-from litellm.models.role import HeldRole
+from litellm.models.role import HeldRole, RoleAssignment
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+
+_FOREIGN_KEY_VIOLATION: Final = "23503"
 
 _HELD: Final = """
 SELECT assignment.role_id, role.permissions
@@ -16,11 +20,40 @@ FROM "LiteLLM_RoleAssignment" assignment
 LEFT JOIN "LiteLLM_Role" role ON role.role_id = assignment.role_id
 WHERE assignment.user_id = $1
 """
+# An open invitation lets whoever made it set this person's password, so it ends when they gain a role,
+# unless a proxy admin made it. Accepted, not only expired: a claim already past its expiry check still reads that.
+_ASSIGN: Final = """
+WITH ended AS (
+    UPDATE "LiteLLM_InvitationLink" link
+    SET expires_at = LEAST(link.expires_at, NOW() AT TIME ZONE 'UTC'), is_accepted = TRUE
+    FROM "LiteLLM_UserTable" maker
+    WHERE link.user_id = $1 AND NOT link.is_accepted
+      AND maker.user_id = link.created_by AND maker.user_role IS DISTINCT FROM 'proxy_admin'
+      AND maker.user_id <> ALL($4::text[])
+)
+INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigned_by)
+VALUES ($1, $2, $3)
+ON CONFLICT (user_id, role_id) DO NOTHING
+RETURNING user_id, role_id, assigned_by, created_at
+"""
+_UNASSIGN: Final = """
+DELETE FROM "LiteLLM_RoleAssignment" WHERE user_id = $1 AND role_id = $2
+RETURNING user_id, role_id, assigned_by, created_at
+"""
+_ASSIGNMENTS: Final = """
+SELECT user_id, role_id, assigned_by, created_at FROM "LiteLLM_RoleAssignment" WHERE user_id = $1 ORDER BY role_id
+"""
 _USER_ROLE: Final = """
 SELECT user_role FROM "LiteLLM_UserTable" WHERE user_id = $1
 """
 
 _HELD_ROWS: Final = TypeAdapter(tuple[HeldRole, ...])
+_ASSIGNMENT_ROWS: Final = TypeAdapter(tuple[RoleAssignment, ...])
+
+
+class AssignOutcome(str, Enum):
+    ALREADY_ASSIGNED = "already_assigned"
+    USER_NOT_FOUND = "user_not_found"
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +100,28 @@ class RoleRepository:
 
     async def held_roles(self, user_id: str) -> tuple[HeldRole, ...]:
         return _HELD_ROWS.validate_python(await self._db.query_raw(_HELD, user_id))
+
+    async def assign(
+        self, user_id: str, role_id: str, assigned_by: str, built_in_admins: Sequence[str]
+    ) -> RoleAssignment | AssignOutcome:
+        try:
+            async with self.prisma_client.writer_db.tx() as transaction:
+                await _lock_grants(transaction, user_id)
+                inserted: Final = _ASSIGNMENT_ROWS.validate_python(
+                    await transaction.query_raw(_ASSIGN, user_id, role_id, assigned_by, list(built_in_admins))
+                )
+        except Exception as exc:
+            if PrismaDBExceptionHandler.postgres_sqlstate(exc) == _FOREIGN_KEY_VIOLATION:
+                return AssignOutcome.USER_NOT_FOUND
+            raise
+        return inserted[0] if inserted else AssignOutcome.ALREADY_ASSIGNED
+
+    async def unassign(self, user_id: str, role_id: str) -> RoleAssignment | None:
+        removed: Final = _ASSIGNMENT_ROWS.validate_python(await self._db.query_raw(_UNASSIGN, user_id, role_id))
+        return removed[0] if removed else None
+
+    async def assignments(self, user_id: str) -> tuple[RoleAssignment, ...]:
+        return _ASSIGNMENT_ROWS.validate_python(await self._db.query_raw(_ASSIGNMENTS, user_id))
 
     async def user_row(self, user_id: str) -> UserRow | None:
         found: Final = await self._db.query_raw(_USER_ROLE, user_id)

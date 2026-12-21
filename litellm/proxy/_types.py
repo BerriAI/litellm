@@ -233,6 +233,7 @@ class LitellmTableNames(str, enum.Enum):
     GUARDRAILS_TABLE_NAME = "LiteLLM_GuardrailsTable"
     MCP_SERVER_TABLE_NAME = "LiteLLM_MCPServerTable"
     MCP_TOOLSET_TABLE_NAME = "LiteLLM_MCPToolsetTable"
+    ROLE_ASSIGNMENT_TABLE_NAME = "LiteLLM_RoleAssignment"
 
 
 from litellm.types.integrations.slack_alerting import (
@@ -758,6 +759,8 @@ class LiteLLMRoutes(enum.Enum):
             "/jwt/key/mapping/list",
             "/jwt/key/mapping/info",
             "/management/v1/roles",
+            "/management/v1/users/{user_id:path}/roles",
+            "/management/v1/users/{user_id:path}/roles/{role_id}",
             "/management/v1/customer_organizations",
             "/management/v1/apps",
             "/management/v1/apps/{app_id}",

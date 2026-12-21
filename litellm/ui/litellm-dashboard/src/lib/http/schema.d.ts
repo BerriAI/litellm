@@ -11321,6 +11321,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/management/v1/users/{user_id}/roles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List User Roles
+         * @description List the roles a user holds and who gave them. Proxy admins only.
+         */
+        get: operations["list_user_roles_management_v1_users__user_id__roles_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/users/{user_id}/roles/{role_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Assign Role
+         * @description Give a user a role. Proxy admins only, and it needs an enterprise license.
+         */
+        put: operations["assign_role_management_v1_users__user_id__roles__role_id__put"];
+        post?: never;
+        /**
+         * Unassign Role
+         * @description Works without a license and for a role this version does not know, so power can always be taken away.
+         */
+        delete: operations["unassign_role_management_v1_users__user_id__roles__role_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/mcp": {
         parameters: {
             query?: never;
@@ -30074,6 +30118,30 @@ export interface components {
          * @enum {string}
          */
         ArtifactVisibility: "private" | "team" | "org" | "everyone" | "public";
+        /** AssignedRoleResponse */
+        AssignedRoleResponse: {
+            /** Assigned By */
+            assigned_by: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Known
+             * @description False when the role was deleted or ships with another version. It grants nothing
+             */
+            known: boolean;
+            /** Name */
+            name: string | null;
+            /** Role Id */
+            role_id: string;
+        };
+        /** AssignedRolesResponse */
+        AssignedRolesResponse: {
+            /** Roles */
+            roles: components["schemas"]["AssignedRoleResponse"][];
+        };
         /**
          * AttachmentImpactResponse
          * @description Response for estimating the impact of a policy attachment.
@@ -76452,6 +76520,97 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MyPermissionsResponse"];
+                };
+            };
+        };
+    };
+    list_user_roles_management_v1_users__user_id__roles_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssignedRolesResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    assign_role_management_v1_users__user_id__roles__role_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+                role_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unassign_role_management_v1_users__user_id__roles__role_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+                role_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
