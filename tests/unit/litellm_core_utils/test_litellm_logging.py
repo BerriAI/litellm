@@ -2651,6 +2651,46 @@ class TestGetRouterDeploymentModelInfo:
             for key in ("acme-batch-shared", "azure/acme-batch-shared", deployment_id):
                 litellm.model_cost.pop(key, None)
 
+    def test_a_deployment_audio_price_bills_a_batch_at_half_of_it_over_the_cost_map_batch_rate(self) -> None:
+        from litellm.cost.batch.calculator import batch_cost_calculator
+        from litellm.litellm_core_utils.litellm_logging import deployment_pricing_model_info
+        from litellm.types.utils import PromptTokensDetailsWrapper, Usage
+
+        deployment_id: Final = "deploy-own-audio-price"
+        audio: Final = 0.005
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "batch-own-audio",
+                    "litellm_params": {
+                        "model": "openai/gpt-4o-audio-preview",
+                        "api_key": "fake-key",
+                        "output_cost_per_token": 0.002,
+                        "input_cost_per_audio_token": audio,
+                    },
+                    "model_info": {"id": deployment_id},
+                }
+            ]
+        )
+        try:
+            priced: Final = deployment_pricing_model_info(
+                model_id=deployment_id, deployment_model="openai/gpt-4o-audio-preview"
+            )
+            assert priced is not None
+            prompt_cost, _ = batch_cost_calculator(
+                usage=Usage(
+                    prompt_tokens=1000,
+                    completion_tokens=0,
+                    total_tokens=1000,
+                    prompt_tokens_details=PromptTokensDetailsWrapper(audio_tokens=300),
+                ),
+                model="openai/gpt-4o-audio-preview",
+                model_info=priced,
+            )
+            assert prompt_cost == pytest.approx(700 * priced["input_cost_per_token"] / 2 + 300 * audio / 2)
+        finally:
+            litellm.model_cost.pop(deployment_id, None)
+
     def test_a_base_model_batch_above_its_long_context_batch_rate_keeps_the_standard_cache_rate(self) -> None:
         from litellm.cost.batch.calculator import batch_cost_calculator
         from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info

@@ -75,6 +75,7 @@ from litellm.cost.realtime.calculator import (
     RealtimeAPITokenUsageProcessor,
     ResponsesWebSocketTokenUsageProcessor,
 )
+from litellm.cost.shared.batch_rates import own_batch_rates
 from litellm.cost.shared.finalization import FinalizedCost, PreparedCost
 from litellm.cost.shared.guardrail_cost import (
     bedrock_guardrail_trace,
@@ -675,8 +676,10 @@ def deployment_pricing_model_info(model_id: str | None, deployment_model: str | 
     except Exception:  # noqa: BLE001  # get_model_info raises for ids it cannot resolve a provider for
         return None
     published: Final = _published_pricing(deployment_model)
+    own_prices: Final = as_str_mapping(model_cost_table.published().get(model_id)) or {}
+    own_batch: Final = {field: rate.rate for field, rate in own_batch_rates(own_prices, published).items()}
     if published is None:
-        return merged
+        return {**merged, **own_batch}  # pyright: ignore[reportReturnType]  # batch rate fields of ModelInfo
     declares_input: Final = (
         registered.get("input_cost_per_token") is not None or registered.get("input_cost_per_token_batches") is not None
     )
@@ -698,6 +701,7 @@ def deployment_pricing_model_info(model_id: str | None, deployment_model: str | 
         **merged,
         **carried_input,
         **carried_output,
+        **own_batch,
     }
     return priced
 

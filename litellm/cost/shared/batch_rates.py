@@ -34,6 +34,15 @@ _BATCH_PROVIDERS: Final = frozenset(
     }
 )
 _BATCH_PROVIDER_PREFIX: Final = "vertex_ai"
+_OWN_RATES: Final = (
+    _CACHE_READ,
+    _CACHE_WRITE,
+    _AUDIO_INPUT,
+    *_CACHED_MODALITIES,
+    "input_cost_per_image_token",
+    "input_cost_per_video_token",
+    _OUTPUT_IMAGE,
+)
 _DIRECTIONS: Final = (
     (_INPUT, ("input_cost_per_", "cache_read_input_", "cache_creation_input_")),
     (_OUTPUT, ("output_cost_per_",)),
@@ -123,23 +132,48 @@ def with_batch_rates(model_info: ModelInfo, *, input_rate_is_set: bool = False) 
     return {**model_info, **{field: rate.rate for field, rate in derived.items()}}  # pyright: ignore[reportReturnType]  # batch rate fields of ModelInfo
 
 
+def own_batch_rates(custom: Mapping[str, object], row: Mapping[str, object] | None) -> Mapping[str, DerivedRate]:
+    """The batch rate of each price ``custom`` sets over the cost map ``row`` with no batch rate of its own, the
+    discount of that price. A custom price wins over the cost map, so these replace the batch rates ``row`` carries.
+    A price equal to the one ``row`` carries is the cost map's, lent to ``custom``, and keeps the batch rate of
+    ``row``. A flat input or output rate is not here, since setting one takes the whole direction"""
+    published: Final = row or {}
+    return MappingProxyType(
+        {
+            field: rate
+            for field, rate in _discounted(custom, _OWN_RATES).items()
+            if _rate(published, rate.discounted_field) != rate.rate / BATCH_DISCOUNT
+        }
+    )
+
+
 def _takes(entry: Mapping[str, object], flat: str) -> bool:
     return entry.get(flat) is not None and entry.get(f"{flat}{_SUFFIX}") is None
 
 
-def with_own_batch_rates(entry: Mapping[str, object], row: Mapping[str, object] | None) -> Mapping[str, object]:
-    """``entry``, a registration over the cost map ``row``, with the batch rates of each token direction it prices
-    written on it. A registration that sets a direction's standard rate and no batch rate takes that direction, as a
-    deployment's own price does, so the batch rates ``row`` carries for it give way to the discount of the merged
-    standard rates. A direction ``row`` carries no batch rate for is left to be derived when the model info is built"""
+def _direction_batch_rates(entry: Mapping[str, object], row: Mapping[str, object]) -> Mapping[str, DerivedRate]:
     taken: Final = tuple(chain.from_iterable(prefixes for flat, prefixes in _DIRECTIONS if _takes(entry, flat)))
-    if row is None or not any(
-        field.startswith(taken) and field.endswith(_SUFFIX) and rate is not None for field, rate in row.items()
-    ):
-        return entry
+    if not any(field.startswith(taken) and field.endswith(_SUFFIX) and rate is not None for field, rate in row.items()):
+        return {}
     merged: Final = {
         **{field: rate for field, rate in row.items() if not field.endswith(_SUFFIX)},
         **{field: rate for field, rate in entry.items() if rate is not None},
     }
-    own: Final = {**_input_rates(merged), **_output_rates(merged)}
-    return {**entry, **{field: rate.rate for field, rate in own.items() if field.startswith(taken)}}
+    return {
+        field: rate
+        for field, rate in {**_input_rates(merged), **_output_rates(merged)}.items()
+        if field.startswith(taken)
+    }
+
+
+def with_own_batch_rates(entry: Mapping[str, object], row: Mapping[str, object] | None) -> Mapping[str, object]:
+    """``entry``, a registration over the cost map ``row``, with the batch rates of the prices it sets written on it,
+    so the batch rates ``row`` carries for them give way. A flat input or output rate takes its whole direction, as a
+    deployment's own price does. A batch rate ``row`` does not carry is left to be derived when the model info is built"""
+    if row is None:
+        return entry
+    own: Final = {
+        **_direction_batch_rates(entry, row),
+        **{field: rate for field, rate in own_batch_rates(entry, row).items() if row.get(field) is not None},
+    }
+    return {**entry, **{field: rate.rate for field, rate in own.items()}} if own else entry

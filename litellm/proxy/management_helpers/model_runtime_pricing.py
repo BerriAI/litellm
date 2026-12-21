@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
-from litellm.cost.shared.batch_rates import derived_batch_rates
+from litellm.cost.shared.batch_rates import DerivedRate, derived_batch_rates, own_batch_rates
 from litellm.cost.shared.model_resolution import (
     base_model_for_pricing,
     base_model_pricing_provider,
@@ -238,7 +238,14 @@ def runtime_pricing(
     )
     own_params: Final[Mapping[str, object]] = litellm_params if from_deployment else {}
     own_model_info: Final[Mapping[str, object]] = model_info if from_deployment else {}
-    batch_rates: Final = derived_batch_rates(entry)
+    published: Final = _own_model_cost_map_row(model_name, pricing_provider or provider) if from_deployment else None
+    own_batch: Final[Mapping[str, DerivedRate]] = (
+        own_batch_rates(entry, published[1] if published is not None else None) if from_deployment else {}
+    )
+    batch_rates: Final = {
+        **derived_batch_rates({**entry, **{field: own.rate for field, own in own_batch.items()}}),
+        **own_batch,
+    }
     prices: Final = tuple(
         RuntimePrice(
             field=field,

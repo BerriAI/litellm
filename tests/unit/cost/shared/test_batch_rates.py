@@ -8,6 +8,7 @@ from litellm.cost.batch.calculator import batch_cost_calculator
 from litellm.cost.shared.batch_rates import (
     BATCH_DISCOUNT,
     derived_batch_rates,
+    own_batch_rates,
     takes_batches,
     with_batch_rates,
     with_own_batch_rates,
@@ -336,7 +337,16 @@ _ROW_WITH_BATCH_RATES: Final = {
         pytest.param(
             {"input_cost_per_token": 0.001, "input_cost_per_token_batches": 0.0007}, {}, id="sets its own batch rate"
         ),
-        pytest.param({"cache_read_input_token_cost": 0.0005}, {}, id="sets no flat rate"),
+        pytest.param(
+            {"cache_read_input_token_cost": 0.0005},
+            {"cache_read_input_token_cost_batches": 0.00025},
+            id="a cache read price alone takes the row's batch cache read rate",
+        ),
+        pytest.param(
+            {"input_cost_per_audio_token": 0.005},
+            {},
+            id="an audio price leaves a batch rate the row does not carry to be derived",
+        ),
     ],
 )
 def test_a_registration_over_a_row_with_batch_rates_bills_a_batch_at_its_own_price(
@@ -371,3 +381,36 @@ def test_register_model_over_a_cost_map_row_with_batch_rates_bills_a_batch_at_th
         litellm.model_cost[model] = published
 
     assert billed == (pytest.approx(0.5), pytest.approx(0.1))
+
+
+def test_a_price_set_with_no_batch_rate_bills_a_batch_at_its_discount() -> None:
+    own: Final = own_batch_rates(
+        {
+            "input_cost_per_token": 0.001,
+            "cache_read_input_token_cost": 0.0004,
+            "input_cost_per_audio_token": 0.005,
+            "input_cost_per_audio_token_batches": 0.003,
+            "output_cost_per_image_token": None,
+            "cache_creation_input_token_cost": 0.0006,
+        },
+        {"cache_read_input_token_cost": 0.0001, "cache_creation_input_token_cost": 0.0006},
+    )
+
+    assert {field: rate.rate for field, rate in own.items()} == {
+        "cache_read_input_token_cost_batches": pytest.approx(0.0004 * BATCH_DISCOUNT)
+    }
+
+
+def test_a_cache_read_price_passed_over_a_cost_map_row_bills_a_batch_at_its_discount() -> None:
+    model: Final = "gpt-4o-mini"
+    row: Final = litellm.get_model_info(model, custom_llm_provider="openai")
+    cache_read: Final = 0.0004
+
+    prompt_cost, _ = batch_cost_calculator(
+        usage=_batch_usage(),
+        model=model,
+        custom_llm_provider="openai",
+        model_info={"cache_read_input_token_cost": cache_read},
+    )
+
+    assert prompt_cost == pytest.approx(600 * row["input_cost_per_token_batches"] + 400 * cache_read * BATCH_DISCOUNT)

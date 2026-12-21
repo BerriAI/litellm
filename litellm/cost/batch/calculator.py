@@ -3,7 +3,7 @@ from typing import Final, Literal
 
 import litellm
 from litellm import verbose_logger
-from litellm.cost.shared.batch_rates import with_batch_rates
+from litellm.cost.shared.batch_rates import own_batch_rates, with_batch_rates
 from litellm.cost.shared.rate_keys import (
     get_batch_cost_rates,
     get_cost_per_unit,
@@ -108,6 +108,7 @@ def batch_cost_calculator(
             if global_info:
                 model_info = {
                     **global_info,
+                    **{field: rate.rate for field, rate in own_batch_rates(deployment_info, global_info).items()},
                     **{key: value for key, value in deployment_info.items() if value is not None},
                 }
         except Exception:
