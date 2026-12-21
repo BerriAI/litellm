@@ -16,6 +16,7 @@ from litellm.proxy._types import (
     AUDIT_ACTIONS,
     LiteLLM_AuditLogs,
     LitellmTableNames,
+    LitellmUserRoles,
     UserAPIKeyAuth,
 )
 from litellm.proxy.agent_policies import service
@@ -95,6 +96,14 @@ def _validate_scope(scope_type: ScopeType, scope_id: str) -> str:
     if not cleaned:
         raise HTTPException(status_code=400, detail=f"scope_id is required for scope_type '{scope_type}'")
     return cleaned
+
+
+def _require_proxy_admin(user_api_key_dict: UserAPIKeyAuth) -> None:
+    if user_api_key_dict.user_role not in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN.value):
+        raise HTTPException(
+            status_code=403,
+            detail="Only proxy admins can create, update, or delete agent policies.",
+        )
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -222,6 +231,7 @@ async def upsert_agent_policy(
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     litellm_changed_by: Annotated[str | None, Header(alias="litellm-changed-by")] = None,
 ) -> service.StoredAgentPolicy:
+    _require_proxy_admin(user_api_key_dict)
     prisma_client: Final = _require_db()
     normalized_id: Final = _validate_scope(body.scope_type, body.scope_id)
     actor: Final = litellm_changed_by or user_api_key_dict.user_id or user_api_key_dict.user_email
@@ -257,6 +267,7 @@ async def delete_agent_policy(
     scope_id: Annotated[str, Query()] = "",
     litellm_changed_by: Annotated[str | None, Header(alias="litellm-changed-by")] = None,
 ) -> AgentPolicyDeleteResponse:
+    _require_proxy_admin(user_api_key_dict)
     prisma_client: Final = _require_db()
     normalized_id: Final = _validate_scope(scope_type, scope_id)
     before_policy: Final = await service.get_policy(

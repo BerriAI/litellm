@@ -10,7 +10,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from litellm.proxy._types import LiteLLM_AuditLogs, LitellmTableNames, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_AuditLogs, LitellmTableNames, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.agent_policies.endpoints import router as agent_policies_router
 from litellm.proxy.agent_policies.engine import (
     PolicyLayer,
@@ -256,7 +256,9 @@ def test_admin_crud_effective_endpoint_and_claude_code_gateway_adapter(
         },
     )
 
-    caller_auth: list[UserAPIKeyAuth] = [UserAPIKeyAuth(user_id="admin-1", team_id="team-payments")]
+    caller_auth: list[UserAPIKeyAuth] = [
+        UserAPIKeyAuth(user_id="admin-1", team_id="team-payments", user_role=LitellmUserRoles.PROXY_ADMIN)
+    ]
 
     async def _auth_override() -> UserAPIKeyAuth:
         return caller_auth[0]
@@ -347,12 +349,25 @@ def test_admin_crud_effective_endpoint_and_claude_code_gateway_adapter(
     )
     assert cached.status_code == 304
 
-    caller_auth[0] = UserAPIKeyAuth(user_id="dev-2", team_id="team-infra")
+    caller_auth[0] = UserAPIKeyAuth(user_id="dev-2", team_id="team-infra", user_role=LitellmUserRoles.INTERNAL_USER)
     infra_resp: Final = client.get("/claude_code_gateway/managed/settings")
     assert infra_resp.status_code == 200
     assert "enabledPlugins" not in infra_resp.json()["settings"]
     assert infra_resp.headers["ETag"] != payments_etag
 
+    forbidden_put: Final = client.put(
+        "/agent_policies",
+        json={"scope_type": "global", "config": {"claude_code": {}}},
+    )
+    assert forbidden_put.status_code == 403
+
+    forbidden_delete: Final = client.delete(
+        "/agent_policies",
+        params={"scope_type": "team", "scope_id": "team-payments"},
+    )
+    assert forbidden_delete.status_code == 403
+
+    caller_auth[0] = UserAPIKeyAuth(user_id="admin-1", team_id="team-payments", user_role=LitellmUserRoles.PROXY_ADMIN)
     deleted: Final = client.delete(
         "/agent_policies",
         params={"scope_type": "team", "scope_id": "team-payments"},
@@ -375,7 +390,7 @@ def _build_test_client(monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, Sim
     monkeypatch.setattr(proxy_server, "general_settings", {})
 
     async def _auth_override() -> UserAPIKeyAuth:
-        return UserAPIKeyAuth(user_id="admin-1", team_id="team-payments")
+        return UserAPIKeyAuth(user_id="admin-1", team_id="team-payments", user_role=LitellmUserRoles.PROXY_ADMIN)
 
     app: Final = FastAPI()
     app.include_router(agent_policies_router)
