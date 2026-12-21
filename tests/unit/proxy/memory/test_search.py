@@ -77,21 +77,36 @@ _MEMBER: Final = (
 @pytest.mark.parametrize(
     ("caller", "rows", "embedded"),
     (
-        (UserAPIKeyAuth(api_key="sk-ok", user_id="user-1", spend=0.5, max_budget=1.0), (), True),
-        (UserAPIKeyAuth(api_key="sk-spent", user_id="user-1", spend=2.0, max_budget=1.0), (), False),
+        (UserAPIKeyAuth(api_key="key-ok", user_id="user-1", spend=0.5, max_budget=1.0), (), True),
+        (UserAPIKeyAuth(api_key="key-spent", user_id="user-1", spend=2.0, max_budget=1.0), (), False),
         (
-            UserAPIKeyAuth(api_key="sk-team", user_id="user-1", team_id="t-1"),
+            UserAPIKeyAuth(api_key="key-team", user_id="user-1", team_id="t-1"),
             (LiteLLM_TeamTableCachedObj(team_id="t-1", models=[_EMBED], spend=2.0, max_budget=1.0), *_MEMBER),
             False,
         ),
         (
-            UserAPIKeyAuth(api_key="sk-team", user_id="user-1", team_id="t-1"),
+            UserAPIKeyAuth(api_key="key-team", user_id="user-1", team_id="t-1"),
             (LiteLLM_TeamTableCachedObj(team_id="t-1", models=[_EMBED], spend=0.5, max_budget=1.0), *_MEMBER),
             True,
         ),
-        (UserAPIKeyAuth(api_key="sk-other", user_id="user-1", models=["chat-only"]), (), False),
+        (
+            UserAPIKeyAuth(api_key="key-traced", user_id="user-1", team_id="t-1"),
+            (
+                LiteLLM_TeamTableCachedObj(team_id="t-1", models=[_EMBED], metadata={"require_trace_id": True}),
+                *_MEMBER,
+            ),
+            True,
+        ),
+        (UserAPIKeyAuth(api_key="key-other", user_id="user-1", models=["chat-only"]), (), False),
     ),
-    ids=("within-budget", "key-budget-spent", "team-budget-spent", "team-within-budget", "model-not-allowed"),
+    ids=(
+        "within-budget",
+        "key-budget-spent",
+        "team-budget-spent",
+        "team-within-budget",
+        "team-requires-trace-id",
+        "model-not-allowed",
+    ),
 )
 @pytest.mark.asyncio
 async def test_memory_embeds_only_for_callers_the_embeddings_route_would_serve(
@@ -107,7 +122,7 @@ async def test_memory_embeds_only_for_callers_the_embeddings_route_would_serve(
         model_list=[
             {
                 "model_name": _EMBED,
-                "litellm_params": {"model": "openai/embed", "api_key": "sk-fake", "input_cost_per_token": 0.001},
+                "litellm_params": {"model": "openai/embed", "api_key": "placeholder", "input_cost_per_token": 0.001},
             }
         ]
     )

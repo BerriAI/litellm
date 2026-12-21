@@ -254,7 +254,8 @@ def _admitted(encode: Embedder, model: str, auth: UserAPIKeyAuth, router: "Route
     embedding_caller: Final = auth.model_copy(update={"request_route": "/v1/embeddings"})
 
     async def checked(texts: Sequence[str]) -> Sequence[Vector]:
-        if await caller_model_verdict(embedding_caller, model, router) != "allowed":
+        # Memory routes are not held to a team's trace requirement, so the embedding they make gets its own trace.
+        if await caller_model_verdict(embedding_caller, model, router, parent_trace_id=str(uuid.uuid4())) != "allowed":
             raise HTTPException(403, "The memory embedding model is unavailable to this caller.")
         return await encode(texts)
 
