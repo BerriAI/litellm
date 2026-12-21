@@ -33,6 +33,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import drop_policy, tools_without_mcp_servers
+from litellm.llms.anthropic.chat.transformation import openai_service_tier
 from litellm.llms.base_llm.base_utils import optional_str
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.instructions_length import with_long_instructions_in_input
@@ -53,7 +54,7 @@ from litellm.types.llms.anthropic_messages.anthropic_response import (
 )
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import CountContextManagement, LlmProviders, TokenCountMessagesFormat
-from litellm.utils import ProviderConfigManager
+from litellm.utils import ProviderConfigManager, is_known_non_reasoning_model
 
 from ..adapters.handler import (
     context_management_explicitly_dropped,
@@ -74,6 +75,7 @@ from ..utils import (
     ClientEffort,
     ThinkingOffSwitch,
     current_messages_key_hash_stamp,
+    deployment_base_model,
     litellm_logging_obj_from_kwargs,
     local_model_name,
     maps_bare_output_effort,
@@ -283,13 +285,19 @@ def _forwarded_kwargs(extra_kwargs: Mapping[str, object] | None) -> Mapping[str,
     return extra_kwargs or {}
 
 
-def _provider_returns_encrypted_reasoning(model: str, custom_llm_provider: object) -> bool:
+def _provider_returns_encrypted_reasoning(
+    model: str, custom_llm_provider: object, deployment_model_info: object = None
+) -> bool:
     provider: Final = (
         custom_llm_provider if isinstance(custom_llm_provider, str) else litellm.get_llm_provider(model=model)[1]
     )
     provider_model: Final = local_model_name(model, provider)
     responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(provider, provider_model)
-    return responses_config is not None and "include" in responses_config.get_supported_openai_params(provider_model)
+    return (
+        responses_config is not None
+        and "include" in responses_config.get_supported_openai_params(provider_model)
+        and not is_known_non_reasoning_model(deployment_base_model(deployment_model_info) or provider_model, provider)
+    )
 
 
 def _reads_prompt_cache_breakpoint(model: str, forwarded_kwargs: Mapping[str, object]) -> bool:
@@ -701,7 +709,9 @@ def _build_responses_kwargs(
     responses_kwargs: Final = _ADAPTER.translate_request(
         anthropic_request,
         include_encrypted_reasoning=_provider_returns_encrypted_reasoning(
-            model, forwarded_kwargs.get("custom_llm_provider")
+            model,
+            forwarded_kwargs.get("custom_llm_provider"),
+            model_info_with_request_base_model(forwarded_kwargs),
         ),
         auto_summary_level=auto_summary_level,
         drop_params=drop_params,
@@ -798,7 +808,11 @@ def _build_responses_kwargs(
 
     explicit_service_tier: Final = forwarded_kwargs.get("service_tier")
     if explicit_service_tier not in (None, "auto"):
-        responses_kwargs["service_tier"] = explicit_service_tier
+        responses_kwargs["service_tier"] = (
+            openai_service_tier(explicit_service_tier)
+            if isinstance(explicit_service_tier, str)
+            else explicit_service_tier
+        )
 
     deployment_include: Final = forwarded_kwargs.get("include")
     bridge_include: Final = responses_kwargs.get("include")

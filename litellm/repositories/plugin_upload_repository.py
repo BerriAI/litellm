@@ -1,6 +1,8 @@
+import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -116,6 +118,17 @@ class PluginUploadRepository:
         except UniqueViolationError:
             return PluginPublicationError("conflict", "A skill with this name or version already exists")
 
+    async def drop_manifest_key(self, snapshot: PluginSnapshot, key: str) -> bool:
+        """False when the skill was published again after the snapshot was read"""
+        updated: Final = await self._plugins.update_many(
+            where={"id": snapshot.id, "updated_at": snapshot.updated_at},
+            data={
+                "manifest_json": json.dumps({name: value for name, value in snapshot.manifest.items() if name != key}),
+                "updated_at": datetime.now(timezone.utc),
+            },
+        )
+        return updated == 1
+
     async def versions(self, metadata: PluginArchiveMetadata, limit: int, offset: int) -> tuple[PluginVersion, ...]:
         rows: Final = await self._db.query_raw(
             _VERSION_QUERY + " ORDER BY v.published_at DESC NULLS LAST, v.id DESC LIMIT $3 OFFSET $4",
@@ -174,11 +187,17 @@ class PluginUploadRepository:
             return None
         return _archive_metadata(plugin)
 
-    async def public_metadata(self) -> AsyncIterator[PluginArchiveMetadata]:
+    def public_metadata(self) -> AsyncIterator[PluginArchiveMetadata]:
+        return self._metadata({"enabled": True})
+
+    def all_metadata(self) -> AsyncIterator[PluginArchiveMetadata]:
+        return self._metadata({})
+
+    async def _metadata(self, visibility: Mapping[str, bool]) -> AsyncIterator[PluginArchiveMetadata]:
         after: str | None = None  # rebind-ok: bounded keyset traversal advances after each raw page
         while True:
             plugins: Sequence[prisma_models.LiteLLM_ClaudeCodePluginTable] = await self._plugins.find_many(
-                where={"enabled": True} if after is None else {"enabled": True, "name": {"gt": after}},
+                where={**visibility} if after is None else {**visibility, "name": {"gt": after}},
                 take=PAGE_SIZE,
                 order={"name": "asc"},
             )

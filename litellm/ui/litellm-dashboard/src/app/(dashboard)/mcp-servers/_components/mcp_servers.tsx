@@ -693,7 +693,11 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
                           }
                           onByokConnect={!controlPlane && server.is_byok ? () => setByokModalServer(server) : undefined}
                           onOpenFillFields={() => setEnvVarsModalServer(server)}
-                          onDelete={isAdmin && !isViewOnly ? () => handleDelete(server.server_id) : undefined}
+                          onDelete={
+                            isAdmin && !isViewOnly && !server.is_config
+                              ? () => handleDelete(server.server_id)
+                              : undefined
+                          }
                           stdioEnabled={stdioEnabled}
                         />
                       ))}
