@@ -76,6 +76,33 @@ def test_a_new_agent_serves_the_proxys_address_and_keeps_its_own_for_calls() -> 
     assert (stored["static_headers"], stored["extra_headers"]) == ({"X-Static": "v"}, ["X-Tenant"])
 
 
+@pytest.mark.parametrize("missing", ("id", "name", "description", "tags"))
+def test_every_skill_needs_its_required_fields_on_creation_and_replacement(missing: str) -> None:
+    skill: Final = {"id": "lookup", "name": "Lookup", "description": "Find a record", "tags": []}
+    skills: Final = [skill, {key: value for key, value in skill.items() if key != missing}]
+    expected: Final = ("invalid_field", "agent_card_params.skills")
+    assert _why(_create({"agent_name": "a", "agent_card_params": card(skills=skills)})) == expected
+    assert _why(edited(agent(agent_card_params=card()), {"agent_card_params": {"skills": skills}})) == expected
+
+
+@pytest.mark.parametrize("provider", ({}, {"organization": "Example"}, {"url": "https://example.com"}))
+def test_a_supplied_provider_needs_both_its_organization_and_url(provider: dict[str, str]) -> None:
+    assert _why(_create({"agent_name": "a", "agent_card_params": card(provider=provider)})) == (
+        "invalid_field",
+        "agent_card_params.provider",
+    )
+
+
+def test_complete_provider_and_skills_reach_the_served_card() -> None:
+    provider: Final = {"organization": "Example", "url": "https://example.com"}
+    skills: Final = [{"id": "lookup", "name": "Lookup", "description": "Find a record", "tags": []}]
+    served: Final = _stored(_create({"agent_name": "a", "agent_card_params": card(provider=provider, skills=skills)}))[
+        "agent_card_params"
+    ]
+    assert isinstance(served, dict)
+    assert (served["provider"], served["skills"]) == (provider, skills)
+
+
 @pytest.mark.parametrize("field", ADMIN_ONLY)
 def test_settings_that_belong_to_administrators_cannot_be_proposed(field: str) -> None:
     assert _why(edited(agent(), {field: "x"})) == ("forbidden_field", field)

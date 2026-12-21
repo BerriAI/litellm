@@ -39,6 +39,8 @@ _EDITABLE_CARD: Final = frozenset(("description", "url", "skills"))
 _REQUIRED_CARD: Final = frozenset(
     "name description url version capabilities defaultInputModes defaultOutputModes skills".split()
 )
+_REQUIRED_SKILL: Final = frozenset(("id", "name", "description", "tags"))
+_REQUIRED_PROVIDER: Final = frozenset(("organization", "url"))
 _INTERFACE: Final = frozenset(("url", "protocolVersion", "protocolBinding", "tenant"))
 # The proxy resolves these against its own environment, so a proposal must not be able to name one.
 _SECRET_REFERENCES: Final = ("os.environ/", "oidc/", "aws_kms/")
@@ -126,8 +128,14 @@ def _check_card(value: object, live: AgentSnapshot | None) -> None:
             if not isinstance(interface.get("url"), str) or interface.keys() - _INTERFACE:
                 raise _Invalid(f"{path}.supportedInterfaces")
     _check(_CARD, card, path)
+    validated: Final = _CARD.validate_python(card)
+    if any(not _REQUIRED_SKILL.issubset(skill) for skill in validated.get("skills", ())):
+        raise _Invalid(f"{path}.skills")
+    provider: Final = validated.get("provider")
+    if provider is not None and not _REQUIRED_PROVIDER.issubset(provider):
+        raise _Invalid(f"{path}.provider")
     # Validation drops the fields a card does not define, at any depth.
-    for name, known in _CARD.validate_python(card).items():
+    for name, known in validated.items():
         if known != card[name]:
             raise _Invalid(f"{path}.{name}")
 
