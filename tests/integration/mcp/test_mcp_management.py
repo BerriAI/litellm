@@ -40,8 +40,12 @@ def _dashboard_ui_session_token(user_id: str) -> str:
     return ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(user)
 
 
-def _servers(gateway: Gateway, key: str | None = None) -> dict[str, dict[str, object]]:
-    response: Final = gateway.client.get("/v1/mcp/server", headers={"x-litellm-api-key": key or gateway.key})
+def _servers(gateway: Gateway, key: str | None = None, *, expand: bool = False) -> dict[str, dict[str, object]]:
+    response: Final = gateway.client.get(
+        "/v1/mcp/server",
+        headers={"x-litellm-api-key": key or gateway.key},
+        params={"scope": "expand"} if expand else None,
+    )
     assert response.status_code == 200, response.text
     return {server["server_id"]: server for server in response.json()}
 
@@ -84,8 +88,14 @@ def test_admin_can_grant_a_server_outside_their_personal_mcp_list(
         )
         assert stored == [{"mcp_servers": []}]
         for credential in (session, plain_key, scoped_key, vector_key):
-            assert {first, second} <= _servers(proxy, credential).keys()
-        assert second not in _servers(proxy, group_key)
+            assert {first, second} <= _servers(proxy, credential, expand=True).keys()
+        assert {first, second}.intersection(_servers(proxy, session)) == {first}
+        for credential in (plain_key, scoped_key, vector_key):
+            listed: Final = _servers(proxy, credential).keys()
+            for server in (first, second):
+                callable_server: Final = call_tool(proxy, credential, server, "add", ADD).status_code == 200
+                assert (server in listed) is callable_server, (credential, server)
+        assert second not in _servers(proxy, group_key, expand=True)
         for credential in (session, scoped_key, vector_key):
             assert call_tool(proxy, credential, second, "add", ADD).status_code == 403
         assert call_tool(proxy, scoped_key, first, "add", ADD).status_code == 200
@@ -108,9 +118,10 @@ def test_admin_keys_bound_to_a_team_or_organization_keep_their_scoped_server_lis
         team: Final = scenario.team(object_permission={"mcp_servers": [granted]})
         organization: Final = scenario.organization()
         team_key: Final = scenario.key(user_id=admin, team_id=team)
-        assert {granted, hidden}.intersection(_servers(gateway, team_key)) == {granted}
-        assert hidden not in _servers(gateway, scenario.key(user_id=admin, organization_id=organization))
-        assert {granted, hidden} <= _servers(gateway, scenario.key(user_id=admin)).keys()
+        assert {granted, hidden}.intersection(_servers(gateway, team_key, expand=True)) == {granted}
+        org_key: Final = scenario.key(user_id=admin, organization_id=organization)
+        assert hidden not in _servers(gateway, org_key, expand=True)
+        assert {granted, hidden} <= _servers(gateway, scenario.key(user_id=admin), expand=True).keys()
 
 
 def test_admin_env_var_status_covers_servers_outside_their_personal_grant(gateway: Gateway) -> None:
@@ -128,8 +139,10 @@ def test_admin_env_var_status_covers_servers_outside_their_personal_grant(gatewa
         admin: Final = scenario.key(user_id=scenario.user(user_role="proxy_admin", object_permission=grant))
         member: Final = scenario.key(user_id=scenario.user(user_role="internal_user", object_permission=grant))
 
-        def missing(key: str) -> dict[str, JsonValue]:
-            response: Final = gateway.request("GET", "/v1/mcp/user-env-vars/status", key=key)
+        def missing(key: str, *, expand: bool = False) -> dict[str, JsonValue]:
+            response: Final = gateway.request(
+                "GET", "/v1/mcp/user-env-vars/status", key=key, params={"scope": "expand"} if expand else None
+            )
             assert response.status_code == 200, response.text
             return {
                 string_value(entry["server_id"]): entry["missing_count"]
@@ -137,8 +150,9 @@ def test_admin_env_var_status_covers_servers_outside_their_personal_grant(gatewa
                 if entry["server_id"] in {granted, needs_token}
             }
 
-        assert missing(admin) == {needs_token: 1}
-        assert missing(member) == {}
+        assert missing(admin, expand=True) == {needs_token: 1}
+        assert missing(admin) == {}
+        assert missing(member, expand=True) == {}
 
 
 def test_non_admin_key_cannot_create_edit_or_delete_servers(gateway: Gateway) -> None:

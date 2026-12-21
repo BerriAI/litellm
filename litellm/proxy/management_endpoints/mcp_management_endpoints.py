@@ -31,6 +31,7 @@ from typing import (
     Literal,
     NoReturn,
     Protocol,
+    TypeAlias,
     cast,  # noqa: TID251  # validated JSON values need explicit narrowing
 )
 
@@ -169,6 +170,7 @@ if MCP_AVAILABLE:
         MCPApprovalStatus,
         MCPOAuthUserCredentialRequest,
         MCPOAuthUserCredentialStatus,
+        MCPServerListScope,
         MCPServerUserCredentialListItem,
         MCPSubmissionsSummary,
         MCPTransport,
@@ -284,6 +286,15 @@ if MCP_AVAILABLE:
         validate_mcp_protocol_transport,
     )
     from litellm.types.mcp_server.mcp_server_manager import MCPServer, PinnedMCPTool
+
+    MCPServerListScopeQuery: TypeAlias = Annotated[
+        MCPServerListScope | None,
+        Query(
+            description="Pass 'expand' to list the full MCP server catalog for an eligible proxy admin, for "
+            "management screens that grant servers to others. Without it, the list holds the servers "
+            "the caller's own credential can use. Ignored for other callers."
+        ),
+    ]
 
     @dataclass
     class _TemporaryMCPServerEntry:
@@ -1374,9 +1385,15 @@ if MCP_AVAILABLE:
             and await _rule_groups_allow_full_mcp_catalog(auth)
         )
 
+    async def _lists_full_mcp_catalog(auth: UserAPIKeyAuth, scope: MCPServerListScope | None) -> bool:
+        if _get_user_mcp_management_mode() == "view_all":
+            return True
+        return scope == "expand" and await _admin_can_list_full_mcp_catalog(auth)
+
     @catalog_operation(lambda: global_mcp_server_manager)
     async def _resolve_accessible_mcp_servers(
         user_api_key_dict: UserAPIKeyAuth,
+        scope: MCPServerListScope | None,
     ) -> list[LiteLLM_MCPServerTable]:
         """The server set the dashboard grid shows (GET /v1/mcp/server, no team
         filter), returned unredacted. Callers that surface this to a client must
@@ -1387,8 +1404,8 @@ if MCP_AVAILABLE:
         aligned with the cards actually rendered: an admin in view_all mode sees
         every server even when their key carries no per-server MCP grant.
         """
-        if not _is_restricted_virtual_key_request(user_api_key_dict) and (
-            _get_user_mcp_management_mode() == "view_all" or await _admin_can_list_full_mcp_catalog(user_api_key_dict)
+        if not _is_restricted_virtual_key_request(user_api_key_dict) and await _lists_full_mcp_catalog(
+            user_api_key_dict, scope
         ):
             return await global_mcp_server_manager.get_all_mcp_servers_unfiltered()
 
@@ -1459,6 +1476,7 @@ if MCP_AVAILABLE:
             "connected app authorized by the calling user (a gateway OAuth session) is served "
             "this server on the aggregate MCP endpoint.",
         ),
+        scope: MCPServerListScopeQuery = None,
     ):
         """
         Get all of the configured mcp servers for the user in the db with their associated teams
@@ -1522,7 +1540,7 @@ if MCP_AVAILABLE:
             servers: Final = (
                 user_scoped_servers
                 if user_scoped_servers is not None
-                else _redact_mcp_credentials_list(await _resolve_accessible_mcp_servers(user_api_key_dict))
+                else _redact_mcp_credentials_list(await _resolve_accessible_mcp_servers(user_api_key_dict, scope))
             )
             redacted_mcp_servers = sorted(servers, key=_mcp_server_display_order)
 
@@ -3240,12 +3258,13 @@ if MCP_AVAILABLE:
     @management_endpoint_wrapper
     async def list_mcp_user_env_var_status(
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        scope: MCPServerListScopeQuery = None,
     ) -> list[MCPUserEnvVarsStatus]:
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
         user_id: Final = user_api_key_dict.user_id or ""
         if not user_id:
             return []
-        accessible: Final = await _resolve_accessible_mcp_servers(user_api_key_dict)
+        accessible: Final = await _resolve_accessible_mcp_servers(user_api_key_dict, scope)
         if not accessible:
             return []
         server_ids: Final = [s.server_id for s in accessible]

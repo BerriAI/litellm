@@ -410,7 +410,7 @@ class TestListMCPServers:
                 transport="http",
             ),
         ]
-        mock_manager.get_all_mcp_servers_unfiltered = AsyncMock(return_value=mock_servers)
+        mock_manager.get_all_allowed_mcp_servers = AsyncMock(return_value=mock_servers)
 
         for idx, server in enumerate(mock_servers):
             server.credentials = {"auth_value": f"secret_{idx}"}
@@ -657,7 +657,7 @@ class TestListMCPServers:
                 transport="http",
             ),
         ]
-        mock_manager.get_all_mcp_servers_unfiltered = AsyncMock(return_value=mock_servers)
+        mock_manager.get_all_allowed_mcp_servers = AsyncMock(return_value=mock_servers)
 
         for idx, server in enumerate(mock_servers):
             server.credentials = {"auth_value": f"secret_{idx}"}
@@ -828,7 +828,7 @@ class TestListMCPServers:
                     assert server.alias == "Allowed Zapier MCP"
 
     @pytest.mark.asyncio
-    async def test_admin_key_mcp_scope_does_not_narrow_the_management_list(self):
+    async def test_admin_key_mcp_scope_narrows_the_default_list_but_not_the_expanded_one(self):
         mock_object_permission = LiteLLM_ObjectPermissionTable(
             object_permission_id="test-obj-perm-id",
             mcp_servers=["server-1", "server-2"],
@@ -846,16 +846,25 @@ class TestListMCPServers:
         for server in servers:
             server.credentials = {"auth_value": "secret"}
         mock_manager = MagicMock()
+        mock_manager.get_all_allowed_mcp_servers = AsyncMock(return_value=servers[:2])
         mock_manager.get_all_mcp_servers_unfiltered = AsyncMock(return_value=servers)
 
-        with patch(  # test-quality-ok: the route reads a module-global manager with no injection seam
-            "litellm.proxy.management_endpoints.mcp_management_endpoints.global_mcp_server_manager",
-            mock_manager,
+        with (
+            patch(  # test-quality-ok: the route reads a module-global manager with no injection seam
+                "litellm.proxy.management_endpoints.mcp_management_endpoints.global_mcp_server_manager",
+                mock_manager,
+            ),
+            patch(  # test-quality-ok: the resolver reads module-level auth context helpers with no injection seam
+                "litellm.proxy.management_endpoints.mcp_management_endpoints.build_effective_auth_contexts",
+                AsyncMock(return_value=[mock_user_auth]),
+            ),
         ):
-            result = await mgmt_endpoints.fetch_all_mcp_servers(user_api_key_dict=mock_user_auth)
+            default = await mgmt_endpoints.fetch_all_mcp_servers(user_api_key_dict=mock_user_auth)
+            expanded = await mgmt_endpoints.fetch_all_mcp_servers(user_api_key_dict=mock_user_auth, scope="expand")
 
-        assert {server.server_id for server in result} == {"server-1", "server-2", "server-3"}
-        assert all(server.credentials is None for server in result)
+        assert {server.server_id for server in default} == {"server-1", "server-2"}
+        assert {server.server_id for server in expanded} == {"server-1", "server-2", "server-3"}
+        assert all(server.credentials is None for server in (*default, *expanded))
 
     @pytest.mark.asyncio
     async def test_fetch_single_mcp_server_redacts_credentials(self):
@@ -1989,7 +1998,7 @@ class TestFetchAllMCPServersOrdering:
         )
         resolved: Final = list(reversed(servers) if reverse else servers)
         mock_manager: Final = MagicMock()
-        mock_manager.get_all_mcp_servers_unfiltered = AsyncMock(return_value=resolved)
+        mock_manager.get_all_allowed_mcp_servers = AsyncMock(return_value=resolved)
         with (
             patch(  # test-quality-ok: the route reads a module-global manager with no injection seam
                 "litellm.proxy.management_endpoints.mcp_management_endpoints.global_mcp_server_manager",
@@ -9962,8 +9971,11 @@ class TestMCPServerResolutionCharacterization:
                 (member.model_copy(update={"user_role": LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY}), {granted}),
                 (member, {granted}),
             ):
-                servers: Final = await mgmt_endpoints.fetch_all_mcp_servers(caller, team_id=None)
+                servers: Final = await mgmt_endpoints.fetch_all_mcp_servers(caller, team_id=None, scope="expand")
                 assert {server.server_id for server in servers} == expected | {ARTIFACTS_MCP_ID}
+            for caller in (admin, key):
+                callable_only: Final = await mgmt_endpoints.fetch_all_mcp_servers(caller, team_id=None)
+                assert other not in {server.server_id for server in callable_only}
             for bound in (
                 {"team_id": "team"},
                 {"end_user_id": "end-user"},
@@ -9975,7 +9987,7 @@ class TestMCPServerResolutionCharacterization:
                 {"allowed_routes": ["/v1/mcp/server"]},
             ):
                 listed: Final = await mgmt_endpoints.fetch_all_mcp_servers(
-                    vector_key.model_copy(update=bound), team_id=None
+                    vector_key.model_copy(update=bound), team_id=None, scope="expand"
                 )
                 assert other not in {server.server_id for server in listed}, bound
 
@@ -10039,7 +10051,7 @@ class TestMCPServerResolutionCharacterization:
                     (models.access_group_id, additional_rule) if additional_rule else (models.access_group_id,)
                 )
                 caller.apply_access_group_rule_grants(grants)
-                listed: Final = await mgmt_endpoints.fetch_all_mcp_servers(caller, team_id=None)
+                listed: Final = await mgmt_endpoints.fetch_all_mcp_servers(caller, team_id=None, scope="expand")
                 assert (other in {server.server_id for server in listed}) is full_catalog
 
     @pytest.mark.asyncio
