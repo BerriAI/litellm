@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { components } from "@/lib/http/schema";
 import { toast } from "@/lib/toast";
 import { jsonResponse, renderWithProviders, testQueryClient } from "../../../tests/test-utils";
-import { LensControls } from "./LensControls";
+import { LensControls, LensCreateField } from "./LensControls";
 import type { LensPolicy } from "./lensPolicy";
 
 const service: components["schemas"]["ServiceConnection"] = {
@@ -182,5 +182,144 @@ describe("Lens controls", () => {
       "href",
       "/ui/lens?tab=traces&team_id=team-id",
     );
+  });
+
+  describe("once an administrator has saved a gateway default", () => {
+    const gateway = (
+      mine: Partial<components["schemas"]["MyCollection"]>,
+      decision?: components["schemas"]["EffectiveCollection"],
+    ) =>
+      vi.fn(async (input: RequestInfo | URL) => {
+        const path = new URL(input instanceof Request ? input.url : String(input), "http://localhost").pathname;
+        const status = { enabled: false, source: "gateway", can_change_switches: true, ...mine };
+        if (path === "/lens/collection/me") return jsonResponse(status);
+        if (path === "/lens/collection/rules")
+          return jsonResponse(
+            decision ? [{ kind: "key", id: "key-hash", name: "Notebook", setting: null, effective: decision }] : [],
+          );
+        return jsonResponse(service);
+      });
+    const key = (policy: LensPolicy, teamPolicy: LensPolicy = null) => (
+      <LensControls
+        kind="key"
+        entityId="key-hash"
+        policy={policy}
+        teamPolicy={teamPolicy}
+        canEdit
+        href={null}
+        onPolicyChange={vi.fn()}
+      />
+    );
+
+    it("shows what the gateway decides for the key and which setting decides it", async () => {
+      vi.stubGlobal("fetch", gateway({ gateway_default: "everyone" }, { enabled: false, source: "user" }));
+      renderWithProviders(key(null, true));
+      expect(await screen.findByText("User rule")).toBeInTheDocument();
+      expect(screen.getByText("Off", { exact: true })).toBeInTheDocument();
+      expect(screen.getByRole("switch", { name: "Lens" })).not.toBeChecked();
+    });
+
+    it("follows the Selected only default for a key with no switch of its own", async () => {
+      vi.stubGlobal("fetch", gateway({ gateway_default: "selected" }));
+      renderWithProviders(key(null));
+      expect(await screen.findByText("Off", { exact: true })).toBeInTheDocument();
+      expect(screen.getByRole("switch", { name: "Lens" })).not.toHaveAttribute("aria-disabled", "true");
+    });
+
+    it.each([
+      ["a paused gateway", { gateway_default: "paused" }],
+      ["anyone who is not a gateway administrator", { gateway_default: "everyone", can_change_switches: false }],
+    ] as const)("keeps the key switch and its reset from changing for %s", async (_case, mine) => {
+      const ownSwitch = { enabled: true, source: "key" } as const;
+      vi.stubGlobal("fetch", gateway(mine, ownSwitch));
+      renderWithProviders(key(true));
+      await waitFor(() =>
+        expect(screen.getByRole("switch", { name: "Lens" })).toHaveAttribute("aria-disabled", "true"),
+      );
+      expect(screen.queryByRole("button", { name: "Use inherited setting" })).not.toBeInTheDocument();
+    });
+
+    it("lets an administrator reset a key to its inherited setting", async () => {
+      const ownSwitch = { enabled: false, source: "key" } as const;
+      vi.stubGlobal("fetch", gateway({ gateway_default: "everyone" }, ownSwitch));
+      renderWithProviders(key(false));
+      expect(await screen.findByRole("button", { name: "Use inherited setting" })).toBeEnabled();
+    });
+  });
+});
+
+describe("Lens field on the create forms", () => {
+  const gateway = (mine: Partial<components["schemas"]["MyCollection"]> | null) =>
+    vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(input instanceof Request ? input.url : String(input), "http://localhost").pathname;
+      const status = { enabled: true, source: "gateway", gateway_default: null, can_change_switches: true, ...mine };
+      return jsonResponse(path === "/lens/collection/me" ? status : service);
+    });
+
+  function Field() {
+    const [policy, setPolicy] = useState<LensPolicy>(null);
+    return (
+      <>
+        <LensCreateField policy={policy} teamPolicy={false} onChange={setPolicy} />
+        <output>{String(policy)}</output>
+      </>
+    );
+  }
+
+  it("keeps the switch that predicts from the key and team while no gateway default is saved", async () => {
+    vi.stubGlobal("fetch", gateway(null));
+    renderWithProviders(<Field />);
+    const toggle = await screen.findByRole("switch", { name: "Lens" });
+    await waitFor(() => expect(toggle).not.toHaveAttribute("aria-disabled", "true"));
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    expect(screen.getByRole("status")).toHaveTextContent("true");
+  });
+
+  it("keeps the switch off limits until the gateway has said whether collection is managed", async () => {
+    const answer = Promise.withResolvers<Response>();
+    const slow = vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(input instanceof Request ? input.url : String(input), "http://localhost").pathname;
+      return path === "/lens/collection/me" ? answer.promise : jsonResponse(service);
+    });
+    vi.stubGlobal("fetch", slow);
+    renderWithProviders(<Field />);
+    const toggle = await screen.findByRole("switch", { name: "Lens" });
+    await waitFor(() => expect(slow).toHaveBeenCalledTimes(2));
+    expect(toggle).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(toggle);
+    expect(screen.getByRole("status")).toHaveTextContent("null");
+    const locked = { enabled: true, source: "gateway", gateway_default: "everyone", can_change_switches: false };
+    answer.resolve(jsonResponse(locked));
+    expect(await screen.findByText("Lens collection follows the gateway's Lens settings.")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("null");
+  });
+
+  it.each([
+    ["selected", "true"],
+    ["everyone", "false"],
+  ] as const)("offers a %s gateway an override that starts opposite to its default", async (mode, first) => {
+    vi.stubGlobal("fetch", gateway({ gateway_default: mode }));
+    renderWithProviders(<Field />);
+    const override = await screen.findByRole("switch", { name: "Set Lens collection for this resource" });
+    expect(override).not.toBeChecked();
+    expect(screen.getByRole("status")).toHaveTextContent("null");
+    fireEvent.click(override);
+    expect(screen.getByRole("status")).toHaveTextContent(first);
+    fireEvent.click(override);
+    expect(screen.getByRole("status")).toHaveTextContent("null");
+  });
+
+  it.each([
+    [{ gateway_default: "paused" }, "Lens collection is paused for this gateway."],
+    [
+      { gateway_default: "everyone", can_change_switches: false },
+      "Lens collection follows the gateway's Lens settings.",
+    ],
+  ] as const)("shows no control when the creator cannot set it", async (mine, text) => {
+    vi.stubGlobal("fetch", gateway(mine));
+    renderWithProviders(<Field />);
+    expect(await screen.findByText(text)).toBeInTheDocument();
+    expect(screen.queryByRole("switch")).not.toBeInTheDocument();
   });
 });

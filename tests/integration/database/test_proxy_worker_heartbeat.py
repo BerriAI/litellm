@@ -26,13 +26,15 @@ async def heartbeat_database(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[t
         client: Final = PrismaClient(url, ProxyLogging(UserApiKeyCache()))
         await client.connect()
         try:
-            migration: Final = (
-                Path(__file__).resolve().parents[3]
-                / "litellm/proxy-extras/litellm_proxy_extras/migrations/20261009120000_proxy_worker_expiry/migration.sql"
+            migrations_dir: Final = (
+                Path(__file__).resolve().parents[3] / "litellm/proxy-extras/litellm_proxy_extras/migrations"
             )
+            expiry_migration: Final = migrations_dir / "20261009120000_proxy_worker_expiry/migration.sql"
+            newest_migration: Final = migrations_dir / "20261209000000_add_heartbeat_newest_migration/migration.sql"
             with psycopg.connect(url) as connection:
-                _ = connection.execute(migration.read_text())
-                _ = connection.execute(migration.read_text())
+                _ = connection.execute(expiry_migration.read_text())
+                _ = connection.execute(expiry_migration.read_text())
+                _ = connection.execute(newest_migration.read_text())
             yield client, url
         finally:
             await client.disconnect()

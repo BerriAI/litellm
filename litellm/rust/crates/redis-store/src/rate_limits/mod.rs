@@ -25,7 +25,7 @@ use crate::{
 const MEMORY_ENTRIES: usize = 10_000;
 
 /// The v3 rate limiter's keyspace: its memory tier, its Lua scripts and the plain counter writes
-/// `DualCache` made for it on `main`. The admission logic stays with the caller. A script needs
+/// `DualCache` made for it in Python. The admission logic stays with the caller. A script needs
 /// Redis, so without one it declares nothing and answers `None`.
 pub struct RateLimits {
     cache: DualCache<Local>,
@@ -228,7 +228,7 @@ impl RateLimits {
         };
         let store = Arc::clone(self);
         request.spawn(async move {
-            let Err(error) = declared.settled().await else {
+            let Err(error) = declared.await_reply().await else {
                 return;
             };
             crate::failure_log::redis_failure!(
@@ -252,7 +252,7 @@ impl RateLimits {
         let declared = scripts::guarded_increment(&batch, &increment);
         let store = Arc::clone(self);
         request.spawn(async move {
-            let Err(error) = declared.settled().await else {
+            let Err(error) = declared.await_reply().await else {
                 return;
             };
             crate::failure_log::redis_failure!(&error, failed);
@@ -281,7 +281,7 @@ impl RateLimits {
             return false;
         };
         request.spawn(async move {
-            if let Err(error) = declared.settled().await {
+            if let Err(error) = declared.await_reply().await {
                 crate::failure_log::redis_failure!(
                     &error,
                     "parallel_release_script failed, the slot stays released in memory only"

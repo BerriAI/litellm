@@ -1,12 +1,12 @@
 use crate::{
-    Affiliation, AuthHost, Holder, KeyHash, Token,
+    Affiliation, AuthHost, Holder, KeyHash, Named, Team, Token,
     authn::key::Keyed,
-    host::{EndUserRow, KeyRow, Rows},
+    host::{AffiliationRead, EndUserRow, KeyRow, Rows},
     outcome::Refused,
 };
 
 mod owner;
-mod project;
+pub(crate) mod project;
 mod team;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -14,6 +14,12 @@ pub struct Owner<U> {
     /// Deactivated through SCIM.
     pub deactivated: bool,
     pub row: U,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyTeam<T> {
+    pub row: T,
+    pub organization_id: Option<String>,
 }
 
 /// A virtual key that passed its checks, with what it belongs to and the request's end user.
@@ -43,8 +49,8 @@ pub enum KeyIdentity<R: Rows> {
     VirtualKey(Box<KeyContext<R>>),
 }
 
-/// Who holds a verified virtual key: its owner, team and project, read before any budget.
-pub(crate) async fn principal<H: AuthHost>(
+/// Who holds a verified virtual key: its owner, team, organization and project, read before any budget.
+pub(crate) async fn resolve_principal<H: AuthHost>(
     host: &H,
     key: Keyed<KeyRow<H>>,
     end_user: EndUserRow<H>,
@@ -54,12 +60,39 @@ pub(crate) async fn principal<H: AuthHost>(
         .await
         .map_err(|denial| Refused::new(denial, Some(&key.row)))?;
     let team = team::read(host, &key.record).await?;
+    let org = if H::READ_KEY_AFFILIATIONS {
+        let org_id = key.record.org_id.clone().or_else(|| match &team {
+            Some(team::Read::Stored(team)) => team.organization_id.clone(),
+            _ => None,
+        });
+        match org_id {
+            Some(id) => {
+                let org = Box::pin(host.find_org(&id, AffiliationRead::Key)).await?;
+                Named::of(Some(id), org.map(|org| org.row))
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let membership = match (&owner, &team, &key.record.user_id, &key.record.team_id) {
+        (Some(_), Some(team::Read::Stored(_)), Some(user_id), Some(team_id))
+            if H::READ_KEY_AFFILIATIONS =>
+        {
+            Box::pin(host.load_team_membership(user_id, team_id, AffiliationRead::Key)).await?
+        }
+        _ => None,
+    };
+    let team = team.map(|team| match team {
+        team::Read::Stored(team) => Team::Row(team.row),
+        team::Read::KeyCopy(copy) => Team::KeyCopy(copy),
+    });
     let project = project::read(host, &key.record).await?;
     Ok(KeyPrincipal {
         key,
         affiliation: Affiliation {
-            holder: Holder::new(owner, team.map(|team| (team, None))),
-            org: None,
+            holder: Holder::new(owner, team.map(|team| (team, membership))),
+            org,
             project,
         },
         end_user,

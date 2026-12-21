@@ -10,6 +10,9 @@ from typing_extensions import Buffer
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import XAI_API_BASE
+from litellm.cost.chat.providers.xai import (
+    apply_server_side_tool_usage_details_to_usage,
+)
 from litellm.exceptions import AuthenticationError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -17,9 +20,6 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     strip_name_from_messages,
 )
 from litellm.llms.xai.common_utils import XAIModelInfo, xai_reported_cost_in_usd
-from litellm.llms.xai.cost_calculator import (
-    apply_server_side_tool_usage_details_to_usage,
-)
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import (

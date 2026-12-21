@@ -6576,6 +6576,290 @@ class TestSemanticKeywordTierRules:
         )
         assert router._semantic_routelayer is first_layer
 
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_cancelled_cold_start_caller_does_not_trigger_a_second_route_index_build(self, basic_config):
+        import threading
+
+        class BlockingEmbeddingRouter(FakeEmbeddingRouter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.first_build_started = threading.Event()
+                self.second_build_started = threading.Event()
+                self.release = threading.Event()
+
+            def embedding(self, input: List[str], model: str, **kwargs: object) -> object:
+                (self.second_build_started if self.first_build_started.is_set() else self.first_build_started).set()
+                self.release.wait(timeout=30)
+                return super().embedding(input, model, **kwargs)
+
+        fake_router: Final = BlockingEmbeddingRouter()
+        router: Final = ComplexityRouter(
+            model_name="test-router",
+            ctx=RoutingContext(fake_router),
+            complexity_router_config={
+                **basic_config,
+                "keyword_tier_rules": [{"keywords": ["kubernetes deployment"], "tier": "REASONING"}],
+                "semantic_keyword_matching": True,
+                "embedding_model": "fake-embed",
+                "match_threshold": 0.5,
+            },
+        )
+
+        def route() -> "asyncio.Task":
+            return asyncio.ensure_future(
+                router.async_pre_routing_hook(
+                    model="test-model",
+                    request_kwargs={},
+                    messages=[{"role": "user", "content": "roll out my k8s cluster"}],
+                )
+            )
+
+        disconnected_call: Final = route()
+        assert await asyncio.to_thread(fake_router.first_build_started.wait, 30), "cold-start build never started"
+        disconnected_call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await disconnected_call
+
+        next_call: Final = route()
+        duplicate_build_started: Final = await asyncio.to_thread(fake_router.second_build_started.wait, 0.5)
+        fake_router.release.set()
+        result: Final = await next_call
+
+        assert not duplicate_build_started, "a second route-index build started while the first was still running"
+        assert result is not None
+        assert result.model == "o1-preview"
+        assert fake_router.utterance_embedding_count("kubernetes deployment") == 1
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_cancelled_cold_start_callers_do_not_retry_a_failed_route_index_build(self, basic_config):
+        import threading
+
+        class FailingEmbeddingRouter(FakeEmbeddingRouter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.build_started = threading.Event()
+                self.release = threading.Event()
+                self.build_attempts = 0
+
+            def embedding(self, input: List[str], model: str, **kwargs: object) -> object:
+                self.build_attempts += 1
+                self.build_started.set()
+                self.release.wait(timeout=30)
+                raise RuntimeError("embedding provider is down")
+
+        fake_router: Final = FailingEmbeddingRouter()
+        router: Final = ComplexityRouter(
+            model_name="test-router",
+            ctx=RoutingContext(fake_router),
+            complexity_router_config={
+                **basic_config,
+                "keyword_tier_rules": [{"keywords": ["kubernetes deployment"], "tier": "REASONING"}],
+                "semantic_keyword_matching": True,
+                "embedding_model": "fake-embed",
+                "match_threshold": 0.5,
+            },
+        )
+
+        def route() -> "asyncio.Task":
+            return asyncio.ensure_future(
+                router.async_pre_routing_hook(
+                    model="test-model",
+                    request_kwargs={},
+                    messages=[{"role": "user", "content": "roll out my k8s cluster"}],
+                )
+            )
+
+        disconnected_calls: Final = [route() for _ in range(3)]
+        assert await asyncio.to_thread(fake_router.build_started.wait, 30), "cold-start build never started"
+        for call in disconnected_calls:
+            call.cancel()
+        outcomes: Final = await asyncio.gather(*disconnected_calls, return_exceptions=True)
+        assert all(isinstance(outcome, asyncio.CancelledError) for outcome in outcomes)
+
+        fake_router.release.set()
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+        assert fake_router.build_attempts == 1, "disconnected callers retried the failed build"
+
+        result: Final = await route()
+        assert result is not None, "a failed route-index build must fall back to rule-based scoring"
+        assert fake_router.build_attempts == 2, "the next request must retry the failed build once"
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_callers_waiting_on_a_failed_cold_start_build_still_get_the_semantic_route(self, basic_config):
+        import threading
+
+        class FailsFirstBuildEmbeddingRouter(FakeEmbeddingRouter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.first_build_started = threading.Event()
+                self.release = threading.Event()
+
+            def embedding(self, input: List[str], model: str, **kwargs: object) -> object:
+                if self.first_build_started.is_set():
+                    return super().embedding(input, model, **kwargs)
+                self.first_build_started.set()
+                self.release.wait(timeout=30)
+                raise RuntimeError("embedding provider blipped")
+
+        fake_router: Final = FailsFirstBuildEmbeddingRouter()
+        router: Final = ComplexityRouter(
+            model_name="test-router",
+            ctx=RoutingContext(fake_router),
+            complexity_router_config={
+                **basic_config,
+                "keyword_tier_rules": [{"keywords": ["kubernetes deployment"], "tier": "REASONING"}],
+                "semantic_keyword_matching": True,
+                "embedding_model": "fake-embed",
+                "match_threshold": 0.5,
+            },
+        )
+
+        def route() -> "asyncio.Task":
+            return asyncio.ensure_future(
+                router.async_pre_routing_hook(
+                    model="test-model",
+                    request_kwargs={},
+                    messages=[{"role": "user", "content": "roll out my k8s cluster"}],
+                )
+            )
+
+        first_call: Final = route()
+        assert await asyncio.to_thread(fake_router.first_build_started.wait, 30), "cold-start build never started"
+        waiting_calls: Final = [route() for _ in range(3)]
+        await asyncio.sleep(0)
+        fake_router.release.set()
+
+        assert await first_call is not None, "a failed route-index build must fall back to rule-based scoring"
+        waiting_results: Final = await asyncio.gather(*waiting_calls)
+        assert [result.model for result in waiting_results] == ["o1-preview"] * 3
+        assert fake_router.utterance_embedding_count("kubernetes deployment") == 1
+
+    @requires_semantic_router
+    def test_cold_start_callers_on_separate_event_loops_each_get_the_semantic_route(self, basic_config):
+        import threading
+
+        class OverlappingEmbeddingRouter(FakeEmbeddingRouter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.first_build_started = threading.Event()
+                self.second_caller_done = threading.Event()
+
+            def embedding(self, input: List[str], model: str, **kwargs: object) -> object:
+                if not self.first_build_started.is_set():
+                    self.first_build_started.set()
+                    self.second_caller_done.wait(timeout=30)
+                return super().embedding(input, model, **kwargs)
+
+        fake_router: Final = OverlappingEmbeddingRouter()
+        router: Final = ComplexityRouter(
+            model_name="test-router",
+            ctx=RoutingContext(fake_router),
+            complexity_router_config={
+                **basic_config,
+                "keyword_tier_rules": [{"keywords": ["kubernetes deployment"], "tier": "REASONING"}],
+                "semantic_keyword_matching": True,
+                "embedding_model": "fake-embed",
+                "match_threshold": 0.5,
+            },
+        )
+        routed_models: Final[Dict[str, str]] = {}
+
+        def route_on_own_loop(name: str) -> None:
+            result: Final = asyncio.run(
+                router.async_pre_routing_hook(
+                    model="test-model",
+                    request_kwargs={},
+                    messages=[{"role": "user", "content": "roll out my k8s cluster"}],
+                )
+            )
+            assert result is not None
+            routed_models[name] = result.model
+
+        def route_second() -> None:
+            try:
+                route_on_own_loop("second")
+            finally:
+                fake_router.second_caller_done.set()
+
+        first: Final = threading.Thread(target=route_on_own_loop, args=("first",))
+        second: Final = threading.Thread(target=route_second)
+        first.start()
+        assert fake_router.first_build_started.wait(30), "cold-start build never started"
+        second.start()
+        first.join(60)
+        second.join(60)
+
+        assert routed_models == {"first": "o1-preview", "second": "o1-preview"}
+
+    @requires_semantic_router
+    def test_cold_start_build_on_another_event_loop_does_not_make_a_loop_build_twice(self, basic_config):
+        import threading
+
+        class BlockedEmbeddingRouter(FakeEmbeddingRouter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.build_attempts = 0
+                self.two_builds_started = threading.Event()
+                self.release = threading.Event()
+                self._count_lock = threading.Lock()
+
+            def embedding(self, input: List[str], model: str, **kwargs: object) -> object:
+                if not self.release.is_set():
+                    with self._count_lock:
+                        self.build_attempts += 1
+                        if self.build_attempts == 2:
+                            self.two_builds_started.set()
+                    self.release.wait(timeout=30)
+                return super().embedding(input, model, **kwargs)
+
+        fake_router: Final = BlockedEmbeddingRouter()
+        router: Final = ComplexityRouter(
+            model_name="test-router",
+            ctx=RoutingContext(fake_router),
+            complexity_router_config={
+                **basic_config,
+                "keyword_tier_rules": [{"keywords": ["kubernetes deployment"], "tier": "REASONING"}],
+                "semantic_keyword_matching": True,
+                "embedding_model": "fake-embed",
+                "match_threshold": 0.5,
+            },
+        )
+
+        async def route() -> str:
+            result: Final = await router.async_pre_routing_hook(
+                model="test-model",
+                request_kwargs={},
+                messages=[{"role": "user", "content": "roll out my k8s cluster"}],
+            )
+            assert result is not None
+            return result.model
+
+        other_loop_models: Final[List[str]] = []
+        other_loop: Final = threading.Thread(target=lambda: other_loop_models.append(asyncio.run(route())))
+        attempts_while_blocked: Final[List[int]] = []
+
+        async def two_callers_around_the_other_loop() -> List[str]:
+            first_call: Final = asyncio.ensure_future(route())
+            await asyncio.sleep(0)
+            other_loop.start()
+            assert await asyncio.to_thread(fake_router.two_builds_started.wait, 30), "the other loop never built"
+            second_call: Final = asyncio.ensure_future(route())
+            await asyncio.sleep(0.5)
+            attempts_while_blocked.append(fake_router.build_attempts)
+            fake_router.release.set()
+            return list(await asyncio.gather(first_call, second_call))
+
+        models: Final = asyncio.run(two_callers_around_the_other_loop())
+        other_loop.join(60)
+
+        assert attempts_while_blocked == [2], "a loop started a second build while its first was still running"
+        assert models == ["o1-preview", "o1-preview"]
+        assert other_loop_models == ["o1-preview"]
+
 
 class TestSemanticConfigValidation:
     """Test config validation for semantic_keyword_matching."""
@@ -10676,8 +10960,8 @@ class TestContextAwareClassifier:
     def test_only_text_reminder_tails_are_ignored_for_new_asks(
         self, tail: list[dict[str, object]], expected: bool
     ) -> None:
+        from litellm.litellm_core_utils.harness_context import CODEX_MARKERS as _CODEX_REMINDER_MARKERS
         from litellm.router_strategy.complexity_router.complexity_router import (
-            _CODEX_REMINDER_MARKERS,
             _newest_turn_is_human_ask,
         )
 
@@ -10899,8 +11183,8 @@ class TestContextAwareClassifier:
 
     @pytest.mark.parametrize("envelope", _CODEX_ENVELOPES)
     def test_codex_envelopes_preserve_delegated_task_and_prior_context(self, envelope: str) -> None:
+        from litellm.litellm_core_utils.harness_context import CODEX_MARKERS as _CODEX_REMINDER_MARKERS
         from litellm.router_strategy.complexity_router.complexity_router import (
-            _CODEX_REMINDER_MARKERS,
             _extract_current_ask_and_system_prompt,
             _extract_prior_turns,
             _newest_turn_ask,
@@ -10927,8 +11211,8 @@ class TestContextAwareClassifier:
 
     @pytest.mark.parametrize("envelope", _CODEX_ENVELOPES)
     def test_codex_marker_override_and_incomplete_blocks_preserve_text(self, envelope: str) -> None:
+        from litellm.litellm_core_utils.harness_context import CODEX_MARKERS as _CODEX_REMINDER_MARKERS
         from litellm.router_strategy.complexity_router.complexity_router import (
-            _CODEX_REMINDER_MARKERS,
             _strip_reminder_blocks,
         )
 
@@ -13603,7 +13887,7 @@ class TestTierDefinitions:
                     "tiers": {"ONLY": "gpt-4o-mini"},
                     "fallback_tier": "ONLY",
                 },
-                "between 2 and 8",
+                "between 2 and 32",
             ),
             (
                 {
@@ -13629,6 +13913,20 @@ class TestTierDefinitions:
         tier set, must fail at config write rather than misroute silently at request time."""
         with pytest.raises(ValidationError, match=error_match):
             ComplexityRouterConfig(**{**_custom_tier_config(), **patch})
+
+    @pytest.mark.parametrize("count,accepted", [(19, True), (32, True), (33, False)])
+    def test_custom_tier_count_limit(self, count: int, accepted: bool) -> None:
+        names: Final = tuple(f"WORK_{index}" for index in range(count))
+        config: Final = _custom_tier_config(
+            tier_definitions=[{"name": name, "description": f"work type {name}"} for name in names],
+            tiers={name: "gpt-4o-mini" for name in names},
+            fallback_tier=names[0],
+        )
+        if not accepted:
+            with pytest.raises(ValidationError, match="between 2 and 32"):
+                ComplexityRouterConfig(**config)
+            return
+        assert ComplexityRouterConfig(**config).tier_names() == names
 
     def test_custom_tier_companion_fields_require_tier_definitions(self):
         with pytest.raises(ValidationError, match="fallback_tier requires tier_definitions"):

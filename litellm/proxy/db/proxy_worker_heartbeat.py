@@ -12,6 +12,7 @@ still agree.
 
 from __future__ import annotations
 
+import importlib
 import socket
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Final, Protocol
@@ -31,13 +32,51 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS: Final = 60
+
+
+_NEWEST_MIGRATION_READER_NAME: Final = "newest_migration_name"
+_NEWEST_MIGRATION: Final = TypeAdapter[str | None](str | None)
+_NEWEST_MIGRATION_READER: Final = TypeAdapter[Callable[[], object]](Callable[[], object])
+
+
+def _shipped_newest_migration() -> str | None:
+    try:
+        newest_migration: Final = importlib.import_module("litellm_proxy_extras.newest_migration")
+    except ImportError:
+        return None
+    newest: Final = _NEWEST_MIGRATION_READER.validate_python(getattr(newest_migration, _NEWEST_MIGRATION_READER_NAME))
+    return _NEWEST_MIGRATION.validate_python(newest())
+
+
+SHIPPED_NEWEST_MIGRATION: Final = _shipped_newest_migration()
+
 PROXY_WORKER_LIVENESS_WINDOW_SECONDS: Final = 3 * PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS
 STALE_ROW_RETENTION_SECONDS: Final = 3600
 
 BEAT_SQL: Final = """
-INSERT INTO "LiteLLM_ProxyWorkerHeartbeat" (worker_id, hostname, last_heartbeat_at, expires_at)
-VALUES ($1, $2, NOW(), NOW() + make_interval(secs => $3))
-ON CONFLICT (worker_id) DO UPDATE SET last_heartbeat_at = NOW(), expires_at = EXCLUDED.expires_at
+INSERT INTO "LiteLLM_ProxyWorkerHeartbeat" AS mine
+    (worker_id, hostname, last_heartbeat_at, expires_at, newest_migration, newest_migration_stable_since)
+VALUES (
+    $1, $2, NOW(), NOW() + make_interval(secs => $3), $4::text,
+    CASE WHEN EXISTS (
+        SELECT 1 FROM "LiteLLM_ProxyWorkerHeartbeat" AS other
+        WHERE COALESCE(other.expires_at, other.last_heartbeat_at + make_interval(secs => $5::int)) > NOW()
+            AND other.newest_migration IS DISTINCT FROM $4::text
+    ) THEN NOW() ELSE COALESCE((
+        SELECT MAX(peer.newest_migration_stable_since) FROM "LiteLLM_ProxyWorkerHeartbeat" AS peer
+        WHERE COALESCE(peer.expires_at, peer.last_heartbeat_at + make_interval(secs => $5::int)) > NOW()
+            AND peer.worker_id <> $1
+    ), NOW()) END
+)
+ON CONFLICT (worker_id) DO UPDATE SET
+    last_heartbeat_at = NOW(),
+    expires_at = EXCLUDED.expires_at,
+    newest_migration = EXCLUDED.newest_migration,
+    newest_migration_stable_since = CASE WHEN EXISTS (
+        SELECT 1 FROM "LiteLLM_ProxyWorkerHeartbeat" AS other
+        WHERE COALESCE(other.expires_at, other.last_heartbeat_at + make_interval(secs => $5::int)) > NOW()
+            AND other.newest_migration IS DISTINCT FROM $4::text
+    ) THEN NOW() ELSE COALESCE(mine.newest_migration_stable_since, NOW()) END
 """
 
 PRUNE_SQL: Final = """
@@ -85,7 +124,7 @@ class HeartbeatScheduler(Protocol):
     ) -> object: ...
 
 
-def _heartbeat_interval_seconds() -> int:
+def heartbeat_interval_seconds() -> int:
     interval: Final = get_env_int("PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS", PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS)
     if interval >= 0:
         return interval
@@ -98,14 +137,25 @@ class ProxyWorkerHeartbeat:
         self.prisma_client: Final = prisma_client
         self.worker_id: Final[str] = worker_id or str(uuid.uuid4())
         self.hostname: Final = socket.gethostname()
-        self.interval_seconds: Final = _heartbeat_interval_seconds()
+        self.interval_seconds: Final = heartbeat_interval_seconds()
 
-    async def start(self, scheduler: HeartbeatScheduler) -> None:
+    async def start(
+        self,
+        scheduler: HeartbeatScheduler,
+        *,
+        after_beat: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         if self.interval_seconds == 0:
             return
-        await self.beat()
+
+        async def run_tick() -> None:
+            await self.beat()
+            if after_beat is not None:
+                await after_beat()
+
+        await run_tick()
         scheduler.add_job(
-            traced_background_job("worker_heartbeat", self.beat),
+            traced_background_job("worker_heartbeat", run_tick),
             "interval",
             seconds=self.interval_seconds,
             id="proxy_worker_heartbeat_job",
@@ -119,7 +169,12 @@ class ProxyWorkerHeartbeat:
         try:
             async with db_span("proxy_worker_heartbeat", "LiteLLM_ProxyWorkerHeartbeat"):
                 _ = await _heartbeat_execute(self.prisma_client)(
-                    BEAT_SQL, self.worker_id, self.hostname, 3 * self.interval_seconds
+                    BEAT_SQL,
+                    self.worker_id,
+                    self.hostname,
+                    3 * self.interval_seconds,
+                    SHIPPED_NEWEST_MIGRATION,
+                    PROXY_WORKER_LIVENESS_WINDOW_SECONDS,
                 )
             async with db_span("prune_proxy_worker_heartbeats", "LiteLLM_ProxyWorkerHeartbeat"):
                 _ = await _heartbeat_execute(self.prisma_client)(
@@ -144,7 +199,7 @@ async def count_live_proxy_workers(prisma_client: PrismaClient) -> int | None:
     cannot answer. Callers must treat None as "unknown", not as zero. Always
     counts on the primary: a lagging read replica must never undercount.
     """
-    interval_seconds: Final = _heartbeat_interval_seconds()
+    interval_seconds: Final = heartbeat_interval_seconds()
     if interval_seconds == 0:
         return None
     try:

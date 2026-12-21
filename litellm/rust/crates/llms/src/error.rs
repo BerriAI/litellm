@@ -58,9 +58,9 @@ impl Error {
 
     /// A transformation runs on both sides of the send, so only the transport and credential
     /// resolution, which always runs before it, can tell whether the request reached the provider.
-    pub fn dispatched(&self) -> bool {
+    pub fn may_have_reached_provider(&self) -> bool {
         match self {
-            Self::Http(error) => error.dispatched(),
+            Self::Http(error) => error.may_have_reached_provider(),
             Self::Auth(_) => false,
             Self::InvalidType { .. }
             | Self::MissingField(_)
@@ -93,7 +93,7 @@ impl Error {
         }
     }
 
-    pub fn declined(&self) -> Option<&Decline> {
+    pub fn as_declined(&self) -> Option<&Decline> {
         match self {
             Self::Declined(decline) => Some(decline),
             Self::InvalidType { .. }

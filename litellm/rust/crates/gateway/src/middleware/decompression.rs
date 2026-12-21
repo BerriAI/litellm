@@ -86,7 +86,7 @@ struct Peeked {
 
 /// `_receive_prefix`: reads until the body shows whether it starts like its coding, and hands it
 /// back whole.
-async fn peeked(body: Body) -> Peeked {
+async fn receive_prefix(body: Body) -> Peeked {
     let mut rest = body.into_data_stream();
     let mut head = Vec::new();
     let mut seen = 0;
@@ -329,7 +329,7 @@ impl Decompression {
 /// Python refuses any data after the first. Python refuses a zstd frame whose window is over 8 MB
 /// (RFC 9659), where zstd's own 128 MB default applies here. Python reads the size a body
 /// declares to cap its decoding early, where the decoders here only check it at the end. Python's
-/// `RAW_BODY_ROUTE_PREFIXES` are not ported because those routes have no native route and are
+/// `RAW_BODY_ROUTE_PREFIXES` are not ported because those routes have no Rust route and are
 /// always served by Python.
 pub(super) async fn decompress(
     State(decompression): State<Arc<Decompression>>,
@@ -352,7 +352,7 @@ pub(super) async fn decompress(
         signature,
         failed,
         body,
-    } = peeked(body).await;
+    } = receive_prefix(body).await;
     let decodes = coding.starts(&signature);
     if (decodes || failed)
         && let Some(Extension(overflow)) = &overflow

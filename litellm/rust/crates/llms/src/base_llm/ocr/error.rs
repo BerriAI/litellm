@@ -6,6 +6,14 @@ use reqwest::header::HeaderMap;
 
 static NO_HEADERS: std::sync::LazyLock<HeaderMap> = std::sync::LazyLock::new(HeaderMap::new);
 
+/// What the provider (or the document's host) sent back for a failed OCR call.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UpstreamResponse<'a> {
+    pub status: u16,
+    pub body: &'a str,
+    pub headers: &'a HeaderMap,
+}
+
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
     #[error("upstream OCR error ({status}): {body}")]
@@ -177,24 +185,36 @@ impl Error {
         }
     }
 
-    pub fn upstream_response(&self) -> Option<(u16, &str, &HeaderMap)> {
+    pub fn upstream_response(&self) -> Option<UpstreamResponse<'_>> {
         match self {
             Self::Provider {
                 status,
                 body,
                 headers,
-            } => Some((*status, body, headers)),
+            } => Some(UpstreamResponse {
+                status: *status,
+                body,
+                headers,
+            }),
             Self::DocumentDownload(error) => error.status().map(|status| {
                 let body = if error.is_timeout() {
                     "OCR document download timed out"
                 } else {
                     "OCR document download failed"
                 };
-                (status, body, &*NO_HEADERS)
+                UpstreamResponse {
+                    status,
+                    body,
+                    headers: &NO_HEADERS,
+                }
             }),
             Self::Http(error) => error
                 .upstream_response()
-                .map(|(status, body)| (status, body, &*NO_HEADERS)),
+                .map(|(status, body)| UpstreamResponse {
+                    status,
+                    body,
+                    headers: &NO_HEADERS,
+                }),
             Self::EmptyFile
             | Self::FileRead { .. }
             | Self::DocumentTask(_)
@@ -279,8 +299,8 @@ impl Error {
     }
 
     pub fn http_status_code(&self) -> Option<u16> {
-        if let Some((status, ..)) = self.upstream_response() {
-            return Some(status);
+        if let Some(response) = self.upstream_response() {
+            return Some(response.status);
         }
         if let Self::Http(error) = self
             && let Some(status) = error.status()

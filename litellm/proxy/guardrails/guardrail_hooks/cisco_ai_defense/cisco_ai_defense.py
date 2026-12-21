@@ -33,12 +33,12 @@ from typing_extensions import TypedDict, Unpack
 from litellm import DualCache
 from litellm._logging import verbose_proxy_logger
 from litellm._version import version as litellm_version
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import iter_items
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
@@ -1078,6 +1078,11 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 GuardrailEventHooks.post_call if context.direction == "output" else GuardrailEventHooks.pre_call
             )
 
+        redacted: Final = action == _ACTION_REDACT and self._apply_redaction(
+            request_data, response_obj, context, verdict
+        )
+        applied_action: Final = self._applied_action(action, redacted, context, request_data.get("input"))
+
         self.add_standard_logging_guardrail_information_to_request_data(
             guardrail_provider=self._PROVIDER_NAME,
             guardrail_json_response=self._sanitize_response_for_logging(
@@ -1090,24 +1095,20 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             duration=duration,
             masked_entity_count=self._extract_masked_entity_count(verdict.rules),
             event_type=logging_event_type,
+            tracing_detail={"guardrail_action": applied_action},
         )
 
         self._stash_verdict_on_request(request_data, context, verdict)
 
         self._log_decision(context, verdict, duration * 1000, request_data)
 
-        if action == _ACTION_ALLOW:
-            return inspect_response
-
-        if action == _ACTION_REDACT:
-            redacted: Final = self._apply_redaction(request_data, response_obj, context, verdict)
-            if redacted:
-                verbose_proxy_logger.info(
-                    "Cisco AI Defense guardrail (%s): redaction applied (event_id=%s)",
-                    context.surface,
-                    verdict.event_id,
-                )
-                return inspect_response
+        if redacted:
+            verbose_proxy_logger.info(
+                "Cisco AI Defense guardrail (%s): redaction applied (event_id=%s)",
+                context.surface,
+                verdict.event_id,
+            )
+        elif action == _ACTION_REDACT:
             verbose_proxy_logger.warning(
                 "Cisco AI Defense guardrail (%s): redact requested but no "
                 "rewritable surface found — falling through to "
@@ -1115,19 +1116,29 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 context.surface,
                 self.on_flagged_action,
             )
-
-        if self.on_flagged_action == "block" or self._redacts_json_input(action, context, request_data.get("input")):
+        if applied_action == "blocked":
             raise HTTPException(
                 status_code=400,
                 detail=self._build_block_payload(context, verdict),
             )
-
-        verbose_proxy_logger.info(
-            "Cisco AI Defense guardrail (%s): violation in monitor mode — request allowed to proceed (event_id=%s)",
-            context.surface,
-            verdict.event_id,
-        )
+        if applied_action == "flagged":
+            verbose_proxy_logger.info(
+                "Cisco AI Defense guardrail (%s): violation in monitor mode — request allowed to proceed (event_id=%s)",
+                context.surface,
+                verdict.event_id,
+            )
         return inspect_response
+
+    def _applied_action(
+        self, action: str, redacted: bool, context: _ScanContext, request_input: object
+    ) -> Literal["passed", "masked", "blocked", "flagged"]:
+        if action == _ACTION_ALLOW:
+            return "passed"
+        if redacted:
+            return "masked"
+        if self.on_flagged_action == "block" or self._redacts_json_input(action, context, request_input):
+            return "blocked"
+        return "flagged"
 
     @staticmethod
     def _stash_verdict_on_request(
@@ -1437,12 +1448,6 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         sanitized_messages: list[dict[str, object]] | None,
     ) -> bool:
         """Rewrite chat request input (``messages`` or ``input``)."""
-        if sanitized_messages and self._extract_tool_definition_text(request_data):
-            # We append one synthetic message carrying the tool/function
-            # definitions for inspection; Cisco echoes it back in
-            # ``sanitized_messages``, but it maps to no structured request
-            # field, so drop it before rewriting the real conversation.
-            sanitized_messages = sanitized_messages[:-1] or None
         uses_input: Final = "input" in request_data and "messages" not in request_data
         request_input: Final[object] = request_data.get("input")
         if self._carries_json_part(request_input):
@@ -1943,37 +1948,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             if prompt_text:
                 messages.append({"role": "user", "content": prompt_text})
 
-        tool_text: Final = CiscoAIDefenseGuardrail._extract_tool_definition_text(data)
-        if tool_text:
-            messages.append({"role": "system", "content": tool_text})
-
         return messages
-
-    @staticmethod
-    def _extract_tool_definition_text(data: dict[str, object]) -> str:
-        """Flatten request-side tool/function definitions into scannable text.
-
-        Tool definitions (names, descriptions, nested JSON-schema docs) are
-        forwarded to the model, so attacker-controlled text placed there must
-        be inspected too; otherwise it bypasses the guardrail by hiding in
-        ``tools[].function.description`` and similar metadata.
-        """
-        parts: Final[list[str]] = []
-        for key in ("tools", "functions"):
-            CiscoAIDefenseGuardrail._collect_strings(data.get(key), parts)
-        return " ".join(parts)
-
-    @staticmethod
-    def _collect_strings(value: object, out: list[str]) -> None:
-        if isinstance(value, str):
-            if value:
-                out.append(value)
-        elif isinstance(value, dict):
-            for item in value.values():
-                CiscoAIDefenseGuardrail._collect_strings(item, out)
-        elif isinstance(value, list):
-            for item in value:
-                CiscoAIDefenseGuardrail._collect_strings(item, out)
 
     @staticmethod
     def _flatten_responses_input(input_value: object) -> list[dict[str, str]]:

@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 
 use crate::redis::{
     events::RedisCall,
-    store::{request::NativeRequestRedis, spend_counters::NativeSpendCounters},
+    store::{request::PyRequestRedis, spend_counters::PySpendCounters},
 };
 
 fn from_model<T: DeserializeOwned>(model: &Bound<'_, PyAny>) -> PyResult<T> {
@@ -45,13 +45,13 @@ fn settle_error(error: EngineError) -> PyErr {
     }
 }
 
-#[pyclass(frozen, name = "NativeBudgets")]
-pub(crate) struct NativeBudgets(Arc<Budgets>);
+#[pyclass(frozen, name = "Budgets")]
+pub(crate) struct PyBudgets(Arc<Budgets>);
 
 #[pymethods]
-impl NativeBudgets {
+impl PyBudgets {
     #[new]
-    fn new(py: Python<'_>, spend_counters: PyRef<'_, NativeSpendCounters>) -> Self {
+    fn new(py: Python<'_>, spend_counters: PyRef<'_, PySpendCounters>) -> Self {
         Self(Arc::new(
             Budgets::new(spend_counters.store()).with_logger(crate::logger::capture(py)),
         ))
@@ -83,7 +83,7 @@ impl NativeBudgets {
         #[pyo3(from_py_with = from_py_argument)] step: CounterStep,
         #[pyo3(from_py_with = from_optional_record)] record: Option<BudgetReservation>,
         reservation: Option<Py<PyDict>>,
-        request: Option<PyRef<'_, NativeRequestRedis>>,
+        request: Option<PyRef<'_, PyRequestRedis>>,
         host: Py<PyAny>,
     ) -> PyResult<Execution> {
         Ok(crate::budget_counters::start(

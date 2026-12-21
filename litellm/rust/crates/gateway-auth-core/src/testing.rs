@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::Mutex,
+    sync::{Mutex, Once},
     time::Duration,
 };
 
@@ -8,21 +8,27 @@ use litellm_config::LitellmRole;
 use serde_json::Value;
 
 use crate::{
-    AgentIdentityFailure, AuthHost, BudgetExceeded, Error, KeyHash, OperatorHooks, Refreshed, Rows,
-    Token,
+    AgentIdentityFailure, AuthHost, BudgetExceeded, Error, JsonFetch, KeyHash, OperatorHooks,
+    Refreshed, Rows, Token,
     authn::{
-        jwt::{KeyMappingRow, KeyMappingWrite, MappedClaim, MappedJwt, MappedKey},
+        jwt::{KeyMappingRow, KeyMappingWrite, MappedClaim, MappedKey},
         key::{KeyRecord, Keyed},
     },
     body::Params,
     identity::{
         jwt::{
-            AliasRead, DelegatedTeam, FinishedJwt, IdentityRead, ManagedAgent, ModelAccess, Org,
+            AliasRead, DelegatedTeam, IdentityRead, ManagedAgent, ModelAccess, Org,
             RegisteredAgent, Team, TeamRead, User, UserLookup, UserRead,
         },
         key::Owner,
     },
 };
+
+/// The JWT crypto provider installed once for the whole test binary, since a second install is refused.
+pub(crate) fn jwt_crypto_provider() {
+    static PROVIDER: Once = Once::new();
+    PROVIDER.call_once(|| crate::authn::jwt::install_crypto_provider().unwrap());
+}
 
 /// Rows the scripted host labels by where they came from, so a test can tell which row an
 /// identity carries.
@@ -67,6 +73,7 @@ pub(crate) struct ScriptedHost {
     pub(crate) jwt_user_over_budget: Option<BudgetExceeded>,
     /// Bodies by URL; `None` is a transport outage, an unscripted URL a host error.
     pub(crate) fetched: HashMap<String, Option<Value>>,
+    pub(crate) unavailable: HashMap<String, u16>,
     pub(crate) userinfo: Option<Value>,
     pub(crate) json_cache: Mutex<HashMap<String, Value>>,
     pub(crate) custom_validate_passes: bool,
@@ -84,8 +91,6 @@ pub(crate) struct ScriptedHost {
     pub(crate) agent_failure: Option<AgentIdentityFailure>,
     pub(crate) agents: HashMap<&'static str, RegisteredAgent>,
     pub(crate) delegated_team: Option<&'static str>,
-    /// The JWT `finish_jwt` last finished an auto-registered key for.
-    pub(crate) finished_mapping: Mutex<Option<MappedJwt<String>>>,
     /// Stored credentials by name.
     pub(crate) credentials: HashMap<&'static str, Params>,
     pub(crate) calls: Mutex<Vec<String>>,
@@ -101,7 +106,7 @@ fn verdict(over_budget: Option<&BudgetExceeded>) -> Result<(), Error> {
         .map_or(Ok(()), |denial| Err(denial.into()))
 }
 
-fn keyed(record: &KeyRecord, label: &str) -> Keyed<String> {
+fn keyed_row(record: &KeyRecord, label: &str) -> Keyed<String> {
     Keyed {
         record: record.clone(),
         row: label.to_owned(),
@@ -127,7 +132,7 @@ impl ScriptedHost {
         self.failing.get(name).cloned().map_or(Ok(()), Err)
     }
 
-    fn cached(&self, key: &str) -> Result<Option<Value>, Error> {
+    fn get_cached(&self, key: &str) -> Result<Option<Value>, Error> {
         self.record(format!("get {key}"));
         Ok(self.json_cache.lock().unwrap().get(key).cloned())
     }
@@ -178,7 +183,7 @@ impl AuthHost for ScriptedHost {
             format!("prefetch_identity {} {key}", or_dash(end_user_id)),
         )
     }
-    async fn end_user(&self, end_user_id: Option<&str>) -> Result<String, Error> {
+    async fn find_end_user(&self, end_user_id: Option<&str>) -> Result<String, Error> {
         self.step("end_user", format!("end_user {}", or_dash(end_user_id)))?;
         self.end_user_over_budget
             .clone()
@@ -186,11 +191,11 @@ impl AuthHost for ScriptedHost {
     }
     async fn cached_key(&self, _: &KeyHash) -> Result<Option<Keyed<String>>, Error> {
         self.step("cached_key", "cached_key")?;
-        Ok(self.cached.as_ref().map(|key| keyed(key, "cached")))
+        Ok(self.cached.as_ref().map(|key| keyed_row(key, "cached")))
     }
     async fn ui_key(&self, _: &Token) -> Result<Option<Keyed<String>>, Error> {
         self.step("ui_key", "ui_key")?;
-        Ok(self.ui.as_ref().map(|key| keyed(key, "ui")))
+        Ok(self.ui.as_ref().map(|key| keyed_row(key, "ui")))
     }
     async fn evict_key(&self, hash: &KeyHash) -> Result<(), Error> {
         self.step("evict", format!("evict {hash}"))
@@ -206,13 +211,13 @@ impl AuthHost for ScriptedHost {
         self.step("with_team", format!("with_team {key} {team}"))?;
         Ok(format!("{key}+team"))
     }
-    async fn credential(&self, name: &str) -> Result<Option<Params>, Error> {
+    async fn find_credential(&self, name: &str) -> Result<Option<Params>, Error> {
         self.step("credential", format!("credential {name}"))?;
         Ok(self.credentials.get(name).cloned())
     }
     async fn db_key(&self, _: &KeyHash, end_user: &String) -> Result<Option<Keyed<String>>, Error> {
         self.step("db_key", format!("db_key {end_user}"))?;
-        Ok(self.db.as_ref().map(|key| keyed(key, "db")))
+        Ok(self.db.as_ref().map(|key| keyed_row(key, "db")))
     }
     async fn with_temp_budget(&self, key: Keyed<String>) -> Result<Keyed<String>, Error> {
         self.step("temp_budget", format!("temp_budget {}", key.row))?;
@@ -227,7 +232,7 @@ impl AuthHost for ScriptedHost {
     async fn prefetch_auth_objects(&self, key: &String, end_user: &String) -> Result<(), Error> {
         self.step("prefetch", format!("prefetch {key} {end_user}"))
     }
-    async fn key_owner(&self, user_id: &str) -> Result<Option<Owner<String>>, Error> {
+    async fn find_key_owner(&self, user_id: &str) -> Result<Option<Owner<String>>, Error> {
         self.step("key_owner", format!("key_owner {user_id}"))?;
         Ok(self.key_owner.map(|deactivated| Owner {
             deactivated,
@@ -241,7 +246,11 @@ impl AuthHost for ScriptedHost {
         )?;
         Ok(self.key_skips_budget_checks)
     }
-    async fn team_member_budget(&self, key: &String, owner: Option<&String>) -> Result<(), Error> {
+    async fn check_team_member_budget(
+        &self,
+        key: &String,
+        owner: Option<&String>,
+    ) -> Result<(), Error> {
         self.step(
             "team_member_budget",
             format!(
@@ -251,7 +260,7 @@ impl AuthHost for ScriptedHost {
         )?;
         verdict(self.team_member_over_budget.as_ref())
     }
-    async fn key_budgets(
+    async fn check_key_budgets(
         &self,
         key: &String,
         owner: Option<&String>,
@@ -271,38 +280,60 @@ impl AuthHost for ScriptedHost {
         )?;
         verdict(self.key_over_budget.as_ref())
     }
-    async fn key_team(&self, team_id: &str) -> Result<Option<String>, Error> {
+    async fn find_key_team(
+        &self,
+        team_id: &str,
+    ) -> Result<Option<crate::identity::key::KeyTeam<String>>, Error> {
         self.step("key_team", format!("key_team {team_id}"))?;
-        Ok(self.key_team_found.then(|| format!("team {team_id}")))
+        Ok(self.key_team_found.then(|| crate::identity::key::KeyTeam {
+            row: format!("team {team_id}"),
+            organization_id: None,
+        }))
     }
-    async fn object_permission(&self, id: &str) -> Result<Option<String>, Error> {
+    async fn find_object_permission(&self, id: &str) -> Result<Option<String>, Error> {
         self.step("object_permission", format!("object_permission {id}"))?;
         Ok(Some(format!("permission {id}")))
     }
-    async fn project(&self, project_id: &str) -> Result<Option<String>, Error> {
+    async fn find_project(&self, project_id: &str) -> Result<Option<String>, Error> {
         self.step("project", format!("project {project_id}"))?;
         Ok(Some(format!("project {project_id}")))
     }
-    async fn proxy_budget_alert(&self, key: &String) -> Result<(), Error> {
+    async fn check_jwt_user_model_budget(
+        &self,
+        user: &String,
+        user_id: &str,
+        team_id: Option<&str>,
+    ) -> Result<(), Error> {
+        self.record(format!(
+            "jwt_user_model_budget {user} {user_id} {}",
+            or_dash(team_id)
+        ));
+        verdict(self.jwt_user_over_budget.as_ref())
+    }
+    async fn send_proxy_budget_alert(&self, key: &String) -> Result<(), Error> {
         self.step("proxy_budget_alert", format!("proxy_budget_alert {key}"))
     }
 
-    async fn fetch_json(&self, url: &str) -> Result<Option<Value>, Error> {
+    async fn fetch_json(&self, url: &str) -> Result<JsonFetch, Error> {
         self.record(format!("fetch {url}"));
-        self.fetched.get(url).cloned().ok_or(Error::HostFailed)
+        if let Some(status) = self.unavailable.get(url) {
+            return Ok(JsonFetch::Unavailable(*status));
+        }
+        let body = self.fetched.get(url).cloned().ok_or(Error::HostFailed)?;
+        Ok(body.map_or(JsonFetch::TransportFailed, JsonFetch::Document))
     }
     async fn fetch_userinfo(&self, endpoint: &str, token: &Token) -> Result<Option<Value>, Error> {
         self.record(format!("userinfo {endpoint} {}", token.expose()));
         Ok(self.userinfo.clone())
     }
     async fn cached_document(&self, key: &str) -> Result<Option<Value>, Error> {
-        self.cached(key)
+        self.get_cached(key)
     }
     async fn cache_document(&self, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
         self.cache(key, value, ttl)
     }
     async fn cached_key_mapping(&self, claim: MappedClaim<'_>) -> Result<Option<Value>, Error> {
-        self.cached(&mapping_key(claim))
+        self.get_cached(&mapping_key(claim))
     }
     async fn cache_key_mapping(
         &self,
@@ -329,7 +360,7 @@ impl AuthHost for ScriptedHost {
             .cloned()
             .unwrap_or(Ok(TeamRead::Absent))
     }
-    async fn team_by_alias(&self, alias: &str) -> Result<AliasRead<String>, Error> {
+    async fn find_team_by_alias(&self, alias: &str) -> Result<AliasRead<String>, Error> {
         self.record(format!("alias {alias}"));
         self.aliases
             .get(alias)
@@ -352,7 +383,7 @@ impl AuthHost for ScriptedHost {
         }
         Ok(team)
     }
-    async fn granting_team(&self, team_id: &str) -> Result<TeamRead<String>, Error> {
+    async fn find_granting_team(&self, team_id: &str) -> Result<TeamRead<String>, Error> {
         self.record(format!("granting_team {team_id}"));
         self.teams
             .get(team_id)
@@ -363,6 +394,7 @@ impl AuthHost for ScriptedHost {
         &self,
         user_id: &str,
         team_id: &str,
+        _: crate::AffiliationRead,
     ) -> Result<Option<String>, Error> {
         self.record(format!("membership {user_id} {team_id}"));
         if self.membership_fails {
@@ -372,7 +404,7 @@ impl AuthHost for ScriptedHost {
         }
     }
 
-    async fn user(&self, lookup: &UserLookup<'_>) -> Result<UserRead<String>, Error> {
+    async fn find_user(&self, lookup: &UserLookup<'_>) -> Result<UserRead<String>, Error> {
         self.record(format!(
             "user {} {}",
             lookup.user_id,
@@ -429,30 +461,21 @@ impl AuthHost for ScriptedHost {
         self.record(format!("add_member {user_id} {team_id}"));
         Ok(())
     }
-    async fn org(&self, org_id: &str) -> Result<Option<Org<String>>, Error> {
+    async fn find_org(
+        &self,
+        org_id: &str,
+        _: crate::host::AffiliationRead,
+    ) -> Result<Option<Org<String>>, Error> {
         self.record(format!("org {org_id}"));
         Ok(self.orgs.get(org_id).cloned())
     }
-    async fn org_by_alias(&self, alias: &str) -> Result<Option<Org<String>>, Error> {
+    async fn find_org_by_alias(&self, alias: &str) -> Result<Option<Org<String>>, Error> {
         self.record(format!("org_alias {alias}"));
         Ok(self.orgs.get(alias).cloned())
     }
-    async fn jwt_end_user(&self, end_user_id: &str) -> Result<String, Error> {
+    async fn find_jwt_end_user(&self, end_user_id: &str) -> Result<String, Error> {
         self.record(format!("end_user {end_user_id}"));
         Ok(format!("end-user {end_user_id}"))
-    }
-    async fn finish_jwt(&self, finished: FinishedJwt<'_, Labels>) -> Result<String, Error> {
-        let token = match finished {
-            FinishedJwt::Identity(_) => "finish identity".to_owned(),
-            FinishedJwt::AutoRegisteredKey(jwt, key) => {
-                *self.finished_mapping.lock().unwrap() = Some(jwt.clone());
-                format!("finish auto_registered {key}")
-            }
-        };
-        self.record(token.clone());
-        self.jwt_user_over_budget
-            .clone()
-            .map_or(Ok(token), |denial| Err(denial.into()))
     }
 
     async fn key_mapping_hash(
@@ -493,7 +516,10 @@ impl AuthHost for ScriptedHost {
         }))
     }
 
-    async fn managed_agent(&self, _: &Value) -> Result<Option<ManagedAgent<String>>, Error> {
+    async fn resolve_managed_agent(
+        &self,
+        _: &Value,
+    ) -> Result<Option<ManagedAgent<String>>, Error> {
         self.record("managed_agent");
         Ok(self.managed.clone())
     }
@@ -504,11 +530,11 @@ impl AuthHost for ScriptedHost {
         self.record(format!("record_agent {agent}"));
         Ok(self.agent_failure.clone())
     }
-    async fn registered_agent(&self, claim: &str) -> Result<Option<RegisteredAgent>, Error> {
+    async fn find_registered_agent(&self, claim: &str) -> Result<Option<RegisteredAgent>, Error> {
         self.record(format!("agent {claim}"));
         Ok(self.agents.get(claim).cloned())
     }
-    async fn delegated_agent_team(
+    async fn find_delegated_agent_team(
         &self,
         delegated: &DelegatedTeam<'_>,
     ) -> Result<Option<String>, Error> {
@@ -527,8 +553,12 @@ impl AuthHost for ScriptedHost {
         (!self.no_operator_hooks).then_some(self)
     }
 
-    async fn team_model_access(&self, team: &String, model: &str) -> Result<ModelAccess, Error> {
-        self.record(format!("model {team} {model}"));
+    async fn check_team_model_access(
+        &self,
+        team: &String,
+        model: &str,
+    ) -> Result<ModelAccess, Error> {
+        self.step("team_model_access", format!("model {team} {model}"))?;
         Ok(if self.model_access.contains(team.as_str()) {
             ModelAccess::Allowed
         } else {

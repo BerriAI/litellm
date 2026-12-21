@@ -1,5 +1,5 @@
-# `allowed_routes` written with no value is no list, so it lists no route, and the native app
-# refuses the native route with the proxy's 403, as it does for any other value that is not a list
+# `allowed_routes` written with no value is no list, so it lists no route, and the Rust app
+# refuses the Rust route with the proxy's 403, as it does for any other value that is not a list
 # of strings.
 config:
   model_list:
@@ -12,7 +12,7 @@ config:
     allowed_routes:
 
 requests:
-  - name: the native route
+  - name: the Rust route
     headers: {authorization: Bearer gateway-key}
     body: {model: claude, max_tokens: 16, messages: []}
     expect: rust

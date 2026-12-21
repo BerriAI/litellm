@@ -155,7 +155,8 @@ const SearchTools: React.FC<SearchToolsProps> = ({ accessToken, userRole, userID
       if (!accessToken || !selectedToolId) return;
 
       try {
-        await updateSearchTool(accessToken, selectedToolId, buildSearchToolPayload(values));
+        const storedParams = searchTools?.find((tool) => tool.search_tool_id === selectedToolId)?.litellm_params;
+        await updateSearchTool(accessToken, selectedToolId, buildSearchToolPayload(values, storedParams));
         toast.success(t("searchTools.page.toasts.updated"));
         setEditModalVisible(false);
         form.reset(EMPTY_EDIT_VALUES);

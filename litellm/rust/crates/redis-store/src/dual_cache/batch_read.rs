@@ -97,7 +97,7 @@ impl<V: Clone + FromValue + std::marker::Send + Sync + 'static> DualCache<V, Bat
     /// The second half of `batch_get` once the read's batch answers, without flushing it. Memory
     /// is read again here, so a value written to memory since the declaration wins over what Redis
     /// answered. The keys Redis lacks are noted as the request's misses. An undecodable value
-    /// serves memory for the whole read, where `main`'s `RedisCache` returns the raw bytes and
+    /// serves memory for the whole read, where Python's `RedisCache` returns the raw bytes and
     /// `DualCache` backfills memory with them.
     pub(crate) async fn settle_batch_get(
         &self,
@@ -113,7 +113,7 @@ impl<V: Clone + FromValue + std::marker::Send + Sync + 'static> DualCache<V, Bat
         else {
             return self.read_memory(&keys);
         };
-        let fetched = replies.settled().await;
+        let fetched = replies.await_reply().await;
         let local = self.read_memory(&keys)?;
         let fetched = match fetched {
             Ok(fetched) => fetched,

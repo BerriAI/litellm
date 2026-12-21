@@ -1,4 +1,6 @@
-use crate::anthropic::messages::transformation::retry_anthropic_messages_after_http_error;
+use crate::anthropic::messages::transformation::{
+    ANTHROPIC_MESSAGES_CONFIG, retry_anthropic_messages_after_http_error,
+};
 use litellm_auth::CredentialPlacement;
 use litellm_host::interceptors::RetriedRequest;
 use litellm_secret_value::SecretValue;
@@ -99,6 +101,14 @@ impl MessagesAuth for MinimaxMessagesConfig {
 }
 
 impl MessagesDialect for MinimaxMessagesConfig {
+    fn without_dropped_thinking(
+        &self,
+        request: MessagesRequest,
+        context: &MessagesTransformContext,
+    ) -> MessagesRequest {
+        ANTHROPIC_MESSAGES_CONFIG.without_dropped_thinking(request, context)
+    }
+
     fn shape_request(
         &self,
         request: MessagesRequest,

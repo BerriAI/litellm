@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 
 use super::common_utils::{
     TextractDocument, TextractEnvironment, TextractOperation, TextractResponse, document_bytes,
-    endpoint, environment, error_class, health_check_document, inline_document, lines_by_page,
-    ocr_response,
+    endpoint, error_class, health_check_document, inline_document, lines_by_page, ocr_response,
+    resolve_environment,
 };
 use crate::base_llm::ocr::{
     error::Error,
@@ -50,7 +50,7 @@ impl BaseOcrConfig for TextractDetectTextConfig {
         request: &PreparedOcrRequest,
         client: &OcrClient,
     ) -> Result<TextractEnvironment, Error> {
-        environment(
+        resolve_environment(
             &client.auth().aws,
             request,
             TextractOperation::DetectDocumentText,

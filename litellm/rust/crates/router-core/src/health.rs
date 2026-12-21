@@ -217,7 +217,7 @@ pub(crate) fn routing_group_has_alternatives(
             .iter()
             .map(|member| {
                 registry
-                    .named(member)
+                    .core_deployments_named(member)
                     .map_or(0, |members| deployment.peers_in(&members, batch_call))
             })
             .sum::<usize>()
@@ -414,7 +414,7 @@ impl<'a, C: RouterCache> Health<'a, C> {
         &self,
         ids: &[String],
     ) -> Result<Vec<(String, CooldownValue)>, Error> {
-        let values = self.cache.cooldowns(ids).await?;
+        let values = self.cache.get_cooldowns(ids).await?;
         let now = self.now();
         Ok(ids
             .iter()
@@ -471,7 +471,7 @@ impl<'a, C: RouterCache> Health<'a, C> {
 
     /// The successes and fails this worker saw this minute.
     pub async fn outcomes_this_minute(&self, id: &str) -> Result<Outcomes, Error> {
-        Ok(self.cache.outcomes(id).await?)
+        Ok(self.cache.get_outcomes(id).await?)
     }
 
     /// `increment_deployment_successes_for_current_minute`.
@@ -636,10 +636,10 @@ impl<'a, C: RouterCache> Health<'a, C> {
     }
 
     /// This minute's (tpm, rpm) for a deployment.
-    pub async fn usage(&self, deployment: &Deployment) -> Result<(u64, u64), Error> {
+    pub async fn read_minute_usage(&self, deployment: &Deployment) -> Result<(u64, u64), Error> {
         let counts = self
             .cache
-            .usage(&self.usage_window(deployment, None))
+            .get_usage(&self.usage_window(deployment, None))
             .await?;
         let count = |value: Option<f64>| value.map_or(0, |count| count as u64);
         Ok((count(counts.tokens), count(counts.requests)))
@@ -1330,7 +1330,7 @@ mod tests {
             minute: current_minute(clock.now()),
         };
         assert_eq!(
-            cache.counted(&window),
+            cache.usage_counts(&window),
             UsageCounts {
                 tokens: Some(15.0),
                 requests: Some(1.0),

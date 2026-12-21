@@ -7,9 +7,6 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Final, Protocol
 
-import yaml
-from jinja2 import DictLoader, select_autoescape
-from jinja2.sandbox import ImmutableSandboxedEnvironment
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_attributes
@@ -102,6 +99,9 @@ class PromptManager:
         # Sandboxed env: templates can come from user input via /prompts/test,
         # so we must block access to unsafe Python attributes and mutation of
         # caller-supplied mutables.
+        from jinja2 import DictLoader, select_autoescape
+        from jinja2.sandbox import ImmutableSandboxedEnvironment
+
         self.jinja_env = ImmutableSandboxedEnvironment(
             loader=DictLoader({}),
             autoescape=select_autoescape(["html", "xml"]),
@@ -206,6 +206,8 @@ class PromptManager:
         match: Final = re.match(frontmatter_pattern, content, re.DOTALL)
 
         if match:
+            import yaml
+
             frontmatter_yaml: Final = match.group(1)
             template_content = match.group(2)
 

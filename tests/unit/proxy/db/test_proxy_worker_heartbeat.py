@@ -9,13 +9,13 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from litellm.proxy._types import ScheduledJobStaggerSettings
 from litellm.proxy.common_utils.scheduled_job_stagger import apply_scheduled_job_stagger
-
 from litellm.proxy.db.proxy_worker_heartbeat import (
     BEAT_SQL,
     COUNT_SQL,
     DEREGISTER_SQL,
     PROXY_WORKER_LIVENESS_WINDOW_SECONDS,
     PRUNE_SQL,
+    SHIPPED_NEWEST_MIGRATION,
     STALE_ROW_RETENTION_SECONDS,
     ProxyWorkerHeartbeat,
     count_live_proxy_workers,
@@ -89,6 +89,8 @@ async def test_heartbeat_uses_configured_liveness_and_retention(
         "configured-worker",
         heartbeat.hostname,
         3 * expected_interval,
+        SHIPPED_NEWEST_MIGRATION,
+        PROXY_WORKER_LIVENESS_WINDOW_SECONDS,
     )
     assert prisma.db.execute_raw.call_args_list[1].args == (
         PRUNE_SQL,
@@ -126,7 +128,29 @@ async def test_start_registers_only_enabled_heartbeats(monkeypatch: pytest.Monke
         "scheduled-worker",
         heartbeat.hostname,
         3 * interval_seconds,
+        SHIPPED_NEWEST_MIGRATION,
+        PROXY_WORKER_LIVENESS_WINDOW_SECONDS,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("interval_seconds", "expected_calls"), ((0, 0), (15, 2)))
+async def test_start_runs_after_beat_only_when_heartbeat_is_enabled(
+    monkeypatch: pytest.MonkeyPatch, interval_seconds: int, expected_calls: int
+) -> None:
+    monkeypatch.setenv("PROXY_WORKER_HEARTBEAT_INTERVAL_SECONDS", str(interval_seconds))
+    prisma: Final = _prisma()
+    after_beat: Final = AsyncMock()
+    scheduler: Final = AsyncIOScheduler()
+
+    await ProxyWorkerHeartbeat(prisma_client=prisma, worker_id="callback-worker").start(
+        scheduler, after_beat=after_beat
+    )
+    job: Final = scheduler.get_job("proxy_worker_heartbeat_job")
+    if job is not None:
+        await job.func()
+
+    assert after_beat.await_count == expected_calls
 
 
 @pytest.mark.asyncio
@@ -135,7 +159,14 @@ async def test_beat_upserts_own_row_then_prunes_stale_rows():
     heartbeat = ProxyWorkerHeartbeat(prisma_client=prisma, worker_id="worker-1")
     await heartbeat.beat()
     calls = prisma.db.execute_raw.call_args_list
-    assert calls[0].args == (BEAT_SQL, "worker-1", heartbeat.hostname, PROXY_WORKER_LIVENESS_WINDOW_SECONDS)
+    assert calls[0].args == (
+        BEAT_SQL,
+        "worker-1",
+        heartbeat.hostname,
+        PROXY_WORKER_LIVENESS_WINDOW_SECONDS,
+        SHIPPED_NEWEST_MIGRATION,
+        PROXY_WORKER_LIVENESS_WINDOW_SECONDS,
+    )
     assert calls[1].args == (PRUNE_SQL, STALE_ROW_RETENTION_SECONDS, PROXY_WORKER_LIVENESS_WINDOW_SECONDS)
 
 

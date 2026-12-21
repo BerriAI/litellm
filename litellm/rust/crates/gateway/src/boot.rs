@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use crate::host::NativeBootHost;
+use crate::host::RustBootHost;
 use litellm_config::{Config, Environment, LiteLlmSettings, Spelled};
 use litellm_inference_messages::MessagesSettings;
 use litellm_python_compat::number::float;
@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 
 use crate::Error;
 
-fn written(value: &impl serde::Serialize) -> Map<String, Value> {
+fn to_json_object(value: &impl serde::Serialize) -> Map<String, Value> {
     match serde_json::to_value(value) {
         Ok(Value::Object(fields)) => fields,
         _ => Map::new(),
@@ -24,8 +24,8 @@ fn entries(config: &Config) -> Vec<Map<String, Value>> {
         .model_list
         .iter()
         .map(|model| {
-            let params = written(&model.written_params);
-            written(&*model.additional_fields)
+            let params = to_json_object(&model.written_params);
+            to_json_object(&*model.additional_fields)
                 .into_iter()
                 .chain([
                     (
@@ -35,7 +35,7 @@ fn entries(config: &Config) -> Vec<Map<String, Value>> {
                     ("litellm_params".to_owned(), Value::Object(params)),
                     (
                         "model_info".to_owned(),
-                        Value::Object(written(&*model.model_info)),
+                        Value::Object(to_json_object(&*model.model_info)),
                     ),
                 ])
                 .collect()
@@ -43,7 +43,7 @@ fn entries(config: &Config) -> Vec<Map<String, Value>> {
         .collect()
 }
 
-/// `litellm_settings.request_timeout` as Python's `float()` reads it, when the native call keeps
+/// `litellm_settings.request_timeout` as Python's `float()` reads it, when the Rust call keeps
 /// it as a timeout: zero and a value no `Duration` holds are none.
 pub(crate) fn request_timeout(settings: &LiteLlmSettings) -> Option<f64> {
     let seconds = match settings.request_timeout.as_ref()? {
@@ -68,8 +68,11 @@ pub(crate) fn configured(
     settings: &LiteLlmSettings,
     environment: &Environment,
 ) -> MessagesSettings {
+    let stream_cost = settings.include_cost_in_streaming_usage == Some(true);
     MessagesSettings {
         global_drop_params: settings.drop_params == Some(true),
+        whole_sse_frames: stream_cost,
+        inject_stream_cost: stream_cost,
         reasoning_auto_summary: settings.reasoning_auto_summary,
         request_timeout: request_timeout(settings),
         detached_drain_timeout: Some(
@@ -95,7 +98,7 @@ pub(crate) async fn router(config: &Config) -> Result<Router, Error> {
     let router = Router::new(settings, dynamic)?;
     router
         .build(
-            &NativeBootHost,
+            &RustBootHost,
             BuildPath::Create,
             entries(config),
             true,
@@ -108,7 +111,7 @@ pub(crate) async fn router(config: &Config) -> Result<Router, Error> {
 /// The router `config` describes with no host behind its build, for a test that asks it only what
 /// its settings and model groups say.
 #[cfg(test)]
-pub(crate) fn unhosted(config: &Config) -> Router {
+pub(crate) fn router_without_host(config: &Config) -> Router {
     let (settings, dynamic) = RouterConfig::from_settings(&config.router_settings).unwrap();
     let model_list = entries(config)
         .into_iter()
@@ -143,15 +146,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unset("model_list: []\n", (false, false, None))]
+    #[case::unset("model_list: []\n", (false, false, false, false, None))]
     #[case::set(
-        "litellm_settings:\n  drop_params: true\n  reasoning_auto_summary: true\n  request_timeout: 30\n",
-        (true, true, Some(30.0))
+        "litellm_settings:\n  drop_params: true\n  reasoning_auto_summary: true\n  request_timeout: 30\n  include_cost_in_streaming_usage: true\n",
+        (true, true, true, true, Some(30.0))
     )]
-    #[case::drop_params_as_text("litellm_settings:\n  drop_params: \"true\"\n", (true, false, None))]
+    #[case::drop_params_as_text("litellm_settings:\n  drop_params: \"true\"\n", (true, false, false, false, None))]
     fn litellm_settings_reach_every_messages_call(
         #[case] yaml: &str,
-        #[case] expected: (bool, bool, Option<f64>),
+        #[case] expected: (bool, bool, bool, bool, Option<f64>),
     ) {
         let config = Config::from_yaml(yaml).unwrap();
 
@@ -161,6 +164,8 @@ mod tests {
             (
                 settings.global_drop_params,
                 settings.reasoning_auto_summary,
+                settings.inject_stream_cost,
+                settings.whole_sse_frames,
                 settings.request_timeout,
             ),
             expected

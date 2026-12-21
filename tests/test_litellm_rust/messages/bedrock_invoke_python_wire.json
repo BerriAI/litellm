@@ -719,6 +719,7 @@
  "warnings/native-output": [],
  "warnings/native-output-rejected": [
   "Bedrock rejected native structured output for model=us.anthropic.claude-sonnet-4-5-20250929-v1:0, so litellm sent the request again without it. Set `supports_bedrock_native_structured_output: false` in this deployment's model_info to skip the rejected call.",
+  "Anthropic /v1/messages: retrying after a recoverable HTTP error",
   "Bedrock Invoke: model=us.anthropic.claude-sonnet-4-5-20250929-v1:0 does not take native structured output for this schema per model_prices_and_context_window.json, so the JSON schema was inlined into the last user message and is NOT enforced by the model."
  ],
  "warnings/service-tier": [

@@ -1,4 +1,4 @@
-# Outside anthropic the native route serves only the Claude models a provider serves through the
+# Outside anthropic the Rust route serves only the Claude models a provider serves through the
 # Messages API, as Python's own routing does. Python translates every other model of the same
 # provider, so a group or fallback that can reach one goes to Python.
 config:

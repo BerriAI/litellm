@@ -1,4 +1,4 @@
-"""A stand-in for ``NativeAuthCache`` with the native store's semantics: memory in front of a Redis dict, every
+"""A stand-in for ``AuthCache`` with the native store's semantics: memory in front of a Redis dict, every
 direct round trip logged in ``commands`` and every pre-call declaration logged on the request's ``events``."""
 
 from __future__ import annotations
@@ -8,10 +8,11 @@ from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Final, TypeVar
+from weakref import WeakValueDictionary
 
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.common_utils.user_api_key_cache import CacheLease, UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthCacheSettings, AuthCacheStore, AuthObject, WriteBack
-from litellm.rust_bridge._native import LocalSizes, NativeRedisClient
+from litellm.rust_bridge._rust import LocalSizes, RedisClient
 
 T = TypeVar("T")
 
@@ -43,7 +44,7 @@ class DeclaredOp:
 
 
 def _on_request(send: object) -> bool:
-    """A fake request stands in for a request's ``NativeSend``; anything else is ``NativeSend.Now()``."""
+    """A fake request stands in for a request's ``RustSend``; anything else is ``RustSend.Now()``."""
     return getattr(send, "events", None) is not None
 
 
@@ -57,6 +58,7 @@ class FakeAuthCache:
     redis: dict[str, object] = field(default_factory=dict)
     generations: dict[str, str] = field(default_factory=dict)
     memory: dict[str, tuple[object, float | None]] = field(default_factory=dict)
+    local_reads: WeakValueDictionary[str, CacheLease] = field(default_factory=WeakValueDictionary)
     commands: list[tuple[object, ...]] = field(default_factory=list)
     settings: list[AuthCacheSettings] = field(default_factory=list)
     requests: list[tuple[str, object]] = field(default_factory=list)
@@ -76,7 +78,7 @@ class FakeAuthCache:
         if events is not None:
             events.append(event)
 
-    def attach(self, _client: NativeRedisClient) -> bool:
+    def attach(self, _client: RedisClient) -> bool:
         attached: Final = not self.attached
         self.attached = True
         return attached
@@ -171,16 +173,36 @@ class FakeAuthCache:
         for key in keys:
             self.redis.pop(key, None)
 
-    def get_many(self, keys: Sequence[AuthObject], send: object) -> DeclaredOp:
+    def get_many(
+        self, keys: Sequence[AuthObject], send: object, *, bool_ttl_seconds: float | None = None
+    ) -> DeclaredOp:
         on_request: Final = _on_request(send)
         wire: Final = tuple(key.key for key in keys)
         self._declare(send, f"declare auth_cache {','.join(wire)}")
 
-        def answer() -> list[object]:
+        slots: Final = (
+            {key: self.local_reads.setdefault(key.key, CacheLease(key, None)) for key in keys}
+            if bool_ttl_seconds is not None
+            else {}
+        )
+
+        def promote(key: AuthObject) -> object:
+            hit: Final = self.redis.get(key.key)
+            current: Final = self.get_local(key)
+            if isinstance(current, bool):
+                return current
+            if isinstance(hit, bool) and self.local_reads.get(key.key) is slots[key]:
+                self.set_local(key, hit, bool_ttl_seconds)
+                return hit
+            return None
+
+        def answer() -> Sequence[object]:
             if on_request and self.fail is not None:
                 raise self.fail
             if not on_request:
                 self._round_trip("MGET", wire)
+            if bool_ttl_seconds is not None:
+                return [promote(key) for key in keys]
             return [self.redis.get(key) for key in wire]
 
         return DeclaredOp(send, answer)
@@ -234,7 +256,7 @@ class FakeAuthCache:
     def local_team_fields(self, key: AuthObject, fields: Sequence[str] | None, user_id: str | None) -> object:
         return self._team_fields(self.get_local(key), fields, user_id)
 
-    def add_local_team_spend(self, key: AuthObject, delta: float) -> bool:
+    def add_local_spend(self, key: AuthObject, delta: float) -> bool:
         row: Final = self.get_local(key)
         if not isinstance(row, dict):
             return False
@@ -247,9 +269,11 @@ class FakeAuthCache:
             self.expires_at[key.key] = self.clock() + ttl_seconds
 
     def delete_local(self, key: str) -> None:
+        self.local_reads.pop(key, None)
         self.memory.pop(key, None)
 
     def flush_local(self) -> None:
+        self.local_reads.clear()
         self.memory.clear()
 
     def len_local(self) -> LocalSizes:

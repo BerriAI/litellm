@@ -6,7 +6,7 @@ use litellm_repositories::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::db::{NativeDatabase, map_error};
+use crate::db::{RustDatabase, map_error};
 
 /// A member's own budget as Python passes it: `(allowed_models, budget_duration, budget_reset_at, created_by,
 /// updated_by)`, with the reset time in epoch seconds.
@@ -19,7 +19,7 @@ pub(crate) struct RustTeamMembershipRepository(Arc<TeamMembershipRepository>);
 #[pymethods]
 impl RustTeamMembershipRepository {
     #[new]
-    fn new(database: &NativeDatabase) -> PyResult<Self> {
+    fn new(database: &RustDatabase) -> PyResult<Self> {
         Ok(Self(Arc::new(TeamMembershipRepository::new(
             database.repository_database()?,
         ))))
