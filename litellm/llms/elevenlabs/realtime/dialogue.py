@@ -483,6 +483,9 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
     def session_refusal(self) -> Exception | None:
         return self._refusal
 
+    def accepts_transcription_intent(self) -> bool:
+        return False
+
     def _response_item(
         self, status: Literal["completed", "incomplete", "in_progress"]
     ) -> OpenAIRealtimeStreamResponseOutputItem:

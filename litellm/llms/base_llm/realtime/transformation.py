@@ -150,6 +150,9 @@ class BaseRealtimeConfig(ABC):
     def has_assistant_turn(self) -> bool:
         return True
 
+    def accepts_transcription_intent(self) -> bool:
+        return True
+
     def ends_sessions_with_normal_close(self) -> bool:
         return False
 
