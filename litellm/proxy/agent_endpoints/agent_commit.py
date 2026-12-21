@@ -18,6 +18,7 @@ from litellm.proxy.agent_endpoints.agent_snapshot import (
     HistoryKeyUnavailable,
     UnreadableRevision,
     canonical_json_bytes,
+    configured_history_key,
     same_configuration,
 )
 from litellm.proxy.agent_endpoints.change_refusal import Refused, stale
@@ -25,7 +26,6 @@ from litellm.proxy.agent_endpoints.change_request_flag import change_requests_en
 from litellm.proxy.agent_endpoints.identity_store import evict_cached_bindings
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
-from litellm.proxy.common_utils.encrypt_decrypt_utils import get_salt_key
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.management_helpers.access_group_member_sync import drop_agent_from_access_groups
 from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
@@ -252,7 +252,7 @@ async def _claim_version(tx: PrismaTransaction, agent_id: str, version: int | No
 
 def _skips_history() -> bool:
     """History is encrypted. A proxy without a key saves agents as it always has, unless change requests are on."""
-    return not get_salt_key() and not change_requests_enabled()
+    return configured_history_key() is None and not change_requests_enabled()
 
 
 async def _record_previous(tx: PrismaTransaction, agent_id: str, version: int) -> None:
@@ -266,7 +266,8 @@ async def _record_previous(tx: PrismaTransaction, agent_id: str, version: int) -
     await agent_history.record(
         tx,
         agent_id=agent_id,
-        kind="admin_edit" if version else "baseline",
+        kind="baseline" if version <= 1 else "admin_edit",
+        saved_at=row.updated_at,
         version=version,
         actor=actor if actor.strip() else agent_history.BASELINE_ACTOR,
         snapshot=_snapshot_of(row.model_dump()),

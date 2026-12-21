@@ -19,9 +19,9 @@ from litellm.proxy.agent_endpoints.agent_snapshot import (
     HistoryKeyUnavailable,
     UnreadableRevision,
     canonical_json_bytes,
+    configured_history_key,
 )
 from litellm.proxy.agent_endpoints.change_refusal import Refused, storable
-from litellm.proxy.common_utils.encrypt_decrypt_utils import get_salt_key
 
 if TYPE_CHECKING:
     from litellm.proxy.agent_endpoints.agent_commit import LiveAgent
@@ -168,7 +168,7 @@ async def read(tx: PrismaTransaction, actor: Actor, revision_id: str) -> AgentCh
 
 def _signature(actor: Actor, filters: Filters, data: bytes) -> bytes:
     """A cursor only continues the list it came from, for the person it was given to."""
-    key: Final = get_salt_key()
+    key: Final = configured_history_key()
     if not key:
         raise HistoryKeyUnavailable("Encryption key is unavailable.")
     scope: Final = json.dumps(("acr-page-v1", actor.user_id, actor.admin, filters.status, filters.resource_id))

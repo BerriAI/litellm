@@ -78,19 +78,24 @@ _COLUMNS: Final = ", ".join(column.name for column in fields(Revision))
 _OF_AGENT: Final = "resource_type = 'agent' AND resource_id = $1"
 _PROPOSE: Final = (
     f"INSERT INTO {_TABLE} (id, resource_type, resource_id, kind, made_from, team_id, team_created_at, status, "
-    "created_by, config) VALUES ($1, 'agent', $2, $3, $4, $5, $6::timestamptz, 'proposed', $7, $8) "
+    "created_by, config) VALUES ($1, 'agent', $2, $3, $4, $5, $6::text::timestamptz, 'proposed', $7, $8) "
     f"RETURNING {_COLUMNS}"
 )
 _RECORD: Final = (
     f"INSERT INTO {_TABLE} (id, resource_type, resource_id, kind, made_from, version, restored_from, status, "
     "created_by, created_at, decided_by, decided_at, config) "
-    "VALUES ($1, 'agent', $2, $3, $4, $5, $6, 'deployed', $7, NOW(), $8, GREATEST(NOW(), clock_timestamp()), $9) "
+    "VALUES ($1, 'agent', $2, $3, $4, $5, $6, 'deployed', $7, COALESCE($10::text::timestamptz, NOW()), "
+    "$8, GREATEST(NOW(), clock_timestamp(), $10::text::timestamptz), $9) "
     f"RETURNING {_COLUMNS}"
 )
 _DECIDE: Final = (
     f"UPDATE {_TABLE} SET status = $2, version = $3, decided_by = $4, "
     "decided_at = GREATEST(clock_timestamp(), created_at), note = $5 "
     f"WHERE id = $1 AND status = 'proposed' RETURNING {_COLUMNS}"
+)
+_CURRENT_AUTHOR: Final = (
+    " AND created_at >= COALESCE((SELECT u.created_at AT TIME ZONE 'UTC' FROM \"LiteLLM_UserTable\" u "
+    "WHERE u.user_id = $2), '-infinity'::timestamptz)"
 )
 _QUEUE_ORDER: Final = "ORDER BY created_at DESC, id DESC LIMIT $1"
 
@@ -152,6 +157,7 @@ async def record(
     actor: str,
     snapshot: AgentSnapshot | None,
     restored_from: int | None = None,
+    saved_at: datetime | None = None,
 ) -> Revision:
     """Append the version an administrator just saved, or the version an agent already had before its first save."""
     created: Final = kind in ("baseline", "admin_create")
@@ -167,6 +173,7 @@ async def record(
             actor,
             BASELINE_ACTOR if kind == "baseline" else actor,
             None if snapshot is None else seal(snapshot),
+            saved_at.isoformat() if saved_at else None,
         )
     )
 
@@ -186,7 +193,11 @@ async def close(
 
 
 def _lookup(author: str | None) -> str:
-    owned: Final = "" if author is None else " AND kind IN ('proposal_create', 'proposal_edit') AND created_by = $2"
+    owned: Final = (
+        ""
+        if author is None
+        else " AND kind IN ('proposal_create', 'proposal_edit') AND created_by = $2" + _CURRENT_AUTHOR
+    )
     return f"SELECT {_COLUMNS} FROM {_TABLE} WHERE id = $1{owned}"
 
 
@@ -243,9 +254,10 @@ async def proposals(
     """Proposals matching every given filter, newest first."""
     scope: Final = (("created_by", author), ("status", status), ("resource_id", agent_id))
     filters: Final = tuple((name, value) for name, value in scope if value is not None)
-    where: Final = "".join(f" AND {name} = ${index}" for index, (name, _) in enumerate(filters, start=2))
+    clauses: Final = "".join(f" AND {name} = ${index}" for index, (name, _) in enumerate(filters, start=2))
+    where: Final = clauses if author is None else clauses + _CURRENT_AUTHOR
     start: Final = len(filters) + 2
-    seek: Final = f" AND (created_at, id) < (${start}::timestamptz, ${start + 1})" if after else ""
+    seek: Final = f" AND (created_at, id) < (${start}::text::timestamptz, ${start + 1})" if after else ""
     position: Final = (after.created_at.isoformat(), after.id) if after else ()
     # Each kind walks an index in order. One agent with another filter also passes over that agent's other proposals.
     arms: Final = " UNION ALL ".join(

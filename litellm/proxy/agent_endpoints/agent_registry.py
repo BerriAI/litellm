@@ -883,6 +883,7 @@ class AgentRegistry:
             agent: The new agent values to patch
             prisma_client: The Prisma client to use
             updated_by: The user ID of the user who is patching the agent
+            validate: Optional check on the current stored agent before applying the patch.
 
         Returns:
             The patched agent

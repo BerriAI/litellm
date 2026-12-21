@@ -37,7 +37,8 @@ from litellm.proxy.a2a.agent_card import (
     normalize_protocol_version,
     point_agent_card_at_proxy,
 )
-from litellm.proxy.agent_endpoints.agent_commit import is_outage, with_decoded_json
+from litellm.proxy.agent_endpoints import team_grant
+from litellm.proxy.agent_endpoints.agent_commit import is_outage, transaction, with_decoded_json
 from litellm.proxy.agent_endpoints.agent_registry import (
     AgentIdWhere,
     AgentRegistry,
@@ -55,9 +56,11 @@ from litellm.proxy.agent_endpoints.agent_search import (
 )
 from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
     AgentRequestHandler,
+    RestrictedAgentAccess,
     UnrestrictedAgentAccess,
     accessible_agents,
 )
+from litellm.proxy.agent_endpoints.change_refusal import Refused
 from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
 from litellm.proxy.agent_endpoints.identity import reject_legacy_identity
 from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore
@@ -209,16 +212,28 @@ async def _management_agents(client: PrismaClient, agent_ids: tuple[str, ...]) -
 
 
 async def _current_agents(
-    visible: Sequence[AgentResponse], prisma_client: PrismaClient | None
+    visible: Sequence[AgentResponse], prisma_client: PrismaClient | None, auth: UserAPIKeyAuth
 ) -> tuple[AgentResponse, ...]:
     """``visible`` as the database has it now, without agents deleted since this worker last looked."""
     if prisma_client is None or not visible:
         return tuple(map(_with_public_flag, visible))
     stored: Final = await _management_agents(prisma_client, _agent_ids_with_aliases(visible))
-    agents: Final = tuple(
+    current: Final = tuple(
         _with_public_flag(stored.get(cached.agent_id) or cached)
         for cached in visible
         if cached.agent_id in stored or cached.agent_name not in AGENT_REGISTRY.db_agent_names
+    )
+    # Only agents already managed in the registry went through the managed authorization path.
+    checked: Final = frozenset(a.agent_id for a in visible if a.identity_managed)
+    agents: Final = (
+        current
+        if auth.user_role == LitellmUserRoles.PROXY_ADMIN
+        else tuple(
+            a
+            for a in current
+            if not a.identity_managed
+            or (a.agent_id in checked and a.enabled and a.identity is not None and a.identity.active)
+        )
     )
     for agent in agents:
         matched_spends = tuple(
@@ -499,6 +514,27 @@ async def resolve_agent_daily_activity_scope(
     return _AgentDailyActivityScope(resolved_agent_ids, agent_metadata)
 
 
+async def _proposal_candidates(
+    agents: Sequence[AgentResponse], auth: UserAPIKeyAuth, client: PrismaClient | None, team_id: str
+) -> tuple[AgentResponse, ...]:
+    if client is None or not change_requests_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    author: Final = auth.user_id
+    valid_team: Final = team_id.strip() and "\x00" not in team_id
+    if not author or not valid_team or await team_grant.check_key(auth, team_id, None):
+        raise HTTPException(status_code=403, detail=team_grant.MEMBERSHIP_REQUIRED.detail)
+    key: Final = await AgentRequestHandler.get_allowed_agents_for_key(auth, strict=True)
+    candidates: Final = tuple(
+        agent.agent_id
+        for agent in agents
+        if agent.version is not None and (not isinstance(key, RestrictedAgentAccess) or agent.agent_id in key.agent_ids)
+    )
+    allowed: Final = await transaction(client, lambda tx: team_grant.editable_ids(tx, team_id, author, candidates))
+    if isinstance(allowed, Refused):
+        raise HTTPException(status_code=allowed.status, detail=allowed.detail)
+    return tuple(agent for agent in agents if agent.agent_id in allowed)
+
+
 @router.get(
     "/v1/agents",
     tags=["[beta] A2A Agents"],
@@ -522,6 +558,7 @@ async def get_agents(
         int,
         Query(ge=1, le=100, description="With query: the maximum number of ranked agents to return."),
     ] = DEFAULT_AGENT_SEARCH_TOP_K,
+    proposal_team_id: str | None = None,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),  # Used for auth
 ):
     """
@@ -559,8 +596,11 @@ async def get_agents(
             if is_ui_session_credential(user_api_key_dict) and change_requests_enabled()
             else user_api_key_dict
         )
-        returned_agents: Sequence[AgentResponse] = await _current_agents(
-            await accessible_agents(listing_auth), prisma_client
+        visible: Final = await _current_agents(await accessible_agents(listing_auth), prisma_client, listing_auth)
+        returned_agents: Sequence[AgentResponse] = (
+            visible
+            if proposal_team_id is None
+            else await _proposal_candidates(visible, listing_auth, prisma_client, proposal_team_id)
         )
 
         if health_check:
