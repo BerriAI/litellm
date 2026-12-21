@@ -46,6 +46,7 @@ class _AnthropicMessage(LiteLLMBaseModel):
 
 class _ResponsesOutputItem(LiteLLMBaseModel):
     type: str
+    phase: str | None = None
     content: list[_TextBlock] = Field(default=[])
 
 
@@ -106,24 +107,34 @@ def _chat_texts(response: ModelResponse) -> ServedTexts | None:
     return _served_or_none(tuple(_payload_texts(choice.message) for choice in response.choices))
 
 
-def _anthropic_message_text(response: dict[str, object]) -> str | None:
+def _anthropic_message(response: dict[str, object]) -> _AnthropicMessage | None:
     try:
-        message: Final = _AnthropicMessage.model_validate(response)
+        return _AnthropicMessage.model_validate(response)
     except ValidationError:
         return None
-    return _joined_block_texts(message.content, text_type="text")
 
 
-def _responses_api_text(response: dict[str, object]) -> str | None:
+def _anthropic_message_text(response: dict[str, object]) -> str | None:
+    message: Final = _anthropic_message(response)
+    return _joined_block_texts(message.content, text_type="text") if message is not None else None
+
+
+def _responses_message_texts(response: dict[str, object], *, commentary: bool) -> tuple[str, ...] | None:
     try:
         parsed: Final = _ResponsesResponse.model_validate(response)
     except ValidationError:
         return None
-    texts: Final = tuple(
+    return tuple(
         text
         for item in parsed.output
-        if item.type == "message" and (text := _joined_block_texts(item.content, text_type="output_text")) is not None
+        if item.type == "message"
+        and (item.phase == "commentary") is commentary
+        and (text := _joined_block_texts(item.content, text_type="output_text")) is not None
     )
+
+
+def _responses_api_text(response: dict[str, object]) -> str | None:
+    texts: Final = _responses_message_texts(response, commentary=False)
     return "".join(texts) if texts else None
 
 
@@ -168,8 +179,17 @@ def served_output_commentary(response: object) -> ServedNotes | None:
     if isinstance(response, ModelResponse):
         return _chat_commentary(response)
     mapping: Final = _as_json_object(response)
-    chat_response: Final = _chat_dict_response(mapping) if mapping is not None else None
-    return _chat_commentary(chat_response) if chat_response is not None else None
+    if mapping is None:
+        return None
+    chat_response: Final = _chat_dict_response(mapping)
+    if chat_response is not None:
+        return _chat_commentary(chat_response)
+    if _anthropic_message(mapping) is not None:
+        return (None,)
+    notes: Final = _responses_message_texts(mapping, commentary=True)
+    if notes is None:
+        return None
+    return ("\n\n".join(notes) if notes else None,)
 
 
 def served_stream_output_texts(chunks: Sequence[object]) -> ServedTexts | None:
@@ -196,8 +216,14 @@ def _chat_chunk_texts(chunk: ModelResponseStream) -> tuple[tuple[int, ServedChoi
 
 
 def served_stream_output_commentary(chunks: Sequence[object]) -> ServedNotes | None:
-    notes: Final = (_chat_chunk_commentary(chunk) for chunk in chunks if isinstance(chunk, ModelResponseStream))
-    return _indexed_notes_by_choice(tuple(chain.from_iterable(notes)))
+    chat_chunks: Final = tuple(chunk for chunk in chunks if isinstance(chunk, ModelResponseStream))
+    if chat_chunks:
+        return _indexed_notes_by_choice(
+            tuple(chain.from_iterable(_chat_chunk_commentary(chunk) for chunk in chat_chunks))
+        )
+    from litellm.llms.anthropic.messages.stream_assembly import is_anthropic_sse_stream
+
+    return (None,) if is_anthropic_sse_stream(chunks) else None
 
 
 def _chat_chunk_commentary(chunk: ModelResponseStream) -> tuple[tuple[int, str | None], ...]:
@@ -342,10 +368,17 @@ def _choice_with_commentary(choice: object, commentary: str | None) -> object:
     fields: Final = _as_json_object(message.get("provider_specific_fields")) if message is not None else None
     if choice_obj is None or message is None or fields is None:
         return choice
-    if commentary is None or fields.get("commentary") == commentary:
+    if fields.get("commentary") == commentary:
         return choice
-    served_fields: Final = {key: value for key, value in fields.items() if key != "commentary_annotations"}
+    served_fields: Final = {
+        key: value for key, value in fields.items() if key not in ("commentary", "commentary_annotations")
+    }
     return {
         **choice_obj,
-        "message": {**message, "provider_specific_fields": {**served_fields, "commentary": commentary}},
+        "message": {
+            **message,
+            "provider_specific_fields": served_fields
+            if commentary is None
+            else {**served_fields, "commentary": commentary},
+        },
     }

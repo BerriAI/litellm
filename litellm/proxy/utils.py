@@ -6736,9 +6736,8 @@ class ProxyLogging:
         if not isinstance(logging_obj, Logging):
             return
         texts: Final = await offload_token_count(served_stream_output_texts)(served_chunks)
-        record_served_output_texts(
-            logging_obj.model_call_details, texts, served_stream_output_commentary(served_chunks)
-        )
+        commentary: Final = await offload_token_count(served_stream_output_commentary)(served_chunks)
+        record_served_output_texts(logging_obj.model_call_details, texts, commentary)
 
     @staticmethod
     async def _log_served_stream(
