@@ -1,3 +1,4 @@
+from collections import Counter
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Annotated, Final, Protocol, TypeAlias
@@ -178,17 +179,31 @@ def _merged(
 
 def _respelled(headers: object, live: FrozenJsonValue, path: str) -> object:
     """``headers`` by the names the agent already uses, since HTTP ignores their case."""
+    stored: Final[frozenset[str]] = (
+        frozenset(name for name in live if isinstance(name, str)) if isinstance(live, (Mapping, tuple)) else frozenset()
+    )
+    counts: Final = Counter(name.lower() for name in stored)
+    known: Final = {name.lower(): name for name in stored}
+
+    def spelling(name: str) -> str:
+        if name in stored:
+            return name
+        if counts[name.lower()] > 1:
+            raise _Invalid(path)
+        return known.get(name.lower(), name)
+
+    if isinstance(headers, list):
+        return [spelling(name) for name in _NAMES.validate_python(headers)]
     given: Final = as_str_mapping(headers)
     if given is None:
         return headers
     if len({name.lower() for name in given}) < len(given):
         raise _Invalid(path)
-    known: Final = {name.lower(): name for name in live} if isinstance(live, Mapping) else {}
-    return {known.get(name.lower(), name): value for name, value in given.items()}
+    return {spelling(name): value for name, value in given.items()}
 
 
 def _with_known_headers(column: str, value: object, live: FrozenJsonValue) -> object:
-    if column == "static_headers":
+    if column in ("static_headers", "extra_headers"):
         return _respelled(value, live, column)
     params: Final = as_str_mapping(value) if column == "litellm_params" else None
     if params is None or "extra_headers" not in params:

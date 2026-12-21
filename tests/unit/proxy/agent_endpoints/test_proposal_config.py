@@ -177,6 +177,33 @@ def test_header_names_ignore_case_as_http_does() -> None:
     assert _why(twice) == ("invalid_field", "static_headers")
 
 
+def test_an_exact_duplicate_header_spelling_updates_or_removes_only_that_entry() -> None:
+    names: Final = {"X-Trace": "first", "x-trace": "second"}
+    live: Final = agent(static_headers=names, litellm_params={"extra_headers": names})
+    change: Final = {"static_headers": {"X-Trace": None}, "litellm_params": {"extra_headers": {"X-Trace": "new"}}}
+    stored: Final = _stored(edited(live, change))
+    assert stored["static_headers"] == {"x-trace": "second"}
+    assert stored["litellm_params"] == {"extra_headers": {"X-Trace": "new", "x-trace": "second"}}
+
+
+def test_an_ambiguous_duplicate_header_needs_the_stored_spelling() -> None:
+    names: Final = {"X-Trace": "first", "x-trace": "second"}
+    live: Final = agent(static_headers=names, litellm_params={"extra_headers": names})
+    assert _why(edited(live, {"static_headers": {"X-TRACE": None}})) == ("invalid_field", "static_headers")
+    assert _why(edited(live, {"litellm_params": {"extra_headers": {"X-TRACE": "new"}}})) == (
+        "invalid_field",
+        "litellm_params.extra_headers",
+    )
+
+
+def test_forwarded_header_names_keep_the_stored_spelling_and_the_proposed_order() -> None:
+    live: Final = agent(extra_headers=["X-Trace", "x-team"])
+    assert edited(live, {"extra_headers": ["X-TRACE", "X-Team"]}) == live
+    result: Final = _stored(edited(live, {"extra_headers": ["X-Team", "X-New", "x-trace"]}))
+    assert result["extra_headers"] == ["x-team", "X-New", "X-Trace"]
+    assert _stored(edited(live, {"extra_headers": None}))["extra_headers"] is None
+
+
 def test_sending_back_the_proxys_address_keeps_the_one_it_stands_for() -> None:
     live: Final = agent(agent_card_params=card("https://upstream.example.com/a"), static_headers={"X": "secret"})
     served: Final = "https://proxy.example.com/a2a/agent-id"
