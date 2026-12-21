@@ -214,6 +214,64 @@ def test_three_images_are_accepted() -> None:
     assert content == [{"image": PNG_DATA_URI}] * 3 + [{"text": "p"}]
 
 
+@pytest.mark.parametrize(
+    ("provider", "endpoint"),
+    (("qwencloud", INTL_ENDPOINT), ("qwen_ai_platform", CHINA_ENDPOINT)),
+)
+def test_a_brand_alias_edit_posts_to_its_own_default_endpoint(
+    monkeypatch: pytest.MonkeyPatch, provider: str, endpoint: str
+) -> None:
+    for name in (
+        "QWENCLOUD_API_BASE",
+        "QWENCLOUD_API_BASE_IMAGE",
+        "QWEN_AI_PLATFORM_API_BASE",
+        "QWEN_AI_PLATFORM_API_BASE_IMAGE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+
+    litellm.image_edit(
+        model=f"{provider}/qwen-image-2.0", image=PNG, prompt="p", api_key="k", client=_sync_client(seen)
+    )
+
+    (request,) = seen
+    assert str(request.url) == endpoint
+    content: Final = json.loads(request.content)["input"]["messages"][0]["content"]
+    assert content == [{"image": PNG_DATA_URI}, {"text": "p"}]
+
+
+def test_a_json_images_reference_is_sent_as_an_input_image() -> None:
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+
+    litellm.image_edit(
+        model="dashscope/qwen-image-2.0",
+        prompt="make it blue",
+        images=[{"image_url": PNG_DATA_URI}],
+        api_key="k",
+        client=_sync_client(seen),
+    )
+
+    (request,) = seen
+    body: Final = json.loads(request.content)
+    assert body["input"]["messages"][0]["content"] == [{"image": PNG_DATA_URI}, {"text": "make it blue"}]
+    assert body["parameters"] == {}
+
+
+def test_a_json_images_file_id_is_refused_instead_of_silently_dropped() -> None:
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+
+    with pytest.raises(litellm.BadRequestError, match="image_url"):
+        litellm.image_edit(
+            model="dashscope/qwen-image-2.0",
+            prompt="make it blue",
+            images=[{"file_id": "file-123"}],
+            api_key="k",
+            client=_sync_client(seen),
+        )
+
+    assert seen == []
+
+
 def test_an_unsupported_openai_param_answers_400_and_is_dropped_under_drop_params() -> None:
     seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
     client: Final = _sync_client(seen)
