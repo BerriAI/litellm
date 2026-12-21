@@ -19404,7 +19404,7 @@
         }
     },
     "claude-sonnet-latest": {
-        "alias_of": "claude-sonnet-5-6"
+        "alias_of": "claude-sonnet-5-5"
     },
     "claude-sonnet-4-6": {
         "supports_low_reasoning_effort": true,
@@ -20006,7 +20006,7 @@
         }
     },
     "claude-opus-latest": {
-        "alias_of": "claude-opus-5-6"
+        "alias_of": "claude-opus-5-5"
     },
     "claude-opus-5": {
         "supports_low_reasoning_effort": true,
