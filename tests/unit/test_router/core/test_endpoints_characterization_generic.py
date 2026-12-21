@@ -255,6 +255,55 @@ async def test_an_ocr_fallback_skips_a_group_configured_for_another_mode(make_co
     assert host.deployments_called() == ["ocr", "unset", "ocr2"]
 
 
+@pytest.mark.parametrize(
+    ("chat_fallbacks", "called"),
+    [
+        (({"chat-fallback": ["ocr-fallback"]},), ["ocr", "chat", "ocr2"]),
+        (
+            ({"chat-fallback": ["chat-fallback-2"]}, {"chat-fallback-2": ["ocr-fallback"]}),
+            ["ocr", "chat", "chat2", "ocr2"],
+        ),
+    ],
+    ids=["own-fallback", "through-another-chat-group"],
+)
+async def test_an_ocr_fallback_tries_a_chat_group_whose_own_fallbacks_reach_an_ocr_group(
+    make_core: MakeCore,
+    host: EndpointHost,
+    chat_fallbacks: tuple[Mapping[str, list[str]], ...],  # mutable-ok: the fallbacks config shape
+    called: list[str],  # mutable-ok: deployments_called returns a list
+):
+    _fails(host, "ocr")
+    _fails(host, "chat")
+    _fails(host, "chat2")
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), deployment("chat-fallback-2", "chat2", model_info={"mode": "chat"})],
+        fallbacks=[{"document-ocr": ["chat-fallback"]}, *chat_fallbacks],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == called
+
+
+@pytest.mark.parametrize(
+    "chat_fallback", ["chat-fallback-2", "ocr-fallback"], ids=["chat-only", "already-in-the-primary-chain"]
+)
+async def test_an_ocr_fallback_skips_a_chat_group_whose_own_fallbacks_reach_no_new_ocr_group(
+    make_core: MakeCore, host: EndpointHost, chat_fallback: str
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), deployment("chat-fallback-2", "chat2", model_info={"mode": "chat"})],
+        fallbacks=[{"document-ocr": ["chat-fallback", "ocr-fallback"]}, {"chat-fallback": [chat_fallback]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "ocr2"]
+
+
 async def test_an_ocr_fallback_still_tries_a_group_listing_a_chat_deployment_before_an_ocr_one(
     make_core: MakeCore, host: EndpointHost
 ):
