@@ -232,7 +232,6 @@ class DecisionsFormRequest(_DecisionsRequestFields):
                 "TypeSafe, Eevo and Bivia only. Images keyed by a reference string, each sent as the multipart part "
                 "its `part` names or inline. Write the reference in state, instructions or criteria where the image "
                 "belongs"
-                "`part` names or inline. Write the reference in state, instructions or criteria where the image belongs"
             )
         ),
     ] = None
