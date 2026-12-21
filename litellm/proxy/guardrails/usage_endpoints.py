@@ -6,7 +6,7 @@ GET /guardrails/usage/overview, /guardrails/usage/detail/:id, /guardrails/usage/
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
-from itertools import groupby
+from itertools import chain, groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeVar, overload
 
@@ -47,6 +47,7 @@ _EMPTY_UNITS: Final[Mapping[str, int]] = MappingProxyType({})
 _ACTION_SEVERITY: Final[Mapping[str, int]] = MappingProxyType({"not_run": 0, "passed": 1, "flagged": 2, "blocked": 3})
 
 _T = TypeVar("_T")
+_RowT = TypeVar("_RowT")
 _MetricsRowT = TypeVar("_MetricsRowT", bound="_DailyMetricsRow")
 
 _USAGE_MAX_RANGE_DAYS: Final = 366
@@ -201,12 +202,18 @@ def _sum_tracked_cost(rows: "Iterable[prisma_models.LiteLLM_DailyGuardrailUsageU
 
 
 def _by(
-    rows: "Sequence[prisma_models.LiteLLM_DailyGuardrailUsageUnits]",
-    key_of: "Callable[[prisma_models.LiteLLM_DailyGuardrailUsageUnits], str]",
-    reduce: "Callable[[Iterable[prisma_models.LiteLLM_DailyGuardrailUsageUnits]], _T]",
+    rows: Sequence[_RowT],
+    key_of: Callable[[_RowT], str],
+    reduce: Callable[[Iterable[_RowT]], _T],
 ) -> Mapping[str, _T]:
     ordered: Final = sorted(rows, key=key_of)
     return MappingProxyType({key: reduce(group) for key, group in groupby(ordered, key=key_of)})
+
+
+def _avg_latency_ms(rows: "Iterable[prisma_models.LiteLLM_DailyGuardrailMetrics]") -> float | None:
+    materialized: Final = tuple(rows)
+    count: Final = sum(int(r.latency_count) for r in materialized)
+    return round(sum(r.total_latency_ms for r in materialized) / count, 1) if count else None
 
 
 def _first_match(lookup_keys: Sequence[str], mapping: Mapping[str, _T], default: _T) -> _T:
@@ -462,6 +469,7 @@ def _guardrail_overview_rows(
     units_agg: Mapping[str, Mapping[str, int]],
     cost_agg: Mapping[str, float | None],
     untracked_agg: Mapping[str, Mapping[str, int]],
+    latency_rows: "Mapping[str, Sequence[prisma_models.LiteLLM_DailyGuardrailMetrics]]",
 ) -> list[UsageOverviewRow]:
     rows: Final[list[UsageOverviewRow]] = []
     covered_keys: Final[set[str]] = set()
@@ -496,7 +504,7 @@ def _guardrail_overview_rows(
                 requestsEvaluated=req,
                 failRate=round(fail_rate, 1),
                 avgScore=None,
-                avgLatency=None,
+                avgLatency=_avg_latency_ms(chain.from_iterable(latency_rows.get(k, ()) for k in lookup_keys)),
                 status=_status_from_fail_rate(fail_rate),
                 trend=trend,
                 usageUnits=_first_match(lookup_keys, units_agg, _EMPTY_UNITS),
@@ -521,7 +529,7 @@ def _guardrail_overview_rows(
                 requestsEvaluated=req,
                 failRate=round(fail_rate, 1),
                 avgScore=None,
-                avgLatency=None,
+                avgLatency=_avg_latency_ms(latency_rows.get(agg_key, ())),
                 status=_status_from_fail_rate(fail_rate),
                 trend=trend,
                 usageUnits=units_agg.get(agg_key, _EMPTY_UNITS),
@@ -616,11 +624,14 @@ async def guardrails_usage_overview(
         units_agg: Final = _by(units_rows, lambda r: r.guardrail_id, _sum_counter_units)
         cost_agg: Final = _by(units_rows, lambda r: r.guardrail_id, _sum_tracked_cost)
         untracked_agg: Final = _by(units_rows, lambda r: r.guardrail_id, _sum_untracked_units)
+        latency_rows: Final = _by(metrics, lambda m: m.guardrail_id, tuple)
         chart: Final = _chart_from_metrics(metrics)
         total_requests: Final = sum(a["requests"] for a in agg.values())
         total_blocked: Final = sum(a["blocked"] for a in agg.values())
         pass_rate: Final = (100.0 * (total_requests - total_blocked) / total_requests) if total_requests else 100.0
-        rows: Final = _guardrail_overview_rows(guardrails, agg, prev_agg, units_agg, cost_agg, untracked_agg)
+        rows: Final = _guardrail_overview_rows(
+            guardrails, agg, prev_agg, units_agg, cost_agg, untracked_agg, latency_rows
+        )
         return UsageOverviewResponse(
             rows=rows,
             chart=chart,
@@ -734,7 +745,7 @@ async def guardrails_usage_detail(
         requestsEvaluated=requests,
         failRate=round(fail_rate, 1),
         avgScore=None,
-        avgLatency=None,
+        avgLatency=_avg_latency_ms(metrics),
         status=_status_from_fail_rate(fail_rate),
         trend=trend,
         description=_GUARDRAIL_DESCRIPTION.validate_python(guardrail_info.get("description")),

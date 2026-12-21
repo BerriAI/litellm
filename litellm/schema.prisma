@@ -1591,6 +1591,8 @@ model LiteLLM_DailyGuardrailMetrics {
   flagged_count       BigInt   @default(0)
   avg_score           Float?
   avg_latency_ms      Float?
+  total_latency_ms    Float    @default(0)
+  latency_count       BigInt   @default(0)
   created_at          DateTime @default(now())
   updated_at          DateTime @updatedAt
 
