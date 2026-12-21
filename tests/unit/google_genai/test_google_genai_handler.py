@@ -20,6 +20,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.constants import REDACTED_BY_LITELLM
 from litellm.google_genai.adapters.handler import GenerateContentToCompletionHandler
 from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter, GoogleGenAIStreamWrapper
 from litellm.integrations.custom_logger import CustomLogger
@@ -1047,6 +1048,25 @@ async def test_generate_content_adapter_logs_the_whole_conversation(
             {"role": "user", "content": "Now say bye."},
         ]
     ]
+
+
+@pytest.mark.asyncio
+async def test_generate_content_adapter_honors_the_message_redaction_header(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+):
+    logged: Final = _LoggedEvents()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+
+    with respx.mock() as upstream:
+        upstream.post("http://upstream.test/v1/chat/completions").mock(return_value=_upstream_reply(stream=False))
+        await _adapter_router().agenerate_content(
+            model="grok-group",
+            contents=[{"role": "user", "parts": [{"text": "My card is 4111-1111-1111-1111"}]}],
+            metadata={"headers": {"x-litellm-enable-message-redaction": "true"}},
+        )
+    await await_until(lambda: bool(logged.messages), message="the request's success callback ran")
+
+    assert logged.messages == [[{"role": "user", "content": REDACTED_BY_LITELLM}]]
 
 
 @pytest.mark.asyncio

@@ -1452,8 +1452,8 @@ def should_redact_message_logging(model_call_details: dict) -> bool:
 
     metadata_field: Final = get_metadata_variable_name_from_kwargs(litellm_params)
     metadata = litellm_params.get(metadata_field, {})
-    if not isinstance(metadata, dict):
-        # Fall back: litellm_metadata was None, try metadata
+    if not isinstance(metadata, dict) or "headers" not in metadata:
+        # Fall back: litellm_metadata was None or the router filled it without the request headers, try metadata
         metadata = litellm_params.get("metadata", {})
     if not isinstance(metadata, dict):
         metadata = {}
