@@ -435,6 +435,17 @@ export const PARTNER_GUARDRAIL_CARDS: GuardrailCardInfo[] = [
     providerKey: "Lakera",
   },
   {
+    id: "checkpoint",
+    name: "Check Point AI Guardrails",
+    description:
+      "Check Point AI Guardrails screen prompts, responses, and tool calls against your Check Point policies, and block or mask violations before they reach the model or the user.",
+    descriptionKey: "guardrails.gardenCatalog.partner.checkpoint.description",
+    category: "partner",
+    logo: guardrailLogoMap["Check Point AI Guardrails"],
+    tags: ["Security", "Prompt Injection", "PII"],
+    providerKey: "Checkpoint",
+  },
+  {
     id: "openai_moderation",
     name: "OpenAI Moderation",
     description: "OpenAI's content moderation API for detecting harmful content across multiple categories.",
