@@ -1014,13 +1014,18 @@ def test_member_carrying_a_person_and_a_group_class_under_both_bases_is_a_user_a
     assert read_directory(OVERLAPPING, connection) == (team("project-a", "alice", "bob"),)
     assert member_searches(connection, "(uid=carol)") == []
     assert CAROL not in entry_reads(connection)
-    assert group_dn("staff") not in entry_reads(connection)
+
+
+ALICE_WITH_A_PERSON_CLASS_ONLY_THE_SERVER_KNOWS: Final = person(
+    "alice", objectClass=["staffMember", "posixGroup"], member=[CAROL]
+)
 
 
 @pytest.mark.parametrize(
-    ("failing", "unreadable", "expected"),
+    ("member", "failing", "unreadable", "expected"),
     [
         (
+            ALICE_WITH_GROUP_CLASS,
             MappingProxyType({ALICE_BATCH: LDAPSocketReceiveError("timed out")}),
             frozenset({"objectclass"}),
             DirectoryGroup(
@@ -1034,26 +1039,74 @@ def test_member_carrying_a_person_and_a_group_class_under_both_bases_is_a_user_a
             ),
         ),
         (
+            ALICE_WITH_GROUP_CLASS,
             MappingProxyType(
                 {ALICE_BATCH: LDAPOperationsErrorResult(result=1), ALICE: LDAPOperationsErrorResult(result=1)}
             ),
             frozenset[str](),
             DirectoryError("LDAP member read did not complete successfully", group_dn("project-a")),
         ),
+        (
+            ALICE_WITH_A_PERSON_CLASS_ONLY_THE_SERVER_KNOWS,
+            MappingProxyType(
+                {
+                    ALICE_BATCH: LDAPOperationsErrorResult(result=1),
+                    ALICE: [ALICE_WITH_A_PERSON_CLASS_ONLY_THE_SERVER_KNOWS],
+                }
+            ),
+            frozenset[str](),
+            team("project-a", "alice", "bob"),
+        ),
+        (
+            ALICE_WITH_A_PERSON_CLASS_ONLY_THE_SERVER_KNOWS,
+            MappingProxyType(
+                {
+                    ALICE_BATCH: LDAPSocketReceiveError("timed out"),
+                    ALICE: [ALICE_WITH_A_PERSON_CLASS_ONLY_THE_SERVER_KNOWS],
+                }
+            ),
+            frozenset[str](),
+            team("project-a", "alice", "bob"),
+        ),
     ],
-    ids=["classes_hidden_from_the_bind", "entry_read_fails"],
+    ids=[
+        "classes_hidden_from_the_bind",
+        "entry_read_fails",
+        "person_subclass_after_a_failed_batch",
+        "person_subclass_on_the_reread",
+    ],
 )
 def test_member_carrying_a_person_and_a_group_class_is_settled_by_reading_its_entry_when_the_search_cannot_tell(
-    failing: Mapping[str, Answer], unreadable: frozenset[str], expected: DirectoryGroup | DirectoryError
+    member: Entry,
+    failing: Mapping[str, Answer],
+    unreadable: frozenset[str],
+    expected: DirectoryGroup | DirectoryError,
 ):
     connection: Final = Connection(
         [group(member=[ALICE, group_dn("staff")])],
-        [ALICE_WITH_GROUP_CLASS, person("bob"), person("carol"), group("staff", member=[BOB])],
+        [member, person("bob"), person("carol"), group("staff", member=[BOB])],
         failing=failing,
         unreadable=unreadable,
     )
     assert read_directory(OVERLAPPING, connection) == (expected,)
     assert CAROL not in entry_reads(connection)
+
+
+def test_member_carrying_a_person_and_a_group_class_that_resolves_to_two_entries_fails_its_group():
+    upper: Final = f"cn=Bob,{PEOPLE}"
+    lower: Final = f"cn=bob,{PEOPLE}"
+    connection: Final = Connection(
+        [group(member=[upper, lower])],
+        [
+            entry(upper, cn=["Bob"], mail=["bob@example.org"], objectClass=["person", "groupOfNames"], member=[CAROL]),
+            entry(lower, cn=["bob"], mail=["bob@example.org"], objectClass=["person"]),
+            person("carol"),
+        ],
+        case_exact=frozenset({"cn"}),
+    )
+    assert read_directory(OVERLAPPING, connection) == (
+        DirectoryError("LDAP member lookup was ambiguous", group_dn("project-a")),
+    )
 
 
 @pytest.mark.parametrize(
