@@ -2224,7 +2224,7 @@ class CustomStreamWrapper:
                         f"{self.custom_llm_provider} raised a streaming error - finish_reason: error, no content string given. Received Chunk={response_obj}"
                     )
                 if _upstream_choice_index(chunk) == _CLOSING_CHOICE_INDEX:
-                    self.received_finish_reason = response_obj["finish_reason"]
+                    self.received_finish_reason = map_finish_reason(response_obj["finish_reason"])
                 else:
                     response_obj["sibling_finish_reason"] = response_obj["finish_reason"]
             self._record_finishes(chunk)
@@ -2758,7 +2758,7 @@ class CustomStreamWrapper:
             or self.intermittent_finish_reason
         )
         model_response.choices[0].finish_reason = self._normalize_tool_call_finish_reason(
-            map_finish_reason(_finish_reason or "stop"), model_response.choices[0].index
+            _finish_reason if _finish_reason is not None else "stop", model_response.choices[0].index
         )
         self._apply_finish_choice_fields(model_response.choices[0])
         close_tag: Final = self._close_open_think_block()
