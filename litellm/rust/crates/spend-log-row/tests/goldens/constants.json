@@ -87,6 +87,18 @@
   "retrievalQuery",
   "retrieval_query"
  ],
+ "_REDACTED_RERANK_REQUEST_FIELDS": [
+  "query",
+  "queries",
+  "documents",
+  "texts",
+  "passages",
+  "inputs",
+  "records",
+  "sources",
+  "instruction",
+  "task"
+ ],
  "_NESTED_REQUEST_FIELDS": [
   "extra_body",
   "additional_args",
@@ -152,6 +164,10 @@
   "aretrieve_batch",
   "create_batch",
   "retrieve_batch"
+ ],
+ "_RERANK_CALL_TYPES": [
+  "arerank",
+  "rerank"
  ],
  "BATCH_COST_REQUEST_ID_SUFFIX": [
   "_batch_cost"
@@ -247,7 +263,6 @@
  ],
  "accounting._ACCOUNTING_FIELDS": [
   "agent_id",
-  "ai_tool",
   "api_key",
   "app_group_id",
   "app_id",

@@ -1051,6 +1051,68 @@ describe("KeyEditView", () => {
     });
   });
 
+  describe("model aliases", () => {
+    const renderKeyWithAliases = (aliases: Record<string, string>) => {
+      const onSubmit = vi.fn().mockResolvedValue(undefined);
+      renderWithProviders(
+        <KeyEditView
+          keyData={{ ...MOCK_KEY_DATA, aliases }}
+          onCancel={vi.fn()}
+          onSubmit={onSubmit}
+          accessToken="test-token"
+          userID="test-user"
+          userRole="admin"
+        />,
+      );
+      return onSubmit;
+    };
+
+    it("submits the remaining aliases and marks them dirty when one alias is removed", async () => {
+      const onSubmit = renderKeyWithAliases({ "team-fast": "gpt-4o-mini", "team-smart": "gpt-4o" });
+
+      await userEvent.click(await screen.findByRole("button", { name: "Delete team-fast" }));
+      await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+
+      await waitFor(() => expect(onSubmit).toHaveBeenCalled());
+      const [values, dirtyFields] = onSubmit.mock.calls[0];
+      expect(values.aliases).toEqual({ "team-smart": "gpt-4o" });
+      expect(dirtyFields).toContain("aliases");
+    });
+
+    it("submits an empty alias map when the last alias is removed", async () => {
+      const onSubmit = renderKeyWithAliases({ "team-fast": "gpt-4o-mini" });
+
+      await userEvent.click(await screen.findByRole("button", { name: "Delete team-fast" }));
+      await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+
+      await waitFor(() => expect(onSubmit).toHaveBeenCalled());
+      expect(onSubmit.mock.calls[0][0].aliases).toEqual({});
+    });
+
+    it("leaves stored aliases out of a save that only changes the budget", async () => {
+      const onSubmit = renderKeyWithAliases({ "team-fast": "gpt-4o-mini" });
+
+      expect(await screen.findByText("team-fast")).toBeInTheDocument();
+      fireEvent.change(screen.getByRole("spinbutton", { name: "Max Budget (USD)" }), { target: { value: "12.5" } });
+      await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+
+      await waitFor(() => expect(onSubmit).toHaveBeenCalled());
+      const [values, dirtyFields] = onSubmit.mock.calls[0];
+      expect(values).not.toHaveProperty("aliases");
+      expect(dirtyFields).not.toContain("aliases");
+    });
+
+    it("does not save the key when Enter is pressed in the new alias name field", async () => {
+      const onSubmit = renderKeyWithAliases({ "team-fast": "gpt-4o-mini" });
+
+      const aliasName = await screen.findByLabelText("Alias Name");
+      await userEvent.type(aliasName, "team-new{Enter}");
+
+      expect(aliasName).toHaveValue("team-new");
+      expect(onSubmit).not.toHaveBeenCalled();
+    });
+  });
+
   it("should preserve a budget draft when the same key refreshes before saving", async () => {
     const onSubmit = vi.fn().mockResolvedValue(undefined);
     const props = {
@@ -1563,6 +1625,40 @@ describe("KeyEditView", () => {
       expect(onSubmit.mock.calls[0][0]).not.toHaveProperty("model_max_budget");
     });
   });
+
+  it.each([
+    ["Internal User", false, [], true],
+    ["Internal User", false, ["management_routes"], false],
+    ["Internal User", false, ["management_routes", "/key/info"], true],
+    ["Admin", true, [], true],
+    ["Admin", true, ["management_routes"], true],
+    ["Admin", false, [], false],
+  ])(
+    "as %s, view only %s, key routes %j, disabling Management is %s",
+    async (userRole, isViewOnly, routes, disabled) => {
+      renderWithProviders(
+        <KeyEditView
+          keyData={{ ...MOCK_KEY_DATA, allowed_routes: routes }}
+          onCancel={() => {}}
+          onSubmit={async () => {}}
+          accessToken={"test-token"}
+          userID={"test-user"}
+          userRole={userRole}
+          isViewOnly={isViewOnly}
+          premiumUser={false}
+        />,
+      );
+
+      await userEvent.click(await screen.findByLabelText("Key Type"));
+
+      const management = await waitFor(() => {
+        const option = visibleOptions().find((el) => el.textContent?.startsWith("Management"));
+        expect(option).toBeDefined();
+        return option as HTMLElement;
+      });
+      expect(isOptionDisabled(management)).toBe(disabled);
+    },
+  );
 
   it("should display 'AI APIs' label for the llm_api key type option", async () => {
     const keyDataWithLlmApiRoutes = {

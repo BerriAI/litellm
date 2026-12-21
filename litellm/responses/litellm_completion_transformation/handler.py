@@ -40,6 +40,7 @@ from litellm.responses.litellm_completion_transformation.tool_search import has_
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
     holds_an_earlier_reply,
+    hosted_searches_sent,
     previous_response_ids_metadata,
     previous_response_not_found,
     previous_response_refusal,
@@ -157,6 +158,7 @@ def _bridged_reply(
     litellm_metadata: object,
     tool_call_provider_fields: bool,
     summarizes_into_compaction: bool,
+    earlier_searches: Sequence[Mapping[str, object]] = (),
 ) -> ResponsesAPIResponse | BaseResponsesAPIStreamingIterator:
     if isinstance(completion_response, ModelResponse):
         return LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
@@ -167,6 +169,7 @@ def _bridged_reply(
             ),
             request_input=request_input,
             responses_api_request=responses_api_request,
+            earlier_searches=earlier_searches,
         )
     if isinstance(completion_response, litellm.CustomStreamWrapper):
         return LiteLLMCompletionStreamingIterator(
@@ -180,6 +183,7 @@ def _bridged_reply(
             compaction_summary=(
                 CompactionSummaryStream(llm_provider=custom_llm_provider) if summarizes_into_compaction else None
             ),
+            earlier_searches=earlier_searches,
         )
     raise ValueError(f"Unexpected response type: {type(completion_response)}")
 
@@ -443,4 +447,5 @@ class LiteLLMCompletionTransformationHandler:
             litellm_metadata=request_kwargs.get("litellm_metadata"),
             tool_call_provider_fields=not embeds_thought_signature_in_tool_call_id(request_kwargs),
             summarizes_into_compaction=summarizes_into_compaction,
+            earlier_searches=hosted_searches_sent(completion_request.get("messages")) if previous_response_id else (),
         )

@@ -58,6 +58,8 @@ Catalog errors use one opaque `Error` with typed causes and JSON Pointer accesso
 
 `model_info.rs` holds types only. The functions over it land with its first caller
 
+`listing.rs` reads a row's `litellm_provider` apart. `Listing::provider` is the provider that sells the row, as a call names it, whichever of that provider's lists the cost map put the row on (`vertex_ai-anthropic_models`, `bedrock_converse`). Ask it who sells a row instead of comparing or prefix-matching the raw string, and never write a list's spelling outside that file
+
 `resolve/` holds the catalog's general lookups. Each file is a port of named Python functions and says which. Which rows a call bills, and in which order, is completion_cost's rule and lives in litellm-cost's `candidates`, never here
 
 - `names.rs` builds the seven names `get_model_info` tries for a known provider (`Candidates::potential`)

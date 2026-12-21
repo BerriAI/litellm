@@ -7,7 +7,9 @@ from typing import Final, cast
 import httpx
 from fastapi import HTTPException, Request, status
 
+import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.file_id_codec import is_base64_encoded_unified_file_id
 from litellm.proxy._types import (
     MODEL_LIST_ROUTES,
     UI_TEAM_ID,
@@ -86,6 +88,17 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_KEY_SUFFIXES: Final = ("/regenerate", "/reset_spe
 _LLM_API_ROUTE_GROUPS: Final = frozenset(("llm_api_routes", "llm_api_routes_without_mcp"))
 _EU_JEV_DECISION_ROUTE: Final = "/eu_jev/v1/systemone"
 _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS: Final = frozenset(("openai_routes", *_LLM_API_ROUTE_GROUPS))
+_METHOD_SCOPED_ROUTE_GROUPS: Final[Mapping[str, tuple[tuple[str, str], ...]]] = {
+    "skill_hub_catalog_routes": (
+        ("GET", "/skill-hub/skills"),
+        ("GET", "/skill-hub/skills/{name}"),
+        ("GET", "/skill-hub/skills/{name}/archive"),
+    ),
+    "skill_hub_upload_routes": (("POST", "/skill-hub/skills/upload"),),
+}
+"""Groups a key's ``allowed_routes`` may name that grant a path for one HTTP method alone, so reading a
+skill cannot reach the update or delete on the same path. They are kept out of ``LiteLLMRoutes``
+because everything else that reads that table, the JWT route lists included, matches by path only."""
 
 # Writes that only touch the caller's own credential row (BYOK connections and
 # per-user MCP credentials). Method-scoped because the generic credential CRUD
@@ -190,6 +203,17 @@ class RouteChecks:
         return valid_token.metadata.get("password_reset_required") is True
 
     @staticmethod
+    def is_raw_provider_fine_tuning_job_route(route: str) -> bool:
+        return (
+            "/fine_tuning/jobs/" in route
+            and any(
+                RouteChecks._route_matches_pattern(route=route, pattern=pattern)
+                for pattern in ("/fine_tuning/jobs/{fine_tuning_job_id}", "/v1/fine_tuning/jobs/{fine_tuning_job_id}")
+            )
+            and not is_base64_encoded_unified_file_id(route.rpartition("/")[2])
+        )
+
+    @staticmethod
     def key_allowed_routes_grant(route: str, valid_token: UserAPIKeyAuth) -> bool:
         try:
             return RouteChecks.assert_key_allowed_routes_grant(route=route, valid_token=valid_token)
@@ -217,12 +241,18 @@ class RouteChecks:
         for allowed_route in valid_token.allowed_routes:
             if RouteChecks._route_matches_allowed_route(route=route, allowed_route=allowed_route):
                 return True
+            if allowed_route in _METHOD_SCOPED_ROUTE_GROUPS and RouteChecks._is_method_scoped_route(
+                route, request, _METHOD_SCOPED_ROUTE_GROUPS[allowed_route]
+            ):
+                return True
 
         ## check if 'allowed_route' is a field name in LiteLLMRoutes
         if any(allowed_route in LiteLLMRoutes._member_names_ for allowed_route in valid_token.allowed_routes):
             for allowed_route in valid_token.allowed_routes:
                 if allowed_route in LiteLLMRoutes._member_names_:
-                    if RouteChecks.check_route_access(
+                    if not RouteChecks.is_raw_provider_fine_tuning_job_route(
+                        route=route
+                    ) and RouteChecks.check_route_access(
                         route=route,
                         allowed_routes=LiteLLMRoutes[allowed_route].value,
                     ):
@@ -464,7 +494,7 @@ class RouteChecks:
             )
         ):
             pass
-        elif valid_token.allowed_routes is not None:
+        elif valid_token.allowed_routes:
             # check if route is in allowed_routes (exact match or prefix match)
             route_allowed = False
             for allowed_route in valid_token.allowed_routes:
@@ -478,6 +508,8 @@ class RouteChecks:
 
             if not route_allowed:
                 RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)
+        elif litellm.beta_memory_features_enabled and valid_token.user_id and re.match(r"^/v1/memory(?:/|$)", route):
+            request.state.scoped_memory_only = True  # rebind-ok: request-local grant for scoped handlers
         else:
             RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)
 
@@ -536,6 +568,9 @@ class RouteChecks:
         """
         # Ensure route is a string before performing checks
         if not isinstance(route, str):
+            return False
+
+        if RouteChecks.is_raw_provider_fine_tuning_job_route(route=route):
             return False
 
         if route in LiteLLMRoutes.openai_routes.value:
@@ -790,12 +825,14 @@ class RouteChecks:
 
     @staticmethod
     def is_self_scoped_credential_route(route: str, request: Request | None) -> bool:
+        return RouteChecks._is_method_scoped_route(route, request, _SELF_SCOPED_CREDENTIAL_ROUTES)
+
+    @staticmethod
+    def _is_method_scoped_route(route: str, request: Request | None, scoped_routes: Iterable[tuple[str, str]]) -> bool:
         method: Final = RouteChecks.get_request_method(request)
-        if method is None:
-            return False
         return any(
             method == expected_method and RouteChecks.check_route_access(route=route, allowed_routes=(pattern,))
-            for expected_method, pattern in _SELF_SCOPED_CREDENTIAL_ROUTES
+            for expected_method, pattern in scoped_routes
         )
 
     @staticmethod
@@ -813,10 +850,13 @@ class RouteChecks:
 
         if is_proxy_credential_pass_through_route(route):
             return True
-        route_info: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=route, method=method)
-        if route_info is None:
-            return False
-        return route_info.get("auth") is True
+        served: Final = list(InitPassThroughEndpointHelpers.registered_pass_through_routes(route=route, method=method))
+        checked: Final = (
+            served
+            if served or method is None or method.upper() != "HEAD"
+            else list(InitPassThroughEndpointHelpers.registered_pass_through_routes(route=route, method="GET"))
+        )
+        return any(route_info.get("auth") is True for route_info in checked)
 
     @staticmethod
     def _auth_pass_through_denied_exception(route: str) -> HTTPException:

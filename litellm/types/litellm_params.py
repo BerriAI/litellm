@@ -117,6 +117,7 @@ class ProviderConnection:
     force_timeout: float | None = None
     stream_timeout: float | str | None = None
     stream_ttft_timeout: float | str | None = None
+    keepalive_timeout: float | None = None
     timeout_by_service_tier: Mapping[str, float] | None = None
     stream_timeout_by_service_tier: Mapping[str, float] | None = None
     max_retries: int | None = None
@@ -131,6 +132,7 @@ class ProviderConnection:
     configurable_clientside_auth_params: "Sequence[str | ConfigurableClientsideParamsCustomAuth] | None" = None
     use_xai_oauth: bool | None = None
     chatgpt_auth_file: str | None = None
+    anthropic_auth_type: str | None = None
     github_copilot_auth_type: str | None = None
     github_copilot_host: str | None = None
     github_copilot_app_id: str | int | None = None
@@ -240,6 +242,7 @@ class DeploymentOptions:
     rpd: int | None = None
     tpd: int | None = None
     daily_reset_time: str | None = None
+    tpm_counts_cached_tokens: bool | None = None
     kubernetes_pod_discovery: bool | None = None
     check_provider_endpoint: bool | None = None
     default_api_key_rpm_limit: int | None = None

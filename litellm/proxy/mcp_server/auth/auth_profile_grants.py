@@ -1,10 +1,11 @@
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import Final
+from typing import Final, TypeAlias
 
 from litellm._logging import verbose_proxy_logger
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable, StoredProfileGrantError
-from litellm.proxy._types import UI_TEAM_ID, LiteLLM_TeamTable, UserAPIKeyAuth
-from litellm.proxy.auth.auth_checks import get_object_permission
+from litellm.proxy._types import UI_TEAM_ID, LiteLLM_TeamTable, SpecialMCPServerNames, UserAPIKeyAuth
+from litellm.proxy.auth.auth_checks import TeamNotFoundError, get_object_permission
 from litellm.proxy.auth.jwt import ClaimReading
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler, is_mcp_admitted_user_subject
 from litellm.types.mcp_server.auth_profile_grants import ProfileGrants, UnreadableGrants
@@ -38,6 +39,17 @@ def _inherits_one_team(caller: UserAPIKeyAuth) -> bool:
 
     teams: Final = ClaimReading(litellm_jwtauth).get_all_jwt_team_ids(caller.jwt_claims)
     return len(frozenset(teams)) <= 1
+
+
+async def _optional_permission_team(caller: UserAPIKeyAuth) -> LiteLLM_TeamTable | None:
+    from litellm.proxy.proxy_server import prisma_client
+
+    if prisma_client is None or getattr(prisma_client, "db", None) is None:
+        return None
+    try:
+        return await MCPRequestHandler.permission_team(caller)
+    except TeamNotFoundError:
+        return None
 
 
 def _team_permission(team: LiteLLM_TeamTable) -> LiteLLM_ObjectPermissionTable | None:
@@ -85,9 +97,7 @@ async def caller_auth_profile_grants(caller: UserAPIKeyAuth | None) -> tuple[Pro
         if _is_unreadable(key_id, key):
             return UnreadableGrants()
         team: Final = (
-            await MCPRequestHandler.permission_team(caller)
-            if not admitted_subject and _inherits_one_team(caller)
-            else None
+            await _optional_permission_team(caller) if not admitted_subject and _inherits_one_team(caller) else None
         )
         team_permission: Final = _team_permission(team) if team is not None else None
         if team is not None and _is_unreadable(team.object_permission_id, team_permission):
@@ -100,3 +110,42 @@ async def caller_auth_profile_grants(caller: UserAPIKeyAuth | None) -> tuple[Pro
         verbose_proxy_logger.warning("Could not read MCP auth profile grants (%s)", type(exc).__name__)
         verbose_proxy_logger.debug("MCP auth profile grant read failure", exc_info=True)
         return UnreadableGrants()
+
+
+KeyPermissionReader: TypeAlias = Callable[[UserAPIKeyAuth], Awaitable[LiteLLM_ObjectPermissionTable | None]]
+
+
+async def _readable_key_permission(
+    caller: UserAPIKeyAuth, read_key_permission: KeyPermissionReader
+) -> LiteLLM_ObjectPermissionTable | None:
+    try:
+        return await read_key_permission(caller)
+    except Exception as exc:  # noqa: BLE001  # store and cache backends can raise different read failures
+        verbose_proxy_logger.warning("Could not read the key permission for a toolset scope (%s)", type(exc).__name__)
+        return None
+
+
+async def toolset_scope_permission(
+    caller: UserAPIKeyAuth,
+    mcp_servers: Sequence[str],
+    mcp_tool_permissions: Mapping[str, list[str]],
+    *,
+    read_key_permission: KeyPermissionReader = MCPRequestHandler.key_object_permission_hydrated,
+) -> LiteLLM_ObjectPermissionTable:
+    """The permission that pins a key with no loaded permission row to a toolset, keeping the key's profile grants."""
+    key: Final = await _readable_key_permission(caller, read_key_permission) if caller.object_permission_id else None
+    if key is not None and SpecialMCPServerNames.no_mcp_servers.value in (key.mcp_servers or ()):
+        return key
+    grants: Final = (
+        {"mcp_auth_profiles": key.mcp_auth_profiles}
+        if key is not None and "mcp_auth_profiles" in key.model_fields_set
+        else {}
+    )
+    return LiteLLM_ObjectPermissionTable.model_validate(
+        {
+            "object_permission_id": "toolset-scope" if key is None else key.object_permission_id,
+            "mcp_servers": list(mcp_servers),
+            "mcp_tool_permissions": dict(mcp_tool_permissions),
+            **grants,
+        }
+    )

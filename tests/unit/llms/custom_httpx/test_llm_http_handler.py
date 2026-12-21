@@ -790,6 +790,7 @@ async def test_async_response_api_handler_validates_environment_off_the_event_lo
 
     config: Final = Mock()
     config.validate_environment.side_effect = validate_environment
+    config.pin_provider_owned_headers.side_effect = lambda headers, _litellm_params: headers
     config.get_complete_url.return_value = "https://responses.example.com/v1/responses"
     config.async_transform_responses_api_request = AsyncMock(return_value={"model": "model", "input": "hi"})
     config.sign_request.return_value = ({}, None)
@@ -2416,14 +2417,16 @@ _BOUND_THINKING_ERROR: Final = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("prefix_mismatch_behavior", "expected_posts"),
-    (("error", 1), ("drop_block", 2)),
+    "thinking",
+    (
+        {"type": "adaptive"},
+        {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}},
+    ),
+    ids=("unpinned", "pinned"),
 )
-async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_errors(
-    prefix_mismatch_behavior: str, expected_posts: int
+async def test_anthropic_post_returns_a_thinking_binding_mismatch_without_stripping_and_retrying(
+    thinking: Mapping[str, object],
 ) -> None:
-    """A caller that pinned ``prefix_mismatch_behavior: error`` asked for the 400,
-    so the handler must surface it instead of stripping the bound blocks and retrying."""
     from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
 
     handler = BaseLLMHTTPHandler()
@@ -2434,7 +2437,7 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": [thinking_block, {"type": "text", "text": "hello"}]},
         ],
-        "thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": prefix_mismatch_behavior}},
+        "thinking": thinking,
     }
     request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
     http_client = Mock()
@@ -2462,15 +2465,588 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
             model="claude-opus-5-5",
         )
 
-    if expected_posts == 1:
-        with pytest.raises(BaseLLMException) as raised:
-            await _post()
-        assert raised.value.status_code == 400
-        assert "bound to a different conversation" in raised.value.message
-        assert request_body["messages"][1]["content"][0] == thinking_block
-    else:
-        assert (await _post()).status_code == 200
-    assert http_client.post.await_count == expected_posts
+    with pytest.raises(BaseLLMException) as raised:
+        await _post()
+    assert raised.value.status_code == 400
+    assert "bound to a different conversation" in raised.value.message
+    assert request_body["messages"][1]["content"][0] == thinking_block
+    assert request_body["thinking"] == thinking
+    assert http_client.post.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "trigger",
+        "error_body",
+        "request_body",
+        "litellm_params",
+        "use_native_output_rebuild",
+        "expected_error_type",
+        "caller_messages",
+    ),
+    [
+        pytest.param(
+            "thinking_strip",
+            '{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: '
+            'Invalid `signature` in `thinking` block"}}',
+            {
+                "model": "claude-fable-5-2",
+                "max_tokens": 1024,
+                "thinking": {"type": "adaptive"},
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": "...", "signature": "sig-from-another-prefix"},
+                            {"type": "text", "text": "hello"},
+                        ],
+                    },
+                    {"role": "user", "content": "continue"},
+                ],
+            },
+            GenericLiteLLMParams(),
+            False,
+            "invalid_request_error",
+            (),
+            id="thinking_strip",
+        ),
+        pytest.param(
+            "strict_tools_drop",
+            '{"type":"error","error":{"type":"invalid_request_error","message":"Too many strict tools (25)"}}',
+            {
+                "model": "claude-fable-5-2",
+                "max_tokens": 1024,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"name": "t", "input_schema": {"type": "object"}, "strict": True}],
+            },
+            GenericLiteLLMParams(drop_params=True),
+            False,
+            "invalid_request_error",
+            (),
+            id="strict_tools_drop",
+        ),
+        pytest.param(
+            "tool_use_id_rename",
+            (
+                '{"type":"error","error":{"type":"invalid_request_error","message":'
+                "\"messages.1.content.0.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'\"}}"
+            ),
+            {
+                "model": "claude-fable-5-2",
+                "max_tokens": 1024,
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "bad.id:1", "name": "t", "input": {}}],
+                    },
+                ],
+            },
+            GenericLiteLLMParams(),
+            False,
+            "invalid_request_error",
+            (),
+            id="tool_use_id_rename",
+        ),
+        pytest.param(
+            "native_output_rebuild",
+            '{"message":"output_config.format is not supported for this model"}',
+            {
+                "model": "claude-fable-5-2",
+                "max_tokens": 1024,
+                "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}},
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+            GenericLiteLLMParams(),
+            True,
+            None,
+            (),
+            id="native_output_rebuild",
+        ),
+        pytest.param(
+            "thinking_strip",
+            json.dumps(
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": (
+                            "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found"
+                            " `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a"
+                            " thinking block"
+                        ),
+                    },
+                }
+            ),
+            {
+                "model": "claude-opus-4-1",
+                "max_tokens": 1024,
+                "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "messages": [
+                    {"role": "user", "content": "What is the weather in Paris?"},
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}}],
+                    },
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C"}]},
+                ],
+            },
+            GenericLiteLLMParams(),
+            False,
+            "invalid_request_error",
+            (
+                {"role": "user", "content": "What is the weather in Paris?"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "Look up Paris.", "signature": ""},
+                        {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}},
+                    ],
+                },
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C"}]},
+            ),
+            id="thinking_strip_after_the_unsigned_strip",
+        ),
+    ],
+)
+async def test_anthropic_post_retry_logs_warning_records_error_and_preserves_caller_request(
+    caplog: pytest.LogCaptureFixture,
+    trigger: str,
+    error_body: str,
+    request_body: dict[str, object],
+    litellm_params: GenericLiteLLMParams,
+    use_native_output_rebuild: bool,
+    expected_error_type: str | None,
+    caller_messages: tuple[dict[str, object], ...],
+) -> None:
+    import copy as _copy
+    import logging as _logging
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging, get_standard_logging_object_payload
+    from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+
+    original_body: Final = _copy.deepcopy(request_body)
+    working_body: Final = _copy.deepcopy(request_body)
+    logging_obj: Final = Logging(
+        model="claude-fable-5-2",
+        messages=working_body["messages"],
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id="retry-visibility-test",
+        function_id="retry-visibility-test",
+    )
+    logging_obj.model_call_details.update(working_body)
+    logging_obj.model_call_details["additional_args"] = {"complete_input_dict": working_body}
+
+    url: Final = "https://api.anthropic.com/v1/messages"
+    req: Final = httpx.Request("POST", url)
+    http_client: Final = Mock()
+    http_client.post = AsyncMock(
+        side_effect=[
+            httpx.Response(400, request=req, text=error_body),
+            httpx.Response(200, request=req, json={"id": "msg_1", "type": "message", "content": []}),
+        ]
+    )
+
+    provider_config: Final = AnthropicMessagesConfig()
+    rebuild_fn: Callable[[], Mapping[str, object]] | None = None
+    if use_native_output_rebuild:
+        provider_config.should_retry_anthropic_messages_without_native_output = Mock(side_effect=[True, False])
+        rebuilt_body: Final[dict[str, object]] = {
+            "model": "claude-fable-5-2",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "json_tool", "input_schema": {"type": "object"}}],
+        }
+        rebuild_fn = lambda: _copy.deepcopy(rebuilt_body)  # noqa: E731
+
+    with caplog.at_level(_logging.WARNING, logger="LiteLLM"):
+        resp: Final = await BaseLLMHTTPHandler()._async_post_anthropic_messages_with_http_error_retry(
+            async_httpx_client=http_client,
+            request_url=url,
+            headers={"x-api-key": "test-key"},
+            signed_json_body=None,
+            request_body=working_body,
+            stream=False,
+            logging_obj=logging_obj,
+            provider_config=provider_config,
+            litellm_params=litellm_params,
+            api_key="test-key",
+            model="claude-fable-5-2",
+            rebuild_without_native_output=rebuild_fn,
+            caller_messages=caller_messages,
+        )
+
+    assert resp.status_code == 200
+    assert http_client.post.await_count == 2
+
+    warning_messages: Final = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == _logging.WARNING and "retrying after a recoverable HTTP error" in r.getMessage()
+    ]
+    assert len(warning_messages) == 1
+    assert "status=400" in warning_messages[0]
+    assert f"trigger={trigger}" in warning_messages[0]
+    assert "model=claude-fable-5-2" in warning_messages[0]
+
+    recorded: Final = logging_obj.model_call_details["recovered_provider_errors"]
+    assert len(recorded) == 1
+    assert recorded[0]["attempt"] == 1
+    assert recorded[0]["status_code"] == 400
+    assert recorded[0]["trigger"] == trigger
+    assert recorded[0]["error_type"] == expected_error_type
+    assert recorded[0]["error_message"]
+
+    assert logging_obj.model_call_details["messages"] == original_body["messages"]
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"] == original_body
+    assert logging_obj.model_call_details["retried_request_body"] == working_body
+    assert logging_obj.model_call_details["retried_request_body"] != original_body
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj={"id": "msg_1", "type": "message", "content": []},
+        start_time=_datetime(2026, 1, 1),
+        end_time=_datetime(2026, 1, 1),
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert payload is not None
+    assert payload["recovered_provider_errors"] == recorded
+    assert payload["messages"] == original_body["messages"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("trigger", "error_body", "request_body", "expected_retried_body"),
+    [
+        (
+            "tool_call_index_strip",
+            {
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "unknown field: parameter index is not a valid field",
+                }
+            },
+            {
+                "model": "mistral-large-3",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "index": 0,
+                                "type": "function",
+                                "function": {"name": "f", "arguments": "{}"},
+                            }
+                        ],
+                    }
+                ],
+            },
+            {
+                "model": "mistral-large-3",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                        ],
+                    }
+                ],
+            },
+        ),
+        (
+            "extra_params_drop",
+            {
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Extra parameters ['stream_options'] are not allowed when extra-parameters is not set or set to be 'error'. Set extra-parameters to 'pass-through' to pass to the model.",
+                }
+            },
+            {
+                "model": "Kimi-K2.6",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream_options": {"include_usage": True},
+            },
+            {
+                "model": "Kimi-K2.6",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        ),
+        (
+            "tool_extra_fields_drop",
+            {
+                "error": {
+                    "type": "unprocessable_entity",
+                    "message": json.dumps(
+                        {
+                            "detail": [
+                                {
+                                    "type": "extra_forbidden",
+                                    "loc": ["body", "tools", 0, "strict"],
+                                    "msg": "Extra inputs are not permitted: tools[0].strict",
+                                }
+                            ]
+                        }
+                    ),
+                }
+            },
+            {
+                "model": "mistral-large-3",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "strict": True, "function": {"name": "f", "parameters": {}}}],
+            },
+            {
+                "model": "mistral-large-3",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}],
+            },
+        ),
+    ],
+)
+async def test_common_async_call_records_recovered_provider_4xx_and_preserves_original_request(
+    caplog: pytest.LogCaptureFixture,
+    trigger: str,
+    error_body: dict[str, object],
+    request_body: dict[str, object],
+    expected_retried_body: dict[str, object],
+) -> None:
+    import copy as _copy
+    import logging as _logging
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+    from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
+
+    url: Final = "https://example.services.ai.azure.com/models/chat/completions"
+    original_body: Final = _copy.deepcopy(request_body)
+    working_body: Final = _copy.deepcopy(request_body)
+    first_response: Final = httpx.Response(422, json=error_body, request=httpx.Request("POST", url))
+    second_response: Final = httpx.Response(
+        200,
+        json={"id": "chatcmpl-1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]},
+        request=httpx.Request("POST", url),
+    )
+    http_client: Final = AsyncMock(spec=AsyncHTTPHandler)
+    http_client.post = AsyncMock(
+        side_effect=[
+            httpx.HTTPStatusError("422", request=first_response.request, response=first_response),
+            second_response,
+        ]
+    )
+
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=str(working_body["model"]),
+        messages=working_body["messages"],
+        stream=False,
+        call_type="acompletion",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id="call-http-async-1",
+        function_id="fn-http-async-1",
+    )
+    logging_obj.model_call_details["messages"] = working_body["messages"]
+    logging_obj.model_call_details["input"] = working_body["messages"]
+    logging_obj.model_call_details["additional_args"] = {"complete_input_dict": working_body}
+
+    with caplog.at_level(_logging.WARNING, logger="LiteLLM"):
+        resp: Final = await BaseLLMHTTPHandler()._make_common_async_call(
+            async_httpx_client=http_client,
+            provider_config=AzureAIStudioConfig(),
+            api_base=url,
+            headers={},
+            data=working_body,
+            timeout=5.0,
+            litellm_params={"drop_params": True},
+            logging_obj=logging_obj,
+        )
+
+    assert resp.status_code == 200
+    assert http_client.post.await_count == 2
+
+    retry_warnings: Final = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == _logging.WARNING and "retrying after a recoverable HTTP error" in r.getMessage()
+    ]
+    assert len(retry_warnings) == 1
+    assert "status=422" in retry_warnings[0]
+    assert f"trigger={trigger}" in retry_warnings[0]
+    assert f"model={original_body['model']}" in retry_warnings[0]
+    assert "attempt=2/2" in retry_warnings[0]
+
+    recorded: Final = logging_obj.model_call_details["recovered_provider_errors"]
+    assert len(recorded) == 1
+    assert recorded[0]["attempt"] == 1
+    assert recorded[0]["status_code"] == 422
+    assert recorded[0]["trigger"] == trigger
+    assert recorded[0]["error_message"]
+
+    assert working_body == original_body
+    assert logging_obj.model_call_details["messages"] == original_body["messages"]
+    assert logging_obj.model_call_details["input"] == original_body["messages"]
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"] == original_body
+    assert logging_obj.model_call_details["retried_request_body"] == expected_retried_body
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj={"id": "chatcmpl-1", "choices": []},
+        start_time=_datetime(2026, 1, 1),
+        end_time=_datetime(2026, 1, 1),
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert payload is not None
+    assert payload["recovered_provider_errors"] == recorded
+    assert payload["messages"] == original_body["messages"]
+
+
+def test_common_sync_call_records_recovered_provider_4xx_and_preserves_original_request(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import copy as _copy
+    import logging as _logging
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
+
+    url: Final = "https://example.services.ai.azure.com/models/chat/completions"
+    original_body: Final[dict[str, object]] = {
+        "model": "Kimi-K2.6",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream_options": {"include_usage": True},
+    }
+    working_body: Final = _copy.deepcopy(original_body)
+    first_response: Final = httpx.Response(
+        422,
+        json={
+            "error": {
+                "type": "invalid_request_error",
+                "message": "Extra parameters ['stream_options'] are not allowed when extra-parameters is not set or set to be 'error'. Set extra-parameters to 'pass-through' to pass to the model.",
+            }
+        },
+        request=httpx.Request("POST", url),
+    )
+    second_response: Final = httpx.Response(
+        200,
+        json={"id": "chatcmpl-2", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]},
+        request=httpx.Request("POST", url),
+    )
+    http_client: Final = Mock(spec=HTTPHandler)
+    http_client.post = Mock(
+        side_effect=[
+            httpx.HTTPStatusError("422", request=first_response.request, response=first_response),
+            second_response,
+        ]
+    )
+
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="Kimi-K2.6",
+        messages=working_body["messages"],
+        stream=False,
+        call_type="completion",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id="call-http-sync-1",
+        function_id="fn-http-sync-1",
+    )
+    logging_obj.model_call_details["messages"] = working_body["messages"]
+    logging_obj.model_call_details["additional_args"] = {"complete_input_dict": working_body}
+
+    with caplog.at_level(_logging.WARNING, logger="LiteLLM"):
+        resp: Final = BaseLLMHTTPHandler()._make_common_sync_call(
+            sync_httpx_client=http_client,
+            provider_config=AzureAIStudioConfig(),
+            api_base=url,
+            headers={},
+            data=working_body,
+            timeout=5.0,
+            litellm_params={"drop_params": True},
+            logging_obj=logging_obj,
+        )
+
+    assert resp.status_code == 200
+    assert http_client.post.call_count == 2
+    assert any(
+        r.levelno == _logging.WARNING
+        and "status=422" in r.getMessage()
+        and "trigger=extra_params_drop" in r.getMessage()
+        and "attempt=2/2" in r.getMessage()
+        for r in caplog.records
+    )
+    assert working_body == original_body
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"] == original_body
+    assert logging_obj.model_call_details["retried_request_body"] == {
+        "model": "Kimi-K2.6",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    assert len(logging_obj.model_call_details["recovered_provider_errors"]) == 1
+    assert logging_obj.model_call_details["recovered_provider_errors"][0]["trigger"] == "extra_params_drop"
+
+
+@pytest.mark.asyncio
+async def test_common_async_call_does_not_retry_signed_json_body() -> None:
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    handler: Final = BaseLLMHTTPHandler()
+    provider_config: Final = AzureAIStudioConfig()
+    request_body: Final[dict[str, object]] = {
+        "model": "Llama-3.3-70B-Instruct",
+        "messages": [{"role": "user", "content": "hi"}],
+        "extra_param": "bad",
+    }
+    signed_bytes: Final = json.dumps(request_body).encode("utf-8")
+    logging_obj: Final = Logging(
+        model="Llama-3.3-70B-Instruct",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id="call-signed-no-retry",
+        function_id="fn-signed-no-retry",
+    )
+    req: Final = httpx.Request("POST", "https://example.azure.ai/chat/completions")
+    err_resp: Final = httpx.Response(
+        422,
+        json={"error": {"message": "Extra inputs are not permitted: extra_param"}},
+        request=req,
+    )
+    post_calls: Final[list[object]] = []
+
+    async def fake_post(*args: object, **kwargs: object) -> httpx.Response:
+        post_calls.append(kwargs.get("data"))
+        raise httpx.HTTPStatusError("422", request=req, response=err_resp)
+
+    async_client: Final = AsyncHTTPHandler()
+    setattr(async_client, "post", fake_post)
+
+    with pytest.raises(BaseLLMException):
+        await handler._make_common_async_call(
+            async_httpx_client=async_client,
+            provider_config=provider_config,
+            api_base="https://example.azure.ai/chat/completions",
+            headers={"Authorization": "AWS4-HMAC-SHA256 ..."},
+            data=request_body,
+            timeout=5.0,
+            litellm_params={"drop_params": True},
+            logging_obj=logging_obj,
+            signed_json_body=signed_bytes,
+        )
+
+    assert post_calls == [signed_bytes]
+    assert "recovered_provider_errors" not in logging_obj.model_call_details
+    assert "retried_request_body" not in logging_obj.model_call_details
 
 
 def test_base_responses_config_sign_request_is_noop_by_default():
@@ -7062,17 +7638,28 @@ async def _search_through(transport: httpx.MockTransport, is_async: bool) -> obj
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    ("api_base", "explicit_header", "expected_session"),
+    ("api_base", "configured_header", "explicit_header", "expected_header", "expected_session"),
     [
-        ("https://opencode.ai/inference/go/anthropic", None, "conversation-123"),
-        ("https://opencode.ai/inference/go/anthropic", "caller-override", "caller-override"),
-        ("https://other.example", None, None),
+        ("https://opencode.ai/inference/go/anthropic", None, None, "x-opencode-session", "conversation-123"),
+        ("https://opencode.ai/inference/go/anthropic", None, "caller-override", "x-opencode-session", "caller-override"),
+        ("https://other.example", None, None, "x-opencode-session", None),
+        ("https://other.example", "x-session-affinity", None, "x-session-affinity", "conversation-123"),
+        ("https://other.example", "anthropic-beta", None, "anthropic-beta", None),
+        (
+            "https://opencode.ai/inference/go/anthropic",
+            "x-session-affinity",
+            None,
+            "x-session-affinity",
+            "conversation-123",
+        ),
     ],
 )
-async def test_messages_opencode_session_header(
+async def test_messages_sends_the_session_in_the_configured_or_default_affinity_header(
     stream: bool,
     api_base: str,
+    configured_header: str | None,
     explicit_header: str | None,
+    expected_header: str,
     expected_session: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -7113,6 +7700,7 @@ async def test_messages_opencode_session_header(
             api_key="test-key",
             stream=stream,
             litellm_session_id="conversation-123",
+            provider_affinity_header=configured_header,
             client=upstream,
             extra_headers={"X-OpenCode-Session": explicit_header} if explicit_header else {"x-existing": "unchanged"},
         )
@@ -7126,7 +7714,7 @@ async def test_messages_opencode_session_header(
         await upstream.close()
     sent: Final = received.get_nowait()
     assert str(sent.url) == f"{api_base}/v1/messages"
-    assert sent.headers.get("x-opencode-session") == expected_session
+    assert sent.headers.get(expected_header) == expected_session
     assert sent.headers["x-api-key"] == "test-key"
     assert json.loads(sent.content) == {
         "model": "claude-haiku-5-5",
@@ -7892,6 +8480,24 @@ async def test_gemini_image_fan_out_prices_each_request_on_its_own_tokens(route:
 
     assert one_image > 0
     assert await cost(3) == pytest.approx(3 * one_image)
+
+
+@pytest.mark.parametrize("route", ["generation", "edit"])
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_gemini_image_fan_out_charges_the_fixed_margin_once_per_caller_request(
+    route: str, is_async: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def cost(n: int) -> float:
+        logging_obj: Final = _gemini_image_log(route)
+        response: Final = await _gemini_images(_GeminiImageUpstream(), route, is_async, {"n": n}, logging_obj)
+        return logging_obj.response_cost_calculator(result=response) or 0.0
+
+    one_image_without_margin: Final = await cost(1)
+    monkeypatch.setattr(litellm, "cost_margin_config", {"gemini": {"percentage": 0.1, "fixed_amount": 0.5}})
+
+    assert one_image_without_margin > 0
+    assert await cost(3) == pytest.approx(3 * one_image_without_margin * 1.1 + 0.5)
 
 
 def test_merged_image_response_keeps_billing_metadata_without_sharing_it_with_the_first_response() -> None:
@@ -8780,7 +9386,6 @@ def test_a_three_turn_bridged_conversation_maps_each_overlong_id_the_same_way_ev
     assert len({call_id for _, call_id in sent[2]}) == 3, sent
 
 
-
 _OVERLONG_HISTORY_IDS: Final = [_OVERLONG_FUNCTION_ID] * 2 + [_OVERLONG_CUSTOM_ID] * 2
 
 
@@ -8844,8 +9449,6 @@ async def test_an_async_fake_streamed_responses_dispatch_bounds_call_ids_only_fo
         await client.close()
 
     _assert_fake_streamed_call_ids(sent.body, event_types, bounded=bridged)
-
-
 
 
 _FOREIGN_REASONING_BLOB: Final = "gAAAA_minted_by_another_account"
@@ -9127,3 +9730,61 @@ async def test_a_switched_thread_replaying_sdk_output_objects_resends_without_th
         [{"type": "summary_text", "text": "I should read the file"}]
     ]
     assert not _carries_foreign_reasoning(resent)
+
+
+def test_snapshot_original_request_before_retry_survives_uncopyable_messages() -> None:
+    from pydantic import BaseModel, ConfigDict, PrivateAttr
+
+    class _UncopyableMessage(BaseModel):
+        model_config = ConfigDict(frozen=True)
+        role: str = "user"
+        content: str = "hi"
+        _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+    uncopyable_msg: Final = _UncopyableMessage()
+    uncopyable_messages: Final[list[object]] = [uncopyable_msg]
+    request_body: Final[dict[str, object]] = {
+        "model": "claude-sonnet-4-6",
+        "messages": uncopyable_messages,
+        "thinking": {"type": "enabled"},
+    }
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="claude-sonnet-4-6",
+        messages=uncopyable_messages,
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-anthropic-uncopyable-messages",
+        function_id="fn-anthropic-uncopyable-messages",
+    )
+    logging_obj.model_call_details["messages"] = uncopyable_messages
+    logging_obj.model_call_details["additional_args"] = {"complete_input_dict": request_body}
+
+    BaseLLMHTTPHandler._snapshot_original_request_before_retry(logging_obj, request_body)
+
+    assert logging_obj.model_call_details["messages"] is uncopyable_messages
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"] is request_body
+
+    copyable_messages: Final[list[dict[str, str]]] = [{"role": "user", "content": "hi"}]
+    mixed_body: Final[dict[str, object]] = {
+        "model": "claude-sonnet-4-6",
+        "messages": copyable_messages,
+        "custom": uncopyable_msg,
+    }
+    mixed_logging_obj: Final = LiteLLMLoggingObj(
+        model="claude-sonnet-4-6",
+        messages=copyable_messages,
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-anthropic-uncopyable-body",
+        function_id="fn-anthropic-uncopyable-body",
+    )
+    mixed_logging_obj.model_call_details["messages"] = copyable_messages
+    mixed_logging_obj.model_call_details["additional_args"] = {"complete_input_dict": mixed_body}
+
+    BaseLLMHTTPHandler._snapshot_original_request_before_retry(mixed_logging_obj, mixed_body)
+    copyable_messages.append({"role": "assistant", "content": "mutated"})
+
+    assert mixed_logging_obj.model_call_details["messages"] == [{"role": "user", "content": "hi"}]
+    assert mixed_logging_obj.model_call_details["additional_args"]["complete_input_dict"] is mixed_body

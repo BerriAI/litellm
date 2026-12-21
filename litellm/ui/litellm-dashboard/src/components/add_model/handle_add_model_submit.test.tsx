@@ -35,6 +35,24 @@ describe("prepareModelAddRequest", () => {
     expect(deployment.modelInfoObj.team_id).toBe("team-123");
   });
 
+  it("keeps a saved subscription on the Anthropic deployment", async () => {
+    const [deployment] = (await prepareModelAddRequest(
+      {
+        custom_llm_provider: "Anthropic",
+        model_mappings: [{ public_name: "personal", litellm_model: "claude-sonnet-5-5" }],
+        litellm_credential_name: "personal-claude",
+      },
+      "token",
+      null,
+    ))!;
+
+    expect(deployment.litellmParamsObj).toMatchObject({
+      model: "claude-sonnet-5-5",
+      custom_llm_provider: "anthropic",
+      litellm_credential_name: "personal-claude",
+    });
+  });
+
   it("converts both cache write tiers from per-million to per-token", async () => {
     const formValues = {
       model_mappings: [{ public_name: "claude-sonnet", litellm_model: "anthropic/claude-sonnet-4-6" }],
@@ -186,14 +204,14 @@ describe("prepareModelAddRequest", () => {
   it("saves the selected mode under model_info", async () => {
     const formValues = {
       model_mappings: [{ public_name: "Jev", litellm_model: "typesafe/jev-latest" }],
-      mode: "evaluation",
+      mode: "decisions",
     };
 
     const deployments = await prepareModelAddRequest({ ...formValues }, "token", null);
 
     expect(deployments).toHaveLength(1);
     const [deployment] = deployments!;
-    expect(deployment.modelInfoObj.mode).toBe("evaluation");
+    expect(deployment.modelInfoObj.mode).toBe("decisions");
     expect(deployment.litellmParamsObj).not.toHaveProperty("mode");
   });
 

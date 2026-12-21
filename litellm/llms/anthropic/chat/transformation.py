@@ -27,6 +27,7 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_MINIMAL_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
     DROP_UNSUPPORTED_PARAMS_HINT,
+    JSON_MODE_PREAMBLE_TEXT_KEY,
     RESPONSE_FORMAT_TOOL_NAME,
     RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION,
 )
@@ -45,6 +46,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
     subscript,
 )
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     defs_unpacked,
     invalid_type_message,
@@ -96,6 +98,7 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_HOSTED_TOOLS,
     ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
+    FIRST_PARTY_ANTHROPIC_API_PROVIDERS,
     AllAnthropicPassThroughMessageValues,
     AllAnthropicToolsValues,
     AnthropicCodeExecutionTool,
@@ -111,6 +114,7 @@ from litellm.types.llms.anthropic import (
     AnthropicThinkingParam,
     AnthropicWebSearchTool,
     AnthropicWebSearchUserLocation,
+    advisor_iteration,
 )
 from litellm.types.llms.openai import (
     REASONING_EFFORT,
@@ -160,6 +164,7 @@ from ..common_utils import (
     disables_thinking,
     drop_clear_thinking_edits_for_model,
     eager_input_streaming_flag,
+    is_malformed_billing_header,
     process_anthropic_headers,
     refusal_params,
     requests_thinking,
@@ -217,6 +222,11 @@ _NATIVE_OUTPUT_STRING_FORMATS: Final = frozenset(
 NATIVE_OUTPUT_MAX_UNION_PARAMETERS: Final = 16
 NATIVE_OUTPUT_MAX_OPTIONAL_PARAMETERS: Final = 24
 NATIVE_OUTPUT_MAX_GRAMMAR_BRANCHES: Final = 2048
+
+
+def _iteration_tokens(iteration: Mapping[str, object], field: str) -> int:
+    count: Final = iteration.get(field)
+    return int(count) if isinstance(count, (int, float)) and 0 < count < float("inf") else 0
 
 
 def _tool_call_ids_failing(
@@ -637,6 +647,8 @@ class _AnthropicUsageIteration(TypedDict, total=False):
     cache_creation_input_tokens: ReadOnly[int | None]
     cache_read_input_tokens: ReadOnly[int | None]
     cache_creation: ReadOnly[_AnthropicCacheCreation]
+    type: ReadOnly[str | None]
+    model: ReadOnly[str | None]
 
 
 class _AnthropicToolResultBlock(TypedDict, total=False):
@@ -834,11 +846,18 @@ DROP_UNSUPPORTED_ADAPTIVE_THINKING_WARNING: Final = (
 DROP_UNSUPPORTED_SPEED_WARNING: Final = (
     "Dropping unsupported `speed` for model=%s (drop_params=True). Fast mode is only supported on select Opus models."
 )
-SERVICE_TIER_PROVIDERS: Final = frozenset({"anthropic", "azure_ai"})
+SERVICE_TIER_PROVIDERS: Final = FIRST_PARTY_ANTHROPIC_API_PROVIDERS | {"azure_ai"}
 
 OPENAI_TO_ANTHROPIC_SERVICE_TIER: Final = MappingProxyType(
     {"auto": "auto", "default": "standard_only", "standard_only": "standard_only"}
 )
+
+ANTHROPIC_TO_OPENAI_SERVICE_TIER: Final = MappingProxyType({"standard_only": "default"})
+
+
+def openai_service_tier(anthropic_tier: str) -> str:
+    return ANTHROPIC_TO_OPENAI_SERVICE_TIER.get(anthropic_tier, anthropic_tier)
+
 
 DROP_UNSUPPORTED_SERVICE_TIER_WARNING: Final = (
     "Dropping unsupported `service_tier` for model=%s (drop_params=True). "
@@ -1083,14 +1102,20 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
     def _model_supports_speed_param(model: str, custom_llm_provider: str | None = None) -> bool:
         """Whether the model accepts Anthropic's ``speed`` parameter (fast mode).
 
-        Fast mode is direct Anthropic API-only (not Bedrock, Vertex, or Azure).
+        Fast mode is first-party Claude API-only (not Bedrock, Vertex, or Azure).
         Those providers strip their prefix before this shared transform runs, so a
         bare ``claude-opus-4-8`` would otherwise resolve to the direct-API entry;
-        the routed provider is checked explicitly to keep them out.
+        the routed provider is checked explicitly to keep them out, and each
+        first-party host reads its own entry, since they offer fast mode on different models.
         """
-        if custom_llm_provider is not None and custom_llm_provider != "anthropic":
+        if custom_llm_provider is not None and custom_llm_provider not in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
             return False
-        return AnthropicModelInfo._get_exact_model_capability(model, "supports_speed") is True
+        return (
+            AnthropicModelInfo._get_exact_model_capability(
+                AnthropicModelInfo._host_model_map_key(model, custom_llm_provider), "supports_speed"
+            )
+            is True
+        )
 
     @staticmethod
     def _maybe_drop_speed_param(
@@ -2559,6 +2584,19 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         """
         return False
 
+    def should_strip_malformed_billing_metadata(self) -> bool:
+        """
+        Whether to drop system blocks that carry the billing prefix without Claude Code's fields.
+
+        Hosts that keep Claude Code's block and answer 400 to any other use of the prefix override this to True.
+        """
+        return False
+
+    def _strips_billing_metadata(self, text: str) -> bool:
+        if self.should_strip_billing_metadata():
+            return text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+        return self.should_strip_malformed_billing_metadata() and is_malformed_billing_header(text)
+
     def translate_system_message(self, messages: list[AllMessageValues]) -> list[AnthropicSystemMessageContent]:
         """
         Translate system message to anthropic format.
@@ -2573,12 +2611,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 system_prompt_indices.append(idx)
                 system_message_block = ChatCompletionSystemMessage(**message)
                 if isinstance(system_message_block["content"], str):
-                    # Skip empty text blocks - Anthropic API raises errors for empty text
-                    if not system_message_block["content"]:
+                    if not system_message_block["content"].strip():
                         continue
-                    if self.should_strip_billing_metadata() and system_message_block["content"].startswith(
-                        ANTHROPIC_BILLING_METADATA_PREFIX
-                    ):
+                    if self._strips_billing_metadata(system_message_block["content"]):
                         continue
                     anthropic_system_message_content = AnthropicSystemMessageContent(
                         type="text",
@@ -2589,15 +2624,14 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     anthropic_system_message_list.append(anthropic_system_message_content)
                 elif isinstance(message["content"], list):
                     for _content in message["content"]:
-                        # Skip empty text blocks - Anthropic API raises errors for empty text
                         text_value = _content.get("text")
-                        if _content.get("type") == "text" and not text_value:
+                        is_blank_text = not text_value.strip() if isinstance(text_value, str) else not text_value
+                        if _content.get("type") == "text" and is_blank_text:
                             continue
                         if (
-                            self.should_strip_billing_metadata()
-                            and _content.get("type") == "text"
-                            and text_value
-                            and text_value.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+                            _content.get("type") == "text"
+                            and isinstance(text_value, str)
+                            and self._strips_billing_metadata(text_value)
                         ):
                             continue
                         anthropic_system_message_content = AnthropicSystemMessageContent(
@@ -3381,7 +3415,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         self,
         usage_object: Mapping[str, Any],
         reasoning_content: str | None,
-        completion_response: dict | None = None,
+        completion_response: dict[str, Any] | None = None,
         speed: str | None = None,
     ) -> Usage:
         # NOTE: Sometimes the usage object has None set explicitly for token counts, meaning .get() & key access returns None, and we need to account for this
@@ -3392,7 +3426,12 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         _usage: Final = usage_object
         cache_creation_input_tokens: int = 0
         cache_read_input_tokens: int = 0
-        iterations: Final[Sequence[_AnthropicUsageIteration] | None] = _usage.get("iterations")
+        reported_iterations: Final[Sequence[_AnthropicUsageIteration] | None] = _usage.get("iterations")
+        iterations: Final = (
+            tuple(it for it in reported_iterations if advisor_iteration(it) is None)
+            if reported_iterations
+            else reported_iterations
+        )
         usage_cache_creation: Final[_AnthropicCacheCreation | None] = _usage.get("cache_creation")
         cache_creation_token_details: Final = self._resolve_cache_creation_token_details(
             iterations, usage_cache_creation
@@ -3409,10 +3448,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         resolved_speed: Final = raw_speed if isinstance(raw_speed, str) else speed
 
         if iterations:
-            prompt_tokens = sum(it.get("input_tokens", 0) or 0 for it in iterations)
-            completion_tokens = sum(it.get("output_tokens", 0) or 0 for it in iterations)
-            cache_creation_input_tokens = sum(it.get("cache_creation_input_tokens", 0) or 0 for it in iterations)
-            cache_read_input_tokens = sum(it.get("cache_read_input_tokens", 0) or 0 for it in iterations)
+            prompt_tokens = sum(_iteration_tokens(it, "input_tokens") for it in iterations)
+            completion_tokens = sum(_iteration_tokens(it, "output_tokens") for it in iterations)
+            cache_creation_input_tokens = sum(_iteration_tokens(it, "cache_creation_input_tokens") for it in iterations)
+            cache_read_input_tokens = sum(_iteration_tokens(it, "cache_read_input_tokens") for it in iterations)
             prompt_tokens += cache_creation_input_tokens + cache_read_input_tokens
 
         if not iterations:
@@ -3470,7 +3509,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             cache_creation_input_tokens=cache_creation_input_tokens,
             cache_read_input_tokens=cache_read_input_tokens,
             completion_tokens_details=completion_token_details,
-            iterations=iterations,
+            iterations=reported_iterations,
             server_tool_use=(
                 ServerToolUse(
                     web_search_requests=web_search_requests,
@@ -3536,9 +3575,20 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             for result in _RESPONSE_BLOCKS.validate_python(web_search_results)
             if isinstance((tool_use_id := result.get("tool_use_id")), str)
         }
+        tool_uses: Final = tuple(filter(None, map(_hosted_web_tool_use, blocks)))
+        tool_use_ids: Final = frozenset(call_id for call_id, _, _ in tool_uses)
         return [
-            _hosted_web_call(call_id, tool_name, tool_input, results_by_call.get((call_id, f"{tool_name}_tool_result")))
-            for call_id, tool_name, tool_input in filter(None, map(_hosted_web_tool_use, blocks))
+            *(
+                _hosted_web_call(call_id, str(result_type).removesuffix("_tool_result"), {}, result)
+                for (call_id, result_type), result in results_by_call.items()
+                if call_id not in tool_use_ids
+            ),
+            *(
+                _hosted_web_call(
+                    call_id, tool_name, tool_input, results_by_call.get((call_id, f"{tool_name}_tool_result"))
+                )
+                for call_id, tool_name, tool_input in tool_uses
+            ),
         ]
 
     def _build_provider_specific_fields(
@@ -3646,6 +3696,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 if isinstance(_name, str) and _name in tool_name_reverse_map:
                     fn["name"] = tool_name_reverse_map[_name]
 
+        model_text_content: Final = text_content
         if (
             prefix_prompt is not None
             and not text_content.startswith(prefix_prompt)
@@ -3695,6 +3746,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             json_mode_fields: Final = {
                 **stop_reason_fields,
                 **({} if input_transformations is None else {"input_transformations": input_transformations}),
+                **(
+                    {JSON_MODE_PREAMBLE_TEXT_KEY: model_text_content}
+                    if model_text_content and model_text_content.strip()
+                    else {}
+                ),
             }
             if json_mode_fields:
                 json_mode_message.provider_specific_fields = json_mode_fields
@@ -3709,13 +3765,16 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         model_response.hidden_params["original_response"] = completion_response["content"]
         model_response.choices[0].finish_reason = map_finish_reason(completion_response["stop_reason"])
 
-        usage: Final = self.calculate_usage(
-            usage_object=completion_response["usage"],
-            reasoning_content=reasoning_content,
-            completion_response=completion_response,
-            speed=speed,
-        )
-        setattr(model_response, "usage", usage)
+        if "usage" in completion_response and completion_response["usage"] is not None:
+            usage: Final = self.calculate_usage(
+                usage_object=completion_response["usage"],
+                reasoning_content=reasoning_content,
+                completion_response=completion_response,
+                speed=speed,
+            )
+            setattr(model_response, "usage", usage)
+        elif hasattr(model_response, "usage"):
+            delattr(model_response, "usage")
 
         model_response.created = int(time.time())
         model_response.model = completion_response["model"]
@@ -3802,6 +3861,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             tool_name_reverse_map=tool_name_reverse_map,
             response_format_schema=response_format_schema,
         )
+        if litellm_params.get("anthropic_auth_type") == "claude_subscription":
+            set_hidden_param(model_response, "custom_llm_provider", "anthropic")
+            set_hidden_param(model_response, "anthropic_auth_type", "claude_subscription")
         return model_response
 
     @staticmethod

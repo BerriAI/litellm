@@ -15,8 +15,14 @@ from typing_extensions import TypeIs
 
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.clickhouse.clickhouse_spend_logger import spend_log_row_from_payload
-from litellm.integrations.clickhouse.spend_log_types import SpendLogPayload
+from litellm.integrations.clickhouse.spend_log_types import SpendLogPayload, SpendLogRecord
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.lens.collection import (
+    collection_state,
+    quotes_content,
+    saved_collection,
+    without_quoted_content,
+)
 from litellm.integrations.lens.policy import lens_owner_restrictions, lens_policy_for_call
 
 if TYPE_CHECKING:
@@ -29,6 +35,7 @@ MAX_BATCH_BYTES: Final = 4 * 1024 * 1024
 SHUTDOWN_SECONDS: Final = 3.0
 _PAYLOAD: Final = TypeAdapter(SpendLogPayload)
 _EXPORTED_FIELDS: Final = frozenset(SpendLogPayload.__annotations__) - {"messages", "response"}
+_METADATA: Final = TypeAdapter(dict[str, object])
 
 
 class ExportFailure(Enum):
@@ -96,15 +103,31 @@ def encode_record(value: Mapping[str, object]) -> bytes | ExportFailure:
         return ExportFailure.INVALID
 
 
-def _encoded(raw: object, kwargs: Mapping[str, object]) -> bytes | ExportFailure | None:
-    """The request record ready to send, why it cannot be sent, or None for a call that is not an LLM request."""
+def _record(raw: object, kwargs: Mapping[str, object]) -> SpendLogRecord | ExportFailure | None:
+    """The request record, why it cannot be sent, or None for a call that is not an LLM request."""
     checked: Final = _check_size(raw, MAX_EVENT_BYTES)
     if isinstance(checked, ExportFailure):
         return checked
     payload: Final = _PAYLOAD.validate_python(raw)
     if str(payload.get("call_type", "")).startswith(("/v1/traces", "/v1/logs")):
         return None
-    return encode_record(spend_log_row_from_payload(payload, kwargs))
+    return spend_log_row_from_payload(payload, kwargs)
+
+
+def _without_content(row: Mapping[str, object]) -> Mapping[str, object]:
+    """The same record without what can quote the conversation: the provider's error text, prompt template inputs,
+    and the arguments, results, and searches of tool calls."""
+    metadata: Final = row.get("metadata")
+    if not isinstance(metadata, str) or not quotes_content(metadata):
+        return {**row, "error_str": ""}
+    kept: Final = without_quoted_content(_METADATA.validate_json(metadata))
+    return {**row, "error_str": "", "metadata": json.dumps(kept)}
+
+
+def _awaits_a_saved_default() -> bool:
+    """A gateway whose administrator can choose who is collected sends no cost record until a default is saved,
+    the same moment its traces start. One with no database has nowhere to save a default and keeps sending."""
+    return collection_state() is not None and saved_collection() is None
 
 
 def _exported_fields(raw: object) -> object:
@@ -216,13 +239,20 @@ class LensExporter(CustomLogger):
         policy: Final = lens_policy_for_call(kwargs)
         if raw is None or self.closed or not policy.enabled:
             return
+        if _awaits_a_saved_default():
+            return
         if self.buffered_events >= MAX_BUFFER_EVENTS or self.buffered_bytes >= MAX_BUFFER_BYTES:
             self._drop(1)
             return
         try:
-            record: Final = _encoded(_exported_fields(raw), kwargs)
-            if record is None:
+            row: Final = _record(_exported_fields(raw), kwargs)
+            if row is None:
                 return
+            record: Final = (
+                row
+                if isinstance(row, ExportFailure)
+                else encode_record(_without_content(row) if policy.message_content is False else row)
+            )
             if isinstance(record, ExportFailure):
                 self._drop(1)
                 self._log_failure(record.value)

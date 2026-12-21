@@ -23,6 +23,12 @@ const baseInput: KeyCreateInput = {
 const build = (formValues: Record<string, unknown>, overrides: Partial<KeyCreateInput> = {}): KeyPayloadResult =>
   buildKeyCreatePayload({ ...baseInput, ...overrides, formValues });
 
+it("sends the IP allowlist as an array of addresses and CIDRs", () => {
+  expect(build({ allowed_ips: "192.0.2.1, 2001:db8::/32, " })).toMatchObject({
+    payload: { allowed_ips: ["192.0.2.1", "2001:db8::/32"] },
+  });
+});
+
 it.each([false, true])("stores an explicit Lens creation choice %s without dropping metadata", (enabled) => {
   const result = build({ metadata: JSON.stringify({ note: "keep" }) }, { lensPolicy: enabled });
   expect(result.kind).toBe("ok");

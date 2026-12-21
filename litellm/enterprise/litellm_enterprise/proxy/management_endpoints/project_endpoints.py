@@ -10,6 +10,7 @@ Endpoints for /project operations
 
 #### PROJECT MANAGEMENT ####
 
+import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Protocol, cast
@@ -29,11 +30,12 @@ from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import delete_cached_project_object
 from litellm.proxy.auth.auth_utils import BatchLimitRequest, enforce_batch_limits_are_admin_only
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.timezone_utils import budget_duration_error, get_budget_reset_time, keeps_budget_reset
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
 from litellm.proxy.management.teams.authz import TEAM_OR_ORG_ADMIN, TeamAccess, is_team_admin, is_team_member
 from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.management.users.service import org_admin_org_ids
-from litellm.proxy.management_endpoints.common_utils import _set_object_metadata_field
+from litellm.proxy.management_endpoints.common_utils import _set_object_metadata_field, validate_budget_duration
 from litellm.proxy.management_endpoints.team_admin_field_permissions import team_admin_may_manage_projects
 from litellm.proxy.management_helpers.batch_allocation_guard import reject_batch_allocations_over_proxy_pools
 from litellm.proxy.management_helpers.customer_hierarchy import BUDGET_REFERENCE_FIELDS
@@ -56,7 +58,7 @@ from litellm.repositories.base_repository import record_to_dict
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.project_repository import ProjectRepository
+from litellm.repositories.project_repository import ProjectRepository, project_model_spend
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
@@ -451,6 +453,22 @@ def _project_budget_tx(tx: "Prisma") -> _ProjectBudgetTx:
     return tx  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
 
 
+def _budget_reset_for_duration(budget_duration: object, stored: Mapping[str, object]) -> Mapping[str, object]:
+    stored_duration: Final = stored.get("budget_duration")
+    stored_reset_at: Final = stored.get("budget_reset_at")
+    if (
+        not isinstance(budget_duration, str)
+        or budget_duration_error(budget_duration) is not None
+        or keeps_budget_reset(
+            budget_duration,
+            stored_duration if isinstance(stored_duration, str) else None,
+            stored_reset_at if isinstance(stored_reset_at, datetime) else None,
+        )
+    ):
+        return {}
+    return {"budget_reset_at": get_budget_reset_time(budget_duration=budget_duration)}
+
+
 async def _budget_has_other_references(tx: _ProjectBudgetTx, budget_id: str, project_id: str) -> bool:
     held_only_by_project: Final = await tx.litellm_budgettable.count(
         where={
@@ -487,6 +505,7 @@ async def _copy_budget_for_project(
             **_jsonified(prisma_client, carried),
             **({"budget_limits": Json(carried["budget_limits"])} if "budget_limits" in carried else {}),
             **budget_updates,
+            **_budget_reset_for_duration(budget_updates.get("budget_duration"), shared),
             "created_by": actor,
             "updated_by": actor,
         }
@@ -510,8 +529,19 @@ async def _write_project_budget_limits(
         if not isinstance(budget_id, str):
             return None
         if not await _budget_has_other_references(tx, budget_id, project_id):
+            stored_row: Final = (
+                await tx.litellm_budgettable.find_unique(where={"budget_id": budget_id})
+                if "budget_duration" in budget_updates
+                else None
+            )
+            stored: Final = _BUDGET_ROW.validate_python(record_to_dict(stored_row)) if stored_row is not None else {}
             await tx.litellm_budgettable.update(
-                where={"budget_id": budget_id}, data={**budget_updates, "updated_by": actor}
+                where={"budget_id": budget_id},
+                data={
+                    **budget_updates,
+                    **_budget_reset_for_duration(budget_updates.get("budget_duration"), stored),
+                    "updated_by": actor,
+                },
             )
             return None
         own_budget_id: Final = await _copy_budget_for_project(
@@ -534,7 +564,12 @@ async def _create_budget_for_project(
     _budget_data = {k: v for k, v in _json_data.items() if k in budget_params}
     budget_row = LiteLLM_BudgetTable.model_validate(_budget_data)
 
-    new_budget = _jsonified(prisma_client, budget_row.model_dump(exclude_none=True))
+    reset: Final = (
+        {"budget_reset_at": get_budget_reset_time(budget_duration=budget_row.budget_duration)}
+        if budget_row.budget_duration is not None and budget_duration_error(budget_row.budget_duration) is None
+        else {}
+    )
+    new_budget = _jsonified(prisma_client, {**budget_row.model_dump(exclude_none=True), **reset})
 
     _budget: Final = await _budget_table(prisma_client).create(
         data={
@@ -691,6 +726,8 @@ async def new_project(
                     "error": "Project management is an enterprise feature. " + CommonProxyErrors.not_premium_user.value
                 },
             )
+
+        validate_budget_duration(data.budget_duration)
 
         # ADD METADATA FIELDS
         for field in LiteLLM_ManagementEndpoint_MetadataFields_Premium:
@@ -905,6 +942,8 @@ async def update_project(
                 },
             )
 
+        validate_budget_duration(data.budget_duration)
+
         # ADD METADATA FIELDS
         for field in LiteLLM_ManagementEndpoint_MetadataFields_Premium:
             if getattr(data, field, None) is not None:
@@ -928,9 +967,9 @@ async def update_project(
             )
 
         # Fetch existing project
-        existing_project: (
-            prisma_models.LiteLLM_ProjectTable | None
-        ) = await _project_table(prisma_client).find_unique(where={"project_id": data.project_id})
+        existing_project: prisma_models.LiteLLM_ProjectTable | None = await _project_table(prisma_client).find_unique(
+            where={"project_id": data.project_id}
+        )
 
         if existing_project is None:
             raise ProxyException(
@@ -1126,6 +1165,18 @@ async def update_project(
             project_id=data.project_id,
             user_api_key_cache=user_api_key_cache,
         )
+        if object_permission_payload is not None:
+            from litellm.proxy.management_helpers.object_permission_utils import (
+                invalidate_cached_object_permissions,
+            )
+
+            await invalidate_cached_object_permissions(
+                (
+                    existing_project.object_permission_id,
+                    updated_project.object_permission_id if updated_project is not None else None,
+                ),
+                user_api_key_cache,
+            )
 
         return updated_project
     except Exception as e:
@@ -1212,9 +1263,9 @@ async def delete_project(
                 )
 
             # Check if there are any keys associated with this project
-            associated_keys: Sequence[
-                prisma_models.LiteLLM_VerificationToken
-            ] = await _verification_token_table(prisma_client).find_many(where={"project_id": project_id})
+            associated_keys: Sequence[prisma_models.LiteLLM_VerificationToken] = await _verification_token_table(
+                prisma_client
+            ).find_many(where={"project_id": project_id})
 
             if len(associated_keys) > 0:
                 raise ProxyException(
@@ -1225,9 +1276,9 @@ async def delete_project(
                 )
 
             # Delete the project
-            deleted_project: (
-                prisma_models.LiteLLM_ProjectTable | None
-            ) = await _project_table(prisma_client).delete(where={"project_id": project_id})
+            deleted_project: prisma_models.LiteLLM_ProjectTable | None = await _project_table(prisma_client).delete(
+                where={"project_id": project_id}
+            )
 
             await delete_cached_project_object(
                 project_id=project_id,
@@ -1244,6 +1295,25 @@ async def delete_project(
             )
         )
         raise handle_exception_on_proxy(e)
+
+
+_MODEL_SPEND_TIMEOUT_SECONDS: Final = 5.0
+
+
+async def _model_spend_update(prisma_client: "PrismaClient", project_id: str) -> Mapping[str, Mapping[str, float]]:
+    try:
+        return {
+            "model_spend": await asyncio.wait_for(
+                project_model_spend(prisma_client.db, project_id), timeout=_MODEL_SPEND_TIMEOUT_SECONDS
+            )
+        }
+    except Exception as e:
+        verbose_proxy_logger.warning(
+            "project_info(): per-model spend unavailable for project_id=%s, returning the project without it: %r",
+            project_id,
+            e,
+        )
+        return {}
 
 
 @router.get(
@@ -1298,7 +1368,9 @@ async def project_info(
                 detail={"error": "You don't have access to this project"},
             )
 
-        return project
+        return LiteLLM_ProjectTable.model_validate(project, from_attributes=True).model_copy(
+            update=await _model_spend_update(prisma_client, project_id)
+        )
     except Exception as e:
         verbose_proxy_logger.exception(
             "litellm.proxy.management_endpoints.project_endpoints.project_info(): Exception occured - {}".format(str(e))
@@ -1335,9 +1407,7 @@ async def list_projects(
 
         # If proxy admin, get all projects
         if user_api_key_has_admin_view(user_api_key_dict):
-            projects: Sequence[
-                prisma_models.LiteLLM_ProjectTable
-            ] = await _project_table(prisma_client).find_many(
+            projects: Sequence[prisma_models.LiteLLM_ProjectTable] = await _project_table(prisma_client).find_many(
                 include={"litellm_budget_table": True, "object_permission": True}
             )
         else:

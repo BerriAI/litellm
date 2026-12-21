@@ -578,3 +578,21 @@ async def test_id_jag_rejects_whitespace_only_act_sub() -> None:
 
     assert isinstance(result, AgentIdentityFailure)
     assert result.message == "Invalid actor claim"
+
+
+@pytest.mark.asyncio
+async def test_id_jag_with_custom_required_scopes_redeems_and_keeps_route_grant_narrow(gateway: Gateway) -> None:
+    _delegated(gateway, scopes=("llm.invoke",))
+
+    admitted: Final = await _redeem({**ASSERTION, "scope": "litellm:llm llm.invoke"})
+    assert isinstance(admitted, AssertionIdentity)
+    assert (admitted.scope, admitted.allowed_routes) == ("litellm:llm", ("llm_api_routes_without_mcp",))
+    assert admitted.agent == AgentStamp(agent_id="invoice-bot", binding_revision="r1")
+
+    missing_custom: Final = await _redeem({**ASSERTION, "scope": "litellm:llm"})
+    assert isinstance(missing_custom, SubjectTokenRefusal)
+    assert missing_custom.error == "invalid_grant"
+
+    missing_route: Final = await _redeem({**ASSERTION, "scope": "llm.invoke"})
+    assert isinstance(missing_route, SubjectTokenRefusal)
+    assert missing_route.error == "invalid_scope"

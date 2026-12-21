@@ -1,18 +1,23 @@
 import anthropicLogo from "../../../../../../../public/assets/logos/anthropic.svg";
 import claudeLogo from "../../../../../../../public/assets/logos/claude.svg";
+import cursorLogo from "../../../../../../../public/assets/logos/cursor.svg";
+import copilotLogo from "../../../../../../../public/assets/logos/github_copilot.svg";
 import githubLogo from "../../../../../../../public/assets/logos/github.svg";
 import hermesLogo from "../../../../../../../public/assets/logos/hermes.png";
 import langchainLogo from "../../../../../../../public/assets/logos/langchain.svg";
 import litellmLogo from "../../../../../../../public/assets/logos/litellm_monogram.svg";
+import moyaiLogo from "../../../../../../../public/assets/moyai/moyai-favicon.svg";
 import openaiLogo from "../../../../../../../public/assets/logos/openai_small.svg";
 import openaiAgentsLogo from "../../../../../../../public/assets/logos/openai-agents.svg";
+import opencodeLogo from "../../../../../../../public/assets/moyai/logos/opencode.svg";
 import pydanticAiLogo from "../../../../../../../public/assets/logos/pydantic-ai-color.svg";
 import xaiLogo from "../../../../../../../public/assets/logos/xai.svg";
 import type { ParseKeys, TFunction } from "i18next";
 import type { components } from "@/lib/http/schema";
 import i18n from "@/i18n/i18n";
+import { productNames } from "@/i18n/untranslated/productNames";
 import type { DailyData, SpendMetrics } from "@/components/UsagePage/types";
-import { AI_TOOLS, type AIToolId } from "@/components/shared/aiTools";
+import type { UsageMetric } from "./overviewData";
 
 /** One row of `GET /tag/summary`. */
 export type TagSummaryRow = components["schemas"]["TagSummaryMetrics"];
@@ -54,31 +59,28 @@ interface AgentFamily {
   match: RegExp;
 }
 
-const TOOL_DESCRIPTIONS: Record<AIToolId, ParseKeys> = {
-  "claude-desktop": "usage.agentCatalog.descriptions.claudeDesktop",
-  "claude-code": "usage.agentCatalog.descriptions.claudeCode",
-  cursor: "usage.agentCatalog.descriptions.cursor",
-  copilot: "usage.agentCatalog.descriptions.copilot",
-  codex: "usage.agentCatalog.descriptions.codex",
-  opencode: "usage.agentCatalog.descriptions.opencode",
-  antigravity: "usage.agentCatalog.descriptions.antigravity",
-  "gemini-cli": "usage.agentCatalog.descriptions.geminiCli",
-};
-
 /**
  * Most specific first. Coding agents beat the SDK they are built on, so `codex_sdk_ts` lands on
  * Codex and only a bare `OpenAI/...` client falls through to the OpenAI SDK. Codex wears OpenAI's
  * mark as in the Lens trace view; Claude clients use the bundled Claude brand mark.
  */
 const FAMILIES: readonly AgentFamily[] = [
-  ...AI_TOOLS.map(
-    (tool): AgentFamily => ({
-      ...tool,
-      description: TOOL_DESCRIPTIONS[tool.id],
-      kind: "agent",
-      logo: tool.id === "codex" ? openaiLogo.src : tool.logo,
-    }),
-  ),
+  {
+    id: UsageClient.ClaudeDesktop,
+    label: "Claude Desktop",
+    description: "usage.agentCatalog.descriptions.claudeDesktop",
+    kind: "agent",
+    logo: claudeLogo.src,
+    match: /^claude[-_ ]desktop\b|^claude-cli\/\S+\s+\((?:[^)]*,\s*)?claude-desktop(?:-3p)?\s*[,)]/i,
+  },
+  {
+    id: UsageClient.ClaudeCode,
+    label: "Claude Code",
+    description: "usage.agentCatalog.descriptions.claudeCode",
+    kind: "agent",
+    logo: claudeLogo.src,
+    match: /^(claude[-_ ]code|claude-user)\b|^claude-cli\/\S+\s+\((?:[^)]*,\s*)?cli\s*[,)]/i,
+  },
   {
     id: "claude-unspecified",
     label: "Claude (unspecified)",
@@ -86,6 +88,46 @@ const FAMILIES: readonly AgentFamily[] = [
     kind: "agent",
     logo: claudeLogo.src,
     match: /^claude-cli\b/i,
+  },
+  {
+    id: "codex",
+    label: "Codex",
+    description: "usage.agentCatalog.descriptions.codex",
+    kind: "agent",
+    logo: openaiLogo.src,
+    match: /^codex(?:[ _/-]|$)/i,
+  },
+  {
+    id: "moyai",
+    label: productNames.moyai,
+    description: "usage.agentCatalog.descriptions.moyai",
+    kind: "agent",
+    logo: moyaiLogo.src,
+    match: /^moyai(?:\s|\/|$)/i,
+  },
+  {
+    id: "opencode",
+    label: "OpenCode",
+    description: "usage.agentCatalog.descriptions.opencode",
+    kind: "agent",
+    logo: opencodeLogo.src,
+    match: /^opencode\b/i,
+  },
+  {
+    id: "cursor",
+    label: "Cursor",
+    description: "usage.agentCatalog.descriptions.cursor",
+    kind: "agent",
+    logo: cursorLogo.src,
+    match: /^cursor\b/i,
+  },
+  {
+    id: "copilot",
+    label: "GitHub Copilot",
+    description: "usage.agentCatalog.descriptions.copilot",
+    kind: "agent",
+    logo: copilotLogo.src,
+    match: /^(github[-_ ]?copilot(?:[-_ ]?chat)?|copilot)\b/i,
   },
   {
     id: "hermes",
@@ -310,7 +352,7 @@ const agentsForProduct = (product: string, rows: readonly TagSummaryRow[]): Agen
  * One row per agent from `/tag/summary`. Products are keyed case-sensitively: prod reports `python`
  * and `Python` as distinct products, and folding them let one rollup overwrite the other.
  */
-export const topAgents = (rows: readonly TagSummaryRow[]): AgentRow[] => {
+export const topAgents = (rows: readonly TagSummaryRow[], metric: UsageMetric = "tokens"): AgentRow[] => {
   const userAgentRows = rows.filter((row) => isUserAgentTag(row.tag) && userAgentProduct(row.tag));
   const products = [...new Set(userAgentRows.map((row) => userAgentProduct(row.tag)))];
   const perProduct = products.flatMap((product) =>
@@ -325,7 +367,7 @@ export const topAgents = (rows: readonly TagSummaryRow[]): AgentRow[] => {
   }, new Map());
   return [...byAgent.values()]
     .filter((agent) => agent.spend > 0 || agent.tokens > 0 || agent.requests > 0)
-    .sort((a, b) => b.tokens - a.tokens || b.spend - a.spend);
+    .sort((a, b) => b[metric] - a[metric] || b.tokens - a.tokens || b.spend - a.spend);
 };
 
 /**

@@ -76,15 +76,19 @@ def granted_scope(claim: object, *, mcp_resource: bool) -> GrantedScope | Subjec
     if claim is not None and not isinstance(claim, str):
         return SubjectTokenRefusal(error="invalid_scope", description=_SCOPE_DESCRIPTION)
     requested: Final = frozenset(claim.split()) if claim else frozenset[str]()
-    if not requested <= SCOPE_ROUTE_GROUPS.keys():
+    if any(scope.startswith("litellm:") and scope not in SCOPE_ROUTE_GROUPS for scope in requested):
         return SubjectTokenRefusal(error="invalid_scope", description=_SCOPE_DESCRIPTION)
     if mcp_resource:
         if SCOPE_LLM in requested:
             return SubjectTokenRefusal(error="invalid_scope", description=_MCP_RESOURCE_DESCRIPTION)
+        if requested and SCOPE_MCP not in requested:
+            return SubjectTokenRefusal(error="invalid_scope", description=_SCOPE_DESCRIPTION)
         return GrantedScope(scope=SCOPE_MCP, allowed_routes=SCOPE_ROUTE_GROUPS[SCOPE_MCP])
     if not requested:
         return GrantedScope(scope=None, allowed_routes=None)
     granted: Final = tuple(scope for scope in SCOPE_ROUTE_GROUPS if scope in requested)
+    if not granted:
+        return SubjectTokenRefusal(error="invalid_scope", description=_SCOPE_DESCRIPTION)
     return GrantedScope(scope=" ".join(granted), allowed_routes=tuple(_route_groups(granted)))
 
 
@@ -127,7 +131,7 @@ def _route_groups(scopes: Sequence[str]) -> Iterator[str]:
 
 
 _SCOPE_DESCRIPTION: Final = (
-    f"scope must be {SCOPE_MCP} (MCP gateway routes), {SCOPE_LLM} (LLM API routes), or both, space separated"
+    f"scope must include {SCOPE_MCP} (MCP gateway routes), {SCOPE_LLM} (LLM API routes), or both, space separated"
 )
 _RESOURCE_DESCRIPTION: Final = "the assertion's resource claim must name this gateway's origin or its /mcp resource"
 _MCP_RESOURCE_DESCRIPTION: Final = (
