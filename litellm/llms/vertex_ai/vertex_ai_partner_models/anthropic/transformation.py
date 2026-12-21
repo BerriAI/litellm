@@ -104,6 +104,11 @@ class VertexAIAnthropicConfig(AnthropicConfig):
     def custom_llm_provider(self) -> str | None:
         return "vertex_ai"
 
+    def should_strip_billing_metadata(self) -> bool:
+        """Vertex AI hashes Claude Code's billing block into the cached prompt prefix, so a new
+        conversation would rewrite the cache instead of reading it."""
+        return True
+
     def inlines_remote_media(self, media: RemoteMedia) -> bool:
         return inline_remote_image_urls(media)
 

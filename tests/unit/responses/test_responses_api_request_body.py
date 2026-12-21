@@ -1971,6 +1971,56 @@ async def test_router_responses_call_with_client_credentials_and_no_rates_bills_
     assert math.isclose(_response_cost(response), provider_total)
 
 
+@pytest.mark.parametrize(
+    "deployment_rates",
+    [
+        pytest.param({}, id="unpriced_deployment"),
+        pytest.param({"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}, id="priced_deployment"),
+    ],
+)
+@pytest.mark.parametrize(
+    "not_a_rate",
+    [
+        pytest.param({"output_vector_size": 3}, id="output_vector_size"),
+        pytest.param({"regional_endpoint_uplift_multiplier": 1.1}, id="regional_endpoint_uplift"),
+        pytest.param({"regional_processing_uplift_multiplier_eu": 1.1}, id="regional_processing_uplift_eu"),
+        pytest.param({"regional_processing_uplift_multiplier_us": 1.1}, id="regional_processing_uplift_us"),
+        pytest.param({"fedramp_uplift_multiplier": 1.1}, id="fedramp_uplift"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_router_responses_call_sending_no_rate_bills_the_providers_total(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment_rates: dict[str, float],
+    not_a_rate: dict[str, float],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openrouter-llama",
+                "litellm_params": {
+                    "model": "openrouter/meta-llama/llama-3.1-8b-instruct",
+                    "api_key": "fake-api-key",
+                    **deployment_rates,
+                },
+                "model_info": {"id": "openrouter-no-rate-sent"},
+            }
+        ]
+    )
+    provider_total: Final = 0.0000027
+    payload: Final = _minimal_responses_api_payload("resp_no_rate_sent", "meta-llama/llama-3.1-8b-instruct")
+    respx_mock.post("https://openrouter.ai/api/v1/responses").mock(
+        return_value=httpx.Response(200, json={**payload, "usage": {**payload["usage"], "cost": provider_total}})
+    )
+
+    response: Final = await router.aresponses(model="openrouter-llama", input="hi", **not_a_rate)
+
+    assert math.isclose(_response_cost(response), provider_total)
+
+
 def test_responses_with_a_call_id_that_is_not_a_string_still_sends_the_request(respx_mock: respx.MockRouter) -> None:
     route: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
         return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_wrong_typed_call_id", "gpt-4o"))

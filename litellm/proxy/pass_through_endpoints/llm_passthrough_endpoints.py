@@ -464,7 +464,8 @@ def _spend_logs_metadata_with_key_and_team_defaults(
         **_json_object(_json_object(team_metadata).get("spend_logs_metadata")),
         **_json_object(_json_object(key_metadata).get("spend_logs_metadata")),
     }
-    return {**defaults, **_json_object(request_values)} or request_values
+    merged: Final = {**defaults, **_json_object(request_values)}
+    return merged if merged and isinstance(request_values, dict | None) else request_values
 
 
 def get_passthrough_router_request_metadata(

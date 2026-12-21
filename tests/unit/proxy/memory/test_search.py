@@ -6,10 +6,12 @@ import httpx
 import pytest
 
 import litellm
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_TeamMembership, LiteLLM_TeamTableCachedObj, LiteLLM_UserTable, UserAPIKeyAuth
 from litellm.proxy.common_utils.semantic_text_index import router_embedder
 from litellm.proxy.memory.search import MemoryVectors, embed, s3, space_tag
+from litellm.router import Router
 from litellm.types.router import AllowedModelRegion
+from tests.unit.llms.anthropic.messages.conftest import ProxyAuthState
 
 
 @pytest.mark.parametrize("region", ("eu", "us", None))
@@ -63,3 +65,76 @@ async def test_memory_uses_the_configured_index_and_filters_by_space(monkeypatch
     )
     assert result and result.vectors[0].key == "match"
     assert await s3("QueryVectors", {"queryVector": {"float32": [1.0]}}, client=TestVectors) is None
+
+
+_EMBED: Final = "memory-embed"
+_MEMBER: Final = (
+    LiteLLM_UserTable(user_id="user-1", teams=["t-1"]),
+    LiteLLM_TeamMembership(user_id="user-1", team_id="t-1"),
+)
+
+
+@pytest.mark.parametrize(
+    ("caller", "rows", "embedded"),
+    (
+        (UserAPIKeyAuth(api_key="key-ok", user_id="user-1", spend=0.5, max_budget=1.0), (), True),
+        (UserAPIKeyAuth(api_key="key-spent", user_id="user-1", spend=2.0, max_budget=1.0), (), False),
+        (
+            UserAPIKeyAuth(api_key="key-team", user_id="user-1", team_id="t-1"),
+            (LiteLLM_TeamTableCachedObj(team_id="t-1", models=[_EMBED], spend=2.0, max_budget=1.0), *_MEMBER),
+            False,
+        ),
+        (
+            UserAPIKeyAuth(api_key="key-team", user_id="user-1", team_id="t-1"),
+            (LiteLLM_TeamTableCachedObj(team_id="t-1", models=[_EMBED], spend=0.5, max_budget=1.0), *_MEMBER),
+            True,
+        ),
+        (
+            UserAPIKeyAuth(api_key="key-traced", user_id="user-1", team_id="t-1"),
+            (
+                LiteLLM_TeamTableCachedObj(team_id="t-1", models=[_EMBED], metadata={"require_trace_id": True}),
+                *_MEMBER,
+            ),
+            True,
+        ),
+        (UserAPIKeyAuth(api_key="key-other", user_id="user-1", models=["chat-only"]), (), False),
+    ),
+    ids=(
+        "within-budget",
+        "key-budget-spent",
+        "team-budget-spent",
+        "team-within-budget",
+        "team-requires-trace-id",
+        "model-not-allowed",
+    ),
+)
+@pytest.mark.asyncio
+async def test_memory_embeds_only_for_callers_the_embeddings_route_would_serve(
+    proxy_auth_state: ProxyAuthState,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: UserAPIKeyAuth,
+    rows: tuple[LiteLLM_TeamTableCachedObj | LiteLLM_UserTable | LiteLLM_TeamMembership, ...],
+    embedded: bool,
+) -> None:
+    from litellm.proxy.memory import scoped
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": _EMBED,
+                "litellm_params": {"model": "openai/embed", "api_key": "placeholder", "input_cost_per_token": 0.001},
+            }
+        ]
+    )
+    provider: Final = AsyncMock(return_value=MagicMock())
+    provider.return_value.model_dump.return_value = {"data": [{"embedding": [1.0]}]}
+    monkeypatch.setattr(router, "aembedding", provider)
+    proxy_auth_state.serve(router)
+    proxy_auth_state.seed(*rows)
+    monkeypatch.setattr(litellm, "beta_memory_features_enabled", True)
+    monkeypatch.setattr(litellm, "memory_embedding_model", _EMBED)
+
+    store: Final = await scoped.store_for(caller.model_copy(update={"request_route": "/v1/memory"}))
+
+    assert await embed("note", store.encode) == ((1.0,) if embedded else ())
+    assert provider.await_count == (1 if embedded else 0)
