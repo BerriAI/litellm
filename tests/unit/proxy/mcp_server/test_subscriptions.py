@@ -599,19 +599,19 @@ async def _refuse_connection(*_: object, **__: object) -> None:
     raise ConnectionError("All connection attempts failed")
 
 
-async def _reject_after_connecting(connected, **_: object) -> None:
+async def _reject_after_connecting(connected: Callable[[Mock], Awaitable[None]], **_: object) -> None:
     session: Final = Mock()
     type(session).server_capabilities = PropertyMock(side_effect=MCPError(code=-32001, message="Authorization changed"))
     await connected(session)
 
 
-async def _lose_connection_while_setting_up(connected, **_: object) -> None:
+async def _lose_connection_while_setting_up(connected: Callable[[Mock], Awaitable[None]], **_: object) -> None:
     session: Final = Mock()
     type(session).server_capabilities = PropertyMock(side_effect=ConnectionError("All connection attempts failed"))
     await connected(session)
 
 
-async def _lose_connection_after_setting_up(connected, **_: object) -> None:
+async def _lose_connection_after_setting_up(connected: Callable[[Mock], Awaitable[None]], **_: object) -> None:
     session: Final = Mock()
     session.server_capabilities = None
     await connected(session)
