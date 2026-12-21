@@ -546,7 +546,7 @@ class _ResponsesToolCallItem(Protocol):
     def get(self, key: str, /) -> object: ...
 
 
-class _ReplayedToolCallChunk(ChatCompletionToolCallChunk, total=False):
+class _ReplayedAssistantToolCall(ChatCompletionAssistantToolCall, total=False):
     cache_control: ReadOnly[ChatCompletionCachedContent]
     provider_specific_fields: ReadOnly[Mapping[str, object]]
 
@@ -2771,9 +2771,9 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _create_tool_call_chunk(
-        tool_use_definition: Mapping[object, object], tool_call_id: str, index: int
-    ) -> ChatCompletionToolCallChunk:
-        """Create a ChatCompletionToolCallChunk from tool_use_definition."""
+        tool_use_definition: Mapping[object, object], tool_call_id: str
+    ) -> ChatCompletionAssistantToolCall:
+        """Create a ChatCompletionAssistantToolCall from tool_use_definition."""
         function_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(tool_use_definition, "function")
         function_name_raw: Final = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(function_raw, "name")
         function_arguments_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(function_raw, "arguments")
@@ -2785,14 +2785,13 @@ class LiteLLMCompletionResponsesConfig:
         tool_use_id: Final[str] = str(tool_use_id_raw) if tool_use_id_raw is not None else str(tool_call_id)
         tool_use_type_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(tool_use_definition, "type")
         tool_use_type: Final[str] = str(tool_use_type_raw) if tool_use_type_raw is not None else "function"
-        return ChatCompletionToolCallChunk(
+        return ChatCompletionAssistantToolCall(
             id=tool_use_id,
             type=cast(Literal["function"], tool_use_type),
             function=ChatCompletionToolCallFunctionChunk(
                 name=str(function.get("name", "")),
                 arguments=serialize_tool_call_arguments(function.get("arguments"), "{}"),
             ),
-            index=index,
         )
 
     @staticmethod
@@ -2837,7 +2836,9 @@ class LiteLLMCompletionResponsesConfig:
         return normalized_definition
 
     @staticmethod
-    def _add_tool_call_to_assistant(assistant_message: object, tool_call_chunk: ChatCompletionToolCallChunk) -> None:
+    def _add_tool_call_to_assistant(
+        assistant_message: object, tool_call_chunk: ChatCompletionAssistantToolCall | ChatCompletionToolCallChunk
+    ) -> None:
         """Add a tool_call to an assistant message."""
         if isinstance(assistant_message, dict):
             prev_assistant_dict: Final = cast(dict[str, object], assistant_message)
@@ -2942,9 +2943,7 @@ class LiteLLMCompletionResponsesConfig:
 
                     if normalized_tool_use_definition:
                         tool_call_chunk = LiteLLMCompletionResponsesConfig._create_tool_call_chunk(
-                            normalized_tool_use_definition,
-                            tool_call_id,
-                            len(tool_calls),
+                            normalized_tool_use_definition, tool_call_id
                         )
                         LiteLLMCompletionResponsesConfig._add_tool_call_to_assistant(prev_assistant, tool_call_chunk)
 
@@ -3274,7 +3273,7 @@ class LiteLLMCompletionResponsesConfig:
 
             """
             function: Final[dict] = _tool_use_definition.get("function") or {}
-            tool_call_chunk: Final = ChatCompletionToolCallChunk(
+            tool_call_chunk: Final = ChatCompletionAssistantToolCall(
                 id=_tool_use_definition.get("id") or "",
                 type=cast(Literal["function"], _tool_use_definition.get("type") or "function"),
                 function=ChatCompletionToolCallFunctionChunk(
@@ -3286,9 +3285,8 @@ class LiteLLMCompletionResponsesConfig:
                         else "{}",
                     ),
                 ),
-                index=0,
             )
-            chat_completion_response_message: Final = ChatCompletionResponseMessage(
+            chat_completion_response_message: Final = ChatCompletionAssistantMessage(
                 tool_calls=[tool_call_chunk],
                 role="assistant",
             )
@@ -3339,13 +3337,12 @@ class LiteLLMCompletionResponsesConfig:
         )
         function_call_cache_control: Final = _input_item_cache_control(function_call)
         tool_call: Final = (
-            ChatCompletionToolCallChunk(id=tool_call_id, type="function", function=tool_call_function, index=0)
+            ChatCompletionAssistantToolCall(id=tool_call_id, type="function", function=tool_call_function)
             if function_call_cache_control is None
-            else _ReplayedToolCallChunk(
+            else _ReplayedAssistantToolCall(
                 id=tool_call_id,
                 type="function",
                 function=tool_call_function,
-                index=0,
                 cache_control=function_call_cache_control,
             )
         )
@@ -3354,12 +3351,14 @@ class LiteLLMCompletionResponsesConfig:
             tool_call
             if provider_specific_fields is None
             else cast(  # cast-ok: the same tool call plus the provider_specific_fields the client sent back
-                _ReplayedToolCallChunk, {**tool_call, "provider_specific_fields": provider_specific_fields}
+                _ReplayedAssistantToolCall, {**tool_call, "provider_specific_fields": provider_specific_fields}
             )
         )
 
-        # Create an assistant message with the tool call
-        return [ChatCompletionResponseMessage(tool_calls=[replayed_tool_call], role="assistant", content=None)]
+        assistant_message: Final[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage] = (
+            ChatCompletionAssistantMessage(tool_calls=[replayed_tool_call], role="assistant", content=None)
+        )
+        return [assistant_message]
 
     @staticmethod
     def _transform_input_file_item_to_file_item(item: Mapping[str, object]) -> _ResponsesFilePart:
@@ -4562,14 +4561,16 @@ class LiteLLMCompletionResponsesConfig:
     ) -> list[GenericResponseOutputItem | OutputImageGenerationCall]:
         message_output_items: Final[list[GenericResponseOutputItem | OutputImageGenerationCall]] = []
         for choice in choices:
-            # Check if message has images (image generation)
             if hasattr(choice.message, "images") and choice.message.images:
-                # Extract image generation output
                 image_generation_items = LiteLLMCompletionResponsesConfig._extract_image_generation_output_items(
                     choice=choice,
                 )
                 message_output_items.extend(image_generation_items)
-            elif content := LiteLLMCompletionResponsesConfig._message_output_content(choice.message):
+                if not choice.message.content:
+                    continue
+                if (get_hidden_params(chat_completion_response) or {}).get("custom_llm_provider") != "databricks":
+                    continue
+            if content := LiteLLMCompletionResponsesConfig._message_output_content(choice.message):
                 message_output_items.append(
                     GenericResponseOutputItem(
                         type="message",
