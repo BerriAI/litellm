@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Final
 
@@ -1187,14 +1188,14 @@ def test_own_plugin_file_given_as_a_link_loads_from_the_path_it_gives(tmp_path: 
         _assert_redacted(rig, calls, linked.guardrail, {"Own Token": OWN_TOKEN}, exact=True)
 
 
-def test_proxy_without_detect_secrets_installed_starts_and_fails_only_hide_secrets_scans(tmp_path: Path) -> None:
-    package: Final = tmp_path / "site-without-detect-secrets" / "detect_secrets"
+def _without_detect_secrets(directory: Path) -> Mapping[str, str]:
+    package: Final = directory / "site-without-detect-secrets" / "detect_secrets"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text(
         "raise ModuleNotFoundError(\"No module named 'detect_secrets'\", name='detect_secrets')\n"
     )
     product_root: Final = Path(os.environ.get("INTEGRATION_PROXY_ROOT") or Path(__file__).resolve().parents[3])
-    without_package: Final = {
+    return {
         "PYTHONPATH": os.pathsep.join(
             (
                 str(package.parent),
@@ -1204,12 +1205,15 @@ def test_proxy_without_detect_secrets_installed_starts_and_fails_only_hide_secre
             )
         )
     }
+
+
+def test_proxy_without_detect_secrets_installed_starts_and_fails_only_hide_secrets_scans(tmp_path: Path) -> None:
     named: Final = Variant("hs-named", None, frozenset(TOKENS))
     logged: Final = Variant("hs-logged", None, frozenset(TOKENS))
     configure: Final = _configure((_guardrail(named), _guardrail(logged, default_on=True, mode="logging_only")))
     closed: Final = _calls_carrying(named.guardrail, f"own {OWN_TOKEN}")
     served: Final = _default_on_calls(len(closed))
-    with tool_rig(tmp_path, _peer, configure=configure, environment=without_package) as rig:
+    with tool_rig(tmp_path, _peer, configure=configure, environment=_without_detect_secrets(tmp_path)) as rig:
         rig.wire.drain()
         _assert_failed_closed(rig, closed, served)
         eventually(
@@ -1217,6 +1221,46 @@ def test_proxy_without_detect_secrets_installed_starts_and_fails_only_hide_secre
             lambda lines: len(lines) > 0,
             seconds=30,
         )
+
+
+def _status_and_upstream_attempts(rig: Rig, guardrail: str) -> tuple[tuple[int, int], ...]:
+    calls: Final = _calls_carrying(guardrail, f"own {OWN_TOKEN}")
+    responses: Final = _burst(rig.proxy, calls)
+    captured: Final = rig.wire.drain()
+    return tuple(
+        (response.status_code, len(_attempts(captured, call.marker))) for call, response in zip(calls, responses)
+    )
+
+
+def test_guardrails_added_through_the_api_without_detect_secrets_installed_fail_their_requests_closed(
+    tmp_path: Path,
+) -> None:
+    own: Final = OWN_PLUGIN_FILES["own-class"]
+    (tmp_path / own.file_name).write_text(own.source())
+    added: Final = (
+        Variant("hs-api-defaults", None, frozenset(TOKENS)),
+        Variant("hs-api-no-base64", NO_BASE64, frozenset(TOKENS)),
+        Variant(
+            "hs-api-own-file",
+            {"plugins_used": [{"name": own.class_name, "path": f"file://{tmp_path / own.file_name}"}]},
+            frozenset(TOKENS),
+        ),
+    )
+    general: Final[Mapping[str, JsonValue]] = {"store_model_in_db": True, "proxy_config_reload_interval_seconds": 5}
+    served: Final = _default_on_calls(10)
+    with tool_rig(
+        tmp_path, _peer, configure=_configure((), general), environment=_without_detect_secrets(tmp_path)
+    ) as rig:
+        for variant in added:
+            created = rig.proxy.request("POST", "/guardrails", {"guardrail": _guardrail(variant)})
+            assert created.status_code == 200, created.text
+        for variant in added:
+            eventually(
+                partial(_status_and_upstream_attempts, rig, variant.guardrail),
+                lambda observed: all(value == (500, 0) for value in observed),
+                seconds=90,
+            )
+        _assert_failed_closed(rig, (), served)
 
 
 PLAIN_NAME_PLUGINS: Final = {
