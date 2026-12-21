@@ -56,6 +56,7 @@ from typing_extensions import ReadOnly, TypedDict, Unpack, assert_never
 from litellm._logging import verbose_logger
 from litellm.constants import (
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
+    MCP_SPEND_LOG_MODEL_PREFIX,
     MCP_TOOL_LISTING_TIMEOUT,
 )
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
@@ -2420,7 +2421,10 @@ async def execute_mcp_tool(
         request_state=request_state,
         flatten_url_elicitation=flatten_url_elicitation,
     )
-    return await GatewayOperations().execute(operation, context)
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    async with proxy_logging_obj.alert_if_hanging(f"{MCP_SPEND_LOG_MODEL_PREFIX}{name}", user_api_key_auth):
+        return await GatewayOperations().execute(operation, context)
 
 
 async def _execute_mcp_tool(

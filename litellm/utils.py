@@ -8488,6 +8488,12 @@ def _look_up_model_info(
                     "regional_processing_uplift_multiplier_us", None
                 ),
                 fedramp_uplift_multiplier=_model_info.get("fedramp_uplift_multiplier", None),
+                background_completion_window_discount_multiplier_2h=_model_info.get(
+                    "background_completion_window_discount_multiplier_2h", None
+                ),
+                background_completion_window_discount_multiplier_8h=_model_info.get(
+                    "background_completion_window_discount_multiplier_8h", None
+                ),
                 regional_endpoint_uplift_multiplier=_model_info.get("regional_endpoint_uplift_multiplier", None),
                 output_cost_per_audio_token=_model_info.get("output_cost_per_audio_token", None),
                 output_cost_per_character=_model_info.get("output_cost_per_character", None),
@@ -12604,12 +12610,16 @@ class ProviderConfigManager:
             )
 
             return LiteLLMProxyImageEditConfig()
-        elif LlmProviders.DASHSCOPE == provider:
-            from litellm.llms.dashscope.image_edit.transformation import (
-                DashScopeImageEditConfig,
+        elif provider in (
+            LlmProviders.DASHSCOPE,
+            LlmProviders.QWENCLOUD,
+            LlmProviders.QWEN_AI_PLATFORM,
+        ):
+            from litellm.llms.dashscope.common_utils import (
+                get_dashscope_family_image_edit_config,
             )
 
-            return DashScopeImageEditConfig()
+            return get_dashscope_family_image_edit_config(provider.value)
         elif LlmProviders.MINIMAX == provider:
             from litellm.llms.minimax.image_edit import MinimaxImageEditConfig
 

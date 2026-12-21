@@ -78,12 +78,41 @@ async def test_bridged_stream_generate_content_returns_litellm_headers_without_p
     assert response.status_code == 200, response.text
     assert "144" in response.text and "STOP" in response.text
     assert response.headers["x-litellm-model-api-base"] == api_base
-    assert float(response.headers["x-litellm-callback-duration-ms"]) >= 0
-    assert {key for key in response.headers if key.startswith("x-litellm-response-cost-")} == {
-        f"x-litellm-response-cost-{part}"
-        for part in ("original", "discount-amount", "margin-amount", "margin-percent", "input", "output", "tool-usage")
-    }
     assert "llm_provider-x-request-id" not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_bridged_stream_generate_content_sends_no_cost_headers_before_the_stream_is_priced(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+):
+    from fastapi import FastAPI
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.google_endpoints.endpoints import router
+
+    api_base: Final = "http://upstream.test/v1"
+    deployment: Final = {"model": "openai/gpt-5.4-mini", "api_base": api_base, "api_key": "local"}
+    llm_router: Final = litellm.Router(model_list=[{"model_name": "chat", "litellm_params": deployment}])
+    monkeypatch.setattr(proxy_server, "llm_router", llm_router)
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": 0.001}})
+    app: Final = FastAPI()
+    app.include_router(router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
+        with respx.mock() as upstream:
+            upstream.post(f"{api_base}/chat/completions").respond(
+                text=_CHAT_SSE_WITH_USAGE, headers={"content-type": "text/event-stream"}
+            )
+            response: Final = await client.post(
+                "/v1beta/models/chat:streamGenerateContent?alt=sse",
+                json={"contents": [{"role": "user", "parts": [{"text": "12 * 12"}]}]},
+            )
+
+    assert response.status_code == 200, response.text
+    assert "144" in response.text and "STOP" in response.text
+    assert response.headers["x-litellm-model-api-base"] == api_base
+    assert [key for key in response.headers if key.startswith("x-litellm-response-cost")] == []
+    assert "x-litellm-callback-duration-ms" not in response.headers
+    assert float(response.headers["x-litellm-key-spend"]) == 0.0
 
 
 
