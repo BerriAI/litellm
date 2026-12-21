@@ -250,3 +250,29 @@ async def test_the_route_listing_only_names_routes_that_exist(monkeypatch: pytes
     listed: Final = {route["path"] for route in (await proxy_server.get_routes())["routes"]}
     assert "/openapi.json" in listed
     assert ("/v1/agents/{agent_id}/rollback" in listed, "/v1/change_requests" in listed) == (enabled, enabled)
+
+
+@pytest.mark.asyncio
+async def test_nonempty_forms_are_rejected_at_the_first_chunk() -> None:
+    from fastapi import HTTPException
+    from starlette.types import Message
+
+    async def receive() -> Message:
+        nonlocal delivered
+        assert not delivered, "the server tried to buffer the rest of a form it cannot accept"
+        delivered = True
+        return {"type": "http.request", "body": b"--boundary", "more_body": True}
+
+    async def endpoint() -> None:
+        pytest.fail("a form must never reach proposal creation")
+
+    delivered = False
+    route: Final = ChangeRequestGatedRoute("/v1/change_requests", endpoint, methods=["POST"])
+    request: Final = Request(
+        {"type": "http", "method": "POST", "headers": [(b"content-type", b"multipart/form-data; boundary=boundary")]},
+        receive=receive,
+    )
+    with pytest.raises(HTTPException) as error:
+        await route.get_route_handler()(request)
+    assert error.value.status_code == 400
+    assert error.value.detail["code"] == "invalid_body"
