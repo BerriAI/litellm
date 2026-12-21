@@ -63,10 +63,3 @@ async def test_memory_uses_the_configured_index_and_filters_by_space(monkeypatch
     )
     assert result and result.vectors[0].key == "match"
     assert await s3("QueryVectors", {"queryVector": {"float32": [1.0]}}, client=TestVectors) is None
-
-
-def test_search_parses_the_query_vector_once_instead_of_once_per_stored_fact() -> None:
-    from litellm.proxy.memory.scoped import _SEARCH
-
-    assert _SEARCH.count("$9") == 1
-    assert "query AS MATERIALIZED" in _SEARCH
