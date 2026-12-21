@@ -57,12 +57,11 @@ def _canonical_json(value: JsonValue) -> str:
 
 
 def _concat_dedup(base: Sequence[JsonValue], override: Sequence[JsonValue]) -> Sequence[JsonValue]:
-    deduped: Final[dict[str, JsonValue]] = {}
-    for item in (*base, *override):
-        key = _canonical_json(item)
-        if key not in deduped:
-            deduped[key] = item
-    return list(deduped.values())
+    keyed: Final = tuple((_canonical_json(item), item) for item in (*base, *override))
+    first_index: Final[Mapping[str, int]] = MappingProxyType(
+        dict(reversed(tuple((key, idx) for idx, (key, _) in enumerate(keyed))))
+    )
+    return [item for idx, (key, item) in enumerate(keyed) if first_index[key] == idx]
 
 
 def _iter_leaf_paths(value: JsonValue, root_path: str) -> tuple[str, ...]:
@@ -113,12 +112,12 @@ def _merge_value(
     if isinstance(base, (dict, list)):
         return base, MappingProxyType({})
     if isinstance(override, dict):
-        merged_dict, prov = _merge_dicts({}, override, path, layer_label, locked_by)
-        if not merged_dict and override:
+        new_dict, new_prov = _merge_dicts({}, override, path, layer_label, locked_by)
+        if not new_dict and override:
             return base, MappingProxyType({})
-        if not merged_dict:
+        if not new_dict:
             return {}, MappingProxyType({path: KeyProvenance(set_by=layer_label)})
-        return dict(merged_dict), prov
+        return dict(new_dict), new_prov
     return override, MappingProxyType({path: KeyProvenance(set_by=layer_label)})
 
 
@@ -159,8 +158,8 @@ def _merge_single_key(
                 return key, {}, MappingProxyType({child_path: KeyProvenance(set_by=layer_label)})
             return key, dict(merged_dict), prov
         return key, override_val, _record_leaf_provenance(override_val, child_path, layer_label)
-    merged_val, prov = _merge_value(base[key], override[key], child_path, layer_label, locked_by)
-    return key, merged_val, prov
+    merged_val, merged_prov = _merge_value(base[key], override[key], child_path, layer_label, locked_by)
+    return key, merged_val, merged_prov
 
 
 def _apply_layer(

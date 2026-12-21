@@ -126,43 +126,23 @@ def _is_sensitive_key(key: str) -> bool:
     return any(marker in lowered for marker in _SENSITIVE_KEY_MARKERS)
 
 
-def _redact_mapping(mapping: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
-    def _redact_pairs(node: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
-        return {
-            key: (_AUDIT_REDACTED if isinstance(value, str) and value and _is_sensitive_key(key) else value)
-            for key, value in node.items()
-        }
+def _redact_value(value: JsonValue) -> JsonValue:
+    if isinstance(value, Mapping):
+        return dict(_redact_mapping(value))
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    return value
 
-    # Iterative breadth-first redaction across nested mappings and lists without recursion.
-    top: Final[dict[str, JsonValue]] = dict(_redact_pairs(mapping))
-    frontier: tuple[dict[str, JsonValue] | list[JsonValue], ...] = (  # rebind-ok: BFS frontier advances each level
-        top,
+
+def _redact_mapping(mapping: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    return MappingProxyType(
+        {
+            key: (
+                _AUDIT_REDACTED if isinstance(value, str) and value and _is_sensitive_key(key) else _redact_value(value)
+            )
+            for key, value in mapping.items()
+        }
     )
-    while frontier:
-        next_items: list[dict[str, JsonValue] | list[JsonValue]] = []
-        for container in frontier:
-            if isinstance(container, dict):
-                for key, value in container.items():
-                    if isinstance(value, Mapping):
-                        cloned_map = dict(_redact_pairs(value))
-                        container[key] = cloned_map
-                        next_items.append(cloned_map)
-                    elif isinstance(value, list):
-                        cloned_list = list(value)
-                        container[key] = cloned_list
-                        next_items.append(cloned_list)
-            else:
-                for idx, item in enumerate(container):
-                    if isinstance(item, Mapping):
-                        cloned_map = dict(_redact_pairs(item))
-                        container[idx] = cloned_map
-                        next_items.append(cloned_map)
-                    elif isinstance(item, list):
-                        cloned_list = list(item)
-                        container[idx] = cloned_list
-                        next_items.append(cloned_list)
-        frontier = tuple(next_items)
-    return MappingProxyType(top)
 
 
 def _policy_audit_snapshot(policy: service.StoredAgentPolicy | None) -> str | None:
