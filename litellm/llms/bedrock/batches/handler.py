@@ -142,6 +142,11 @@ class BedrockBatchesHandler:
         except ImportError as exc:
             raise ImportError("Missing boto3/botocore to call bedrock. Run 'pip install boto3'.") from exc
 
+        from litellm.llms.custom_httpx.upstream_proxy import reject_upstream_proxy_for_aws_sdk
+
+        # Before credential resolution: an assume-role STS call would already egress through boto3.
+        reject_upstream_proxy_for_aws_sdk("Bedrock batches")
+
         region: Final = aws_region_name or _extract_region_from_bedrock_arn(batch_id) or "us-east-1"
 
         from litellm.llms.bedrock.batches.transformation import BedrockBatchesConfig
@@ -321,6 +326,11 @@ class BedrockBatchesHandler:
             import boto3
         except ImportError as exc:
             raise ImportError("Missing boto3 to call bedrock. Run 'pip install boto3'.") from exc
+
+        from litellm.llms.custom_httpx.upstream_proxy import reject_upstream_proxy_for_aws_sdk
+
+        # Before credential resolution: an assume-role STS call would already egress through boto3.
+        reject_upstream_proxy_for_aws_sdk("Bedrock batches")
 
         # Resolve region: explicit > parsed-from-ARN > us-east-1 (boto3 default).
         region: Final = aws_region_name or _extract_region_from_bedrock_arn(batch_id) or "us-east-1"

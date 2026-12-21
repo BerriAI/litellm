@@ -8,6 +8,10 @@ import type { Team } from "@/components/key_team_helpers/key_list";
 import ModelInfoEditForm from "./ModelInfoEditForm";
 import { perMillionToPerToken } from "./model-edit/schema";
 
+vi.mock("@/app/(dashboard)/hooks/upstreamProxies/useUpstreamProxies", () => ({
+  useUpstreamProxies: () => ({ data: { proxies: [] } }),
+}));
+
 const mockUseAuthorized = vi.fn();
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
   default: () => mockUseAuthorized(),

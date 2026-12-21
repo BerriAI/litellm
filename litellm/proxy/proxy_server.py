@@ -995,6 +995,8 @@ from litellm.proxy.telemetry.middleware import TelemetryMiddleware
 from litellm.proxy.telemetry.runtime import TelemetryRuntime
 from litellm.proxy.telemetry.settings import describe_errors as describe_telemetry_errors
 from litellm.proxy.telemetry.settings import load_settings as load_telemetry_settings
+from litellm.proxy.upstream_proxy_endpoints.endpoints import router as upstream_proxy_router
+from litellm.proxy.upstream_proxy_endpoints.store import sync_upstream_proxy_registry
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.cache_invalidation import CacheInvalidation, PythonCaches, connect_invalidation
 from litellm.redis.stores.connection import connect
@@ -8967,6 +8969,7 @@ class ProxyConfig:
             load_models: Final = self._should_load_db_object(object_type="models")
             new_models: Final = await self.get_models_from_db(prisma_client=prisma_client) if load_models else None
             await self.get_credentials(prisma_client=prisma_client)
+            await sync_upstream_proxy_registry(ConfigRepository(prisma_client))
             if load_models:
                 still_desired_ids = await self._update_llm_router(
                     new_models=new_models, proxy_logging_obj=proxy_logging_obj
@@ -11894,6 +11897,8 @@ class ProxyStartupEvent:
             # the add_deployment job that carries it in store_model_in_db=True mode is not scheduled.
             await proxy_config.reload_search_tools_from_db()
             if prisma_client is not None:
+                upstream_proxy_store: Final = ConfigRepository(prisma_client)
+                await sync_upstream_proxy_registry(upstream_proxy_store)
                 for job_id, job in (
                     (
                         "reload_search_tools_job",
@@ -11903,6 +11908,12 @@ class ProxyStartupEvent:
                         "sync_ui_settings_job",
                         traced_background_job(
                             "ui_settings_sync", partial(sync_ui_settings_to_general_settings, prisma_client)
+                        ),
+                    ),
+                    (
+                        "reload_upstream_proxies_job",
+                        traced_background_job(
+                            "upstream_proxies_reload", partial(sync_upstream_proxy_registry, upstream_proxy_store)
                         ),
                     ),
                 ):
@@ -23335,6 +23346,7 @@ include_router(app, tracing_endpoints.router, RouteCategory.INFERENCE)
 include_router(app, image_router, RouteCategory.INFERENCE)
 include_router(app, fine_tuning_router, RouteCategory.INFERENCE)
 include_router(app, credential_router, RouteCategory.MANAGEMENT)
+include_router(app, upstream_proxy_router, RouteCategory.MANAGEMENT)
 include_router(app, openai_passthrough_router, RouteCategory.INFERENCE)
 include_router(app, batches_router, RouteCategory.INFERENCE)
 include_router(app, openai_files_router, RouteCategory.INFERENCE)

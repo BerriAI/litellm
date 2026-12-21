@@ -309,12 +309,12 @@ export default function ModelInfoView({
       const pricingPatch = buildPricingPatch(pricingEdit);
       Object.assign(updatedLitellmParams, pricingPatch.set);
 
-      const storedCredentialName: string | null = localModelData?.litellm_params?.litellm_credential_name ?? null;
       const selectedCredentialName: string | null = values.litellm_credential_name ?? null;
-      if (selectedCredentialName !== storedCredentialName) {
-        updatedLitellmParams.litellm_credential_name = selectedCredentialName;
-      } else {
-        delete updatedLitellmParams.litellm_credential_name;
+      for (const field of ["litellm_credential_name", "upstream_proxy"] as const) {
+        const selected = values[field] ?? null;
+        if (selected !== (localModelData?.litellm_params?.[field] ?? null)) {
+          updatedLitellmParams[field] = selected;
+        }
       }
       if (values.guardrails) {
         updatedLitellmParams.guardrails = values.guardrails;

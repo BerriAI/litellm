@@ -726,6 +726,10 @@ class BedrockRealtime(BaseAWSLLM):
         except ImportError as e:
             raise _sdk_import_error(self._sdk_version_lookup(), e) from e
 
+        from litellm.llms.custom_httpx.upstream_proxy import reject_upstream_proxy_for_aws_sdk
+
+        reject_upstream_proxy_for_aws_sdk("Bedrock realtime")
+
         pending_opening_message: Final = _pending_opening_message(websocket.scope)
 
         # Get AWS region
