@@ -535,6 +535,18 @@ async def test_a_response_id_that_names_no_deployment_is_not_found(
     assert host.calls == []
 
 
+@pytest.mark.parametrize("endpoint", ["aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"])
+async def test_a_response_id_that_encodes_a_removed_deployment_is_not_found(
+    make_core: MakeCore, host: EndpointHost, endpoint: str
+):
+    core: Final = make_core(model_list=[deployment("g", "d1")])
+    with pytest.raises(litellm.NotFoundError) as raised:
+        await _call(core, endpoint, {"response_id": ENCODED_RESPONSE_ID, "model": None})
+    assert raised.value.status_code == 404
+    assert ENCODED_RESPONSE_ID in raised.value.message
+    assert host.calls == []
+
+
 async def test_a_plain_response_id_still_reaches_the_default_fallback(make_core: MakeCore, host: EndpointHost):
     core: Final = make_core(model_list=TWO_DEPLOYMENTS, default_fallbacks=["g"])
     await core.aget_responses(response_id="resp_plain", model=None)
@@ -548,10 +560,28 @@ async def test_a_default_fallback_that_names_no_deployment_stays_a_bad_request(m
     assert host.calls == []
 
 
+async def test_a_removed_deployment_with_a_default_fallback_that_names_no_deployment_stays_a_bad_request(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=[deployment("g", "d1")], default_fallbacks=["missing"])
+    with pytest.raises(litellm.BadRequestError, match="model=missing"):
+        await core.aget_responses(response_id=ENCODED_RESPONSE_ID, model=None)
+    assert host.calls == []
+
+
 async def test_compacting_without_a_model_or_response_id_stays_a_bad_request(make_core: MakeCore, host: EndpointHost):
     core: Final = make_core(model_list=TWO_DEPLOYMENTS)
     with pytest.raises(litellm.BadRequestError, match="model=None"):
         await core.acompact_responses(input="hi", model=None)
+    assert host.calls == []
+
+
+async def test_compacting_without_a_model_but_with_a_stray_response_id_stays_a_bad_request(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS)
+    with pytest.raises(litellm.BadRequestError, match="model=None"):
+        await core.acompact_responses(input="hi", model=None, response_id="resp_plain")
     assert host.calls == []
 
 
