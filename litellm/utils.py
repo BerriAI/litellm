@@ -138,6 +138,9 @@ from litellm.litellm_core_utils.model_cost_table import (
     changed_in_place,
     model_cost_version,
 )
+from litellm.litellm_core_utils.model_cost_table import (
+    published as published_model_cost,
+)
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
 from litellm.litellm_core_utils.offline_mode import is_offline_mode
@@ -5255,14 +5258,21 @@ def register_model(
     keys are opaque ids rather than model names (e.g. router deployment ids).
     """
 
+    from litellm.cost.shared.batch_rates import with_own_batch_rates
+
     if model_cost is None:
         return None
     loaded_model_cost: Final = (
         model_cost if isinstance(model_cost, dict) else (fetch_registration_document(model_cost) or {})
     )
-    entries: Final = {
+    published_rows: Final = published_model_cost()
+    written: Final = {
         str(key): dict(_RATE_TABLE.validate_python(value) if persist_across_reloads else value)
         for key, value in loaded_model_cost.items()
+    }
+    entries: Final = {
+        key: dict(with_own_batch_rates(entry, as_str_mapping(published_rows.get(key))))
+        for key, entry in written.items()
     }
     unmatched: Final = _register_on_current_map(entries, persist_across_reloads, custom_llm_provider)
     _warn_unpriced_cache(unmatched, warning_display_name)

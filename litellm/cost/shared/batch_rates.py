@@ -2,6 +2,7 @@
 batches on carries them in the cost map itself; this derives them for every other row, a custom priced deployment first"""
 
 from collections.abc import Mapping
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, NamedTuple
 
@@ -33,6 +34,10 @@ _BATCH_PROVIDERS: Final = frozenset(
     }
 )
 _BATCH_PROVIDER_PREFIX: Final = "vertex_ai"
+_DIRECTIONS: Final = (
+    (_INPUT, ("input_cost_per_", "cache_read_input_", "cache_creation_input_")),
+    (_OUTPUT, ("output_cost_per_",)),
+)
 
 
 class DerivedRate(NamedTuple):
@@ -90,16 +95,17 @@ def _input_rates(row: Mapping[str, object]) -> Mapping[str, DerivedRate]:
     }
 
 
+def _output_rates(row: Mapping[str, object]) -> Mapping[str, DerivedRate]:
+    return _discounted(row, (_OUTPUT, _OUTPUT_IMAGE))
+
+
 def derived_batch_rates(row: Mapping[str, object], *, input_rate_is_set: bool = False) -> Mapping[str, DerivedRate]:
     """Each batch rate ``row`` leaves unset and a batch on it bills, with the standard field it is discounted from.
     A row with no batch input rate bills every input token kind at the discount, audio at the text rate and a cache
     read it has no rate for at zero. A row with one keeps its standard cache rates and discounts only audio, and
     ``input_rate_is_set`` says a long-context batch input rate of the row is the one in force. A row whose
     token rates, batch ones included, are all zero carries none, since ``get_model_info`` fills an unpriced row's rates with zero"""
-    derived: Final = {
-        **(_set_input_rates(row) if input_rate_is_set else _input_rates(row)),
-        **_discounted(row, (_OUTPUT, _OUTPUT_IMAGE)),
-    }
+    derived: Final = {**(_set_input_rates(row) if input_rate_is_set else _input_rates(row)), **_output_rates(row)}
     is_priced: Final = any(
         (
             *(_rate(row, field) for field in (_INPUT, _OUTPUT)),
@@ -115,3 +121,25 @@ def with_batch_rates(model_info: ModelInfo, *, input_rate_is_set: bool = False) 
     if not derived:
         return model_info
     return {**model_info, **{field: rate.rate for field, rate in derived.items()}}  # pyright: ignore[reportReturnType]  # batch rate fields of ModelInfo
+
+
+def _takes(entry: Mapping[str, object], flat: str) -> bool:
+    return entry.get(flat) is not None and entry.get(f"{flat}{_SUFFIX}") is None
+
+
+def with_own_batch_rates(entry: Mapping[str, object], row: Mapping[str, object] | None) -> Mapping[str, object]:
+    """``entry``, a registration over the cost map ``row``, with the batch rates of each token direction it prices
+    written on it. A registration that sets a direction's standard rate and no batch rate takes that direction, as a
+    deployment's own price does, so the batch rates ``row`` carries for it give way to the discount of the merged
+    standard rates. A direction ``row`` carries no batch rate for is left to be derived when the model info is built"""
+    taken: Final = tuple(chain.from_iterable(prefixes for flat, prefixes in _DIRECTIONS if _takes(entry, flat)))
+    if row is None or not any(
+        field.startswith(taken) and field.endswith(_SUFFIX) and rate is not None for field, rate in row.items()
+    ):
+        return entry
+    merged: Final = {
+        **{field: rate for field, rate in row.items() if not field.endswith(_SUFFIX)},
+        **{field: rate for field, rate in entry.items() if rate is not None},
+    }
+    own: Final = {**_input_rates(merged), **_output_rates(merged)}
+    return {**entry, **{field: rate.rate for field, rate in own.items() if field.startswith(taken)}}

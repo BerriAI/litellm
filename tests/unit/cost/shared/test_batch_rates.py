@@ -5,7 +5,13 @@ import pytest
 
 import litellm
 from litellm.cost.batch.calculator import batch_cost_calculator
-from litellm.cost.shared.batch_rates import BATCH_DISCOUNT, derived_batch_rates, takes_batches, with_batch_rates
+from litellm.cost.shared.batch_rates import (
+    BATCH_DISCOUNT,
+    derived_batch_rates,
+    takes_batches,
+    with_batch_rates,
+    with_own_batch_rates,
+)
 from litellm.scripts.ci_cd.fill_cost_map_batch_rates import COST_MAP_PATHS, filled, missing_batch_rates
 from litellm.types.utils import ModelInfo, PromptTokensDetailsWrapper, Usage
 
@@ -289,3 +295,79 @@ def test_filling_a_cost_map_writes_only_the_batch_rates_its_batch_rows_leave_uns
     }
     assert '"token_count_model": {"model":"acme","litellm_provider":"openai"},' in once
     assert filled(once) == once
+
+
+_ROW_WITH_BATCH_RATES: Final = {
+    "input_cost_per_token": INPUT,
+    "input_cost_per_token_batches": INPUT * 0.4,
+    "cache_read_input_token_cost": CACHE_READ,
+    "cache_read_input_token_cost_batches": CACHE_READ * 0.4,
+    "output_cost_per_token": OUTPUT,
+    "output_cost_per_token_batches": OUTPUT * 0.4,
+}
+
+
+@pytest.mark.parametrize(
+    ("entry", "written"),
+    [
+        pytest.param(
+            {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+            {
+                "input_cost_per_token_batches": 0.0005,
+                "cache_read_input_token_cost_batches": CACHE_READ * BATCH_DISCOUNT,
+                "output_cost_per_token_batches": 0.001,
+            },
+            id="both directions",
+        ),
+        pytest.param(
+            {"input_cost_per_token": 0.001, "output_cost_per_token": None},
+            {"input_cost_per_token_batches": 0.0005, "cache_read_input_token_cost_batches": CACHE_READ * BATCH_DISCOUNT},
+            id="input only keeps the row's output batch rate",
+        ),
+        pytest.param(
+            {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
+            {
+                "input_cost_per_token_batches": 0.0,
+                "cache_read_input_token_cost_batches": CACHE_READ * BATCH_DISCOUNT,
+                "output_cost_per_token_batches": 0.0,
+            },
+            id="free",
+        ),
+        pytest.param(
+            {"input_cost_per_token": 0.001, "input_cost_per_token_batches": 0.0007}, {}, id="sets its own batch rate"
+        ),
+        pytest.param({"cache_read_input_token_cost": 0.0005}, {}, id="sets no flat rate"),
+    ],
+)
+def test_a_registration_over_a_row_with_batch_rates_bills_a_batch_at_its_own_price(
+    entry: dict[str, object], written: dict[str, float]
+) -> None:
+    assert with_own_batch_rates(entry, _ROW_WITH_BATCH_RATES) == {**entry, **{k: pytest.approx(v) for k, v in written.items()}}
+
+
+@pytest.mark.parametrize("row", [None, {"input_cost_per_token": INPUT, "output_cost_per_token": OUTPUT}])
+def test_a_registration_over_no_row_or_a_row_without_batch_rates_is_left_as_written(
+    row: dict[str, object] | None,
+) -> None:
+    entry: Final = {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}
+
+    assert with_own_batch_rates(entry, row) is entry
+
+
+def test_register_model_over_a_cost_map_row_with_batch_rates_bills_a_batch_at_the_registered_price() -> None:
+    model: Final = "gpt-4o-mini"
+    published: Final = litellm.model_cost[model]
+    litellm.register_model(
+        model_cost={model: {"litellm_provider": "openai", "input_cost_per_token": 0.001, "output_cost_per_token": 0.002}},
+        persist_across_reloads=False,
+    )
+    try:
+        billed: Final = batch_cost_calculator(
+            usage=Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100),
+            model=model,
+            custom_llm_provider="openai",
+        )
+    finally:
+        litellm.model_cost[model] = published
+
+    assert billed == (pytest.approx(0.5), pytest.approx(0.1))
