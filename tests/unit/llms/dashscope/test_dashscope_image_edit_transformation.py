@@ -379,9 +379,7 @@ DASHSCOPE_FAMILY_IMAGE_EDIT_ENV_VARS: Final = (
 def test_image_edit_config_is_routed_for_every_dashscope_family_provider(
     provider: litellm.LlmProviders, expected_config: str
 ) -> None:
-    config = litellm.ProviderConfigManager.get_provider_image_edit_config(
-        model="qwen-image-3.0-pro", provider=provider
-    )
+    config = litellm.ProviderConfigManager.get_provider_image_edit_config(model="qwen-image-3.0-pro", provider=provider)
 
     assert isinstance(config, DashScopeImageEditConfig)
     assert type(config).__name__ == expected_config
@@ -409,9 +407,7 @@ def test_image_edit_config_defaults_to_the_family_image_api_base(
 ) -> None:
     for env_var in DASHSCOPE_FAMILY_IMAGE_EDIT_ENV_VARS:
         monkeypatch.delenv(env_var, raising=False)
-    config = litellm.ProviderConfigManager.get_provider_image_edit_config(
-        model="qwen-image-3.0-pro", provider=provider
-    )
+    config = litellm.ProviderConfigManager.get_provider_image_edit_config(model="qwen-image-3.0-pro", provider=provider)
 
     assert config.get_complete_url(model="qwen-image-3.0-pro", api_base=None, litellm_params={}) == expected_base
 
@@ -430,9 +426,7 @@ def test_image_edit_config_reads_only_its_family_image_api_base_env_var(
     for other in DASHSCOPE_FAMILY_IMAGE_EDIT_ENV_VARS:
         monkeypatch.delenv(other, raising=False)
     monkeypatch.setenv(env_var, "https://family.example.com/edit")
-    config = litellm.ProviderConfigManager.get_provider_image_edit_config(
-        model="qwen-image-3.0-pro", provider=provider
-    )
+    config = litellm.ProviderConfigManager.get_provider_image_edit_config(model="qwen-image-3.0-pro", provider=provider)
 
     assert config.get_complete_url(model="qwen-image-3.0-pro", api_base=None, litellm_params={}) == (
         "https://family.example.com/edit"
