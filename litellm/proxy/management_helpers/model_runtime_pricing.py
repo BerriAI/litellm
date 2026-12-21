@@ -288,6 +288,7 @@ def runtime_pricing(
             custom_cost_per_token=None,
             custom_cost_per_second=None,
             requested_model_info_override=None,
+            request_set_prices=False,
             router_model_id=model_id,
             call_type=serving_call_type,
         ),
