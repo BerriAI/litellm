@@ -114,6 +114,13 @@ def _merge_value(
         return list(combined), prov_update
     if isinstance(base, (dict, list)):
         return base, MappingProxyType({})
+    if isinstance(override, dict):
+        merged_dict, prov = _merge_dicts({}, override, path, layer_label, locked_by)
+        if not merged_dict and override:
+            return base, MappingProxyType({})
+        if not merged_dict:
+            return {}, MappingProxyType({path: KeyProvenance(set_by=layer_label)})
+        return dict(merged_dict), prov
     return override, MappingProxyType({path: KeyProvenance(set_by=layer_label)})
 
 
@@ -145,7 +152,15 @@ def _merge_single_key(
     if key not in base:
         if _is_path_locked(child_path, locked_by):
             return None, None, MappingProxyType({})
-        return key, override[key], _record_leaf_provenance(override[key], child_path, layer_label)
+        override_val: Final = override[key]
+        if isinstance(override_val, dict):
+            merged_dict, prov = _merge_dicts({}, override_val, child_path, layer_label, locked_by)
+            if not merged_dict and override_val:
+                return None, None, MappingProxyType({})
+            if not merged_dict:
+                return key, {}, MappingProxyType({child_path: KeyProvenance(set_by=layer_label)})
+            return key, dict(merged_dict), prov
+        return key, override_val, _record_leaf_provenance(override_val, child_path, layer_label)
     merged_val, prov = _merge_value(base[key], override[key], child_path, layer_label, locked_by)
     return key, merged_val, prov
 
@@ -156,7 +171,13 @@ def _apply_layer(
 ) -> tuple[Mapping[str, JsonValue], Mapping[str, KeyProvenance], Mapping[str, str]]:
     current_config, current_prov, current_locks = state
     next_config, prov_updates = _merge_dicts(current_config, layer.config, "", layer.label, current_locks)
-    merged_prov: Final = {**current_prov, **prov_updates}
+    replaced_parents: Final = frozenset(
+        path for path in current_prov if any(new_path.startswith(f"{path}.") for new_path in prov_updates)
+    )
+    merged_prov: Final = {
+        **{path: prov for path, prov in current_prov.items() if path not in replaced_parents},
+        **prov_updates,
+    }
     new_locks: Final = {
         key: layer.label for key in layer.locked_keys if key and not _is_path_locked(key, current_locks)
     }

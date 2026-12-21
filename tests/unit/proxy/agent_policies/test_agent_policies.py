@@ -528,3 +528,31 @@ def test_agent_policy_mutations_skip_audit_logs_when_disabled(monkeypatch: pytes
     )
     assert resp.status_code == 200
     assert emitted == []
+
+
+def test_locked_keys_enforced_inside_new_child_objects_and_null_replacements() -> None:
+    global_layer: Final = PolicyLayer(
+        scope_type="global",
+        scope_id="",
+        config={"claude_code": {"custom": None}},
+        locked_keys=("claude_code.env.OPENAI_API_KEY", "claude_code.custom.lockedField"),
+    )
+    team_layer: Final = PolicyLayer(
+        scope_type="team",
+        scope_id="team-payments",
+        config={
+            "claude_code": {
+                "env": {"OPENAI_API_KEY": "forbidden-override", "TEAM_REGION": "us-east-1"},
+                "custom": {"lockedField": "nope", "allowedField": "yes"},
+            }
+        },
+    )
+
+    merged: Final = merge_policy_layers((global_layer, team_layer))
+    claude_code: Final = extract_claude_code_settings(merged)
+    assert claude_code is not None
+    assert claude_code["env"] == {"TEAM_REGION": "us-east-1"}
+    assert claude_code["custom"] == {"allowedField": "yes"}
+    assert merged.provenance["claude_code.env.TEAM_REGION"].set_by == "team:team-payments"
+    assert merged.provenance["claude_code.custom.allowedField"].set_by == "team:team-payments"
+    assert "claude_code.custom" not in merged.provenance
