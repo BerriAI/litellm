@@ -452,6 +452,7 @@ def audio_seconds_tokens(seconds: float, rate: int) -> int:
 
 
 DEFAULT_SPEECH_MEDIA_TYPE: Final = "audio/mpeg"
+SENT_SPEECH_RESPONSE_FORMAT: Final = "sent_speech_response_format"
 
 
 def _speech_media_type_for_response_format(response_format: str) -> str | None:

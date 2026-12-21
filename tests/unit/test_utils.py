@@ -5351,6 +5351,14 @@ def test_aws_bedrock_project_id_excluded_from_bedrock_optional_params():
     assert result["aws_region_name"] == "us-east-1"
 
 
+def test_speech_params_with_no_provider_fields_carry_no_extra_body() -> None:
+    speech_params: Final = litellm.utils.speech_params_for_openai_sdk(
+        {"response_format": "wav"}, {"user": "end-user-1", "metadata": {"tags": ["a"]}}, "hosted_vllm"
+    )
+
+    assert speech_params == {"response_format": "wav"}
+
+
 @pytest.mark.parametrize(
     "filter_name",
     [
