@@ -45,7 +45,9 @@ export default function AgentChanges({ onDeployed }: Pick<Props, "onDeployed">) 
   const role = plane ? caller?.user_role : userRole;
   const enabled = settings.data?.enable_change_requests && !isViewOnly;
   if (!enabled || !actorId || isViewOnlySessionRole(role ?? undefined)) return null;
-  return <Changes key={plane?.selected} userId={actorId} admin={isProxyAdminRole(role ?? "")} onDeployed={onDeployed} />;
+  return (
+    <Changes key={plane?.selected} userId={actorId} admin={isProxyAdminRole(role ?? "")} onDeployed={onDeployed} />
+  );
 }
 
 function Changes(props: Props) {
