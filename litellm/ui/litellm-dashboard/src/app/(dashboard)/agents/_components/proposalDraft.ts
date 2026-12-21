@@ -59,7 +59,8 @@ function cardChanges(draft: Draft, original: Draft, creating: boolean, suggested
   const skills = skillsChanged ? parse(draft.skills, z.array(object)) : undefined;
   if (skillsChanged && !skills) return { invalid: "skills" };
   const descriptionChanged = draft.description !== original.description;
-  const needsCard = descriptionChanged || skillsChanged || draft.url !== "" || draft.streaming === "true";
+  const metadataChanged = descriptionChanged || skillsChanged;
+  const needsCard = metadataChanged || draft.url !== "" || draft.streaming === "true";
   if (!needsCard) return { fields: {} };
   if (creating && !draft.url.trim()) return { invalid: "url" };
   const agent_card_params = {
