@@ -13,6 +13,7 @@ const CAPABILITY_ROLES = {
   viewGlobalSpend: proxyAdminOnlyRoles,
   viewWorkflowRuns: proxyAdminOnlyRoles,
   viewMemory: proxyAdminOnlyRoles,
+  viewAgentPolicies: proxyAdminOnlyRoles,
   viewGuardrailUsage: proxyAdminOnlyRoles,
   viewProxyWideCostData: proxyAdminOnlyRoles,
 } as const satisfies Record<string, readonly string[]>;

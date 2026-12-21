@@ -43,6 +43,7 @@ const LEGACY_PAGE_ROUTES: ReadonlyMap<string, string> = new Map(
     "cost-optimization": "cost-optimization",
     "model-insights": "usage",
     agents: "agents",
+    "agent-policies": "agent-policies",
     "router-settings": "router-settings",
     users: "users",
     teams: "teams",

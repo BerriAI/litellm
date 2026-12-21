@@ -308,6 +308,13 @@ const menuGroups: MenuGroup[] = [
             icon: <Database {...ICON} />,
             roles: rolesWithCapability("viewMemory"),
           },
+          {
+            key: "agent-policies",
+            page: "agent-policies",
+            label: "shell.nav.items.agentPolicies",
+            icon: <ShieldCheck {...ICON} />,
+            roles: rolesWithCapability("viewAgentPolicies"),
+          },
         ],
       },
       { key: "mcp-servers", page: "mcp-servers", label: "shell.nav.items.mcpServers", icon: <Server {...ICON} /> },
