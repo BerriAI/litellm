@@ -10,6 +10,7 @@ import respx
 import litellm
 from litellm.llms.vertex_ai.batches.handler import VertexAIBatchPrediction
 from litellm.llms.vertex_ai.batches.transformation import VertexAIBatchTransformation
+from litellm.types.llms.vertex_ai import VertexBatchPredictionResponse, VertexCompletionStats
 
 
 def test_output_file_id_uses_predictions_jsonl_with_output_info():
@@ -333,3 +334,237 @@ async def test_vertex_file_upload_create_and_retrieve_batch(
     assert retrieve_route.call_count == 1
     assert retrieved_batch.id == "test-batch-id-456"
     assert retrieved_batch.input_file_id == gcs_object_uri
+
+
+@pytest.mark.parametrize(
+    (
+        "vertex_state",
+        "start_time",
+        "end_time",
+        "expected_status",
+        "expected_in_progress_at",
+        "expected_completed_at",
+        "expected_failed_at",
+        "expected_cancelled_at",
+        "expected_expired_at",
+    ),
+    [
+        (
+            "JOB_STATE_SUCCEEDED",
+            "2026-12-09T15:18:23.986446Z",
+            "2026-12-09T15:21:10.084028Z",
+            "completed",
+            1796829503,
+            1796829670,
+            None,
+            None,
+            None,
+        ),
+        (
+            "JOB_STATE_PARTIALLY_SUCCEEDED",
+            "2026-12-09T15:18:23.986446Z",
+            "2026-12-09T15:21:10.084028Z",
+            "completed",
+            1796829503,
+            1796829670,
+            None,
+            None,
+            None,
+        ),
+        (
+            "JOB_STATE_FAILED",
+            None,
+            "2026-12-06T14:21:57.340108Z",
+            "failed",
+            None,
+            None,
+            1796566917,
+            None,
+            None,
+        ),
+        (
+            "JOB_STATE_CANCELLED",
+            "",
+            "2026-12-18T02:03:19.881676Z",
+            "cancelled",
+            None,
+            None,
+            None,
+            1797559399,
+            None,
+        ),
+        (
+            "JOB_STATE_EXPIRED",
+            "2026-12-09T15:18:23Z",
+            "2026-12-10T15:18:23Z",
+            "expired",
+            1796829503,
+            None,
+            None,
+            None,
+            1796915903,
+        ),
+        (
+            "JOB_STATE_EXPIRED",
+            "2026-12-09T15:18:23Z",
+            None,
+            "expired",
+            1796829503,
+            None,
+            None,
+            None,
+            1796947200,
+        ),
+        (
+            "JOB_STATE_PARTIALLY_SUCCEEDED",
+            "2026-12-09T15:18:23Z",
+            None,
+            "completed",
+            1796829503,
+            1796947200,
+            None,
+            None,
+            None,
+        ),
+        (
+            "JOB_STATE_RUNNING",
+            "2026-12-09T15:18:23Z",
+            "2026-12-09T15:21:10Z",
+            "in_progress",
+            1796829503,
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            "JOB_STATE_PENDING",
+            None,
+            None,
+            "validating",
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            "JOB_STATE_CANCELLING",
+            "2026-12-09T15:18:23Z",
+            "",
+            "cancelling",
+            1796829503,
+            None,
+            None,
+            None,
+            None,
+        ),
+    ],
+)
+def test_vertex_batch_response_maps_start_and_terminal_timestamps(
+    vertex_state: str,
+    start_time: str | None,
+    end_time: str | None,
+    expected_status: str,
+    expected_in_progress_at: int | None,
+    expected_completed_at: int | None,
+    expected_failed_at: int | None,
+    expected_cancelled_at: int | None,
+    expected_expired_at: int | None,
+) -> None:
+    vertex_response: Final[VertexBatchPredictionResponse] = {
+        "name": "projects/test-project/locations/us-central1/batchPredictionJobs/123",
+        "state": vertex_state,
+        "createTime": "2026-12-09T15:17:08.803832Z",
+        "updateTime": "2026-12-11T00:00:00Z",
+        "inputConfig": {"gcsSource": {"uris": ["gs://bucket/input.jsonl"]}},
+        **({"startTime": start_time} if start_time is not None else {}),
+        **({"endTime": end_time} if end_time is not None else {}),
+    }
+
+    batch: Final = VertexAIBatchTransformation.transform_vertex_ai_batch_response_to_openai_batch_response(
+        vertex_response
+    )
+
+    assert (
+        batch.status,
+        batch.in_progress_at,
+        batch.completed_at,
+        batch.failed_at,
+        batch.cancelled_at,
+        batch.expired_at,
+    ) == (
+        expected_status,
+        expected_in_progress_at,
+        expected_completed_at,
+        expected_failed_at,
+        expected_cancelled_at,
+        expected_expired_at,
+    )
+
+
+@pytest.mark.parametrize(
+    ("completion_stats", "expected_counts"),
+    [
+        ({"successfulCount": "3"}, (3, 0, 3)),
+        ({"successfulCount": "2", "failedCount": "1", "incompleteCount": "4"}, (2, 1, 7)),
+        ({"successfulCount": 5, "failedCount": 2}, (5, 2, 7)),
+        ({"failedCount": "2"}, (0, 2, 2)),
+        ({"incompleteCount": "4"}, (0, 0, 4)),
+        ({}, (0, 0, 0)),
+        ({"incompleteCount": "-1"}, None),
+        ({"successfulCount": "2", "incompleteCount": "-1"}, None),
+        ({"successfulCount": 2, "incompleteCount": -1}, None),
+        (None, None),
+    ],
+)
+def test_vertex_batch_response_maps_completion_stats_to_request_counts(
+    completion_stats: VertexCompletionStats | None,
+    expected_counts: tuple[int, int, int] | None,
+) -> None:
+    vertex_response: Final[VertexBatchPredictionResponse] = {
+        "name": "projects/test-project/locations/us-central1/batchPredictionJobs/123",
+        "state": "JOB_STATE_SUCCEEDED",
+        "createTime": "2026-12-09T15:17:08.803832Z",
+        "inputConfig": {"gcsSource": {"uris": ["gs://bucket/input.jsonl"]}},
+        **({"completionStats": completion_stats} if completion_stats is not None else {}),
+    }
+
+    batch: Final = VertexAIBatchTransformation.transform_vertex_ai_batch_response_to_openai_batch_response(
+        vertex_response
+    )
+
+    if expected_counts is None:
+        assert batch.request_counts is None
+    else:
+        assert batch.request_counts is not None
+        assert (
+            batch.request_counts.completed,
+            batch.request_counts.failed,
+            batch.request_counts.total,
+        ) == expected_counts
+
+
+def test_vertex_batch_list_response_preserves_timestamps_and_request_counts() -> None:
+    list_response: Final = VertexAIBatchTransformation.transform_vertex_ai_batch_list_response_to_openai_list_response(
+        {
+            "batchPredictionJobs": [
+                {
+                    "name": "projects/test-project/locations/us-central1/batchPredictionJobs/1",
+                    "state": "JOB_STATE_SUCCEEDED",
+                    "createTime": "2026-12-09T15:17:08.803832Z",
+                    "startTime": "2026-12-09T15:18:23.986446Z",
+                    "endTime": "2026-12-09T15:21:10.084028Z",
+                    "completionStats": {"successfulCount": "3"},
+                    "inputConfig": {"gcsSource": {"uris": ["gs://bucket/input.jsonl"]}},
+                }
+            ]
+        }
+    )
+    data: Final = list_response["data"]
+    assert isinstance(data, list) and len(data) == 1
+    batch: Final = data[0]
+    assert batch.in_progress_at == 1796829503
+    assert batch.completed_at == 1796829670
+    assert batch.request_counts is not None
+    assert (batch.request_counts.completed, batch.request_counts.failed, batch.request_counts.total) == (3, 0, 3)
