@@ -181,10 +181,9 @@ end
         ttl: int,
     ) -> bool:
         """
-        Extend the TTL of a lock if the current pod still owns it.
-        Uses an atomic Lua compare-and-expire to avoid extending another pod's lock.
-        Falls back to GET + SET for cache implementations that don't support
-        script registration.
+        Atomically extend the TTL of a lock if the current pod still owns it.
+        Requires Redis Lua compare-and-expire; refuses renewal when atomic
+        scripting is unavailable so a stale pod cannot overwrite another pod's lock.
         """
         if self.redis_cache is None:
             verbose_proxy_logger.debug("redis_cache is None, skipping extend_lock")
@@ -204,31 +203,20 @@ end
             and has_attributes(self.redis_cache, _LuaScriptRegistry, "async_register_script")
             else None
         )
-        if callable(script_register):
-            try:
-                if self._extend_lock_script is None:
-                    self._extend_lock_script = script_register(self._COMPARE_AND_EXPIRE_LOCK_SCRIPT)
-                result: Final = await self._extend_lock_script(
-                    keys=[lock_key], args=[json.dumps(self.pod_id), str(ttl)]
-                )
-                return int_of(result or 0)
-            except Exception:  # noqa: BLE001  # fall back to GET+SET if Lua scripting is disabled or NOSCRIPT occurs
-                self._extend_lock_script = None
-                verbose_proxy_logger.warning(
-                    "Lua compare-and-expire failed for lock_key=%s, falling back to GET+SET",
-                    lock_key,
-                )
-
-        if self.redis_cache is None:
+        if not callable(script_register):
             return 0
-        raw_value: Final = await self.redis_cache.async_get_cache(lock_key)
-        owner_id: Final = raw_value.decode("utf-8") if isinstance(raw_value, bytes) else raw_value
-        if owner_id != self.pod_id:
+        try:
+            if self._extend_lock_script is None:
+                self._extend_lock_script = script_register(self._COMPARE_AND_EXPIRE_LOCK_SCRIPT)
+            result: Final = await self._extend_lock_script(keys=[lock_key], args=[json.dumps(self.pod_id), str(ttl)])
+            return int_of(result or 0)
+        except Exception:  # noqa: BLE001  # refuse non-atomic fallback; a separate GET+SET could overwrite another pod's lock
+            self._extend_lock_script = None
+            verbose_proxy_logger.warning(
+                "Lua compare-and-expire failed for lock_key=%s; refusing non-atomic lock renewal",
+                lock_key,
+            )
             return 0
-        await self.redis_cache.async_set_cache(  # pyright: ignore[reportUnknownMemberType]  # RedisCache.async_set_cache accepts untyped **kwargs
-            lock_key, self.pod_id, ttl=ttl
-        )
-        return 1
 
     @with_service_target(POD_LOCK_TARGET)
     async def _compare_and_delete_lock(self, lock_key: str) -> int:

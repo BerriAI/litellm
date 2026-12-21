@@ -53,6 +53,14 @@ def _lease_seconds(trigger: CronScheduleTrigger, now: datetime, fallback_seconds
     return max(0, math.floor((next_fire - now).total_seconds()) - 1)
 
 
+async def _wait_for_stop(stop: asyncio.Event, timeout: float) -> bool:
+    try:
+        await asyncio.wait_for(stop.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        return False
+    return True
+
+
 async def resolve_user_ids(
     users: UserRepository, group: DirectoryGroup, settings: LDAPSyncSettings
 ) -> frozenset[str] | DirectoryError:
@@ -219,11 +227,21 @@ class LDAPSync:
                     "LDAP sync failed team_id=%s (%s); retrying next scheduled run", group.team_id, type(exc).__name__
                 )
 
-    async def _renew_lock(self, initial_wait: float, extended: asyncio.Event) -> None:
-        await asyncio.sleep(initial_wait)
-        while await self.pod_lock_manager.extend_lock(LDAP_SYNC_JOB_ID, ttl=LOCK_EXTEND_TTL_SECONDS):
+    async def _renew_lock(
+        self, initial_wait: float, original_expiry: float, stop: asyncio.Event, extended: asyncio.Event
+    ) -> None:
+        if await _wait_for_stop(stop, initial_wait):
+            return
+        loop: Final = asyncio.get_running_loop()
+        while not stop.is_set():
+            if not await self.pod_lock_manager.extend_lock(
+                LDAP_SYNC_JOB_ID,
+                ttl=max(LOCK_EXTEND_TTL_SECONDS, math.ceil(original_expiry - loop.time())),
+            ):
+                return
             extended.set()
-            await asyncio.sleep(LOCK_EXTEND_INTERVAL_SECONDS)
+            if await _wait_for_stop(stop, LOCK_EXTEND_INTERVAL_SECONDS):
+                return
 
     async def run(self) -> None:
         lease_seconds: Final = _lease_seconds(self.trigger, self.clock(), self.settings.max_run_seconds * 2)
@@ -243,16 +261,16 @@ class LDAPSync:
         loop: Final = asyncio.get_running_loop()
         original_expiry: Final = loop.time() + lease_seconds
         time_budget_seconds: Final = min(self.settings.max_run_seconds, lease_seconds / 2)
+        stop_renewal: Final = asyncio.Event()
         extended: Final = asyncio.Event()
-        renewer: Final = asyncio.create_task(self._renew_lock(lease_seconds / 2, extended))
+        renewer: Final = asyncio.create_task(
+            self._renew_lock(lease_seconds / 2, original_expiry, stop_renewal, extended)
+        )
         try:
             await self._sync(lease_seconds=lease_seconds, time_budget_seconds=time_budget_seconds)
         finally:
-            renewer.cancel()
-            try:
-                await renewer
-            except asyncio.CancelledError:
-                pass
+            stop_renewal.set()
+            await renewer
             if extended.is_set():
                 remaining: Final = math.floor(original_expiry - loop.time())
                 if remaining > 0:

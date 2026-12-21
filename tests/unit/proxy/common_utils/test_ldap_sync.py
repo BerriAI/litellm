@@ -1,6 +1,7 @@
 import asyncio
+import json
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from threading import Event
@@ -128,6 +129,22 @@ class LeaseRedis:
 
     async def async_delete_cache(self, key: str) -> int:
         return 1 if self.values.pop(key, None) is not None else 0
+
+    def async_register_script(self, script: str) -> Callable[..., Awaitable[int]]:
+        async def run_script(*, keys: Sequence[str], args: Sequence[str]) -> int:
+            key: Final = keys[0]
+            expected_owner: Final = json.loads(args[0])
+            if self.values.get(key) != expected_owner:
+                return 0
+            if "del" in script:
+                self.values.pop(key, None)
+                return 1
+            ttl: Final = int(args[1])
+            assert ttl > 0
+            self.ttls.append(ttl)
+            return 1
+
+        return run_script
 
 
 def job_for(
@@ -534,18 +551,14 @@ async def test_slow_write_renews_short_lease_and_releases_after_overrun(monkeypa
     clock: Final = _SkippableLoopClock(monkeypatch)
     one_min: Final = SETTINGS.model_copy(update={"schedule": "* * * * *"})
     job: Final = job_for(prisma, connection, one_min, redis=redis)
-    original_sleep: Final = asyncio.sleep
     renewed: Final = asyncio.Event()
-    finish_write: Final = asyncio.Event()
 
-    async def fake_sleep(delay: float) -> None:
-        if delay == 0:
-            await original_sleep(0)
-            return
-        if delay == 29.5:
+    async def fake_wait_for_stop(stop: asyncio.Event, timeout: float) -> bool:
+        if timeout == 29.5:
             renewed.set()
-            return
-        await finish_write.wait()
+            return False
+        await stop.wait()
+        return True
 
     original_tx: Final = prisma.tx
 
@@ -557,7 +570,7 @@ async def test_slow_write_renews_short_lease_and_releases_after_overrun(monkeypa
             clock.skip(65)
             yield tx
 
-    monkeypatch.setattr(ldap_sync_module.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(ldap_sync_module, "_wait_for_stop", fake_wait_for_stop)
     monkeypatch.setattr(prisma, "tx", slow_tx)
     await job.run()
     assert redis.ttls == [59, 60]
