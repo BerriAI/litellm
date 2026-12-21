@@ -37,7 +37,6 @@ type ModelInfoPatchFields struct {
 	DisplayName string `json:"display_name"`
 }
 
-// ModelAccessGroupsPatch is the body for PATCH /model/{id}/update that changes only model_info.access_groups.
 type ModelAccessGroupsPatch struct {
 	ModelInfo ModelAccessGroupsPatchFields `json:"model_info"`
 }

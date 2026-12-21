@@ -1557,7 +1557,7 @@ func TestResourceLiteLLMModelCreateAccessGroups(t *testing.T) {
 				"model_name":          "sonnet-4-5-anthropic",
 				"custom_llm_provider": "anthropic",
 				"base_model":          "claude-sonnet-4-5",
-				"model_api_key":       "sk-ant-test",
+				"model_api_key":       "<API_KEY>",
 			}
 			maps.Copy(cfg, tc.config)
 			d := schema.TestResourceDataRaw(t, resourceLiteLLMModel().Schema, cfg)
