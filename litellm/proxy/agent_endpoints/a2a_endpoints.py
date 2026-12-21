@@ -23,12 +23,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from typing_extensions import override
 
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, http_response_status, keyword_arguments, require_get
-from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
+from litellm.litellm_core_utils.safe_json_dumps import escape_surrogates, jsonable_or_str
 from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
 from litellm.llms.a2a.common_utils import resolve_a2a_hop_auth_header
 from litellm.llms.azure.common_utils import caused_by_entra_rejection
@@ -58,7 +59,10 @@ from litellm.proxy.common_utils.sse_keepalive import (
     coerce_keepalive_interval,
     wrap_sse_stream_with_keepalive_pings,
 )
-from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import a2a_jsonrpc_error_chunk
+from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
+    a2a_jsonrpc_error,
+    a2a_jsonrpc_error_chunk,
+)
 from litellm.proxy.utils import ProxyLogging, get_custom_url
 from litellm.types.utils import all_litellm_params
 
@@ -339,6 +343,12 @@ async def _jsonrpc_request_id(request: Request) -> str | int | None:
         return None
 
 
+class _JsonRpcRefusalResponse(JSONResponse):
+    @override
+    def render(self, content: object) -> bytes:
+        return escape_surrogates(json.dumps(content, ensure_ascii=False, separators=(",", ":"))).encode()
+
+
 async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPException) -> JSONResponse:
     from litellm.proxy.proxy_server import (
         _close_dangling_otel_server_span,  # pyright: ignore[reportPrivateUsage]  # proxy_server keeps the span-close helper private; a route that answers an error itself must stamp the OTel server span like the global ProxyException handler does
@@ -348,23 +358,39 @@ async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPExcep
     raised_status: Final = http_response_status(error.code)
     status_code: Final = raised_status or status.HTTP_500_INTERNAL_SERVER_ERROR
     _close_dangling_otel_server_span(request, status_code, exc=refusal)
-    return JSONResponse(
+    return _JsonRpcRefusalResponse(
         content={
             "jsonrpc": "2.0",
             "id": await _jsonrpc_request_id(request),
-            "error": {
-                "code": -32000,
-                "message": error.message,
-                "data": {
+            "error": _jsonrpc_refusal_error(
+                refusal,
+                status_code,
+                {
                     "type": error.type,
                     "param": error.param,
                     "code": error.code if raised_status is not None else str(status_code),
                 },
-            },
+            ),
         },
         status_code=status_code,
         headers=sendable_headers(error.headers),
     )
+
+
+def _jsonrpc_refusal_error(
+    refusal: ProxyException | HTTPException, status_code: int, litellm_fields: Mapping[str, object]
+) -> Mapping[str, object]:
+    if isinstance(refusal, ProxyException):
+        return {"code": -32000, "message": refusal.message, "data": litellm_fields}
+    jsonrpc_error: Final = a2a_jsonrpc_error(refusal, status_code)
+    detail_data: Final = jsonrpc_error["data"]
+    data: Final = {**detail_data, **litellm_fields}
+    shadowed: Final = {
+        key: detail_data[key]
+        for key in litellm_fields
+        if key in detail_data and detail_data[key] != litellm_fields[key]
+    }
+    return {**jsonrpc_error, "data": {**data, "detail": shadowed} if shadowed else data}
 
 
 class _JsonRpcRefusalRoute(APIRoute):
