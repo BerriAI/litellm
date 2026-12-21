@@ -12,6 +12,7 @@ from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, StrictStr, TypeAdapter
 
+from litellm._logging import verbose_proxy_logger
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 
@@ -520,7 +521,7 @@ def _chunk(settings: LDAPSyncSettings, entry: _Entry, low: int) -> _Chunk | Dire
 def _read_chunk(
     client: LDAPConnection, settings: LDAPSyncSettings, dn: str, low: int, stop: Event
 ) -> _Chunk | DirectoryError:
-    from ldap3.core.exceptions import LDAPOperationResult
+    from ldap3.core.exceptions import LDAPCommunicationError, LDAPOperationResult
 
     _check_cancelled(stop)
     try:
@@ -533,6 +534,8 @@ def _read_chunk(
         )
     except LDAPOperationResult:
         return _INCOMPLETE_RANGE
+    except LDAPCommunicationError:
+        return _CONNECTION_LOST
     entries: Final = _entries(client.response) if client.result.get("result") == 0 else _INCOMPLETE_RANGE
     if isinstance(entries, DirectoryError) or len(entries) != 1:
         return _INCOMPLETE_RANGE
@@ -968,6 +971,15 @@ def _read_selected(
     return read
 
 
+def _unbind(client: LDAPConnection) -> None:
+    from ldap3.core.exceptions import LDAPException
+
+    try:
+        _ = client.unbind()
+    except LDAPException as exc:
+        verbose_proxy_logger.warning("LDAP unbind failed (%s)", type(exc).__name__)
+
+
 def _with_connection(
     settings: LDAPSyncSettings,
     connect: Callable[[LDAPSyncSettings], LDAPConnection],
@@ -988,7 +1000,7 @@ def _with_connection(
             _check_cancelled(stop)
             return action(client)
         finally:
-            _ = client.unbind()
+            _unbind(client)
     except Exception as exc:  # noqa: BLE001  # SDK errors must abort safely without exposing bind credentials
         return DirectoryError(f"LDAP read failed ({type(exc).__name__})")
 

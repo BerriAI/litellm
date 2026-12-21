@@ -19,6 +19,7 @@ from ldap3.core.exceptions import (
     LDAPOperationsErrorResult,
     LDAPSocketOpenError,
     LDAPSocketReceiveError,
+    LDAPSocketSendError,
 )
 from pydantic import TypeAdapter, ValidationError
 
@@ -70,7 +71,14 @@ class Slow:
     left: Event = field(default_factory=Event)
 
 
-Answer = int | Exception | Partial | Slow | Sequence[Entry]
+@dataclass(frozen=True)
+class Once:
+    first: "Answer"
+    then: "Answer"
+    spent: Event = field(default_factory=Event)
+
+
+Answer = int | Exception | Partial | Slow | Once | Sequence[Entry]
 
 
 def entry(dn: str, **attributes: object) -> Entry:
@@ -220,7 +228,9 @@ class Connection:
     ends with sizeLimitExceeded and the first entries, since ldap3 2.9.1 lists that code in DO_NOT_RAISE_EXCEPTIONS
     (core/results.py). After a communication error the session's socket is closed and every later search on it raises
     LDAPSocketOpenError, as ldap3 2.9.1's strategy/sync.py closes the socket before raising LDAPSocketReceiveError and
-    strategy/base.py refuses to send on a closed one."""
+    strategy/base.py refuses to send on a closed one. A send error leaves the socket marked open, so unbind sends again
+    and raises LDAPSocketSendError, as ldap3 2.9.1's strategy/base.py send() does. A `Once` answer gives its first
+    answer to the first session that asks and its second to every later one."""
 
     def __init__(
         self,
@@ -243,7 +253,7 @@ class Connection:
         self.selected = selected
         self.max_page = max_page
         self.size_limit = size_limit
-        self.lost = False
+        self.lost: LDAPCommunicationError | None = None
         self.references = references
         self.aliases = aliases
         self.case_exact = case_exact
@@ -286,6 +296,8 @@ class Connection:
         return True
 
     def unbind(self) -> bool:
+        if isinstance(self.lost, LDAPSocketSendError):
+            raise LDAPSocketSendError("socket sending error")
         self.unbound = True
         return True
 
@@ -293,8 +305,12 @@ class Connection:
         return self.tls_ok
 
     def _answer(self, answer: Answer) -> Sequence[Entry]:
+        if isinstance(answer, Once):
+            spent: Final = answer.spent.is_set()
+            answer.spent.set()
+            return self._answer(answer.then if spent else answer.first)
         if isinstance(answer, LDAPCommunicationError):
-            self.lost = True
+            self.lost = answer
         if isinstance(answer, Exception):
             raise answer
         if isinstance(answer, int):
@@ -324,7 +340,7 @@ class Connection:
         time_limit: int,
         generator: bool,
     ) -> object:
-        if self.lost:
+        if self.lost is not None:
             raise LDAPSocketOpenError("unable to send message, socket is not open")
         self.searches.append((search_base, search_filter, search_scope))
         if self.max_page is not None and paged_size > self.max_page:
@@ -364,7 +380,7 @@ class Connection:
         attributes: Sequence[str],
         time_limit: int,
     ) -> bool:
-        if self.lost:
+        if self.lost is not None:
             raise LDAPSocketOpenError("unable to send message, socket is not open")
         self.searches.append((search_base, search_filter, search_scope))
         if self.stop_after_search is not None:
@@ -679,6 +695,16 @@ def test_connection_lost_during_member_search_rereads_only_that_group_on_a_fresh
     assert connection.closed
 
 
+def test_send_error_that_breaks_unbind_still_rereads_the_group_on_a_fresh_connection():
+    connection: Final = Connection(
+        [group("project-a", member=[ALICE]), group("project-b")],
+        [person("alice")],
+        failing={"(uid=alice)": LDAPSocketSendError("socket sending error")},
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a", "alice"), team("project-b"))
+    assert len(connection.sessions) == 4
+
+
 def test_directory_that_limits_paged_searches_to_500_entries_per_page_still_syncs():
     connection: Final = Connection([group(member=[ALICE, BOB])], [person("alice"), person("bob")], max_page=500)
     assert read_directory(SETTINGS, connection) == (team("project-a", "alice", "bob"),)
@@ -910,6 +936,24 @@ def test_nested_group_with_ranged_members_is_completed():
         ranges={(staff, "member;range=1-*"): [entry(staff, **{"member;range=1-*": [CAROL]})]},
     )
     assert read_directory(SETTINGS, connection) == (team("project-a", "bob", "carol"),)
+
+
+@pytest.mark.parametrize("ranged", ["project-a", "staff"], ids=["selected_group", "nested_group"])
+def test_range_read_that_loses_its_connection_rereads_the_group_on_a_fresh_connection(ranged: str):
+    staff: Final = group_dn("staff")
+    first: Final = {"member;range=0-0": [BOB]}
+    connection: Final = Connection(
+        [group("project-a", **(first if ranged == "project-a" else {"member": [staff]}))],
+        [person("bob"), person("carol"), group("staff", **(first if ranged == "staff" else {"member": []}))],
+        ranges={
+            (group_dn(ranged), "member;range=1-*"): Once(
+                LDAPSocketReceiveError("timed out"), [entry(group_dn(ranged), **{"member;range=1-*": [CAROL]})]
+            )
+        },
+    )
+    assert read_directory(SETTINGS, connection) == (team("project-a", "bob", "carol"),)
+    assert len(connection.sessions) == 3
+    assert connection.closed
 
 
 def test_failed_range_read_of_a_nested_group_fails_every_group_that_reaches_it():
