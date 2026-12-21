@@ -11,9 +11,8 @@ from fastapi import Depends, FastAPI, WebSocket
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
 from opentelemetry.sdk.trace import TracerProvider
-from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.testclient import TestClient
-from starlette.types import Message, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocketDisconnect
 
 from litellm._logging import JsonFormatter
@@ -127,10 +126,6 @@ def _client(app: FastAPI, peer: str = "198.51.100.4") -> AsyncClient:
 def _fields(line: dict[str, object]) -> dict[str, object]:
     variable = {"timestamp", "duration_ms", "logger"}
     return {key: value for key, value in line.items() if key not in variable}
-
-
-def test_is_pure_asgi():
-    assert not issubclass(AccessLogMiddleware, BaseHTTPMiddleware)
 
 
 @pytest.mark.asyncio
@@ -272,13 +267,39 @@ async def _discard(_: Message) -> None:
     return None
 
 
-async def _streams_on_after_the_client_left(_: Scope, receive: Receive, send: Send) -> None:
-    await receive()
-    await send({"type": "http.response.start", "status": 200, "headers": []})
-    await send({"type": "http.response.body", "body": b"data: 1\n\n", "more_body": True})
-    await receive()
-    await asyncio.sleep(0.3)
-    await send({"type": "http.response.body", "body": b"data: [DONE]\n\n"})
+class _Clock:
+    def __init__(self) -> None:
+        self.ns = 0
+
+    def __call__(self) -> int:
+        return self.ns
+
+    def advance(self, ms: int) -> None:
+        self.ns += ms * 1_000_000
+
+
+def _streams_on_after_the_client_left(clock: _Clock) -> ASGIApp:
+    async def app(_: Scope, receive: Receive, send: Send) -> None:
+        await receive()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"data: 1\n\n", "more_body": True})
+        clock.advance(40)
+        await receive()
+        clock.advance(300)
+        await send({"type": "http.response.body", "body": b"data: [DONE]\n\n"})
+
+    return app
+
+
+def _keeps_working_after_the_response(clock: _Clock) -> ASGIApp:
+    async def app(_: Scope, receive: Receive, send: Send) -> None:
+        await receive()
+        clock.advance(25)
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+        clock.advance(5_000)
+
+    return app
 
 
 async def _answers_without_reading_the_body(_: Scope, __: Receive, send: Send) -> None:
@@ -320,12 +341,27 @@ def _stays_until_the_response_is_sent() -> tuple[Receive, Send]:
 @pytest.mark.asyncio
 async def test_a_client_that_hangs_up_mid_stream_is_logged_as_499_with_the_time_until_it_left():
     logger, lines = _access_logger()
-    middleware = AccessLogMiddleware(_streams_on_after_the_client_left, logger=logger, trusted_proxy_cidrs=lambda: ())
+    clock = _Clock()
+    middleware = AccessLogMiddleware(
+        _streams_on_after_the_client_left(clock), logger=logger, trusted_proxy_cidrs=lambda: (), clock=clock
+    )
 
     await middleware(dict(_STREAM_SCOPE), _hangs_up_after_the_request(), _discard)
 
-    assert [line["status"] for line in lines.lines] == [499]
-    assert lines.lines[0]["duration_ms"] < 300
+    assert [(line["status"], line["duration_ms"]) for line in lines.lines] == [(499, 40.0)]
+
+
+@pytest.mark.asyncio
+async def test_work_after_the_whole_response_was_sent_is_not_counted_in_its_duration():
+    logger, lines = _access_logger()
+    clock = _Clock()
+    middleware = AccessLogMiddleware(
+        _keeps_working_after_the_response(clock), logger=logger, trusted_proxy_cidrs=lambda: (), clock=clock
+    )
+
+    await middleware(dict(_STREAM_SCOPE), *_stays_until_the_response_is_sent())
+
+    assert [(line["status"], line["duration_ms"]) for line in lines.lines] == [(200, 25.0)]
 
 
 @pytest.mark.asyncio

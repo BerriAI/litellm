@@ -121,14 +121,16 @@ def _error_type(status: int, failure: BaseException | None) -> str | None:
 
 
 class _ObservedResponse:
-    __slots__ = ("body_started", "call_id", "client_left_ns", "complete", "status")
+    __slots__ = ("body_started", "call_id", "client_left_ns", "clock", "complete", "sent_ns", "status")
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], int]) -> None:
+        self.clock: Final = clock
         self.status: int | None = None
         self.call_id: str | None = None
         self.body_started: bool = False
         self.complete: bool = False
         self.client_left_ns: int | None = None
+        self.sent_ns: int | None = None
 
     def sends_whole_body(self, message: Message) -> bool:
         fields: Final = _message_fields(message)
@@ -153,11 +155,22 @@ class _ObservedResponse:
         if self.status is None and message_type in _WEBSOCKET_HANDSHAKE_STATUS:
             self.status = _WEBSOCKET_HANDSHAKE_STATUS[message_type]
 
+    def observe_sent(self) -> None:
+        if self.complete and self.sent_ns is None:
+            self.sent_ns = self.clock()
+
     def observe_received(self, message: Message) -> None:
         if self.complete or self.client_left_ns is not None:
             return
         if _message_fields(message).get("type", "") == "http.disconnect":
-            self.client_left_ns = time.perf_counter_ns()
+            self.client_left_ns = self.clock()
+
+    def ended_ns(self) -> int:
+        if self.client_left_ns is not None:
+            return self.client_left_ns
+        if self.sent_ns is not None:
+            return self.sent_ns
+        return self.clock()
 
 
 async def _waiting_message(receive: Receive) -> Message | None:
@@ -191,6 +204,7 @@ class AccessLogMiddleware:
     The query string is never logged, since it can carry credentials. ``error_type`` follows the OpenTelemetry
     HTTP server convention: the class of an exception that escaped the app, else the status code of a 5xx. A client
     the proxy sees hang up before the whole response was sent is logged as 499, with the duration up to that moment.
+    Otherwise the duration ends once the last of the response was sent, so background work after it is not counted.
     The request path and the caller's identity go into the message percent-encoded, so plain-text logs carry
     who called and no value can parse as JSON fields or forge another pair. A WebSocket connection is logged when it
     closes, as the GET handshake that opened it, with 101 once accepted and 403 when closed before that.
@@ -201,10 +215,12 @@ class AccessLogMiddleware:
         app: ASGIApp,
         logger: logging.Logger = verbose_access_logger,
         trusted_proxy_cidrs: Callable[[], Sequence[str]] = get_trusted_proxy_cidrs,
+        clock: Callable[[], int] = time.perf_counter_ns,
     ) -> None:
         self.app: Final = app
         self.logger: Final = logger
         self.trusted_proxy_cidrs: Final = trusted_proxy_cidrs
+        self.clock: Final = clock
 
     def _is_logged(self, scope: _ScopeFields) -> bool:
         if (
@@ -220,7 +236,7 @@ class AccessLogMiddleware:
             await self.app(scope, receive, send)
             return
 
-        response: Final = _ObservedResponse()
+        response: Final = _ObservedResponse(self.clock)
 
         async def observing_receive() -> Message:
             message: Final = await receive()
@@ -232,13 +248,13 @@ class AccessLogMiddleware:
                 await _read_waiting_messages(observing_receive)
             response.observe(message)
             await send(message)
+            response.observe_sent()
 
-        started_ns: Final = time.perf_counter_ns()
+        started_ns: Final = self.clock()
         auth_slot: Final = RequestAuthSlot()
         with capture_request_auth(auth_slot):
             failure: Final = await _run_app(self.app, scope, observing_receive, observing_send)
-        ended_ns: Final = response.client_left_ns if response.client_left_ns is not None else time.perf_counter_ns()
-        duration_ms: Final = round((ended_ns - started_ns) / 1_000_000, 3)
+        duration_ms: Final = round((response.ended_ns() - started_ns) / 1_000_000, 3)
 
         try:
             self._write(scope, response, failure, auth_slot.auth, duration_ms)
