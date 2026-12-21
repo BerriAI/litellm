@@ -1652,9 +1652,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         is_anthropic_messages: Final = self._is_anthropic_messages_request(request_data, call_type=call_type)
         system_field: Final = "system" if is_anthropic_messages else "instructions"
         skip_system_message: Final = effective_skip_system_message_for_guardrail(self)
-        has_system_content: Final = bool(self._normalize_message_content(request_data.get(system_field))) and not (
-            is_anthropic_messages and skip_system_message
-        )
+        has_system_content: Final = bool(self._normalize_message_content(request_data.get(system_field))) and not skip_system_message
         instructions_redacted = False
         if has_system_content:
             if sanitized_messages and self._has_explicit_instruction_messages(request_data):
@@ -2478,7 +2476,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
 
         if not is_anthropic_messages:
             instructions_text: Final = self._normalize_message_content(data.get("instructions"))
-            if instructions_text:
+            if instructions_text and not skip_system_message:
                 messages.append({"role": "system", "content": instructions_text})
 
         raw_messages: Final = data.get("messages") or []
