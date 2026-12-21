@@ -2265,7 +2265,7 @@ async def test_previous_response_id_adds_no_claude_search_tool_when_the_follow_u
             previous_response_id="chatcmpl-search-turn",
             input="And in Osaka?",
             tools=[_CODEX_TOOL_SEARCH, loaded_weather_tool],
-            api_key="sk-ant-fake",
+            api_key="<API_KEY>",
             client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
         )
 
@@ -2287,7 +2287,7 @@ async def test_previous_response_id_returns_the_search_claude_runs_with_the_sear
             input="And the air quality?",
             tools=[loaded_weather_tool],
             stream=stream,
-            api_key="sk-ant-fake",
+            api_key="<API_KEY>",
             client=AsyncHTTPHandler(transport=httpx.MockTransport(lambda _: _new_search_reply(stream))),
         )
         output: Final = (
