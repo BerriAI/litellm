@@ -9,6 +9,7 @@ This is a Proxy
 import asyncio
 import datetime
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -5174,6 +5175,14 @@ class MCPServerManager:
                         extra_headers=extra_headers,
                         raw_headers=raw_headers,
                         server_guardrails=server.guardrails or (),
+                        server_tool_prefixes=tuple(iter_known_server_prefixes(server)),
+                        other_server_tool_prefixes=tuple(
+                            itertools.chain.from_iterable(
+                                iter_known_server_prefixes(registered)
+                                for registered in self.get_registry().values()
+                                if registered.server_id != server.server_id
+                            )
+                        ),
                     )
 
             stdio_env: Final = self.build_stdio_env(server, raw_headers)
