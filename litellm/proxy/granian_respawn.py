@@ -85,7 +85,10 @@ def process_is_running(pid: int) -> bool:
 
 def _exited_right_after_its_startup(report: Path, now_ns: int, worker_is_running: Callable[[int], bool]) -> bool:
     pid, started_ns, _ = report.name.removeprefix(_REPLACED).split("-")
-    return now_ns - int(started_ns) <= _CRASH_LOOP_NS and not worker_is_running(int(pid))
+    if now_ns - int(started_ns) <= _CRASH_LOOP_NS:
+        return not worker_is_running(int(pid))
+    report.unlink(missing_ok=True)
+    return False
 
 
 def _a_replacement_exited_right_after_its_startup(

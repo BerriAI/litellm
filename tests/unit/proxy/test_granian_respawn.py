@@ -148,6 +148,26 @@ def test_a_replacement_that_exits_more_than_5_5_s_after_its_startup_leaves_respa
         assert not off.wait(timeout=0.5)
 
 
+def test_a_replacement_report_is_removed_once_it_is_older_than_5_5_s() -> None:
+    on, off, scanned = threading.Event(), threading.Event(), threading.Event()
+
+    def six_seconds_later() -> int:
+        scanned.set()
+        return time.monotonic_ns() + 6_000_000_000
+
+    with respawn_after_startup(_switch(on, off), _no_exit, _not_shutting_down, clock=six_seconds_later):
+        directory: Final = Path(os.environ[STARTUP_REPORTS_ENV])
+        report_worker_started()
+        assert on.wait(timeout=10)
+        report_worker_started()
+        scanned.clear()
+        assert scanned.wait(timeout=10)
+        scanned.clear()
+        assert scanned.wait(timeout=10)
+        assert not tuple(directory.glob("replaced-*"))
+    assert not off.is_set()
+
+
 def test_a_replacement_that_keeps_running_after_its_startup_leaves_respawn_on() -> None:
     on, off = threading.Event(), threading.Event()
     with respawn_after_startup(_switch(on, off), _no_exit, _not_shutting_down):
@@ -160,7 +180,14 @@ def test_a_replacement_that_keeps_running_after_its_startup_leaves_respawn_on() 
 NO_SUCH_PID: Final = 2**22 + 1
 
 
-@pytest.mark.parametrize(("pid", "running"), [(os.getpid(), True), (1, True), (NO_SUCH_PID, False)])
+@pytest.mark.parametrize(
+    ("pid", "running"),
+    [
+        pytest.param(os.getpid(), True, id="this-process"),
+        pytest.param(1, True, id="init"),
+        pytest.param(NO_SUCH_PID, False, id="no-such-pid"),
+    ],
+)
 def test_process_is_running(pid: int, running: bool) -> None:
     assert process_is_running(pid) is running
 
