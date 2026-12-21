@@ -1491,15 +1491,22 @@ class ProxyExtrasDBManager:
         )
 
     @staticmethod
-    def apply_memory_owner_deletion_triggers() -> None:
+    def apply_memory_owner_deletion_triggers() -> bool:
         """`prisma db push` applies the schema without running migrations, so the
         owner-delete triggers that clear scoped memory notes have to be installed
-        directly after a push. Safe to re-run: the migration drops and recreates them."""
+        directly after a push. Safe to re-run: the migration drops and recreates them.
+        False fails the database setup, since without the triggers a recreated
+        owner with the same ID can read the deleted owner's notes."""
         migration: Final = (
             Path(ProxyExtrasDBManager._get_prisma_dir()) / "migrations" / MEMORY_OWNER_DELETION_MIGRATION / "migration.sql"
         )
         if not migration.is_file():
-            return
+            logger.error(
+                "The memory owner deletion migration is missing from %s, refusing to finish database setup "
+                "without its cleanup triggers.",
+                migration,
+            )
+            return False
         schema_path: Final = ProxyExtrasDBManager._get_prisma_dir() + "/schema.prisma"
         try:
             prisma_toolchain.run_prisma(
@@ -1516,11 +1523,13 @@ class ProxyExtrasDBManager:
                 env=_get_prisma_env(),
             )
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-            logger.warning(
-                "Could not install the memory owner deletion triggers after prisma db push, so deleting a "
-                "user, team, or organization leaves its memory notes behind until a migrate deploy runs: %s",
+            logger.error(
+                "Could not install the memory owner deletion triggers after prisma db push, so database "
+                "setup fails instead of leaving a deleted owner's memory notes readable: %s",
                 e,
             )
+            return False
+        return True
 
     @staticmethod
     def setup_database(use_migrate: bool = False, use_v2_resolver: bool = False) -> bool:
@@ -1549,8 +1558,8 @@ class ProxyExtrasDBManager:
             return False
         ProxyExtrasDBManager.repair_invalid_indexes()
         ProxyExtrasDBManager.apply_replica_identity_full_if_requested()
-        if not use_migrate:
-            ProxyExtrasDBManager.apply_memory_owner_deletion_triggers()
+        if not use_migrate and not ProxyExtrasDBManager.apply_memory_owner_deletion_triggers():
+            return False
         return True
 
     @staticmethod

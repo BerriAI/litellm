@@ -301,6 +301,18 @@ def test_db_push_installs_memory_owner_deletion_triggers(fake_prisma_cli, unset_
     assert MEMORY_OWNER_DELETION_TRIGGERS_ARGV in fake_prisma_cli.calls
 
 
+def test_db_push_fails_when_memory_owner_deletion_triggers_cannot_install(
+    monkeypatch, fake_prisma_cli, unset_database_url
+):
+    """Without the triggers a recreated owner with the same ID can read the deleted
+    owner's notes, so a failed install must fail setup instead of reporting success."""
+    from litellm.proxy.db.prisma_client import PrismaManager
+
+    monkeypatch.setenv("FAKE_PRISMA_FAIL_MATCH", "memory_owner_deletion")
+
+    assert PrismaManager.setup_database(use_migrate=False) is False
+
+
 def _entra_jwt(expires_in_seconds: int) -> str:
     """A JWT shaped like a real Entra access token, expiring ``expires_in_seconds`` from now."""
     import base64

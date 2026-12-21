@@ -1238,16 +1238,18 @@ class PrismaManager:
         ProxyExtrasDBManager.apply_replica_identity_full_if_requested()
 
     @staticmethod
-    def _apply_memory_owner_deletion_triggers() -> None:
+    def _apply_memory_owner_deletion_triggers() -> bool:
         """`prisma db push` skips migrations, so the triggers that clear a deleted
-        owner's memory notes have to be installed from here too."""
+        owner's memory notes have to be installed from here too. False fails the
+        setup, since the push path cannot serve safely without them."""
         try:
             from litellm_proxy_extras.utils import (
                 ProxyExtrasDBManager,  # pyright: ignore[reportUnknownVariableType]  # litellm-proxy-extras is an optional install
             )
         except ImportError:
-            return
-        ProxyExtrasDBManager.apply_memory_owner_deletion_triggers()  # pyright: ignore[reportUnknownMemberType]  # litellm-proxy-extras is an optional install
+            return True
+        result: Final[object] = ProxyExtrasDBManager.apply_memory_owner_deletion_triggers()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # litellm-proxy-extras is an optional install
+        return bool(result)  # pyright: ignore[reportUnknownArgumentType]  # litellm-proxy-extras is an optional install
 
     @staticmethod
     def _apply_environment_variables_revision_trigger() -> None:
@@ -1357,7 +1359,8 @@ class PrismaManager:
                         stderr=None,
                     )
                     PrismaManager._apply_environment_variables_revision_trigger()
-                    PrismaManager._apply_memory_owner_deletion_triggers()
+                    if not PrismaManager._apply_memory_owner_deletion_triggers():
+                        return False
                     PrismaManager._apply_replica_identity_full_if_requested()
                     return True
             except subprocess.TimeoutExpired as e:
