@@ -3429,11 +3429,19 @@ async def test_user_config_with_only_an_unbalanceable_weight_is_still_served(unb
 
 @pytest.mark.parametrize(
     "unbalanceable",
-    [{"weight": -1}, {"weight": float("nan")}, {"rpm": -1}, {"rpm": float("inf")}, {"tpm": -5}, {"tpm": float("nan")}],
+    [
+        {"weight": -1},
+        {"weight": float("nan")},
+        {"weight": "-1"},
+        {"rpm": -1},
+        {"rpm": float("inf")},
+        {"tpm": -5},
+        {"tpm": float("nan")},
+    ],
 )
 @pytest.mark.asyncio
 async def test_user_config_deployment_with_an_unbalanceable_metric_gets_no_share_next_to_a_peer_without_that_metric(
-    unbalanceable: dict[str, float],
+    unbalanceable: dict[str, float | str],
 ) -> None:
     deployments: Final = [_answering_deployment("unbalanceable", **unbalanceable), _answering_deployment("valid")]
 
@@ -3897,3 +3905,16 @@ async def test_a_request_a_hook_turned_streaming_runs_unbounded_under_a_header_t
 
     assert chunks
     assert deadline is not None and deadline.allows_wait(10**9)
+
+
+@pytest.mark.asyncio
+async def test_user_config_deployment_with_an_unbalanceable_weight_is_served_when_its_only_peer_is_off_in_this_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_ENVIRONMENT", "production")
+    deployments: Final = [
+        _answering_deployment("unbalanceable", weight=-1),
+        {**_answering_deployment("off here"), "model_info": {"supported_environments": ["staging"]}},
+    ]
+
+    assert await _user_config_answers(deployments, requests=3) == {"unbalanceable"}
