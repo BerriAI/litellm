@@ -157,9 +157,15 @@ describe("agent change requests", () => {
     expect(requested).toHaveBeenCalledWith("GET", "/management/v1/users/me", null);
   });
 
-  it("opens a change from the list and returns to the same list", async () => {
+  it("keeps the second page and the status filter when returning from a review", async () => {
     const user = userEvent.setup();
+    requested.mockImplementation((_method, path) => {
+      if (path === `${root}/p`) return Response.json(row);
+      if (path.includes("cursor=next")) return Response.json({ items: [row], next_cursor: null });
+      return Response.json({ items: [{ ...row, id: "q", resource_id: "other" }], next_cursor: "next" });
+    });
     renderWithProviders(ui, { searchParams: { changes: "queue", changeStatus: "rejected" } });
+    await user.click(await screen.findByRole("button", { name: "Load more" }));
     await user.click(await screen.findByRole("button", { name: /a · t/ }));
     expect(await screen.findByText('"after"')).toBeInTheDocument();
     expect(requested).toHaveBeenLastCalledWith("GET", `${root}/p`, null);
