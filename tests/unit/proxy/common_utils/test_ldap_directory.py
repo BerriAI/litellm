@@ -1109,6 +1109,17 @@ def test_member_carrying_a_person_and_a_group_class_that_resolves_to_two_entries
     )
 
 
+def test_member_the_bind_cannot_search_for_is_read_as_a_user_when_the_group_lookup_fails_under_both_bases():
+    connection: Final = Connection(
+        [group(member=[ALICE, BOB])],
+        [person("alice"), person("bob")],
+        unsearchable=frozenset({"uid"}),
+        failing=MappingProxyType({"(objectClass=posixgroup))(|": LDAPOperationsErrorResult(result=1)}),
+    )
+    assert read_directory(OVERLAPPING, connection) == (team("project-a", "alice", "bob"),)
+    assert sorted(entry_reads(connection)) == [ALICE, BOB]
+
+
 @pytest.mark.parametrize(
     "unparseable",
     ["not a dn", "cn=#04024869,ou=people,dc=example,dc=org", r"cn=bad\escape,ou=people,dc=example,dc=org", "cn=a,"],
