@@ -71,7 +71,7 @@ from litellm.types.router import (
 )
 from litellm.types.utils import COST_MAP_LOOKUP_KEY, ModelInfo, echoed_cost_map_fields
 from litellm.types.utils import ModelInfo as ModelMapInfo
-from litellm.utils import get_utc_datetime, is_generalized_model_info
+from litellm.utils import catalog_with_runtime_registrations, get_utc_datetime, is_generalized_model_info
 
 if TYPE_CHECKING:
     from litellm.router_rust.surface.registry import GroupCounters
@@ -158,6 +158,17 @@ def _configured_deployment_id(deployment: Mapping[str, object]) -> str | None:
     return deployment_id if isinstance(deployment_id, str) else None
 
 
+def _mode_of_a_deployment_without_one(key: object) -> Mapping[str, str | None]:
+    if not isinstance(key, str):
+        return {}
+    try:
+        resolved: Final = as_str_mapping(litellm.get_model_info(key))
+    except Exception:  # noqa: BLE001  # an unmapped model has no mode
+        return {"mode": None}
+    mode: Final = resolved.get("mode") if resolved is not None else None
+    return {"mode": mode if isinstance(mode, str) else None}
+
+
 def _widest_limit(model_infos: Sequence[Mapping[str, object]], field: str) -> int | None:
     limits: Final = tuple(
         limit
@@ -165,6 +176,16 @@ def _widest_limit(model_infos: Sequence[Mapping[str, object]], field: str) -> in
         if limit is not None
     )
     return max(limits) if limits else None
+
+
+def _endpoint_list(endpoints: object) -> tuple[str, ...] | None:
+    if not isinstance(endpoints, (list, tuple)):
+        return None
+    return tuple(
+        endpoint
+        for endpoint in cast("Sequence[object]", endpoints)  # cast-ok: isinstance leaves the item type unknown
+        if isinstance(endpoint, str)
+    )
 
 
 def _operator_max_input_tokens(deployment: Mapping[str, object]) -> int | None:
@@ -444,7 +465,16 @@ class HostModelInfo:
             case "group_seed":
                 entry: Final[object] = wire.from_wire(step["info"])
                 seed: Final = cast(dict[str, Any], entry)  # cast-ok: the first deployment's entry
-                group.info = ModelGroupInfo(**seed)  # rebind-ok: the merge's state, built from the first deployment
+                mode: Final = seed.get("mode")
+                fields: Final = (
+                    seed
+                    if mode is None or isinstance(mode, str)
+                    else {
+                        **{name: value for name, value in seed.items() if name != "mode"},
+                        **_mode_of_a_deployment_without_one(seed.get("key")),
+                    }
+                )
+                group.info = ModelGroupInfo(**fields)  # rebind-ok: the merge's state, built from the first deployment
                 return group.info.model_dump(mode="json", include=set(_GROUP_COMPARED_FIELDS))
             case "reasoning_intersect":
                 current: Final = cast("Sequence[str] | None", step["current"])  # cast-ok: plain JSON efforts
@@ -873,6 +903,34 @@ class HostModelInfo:
         return tuple(
             _operator_max_input_tokens(deployment) for deployment in self._routable_deployments(model_name, team_id)
         )
+
+    def _core_get_routable_supported_endpoints(
+        self, model_name: str, team_id: str | None = None
+    ) -> tuple[tuple[str, ...] | None, ...]:
+        """
+        Return the supported_endpoints of each deployment a request from team_id to
+        model_name can route to (see _routable_deployments), in model_list order: the
+        list its own model_info declares, else the one the catalog holds for its
+        underlying model, else None. A list another deployment of the same underlying
+        model declared is never read.
+
+        Returns an empty tuple for wildcard-expanded or unknown names.
+        """
+        return tuple(
+            self._deployment_supported_endpoints(deployment)
+            for deployment in self._routable_deployments(model_name, team_id)
+        )
+
+    def _deployment_supported_endpoints(self, deployment: Mapping[str, object]) -> tuple[str, ...] | None:
+        declared: Final = _endpoint_list(_configured_model_info(deployment).get("supported_endpoints"))
+        if declared is not None:
+            return declared
+        resolved: Final = as_str_mapping(self._routable_deployment_model_info(deployment))
+        catalog_key: Final = None if resolved is None else resolved.get(COST_MAP_LOOKUP_KEY)
+        catalog_entry: Final = (
+            catalog_with_runtime_registrations().get(catalog_key) if isinstance(catalog_key, str) else None
+        )
+        return None if catalog_entry is None else _endpoint_list(catalog_entry.get("supported_endpoints"))
 
     def _group_usage_counters(self, model_group: str) -> tuple[tuple[UsageCounter, ...], ...] | None:
         """This minute's tpm and rpm counters of every deployment in ``model_group`` (can be a wildcard route),
