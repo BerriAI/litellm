@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import chain
 from typing import Final, NoReturn
 
@@ -180,22 +180,34 @@ class SubscriptionTarget:
     credential: str
 
 
+@dataclass(frozen=True)
+class _RelayStart:
+    task_status: TaskStatus[SubscriptionFilter]
+    announced: anyio.Event = field(default_factory=anyio.Event)
+
+    def announce(self, honored: SubscriptionFilter) -> None:
+        self.announced.set()
+        self.task_status.started(honored)
+
+    def skip(self) -> None:
+        if not self.announced.is_set():
+            self.announce(SubscriptionFilter())
+
+
 async def _run_relay(
     target: SubscriptionTarget,
     connected: Callable[[ClientSession], Awaitable[None]],
     legacy: "LegacyNotifications",
-    task_status: TaskStatus[SubscriptionFilter],
-    unreachable_is_tolerated: Callable[[], bool],
+    lost_upstream_is_tolerated: Callable[[Exception], bool],
+    start: _RelayStart,
 ) -> None:
     try:
         await target.client.run_with_session(connected, on_notification=legacy.receive)
-    except Exception as error:  # noqa: BLE001  # a legacy client is never told, so an unreachable upstream must not end its siblings' relays
-        if not unreachable_is_tolerated():
+    except Exception as error:  # noqa: BLE001  # a legacy client is never told, so a lost upstream must not end its siblings' relays
+        if not lost_upstream_is_tolerated(error):
             raise
-        verbose_proxy_logger.warning(
-            "MCP subscription relay could not connect to server %s: %r", target.server.name, error
-        )
-        task_status.started(SubscriptionFilter())
+        verbose_proxy_logger.warning("MCP subscription relay lost server %s: %r", target.server.name, error)
+        start.skip()
 
 
 class _AuthorizedSession(ServerSession):
@@ -615,6 +627,7 @@ class GatewaySubscriptions:
 
             legacy: Final = LegacyNotifications()
             reached: Final = anyio.Event()
+            start: Final = _RelayStart(task_status)
 
             async def connected(session: ClientSession) -> None:
                 reached.set()
@@ -624,7 +637,7 @@ class GatewaySubscriptions:
                     .model_dump()
                     .values()
                 ):
-                    task_status.started(SubscriptionFilter())
+                    start.announce(SubscriptionFilter())
                     return
                 requested_events: Final = tuple(
                     event
@@ -653,7 +666,7 @@ class GatewaySubscriptions:
                     catalog._drop_listed_tools(target.server.server_id)  # pyright: ignore[reportPrivateUsage]  # refresh the setup snapshot through the same catalog owner as event delivery
                     previous: Final = {event: await _listing(event, setup_context) for event in events}
                     setup_changes: Final = tuple(event for event in events if baseline[event] != previous[event])
-                    task_status.started(subscription.honored)
+                    start.announce(subscription.honored)
                     await bus.ready.wait()
                     for event in setup_changes:
                         await bus.publish(event)
@@ -679,12 +692,13 @@ class GatewaySubscriptions:
                     target,
                     connected,
                     legacy,
-                    task_status,
-                    lambda: (
+                    lambda error: (
                         ctx.protocol_version != "2026-07-28"
                         and not params.notifications.resource_subscriptions
-                        and not reached.is_set()
+                        and not isinstance(error, TimeoutError)
+                        and not (reached.is_set() and isinstance(error, MCPError))
                     ),
+                    start,
                 )
             finally:
                 self._upstream_slots.release()

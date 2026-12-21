@@ -599,10 +599,27 @@ async def _refuse_connection(*_: object, **__: object) -> None:
     raise ConnectionError("All connection attempts failed")
 
 
-async def _fail_after_connecting(connected, **_: object) -> None:
+async def _reject_after_connecting(connected, **_: object) -> None:
     session: Final = Mock()
-    type(session).server_capabilities = PropertyMock(side_effect=MCPError(code=-32603, message="Upstream went away"))
+    type(session).server_capabilities = PropertyMock(side_effect=MCPError(code=-32001, message="Authorization changed"))
     await connected(session)
+
+
+async def _lose_connection_while_setting_up(connected, **_: object) -> None:
+    session: Final = Mock()
+    type(session).server_capabilities = PropertyMock(side_effect=ConnectionError("All connection attempts failed"))
+    await connected(session)
+
+
+async def _lose_connection_after_setting_up(connected, **_: object) -> None:
+    session: Final = Mock()
+    session.server_capabilities = None
+    await connected(session)
+    raise ConnectionError("All connection attempts failed")
+
+
+async def _never_answer(*_: object, **__: object) -> None:
+    raise TimeoutError
 
 
 @pytest.mark.asyncio
@@ -610,11 +627,14 @@ async def _fail_after_connecting(connected, **_: object) -> None:
     ("revision", "failing_upstream", "healthy_relay_survives"),
     [
         ("2025-11-25", _refuse_connection, True),
-        ("2025-11-25", _fail_after_connecting, False),
+        ("2025-11-25", _lose_connection_while_setting_up, True),
+        ("2025-11-25", _lose_connection_after_setting_up, True),
+        ("2025-11-25", _reject_after_connecting, False),
+        ("2025-11-25", _never_answer, False),
         ("2026-07-28", _refuse_connection, False),
     ],
 )
-async def test_only_an_unreachable_upstream_of_a_legacy_client_leaves_sibling_relays_running(
+async def test_only_a_lost_upstream_of_a_legacy_client_leaves_sibling_relays_running(
     revision: str, failing_upstream: Callable[..., Awaitable[None]], healthy_relay_survives: bool
 ) -> None:
     opened: Final = asyncio.Event()
@@ -647,7 +667,7 @@ async def test_only_an_unreachable_upstream_of_a_legacy_client_leaves_sibling_re
     try:
         if healthy_relay_survives:
             await asyncio.wait_for(opened.wait(), 1)
-            assert not listener.done()
+            assert not (await asyncio.wait({listener}, timeout=0.05))[0]
         else:
             with pytest.raises(BaseException, match="unhandled errors in a TaskGroup"):
                 await asyncio.wait_for(listener, 1)
