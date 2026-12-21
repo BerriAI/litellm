@@ -325,6 +325,11 @@ def _upstream_choice_index(upstream_chunk: object) -> int:
     return upstream_index if isinstance(upstream_index, int) else 0
 
 
+def _upstream_closing_finish_reason(upstream_chunk: object) -> str:
+    finish_reason: Final[object] = getattr(_upstream_first_choice(upstream_chunk), "finish_reason", None)
+    return map_finish_reason(finish_reason if isinstance(finish_reason, str) else "stop")
+
+
 def _response_choice_index(response_obj: Mapping[str, object]) -> int:
     choice_index: Final = response_obj.get("choice_index")
     if isinstance(choice_index, int):
@@ -2224,7 +2229,7 @@ class CustomStreamWrapper:
                         f"{self.custom_llm_provider} raised a streaming error - finish_reason: error, no content string given. Received Chunk={response_obj}"
                     )
                 if _upstream_choice_index(chunk) == _CLOSING_CHOICE_INDEX:
-                    self.received_finish_reason = map_finish_reason(response_obj["finish_reason"])
+                    self.received_finish_reason = _upstream_closing_finish_reason(chunk)
                 else:
                     response_obj["sibling_finish_reason"] = response_obj["finish_reason"]
             self._record_finishes(chunk)
