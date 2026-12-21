@@ -1490,7 +1490,9 @@ async def send_held_at_the_upstream(
         ),
     ],
 )
-@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry")
+@pytest.mark.usefixtures(
+    "_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry", "proxy_server_imported"
+)
 @pytest.mark.asyncio
 async def test_deployment_state_returns_to_healthy_after_cooldown_when_group_name_differs_from_model(
     endpoint_params: dict[str, str],
@@ -1585,7 +1587,9 @@ class ManualClock:
         return self.now
 
 
-@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry")
+@pytest.mark.usefixtures(
+    "_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry", "proxy_server_imported"
+)
 @pytest.mark.asyncio
 async def test_a_provider_error_reads_as_a_partial_outage_once_the_router_cooldown_is_over(
     monkeypatch: pytest.MonkeyPatch,
@@ -1753,7 +1757,9 @@ async def test_a_cooldown_written_again_while_it_runs_ends_the_deployment_state_
         pytest.param(((0.0, 10.0), (4.0, 3.0), (7.7, 10.0)), 10.6, id="after_the_first_deadline"),
     ],
 )
-@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry")
+@pytest.mark.usefixtures(
+    "_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry", "proxy_server_imported"
+)
 @pytest.mark.asyncio
 async def test_a_success_the_router_sends_after_the_latest_cooldown_report_clears_the_state(
     reports: Sequence[tuple[float, float]],
@@ -1866,7 +1872,9 @@ async def read_back_a_response_the_deployment_stored(router: Router) -> object:
         ),
     ],
 )
-@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry")
+@pytest.mark.usefixtures(
+    "_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry", "proxy_server_imported"
+)
 @pytest.mark.asyncio
 async def test_a_request_naming_the_deployment_by_id_during_its_cooldown_leaves_the_state_at_complete_outage(
     request_naming_the_deployment: Callable[[Router], Awaitable[object]],
@@ -1945,7 +1953,9 @@ def deployment_counter_value(name: str, model_id: str) -> float:
     )
 
 
-@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry")
+@pytest.mark.usefixtures(
+    "_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry", "proxy_server_imported"
+)
 @pytest.mark.asyncio
 async def test_a_logger_overriding_the_state_setters_with_their_four_labels_keeps_counting_and_reading_send_time(
     monkeypatch: pytest.MonkeyPatch,

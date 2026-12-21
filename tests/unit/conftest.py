@@ -700,6 +700,16 @@ def isolated_prometheus_registry() -> Iterator[None]:
 
 
 @pytest.fixture
+def proxy_server_imported() -> None:
+    """
+    Imports ``litellm.proxy.proxy_server`` before the test. PrometheusLogger's first success in a process imports it
+    inside the logged callback, which can then run past the logging worker's per-callback time limit and be
+    cancelled before it writes the deployment metrics.
+    """
+    import litellm.proxy.proxy_server  # noqa: F401  # imported for its import cost only
+
+
+@pytest.fixture
 def deployment_state_samples() -> Callable[[str], list["Sample"]]:
     from prometheus_client import REGISTRY
 
