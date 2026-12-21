@@ -1129,9 +1129,7 @@ impl<H: RouterHost> Call<'_, H> {
         if matches!(
             &*failed.error,
             Error::Attempt { failure, .. }
-                if failure.kind == FailureKind::GuardrailIntervention
-                    || failure.ends_retries()
-                    || failure.create_may_exist
+                if failure.ends_retries() || failure.create_may_exist
         ) {
             return Err(failed);
         }

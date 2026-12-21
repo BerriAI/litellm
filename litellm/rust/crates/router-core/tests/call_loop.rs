@@ -2926,6 +2926,10 @@ async fn a_failure_no_retry_clears_skips_the_retry_policy_lookup(
 #[rstest]
 #[case::agentic_followup(agentic_followup())]
 #[case::over_every_tpm_limit(over_every_tpm_limit())]
+#[case::guardrail_block_without_a_status(AttemptError::new(
+    FailureKind::GuardrailIntervention,
+    None
+))]
 #[tokio::test]
 async fn a_retry_that_fails_beyond_any_retry_ends_the_retries(
     config: RouterConfig,
@@ -2939,6 +2943,27 @@ async fn a_retry_that_fails_beyond_any_retry_ends_the_retries(
     let refused = router.call(Op::from("acompletion"), request()).await;
     assert!(
         matches!(refused, Err(Error::Attempt { failure: failed, .. }) if failed.ends_retries())
+    );
+    assert_eq!((host.retries(), host.selected().len()), (1, 2));
+}
+
+#[rstest]
+#[case::without_a_status(AttemptError::new(FailureKind::GuardrailIntervention, None))]
+#[case::with_a_status(guardrail_block())]
+#[tokio::test]
+async fn a_guardrail_block_on_a_retry_a_retry_policy_granted_is_raised_to_the_caller(
+    mut config: RouterConfig,
+    #[case] block: AttemptError,
+) {
+    config.retry_policy = serde_json::from_value(json!({"InternalServerErrorRetries": 3})).unwrap();
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![server_error(), block],
+    ));
+    let router = router(config, json!({}), host.clone());
+    let blocked = router.call(Op::from("acompletion"), request()).await;
+    assert!(
+        matches!(blocked, Err(Error::Attempt { failure, .. }) if failure.kind == FailureKind::GuardrailIntervention)
     );
     assert_eq!((host.retries(), host.selected().len()), (1, 2));
 }
@@ -3068,6 +3093,10 @@ async fn a_stream_that_failed_its_agentic_followup_is_not_retried(config: Router
 #[rstest]
 #[case::agentic_followup(agentic_followup())]
 #[case::over_every_tpm_limit(over_every_tpm_limit())]
+#[case::guardrail_block_without_a_status(AttemptError::new(
+    FailureKind::GuardrailIntervention,
+    None
+))]
 #[tokio::test]
 async fn a_stream_retry_that_fails_beyond_any_retry_ends_the_retries(
     config: RouterConfig,
