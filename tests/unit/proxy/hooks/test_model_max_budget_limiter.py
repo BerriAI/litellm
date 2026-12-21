@@ -545,6 +545,41 @@ async def test_a_batch_polled_within_every_budget_window_is_never_charged_again(
     assert _local_spend(limiter, KEY_SPEND_KEY) == pytest.approx(BATCH_COST)
 
 
+@pytest.mark.asyncio
+async def test_cancelled_batch_charge_after_claim_does_not_strand_marker():
+    dual_cache: Final = DualCache()
+    entered_shared_window: Final = asyncio.Event()
+    gate: Final = asyncio.Event()
+
+    class _PausingSharedWindows:
+        async def open(self, *, spend_key: str, budget_duration: str, now: float) -> None:
+            entered_shared_window.set()
+            await gate.wait()
+
+        async def add(self, *, spend_key: str, budget_duration: str, started_at: float, spend: float) -> None:
+            pass
+
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(
+        dual_cache=dual_cache,
+        shared_windows=_PausingSharedWindows(),  # pyright: ignore[reportArgumentType]  # minimal async test double
+    )
+    finished: Final = _batch("batch_cancelled", "completed")
+
+    first_task: Final = asyncio.create_task(_poll(limiter, finished, BATCH_COST))
+    await entered_shared_window.wait()
+    first_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first_task
+
+    assert _local_spend(limiter, KEY_SPEND_KEY) == 0.0
+
+    gate.set()
+    await _poll(limiter, finished, BATCH_COST)
+    await _poll(limiter, finished, BATCH_COST)
+
+    assert _local_spend(limiter, KEY_SPEND_KEY) == pytest.approx(BATCH_COST)
+
+
 async def _poll_video(
     limiter: PROXY_VirtualKeyModelMaxBudgetLimiter, video_id: str, status: str, response_cost: float
 ) -> None:
