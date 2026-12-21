@@ -177,6 +177,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "SnowflakeConfig": (".llms.snowflake.chat.transformation", "SnowflakeConfig"),
                 "CohereRerankConfig": (".llms.cohere.rerank.transformation", "CohereRerankConfig"),
                 "CohereRerankV2Config": (".llms.cohere.rerank_v2.transformation", "CohereRerankV2Config"),
+                "OpenRouterRerankConfig": (".llms.openrouter.rerank.transformation", "OpenRouterRerankConfig"),
                 "AzureAIRerankConfig": (".llms.azure_ai.rerank.transformation", "AzureAIRerankConfig"),
                 "InfinityRerankConfig": (".llms.infinity.rerank.transformation", "InfinityRerankConfig"),
                 "JinaAIRerankConfig": (".llms.jina_ai.rerank.transformation", "JinaAIRerankConfig"),

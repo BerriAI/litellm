@@ -1938,6 +1938,9 @@ if TYPE_CHECKING:
     from .llms.cohere.rerank_v2.transformation import (
         CohereRerankV2Config as CohereRerankV2Config,
     )
+    from .llms.openrouter.rerank.transformation import (
+        OpenRouterRerankConfig as OpenRouterRerankConfig,
+    )
     from .llms.azure_ai.rerank.transformation import (
         AzureAIRerankConfig as AzureAIRerankConfig,
     )

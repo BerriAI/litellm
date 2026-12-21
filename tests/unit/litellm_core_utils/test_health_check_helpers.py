@@ -1980,6 +1980,59 @@ async def test_cohere_rerank_health_check_returns_a_successful_response(
 
 
 @pytest.mark.asyncio
+async def test_openrouter_rerank_health_check_posts_to_the_rerank_endpoint(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://openrouter.ai/api/v1/rerank").respond(
+        json={
+            "id": "rerank-health",
+            "model": "rerank-v5.0-fast",
+            "results": [{"index": 0, "relevance_score": 0.7}],
+            "usage": {"total_tokens": 4},
+        }
+    )
+
+    response: Final = await ahealth_check(
+        {"model": "openrouter/cohere/rerank-5-fast", "api_key": "fake-key"},
+        mode="rerank",
+        prompt="health check",
+    )
+
+    assert "error" not in response, response["error"]
+    assert upstream.called
+    assert upstream.calls.last.request.headers["authorization"] == "Bearer fake-key"
+    assert json.loads(upstream.calls.last.request.content) == {
+        "model": "cohere/rerank-5-fast",
+        "query": "health check",
+        "documents": ["my sample text"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_openrouter_rerank_health_check_uses_the_openrouter_key_and_configured_api_base(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "env-openrouter-key")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://router.example/api/v1/rerank").respond(
+        json={"id": "rerank-health", "results": [{"index": 0, "relevance_score": 0.7}]}
+    )
+
+    response: Final = await ahealth_check(
+        {"model": "openrouter/cohere/rerank-5-fast", "api_base": "https://router.example/api/v1"},
+        mode="rerank",
+        prompt="health check",
+    )
+
+    assert "error" not in response, response["error"]
+    assert upstream.calls.last.request.headers["authorization"] == "Bearer env-openrouter-key"
+
+
+@pytest.mark.asyncio
 async def test_audio_speech_health_check_returns_audio(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
