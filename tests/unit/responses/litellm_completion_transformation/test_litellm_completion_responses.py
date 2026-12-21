@@ -1598,6 +1598,67 @@ class TestFunctionCallTransformation:
         )
         assert [json.loads(tool_call["function"]["arguments"]) for tool_call in tool_calls] == [expected_arguments]
 
+    def test_replayed_mcp_calls_reach_the_model_as_tool_calls_with_their_results(self):
+        """A gateway-executed MCP call in history must reach the model, or the next turn claims no tool ran."""
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"type": "message", "role": "user", "content": "Weather in Paris and Rome?"},
+                {"type": "message", "role": "assistant", "content": "Checking both cities."},
+                {
+                    "type": "mcp_call",
+                    "id": "mcp_paris",
+                    "name": "get_weather",
+                    "arguments": '{"city": "Paris"}',
+                    "output": "Paris: sunny",
+                    "error": None,
+                    "server_label": "litellm",
+                },
+                {
+                    "type": "mcp_call",
+                    "id": "mcp_rome",
+                    "name": "get_weather",
+                    "arguments": {"city": "Rome"},
+                    "output": None,
+                    "error": "Rome: service down",
+                    "server_label": "litellm",
+                },
+                {
+                    "type": "mcp_call",
+                    "id": "mcp_pending",
+                    "name": "get_weather",
+                    "arguments": "{}",
+                    "output": None,
+                    "error": None,
+                    "status": "in_progress",
+                    "server_label": "litellm",
+                },
+                {"type": "message", "role": "assistant", "content": "Paris is sunny, Rome failed."},
+            ],
+            responses_api_request={},
+        )
+
+        replayed: Final = [
+            (
+                message_field(message, "role"),
+                tuple(
+                    (call["id"], call["function"]["name"], json.loads(call["function"]["arguments"]))
+                    for call in message_field(message, "tool_calls") or []
+                ),
+                message_field(message, "tool_call_id"),
+                message_field(message, "content"),
+            )
+            for message in messages
+        ]
+        assert replayed == [
+            ("user", (), None, "Weather in Paris and Rome?"),
+            ("assistant", (), None, "Checking both cities."),
+            ("assistant", (("mcp_paris", "get_weather", {"city": "Paris"}),), None, None),
+            ("tool", (), "mcp_paris", "Paris: sunny"),
+            ("assistant", (("mcp_rome", "get_weather", {"city": "Rome"}),), None, None),
+            ("tool", (), "mcp_rome", "Rome: service down"),
+            ("assistant", (), None, "Paris is sunny, Rome failed."),
+        ], "an mcp_call with no output or error has no result to pair, so it must be left out"
+
     def test_tool_call_without_arguments_is_returned_as_an_empty_json_object(self):
         """Responses API clients parse a function_call item's arguments as JSON."""
         from litellm.types.utils import Choices, Message, ModelResponse

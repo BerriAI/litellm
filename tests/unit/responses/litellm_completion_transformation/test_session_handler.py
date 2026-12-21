@@ -733,6 +733,96 @@ async def test_message_history_replays_a_bridged_mcp_turn_stored_under_the_clien
     assert result["litellm_session_id"] == session_id
 
 
+_STREAMED_MCP_TURN_OUTPUT: Final = (
+    {
+        "type": "mcp_call",
+        "id": "mcp_flask",
+        "name": "deepwiki-read_wiki_structure",
+        "arguments": '{"repoName": "pallets/flask"}',
+        "output": "Flask wiki: 11 sections",
+        "error": None,
+        "server_label": "litellm",
+    },
+    {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "done", "annotations": []}],
+    },
+)
+_NON_STREAMED_MCP_TURN_OUTPUT: Final = (
+    {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "done", "annotations": []}],
+    },
+    *LiteLLM_Proxy_MCP_Handler.add_mcp_output_elements_to_response(
+        ResponsesAPIResponse(id="resp-non-streamed", created_at=0, output=[]),
+        mcp_tools_fetched=[{"name": "deepwiki-read_wiki_structure"}],
+        tool_results=[
+            {
+                "tool_call_id": "mcp_flask",
+                "name": "deepwiki-read_wiki_structure",
+                "arguments": '{"repoName": "pallets/flask"}',
+                "result": "Flask wiki: 11 sections",
+            }
+        ],
+    ).output,
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored_output",
+    (
+        pytest.param(_STREAMED_MCP_TURN_OUTPUT, id="streamed-mcp_call-items"),
+        pytest.param(_NON_STREAMED_MCP_TURN_OUTPUT, id="non-streamed-tool_execution_results"),
+    ),
+)
+async def test_message_history_replays_the_mcp_tools_a_turn_ran_before_its_answer(stored_output):
+    client_response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
+        custom_llm_provider="bedrock",
+        model_id="e0f302a1412e78470ebb28cbed01fff5f88c0d331c667e9f2ba4b413c6fbd282",
+        response_id="chatcmpl-mcp-replay",
+    )
+    stored: Final = _StoredSpendLogs(
+        (
+            {
+                "request_id": client_response_id,
+                "call_type": "aresponses",
+                "session_id": "mcp-replay-session",
+                "proxy_server_request": {"input": "Look up pallets/flask.", "model": "ergo"},
+                "response": {"id": client_response_id, "object": "response", "output": list(stored_output)},
+            },
+        )
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        result = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            client_response_id
+        )
+
+    replayed: Final = [
+        (
+            message.get("role"),
+            tuple(
+                (call["id"], call["function"]["name"], json.loads(call["function"]["arguments"]))
+                for call in message.get("tool_calls") or []
+            ),
+            message.get("tool_call_id"),
+            _text_of(message.get("content")),
+        )
+        for message in result["messages"]
+    ]
+    assert replayed == [
+        ("user", (), None, "Look up pallets/flask."),
+        ("assistant", (("mcp_flask", "deepwiki-read_wiki_structure", {"repoName": "pallets/flask"}),), None, None),
+        ("tool", (), "mcp_flask", "Flask wiki: 11 sections"),
+        ("assistant", (), None, "done"),
+    ]
+
+
 def _text_of(content: object) -> object:
     if isinstance(content, list):
         return "".join(part.get("text", "") for part in content if isinstance(part, dict))

@@ -1070,20 +1070,28 @@ class _ExtractedInputs(NamedTuple):
     instructions: str | None
 
 
+_SCANNED_TOOL_OUTPUT_ITEM_TYPES: Final = TOOL_CALL_OUTPUT_ITEM_TYPES | {"mcp_call"}
+
+
+def _tool_output_call_id(item: object) -> str:
+    field: Final = "id" if stream_item_field(item, "type") == "mcp_call" else "call_id"
+    return str(stream_item_field(item, field) or "")
+
+
 def scannable_instructions(data: Mapping[str, object], *, skip_system: bool = False) -> str | None:
     instructions: Final = data.get("instructions")
     return instructions if isinstance(instructions, str) and instructions and not skip_system else None
 
 
 def _input_item_role(item: object) -> str:
-    if stream_item_field(item, "type") in TOOL_CALL_OUTPUT_ITEM_TYPES:
+    if stream_item_field(item, "type") in _SCANNED_TOOL_OUTPUT_ITEM_TYPES:
         return "tool"
     role: Final = item.get("role") if isinstance(item, Mapping) else None
     return role.lower() if isinstance(role, str) else ""
 
 
 def _scanned_text_field(item: Mapping[str, object]) -> str:
-    return "output" if item.get("type") in TOOL_CALL_OUTPUT_ITEM_TYPES else "content"
+    return "output" if item.get("type") in _SCANNED_TOOL_OUTPUT_ITEM_TYPES else "content"
 
 
 def _content_part_text_field(part: object) -> str:
@@ -1135,9 +1143,9 @@ def _texts_by_tool_row(
     if isinstance(input_data, str):
         return MappingProxyType({})
     output_texts_by_call_id: Final = _grouped_by_call_id(
-        (str(stream_item_field(item, "call_id") or ""), tuple(text for _, text in tool_output_texts(item)))
+        (_tool_output_call_id(item), tuple(text for _, text in tool_output_texts(item)))
         for item in input_data
-        if stream_item_field(item, "type") in TOOL_CALL_OUTPUT_ITEM_TYPES
+        if stream_item_field(item, "type") in _SCANNED_TOOL_OUTPUT_ITEM_TYPES
     )
     row_indices_by_call_id: Final = _grouped_by_call_id(
         (str(message.get("tool_call_id") or ""), index)
@@ -1646,7 +1654,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             texts_to_check.append(summary)
             task_mappings.append((msg_idx, None))
             return
-        if message.get("type") in TOOL_CALL_OUTPUT_ITEM_TYPES:
+        if message.get("type") in _SCANNED_TOOL_OUTPUT_ITEM_TYPES:
             for content_idx, text in tool_output_texts(message):
                 texts_to_check.append(text)
                 task_mappings.append((msg_idx, content_idx))

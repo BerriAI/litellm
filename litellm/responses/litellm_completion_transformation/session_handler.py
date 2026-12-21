@@ -7,9 +7,9 @@ from dataclasses import dataclass
 from functools import partial, reduce
 from itertools import accumulate, chain, repeat
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -259,10 +259,64 @@ def _is_model_output(item: object) -> bool:
     return not (isinstance(item, Mapping) and item.get("type") in _MCP_AUTO_EXECUTE_OUTPUT_TYPES)
 
 
+class _ExecutedTool(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    tool_call_id: str | None = None
+    name: str | None = None
+    arguments: str | None = None
+    result: str | None = None
+
+
+class _ToolExecutionText(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    text: str
+
+
+class _ToolExecutionResults(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["tool_execution_results"]
+    content: tuple[_ToolExecutionText, ...]
+
+
+_EXECUTED_TOOLS: Final = TypeAdapter(tuple[_ExecutedTool, ...])
+
+
+def _executed_tools(item: object) -> tuple[_ExecutedTool, ...]:
+    try:
+        results: Final = _ToolExecutionResults.model_validate(item)
+        return tuple(chain.from_iterable(_EXECUTED_TOOLS.validate_json(part.text) for part in results.content))
+    except ValidationError:
+        return ()
+
+
+def _as_mcp_call(tool: _ExecutedTool) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            "type": "mcp_call",
+            "id": tool.tool_call_id,
+            "name": tool.name,
+            "arguments": tool.arguments,
+            "output": tool.result,
+        }
+    )
+
+
+def _replayed_mcp_calls(output: Sequence[object]) -> tuple[Mapping[str, object], ...]:
+    executed: Final = chain.from_iterable(map(_executed_tools, output))
+    return tuple(_as_mcp_call(tool) for tool in executed if tool.tool_call_id)
+
+
 def _stored_responses_api_output(stored_response: object) -> ResponseInputParam | None:
     match stored_response:
-        case {"object": "response", "output": list() as output}:
-            return [item for item in output if _is_model_output(item)]
+        case {"object": "response", "output": list()}:
+            items: Final = as_object_list((as_str_mapping(stored_response) or {}).get("output")) or ()
+            return cast(  # cast-ok: replayed mcp_call items are read by the bridge like any other input item
+                ResponseInputParam,
+                [*_replayed_mcp_calls(items), *(item for item in items if _is_model_output(item))],
+            )
         case {"object": "response"}:
             return []
         case _:

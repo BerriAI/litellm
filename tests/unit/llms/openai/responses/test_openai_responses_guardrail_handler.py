@@ -1191,6 +1191,29 @@ class TestToolResultItemsReachTextsGuardrails:
         assert result["input"][2]["output"] == "SECRET forecast [GUARDRAILED]"
 
     @pytest.mark.asyncio
+    async def test_replayed_mcp_call_output_is_scanned_and_masked_before_it_reaches_the_model(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        request: Final = {
+            "model": "gpt-5.4-mini",
+            "input": [
+                {"role": "user", "content": "Weather?"},
+                {
+                    "type": "mcp_call",
+                    "id": "mcp_1",
+                    "name": "get_weather",
+                    "arguments": '{"city": "Paris"}',
+                    "output": "SECRET forecast",
+                    "server_label": "litellm",
+                },
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(request, guardrail)
+
+        assert guardrail.seen_texts == [["Weather?", "SECRET forecast"]]
+        assert result["input"][1]["output"] == "SECRET forecast [GUARDRAILED]"
+
+    @pytest.mark.asyncio
     async def test_text_only_parts_the_guardrail_leaves_unchanged_keep_their_parts(self) -> None:
         call_item, output_type = _TOOL_TURNS[0]
         parts: Final = [{"type": "input_text", "text": "SECRET forecast: "}, {"type": "input_text", "text": "sunny"}]

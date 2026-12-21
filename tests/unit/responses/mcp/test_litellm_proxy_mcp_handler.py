@@ -1002,7 +1002,7 @@ async def test_execute_tool_calls_applies_post_call_hook_content(monkeypatch: py
         user_api_key_auth=None,
     )
 
-    assert results == [{"tool_call_id": "call-1", "result": "[REDACTED]", "name": tool_name}]
+    assert results == [{"tool_call_id": "call-1", "arguments": "{}", "result": "[REDACTED]", "name": tool_name}]
     assert logging_obj.async_success_handler.await_args.kwargs["result"].content[0].text == "[REDACTED]"
     assert logging_obj.async_success_handler.await_args.kwargs["result"].structured_content is None
 
@@ -1038,7 +1038,7 @@ async def test_execute_tool_calls_returns_proxy_result_without_logging(monkeypat
         user_api_key_auth=None,
     )
 
-    assert results == [{"tool_call_id": "call-1", "result": "ok", "name": tool_name}]
+    assert results == [{"tool_call_id": "call-1", "arguments": "{}", "result": "ok", "name": tool_name}]
     proxy_logging_obj.post_mcp_call_hook.assert_awaited_once()
 
 
@@ -1078,7 +1078,7 @@ async def test_execute_tool_calls_passes_logging_details_to_proxy_hook(monkeypat
         guardrail_context={"metadata": {"guardrails": ("requested-guardrail",)}},
     )
 
-    assert results == [{"tool_call_id": "call-1", "result": "ok", "name": tool_name}]
+    assert results == [{"tool_call_id": "call-1", "arguments": "{}", "result": "ok", "name": tool_name}]
     request_data = proxy_logging_obj.post_mcp_call_hook.await_args.kwargs["request_data"]
     assert (request_data["request_id"], request_data["metadata"]["guardrails"]) == ("request-1", ["requested-guardrail"])
 
@@ -1125,7 +1125,7 @@ async def test_execute_tool_calls_continues_when_post_call_logging_fails(
         user_api_key_auth=None,
     )
 
-    assert results == [{"tool_call_id": "call-1", "result": "ok", "name": tool_name}]
+    assert results == [{"tool_call_id": "call-1", "arguments": "{}", "result": "ok", "name": tool_name}]
 
 
 @pytest.mark.asyncio
