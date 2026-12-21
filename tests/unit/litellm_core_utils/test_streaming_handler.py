@@ -12355,6 +12355,41 @@ async def test_async_stream_success_log_survives_garbage_collection_while_its_ca
         assert (received, survived, logger.parks, logger.finished.is_set()) == ("Hello there", True, 1, True)
 
 
+@pytest.mark.parametrize("provider", ["openai", "custom_openai"])
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("repetition", "stop"),
+        ("model_length", "length"),
+        ("length", "length"),
+        ("stop", "stop"),
+        ("function_call", "function_call"),
+        ("content_filter", "content_filter"),
+        ("tool_calls", "tool_calls"),
+        (None, None),
+        ("", None),
+    ],
+)
+def test_openai_stream_maps_final_content_reason(
+    logging_obj: Logging, provider: str, reason: str | None, expected: str | None
+) -> None:
+    from openai.types.chat.chat_completion_chunk import Choice, ChoiceDelta
+
+    choice: Final = Choice.model_construct(index=0, delta=ChoiceDelta(content="Hi"), finish_reason=reason)
+    chunk: Final = ChatCompletionChunk(id="c1", created=1, model="m", object="chat.completion.chunk", choices=[choice])
+    stream: Final = CustomStreamWrapper(
+        completion_stream=iter((chunk,)), model="m", custom_llm_provider=provider, logging_obj=logging_obj
+    )
+    if expected is None:
+        with pytest.raises(MidStreamFallbackError, match="Stream ended before a finish_reason"):
+            tuple(stream)
+        return
+    assert [(c.delta.content, c.finish_reason) for c in chain.from_iterable(item.choices for item in stream)] == [
+        ("Hi", None),
+        (None, expected),
+    ]
+
+
 def _openai_chat_chunk(choices: Sequence[Mapping[str, object]]) -> ChatCompletionChunk:
     return ChatCompletionChunk.model_validate(
         {
