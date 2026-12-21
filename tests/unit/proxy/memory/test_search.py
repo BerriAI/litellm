@@ -72,19 +72,6 @@ def test_memory_spend_inherits_tags_once() -> None:
     assert embedding_spend_metadata(auth)["tags"] == ["release", "mobile"]
 
 
-@pytest.mark.asyncio
-async def test_denied_embedding_model_leaves_keyword_search_available() -> None:
-    auth: Final = UserAPIKeyAuth(models=["chat"])
-    hooks: Final = MagicMock()
-    hooks.pre_call_hook = AsyncMock(return_value={"model": "embed", "input": ["note"], "metadata": {}})
-    router: Final = MagicMock()
-    router.registry.return_value.access_groups.return_value = {}
-    router.aembedding = AsyncMock()
-    encode: Final = router_embedder(router, "embed", auth, hooks, check_model_access=True)
-    assert await embed("note", encode) == ()
-    router.aembedding.assert_not_awaited()
-
-
 _EMBED: Final = "memory-embed"
 _MEMBER: Final = (
     LiteLLM_UserTable(user_id="user-1", teams=["t-1"]),

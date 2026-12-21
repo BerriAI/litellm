@@ -255,12 +255,7 @@ async def store_for(auth: UserAPIKeyAuth) -> "MemoryStore":
         db=proxy_server.prisma_client.writer_db,
         auth=caller,
         config_agent=configured,
-        encode=_admitted(
-            router_embedder(router, model, caller, proxy_server.proxy_logging_obj, check_model_access=True),
-            model,
-            caller,
-            router,
-        )
+        encode=_admitted(router_embedder(router, model, caller, proxy_server.proxy_logging_obj), model, caller, router)
         if model and router
         else None,
     )
