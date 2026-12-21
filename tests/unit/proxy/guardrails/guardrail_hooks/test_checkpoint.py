@@ -204,7 +204,7 @@ async def env(
     respx_mock.post(f"{PROVIDER_BASE}/v1/messages").mock(side_effect=upstream.messages)
     # The Rust core serves Anthropic Messages with its own HTTP client, which respx cannot see.
     monkeypatch.setattr(litellm, "anthropic_messages", python_messages.anthropic_messages)
-    provider: Final = {"api_key": "provider-key", "api_base": PROVIDER_BASE, "max_retries": 0}
+    provider: Final = {"api_key": "<PROVIDER_API_KEY>", "api_base": PROVIDER_BASE, "max_retries": 0}
     router: Final = litellm.Router(
         model_list=[
             {"model_name": "gpt", "litellm_params": {"model": "openai/gpt-6.3-astra", **provider}},
@@ -224,7 +224,7 @@ async def env(
                     "mode": mode,
                     "default_on": True,
                     "api_base": SCREEN_BASE,
-                    "api_key": "screen-key",
+                    "api_key": "<CHECKPOINT_API_KEY>",
                     "project_id": "project",
                     **params,
                 },
