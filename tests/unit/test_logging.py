@@ -620,7 +620,9 @@ def test_json_message_never_supplies_the_call_id_or_a_stacktrace() -> None:
 
 
 @pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
-def test_logged_http_exception_detail_reaches_the_json_line_redacted(monkeypatch, native):
+def test_logged_http_exception_detail_reaches_the_json_line_redacted(
+    monkeypatch: pytest.MonkeyPatch, native: bool
+) -> None:
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
     monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
     secret: Final = "sk-" + "q" * 48
@@ -651,11 +653,15 @@ def test_logged_http_exception_detail_reaches_the_json_line_redacted(monkeypatch
 
 
 @pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
-def test_logged_http_exception_detail_is_redacted_before_the_stdout_cut(monkeypatch, native):
+def test_logged_http_exception_detail_is_redacted_before_the_stdout_cut(
+    monkeypatch: pytest.MonkeyPatch, native: bool
+) -> None:
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
     monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
     credential: Final = "Zt9wQ4mXr7Lp2Vb8Nc5Hd3Kf6Jg1Ys0Ue4Wa"
-    exception: Final = HTTPException(status_code=401, detail={"error": f"{'upstream refused the call. ' * 120}api_key={credential}"})
+    exception: Final = HTTPException(
+        status_code=401, detail={"error": f"{'upstream refused the call. ' * 120}api_key={credential}"}
+    )
 
     def logged_line(limit: int) -> str:
         monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", str(limit))
