@@ -58,6 +58,15 @@ export function ProposalEditor({ team, onBusy, onSuccess }: ProposalProps & { te
       {field("name")}
       {field("description", "textarea")}
       {field("url", "url")}
+      <label className="flex items-center gap-2">
+        <input
+          type="checkbox"
+          checked={draft.streaming === "true"}
+          disabled={action.busy}
+          onChange={(event) => setDraft({ ...draft, streaming: String(event.target.checked) })}
+        />
+        {t("fields.streaming")}
+      </label>
       <div className="grid gap-3 sm:grid-cols-2">
         {field("model")}
         {field("cost", "number")}

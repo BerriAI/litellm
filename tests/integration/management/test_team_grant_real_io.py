@@ -81,6 +81,12 @@ async def test_a_member_reaches_the_agents_in_their_teams_groups_and_no_others(
         access: Final = await _access(client, team, "alice", team, creating=False)
         assert isinstance(access, TeamAccess)
         assert (access.default_deny, access.reaches(team), access.reaches("elsewhere")) == (default_deny, True, False)
+        choices: Final = (team, "elsewhere")
+        assert await transaction(client, lambda tx: team_grant.editable_ids(tx, team, "alice", choices)) == {team}
+        assert (
+            await transaction(client, lambda tx: team_grant.editable_ids(tx, team, "bob", choices))
+            == MEMBERSHIP_REQUIRED
+        )
         outside: Final = await _access(client, team, "alice", "elsewhere", creating=False)
         assert isinstance(outside, Refused) and outside.code == "agent_not_allowed"
         assert await _access(client, team, "bob", team, creating=False) == MEMBERSHIP_REQUIRED

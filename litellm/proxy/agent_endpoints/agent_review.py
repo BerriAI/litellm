@@ -25,7 +25,8 @@ from litellm.proxy.agent_endpoints.agent_snapshot import (
 )
 from litellm.proxy.agent_endpoints.change_refusal import Refused
 
-_HALF_CREDENTIALS: Final = frozenset(("client_id", "tenant_id", "username", "auth_mode"))
+_HALF_CREDENTIALS: Final = frozenset(("client_id", "tenant_id", "username", "auth_mode", "aws_role_name"))
+_FLAT_OAUTH: Final = frozenset(("litellm_params", name) for name in OAUTH_PARAMS)
 _ADMIN_COLUMNS: Final = frozenset(("static_headers", "extra_headers", "kill_switch"))
 _UPSTREAM_ADDRESSES: Final = frozenset(
     ("agent_card_params", name) for name in ("url", "additionalInterfaces", "supportedInterfaces")
@@ -221,7 +222,11 @@ def restored(live: AgentSnapshot, source: AgentSnapshot) -> AgentSnapshot | Refu
     current, earlier = restorable(live), restorable(source)
     one_sided: Final = _credential_sections(current) ^ _credential_sections(earlier)
 
+    switched_oauth: Final = ("litellm_params", "databricks_oauth") in one_sided
+
     def live_only(path: Path) -> bool:
+        if switched_oauth and path[:2] in _FLAT_OAUTH:
+            return True
         return _survives_restore(path) or path[:2] in one_sided
 
     chosen: Final = _nested(

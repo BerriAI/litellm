@@ -55819,11 +55819,8 @@ export interface components {
          * @description Response model for UI settings
          */
         UISettingsResponse: {
-            /**
-             * Enable Change Requests
-             * @default false
-             */
-            enable_change_requests: boolean;
+            /** Enable Change Requests */
+            enable_change_requests?: boolean;
             /** Field Schema */
             field_schema: {
                 [key: string]: unknown;
@@ -90892,6 +90889,7 @@ export interface operations {
                 query?: string | null;
                 /** @description With query: the maximum number of ranked agents to return. */
                 top_k?: number;
+                proposal_team_id?: string | null;
             };
             header?: never;
             path?: never;

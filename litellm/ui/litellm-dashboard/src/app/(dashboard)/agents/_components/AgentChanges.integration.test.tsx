@@ -11,6 +11,11 @@ import type { ChangeDetail, ManagedAgent } from "./changeRequests";
 const session = vi.hoisted(() => ({ userId: "admin", userRole: "Admin", isViewOnly: false, accessToken: "token" }));
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: () => session }));
 
+const control = vi.hoisted(() => ({ selected: "" }));
+vi.mock("@/contexts/ControlPlaneContext", () => ({
+  useControlPlane: () => (control.selected ? control : null),
+}));
+
 const agent: ManagedAgent = {
   agent_name: "Catalog",
   agent_id: "a",
@@ -124,6 +129,7 @@ beforeEach(() => {
 afterEach(() => {
   registerAuthTokenGetter(() => null);
   registerBaseUrlGetter(() => "");
+  control.selected = "";
   vi.unstubAllGlobals();
   requested.mockReset();
   onDeployed.mockReset();
@@ -140,6 +146,15 @@ describe("agent change requests", () => {
     await waitFor(() => expect(testQueryClient.isFetching()).toBe(0));
     expect(container).toBeEmptyDOMElement();
     expect(requested).not.toHaveBeenCalled();
+  });
+
+  it("shows a control plane writer their personal queue on a member dataplane", async () => {
+    control.selected = "east";
+    requested.mockImplementationOnce(() => Response.json({ user_id: "member", user_role: "internal_user" }));
+    renderWithProviders(ui);
+    expect(await screen.findByRole("button", { name: "My proposals" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Version history" })).not.toBeInTheDocument();
+    expect(requested).toHaveBeenCalledWith("GET", "/management/v1/users/me", null);
   });
 
   it("opens a change from the list and returns to the same list", async () => {
@@ -243,6 +258,8 @@ describe("agent change requests", () => {
     await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", `${root}/p/withdraw`, null));
     expect(await screen.findByRole("heading", { name: /Withdrawn/ })).toBeInTheDocument();
     expect(onDeployed).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Back to list" }));
+    expect(await screen.findByRole("combobox", { name: "Status" })).toHaveValue("proposed");
   });
 
   it("proposes a new agent for the chosen team", async () => {
@@ -254,8 +271,24 @@ describe("agent change requests", () => {
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "gpt-5" } });
     expect(screen.getByRole("button", { name: "Submit for review" })).toBeDisabled();
     await user.selectOptions(screen.getByRole("combobox", { name: "Team" }), "t");
+    expect(screen.getByRole("button", { name: "Submit for review" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("New upstream URL"), { target: { value: "https://example.com/api" } });
+    await user.click(screen.getByLabelText("Supports streaming"));
     await user.click(screen.getByRole("button", { name: "Submit for review" }));
-    const change = { agent_name: "Billing", litellm_params: { model: "gpt-5" } };
+    const change = {
+      agent_name: "Billing",
+      litellm_params: { model: "gpt-5" },
+      agent_card_params: {
+        name: "Billing",
+        version: "1.0.0",
+        description: "",
+        capabilities: { streaming: true },
+        skills: [],
+        defaultInputModes: ["text"],
+        defaultOutputModes: ["text"],
+        url: "https://example.com/api",
+      },
+    };
     const sent = { resource_type: "agent", team_id: "t", change };
     await waitFor(() => expect(requested).toHaveBeenCalledWith("POST", root, sent));
   });
