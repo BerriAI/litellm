@@ -1254,9 +1254,7 @@ def _redirect_to_upstream_authorize(
         **({"scope": scope_value} if scope_value else {}),
         **({"resource": upstream_resource} if upstream_resource else {}),
     }
-    return RedirectResponse(
-        build_upstream_authorize_url(mcp_server.effective_authorization_url or "", passthrough_params)
-    )
+    return RedirectResponse(build_upstream_authorize_url(_upstream_authorization_url(mcp_server), passthrough_params))
 
 
 def _bridge_access_denied_redirect(redirect_uri: str, state: str, mcp_server: MCPServer) -> RedirectResponse:
@@ -1297,10 +1295,15 @@ async def _resolve_oauth_authorization_user(
     redirect_uri: str,
     state: str,
     enforce_binding: bool,
+    authenticated_user_id: str | None = None,
 ) -> str | RedirectResponse:
     """Resolve the authorization subject without replacing denied credentials with cookie grants."""
-    use_gateway_credential: Final = enforce_binding and await oauth_authorization_uses_gateway_credential(request)
-    request_user_id: Final = (
+    use_gateway_credential: Final = (
+        not authenticated_user_id
+        and enforce_binding
+        and await oauth_authorization_uses_gateway_credential(request)
+    )
+    request_user_id: Final = authenticated_user_id or (
         await authorize_oauth_credential_request(request, mcp_server.server_id) if use_gateway_credential else None
     )
     if use_gateway_credential and request_user_id is None:
@@ -1402,6 +1405,31 @@ async def _hydrate_bridge_shared_client(mcp_server: MCPServer, request: Request)
     await _reuse_persisted_dcr_client_if_available(mcp_server, f"{get_request_base_url(request)}/callback")
 
 
+def _upstream_authorization_url(mcp_server: MCPServer) -> str:
+    """Resolve the upstream authorize URL, refusing schemes the browser must not be navigated to.
+
+    The same configured URL feeds the 307 redirect and the dashboard's JSON exchange, so a
+    non-http(s) scheme (``javascript:``, ``data:``) would execute in the dashboard's origin.
+    """
+    authorization_url: Final = mcp_server.effective_authorization_url
+    if authorization_url is None:
+        raise HTTPException(
+            status_code=400,
+            detail=_endpoint_not_configured_detail(
+                mcp_server,
+                "authorization url",
+                "set Authorization URL and Token URL manually",
+                "set Issuer to discover them from the identity provider (RFC 8414)",
+            ),
+        )
+    if urlparse(authorization_url).scheme.lower() not in ("http", "https"):
+        raise HTTPException(
+            status_code=400,
+            detail="MCP server authorization url must be an http(s) URL; fix the server's Authorization URL or Issuer.",
+        )
+    return authorization_url
+
+
 async def authorize_with_server(
     request: Request,
     mcp_server: MCPServer,
@@ -1413,6 +1441,7 @@ async def authorize_with_server(
     response_type: str | None = None,
     scope: str | None = None,
     ephemeral_dcr_client: "EphemeralDcrClient | None" = None,
+    authenticated_user_id: str | None = None,
 ) -> RedirectResponse:
     raise_if_not_oauth2(mcp_server)
     resolved_server: Final = await _server_with_oauth_endpoints(mcp_server, _register_flow_needed_endpoint)
@@ -1420,16 +1449,7 @@ async def authorize_with_server(
         resolved_server.dcr_issuer, resolved_server.dcr_server_url, resolved_server.issuer, resolved_server.url
     ):
         raise HTTPException(status_code=400, detail="OAuth client belongs to a different issuer; register a new client")
-    if resolved_server.effective_authorization_url is None:
-        raise HTTPException(
-            status_code=400,
-            detail=_endpoint_not_configured_detail(
-                resolved_server,
-                "authorization url",
-                "set Authorization URL and Token URL manually",
-                "set Issuer to discover them from the identity provider (RFC 8414)",
-            ),
-        )
+    authorization_url: Final = _upstream_authorization_url(resolved_server)
 
     binding: Final = resolved_server.oauth_identity_binding
     enforce_binding: Final = binding is not None and binding.mode == "enforce"
@@ -1473,7 +1493,12 @@ async def authorize_with_server(
     litellm_user_id: str | None = None
     if enforce_binding or (resolved_server.is_dcr_bridge and resolved_server.is_oauth_delegate):
         subject: Final = await _resolve_oauth_authorization_user(
-            request, resolved_server, redirect_uri, state, enforce_binding
+            request,
+            resolved_server,
+            redirect_uri,
+            state,
+            enforce_binding,
+            authenticated_user_id=authenticated_user_id,
         )
         if isinstance(subject, RedirectResponse):
             return subject
@@ -1485,7 +1510,9 @@ async def authorize_with_server(
         scope or (" ".join(resolved_server.scopes) if resolved_server.scopes else None),
     )
     scope_choices, scope_user_id = (
-        await _managed_authorization_scope(request, resolved_server, initial_scope, litellm_user_id)
+        await _managed_authorization_scope(
+            request, resolved_server, initial_scope, litellm_user_id or authenticated_user_id
+        )
         if managed_per_user
         else ((initial_scope,), None)
     )
@@ -1548,9 +1575,7 @@ async def authorize_with_server(
     if upstream_resource:
         params["resource"] = upstream_resource
 
-    response: Final = RedirectResponse(
-        build_upstream_authorize_url(resolved_server.effective_authorization_url, params)
-    )
+    response: Final = RedirectResponse(build_upstream_authorize_url(authorization_url, params))
     _set_oauth_state_cookie(response, request, relay_state, cookie_value)
     return response
 

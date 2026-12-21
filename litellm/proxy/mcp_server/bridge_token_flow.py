@@ -483,8 +483,17 @@ async def resolve_mcp_request_auth(
     return None
 
 
-async def can_store_oauth_credential(request: Request, auth: "UserAPIKeyAuth", server_id: str) -> bool:
-    """Apply the same write policy to request credentials and verified signed-callback users."""
+async def can_store_oauth_credential(
+    request: Request,
+    auth: "UserAPIKeyAuth",
+    server_id: str,
+    *,
+    check_server_access: bool = True,
+) -> bool:
+    """Apply the same write policy to request credentials and verified signed-callback users.
+
+    ``check_server_access=False`` is for callers that already resolved this server through the
+    catalog for this caller (which also covers temporary servers the manager cannot list)."""
     from litellm.proxy.auth.route_checks import RouteChecks  # noqa: PLC0415  # proxy import cycle
     from litellm.proxy.auth.user_api_key_auth import (  # noqa: PLC0415  # proxy import cycle
         run_centralized_common_checks,  # pyright: ignore[reportPrivateUsage]  # reuse admission policy for the credential-write action
@@ -505,6 +514,8 @@ async def can_store_oauth_credential(request: Request, auth: "UserAPIKeyAuth", s
             request_data={},
             route=write_route,
         )
+        if not check_server_access:
+            return True
         return await can_access_mcp_server(auth, server_id, global_mcp_server_manager.get_allowed_mcp_servers)
     except Exception as exc:  # noqa: BLE001  # authorization failure must never write credentials
         verbose_logger.debug("OAuth credential write not authorized (%s)", type(exc).__name__)

@@ -45,7 +45,7 @@ from fastapi import (
     Response,
     status,
 )
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
@@ -214,6 +214,7 @@ if MCP_AVAILABLE:
     from litellm.proxy.management_helpers.access_group_model_sync import RawExecutor
     from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
+    from litellm.proxy.mcp_server.bridge_token_flow import can_store_oauth_credential
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
@@ -2486,6 +2487,7 @@ if MCP_AVAILABLE:
         code_challenge_method: str | None = None,
         response_type: str | None = None,
         scope: str | None = None,
+        return_authorization_url: bool = False,
     ):
         async with _oauth_server_operation(server_id, user_api_key_dict, request=request) as mcp_server:
             raise_if_not_oauth2(mcp_server)
@@ -2516,7 +2518,24 @@ if MCP_AVAILABLE:
                         ),
                     },
                 )
-            return await authorize_with_server(
+            # The JSON hand-back seals this key's user as the authorization subject, so it must
+            # carry the same write policy as storing that user's OAuth credential; otherwise a key
+            # denied the credential-write route could still bind the identity from the dashboard.
+            requester_user_id: Final = user_api_key_dict.user_id if return_authorization_url else None
+            if requester_user_id and not await can_store_oauth_credential(
+                request, user_api_key_dict, mcp_server.server_id, check_server_access=False
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "error": "oauth_credential_write_not_authorized",
+                        "message": (
+                            "This key may not store OAuth credentials for this MCP server, "
+                            "so it cannot start the authorization as its user."
+                        ),
+                    },
+                )
+            authorization_response: Final = await authorize_with_server(
                 request=request,
                 mcp_server=mcp_server,
                 client_id=resolved_client_id,
@@ -2527,7 +2546,31 @@ if MCP_AVAILABLE:
                 response_type=response_type,
                 scope=scope,
                 ephemeral_dcr_client=ephemeral_dcr_client,
+                authenticated_user_id=requester_user_id,
             )
+            if not return_authorization_url or not isinstance(authorization_response, RedirectResponse):
+                return authorization_response
+
+            # RedirectResponse pins Location in __init__, so a header-less redirect is an
+            # internal invariant break: report it instead of raising KeyError.
+            authorization_url: Final = authorization_response.headers.get("location")
+            if not authorization_url:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail={
+                        "error": "authorization_redirect_missing_location",
+                        "message": "The gateway could not build an authorization redirect for this MCP server.",
+                    },
+                )
+
+            response: Final = JSONResponse(
+                {"authorization_url": authorization_url},
+                headers={"Cache-Control": "no-store"},
+            )
+            response.raw_headers.extend(
+                (name, value) for name, value in authorization_response.raw_headers if name.lower() == b"set-cookie"
+            )
+            return response
 
     @router.post(
         "/server/oauth/{server_id}/token",
