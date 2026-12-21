@@ -153,5 +153,6 @@ def test_history_storage_accepts_every_real_transition_and_refuses_the_rest(tmp_
             _insert(connection, "another-version-2", "agent", _SAVE)
 
         connection.execute((_EXTRAS / migrations.name / _MIGRATION / "migration.sql").read_bytes())
+        connection.execute((_EXTRAS / migrations.name / _RECOVERY / "migration.sql").read_bytes())
         kept: Final = "SELECT id FROM \"LiteLLM_AgentRevision\" WHERE resource_id = 'agent' ORDER BY id"
         assert connection.execute(kept).fetchall() == [("first-proposal",), ("second-proposal",), ("version-2",)]
