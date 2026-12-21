@@ -1,9 +1,10 @@
 import json
 from collections.abc import Awaitable, Iterable
 from dataclasses import dataclass
-from typing import Annotated, Final, TypeAlias, TypeVar
+from typing import Annotated, Final, NoReturn, TypeAlias, TypeVar
 
 from fastapi import APIRouter, Depends, Response, status
+from typing_extensions import assert_never
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import LITELLM_PROXY_ADMIN_NAME
@@ -93,15 +94,36 @@ def _require_license() -> None:
         raise license_needed()
 
 
-def _refuse_unknown(names: frozenset[str], already_stored: Iterable[str] = ()) -> None:
-    unknown: Final = names - {permission.value for permission in known_permissions(names)} - frozenset(already_stored)
+@dataclass(frozen=True, slots=True)
+class _UnknownPermissions:
+    names: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class _BuiltInName:
+    name: str
+
+
+def _validation_refusal(
+    name: str, permissions: frozenset[str], *, already_stored: Iterable[str] = ()
+) -> _UnknownPermissions | _BuiltInName | None:
+    known: Final = frozenset(permission.value for permission in known_permissions(permissions))
+    unknown: Final = permissions - known - frozenset(already_stored)
     if unknown:
-        raise unknown_permissions(unknown)
-
-
-def _refuse_built_in_name(name: str) -> None:
+        return _UnknownPermissions(unknown)
     if name.casefold() in {role.name.casefold() for role in BUILT_IN_ROLES.values()}:
-        raise name_taken(name)
+        return _BuiltInName(name)
+    return None
+
+
+def _raise_validation_refusal(refusal: _UnknownPermissions | _BuiltInName) -> NoReturn:
+    match refusal:
+        case _UnknownPermissions(names=names):
+            raise unknown_permissions(names)
+        case _BuiltInName(name=name):
+            raise name_taken(name)
+        case _:
+            assert_never(refusal)
 
 
 def _names(permissions: Iterable[Permission]) -> tuple[str, ...]:
@@ -171,8 +193,8 @@ async def list_roles(admin: Administrator) -> RolesResponse:
 async def create_role(body: CreateRoleRequest, admin: Administrator) -> RoleResponse:
     """Create a custom role from a list of permissions. Proxy admins only, and it needs an enterprise license."""
     _require_license()
-    _refuse_unknown(body.permissions)
-    _refuse_built_in_name(body.name)
+    if refusal := _validation_refusal(body.name, body.permissions):
+        _raise_validation_refusal(refusal)
     created: Final = await _stored(
         admin.store.create(body.name, body.description, sorted(body.permissions), admin.name)
     )
