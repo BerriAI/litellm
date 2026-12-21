@@ -173,6 +173,11 @@ describe("dataUtils", () => {
       expect(formatInputPerSecondCost(0.00003083)).toBe("$0.00003083/s");
     });
 
+    it("should format a rate with more leading zeros than a number can show decimals instead of throwing", () => {
+      expect(formatInputPerSecondCost(1e-98)).toBe(`$0.${"0".repeat(97)}1/s`);
+      expect(formatInputPerSecondCost(1e-120)).toBe("$0.00/s");
+    });
+
     it("should format a larger rate the way output rates are formatted", () => {
       expect(formatInputPerSecondCost(0.000075)).toBe(formatPerSecondCost(0.000075));
       expect(formatInputPerSecondCost(0.141942857)).toBe(formatPerSecondCost(0.141942857));

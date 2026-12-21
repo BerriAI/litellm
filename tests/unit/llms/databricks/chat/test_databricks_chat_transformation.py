@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict
 
 import litellm
 from litellm.exceptions import BadRequestError
+from litellm.caching.caching import Cache
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
@@ -1041,6 +1042,9 @@ _NO_REPLAY_MODELS: Final = [
     "databricks-gpt-5",
     "databricks-o3",
     "gpt-5-mini",
+    "databricks-grok-4-7",
+    "system.ai.grok-4-7",
+    "grok-latest",
     "databricks-qwen3-next-80b-a3b-instruct",
     "databricks-meta-llama-3-3-70b-instruct",
     "my-custom-serving-endpoint",
@@ -1346,6 +1350,10 @@ def test_transform_request_strips_reasoning_content_from_user_messages(model: st
         ("databricks-o4-mini", False),
         ("o1-preview", False),
         ("chatgpt-4o-latest", False),
+        ("databricks-grok-4-6", False),
+        ("databricks-grok-4-7", False),
+        ("system.ai.grok-4-7", False),
+        ("grok-latest", False),
     ],
 )
 def test_should_replay_reasoning_as_content_block_by_model_family(model: str, expected: bool) -> None:
@@ -4219,3 +4227,35 @@ def test_non_streamed_response_keeps_the_message_alongside_generated_images(resp
     message: Final = next(item for item in response.output if item.type == "message")
     images: Final = [item.result for item in response.output if item.type == "image_generation_call"]
     assert ([part.text for part in message.content], images) == (["Here you go."], ["YXBwbGU="])
+
+
+@pytest.mark.usefixtures("_databricks_httpx_transport")
+def test_cached_sync_stream_keeps_the_message_alongside_generated_images(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    deltas: Final = (
+        {"content": [{"type": "text", "text": "Here you go."}]},
+        {"content": [_generated_image_block("YXBwbGU=")]},
+    )
+    provider: Final = respx_mock.post(DATABRICKS_CHAT_COMPLETIONS_URL).respond(
+        content=_sse_stream(deltas, "stop"), headers={"content-type": "text/event-stream"}
+    )
+
+    def completed_output() -> list[tuple[str, str]]:
+        events: Final = litellm.responses(
+            model="databricks/databricks-gemini-3-1-flash-image",
+            input="Draw an apple.",
+            api_base=DATABRICKS_API_BASE,
+            api_key=DATABRICKS_API_KEY,
+            stream=True,
+            caching=True,
+        )
+        output: Final = next(event.response.output for event in events if event.type == "response.completed")
+        return [(item.type, item.content[0].text if item.type == "message" else item.result) for item in output]
+
+    from_provider: Final = completed_output()
+    from_cache: Final = completed_output()
+
+    assert provider.call_count == 1
+    assert from_cache == from_provider == [("message", "Here you go."), ("image_generation_call", "YXBwbGU=")]

@@ -3140,7 +3140,7 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
         ],
         ids=["no-op", "masking"],
     )
-    async def test_claude_code_billing_header_line_stays_first_in_a_string_system(
+    async def test_string_system_led_by_the_billing_header_goes_out_as_a_header_block_and_a_prompt_block(
         self, guardrail_factory: Callable[[], CustomGuardrail], expected_prompt: str
     ):
         handler: Final = AnthropicMessagesHandler()
@@ -3152,7 +3152,25 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
 
         await handler.process_input_messages(data=data, guardrail_to_apply=guardrail_factory())
 
-        assert data["system"] == f"{CLAUDE_CODE_BILLING_HEADER}\n{expected_prompt}"
+        assert data["system"] == [
+            {"type": "text", "text": CLAUDE_CODE_BILLING_HEADER},
+            {"type": "text", "text": expected_prompt},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_string_system_whose_prompt_the_guardrail_empties_keeps_only_the_billing_header(self):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": f"{CLAUDE_CODE_BILLING_HEADER}\nPOISON",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary="POISON", replacement="")
+        )
+
+        assert data["system"] == CLAUDE_CODE_BILLING_HEADER
 
     @pytest.mark.asyncio
     async def test_structured_rewrite_of_a_string_system_keeps_the_billing_header_first(self):
@@ -3165,7 +3183,10 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
 
         await handler.process_input_messages(data=data, guardrail_to_apply=StructuredMessagesRewritingGuardrail())
 
-        assert data["system"] == f"{CLAUDE_CODE_BILLING_HEADER}\nYou are Claude Code. The deploy key is [BLOCKED]."
+        assert data["system"] == [
+            {"type": "text", "text": CLAUDE_CODE_BILLING_HEADER},
+            {"type": "text", "text": "You are Claude Code. The deploy key is [BLOCKED]."},
+        ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
