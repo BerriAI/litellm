@@ -759,8 +759,9 @@ async def test_a_last_retry_cut_inside_its_message_start_sends_no_second_message
     assert seen == [MESSAGE_START]
 
 
+@pytest.mark.parametrize("num_retries", [0, 2])
 async def test_a_context_window_fallback_answers_with_its_own_message_start(
-    make_core: MakeCore, host: ScriptedHost
+    make_core: MakeCore, host: ScriptedHost, num_retries: int
 ) -> None:
     bridged_cut: Final = MidStreamFallbackError(
         message="too long",
@@ -771,7 +772,7 @@ async def test_a_context_window_fallback_answers_with_its_own_message_start(
     )
     host.answer("openai/a", anthropic_stream(MESSAGE_START, error=bridged_cut))
     host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP))
-    core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=2)
+    core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=num_retries)
     frames = await collect_bytes(await open_stream(core))
     assert frames == [RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP]
     assert host.deployments_called() == ["a", "b"]

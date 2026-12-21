@@ -1964,7 +1964,9 @@ def wrap_anthropic_stream(
     async def stream_with_fallbacks() -> AsyncGenerator[bytes, None]:
         policy: Final = attempt.policy()
         has_generated_content = not (  # rebind-ok: set once content is seen, the buffer cap is hit, or nothing can take over
-            policy.get("can_retry") is True or policy.get("can_fall_back") is True
+            policy.get("can_retry") is True
+            or policy.get("can_fall_back") is True
+            or policy.get("context_window_fallback") is True
         )
         sends_message_start_live: Final = _anthropic_stream_sends_message_start_live(policy, attempt.request)
         reads: Final = _anthropic_stream_reads(source_iterator, sends_message_start_live, attempt.level > 0)
