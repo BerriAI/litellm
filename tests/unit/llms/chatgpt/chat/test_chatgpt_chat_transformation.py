@@ -452,6 +452,28 @@ async def test_one_client_limit_does_not_cool_down_other_subscriptions(
             id="exhausted-secondary-window-header",
         ),
         pytest.param(
+            {
+                "x-codex-primary-used-percent": "100",
+                "x-codex-primary-reset-after-seconds": "120",
+                "x-codex-secondary-used-percent": "100",
+                "x-codex-secondary-reset-after-seconds": "900",
+            },
+            {},
+            900,
+            id="both-exhausted-secondary-resets-last",
+        ),
+        pytest.param(
+            {
+                "x-codex-primary-used-percent": "100",
+                "x-codex-primary-reset-after-seconds": "900",
+                "x-codex-secondary-used-percent": "100",
+                "x-codex-secondary-reset-after-seconds": "120",
+            },
+            {},
+            900,
+            id="both-exhausted-primary-resets-last",
+        ),
+        pytest.param(
             {"retry-after": "30", "x-codex-primary-used-percent": "100", "x-codex-primary-reset-after-seconds": "4886"},
             {"resets_in_seconds": 4885},
             30,
