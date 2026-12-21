@@ -4,9 +4,9 @@ import asyncio
 import hashlib
 import json
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
@@ -276,22 +276,32 @@ def _is_token_active(tok: object, now_utc: datetime) -> bool:
     return True
 
 
+@runtime_checkable
+class _FindManyTable(Protocol):
+    async def find_many(self, **kwargs: object) -> Sequence[object]: ...
+
+
+def _get_find_many_table(prisma_client: "PrismaClient", attr: str) -> _FindManyTable | None:
+    candidate: object = getattr(prisma_client.db, attr, None)
+    if isinstance(candidate, _FindManyTable):
+        return candidate
+    return None
+
+
 async def _load_team_org_map(
     prisma_client: "PrismaClient",
     team_ids: list[str],
 ) -> dict[str, str]:
     if not team_ids:
         return {}
-    team_table: Final[object] = getattr(prisma_client.db, "litellm_teamtable", None)
-    if team_table is None or not hasattr(team_table, "find_many"):
+    team_table: Final = _get_find_many_table(prisma_client, "litellm_teamtable")
+    if team_table is None:
         return {}
-    rows = await team_table.find_many(where={"team_id": {"in": sorted(set(team_ids))}})
-    if not isinstance(rows, list):
-        return {}
+    rows: Final[Sequence[object]] = await team_table.find_many(where={"team_id": {"in": sorted(set(team_ids))}})
     mapping: dict[str, str] = {}
     for row in rows:
-        tid = getattr(row, "team_id", None)
-        oid = getattr(row, "organization_id", None)
+        tid: object = getattr(row, "team_id", None)
+        oid: object = getattr(row, "organization_id", None)
         if tid and oid:
             mapping[str(tid)] = str(oid)
     return mapping
@@ -303,13 +313,16 @@ async def _load_org_team_ids(
 ) -> list[str]:
     if not org_id:
         return []
-    team_table: Final[object] = getattr(prisma_client.db, "litellm_teamtable", None)
-    if team_table is None or not hasattr(team_table, "find_many"):
+    team_table: Final = _get_find_many_table(prisma_client, "litellm_teamtable")
+    if team_table is None:
         return []
-    rows = await team_table.find_many(where={"organization_id": org_id})
-    if not isinstance(rows, list):
-        return []
-    return [str(tid) for row in rows if (tid := getattr(row, "team_id", None))]
+    rows: Final[Sequence[object]] = await team_table.find_many(where={"organization_id": org_id})
+    result: list[str] = []
+    for row in rows:
+        tid: object = getattr(row, "team_id", None)
+        if tid:
+            result.append(str(tid))
+    return result
 
 
 async def get_fleet_status(
@@ -331,8 +344,8 @@ async def get_fleet_status(
         org_team_ids = await _load_org_team_ids(prisma_client, normalized_id)
 
     token_rows: list[object] = []
-    verification_table: Final[object] = getattr(prisma_client.db, "litellm_verificationtoken", None)
-    if verification_table is not None and hasattr(verification_table, "find_many"):
+    verification_table: Final = _get_find_many_table(prisma_client, "litellm_verificationtoken")
+    if verification_table is not None:
         active_clauses: list[dict[str, object]] = [
             {"NOT": {"blocked": True}},
             {"OR": [{"expires": None}, {"expires": {"gt": effective_now}}]},
@@ -347,9 +360,8 @@ async def get_fleet_status(
                 **_token_scope_filter(scope_type, normalized_id),
                 "AND": active_clauses,
             }
-        found_tokens = await verification_table.find_many(where=token_where, take=limit)
-        if isinstance(found_tokens, list):
-            token_rows = [tok for tok in found_tokens if _is_token_active(tok, effective_now)][:limit]
+        found_tokens: Sequence[object] = await verification_table.find_many(where=token_where, take=limit)
+        token_rows = [tok for tok in found_tokens if _is_token_active(tok, effective_now)][:limit]
 
     team_ids_to_resolve: list[str] = [
         str(tid)
