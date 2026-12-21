@@ -19404,7 +19404,7 @@
         }
     },
     "claude-sonnet-latest": {
-        "alias_of": "claude-sonnet-5-5"
+        "alias_of": "claude-sonnet-5-6"
     },
     "claude-sonnet-4-6": {
         "supports_low_reasoning_effort": true,
@@ -20006,7 +20006,7 @@
         }
     },
     "claude-opus-latest": {
-        "alias_of": "claude-opus-5-5"
+        "alias_of": "claude-opus-5-6"
     },
     "claude-opus-5": {
         "supports_low_reasoning_effort": true,
@@ -80100,8 +80100,8 @@
             },
             {
                 "name": "claude-between-tools-thinking",
-                "pattern": "claude-sonnet-(?:5[-._](?:[5-9]|[1-9]\\d)|[6-9])(?!\\d)",
-                "description": "Claude Sonnet at 5.5 or higher, under any provider namespace, like the mapped Sonnet 5.5 rows. These accept thinking.type=between_tools, which reasoning_effort none maps to since they cannot turn thinking off. The minor is capped at two digits so a date suffix is never read as a minor.",
+                "pattern": "claude-sonnet-5[-._]5(?!\\d)",
+                "description": "Claude Sonnet 5.5 only, under any provider namespace, like the mapped Sonnet 5.5 rows. It accepts thinking.type=between_tools, which reasoning_effort none maps to since it cannot turn thinking off. Sonnet 5.6 rejects between_tools with a 400, so later versions stay out until a mapped row says otherwise.",
                 "model_info": {
                     "supports_between_tools_thinking": true
                 }
@@ -149061,7 +149061,7 @@
         "thinking_always_on": true
     },
     "anthropic.claude-sonnet-5-6": {
-        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.000004,"supports_adaptive_thinking":true,"supports_between_tools_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
+        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.000004,"supports_adaptive_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true},
@@ -149082,7 +149082,6 @@
         "supports_adaptive_thinking": true,
         "supports_assistant_prefill": false,
         "supports_bedrock_native_structured_output": true,
-        "supports_between_tools_thinking": true,
         "supports_computer_use": true,
         "supports_forced_tool_use": false,
         "supports_function_calling": true,
@@ -149104,7 +149103,7 @@
         "thinking_always_on": true
     },
     "global.anthropic.claude-sonnet-5-6": {
-        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.000004,"supports_adaptive_thinking":true,"supports_between_tools_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
+        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.000004,"supports_adaptive_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true},
@@ -149125,7 +149124,6 @@
         "supports_adaptive_thinking": true,
         "supports_assistant_prefill": false,
         "supports_bedrock_native_structured_output": true,
-        "supports_between_tools_thinking": true,
         "supports_computer_use": true,
         "supports_forced_tool_use": false,
         "supports_function_calling": true,
@@ -149147,7 +149145,7 @@
         "thinking_always_on": true
     },
     "us.anthropic.claude-sonnet-5-6": {
-        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000044,"supports_adaptive_thinking":true,"supports_between_tools_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
+        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000044,"supports_adaptive_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true},
@@ -149168,7 +149166,6 @@
         "supports_adaptive_thinking": true,
         "supports_assistant_prefill": false,
         "supports_bedrock_native_structured_output": true,
-        "supports_between_tools_thinking": true,
         "supports_computer_use": true,
         "supports_forced_tool_use": false,
         "supports_function_calling": true,
