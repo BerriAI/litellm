@@ -220,6 +220,8 @@ async def _report(
     seconds: float,
 ) -> None:
     backlog: Final = await repository.backlog()
+    if backlog is None:
+        return
     record_backlog(backlog, seconds)
     interval: Final = float(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_CHECK_INTERVAL_SECONDS", "900"))
     if writer.accounting_storage_checks.due(interval):

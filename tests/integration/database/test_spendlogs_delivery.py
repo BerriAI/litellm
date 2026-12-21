@@ -1168,6 +1168,7 @@ async def test_receipt_cleanup_keeps_pending_and_parked_rows_and_reports_lag(
     repository = AccountingDeliveryRepository(delivery_client)
     assert await repository.cleanup_applied() == 1
     backlog = await repository.backlog()
+    assert backlog is not None
     assert backlog.pending_count == 1
     assert backlog.parked_count == 1
     assert backlog.oldest_pending_seconds >= 40 * 86400
@@ -1203,7 +1204,64 @@ async def test_backlog_reads_only_unapplied_deliveries_however_many_receipts_are
     assert plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] < table_pages[0] / 20
 
     backlog = await AccountingDeliveryRepository(delivery_client).backlog()
+    assert backlog is not None
     assert (backlog.pending_count, backlog.parked_count) == (1, 1)
+
+
+@contextmanager
+def _delivery_table_held(delivery_database: psycopg.Connection[tuple[object, ...]]) -> Iterator[None]:
+    url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{delivery_database.info.dbname}"))
+    with psycopg.connect(url) as holder:
+        holder.execute('LOCK TABLE "LiteLLM_SpendLogDelivery" IN ACCESS EXCLUSIVE MODE')
+        yield
+
+
+def _statements_on_deliveries(delivery_database: psycopg.Connection[tuple[object, ...]]) -> list[tuple[object, ...]]:
+    return delivery_database.execute(
+        "SELECT query FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' "
+        "AND pid <> pg_backend_pid() AND query LIKE '%%LiteLLM_SpendLogDelivery%%' AND query NOT LIKE 'LOCK TABLE%%'"
+    ).fetchall()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("upkeep", ["backlog", "storage", "cleanup_applied"])
+async def test_an_upkeep_statement_the_client_gave_up_on_is_ended_by_the_database(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma, upkeep: str
+) -> None:
+    _insert(delivery_database, (_row("a"),))
+    repository: Final = AccountingDeliveryRepository(delivery_client, transaction_timeout=timedelta(seconds=3))
+    with _delivery_table_held(delivery_database):
+        with pytest.raises(Exception):  # noqa: B017, PT011  # the client and the database can each report the cutoff first
+            await asyncio.wait_for(getattr(repository, upkeep)(), timeout=30)
+        await asyncio.sleep(2)
+        left_running: Final = _statements_on_deliveries(delivery_database)
+
+    assert left_running == [], "the statement that outlived its transaction is gone from the server"
+
+
+@pytest.mark.asyncio
+async def test_a_backlog_count_and_a_cleanup_are_skipped_while_another_worker_counts(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    _insert(delivery_database, tuple(_row(state) for state in ("pending", "applied")))
+    delivery_database.execute(
+        'UPDATE "LiteLLM_SpendLogDelivery" SET state = request_id::"AccountingDeliveryState", '
+        "applied_at = CURRENT_TIMESTAMP - INTERVAL '40 days'"
+    )
+    counting: Final = AccountingDeliveryRepository(delivery_client)
+    other_worker: Final = AccountingDeliveryRepository(delivery_client)
+    with _delivery_table_held(delivery_database):
+        slow_count: Final = asyncio.create_task(counting.backlog())
+        while not _statements_on_deliveries(delivery_database):
+            await asyncio.sleep(0.05)
+        skipped: Final = await asyncio.wait_for(
+            asyncio.gather(other_worker.backlog(), other_worker.cleanup_applied()), timeout=10
+        )
+    counted: Final = await slow_count
+
+    assert skipped == [None, 0]
+    assert counted is not None and counted.pending_count == 1
+    assert await other_worker.cleanup_applied() == 1
 
 
 @pytest.mark.parametrize("delivery_database", ["public", "ledger_tenant"], indirect=True)

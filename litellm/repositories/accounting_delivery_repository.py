@@ -145,6 +145,8 @@ FROM "LiteLLM_SpendLogDelivery"
 WHERE state IN ('pending', 'parked')"""
 _STORAGE: Final = """SELECT (SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery" WHERE is_batch) AS batch_count,
     pg_total_relation_size('"LiteLLM_SpendLogDelivery"') AS table_bytes"""
+_UPKEEP_LOCK: Final = "SELECT pg_try_advisory_xact_lock(hashtext('litellm.accounting_delivery_upkeep')) AS taken"
+_UPKEEP_LOCKED: Final = TypeAdapter(tuple[dict[str, bool], ...])
 _UNDECODABLE: Final = """UPDATE "LiteLLM_SpendLogDelivery"
 SET state = 'parked', attempts = attempts + 1, last_error = 'UndecodablePayload'
 WHERE delivery_id = ANY($1::text[]) AND state = 'pending'"""
@@ -217,6 +219,14 @@ async def _end_statements_after(transaction: LedgerTransaction, timeout: timedel
     _ = await transaction.query_raw(
         "SELECT set_config('statement_timeout', $1, true)", str(max(1, int(timeout.total_seconds() * 1000)))
     )
+
+
+async def _upkeeps_alone(transaction: LedgerTransaction, timeout: timedelta) -> bool:
+    """Whether this transaction is the only one cleaning up or counting deliveries, which Redis decides when it is
+    configured and nothing else does without it. The database ends the statement at the timeout, since a client that
+    gives up on a table scan leaves it running."""
+    await _end_statements_after(transaction, timeout)
+    return _UPKEEP_LOCKED.validate_python(await transaction.query_raw(_UPKEEP_LOCK))[0]["taken"]
 
 
 def _is_lock_timeout(error: Exception) -> bool:
@@ -335,18 +345,24 @@ class AccountingDeliveryRepository:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             await transaction.execute_raw(_RELEASE_DRAIN_LOCK, self._drain_lock.holder, self._lock_taken_at)
 
-    async def backlog(self) -> DeliveryBacklog:
+    async def backlog(self) -> DeliveryBacklog | None:
+        """None while another worker is cleaning up or counting."""
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
+            if not await _upkeeps_alone(transaction, self._transaction_timeout):
+                return None
             return DeliveryBacklog.model_validate((await transaction.query_raw(_BACKLOG))[0])
 
     async def storage(self) -> DeliveryStorage:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
+            await _end_statements_after(transaction, self._transaction_timeout)
             return DeliveryStorage.model_validate((await transaction.query_raw(_STORAGE))[0])
 
     async def cleanup_applied(self, *, retention_days: int = 1, batch_size: int = 1000) -> int:
         if retention_days < 1 or batch_size < 1:
             raise ValueError("Delivery retention and cleanup batch size must be positive")
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
+            if not await _upkeeps_alone(transaction, self._transaction_timeout):
+                return 0
             return await transaction.execute_raw(
                 'DELETE FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id IN ('
                 'SELECT delivery_id FROM "LiteLLM_SpendLogDelivery" '
