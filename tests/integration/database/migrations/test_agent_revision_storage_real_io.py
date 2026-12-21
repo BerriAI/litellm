@@ -13,6 +13,7 @@ from psycopg.errors import CheckViolation, UniqueViolation
 
 _EXTRAS: Final = Path(__file__).resolve().parents[4] / "litellm/proxy-extras/litellm_proxy_extras"
 _MIGRATION: Final = "20261219000000_agent_revisions"
+_RECOVERY: Final = "20261221000000_agent_recovered_baseline"
 _CAPTURE: Final = "system:legacy-capture"
 _Row: TypeAlias = dict[str, str | int | None]
 _Connection: TypeAlias = psycopg.Connection[tuple[object, ...]]
@@ -31,6 +32,7 @@ _REJECTED: Final[_Row] = {"status": "rejected", "decided_by": "reviewer", "note"
 _WITHDRAWN: Final[_Row] = {"status": "withdrawn", "decided_by": "author"}
 _VALID: Final[tuple[_Row, ...]] = (
     _BASELINE,
+    {**_BASELINE, "version": 1},
     {**_BASELINE, "created_by": _CAPTURE},
     {**_SAVE, "kind": "admin_create", "made_from": None, "version": 1},
     _SAVE,
@@ -50,7 +52,7 @@ _INVALID: Final[tuple[tuple[str, _Row], ...]] = (
     ("revision_version", {**_SAVE, "version": None}),
     ("revision_version", {**_SAVE, "version": 3}),
     ("revision_version", {**_SAVE, "made_from": -1, "version": 0}),
-    ("revision_version", {**_BASELINE, "version": 1}),
+    ("revision_version", {**_BASELINE, "version": 2}),
     ("revision_version", {**_BASELINE, "made_from": 0}),
     ("revision_version", {**_SAVE, "kind": "admin_create", "version": 1}),
     ("revision_version", {**_EDIT, "version": 2}),
@@ -121,12 +123,18 @@ def _insert_agent(connection: _Connection, agent_id: str) -> None:
 def test_history_storage_accepts_every_real_transition_and_refuses_the_rest(tmp_path: Path) -> None:
     schema, migrations = tmp_path / "schema.prisma", tmp_path / "migrations"
     shutil.copyfile(_EXTRAS / schema.name, schema)
-    shutil.copytree(_EXTRAS / migrations.name, migrations, ignore=shutil.ignore_patterns(_MIGRATION))
+    shutil.copytree(_EXTRAS / migrations.name, migrations, ignore=shutil.ignore_patterns(_MIGRATION, _RECOVERY))
     _deploy(schema)
     with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as connection:
         _insert_agent(connection, "older-than-history")
         shutil.copytree(_EXTRAS / migrations.name / _MIGRATION, migrations / _MIGRATION)
         _deploy(schema)
+        _insert(connection, "pre-recovery", "legacy", _BASELINE)
+        shutil.copytree(_EXTRAS / migrations.name / _RECOVERY, migrations / _RECOVERY)
+        _deploy(schema)
+        assert connection.execute(
+            """SELECT version FROM "LiteLLM_AgentRevision" WHERE id='pre-recovery'"""
+        ).fetchall() == [(0,)]
         _insert_agent(connection, "newer")
         versions: Final = 'SELECT agent_id, version FROM "LiteLLM_AgentsTable" ORDER BY agent_id'
         assert connection.execute(versions).fetchall() == [("newer", 0), ("older-than-history", 0)]
