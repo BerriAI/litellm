@@ -1528,18 +1528,14 @@ class TestCiscoAIDefenseEdgeCases:
             f"{description!r}"
         )
 
-    def test_config_model_supports_skip_system_message_override(self):
+    def test_config_model_uses_global_skip_system_setting(self):
         from litellm.types.proxy.guardrails.guardrail_hooks.cisco_ai_defense import (
             CiscoAIDefenseGuardrailConfigModelOptionalParams,
         )
 
-        optional_params = CiscoAIDefenseGuardrailConfigModelOptionalParams(
-            skip_system_message_in_guardrail=False
-        )
-        assert optional_params.skip_system_message_in_guardrail is False
         assert (
-            CiscoAIDefenseGuardrailConfigModelOptionalParams().skip_system_message_in_guardrail
-            is None
+            "skip_system_message_in_guardrail"
+            not in CiscoAIDefenseGuardrailConfigModelOptionalParams.model_fields
         )
 
     @pytest.mark.asyncio

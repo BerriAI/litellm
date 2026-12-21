@@ -175,7 +175,6 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         integration_type: str | None = None,
         on_flagged_action: str | None = None,
         fallback_on_error: str | None = None,
-        skip_system_message_in_guardrail: bool | None = None,
         timeout: float | None = None,
         **kwargs: Unpack[_CustomGuardrailOptions],
     ) -> None:
@@ -235,10 +234,6 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             default=self.DEFAULT_FALLBACK_ON_ERROR,
             setting_name="fallback_on_error",
         )
-        # ``None`` delegates to LiteLLM's global setting. The shared helper
-        # resolves this instance override before consulting the global value.
-        self.skip_system_message_in_guardrail = skip_system_message_in_guardrail
-
         resolved_timeout: float | None
         if timeout is not None:
             resolved_timeout = self._coerce_timeout(timeout)
