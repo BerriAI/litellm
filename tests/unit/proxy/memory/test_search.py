@@ -1,3 +1,4 @@
+import hashlib
 import json
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -8,8 +9,10 @@ import pytest
 import litellm
 from litellm.proxy._types import LiteLLM_TeamMembership, LiteLLM_TeamTableCachedObj, LiteLLM_UserTable, UserAPIKeyAuth
 from litellm.proxy.common_utils.semantic_text_index import router_embedder
+from litellm.proxy.memory.scoped import MemoryStore
 from litellm.proxy.memory.search import MemoryVectors, embed, s3, space_tag
 from litellm.router import Router
+from litellm.types.agents import AgentResponse
 from litellm.types.router import AllowedModelRegion
 from tests.unit.llms.anthropic.messages.conftest import ProxyAuthState
 
@@ -138,3 +141,25 @@ async def test_memory_embeds_only_for_callers_the_embeddings_route_would_serve(
 
     assert await embed("note", store.encode) == ((1.0,) if embedded else ())
     assert provider.await_count == (1 if embedded else 0)
+
+
+@pytest.mark.asyncio
+async def test_managed_agent_memory_is_kept_per_team_or_per_user_without_a_team() -> None:
+    policy: Final = AgentResponse(agent_id="agent-1", agent_name="managed", agent_card_params={})
+
+    async def space(*, user_id: str, team_id: str | None) -> str:
+        db: Final = MagicMock()
+        db.query_raw = AsyncMock(return_value=[])
+        auth: Final = UserAPIKeyAuth(user_id=user_id, team_id=team_id, agent_id="agent-1")
+        auth.managed_agent_policy = policy
+        await MemoryStore(db=db, auth=auth, config_agent=False, encode=None).spaces(include_agents=False)
+        return json.loads(db.query_raw.await_args.args[4])["space"]
+
+    def key(*context: str) -> str:
+        return hashlib.sha256(json.dumps(("agent-1", *context)).encode()).hexdigest()
+
+    assert await space(user_id="ana", team_id=None) == key("user", "ana")
+    assert await space(user_id="ben", team_id=None) == key("user", "ben")
+    assert await space(user_id="ana", team_id="eng") == key("team", "eng")
+    assert await space(user_id="ben", team_id="eng") == key("team", "eng")
+    assert await space(user_id="ben", team_id="sales") == key("team", "sales")
