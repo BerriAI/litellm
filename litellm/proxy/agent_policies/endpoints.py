@@ -31,7 +31,6 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 router: Final = APIRouter(prefix="/agent_policies", tags=["Agent Policies"])
-_ADMIN_AUTH: Final = [Depends(user_api_key_auth)]
 _NO_SETTINGS: Final[Mapping[str, object]] = MappingProxyType({})
 _SETTINGS_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _AUDIT_REDACTED: Final = "***REDACTED***"
@@ -98,11 +97,27 @@ def _validate_scope(scope_type: ScopeType, scope_id: str) -> str:
     return cleaned
 
 
+_ADMIN_READ_ROLES: Final = (
+    LitellmUserRoles.PROXY_ADMIN,
+    LitellmUserRoles.PROXY_ADMIN.value,
+    LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
+    LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value,
+)
+
+
 def _require_proxy_admin(user_api_key_dict: UserAPIKeyAuth) -> None:
     if user_api_key_dict.user_role not in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN.value):
         raise HTTPException(
             status_code=403,
             detail="Only proxy admins can create, update, or delete agent policies.",
+        )
+
+
+def _require_proxy_admin_read(user_api_key_dict: UserAPIKeyAuth) -> None:
+    if user_api_key_dict.user_role not in _ADMIN_READ_ROLES:
+        raise HTTPException(
+            status_code=403,
+            detail="Only proxy admins can inspect agent policies.",
         )
 
 
@@ -217,10 +232,12 @@ async def _emit_agent_policy_audit_log(
     task.add_done_callback(_log_audit_task_exception)
 
 
-@router.get("", dependencies=_ADMIN_AUTH, response_model=AgentPolicyListResponse)
+@router.get("", response_model=AgentPolicyListResponse)
 async def list_agent_policies(
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     scope_type: Annotated[ScopeType | None, Query()] = None,
 ) -> AgentPolicyListResponse:
+    _require_proxy_admin_read(user_api_key_dict)
     prisma_client: Final = _require_db()
     policies: Final = await service.list_policies(prisma_client, scope_type=scope_type)
     return AgentPolicyListResponse(policies=policies)
@@ -232,10 +249,19 @@ async def upsert_agent_policy(
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     litellm_changed_by: Annotated[str | None, Header(alias="litellm-changed-by")] = None,
 ) -> service.StoredAgentPolicy:
+    from litellm.proxy.management_helpers.audit_logs import get_audit_log_changed_by
+
     _require_proxy_admin(user_api_key_dict)
     prisma_client: Final = _require_db()
     normalized_id: Final = _validate_scope(body.scope_type, body.scope_id)
-    actor: Final = litellm_changed_by or user_api_key_dict.user_id or user_api_key_dict.user_email
+    actor: Final = (
+        get_audit_log_changed_by(
+            litellm_changed_by=litellm_changed_by,
+            user_api_key_dict=user_api_key_dict,
+            litellm_proxy_admin_name=None,
+        )
+        or user_api_key_dict.user_email
+    )
     before_policy: Final = await service.get_policy(
         prisma_client,
         scope_type=body.scope_type,
@@ -291,14 +317,17 @@ async def delete_agent_policy(
     return AgentPolicyDeleteResponse(deleted=True, scope_type=scope_type, scope_id=normalized_id)
 
 
-@router.get("/effective", dependencies=_ADMIN_AUTH, response_model=EffectiveAgentPolicyResponse)
+@router.get("/effective", response_model=EffectiveAgentPolicyResponse)
 async def get_effective_agent_policy(
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     org_id: Annotated[str | None, Query()] = None,
     team_id: Annotated[str | None, Query()] = None,
     user_id: Annotated[str | None, Query()] = None,
     harness: Annotated[Literal["claude_code"] | None, Query()] = None,
 ) -> EffectiveAgentPolicyResponse:
     from litellm.proxy import proxy_server
+
+    _require_proxy_admin_read(user_api_key_dict)
 
     merged: Final = await service.resolve_effective_policy(
         prisma_client=proxy_server.prisma_client,

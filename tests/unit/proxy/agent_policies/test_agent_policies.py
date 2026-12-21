@@ -355,6 +355,12 @@ def test_admin_crud_effective_endpoint_and_claude_code_gateway_adapter(
     assert "enabledPlugins" not in infra_resp.json()["settings"]
     assert infra_resp.headers["ETag"] != payments_etag
 
+    forbidden_list: Final = client.get("/agent_policies")
+    assert forbidden_list.status_code == 403
+
+    forbidden_effective: Final = client.get("/agent_policies/effective", params={"team_id": "team-payments"})
+    assert forbidden_effective.status_code == 403
+
     forbidden_put: Final = client.put(
         "/agent_policies",
         json={"scope_type": "global", "config": {"claude_code": {}}},
@@ -447,6 +453,8 @@ def test_agent_policy_mutations_emit_redacted_audit_logs(monkeypatch: pytest.Mon
         },
     )
     assert create_resp.status_code == 200
+    assert create_resp.json()["created_by"] == "admin-1"
+    assert create_resp.json()["updated_by"] == "admin-1"
     assert len(emitted) == 1
     created_log: Final = emitted[0]
     assert created_log.table_name == LitellmTableNames.AGENT_POLICY_TABLE_NAME
