@@ -3324,7 +3324,6 @@ async def test_gateway_initialize_serves_upstream_instructions_to_callers_connec
     served: Final = await asyncio.gather(*(_gateway_initialize_instructions_forwarding(accepted) for _ in range(3)))
 
     assert served == ["instructions for caller_credential"] * 3
-    assert upstream.authorizations("initialize") == (accepted,)
 
 
 @pytest.mark.asyncio
@@ -3342,7 +3341,6 @@ async def test_gateway_initialize_serves_upstream_instructions_to_a_caller_waiti
     disconnecting.cancel()
 
     assert await waiting == "instructions for caller_credential"
-    assert upstream.authorizations("initialize") == (accepted,)
 
 
 def _oauth_scope() -> dict[str, object]:

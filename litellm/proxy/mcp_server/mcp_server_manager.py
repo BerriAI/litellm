@@ -2425,7 +2425,6 @@ class MCPServerManager:
         # empty result, or failure). Used to throttle re-probes for servers that do
         # not return instructions, and to apply a short cooldown after failures.
         self._upstream_initialize_instructions_probed_at: dict[str, float] = {}
-        self._initialize_probes: Final[dict[str, asyncio.Task[None]]] = {}  # mutable-ok: the open probe per server
         # Last set of config server ids found shadowed by database rows. reload_servers_from_database
         # runs on the config-reload timer, so this keeps a standing misconfiguration from re-logging
         # the same warning every interval; a change in the set logs again.
@@ -2918,9 +2917,13 @@ class MCPServerManager:
           - YAML/DB instructions are set on the server record,
           - server is OpenAPI (spec_path),
           - non-empty upstream instructions are already cached,
-          - a prior probe attempt for this server ended within the cooldown, so a
-            gateway initialize does not reopen an upstream that returns empty,
-            fails, or hangs.
+          - a prior probe attempt for this server is within
+            MCP_HEALTH_CHECK_TIMEOUT seconds (the probe is a health-check-shaped
+            op and already uses this knob for its inner call timeout; reusing it
+            as the cooldown avoids reconnecting on every gateway initialize when
+            upstream returns empty or fails),
+          - a listing as an earlier caller failed or timed out within the longer
+            caller cooldown, so a hung upstream does not hold every initialize.
         """
         if server.spec_path:
             return
@@ -2928,73 +2931,67 @@ class MCPServerManager:
             return
         if self._upstream_initialize_instructions_by_server_id.get(server.server_id):
             return
-        needs_caller_credentials: Final = self._initialize_probe_needs_caller_credentials(server)
-        if needs_caller_credentials and caller is None:
+        if self._initialize_probe_needs_caller_credentials(server):
+            if caller is not None:
+                await self._cache_initialize_instructions_listing_as(server, caller, scope_servers)
             return
 
-        # Callers share the open probe and wait for it, so their own initialize carries its result. It is shielded
-        # so that a caller that disconnects leaves it running for the others.
-        while not self._upstream_initialize_instructions_by_server_id.get(server.server_id):
-            open_probe = self._initialize_probes.get(server.server_id)
-            if open_probe is not None:
-                await asyncio.shield(open_probe)
-                continue
-            last_probed_at = self._upstream_initialize_instructions_probed_at.get(server.server_id)
-            if (
-                last_probed_at is not None
-                and (time.monotonic() - last_probed_at) < _INITIALIZE_INSTRUCTIONS_PROBE_COOLDOWN_SECONDS
-            ):
-                return
-            own_probe = asyncio.create_task(
-                self._probe_initialize_instructions(server, caller if needs_caller_credentials else None, scope_servers)
-            )
-            self._initialize_probes[server.server_id] = own_probe
-            await asyncio.shield(own_probe)
+        last_probed_at: Final = self._upstream_initialize_instructions_probed_at.get(server.server_id)
+        if last_probed_at is not None and (time.monotonic() - last_probed_at) < MCP_HEALTH_CHECK_TIMEOUT:
             return
 
-    async def _probe_initialize_instructions(
-        self, server: MCPServer, caller: OperationContext | None, scope_servers: Sequence[MCPServer]
-    ) -> None:
+        # Record the attempt up-front so that a failure / empty response does not
+        # cause every subsequent initialize request to re-open the upstream session.
+        self._upstream_initialize_instructions_probed_at[server.server_id] = time.monotonic()
+
         try:
-            if caller is not None:
-                await asyncio.wait_for(
-                    self._list_tools_as_initialize_caller(server, caller, scope_servers),
-                    timeout=MCP_HEALTH_CHECK_TIMEOUT,
-                )
-            else:
-                await self._probe_initialize_instructions_without_a_caller(server)
-        except MCPUpstreamAuthError:
-            if caller is not None:
-                # The upstream refused this caller, not the server, so the next caller probes at once.
-                return
+            resolved_static_headers: Final = await self._resolve_static_headers_with_env_vars(
+                server=server,
+                user_api_key_auth=None,
+                raise_on_missing=False,
+            )
+            extra_headers: dict[str, str] | None = dict(resolved_static_headers) if resolved_static_headers else None
+            client: Final = await self.create_mcp_client(
+                server=server,
+                mcp_auth_header=None,
+                extra_headers=extra_headers,
+                stdio_env=None,
+            )
+
+            async def _noop(_session: object) -> str:
+                return "ok"
+
+            await asyncio.wait_for(client.run_with_session(_noop), timeout=MCP_HEALTH_CHECK_TIMEOUT)
+            self._remember_upstream_initialize_instructions(server, client)
         except Exception as e:
             verbose_logger.debug(
                 "Upstream initialize instructions prefetch failed for %s: %s",
                 server.name,
                 e,
             )
-        finally:
-            self._initialize_probes.pop(server.server_id, None)
-        self._upstream_initialize_instructions_probed_at[server.server_id] = time.monotonic()
 
-    async def _probe_initialize_instructions_without_a_caller(self, server: MCPServer) -> None:
-        resolved_static_headers: Final = await self._resolve_static_headers_with_env_vars(
-            server=server,
-            user_api_key_auth=None,
-            raise_on_missing=False,
-        )
-        client: Final = await self.create_mcp_client(
-            server=server,
-            mcp_auth_header=None,
-            extra_headers=dict(resolved_static_headers) if resolved_static_headers else None,
-            stdio_env=None,
-        )
-
-        async def _noop(_session: object) -> str:
-            return "ok"
-
-        await asyncio.wait_for(client.run_with_session(_noop), timeout=MCP_HEALTH_CHECK_TIMEOUT)
-        self._remember_upstream_initialize_instructions(server, client)
+    async def _cache_initialize_instructions_listing_as(
+        self, server: MCPServer, caller: OperationContext, scope_servers: Sequence[MCPServer]
+    ) -> None:
+        last_failed_at: Final = self._upstream_initialize_instructions_probed_at.get(server.server_id)
+        if (
+            last_failed_at is not None
+            and (time.monotonic() - last_failed_at) < _INITIALIZE_INSTRUCTIONS_PROBE_COOLDOWN_SECONDS
+        ):
+            return
+        try:
+            await asyncio.wait_for(
+                self._list_tools_as_initialize_caller(server, caller, scope_servers),
+                timeout=MCP_HEALTH_CHECK_TIMEOUT,
+            )
+        except MCPUpstreamAuthError:
+            # The upstream refused this caller, not the server, so other callers keep listing.
+            return
+        except Exception:
+            self._upstream_initialize_instructions_probed_at[server.server_id] = time.monotonic()
+            raise
+        if not self._upstream_initialize_instructions_by_server_id.get(server.server_id):
+            self._upstream_initialize_instructions_probed_at[server.server_id] = time.monotonic()
 
     _ensure_upstream_initialize_instructions_cached = ensure_upstream_initialize_instructions_cached
 
