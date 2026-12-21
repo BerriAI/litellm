@@ -2857,14 +2857,21 @@ class MCPServerManager:
           - YAML/DB instructions are set on the server record,
           - server is OpenAPI (spec_path),
           - non-empty upstream instructions are already cached,
-          - auth preconditions match health_check_server's skip rules
-            (per-user auth / missing static auth token / static headers that
-            reference a per-user env var),
           - a prior probe attempt for this server is within
             MCP_HEALTH_CHECK_TIMEOUT seconds (the probe is a health-check-shaped
             op and already uses this knob for its inner call timeout; reusing it
             as the cooldown avoids reconnecting on every gateway initialize when
             upstream returns empty or fails).
+
+        Servers that can only authenticate with the *caller's* credentials
+        (per-user auth, static headers referencing a per-user env var, or an
+        auth type with no static token) cannot be probed userlessly — the
+        session would be rejected. For those, when the caller's auth context is
+        available, the probe lists the server the way tools/list does
+        (_prepare_mcp_server_headers + get_tools_page with the caller's
+        credentials), so the first gateway initialize already carries the
+        upstream instructions. A caller the upstream rejects still completes
+        initialize without instructions: the failure is absorbed.
         """
         if server.spec_path:
             return
@@ -2872,17 +2879,55 @@ class MCPServerManager:
             return
         if self._upstream_initialize_instructions_by_server_id.get(server.server_id):
             return
-        if server.requires_per_user_auth:
-            return
-        if self._references_per_user_env_var(server):
-            return
-        if (
-            server.auth_type
-            and server.auth_type != MCPAuth.none
-            and server.auth_type != MCPAuth.aws_sigv4
-            and not server.authentication_token
-        ):
-            return
+
+        needs_caller_credentials: Final = (
+            server.requires_per_user_auth
+            or self._references_per_user_env_var(server)
+            or bool(
+                server.auth_type
+                and server.auth_type != MCPAuth.none
+                and server.auth_type != MCPAuth.aws_sigv4
+                and not server.authentication_token
+            )
+        )
+        caller_context: (
+            tuple[
+                UserAPIKeyAuth | None,
+                str | None,
+                list[str] | None,
+                dict[str, dict[str, str]] | None,
+                dict[str, str] | None,
+                dict[str, str] | None,
+                str | None,
+            ]
+            | None
+        ) = None
+        user_api_key_auth: UserAPIKeyAuth | None = None
+        mcp_auth_header: str | None = None
+        _mcp_servers: list[str] | None = None
+        mcp_server_auth_headers: dict[str, dict[str, str]] | None = None
+        oauth2_headers: dict[str, str] | None = None
+        raw_headers: dict[str, str] | None = None
+        client_ip: str | None = None
+        if needs_caller_credentials:
+            caller_context = self._caller_auth_context_for_probe()
+            if caller_context is None:
+                return
+            (
+                user_api_key_auth,
+                mcp_auth_header,
+                _mcp_servers,
+                mcp_server_auth_headers,
+                oauth2_headers,
+                raw_headers,
+                client_ip,
+            ) = caller_context
+            if not any(
+                value is not None
+                for value in (user_api_key_auth, mcp_auth_header, mcp_server_auth_headers, oauth2_headers, raw_headers)
+            ):
+                # No caller credentials in scope — nothing to authenticate with.
+                return
 
         last_probed_at: Final = self._upstream_initialize_instructions_probed_at.get(server.server_id)
         if last_probed_at is not None and (time.monotonic() - last_probed_at) < MCP_HEALTH_CHECK_TIMEOUT:
@@ -2893,30 +2938,92 @@ class MCPServerManager:
         self._upstream_initialize_instructions_probed_at[server.server_id] = time.monotonic()
 
         try:
-            resolved_static_headers: Final = await self._resolve_static_headers_with_env_vars(
-                server=server,
-                user_api_key_auth=None,
-                raise_on_missing=False,
-            )
-            extra_headers: dict[str, str] | None = dict(resolved_static_headers) if resolved_static_headers else None
-            client: Final = await self.create_mcp_client(
-                server=server,
-                mcp_auth_header=None,
-                extra_headers=extra_headers,
-                stdio_env=None,
-            )
+            if caller_context is not None:
+                # Same per-server wiring as the tools/list fan-out: resolve auth
+                # and extra headers (per-user env vars, forwarded Authorization,
+                # BYOK) from the caller's context, then list this one server —
+                # it fills the instructions cache via
+                # _remember_upstream_initialize_instructions. A warm tool-list
+                # cache carries no upstream instructions, so the probe must
+                # bypass it to guarantee a real upstream session.
+                from litellm.proxy.mcp_server.operations import _prepare_mcp_server_headers
 
-            async def _noop(_session: object) -> str:
-                return "ok"
+                server_auth_header, extra_headers = _prepare_mcp_server_headers(
+                    server=server,
+                    mcp_server_auth_headers=mcp_server_auth_headers,
+                    mcp_auth_header=mcp_auth_header,
+                    oauth2_headers=oauth2_headers,
+                    raw_headers=raw_headers,
+                    user_api_key_auth=user_api_key_auth,
+                    scope_servers=(server,),
+                )
+                await self.get_tools_page(
+                    server,
+                    mcp_auth_header=server_auth_header,
+                    extra_headers=extra_headers,
+                    raw_headers=raw_headers,
+                    user_api_key_auth=user_api_key_auth,
+                    oauth2_headers=oauth2_headers,
+                    client_ip=client_ip,
+                    use_tool_list_cache=False,
+                )
+            else:
+                resolved_static_headers: Final = await self._resolve_static_headers_with_env_vars(
+                    server=server,
+                    user_api_key_auth=None,
+                    raise_on_missing=False,
+                )
+                extra_headers: dict[str, str] | None = (
+                    dict(resolved_static_headers) if resolved_static_headers else None
+                )
+                client: Final = await self.create_mcp_client(
+                    server=server,
+                    mcp_auth_header=None,
+                    extra_headers=extra_headers,
+                    stdio_env=None,
+                )
 
-            await asyncio.wait_for(client.run_with_session(_noop), timeout=MCP_HEALTH_CHECK_TIMEOUT)
-            self._remember_upstream_initialize_instructions(server, client)
+                async def _noop(_session: object) -> str:
+                    return "ok"
+
+                await asyncio.wait_for(client.run_with_session(_noop), timeout=MCP_HEALTH_CHECK_TIMEOUT)
+                self._remember_upstream_initialize_instructions(server, client)
         except Exception as e:
             verbose_logger.debug(
                 "Upstream initialize instructions prefetch failed for %s: %s",
                 server.name,
                 e,
             )
+
+    def _caller_auth_context_for_probe(
+        self,
+    ) -> (
+        tuple[
+            UserAPIKeyAuth | None,
+            str | None,
+            list[str] | None,
+            dict[str, dict[str, str]] | None,
+            dict[str, str] | None,
+            dict[str, str] | None,
+            str | None,
+        ]
+        | None
+    ):
+        """
+        The current request's auth context for a caller-credentialed probe, or None
+        when unavailable.
+
+        The gateway initialize handler stores the caller's auth context
+        (`_set_or_update_auth_context`) before this probe runs, so the probe
+        reads the same context tools/list does. Deferred import: server.py
+        imports this module at module level.
+        """
+        try:
+            from litellm.proxy.mcp_server.server import get_auth_context
+
+            return get_auth_context()
+        except Exception:
+            return None
 
     _ensure_upstream_initialize_instructions_cached = ensure_upstream_initialize_instructions_cached
 
