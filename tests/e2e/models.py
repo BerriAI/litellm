@@ -6,6 +6,7 @@ response validates without mirroring every proxy field. No untyped dicts.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Final, Literal
@@ -45,8 +46,6 @@ class KeyLoggingCallbackVars(BaseModel):
     langfuse_public_key: str | None = Field(default=None, repr=False)
     langfuse_secret_key: str | None = Field(default=None, repr=False)
     langfuse_host: str | None = Field(default=None, repr=False)
-    wandb_api_key: str | None = Field(default=None, repr=False)
-    weave_project_id: str | None = None
 
 
 class KeyLoggingCallback(BaseModel):
@@ -61,6 +60,9 @@ class KeyMetadata(BaseModel):
     batch_enqueued_token_limit: int | None = None
     tag: str | None = None
     guardrails: list[str] | None = None
+    webhook_token: str | None = None
+    apiKey: str | None = None
+    OpenAIAPIKey: str | None = None
 
 
 class ObjectPermission(BaseModel):
@@ -653,6 +655,35 @@ class ResponsesStreamBody(BaseModel):
     stream: bool = True
     max_output_tokens: int | None = None
     cache: dict[str, bool] | None = {"no-cache": True}
+
+
+class ResponsesFunctionTool(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    type: Literal["function"] = "function"
+    name: str
+    description: str | None = None
+    parameters: ToolInputSchema
+
+
+class ResponsesToolBody(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    model: str
+    input: str
+    tools: list[ResponsesFunctionTool]
+    tool_choice: Literal["required"] | None = None
+    guardrails: list[str]
+    max_output_tokens: int = 128
+
+
+class ResponsesOutputItem(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    type: str
+    name: str | None = None
+
+
+class ResponsesToolOutput(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    output: list[ResponsesOutputItem]
 
 
 class CountTokensBody(BaseModel):
@@ -1255,6 +1286,7 @@ class CostMapEntry(BaseModel):
     input_cost_per_token: float | None = None
     output_cost_per_token: float | None = None
     cache_read_input_token_cost: float | None = None
+    output_cost_per_reasoning_token: float | None = None
     supports_function_calling: bool | None = None
     supports_reasoning: bool | None = None
     supports_response_schema: bool | None = None
@@ -1264,25 +1296,89 @@ class CostMap(RootModel[dict[str, CostMapEntry]]):
     pass
 
 
-class ConfigPatchResponse(BaseModel):
-    status: str
-    values: dict[str, float | dict[str, float]]
+class LoadedCostMap(RootModel[dict[str, JsonValue]], frozen=True):
+    """A cost map read structurally, so one malformed row elsewhere in a live map cannot make the relevant rows
+    unreadable."""
 
 
-class CostDiscountConfig(RootModel[dict[str, float]]):
-    pass
+class CostMapSource(BaseModel):
+    """GET /model/cost_map/source: where this replica loaded its cost map from."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+    source: str
+    source_revision: str | None = None
 
 
-class CostMarginConfig(RootModel[dict[str, float | dict[str, float]]]):
-    pass
+class TokenCharge(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    input_cost: float
+    output_cost: float
+
+    @property
+    def total(self) -> float:
+        return self.input_cost + self.output_cost
 
 
-class CostDiscountConfigResponse(BaseModel):
-    values: dict[str, float]
+def has_cache_tokens(usage: Usage) -> bool:
+    details: Final = usage.prompt_tokens_details
+    return any(
+        (
+            usage.cache_read_input_tokens,
+            usage.cache_creation_input_tokens,
+            details.cached_tokens if details else None,
+            details.cache_write_tokens if details else None,
+        )
+    )
 
 
-class CostMarginConfigResponse(BaseModel):
-    values: dict[str, float | dict[str, float]]
+def uncached_token_charge(usage: Usage, *, input_rate: float, output_rate: float, reasoning_rate: float) -> TokenCharge:
+    """The charge for a call's returned usage at the given rates, computed here rather than by litellm's
+    cost calculator. Only prices plain prompt, output and reasoning tokens, so usage carrying cache tokens
+    fails instead of being mispriced at the input rate."""
+    prompt: Final = usage.prompt_tokens or 0
+    completion: Final = usage.completion_tokens or 0
+    reasoning: Final = (usage.completion_tokens_details.reasoning_tokens or 0) if usage.completion_tokens_details else 0
+    assert prompt > 0 and completion > 0, f"response usage has no billable prompt and completion tokens: {usage}"
+    assert not has_cache_tokens(usage), (
+        f"the prompt is meant to be uncached, but the response reports cache tokens: {usage}"
+    )
+    assert reasoning <= completion, f"reasoning tokens are expected inside completion_tokens: {usage}"
+    return TokenCharge(
+        input_cost=prompt * input_rate,
+        output_cost=(completion - reasoning) * output_rate + reasoning * reasoning_rate,
+    )
+
+
+def default_token_charge(usage: Usage, rates: CostMapEntry) -> TokenCharge:
+    """`uncached_token_charge` at a cost map row's own rates. A zero rate is a real price, and only a row without
+    a reasoning price bills reasoning at its output price."""
+    input_rate: Final = rates.input_cost_per_token
+    output_rate: Final = rates.output_cost_per_token
+    assert input_rate is not None and output_rate is not None, f"the cost map row has no token rates: {rates}"
+    reasoning_rate: Final = rates.output_cost_per_reasoning_token
+    return uncached_token_charge(
+        usage,
+        input_rate=input_rate,
+        output_rate=output_rate,
+        reasoning_rate=output_rate if reasoning_rate is None else reasoning_rate,
+    )
+
+
+SNAPSHOT_DATE_SUFFIX: Final = re.compile(r"-\d{4}-\d{2}-\d{2}")
+
+
+def served_snapshot_key(model_map_key: str | None, deployment_model: str) -> str | None:
+    """The cost map key a bill names for a deployment whose provider answers with a dated snapshot of the model
+    (Azure OpenAI): the deployment's own model or a dated snapshot of it, with the provider prefix the bill may
+    leave off restored. None for any other row, which would mean the bill picked another model's price."""
+    if not model_map_key:
+        return None
+    provider: Final = deployment_model.partition("/")[0]
+    key: Final = model_map_key if model_map_key.startswith(f"{provider}/") else f"{provider}/{model_map_key}"
+    if not key.startswith(deployment_model):
+        return None
+    suffix: Final = key.removeprefix(deployment_model)
+    return key if not suffix or SNAPSHOT_DATE_SUFFIX.fullmatch(suffix) else None
 
 
 class BedrockGuardrailParams(BaseModel):
@@ -1363,6 +1459,7 @@ class LiteLLMParamsBody(BaseModel):
     realtime_protocol: str | None = None
     allowed_openai_params: list[str] | None = None
     drop_params: bool | None = None
+    thought_signature_in_tool_call_id: bool | None = None
     aws_access_key_id: str | None = Field(default=None, repr=False)
     aws_secret_access_key: str | None = Field(default=None, repr=False)
     aws_region_name: str | None = None
@@ -1416,7 +1513,7 @@ class LiteLLMParamsBody(BaseModel):
     order: int | None = None
 
 
-ModelMode = Literal["chat", "batch", "realtime", "image_generation"]
+ModelMode = Literal["chat", "embedding", "batch", "realtime", "image_generation"]
 
 
 class TokenCountModelBody(BaseModel, frozen=True):
@@ -1425,6 +1522,7 @@ class TokenCountModelBody(BaseModel, frozen=True):
 
 
 class ModelInfoBody(BaseModel):
+    enforce_supported_endpoints: bool | None = None
     # id is left unset so the proxy assigns a unique model_id per deployment.
     # Pinning it to the model_name made re-registrations of a fixed-name model
     # (e.g. the batch suite's openai-batch) collide on the model_id unique
@@ -1643,6 +1741,10 @@ class TeamDeleteBody(BaseModel):
     team_ids: list[str]
 
 
+class TeamBlockBody(BaseModel):
+    team_id: str
+
+
 class ProjectCreateBody(BaseModel):
     team_id: str
     project_alias: str
@@ -1675,6 +1777,7 @@ class UserNewBody(BaseModel):
     user_id: str | None = None
     auto_create_key: bool | None = None
     max_budget: float | None = None
+    metadata: dict[str, str] | None = None
 
 
 class UserNewResponse(BaseModel):

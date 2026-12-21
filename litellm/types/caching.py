@@ -1,8 +1,9 @@
 from collections.abc import Sequence
 from enum import Enum
-from typing import Any, Final, Literal, Optional, Union
+from typing import Final, Literal, Optional, Union
 
-from typing_extensions import ReadOnly, TypedDict
+from pydantic import BaseModel, ConfigDict, Field
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -13,7 +14,6 @@ class LiteLLMCacheType(str, Enum):
     REDIS_SEMANTIC = "redis-semantic"
     VALKEY_SEMANTIC = "valkey-semantic"
     S3 = "s3"
-    DISK = "disk"
     QDRANT_SEMANTIC = "qdrant-semantic"
     AZURE_BLOB = "azure-blob"
     GCS = "gcs"
@@ -22,6 +22,14 @@ class LiteLLMCacheType(str, Enum):
 class SemanticCacheScope(str, Enum):
     KEY = "key"
     END_USER = "end_user"
+
+
+class ExactCacheScope(str, Enum):
+    KEY = "key"
+    TEAM = "team"
+
+
+EXACT_CACHE_SCOPE_PARAM: Final = "exact_cache_scope"
 
 
 CachingSupportedCallTypes = Literal[
@@ -59,6 +67,12 @@ DEFAULT_CACHING_SUPPORTED_CALL_TYPES: tuple[CachingSupportedCallTypes, ...] = (
 )
 
 
+class CallerMessageCount(BaseModel):
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    count: int = Field(ge=0)
+
+
 class RedisPipelineIncrementOperation(TypedDict):
     """
     TypeDict for 1 Redis Pipeline Increment Operation
@@ -85,7 +99,9 @@ class RedisPipelineRpushOperation(TypedDict):
     """
 
     key: str
-    values: Sequence[Any]
+    values: ReadOnly[Sequence[str]]
+    max_len: NotRequired[ReadOnly[int | None]]
+    ttl: NotRequired[ReadOnly[int | None]]
 
 
 class RedisPipelineLpopOperation(TypedDict):
@@ -153,3 +169,4 @@ class CachedEmbedding(TypedDict):
     prompt_tokens: ReadOnly[int | None]
     prompt_tokens_details: ReadOnly[dict | None]
     format_version: ReadOnly[int]
+    litellm_model_prefix: ReadOnly[str | None]

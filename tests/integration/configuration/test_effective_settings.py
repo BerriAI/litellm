@@ -20,8 +20,9 @@ from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from tests.integration._support.client import Gateway, eventually, object_value, string_value
 from tests.integration._support.database import read_rows, scratch_database
-from tests.integration._support.process import owned_proxy
+from tests.integration._support.process import owned_proxy, owned_proxy_process
 from tests.integration._support.wire import Reply, Request, Wire, wire_server
+from tests.integration.management.test_sso_sign_in import CLIENT_ID, CLIENT_SECRET, _idp_reply, _sign_in
 
 pytestmark: Final = pytest.mark.shares_worker_state
 
@@ -1122,7 +1123,7 @@ def test_credential_value_update_and_model_reload_reach_provider(gateway: Gatewa
 
 
 _ENVIRONMENT_VARIABLES_REVISION_MIGRATION: Final = (
-    "litellm-proxy-extras/litellm_proxy_extras/migrations/"
+    "litellm/proxy-extras/litellm_proxy_extras/migrations/"
     "20261015120000_add_environment_variables_revision_trigger/migration.sql"
 )
 
@@ -1133,6 +1134,209 @@ def _prisma(*arguments: str) -> None:
 
 def _push_schema() -> None:
     _prisma("db", "push", "--schema", "litellm/proxy/schema.prisma", "--skip-generate")
+
+
+def test_moyai_page_defaults_on_and_persists_admin_opt_out(gateway: Gateway, tmp_path: Path) -> None:
+    with (
+        scratch_database("moyai_ui") as database_url,
+        owned_proxy(gateway, tmp_path, {"DATABASE_URL": database_url}) as proxy,
+    ):
+        initial: Final = proxy.get("/get/ui_settings")
+        assert object_value(initial["values"])["enable_moyai_ui"] is True
+        assert object_value(initial["source"])["enable_moyai_ui"] == "default"
+
+        update: Final = proxy.request("PATCH", "/update/ui_settings", {"enable_moyai_ui": False})
+        assert update.status_code == 200, update.text
+
+        saved: Final = proxy.get("/get/ui_settings")
+        assert object_value(saved["values"])["enable_moyai_ui"] is False
+        assert object_value(saved["source"])["enable_moyai_ui"] == "db"
+
+
+def test_ui_settings_without_a_database_come_from_config_and_defaults(gateway: Gateway, tmp_path: Path) -> None:
+    config: Final = tmp_path / "config.yaml"
+    config.write_text("general_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n  disable_blog_posts: true\n")
+    with owned_proxy_process(
+        gateway,
+        tmp_path,
+        {"STORE_MODEL_IN_DB": "False"},
+        config=config,
+        remove_environment=("DATABASE_URL", "DATABASE_URL_READ_REPLICA"),
+        database_setup=(),
+    ) as proxy:
+        settings: Final = proxy.gateway.get("/get/ui_settings")
+    values: Final = object_value(settings["values"])
+    source: Final = object_value(settings["source"])
+    assert (values["disable_blog_posts"], source["disable_blog_posts"]) == (True, "config")
+    assert (values["enable_moyai_ui"], source["enable_moyai_ui"]) == (True, "default")
+
+
+def _default_settings_config(tmp_path: Path, *, litellm_settings: dict[str, JsonValue] | None = None) -> Path:
+    config: Final = tmp_path / "default-settings.yaml"
+    config.write_text(
+        json.dumps(
+            {
+                "model_list": [],
+                "litellm_settings": litellm_settings or {},
+                "general_settings": {
+                    "master_key": "os.environ/LITELLM_MASTER_KEY",
+                    "coordination_redis": {"host": "os.environ/REDIS_HOST", "port": "os.environ/REDIS_PORT"},
+                },
+                "router_settings": {"redis_host": "os.environ/REDIS_HOST", "redis_port": "os.environ/REDIS_PORT"},
+            }
+        )
+    )
+    return config
+
+
+def test_default_team_settings_preserve_member_caps_on_save_and_restart(gateway: Gateway, tmp_path: Path) -> None:
+    config: Final = _default_settings_config(tmp_path)
+    caps: Final = {"omitted": 100.0, "null": 200.0, "zero": 300.0}
+    expected: Final = {"omitted": 100.0, "null": 200.0, "zero": 0.0}
+    teams: Final[list[JsonValue]] = [
+        {"team_id": "omitted", "user_role": "user"},
+        {"team_id": "null", "user_role": "admin", "max_budget_in_team": None},
+        {"team_id": "zero", "user_role": "user", "max_budget_in_team": 0.0},
+    ]
+
+    def member_caps(proxy: Gateway) -> dict[str, JsonValue]:
+        def member_cap(team_id: str) -> JsonValue:
+            info: Final = object_value(proxy.get("/team/info", params={"team_id": team_id})["team_info"])
+            budget: Final = info.get("team_member_budget_table")
+            return None if budget is None else object_value(budget)["max_budget"]
+
+        return {team_id: member_cap(team_id) for team_id in caps}
+
+    with scratch_database("default_team_settings") as database_url:
+        environment: Final = {"DATABASE_URL": database_url}
+        with owned_proxy(gateway, tmp_path / "before-restart", environment, config=config, workers=2) as proxy:
+            for team_id, cap in caps.items():
+                proxy.post("/team/new", {"team_id": team_id, "team_alias": team_id, "team_member_budget": cap})
+            assert member_caps(proxy) == caps
+
+            saved: Final = proxy.request(
+                "PATCH", "/update/internal_user_settings", {"user_role": "internal_user_viewer", "teams": teams}
+            )
+            assert saved.status_code == 200, saved.text
+            after_save: Final = member_caps(proxy)
+            proxy.post("/team/update", {"team_id": "omitted", "team_member_budget": caps["omitted"]})
+            proxy.post("/team/update", {"team_id": "null", "team_member_budget": caps["null"]})
+            assert member_caps(proxy) == expected
+
+        with owned_proxy(gateway, tmp_path / "after-restart", environment, config=config, workers=2) as restarted:
+            defaults: Final = object_value(restarted.get("/get/internal_user_settings")["values"])
+            assert defaults["teams"] == [
+                {"team_id": "omitted", "user_role": "user", "max_budget_in_team": None},
+                {"team_id": "null", "user_role": "admin", "max_budget_in_team": None},
+                {"team_id": "zero", "user_role": "user", "max_budget_in_team": 0.0},
+            ]
+            after_restart: Final = member_caps(restarted)
+
+    assert {"after save": after_save, "after restart": after_restart} == {
+        "after save": expected,
+        "after restart": expected,
+    }
+
+
+def test_default_user_settings_save_rate_limits_for_new_users(gateway: Gateway, tmp_path: Path) -> None:
+    config: Final = _default_settings_config(tmp_path)
+    limits: Final = {"max_parallel_requests": 5, "tpm_limit": 2400, "rpm_limit": 60}
+    defaults: Final = {"user_role": "internal_user", "max_budget": 25, **limits}
+    out_of_range: Final = (
+        ("max_parallel_requests", -1),
+        ("tpm_limit", -1),
+        ("tpm_limit", 2**53),
+        ("rpm_limit", 2**53),
+    )
+    with scratch_database("default_user_rate_limits") as database_url, wire_server(_idp_reply) as idp:
+        environment: Final = {
+            "DATABASE_URL": database_url,
+            "GENERIC_CLIENT_ID": CLIENT_ID,
+            "GENERIC_CLIENT_SECRET": CLIENT_SECRET,
+            "GENERIC_AUTHORIZATION_ENDPOINT": f"{idp.url}/authorize",
+            "GENERIC_TOKEN_ENDPOINT": f"{idp.url}/token",
+            "GENERIC_USERINFO_ENDPOINT": f"{idp.url}/userinfo",
+            "OAUTHLIB_INSECURE_TRANSPORT": "1",
+        }
+        with owned_proxy(
+            gateway, tmp_path / "save", environment, config=config, workers=2, remove_environment=("PROXY_BASE_URL",)
+        ) as proxy:
+            saved: Final = proxy.request("PATCH", "/update/internal_user_settings", defaults)
+            assert saved.status_code == 200, saved.text
+            assert object_value(saved.json()["settings"]) == defaults
+            refused: Final = {
+                f"{field}={value}": proxy.request(
+                    "PATCH", "/update/internal_user_settings", {"user_role": "internal_user", field: value}
+                ).status_code
+                for field, value in out_of_range
+            }
+            assert refused == dict.fromkeys(refused, 422)
+
+        with owned_proxy(
+            gateway, tmp_path / "reload", environment, config=config, workers=2, remove_environment=("PROXY_BASE_URL",)
+        ) as restarted:
+            values: Final = object_value(restarted.get("/get/internal_user_settings")["values"])
+            user: Final = restarted.post("/user/new", {"user_role": "internal_user", "auto_create_key": False})
+
+            subject: Final = f"sso-default-cap-{uuid.uuid4().hex}"
+            signed_in: Final = _sign_in(restarted, subject)
+            assert signed_in.status_code == 303, signed_in.text
+            info: Final = object_value(restarted.get(f"/user/info?user_id={subject}")["user_info"])
+            assert (info["max_budget"], info["user_role"]) == (25, "internal_user")
+
+    assert {
+        "settings": {field: values.get(field) for field in limits},
+        "/user/new": {field: user.get(field) for field in limits},
+        "sso": {field: info.get(field) for field in limits},
+    } == dict.fromkeys(("settings", "/user/new", "sso"), limits)
+
+
+def test_config_owned_default_user_rate_limits_show_in_settings_and_refuse_saves(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    yaml_defaults: Final = {
+        "user_role": "internal_user",
+        "max_budget": 10,
+        "max_parallel_requests": 4,
+        "tpm_limit": 1200,
+        "rpm_limit": 30,
+    }
+    config: Final = _default_settings_config(tmp_path, litellm_settings={"default_internal_user_params": yaml_defaults})
+    with scratch_database("config_owned_user_rate_limits") as database_url:
+        with owned_proxy(gateway, tmp_path, {"DATABASE_URL": database_url}, config=config, workers=2) as proxy:
+            values: Final = object_value(proxy.get("/get/internal_user_settings")["values"])
+            edited: Final = {**yaml_defaults, "tpm_limit": 5000}
+            refused: Final = proxy.request("PATCH", "/update/internal_user_settings", edited)
+
+    assert {field: values.get(field) for field in yaml_defaults} == yaml_defaults
+    assert refused.status_code == 400, refused.text
+    assert object_value(refused.json()["detail"])["keys"] == ["default_internal_user_params"], refused.text
+
+
+def test_internal_user_settings_read_invalid_legacy_rate_limits(gateway: Gateway, tmp_path: Path) -> None:
+    config: Final = _default_settings_config(
+        tmp_path,
+        litellm_settings={
+            "default_internal_user_params": {
+                "user_role": "internal_user",
+                "max_budget": 25,
+                "max_parallel_requests": -1,
+                "tpm_limit": -1,
+                "rpm_limit": "many",
+            }
+        },
+    )
+    expected: Final = {
+        "user_role": "internal_user",
+        "max_budget": 25,
+        "max_parallel_requests": None,
+        "tpm_limit": None,
+        "rpm_limit": None,
+    }
+    with scratch_database("legacy_user_rate_limits") as database_url:
+        with owned_proxy(gateway, tmp_path, {"DATABASE_URL": database_url}, config=config, workers=2) as proxy:
+            values: Final = object_value(proxy.get("/get/internal_user_settings")["values"])
+            assert {field: values.get(field) for field in expected} == expected
 
 
 def _push_schema_with_environment_variables_revision_trigger() -> None:
@@ -1528,7 +1732,10 @@ def _sign_in_client_id(proxy: Gateway) -> str | None:
     if not response.is_redirect:
         assert response.status_code == 200, response.text
         return None
-    return parse_qs(urlsplit(response.headers["location"]).query)["client_id"][0]
+    location: Final = urlsplit(response.headers["location"])
+    if location.path.endswith("/ui/login"):
+        return None
+    return parse_qs(location.query)["client_id"][0]
 
 
 def test_an_sso_client_removed_from_db_environment_variables_stops_sign_in_on_every_proxy(
@@ -1701,3 +1908,57 @@ def test_db_environment_variables_saved_from_a_session_outside_the_tables_schema
 
         assert isinstance(first, int) and isinstance(second, int)
         assert 0 < first < second
+
+
+def test_a_stored_general_setting_no_settings_api_manages_stays_off_and_the_rest_of_the_row_applies(
+    gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alias: Final = "stale-database-setting-" + uuid.uuid4().hex
+    with scratch_database() as database_url, wire_server(lambda _request: _completion_reply("pong")) as provider:
+        monkeypatch.setenv("DATABASE_URL", database_url)
+        _push_schema()
+        with psycopg.connect(database_url, autocommit=True) as writer:
+            writer.execute(
+                'INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES (%s, %s)',
+                ("general_settings", Jsonb({"enforce_user_param": True, "store_prompts_in_spend_logs": True})),
+            )
+        config: Final = tmp_path / "stale-database-setting.yaml"
+        config.write_text(
+            json.dumps(
+                {
+                    "model_list": [
+                        {
+                            "model_name": alias,
+                            "litellm_params": {
+                                "model": "openai/gpt-4o-mini",
+                                "api_base": provider.url + "/v1",
+                                "api_key": "integration-provider-key",
+                            },
+                        }
+                    ],
+                    "general_settings": {"master_key": gateway.key, "store_model_in_db": True},
+                }
+            )
+        )
+        with owned_proxy_process(
+            gateway,
+            tmp_path / "stale-database-setting",
+            {"DATABASE_URL": database_url, "DISABLE_SCHEMA_UPDATE": "true"},
+            config=config,
+            database_setup=(),
+        ) as owned:
+            answer: Final = owned.gateway.request(
+                "POST", "/v1/chat/completions", {"model": alias, "messages": [{"role": "user", "content": "ping"}]}
+            )
+            listed: Final = owned.gateway.request("GET", "/config/list", params={"config_type": "general_settings"})
+            log: Final = owned.log.read_text()
+
+    assert answer.status_code == 200, answer.text
+    assert listed.status_code == 200, listed.text
+    stored_prompts: Final = next(
+        entry
+        for entry in TypeAdapter(list[dict[str, JsonValue]]).validate_json(listed.content)
+        if entry["field_name"] == "store_prompts_in_spend_logs"
+    )
+    assert (stored_prompts["field_value"], stored_prompts["source"]) == (True, "db")
+    assert "general_settings.enforce_user_param is stored in the database, but the proxy does not apply" in log

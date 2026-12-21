@@ -2,15 +2,22 @@
 Unit tests for prometheus metric labels configuration
 """
 
-from typing import Final, Literal
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+from typing import TYPE_CHECKING, Final, Literal
 
 import pytest
+from pydantic import JsonValue
 
 import litellm
+from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.types.integrations.prometheus import (
     PrometheusMetricLabels,
     UserAPIKeyLabelNames,
 )
+
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.litellm_logging import Logging
 
 
 def _clear_prometheus_registry() -> None:
@@ -236,6 +243,53 @@ def test_extract_api_provider_from_request_data_failure_path():
     assert extract({}) is None
     # Unmappable model name -> None, not a guess
     assert extract({"model": "some-unknown-model-xyz"}) is None
+
+
+_PASS_THROUGH_CALL_TYPE: Final = "pass_through_endpoint"
+
+
+@pytest.mark.parametrize(
+    "request_data, expected_provider",
+    [
+        ({"model": "gpt-4o-mini", "call_type": "acompletion", "custom_llm_provider": "anthropic"}, "openai"),
+        ({"model": "gpt-4o-mini", "litellm_params": {"custom_llm_provider": "humanloop"}}, "humanloop"),
+        ({"model": "gemini-3.8-flash", "call_type": _PASS_THROUGH_CALL_TYPE}, "vertex_ai"),
+        (
+            {"model": "gemini-3.8-flash", "call_type": _PASS_THROUGH_CALL_TYPE, "custom_llm_provider": "gemini"},
+            "gemini",
+        ),
+        (
+            {
+                "call_type": _PASS_THROUGH_CALL_TYPE,
+                "custom_llm_provider": "gemini",
+                "standard_logging_object": {"custom_llm_provider": "vertex_ai"},
+            },
+            "vertex_ai",
+        ),
+    ],
+)
+def test_extract_api_provider_reads_the_request_declared_provider_only_on_pass_through_failures(
+    request_data: dict[str, object], expected_provider: str
+):
+    from litellm.integrations.prometheus import PrometheusLogger
+
+    assert PrometheusLogger._extract_api_provider_from_request_data(request_data) == expected_provider
+
+
+@pytest.mark.parametrize(
+    "declared_provider",
+    ["azure", "bedrock", "openrouter", "client-supplied-value", "", {"nested": "object"}, 42],
+)
+def test_extract_api_provider_ignores_pass_through_declared_values_outside_gemini_and_vertex(
+    declared_provider: object,
+):
+    from litellm.integrations.prometheus import PrometheusLogger
+
+    extract = PrometheusLogger._extract_api_provider_from_request_data
+    declared = {"call_type": _PASS_THROUGH_CALL_TYPE, "custom_llm_provider": declared_provider}
+
+    assert extract({"model": "gpt-4o-mini", **declared}) == "openai"
+    assert extract({"model": "no-such-model", **declared}) is None
 
 
 def test_extract_api_provider_swallows_unknown_model_but_logs_unexpected_errors():
@@ -571,12 +625,12 @@ def test_prometheus_label_value_sanitization():
 
     # U+2028 must be stripped
     assert (
-        "\u2028" not in labels["requested_model"]
+        "\u2028" not in (labels["requested_model"] or "")
     ), f"U+2028 should be removed from label value, got: {repr(labels['requested_model'])}"
     assert labels["requested_model"] == "claude-haiku-4-5-20251001"
 
     # Newlines must be replaced with spaces, quotes must be escaped
-    assert "\n" not in labels["api_key_alias"]
+    assert "\n" not in (labels["api_key_alias"] or "")
     assert labels["api_key_alias"] == 'My Key \\"test\\" with newline'
 
     print("✅ Prometheus label values are properly sanitized")
@@ -756,6 +810,960 @@ async def test_failure_hook_emits_api_provider_value_on_failed_requests_metric()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("metadata_id", "request_id", "logged_id", "expected"),
+    (
+        (None, None, "logged-deployment", "logged-deployment"),
+        ("", None, "logged-deployment", "logged-deployment"),
+        ("metadata-deployment", "request-deployment", "logged-deployment", "metadata-deployment"),
+        (None, "request-deployment", "logged-deployment", "request-deployment"),
+        (None, None, None, "None"),
+    ),
+)
+async def test_failure_counters_keep_logged_deployment_attribution(
+    metadata_id: str | None, request_id: str | None, logged_id: str | None, expected: str
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    request_data: Final[dict[str, JsonValue]] = {
+        "model": "metric-test-alias",
+        "metadata": {"model_info": {"id": metadata_id}},
+        "model_info": {"id": request_id},
+        "standard_logging_object": {"model_id": logged_id, "custom_llm_provider": "openai"},
+    }
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data=request_data,
+            original_exception=HTTPException(status_code=400, detail="guardrail rejected"),
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+        )
+        for metric_name in ("litellm_proxy_failed_requests_metric_total", "litellm_proxy_total_requests_metric_total"):
+            samples: Final = _collected_samples(metric_name)
+            assert [(sample.labels["model_id"], sample.value) for sample in samples] == [
+                (expected, 1.0)
+            ]
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "usage", "response_cost", "expected_spend", "expected_tokens"),
+    (
+        pytest.param(
+            "aimage_generation", litellm.Usage(prompt_tokens=8, total_tokens=8), 0.25, 0.25, 8.0, id="billed_image"
+        ),
+        pytest.param("aimage_edit", litellm.Usage(prompt_tokens=8, total_tokens=8), 0.25, 0.25, 8.0, id="billed_edit"),
+        pytest.param("aimage_generation", None, 0.25, None, None, id="unbilled_image"),
+        pytest.param(
+            "aimage_generation", litellm.Usage(prompt_tokens=15, total_tokens=15), 0.0, None, None, id="estimated_prompt"
+        ),
+        pytest.param(
+            "acompletion", litellm.Usage(prompt_tokens=8, total_tokens=8), 0.25, 0.25, 8.0, id="cut_chat_stream"
+        ),
+    ),
+)
+async def test_failure_hook_counts_the_spend_of_a_billed_image_failure_once(
+    call_type: str,
+    usage: litellm.Usage | None,
+    response_cost: float,
+    expected_spend: float | None,
+    expected_tokens: float | None,
+) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data={
+                "model": "image-group",
+                "metadata": {},
+                "call_type": call_type,
+                "response_cost": response_cost,
+                "standard_logging_object": {"model": "gemini/image-model", "custom_llm_provider": "gemini"},
+                **({} if usage is None else {"combined_usage_object": usage}),
+            },
+            original_exception=Exception("refused"),
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+        )
+        spend: Final = _collected_samples("litellm_spend_metric_total")
+        tokens: Final = _collected_samples("litellm_total_tokens_metric_total")
+        assert [sample.value for sample in spend] == ([] if expected_spend is None else [expected_spend])
+        assert [sample.value for sample in tokens] == ([] if expected_tokens is None else [expected_tokens])
+        assert all(sample.labels["model"] == "image-model" for sample in (*spend, *tokens))
+    finally:
+        _clear_prometheus_registry()
+
+
+_BILLED_COUNTERS: Final = (
+    "litellm_spend_metric_total",
+    "litellm_total_tokens_metric_total",
+    "litellm_input_tokens_metric_total",
+    "litellm_output_tokens_metric_total",
+)
+
+
+def _billed_counter_values() -> dict[str, list[tuple[str, float]]]:
+    return {
+        metric_name: sorted((sample.labels["model_id"], sample.value) for sample in _collected_samples(metric_name))
+        for metric_name in _BILLED_COUNTERS
+    }
+
+
+def _completed_chat_failure(metadata: dict[str, JsonValue] | None = None, **logged: JsonValue) -> dict[str, object]:
+    return {
+        "model": "chat-group",
+        "metadata": metadata or {},
+        "call_type": "acompletion",
+        "standard_logging_object": {
+            "model": "openai/gpt-test",
+            "model_group": "chat-group",
+            "model_id": "dep-chat",
+            "custom_llm_provider": "openai",
+            "status": "failure",
+            "cost_finalized": True,
+            "response_cost": 0.4,
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            **logged,
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_data", "expected"),
+    (
+        pytest.param(
+            _completed_chat_failure(),
+            {
+                "litellm_spend_metric_total": [("dep-chat", 0.4)],
+                "litellm_total_tokens_metric_total": [("dep-chat", 15.0)],
+                "litellm_input_tokens_metric_total": [("dep-chat", 10.0)],
+                "litellm_output_tokens_metric_total": [("dep-chat", 5.0)],
+            },
+            id="completed_cost",
+        ),
+        pytest.param(
+            _completed_chat_failure(
+                {
+                    "standard_logging_guardrail_information": [
+                        proxy_recorded({"guardrail_name": "priced", "guardrail_cost": 0.3})
+                    ]
+                },
+                cost_finalized=False,
+                response_cost=0.0,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+            ),
+            {
+                "litellm_spend_metric_total": [("dep-chat", 0.3)],
+                "litellm_total_tokens_metric_total": [("dep-chat", 0.0)],
+                "litellm_input_tokens_metric_total": [("dep-chat", 0.0)],
+                "litellm_output_tokens_metric_total": [("dep-chat", 0.0)],
+            },
+            id="guardrail_cost_only",
+        ),
+        pytest.param(
+            {
+                **_completed_chat_failure(cost_finalized=False, response_cost=0.0),
+                "response_cost": 0.25,
+                "combined_usage_object": litellm.Usage(prompt_tokens=8, completion_tokens=3, total_tokens=11),
+            },
+            {
+                "litellm_spend_metric_total": [("dep-chat", 0.25)],
+                "litellm_total_tokens_metric_total": [("dep-chat", 11.0)],
+                "litellm_input_tokens_metric_total": [("dep-chat", 8.0)],
+                "litellm_output_tokens_metric_total": [("dep-chat", 3.0)],
+            },
+            id="recovered_stream_cost",
+        ),
+        pytest.param(
+            _completed_chat_failure(response_cost=0.0),
+            {metric_name: [] for metric_name in _BILLED_COUNTERS},
+            id="charged_nothing",
+        ),
+        pytest.param(
+            _completed_chat_failure(status="success"),
+            {metric_name: [] for metric_name in _BILLED_COUNTERS},
+            id="already_counted_as_a_success",
+        ),
+    ),
+)
+async def test_failure_hook_counts_the_spend_and_tokens_a_failure_was_charged_once(
+    request_data: dict[str, object], expected: dict[str, list[tuple[str, float]]]
+) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data=dict(request_data),
+            original_exception=Exception("post_call guardrail blocked the response"),
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+        )
+        assert _billed_counter_values() == expected
+        assert {sample.labels["model"] for sample in _collected_samples("litellm_spend_metric_total")} <= {"gpt-test"}
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("final_attempt_cost", "expected"),
+    (
+        pytest.param(
+            0.5,
+            {
+                "litellm_spend_metric_total": [("dep-a", 0.25), ("dep-chat", 0.5)],
+                "litellm_total_tokens_metric_total": [("dep-a", 24.0), ("dep-chat", 24.0)],
+                "litellm_input_tokens_metric_total": [("dep-a", 24.0), ("dep-chat", 24.0)],
+                "litellm_output_tokens_metric_total": [("dep-a", 0.0), ("dep-chat", 0.0)],
+            },
+            id="every_attempt_billed",
+        ),
+        pytest.param(
+            0.0,
+            {
+                "litellm_spend_metric_total": [("dep-a", 0.25)],
+                "litellm_total_tokens_metric_total": [("dep-a", 24.0)],
+                "litellm_input_tokens_metric_total": [("dep-a", 24.0)],
+                "litellm_output_tokens_metric_total": [("dep-a", 0.0)],
+            },
+            id="final_attempt_charged_nothing",
+        ),
+    ),
+)
+async def test_failure_hook_counts_each_billed_fallback_attempt_under_its_own_deployment(
+    final_attempt_cost: float, expected: dict[str, list[tuple[str, float]]]
+) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import BilledFailedAttempt
+
+    usage: Final = litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24)
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data={
+                **_completed_chat_failure(cost_finalized=False, response_cost=0.0),
+                "combined_usage_object": usage,
+                "response_cost": final_attempt_cost,
+                "billed_failed_attempts": (
+                    BilledFailedAttempt(attempted_retries=0, deployment_id="dep-a", usage=usage, response_cost=0.25),
+                ),
+            },
+            original_exception=litellm.Timeout("Request timed out.", model="gpt-test", llm_provider="openai"),
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+        )
+        assert _billed_counter_values() == expected
+    finally:
+        _clear_prometheus_registry()
+
+
+def _billed_anthropic_failure(
+    usage_tier: str | None, model_parameters: dict[str, JsonValue], **request: object
+) -> dict[str, object]:
+    reported_tier: Final[dict[str, JsonValue]] = {} if usage_tier is None else {"service_tier": usage_tier}
+    return {
+        "model": "claude-group",
+        "metadata": {},
+        "call_type": "acompletion",
+        "response_cost": 0.4,
+        "combined_usage_object": litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, **reported_tier),
+        "standard_logging_object": {
+            "model": "claude-test",
+            "model_group": "claude-group",
+            "model_id": "dep-claude",
+            "custom_llm_provider": "anthropic",
+            "status": "failure",
+            "cost_finalized": True,
+            "response_cost": 0.4,
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            "response": {},
+            "model_parameters": model_parameters,
+            "metadata": {
+                "usage_object": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, **reported_tier}
+            },
+        },
+        **request,
+    }
+
+
+def _spend_by_service_tier() -> list[tuple[str, str, float]]:
+    return sorted(
+        (sample.labels["model_id"], sample.labels["service_tier"], sample.value)
+        for sample in _collected_samples("litellm_spend_metric_total")
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_data", "expected"),
+    (
+        pytest.param(
+            _billed_anthropic_failure("priority", {"service_tier": "auto"}, service_tier="auto"),
+            [("dep-claude", "priority", 0.4)],
+            id="tier_the_provider_reported_on_usage",
+        ),
+        pytest.param(
+            {
+                **_billed_anthropic_failure("priority", {"service_tier": "auto"}, service_tier="auto"),
+                "combined_usage_object": None,
+            },
+            [("dep-claude", "priority", 0.4)],
+            id="tier_the_provider_reported_on_the_logged_usage_only",
+        ),
+        pytest.param(
+            _billed_anthropic_failure(None, {"service_tier": "standard_only"}, service_tier="standard_only"),
+            [("dep-claude", "standard_only", 0.4)],
+            id="no_reported_tier_falls_back_to_the_requested_tier",
+        ),
+        pytest.param(
+            _billed_anthropic_failure(None, {}, service_tier="auto"),
+            [("dep-claude", "auto", 0.4)],
+            id="no_reported_tier_and_no_logged_parameters_falls_back_to_the_request_body",
+        ),
+    ),
+)
+async def test_failure_spend_is_labelled_with_the_service_tier_a_success_would_get(
+    request_data: dict[str, object], expected: list[tuple[str, str, float]]
+) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data=dict(request_data),
+            original_exception=Exception("post_call guardrail blocked the response"),
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+        )
+        assert _spend_by_service_tier() == expected
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
+async def test_billed_earlier_attempt_spend_is_not_labelled_with_the_final_attempts_reported_tier() -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import BilledFailedAttempt
+
+    estimated_prompt: Final = litellm.Usage(prompt_tokens=10, completion_tokens=0, total_tokens=10)
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data=_billed_anthropic_failure(
+                "priority",
+                {"service_tier": "auto"},
+                service_tier="auto",
+                billed_failed_attempts=(
+                    BilledFailedAttempt(
+                        attempted_retries=0, deployment_id="dep-a", usage=estimated_prompt, response_cost=0.25
+                    ),
+                ),
+            ),
+            original_exception=litellm.Timeout("Request timed out.", model="claude-test", llm_provider="anthropic"),
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+        )
+        assert _spend_by_service_tier() == [("dep-a", "auto", 0.25), ("dep-claude", "priority", 0.4)]
+    finally:
+        _clear_prometheus_registry()
+
+
+def _openai_logging_obj(call_id: str, *, stream: bool, call_type: str) -> "Logging":
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        call_type=call_type,
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id=call_id,
+        function_id=call_id,
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user="",
+        optional_params={"service_tier": "auto"},
+        litellm_params=get_litellm_params(custom_llm_provider="openai"),
+        custom_llm_provider="openai",
+    )
+    return logging_obj
+
+
+def _lifted_failure(logging_obj: "Logging") -> dict[str, object]:
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    return {"model": "gpt-group", "metadata": {}, **_failure_fields_to_lift({"litellm_logging_obj": logging_obj})}
+
+
+async def _responses_stream_that_ended_in_response_failed() -> tuple[dict[str, object], Exception]:
+    import json
+
+    import httpx
+
+    from litellm.exceptions import MidStreamFallbackError
+    from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator, drain_logging_tasks
+    from litellm.utils import ProviderConfigManager
+
+    logging_obj: Final = _openai_logging_obj("responses-failed-after-billing", stream=True, call_type="aresponses")
+    failed_event: Final = {
+        "type": "response.failed",
+        "sequence_number": 1,
+        "response": {
+            "id": "resp_failed_after_billing",
+            "object": "response",
+            "created_at": 1790000000,
+            "status": "failed",
+            "model": "gpt-5.6",
+            "output": [],
+            "service_tier": "priority",
+            "error": {"code": "server_error", "message": "boom"},
+            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        },
+    }
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=f"data: {json.dumps(failed_event)}\n\n".encode()
+        ),
+        model="gpt-5.6",
+        responses_api_provider_config=ProviderConfigManager.get_provider_responses_api_config(
+            provider="openai", model="gpt-5.6"
+        ),
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+    with pytest.raises(MidStreamFallbackError) as failed:
+        await anext(aiter(iterator))
+    await drain_logging_tasks()
+    return _lifted_failure(logging_obj), failed.value
+
+
+async def _responses_stream_a_guardrail_blocked_after_it_completed() -> tuple[dict[str, object], Exception]:
+    import json
+    from unittest.mock import MagicMock
+
+    import httpx
+
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator, drain_logging_tasks
+    from litellm.exceptions import GuardrailRaisedException
+    from litellm.utils import ProviderConfigManager
+
+    logging_obj: Final = _openai_logging_obj("responses-blocked-after-billing", stream=True, call_type="aresponses")
+    completed_event: Final = {
+        "type": "response.completed",
+        "sequence_number": 1,
+        "response": {
+            "id": "resp_blocked_after_billing",
+            "object": "response",
+            "created_at": 1790000000,
+            "status": "completed",
+            "model": "gpt-5.6",
+            "output": [],
+            "service_tier": "priority",
+            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        },
+    }
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {json.dumps(completed_event)}\n\n".encode(),
+        ),
+        model="gpt-5.6",
+        responses_api_provider_config=ProviderConfigManager.get_provider_responses_api_config(
+            provider="openai", model="gpt-5.6"
+        ),
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+    ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
+        response=iterator, route_type="aresponses", user_api_key_dict=MagicMock(), logging_obj=logging_obj
+    )
+    _ = [event async for event in iterator]
+    await drain_logging_tasks()
+    blocked: Final = GuardrailRaisedException(guardrail_name="output-policy", message="blocked")
+    assert ProxyLogging._discard_deferred_stream_logging_for_failure({"litellm_logging_obj": logging_obj}, blocked)
+    await logging_obj.async_failure_handler(exception=blocked, traceback_exception="")
+    return _lifted_failure(logging_obj), blocked
+
+
+async def _chat_answer_a_guardrail_blocked() -> tuple[dict[str, object], Exception]:
+    logging_obj: Final = _openai_logging_obj("chat-blocked-after-billing", stream=False, call_type="acompletion")
+    logging_obj.prepare_response_cost(
+        litellm.ModelResponse(
+            model="gpt-5.6",
+            service_tier="priority",
+            usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        ),
+        datetime(2026, 1, 1),
+    )
+    blocked: Final = Exception("post_call guardrail blocked the response")
+    await logging_obj.async_failure_handler(exception=blocked, traceback_exception="")
+    return _lifted_failure(logging_obj), blocked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "charged_failure",
+    (
+        pytest.param(_responses_stream_that_ended_in_response_failed, id="responses_stream_ended_in_response_failed"),
+        pytest.param(
+            _responses_stream_a_guardrail_blocked_after_it_completed,
+            id="completed_responses_stream_blocked_by_a_post_call_guardrail",
+        ),
+        pytest.param(_chat_answer_a_guardrail_blocked, id="chat_answer_reporting_its_tier_only_at_the_top_level"),
+    ),
+)
+async def test_a_charged_failure_is_counted_under_the_tier_the_provider_served_over_the_requested_one(
+    charged_failure: Callable[[], Awaitable[tuple[dict[str, object], Exception]]],
+) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    request_data, error = await charged_failure()
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data=request_data,
+            original_exception=error,
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+        )
+        spend: Final = [(service_tier, value) for _, service_tier, value in _spend_by_service_tier()]
+        assert spend == [("priority", pytest.approx(request_data["response_cost"]))]
+        assert spend[0][1] > 0
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("prometheus_end_user_tracking", "expected_end_user"), ((False, "None"), (True, "end-user-1")))
+async def test_failure_spend_carries_the_end_user_label_a_success_would(
+    monkeypatch: pytest.MonkeyPatch, prometheus_end_user_tracking: bool, expected_end_user: str
+) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    monkeypatch.setattr(litellm, "enable_end_user_cost_tracking_prometheus_only", prometheus_end_user_tracking)
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data=_completed_chat_failure(),
+            original_exception=Exception("post_call guardrail blocked the response"),
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token", end_user_id="end-user-1"),
+        )
+        spend: Final = _collected_samples("litellm_spend_metric_total")
+        assert [(sample.labels.get("end_user"), sample.value) for sample in spend] == [(expected_end_user, 0.4)]
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_writer_ran_first", (True, False))
+async def test_failure_spend_count_does_not_depend_on_the_failure_writer_running_first(
+    failure_writer_ran_first: bool,
+) -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+    request_data: Final = _completed_chat_failure()
+    user_api_key_dict: Final = UserAPIKeyAuth(token="metric-test-token", user_id="u1", team_id="t1")
+    blocked: Final = Exception("post_call guardrail blocked the response")
+    _clear_prometheus_registry()
+    try:
+        hooks: Final = (ProxyDBLogger(), PrometheusLogger())
+        with patch(
+            "litellm.proxy.db.db_spend_update_writer.DBSpendUpdateWriter.update_database", new_callable=AsyncMock
+        ) as charged_rows:
+            for hook in hooks if failure_writer_ran_first else reversed(hooks):
+                await hook.async_post_call_failure_hook(
+                    request_data=request_data, original_exception=blocked, user_api_key_dict=user_api_key_dict
+                )
+        assert [call.kwargs["response_cost"] for call in charged_rows.call_args_list] == [0.4]
+        assert _billed_counter_values()["litellm_spend_metric_total"] == [("dep-chat", 0.4)]
+    finally:
+        _clear_prometheus_registry()
+
+
+def _image_refusal() -> Exception:
+    import httpx
+
+    from litellm.llms.gemini.empty_image_response import ImageRefusalError
+
+    return ImageRefusalError(
+        message="Gemini refused to return an image, finishReason=IMAGE_SAFETY",
+        model="gemini-3.1-flash-image",
+        llm_provider="gemini",
+        response=httpx.Response(400, request=httpx.Request("POST", "https://gemini.invalid")),
+        provider_specific_fields={"finish_reason": "IMAGE_SAFETY"},
+        billed_answer=None,
+    )
+
+
+def _billed_image_failure(standard_logging_object: dict[str, JsonValue], **request: JsonValue) -> dict[str, object]:
+    return {
+        "model": "image-group",
+        "metadata": {},
+        "call_type": "aimage_generation",
+        "response_cost": 0.25,
+        "standard_logging_object": standard_logging_object,
+        "combined_usage_object": litellm.Usage(prompt_tokens=8, total_tokens=8),
+        **request,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_data", "error", "expected_spend"),
+    (
+        pytest.param(
+            _completed_chat_failure(), Exception("post_call guardrail blocked the response"), 0.4, id="blocked_chat"
+        ),
+        pytest.param(
+            _billed_image_failure({"model": "gemini/image-model", "custom_llm_provider": "gemini"}),
+            _image_refusal(),
+            0.25,
+            id="refused_image",
+        ),
+    ),
+)
+async def test_failure_hook_counts_billed_spend_with_spend_updates_disabled_like_a_success(
+    monkeypatch: pytest.MonkeyPatch, request_data: dict[str, object], error: Exception, expected_spend: float
+) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    monkeypatch.setitem(proxy_server.general_settings, "disable_spend_updates", True)
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data=request_data,
+            original_exception=error,
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+        )
+        assert [sample.value for sample in _collected_samples("litellm_spend_metric_total")] == [
+            pytest.approx(expected_spend)
+        ]
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
+async def test_refused_image_prompt_keeps_the_custom_metadata_labels_of_its_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    monkeypatch.setattr(litellm, "custom_prometheus_metadata_labels", ["metadata.rig_label"])
+    standard_logging_object: Final[dict[str, JsonValue]] = {
+        "model": "gemini/image-model",
+        "model_id": "dep-1",
+        "model_group": "image-group",
+        "custom_llm_provider": "gemini",
+        "metadata": {"requester_metadata": {"rig_label": "alpha"}},
+    }
+    refusal: Final = _image_refusal()
+    _clear_prometheus_registry()
+    try:
+        logger: Final = PrometheusLogger()
+        logger.set_llm_deployment_failure_metrics(
+            {
+                "model": "gemini/image-model",
+                "litellm_params": {
+                    "custom_llm_provider": "gemini",
+                    "metadata": {"model_info": {"id": "dep-1"}, "model_group": "image-group"},
+                },
+                "standard_logging_object": standard_logging_object,
+                "exception": refusal,
+            }
+        )
+        await logger.async_post_call_failure_hook(
+            request_data=_billed_image_failure(standard_logging_object),
+            original_exception=refusal,
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+        )
+        labelled: Final = {
+            metric_name: [sample.labels.get("metadata_rig_label") for sample in _collected_samples(metric_name)]
+            for metric_name in (
+                "litellm_deployment_success_responses_total",
+                "litellm_deployment_total_requests_total",
+                "litellm_proxy_failed_requests_metric_total",
+                "litellm_proxy_total_requests_metric_total",
+                "litellm_spend_metric_total",
+            )
+        }
+        assert labelled == {metric_name: ["alpha"] for metric_name in labelled}
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("global_disable_no_log_param", "expected_spend", "expected_tokens", "exports_requester_label"),
+    ((False, [], [], False), (True, [0.25], [8.0], True)),
+)
+async def test_failure_hook_counts_no_spend_for_a_no_log_image_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    global_disable_no_log_param: bool,
+    expected_spend: list[float],
+    expected_tokens: list[float],
+    exports_requester_label: bool,
+) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    monkeypatch.setattr(litellm, "global_disable_no_log_param", global_disable_no_log_param)
+    monkeypatch.setattr(litellm, "custom_prometheus_metadata_labels", ["metadata.rig_label"])
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data=_billed_image_failure(
+                {
+                    "model": "gemini/image-model",
+                    "custom_llm_provider": "gemini",
+                    "metadata": {"requester_metadata": {"rig_label": "alpha"}},
+                },
+                **{"no-log": True},
+            ),
+            original_exception=_image_refusal(),
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+        )
+        assert [sample.value for sample in _collected_samples("litellm_spend_metric_total")] == expected_spend
+        assert [sample.value for sample in _collected_samples("litellm_total_tokens_metric_total")] == expected_tokens
+        proxy_request_samples: Final = (
+            *_collected_samples("litellm_proxy_failed_requests_metric_total"),
+            *_collected_samples("litellm_proxy_total_requests_metric_total"),
+        )
+        labels: Final = {sample.labels.get("metadata_rig_label") for sample in proxy_request_samples}
+        assert proxy_request_samples
+        assert ("alpha" in labels) is exports_requester_label
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
+async def test_an_image_served_after_a_refusal_then_rejected_counts_its_spend_once(monkeypatch) -> None:
+    import asyncio
+    from datetime import datetime
+    from unittest.mock import AsyncMock
+
+    import httpx
+    import respx
+    from fastapi import HTTPException
+
+    from litellm import Router
+    from litellm.caching.caching import DualCache
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.utils import Rules, function_setup
+
+    class _CountedPrometheus(PrometheusLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.success_logged: Final = asyncio.Event()
+
+        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+            await super().async_log_success_event(kwargs, response_obj, start_time, end_time)
+            self.success_logged.set()
+
+    usage: Final = {"promptTokenCount": 9, "candidatesTokenCount": 7, "totalTokenCount": 16}
+    image: Final = {"inlineData": {"mimeType": "image/png", "data": "aW1n"}}
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _clear_prometheus_registry()
+    try:
+        prometheus: Final = _CountedPrometheus()
+        monkeypatch.setattr(litellm, "callbacks", [prometheus])
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": group,
+                    "litellm_params": {
+                        "model": "gemini/gemini-3.1-flash-image",
+                        "api_key": "test-key",
+                        "api_base": f"https://{group}.invalid/v1",
+                    },
+                }
+                for group in ("primary", "backup")
+            ],
+            fallbacks=[{"primary": ["backup"]}],
+            num_retries=0,
+        )
+        logging_obj, request = function_setup(
+            original_function="aimage_generation",
+            rules_obj=Rules(),
+            start_time=datetime.now(),
+            model="primary",
+            prompt="a single small red dot",
+            litellm_call_id="refused-then-served-then-rejected",
+        )
+        with respx.mock(assert_all_called=False) as upstream:
+            upstream.post(url__startswith="https://primary.invalid/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "candidates": [{"finishReason": "IMAGE_PROHIBITED_CONTENT", "content": {"role": "model"}}],
+                        "usageMetadata": usage,
+                    },
+                )
+            )
+            upstream.post(url__startswith="https://backup.invalid/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={"candidates": [{"finishReason": "STOP", "content": {"parts": [image]}}], "usageMetadata": usage},
+                )
+            )
+            await router.aimage_generation(**request, litellm_logging_obj=logging_obj)
+            await asyncio.wait_for(prometheus.success_logged.wait(), 10)
+        served_spend: Final = sum(sample.value for sample in _collected_samples("litellm_spend_metric_total"))
+
+        proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+        proxy_logging.alert_types = []
+        monkeypatch.setattr(proxy_logging, "update_request_status", AsyncMock())
+        await proxy_logging.post_call_failure_hook(
+            request_data={"litellm_logging_obj": logging_obj, "model": "primary", "metadata": {}},
+            original_exception=HTTPException(status_code=400, detail="post_call guardrail rejected the image"),
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+            dispatched_call_type="aimage_generation",
+        )
+
+        assert served_spend > 0
+        assert sum(sample.value for sample in _collected_samples("litellm_spend_metric_total")) == pytest.approx(
+            served_spend
+        )
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
+async def test_a_billed_fallback_refusal_labels_its_spend_with_the_fallback_group() -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data=_billed_image_failure(
+                {
+                    "model": "gemini/image-model",
+                    "model_id": "dep-backup",
+                    "model_group": "backup",
+                    "custom_llm_provider": "gemini",
+                },
+                model="primary",
+            ),
+            original_exception=_image_refusal(),
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+        )
+        assert {
+            metric_name: [sample.labels.get("requested_model") for sample in _collected_samples(metric_name)]
+            for metric_name in ("litellm_spend_metric_total", "litellm_total_tokens_metric_total")
+        } == {"litellm_spend_metric_total": ["backup"], "litellm_total_tokens_metric_total": ["backup"]}
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_refusal_after_a_provider_failure_counts_on_the_fallback_deployment(monkeypatch) -> None:
+    import asyncio
+    from datetime import datetime
+
+    import httpx
+    import respx
+
+    from litellm import Router
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.utils import Rules, function_setup
+
+    class _CountedPrometheus(PrometheusLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failed_attempt_logged: Final = asyncio.Event()
+
+        async def async_log_failed_attempt(self, kwargs, start_time, end_time):
+            await super().async_log_failed_attempt(kwargs, start_time, end_time)
+            self.failed_attempt_logged.set()
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _clear_prometheus_registry()
+    try:
+        prometheus: Final = _CountedPrometheus()
+        monkeypatch.setattr(litellm, "callbacks", [prometheus])
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": group,
+                    "litellm_params": {
+                        "model": "gemini/gemini-3.1-flash-image",
+                        "api_key": "test-key",
+                        "api_base": f"https://{group}.invalid/v1",
+                    },
+                    "model_info": {"id": f"dep-{group}"},
+                }
+                for group in ("primary", "backup")
+            ],
+            fallbacks=[{"primary": ["backup"]}],
+            num_retries=0,
+        )
+        logging_obj, request = function_setup(
+            original_function="aimage_generation",
+            rules_obj=Rules(),
+            start_time=datetime.now(),
+            model="primary",
+            prompt="a single small red dot",
+            litellm_call_id="outage-then-refused",
+        )
+        with respx.mock(assert_all_called=False) as upstream:
+            upstream.post(url__startswith="https://primary.invalid/").mock(
+                return_value=httpx.Response(503, json={"error": {"code": 503, "message": "overloaded"}})
+            )
+            upstream.post(url__startswith="https://backup.invalid/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "candidates": [{"finishReason": "IMAGE_SAFETY", "content": {"role": "model"}}],
+                        "usageMetadata": {"promptTokenCount": 9, "totalTokenCount": 9},
+                    },
+                )
+            )
+            with pytest.raises(litellm.ContentPolicyViolationError):
+                await router.aimage_generation(**request, litellm_logging_obj=logging_obj)
+            await asyncio.wait_for(prometheus.failed_attempt_logged.wait(), 10)
+
+        assert {
+            metric_name: [
+                sample.value
+                for sample in _collected_samples(metric_name)
+                if sample.labels.get("model_id") == "dep-backup"
+            ]
+            for metric_name in ("litellm_deployment_success_responses_total", "litellm_deployment_total_requests_total")
+        } == {"litellm_deployment_success_responses_total": [1.0], "litellm_deployment_total_requests_total": [1.0]}
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
 async def test_failure_hook_labels_a_cli_session_with_the_per_user_alias_not_the_login_token():
     from litellm.integrations.prometheus import PrometheusLogger
     from litellm.proxy._types import UserAPIKeyAuth
@@ -847,6 +1855,56 @@ async def test_failure_hook_prefers_request_data_provider_over_exception_provide
         },
         err,
     ) == ["azure"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call_type, custom_llm_provider, expected_requested_model",
+    [
+        (_PASS_THROUGH_CALL_TYPE, "vertex_ai", "gcp/google/gemini-2.5-flash"),
+        ("acompletion", "vertex_ai", "other"),
+        (_PASS_THROUGH_CALL_TYPE, "bedrock", "other"),
+    ],
+)
+async def test_failure_hook_labels_a_pass_through_failure_with_the_router_model_the_client_requested(
+    call_type: str, custom_llm_provider: str, expected_requested_model: str
+):
+    from unittest.mock import patch
+
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gcp/google/gemini-2.5-flash",
+                "litellm_params": {
+                    "model": "vertex_ai/gemini-2.5-flash",
+                    "vertex_project": "p",
+                    "vertex_location": "us-central1",
+                },
+            }
+        ]
+    )
+    _clear_prometheus_registry()
+    try:
+        with patch("litellm.proxy.proxy_server.llm_router", router, create=True):  # test-quality-ok: production reads proxy_server.llm_router lazily, no injection seam
+            await PrometheusLogger().async_post_call_failure_hook(
+                request_data={
+                    "model": "gemini-2.5-flash",
+                    "call_type": call_type,
+                    "custom_llm_provider": custom_llm_provider,
+                    "metadata": {},
+                    "litellm_params": {"metadata": {"model_group": "gcp/google/gemini-2.5-flash"}},
+                },
+                original_exception=Exception("upstream 400"),
+                user_api_key_dict=UserAPIKeyAuth(token="tok"),
+            )
+        assert {
+            s.labels.get("requested_model") for s in _collected_samples("litellm_proxy_failed_requests_metric_total")
+        } == {expected_requested_model}
+    finally:
+        _clear_prometheus_registry()
 
 
 def test_model_group_in_deployment_metrics():
@@ -1313,6 +2371,70 @@ def test_deployment_latency_per_output_token_emits_model_group_from_enum_values(
         assert values == {"example-model-group"}, (
             f"expected model_group=example-model-group on {metric._name}, got {values}"
         )
+    finally:
+        _clear_prometheus_registry()
+
+
+_BEFORE_START: Final = datetime(2026, 1, 1, 0, 0, 9)
+_REQUEST_START: Final = datetime(2026, 1, 1, 0, 0, 10)
+_FIRST_CHUNK: Final = datetime(2026, 1, 1, 0, 0, 12)
+_REQUEST_END: Final = datetime(2026, 1, 1, 0, 0, 20)
+_AFTER_END: Final = datetime(2026, 1, 1, 0, 0, 21)
+
+
+@pytest.mark.parametrize(
+    ("request_timing", "output_tokens", "seconds_per_token"),
+    [
+        pytest.param({"stream": True, "completion_start_time": _FIRST_CHUNK}, 5, [2.0], id="stream"),
+        pytest.param({"stream": True, "completion_start_time": _REQUEST_START}, 5, [2.5], id="first-chunk-at-start"),
+        pytest.param({"stream": True, "completion_start_time": _FIRST_CHUNK}, 2, [8.0], id="stream-of-two-tokens"),
+        pytest.param({"stream": True, "completion_start_time": _FIRST_CHUNK}, 1, [], id="stream-of-one-token"),
+        pytest.param({"stream": True}, 5, [], id="stream-without-first-chunk"),
+        pytest.param({"stream": True, "completion_start_time": None}, 5, [], id="stream-with-unset-first-chunk"),
+        pytest.param({"stream": True, "completion_start_time": _REQUEST_END}, 5, [], id="first-chunk-at-end"),
+        pytest.param({"stream": True, "completion_start_time": _BEFORE_START}, 5, [], id="first-chunk-before-start"),
+        pytest.param({"stream": True, "completion_start_time": _AFTER_END}, 5, [], id="first-chunk-after-end"),
+        pytest.param({}, 5, [2.0], id="whole-response"),
+        pytest.param({}, 1, [10.0], id="whole-response-of-one-token"),
+        pytest.param({}, 0, [], id="whole-response-of-no-tokens"),
+        pytest.param({"completion_start_time": _FIRST_CHUNK}, 5, [2.0], id="whole-response-with-first-chunk"),
+    ],
+)
+def test_deployment_success_observes_seconds_per_output_token(
+    request_timing: dict[str, bool | datetime | None],
+    output_tokens: int,
+    seconds_per_token: list[float],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger, UserAPIKeyLabelValues
+
+    _clear_prometheus_registry()
+    try:
+        PrometheusLogger().set_llm_deployment_success_metrics(
+            request_kwargs={
+                "model": "gpt-4o-mini",
+                "litellm_params": {"metadata": {"model_info": {"id": "model-123"}}},
+                "standard_logging_object": {
+                    "model_group": "example-model-group",
+                    "model_id": "model-123",
+                    "api_base": "https://api.openai.com",
+                    "hidden_params": {"additional_headers": None, "litellm_overhead_time_ms": None},
+                },
+                **request_timing,
+            },
+            start_time=_REQUEST_START,
+            end_time=_REQUEST_END,
+            enum_values=UserAPIKeyLabelValues(model_group="example-model-group", litellm_model_name="gpt-4o-mini"),
+            output_tokens=output_tokens,
+        )
+
+        observed: Final = [
+            sample.value for sample in _collected_samples("litellm_deployment_latency_per_output_token_sum")
+        ]
+        assert observed == seconds_per_token
+        succeeded: Final = _collected_samples("litellm_deployment_success_responses_total")
+        assert [sample.value for sample in succeeded] == [1.0]
+        assert [record.getMessage() for record in caplog.records if record.levelname == "ERROR"] == []
     finally:
         _clear_prometheus_registry()
 

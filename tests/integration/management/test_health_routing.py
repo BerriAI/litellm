@@ -11,7 +11,7 @@ from integration._support.database import scratch_database
 from integration._support.database_relay import database_relay, held_statement_relay, plaintext_database_url
 from integration._support.process import owned_proxy
 
-_READINESS_PROBE_QUERY: Final = b"SELECT 1"
+_READINESS_PROBE_QUERY: Final = b"SELECT 1\x00"
 
 
 def _health_routing_config(directory: Path, general_settings: dict[str, object]) -> Path:
@@ -37,7 +37,7 @@ def test_public_readiness_reports_database_outage_and_allow_unavailable_setting(
     gateway: Gateway, tmp_path: Path
 ) -> None:
     with scratch_database() as database_url:
-        with database_relay(database_url, _READINESS_PROBE_QUERY) as (relay, relayed_url):
+        with database_relay(database_url, _READINESS_PROBE_QUERY, outage_seconds=None) as (relay, relayed_url):
             with owned_proxy(
                 gateway,
                 tmp_path,
@@ -70,7 +70,7 @@ def test_public_readiness_reports_database_outage_and_allow_unavailable_setting(
             tmp_path,
             {"allow_requests_on_db_unavailable": True},
         )
-        with database_relay(database_url, _READINESS_PROBE_QUERY) as (relay, relayed_url):
+        with database_relay(database_url, _READINESS_PROBE_QUERY, outage_seconds=None) as (relay, relayed_url):
             with owned_proxy(
                 gateway,
                 tmp_path,
@@ -151,7 +151,7 @@ def test_public_readiness_reports_stalled_database_lookups(gateway: Gateway, tmp
                                     "Please retry shortly."
                                 ),
                                 "type": "no_db_connection",
-                                "param": "None",
+                                "param": None,
                                 "code": "503",
                             }
                         }

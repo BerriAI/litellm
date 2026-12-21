@@ -23,7 +23,8 @@ Used by JWT Auth to get the user role from the token, and by
 additional_drop_params to remove nested fields from optional parameters.
 """
 
-from collections.abc import Mapping
+import copy
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Final, TypeVar
 
 T = TypeVar("T")
@@ -79,12 +80,13 @@ def get_nested_value(data: Mapping[str, object], key_path: str, default: T | Non
     return current if isinstance(current, type(default)) else default
 
 
-def _parse_path_segments(path: str) -> list:
+def _parse_path_segments(path: str) -> list[str]:
     """
     Parse a JSONPath-like string into segments using regex.
 
     Handles:
     - Dot notation: "a.b.c" → ["a", "b", "c"]
+    - Escaped dots: "a\\.b.c" → ["a.b", "c"]
     - Array wildcards: "a[*].b" → ["a", "[*]", "b"]
     - Array indices: "a[0].b" → ["a", "[0]", "b"]
 
@@ -100,16 +102,13 @@ def _parse_path_segments(path: str) -> list:
     """
     import re
 
-    # Match field names OR bracket expressions
-    # Pattern: field_name (anything except . or [) | [anything_in_brackets]
-    pattern: Final = r"[^\.\[]+|\[[^\]]*\]"
-    segments: Final = re.findall(pattern, path)
-    return segments
+    pattern: Final = r"(?:\\\.|[^\.\[])+|\[[^\]\[]*\]"
+    return [path[match.start() : match.end()].replace("\\.", ".") for match in re.finditer(pattern, path)]
 
 
 def _delete_nested_value_custom(
     data: dict[str, object] | list[object],
-    segments: list,
+    segments: Sequence[str],
     segment_index: int = 0,
 ) -> None:
     """
@@ -194,6 +193,7 @@ def delete_nested_value(
     Supports:
     - "field" - top-level field
     - "parent.child" - nested field
+    - "parent\\.with\\.dots.child" - keys containing dots (escape with backslash)
     - "array[*]" - all array elements (wildcard)
     - "array[0]" - specific array element (index)
     - "array[*].field" - field in all array elements
@@ -212,8 +212,6 @@ def delete_nested_value(
         >>> delete_nested_value(data, "tools[*].input_examples")
         {"tools": [{"name": "t1"}]}
     """
-    import copy
-
     result: Final = copy.deepcopy(data if isinstance(data, dict) else dict(data))
 
     try:
@@ -230,6 +228,13 @@ def delete_nested_value(
         # Invalid path or parsing error - silently skip
         pass
 
+    return result
+
+
+def delete_nested_values(data: Mapping[str, object], paths: Iterable[str]) -> Mapping[str, object]:
+    result: Final = copy.deepcopy(dict(data))
+    for path in dict.fromkeys(paths):
+        _delete_nested_value_custom(result, _parse_path_segments(path), 0)
     return result
 
 
