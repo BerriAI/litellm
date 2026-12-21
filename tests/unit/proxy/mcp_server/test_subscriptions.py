@@ -592,3 +592,49 @@ async def test_openapi_servers_are_not_subscription_targets(monkeypatch: pytest.
     targets: Final = await subscriptions._targets(prepare_context(caller_granted(None)))
 
     assert [target.server.server_id for target in targets] == [tickets_server().server_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revision", ["2025-11-25", "2026-07-28"])
+async def test_an_unreachable_upstream_only_ends_sibling_relays_for_clients_that_are_told(revision: str) -> None:
+    opened: Final = asyncio.Event()
+
+    async def hold_upstream(*_: object, **__: object) -> None:
+        opened.set()
+        await asyncio.Event().wait()
+
+    def target(server_id: str, run_with_session: AsyncMock) -> subscriptions.SubscriptionTarget:
+        client: Final = Mock(spec=MCPClient)
+        client.run_with_session = run_with_session
+        server: Final = MCPServer(server_id=server_id, name=server_id, url="http://localhost/mcp", transport="http")
+        return subscriptions.SubscriptionTarget(server, client, "synthetic-fingerprint")
+
+    targets: Final = (
+        target("down", AsyncMock(side_effect=ConnectionError("All connection attempts failed"))),
+        target("healthy", AsyncMock(side_effect=hold_upstream)),
+    )
+
+    async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return targets
+
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve)
+    caller: Final = OperationContext(_caller=UserAPIKeyAuth(user_id="alice"))
+    authorize: Final = AsyncMock(return_value=caller)
+    session: Final = Mock(spec=ServerSession)
+    session.client_params = Mock()
+    listener: Final = asyncio.create_task(
+        service.legacy_session(
+            context(session, revision), subscriptions.SubscriptionAuthorization(caller, authorize, lambda *_: "alice")
+        )
+    )
+    try:
+        if revision == "2026-07-28":
+            with pytest.raises(BaseException, match="unhandled errors in a TaskGroup"):
+                await asyncio.wait_for(listener, 5)
+            assert not opened.is_set()
+        else:
+            await asyncio.wait_for(opened.wait(), 1)
+            assert not listener.done()
+    finally:
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)

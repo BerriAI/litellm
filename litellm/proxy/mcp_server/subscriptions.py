@@ -47,6 +47,7 @@ from mcp.types import (
     UnsubscribeRequestParams,
 )
 
+from litellm._logging import verbose_proxy_logger
 from litellm.constants import MCP_TOOL_LISTING_MAX_PAGES, MCP_TOOL_LISTING_TIMEOUT
 from litellm.mcp_client.client import MCPClient
 from litellm.proxy._types import UserAPIKeyAuth
@@ -177,6 +178,24 @@ class SubscriptionTarget:
     server: MCPServer
     client: MCPClient
     credential: str
+
+
+async def _run_relay(
+    target: SubscriptionTarget,
+    connected: Callable[[ClientSession], Awaitable[None]],
+    legacy: "LegacyNotifications",
+    task_status: TaskStatus[SubscriptionFilter],
+    unreachable_is_tolerated: Callable[[], bool],
+) -> None:
+    try:
+        await target.client.run_with_session(connected, on_notification=legacy.receive)
+    except Exception as error:  # noqa: BLE001  # a legacy client is never told, so an unreachable upstream must not end its siblings' relays
+        if not unreachable_is_tolerated():
+            raise
+        verbose_proxy_logger.warning(
+            "MCP subscription relay could not connect to server %s: %r", target.server.name, error
+        )
+        task_status.started(SubscriptionFilter())
 
 
 class _AuthorizedSession(ServerSession):
@@ -595,8 +614,10 @@ class GatewaySubscriptions:
             await admit(context, target.server)
 
             legacy: Final = LegacyNotifications()
+            reached: Final = anyio.Event()
 
             async def connected(session: ClientSession) -> None:
+                reached.set()
                 requested: Final = params.notifications
                 if ctx.protocol_version != "2026-07-28" and not any(
                     _supported_notifications(requested, session.server_capabilities or ServerCapabilities())
@@ -654,7 +675,13 @@ class GatewaySubscriptions:
             except anyio.WouldBlock as error:
                 raise MCPError(code=-32603, message="Upstream subscription limit reached") from error
             try:
-                await target.client.run_with_session(connected, on_notification=legacy.receive)
+                await _run_relay(
+                    target,
+                    connected,
+                    legacy,
+                    task_status,
+                    lambda: ctx.protocol_version != "2026-07-28" and not reached.is_set(),
+                )
             finally:
                 self._upstream_slots.release()
 
