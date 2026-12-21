@@ -339,7 +339,7 @@ async def test_idle_legacy_listener_keeps_its_own_ping_timeout_fatal(monkeypatch
         try:
             raise TimeoutError
         except TimeoutError:
-            raise MCPError(code=REQUEST_TIMEOUT, message="Ping timed out")  # noqa: B904
+            raise MCPError(code=REQUEST_TIMEOUT, message="Ping timed out")  # noqa: B904  # the SDK raises its timeout with an implicit TimeoutError context
 
     session: Final = Mock()
     session.server_capabilities = None
