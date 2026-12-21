@@ -4,16 +4,19 @@ MCP Server Utilities
 
 import hashlib
 import importlib
+import inspect
 import json
 import os
 import re
 import typing
-from collections.abc import Iterable, Iterator, Mapping, MutableMapping, MutableSequence, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, MutableMapping, MutableSequence, Sequence
 from collections.abc import Set as AbstractSet
-from typing import Final, Literal, Protocol, overload
+from contextlib import AbstractContextManager, nullcontext
+from functools import wraps
+from typing import Final, Literal, ParamSpec, Protocol, TypeVar, overload
 from urllib.parse import quote
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
@@ -23,9 +26,14 @@ from litellm.types.mcp_server.mcp_server_manager import MCPServer
 if typing.TYPE_CHECKING:
     from fastapi import Request
 
+    from litellm.integrations.otel.model.trace_controls import TraceControls
+
 MCP_SERVERS_TARGET: Final = "mcp_servers"
 MCP_OAUTH_TOKENS_TARGET: Final = "mcp_oauth_tokens"
 _DECODED_JSON: Final = TypeAdapter(object)
+_RAW_HEADERS: Final[TypeAdapter[Mapping[str, str] | None]] = TypeAdapter(Mapping[str, str] | None)
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
 
 
 class ASGIScopeFields(Protocol):
@@ -1077,6 +1085,52 @@ def upstream_credential_headers(header_names: Iterable[str]) -> frozenset[str]:
         or name in forwarded_upstream
         or (name.startswith(_MCP_SERVER_AUTH_HEADER_PREFIX) and name not in non_credential)
     )
+
+
+def mcp_caller_trace_controls(raw_headers: Mapping[str, str] | None) -> "TraceControls":
+    """The trace controls a model call sent with the MCP request's headers would carry: the
+    ``langfuse_*`` headers, and the session the proxy reads from the session headers or W3C
+    baggage, with the per-server ``x-mcp-*`` headers left out."""
+    from litellm.integrations.otel.model.trace_controls import trace_controls_from_headers
+    from litellm.proxy.litellm_pre_call_utils import get_session_id_from_headers
+
+    if not raw_headers:
+        return trace_controls_from_headers(None)
+    headers: Final = {
+        name: value
+        for name, value in raw_headers.items()
+        if not name.lower().startswith(_MCP_SERVER_AUTH_HEADER_PREFIX)
+    }
+    return trace_controls_from_headers(headers, session_id=get_session_id_from_headers(headers))
+
+
+def mcp_caller_trace_scope(raw_headers: Mapping[str, str] | None) -> AbstractContextManager[None]:
+    """Publish the caller's trace controls to the OTel v2 MCP spans emitted inside the scope;
+    a no-op when opentelemetry is not installed."""
+    try:
+        from litellm.integrations.otel.plumbing.context import mcp_caller_trace_scope as otel_caller_trace_scope
+    except ImportError:
+        return nullcontext()
+    return otel_caller_trace_scope(mcp_caller_trace_controls(raw_headers))
+
+
+def in_mcp_caller_trace_scope(function: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
+    """Run ``function`` inside :func:`mcp_caller_trace_scope` for its ``raw_headers`` argument."""
+    signature: Final = inspect.signature(function)
+
+    @wraps(function)
+    async def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:  # kwargs-ok: preserves ParamSpec
+        with mcp_caller_trace_scope(_raw_headers(signature.bind_partial(*args, **kwargs).arguments.get("raw_headers"))):
+            return await function(*args, **kwargs)
+
+    return wrapped
+
+
+def _raw_headers(value: object) -> Mapping[str, str] | None:
+    try:
+        return _RAW_HEADERS.validate_python(value)
+    except ValidationError:
+        return None
 
 
 def build_synthetic_mcp_request(

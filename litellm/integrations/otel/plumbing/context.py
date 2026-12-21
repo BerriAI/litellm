@@ -25,6 +25,7 @@ from opentelemetry.trace.propagation.tracecontext import (
 from litellm._internal_context import in_post_response_phase
 from litellm.integrations.otel.model.metadata import usable_user_id
 from litellm.integrations.otel.model.semconv import HTTP, User
+from litellm.integrations.otel.model.trace_controls import TraceControls
 
 if TYPE_CHECKING:
     from litellm.integrations.otel.model.destination import OtelDestination
@@ -219,6 +220,24 @@ def _mcp_transport_span_context() -> "SpanContext | None":
         return published.get_span_context()
     span: Final = request_root_span()
     return span.get_span_context() if span is not None else None
+
+
+_mcp_caller_trace: Final["ContextVar[TraceControls]"] = ContextVar(
+    "litellm_otel_mcp_caller_trace", default=TraceControls()
+)
+
+
+@contextmanager
+def mcp_caller_trace_scope(trace: TraceControls) -> Generator[None]:
+    token: Final = _mcp_caller_trace.set(trace)
+    try:
+        yield
+    finally:
+        _mcp_caller_trace.reset(token)
+
+
+def mcp_caller_trace() -> TraceControls:
+    return _mcp_caller_trace.get()
 
 
 def set_request_baggage(values: Mapping[str, str], context: Context | None = None) -> Context:

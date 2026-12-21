@@ -33,6 +33,37 @@ class TraceControls:
     mask_output: bool = False
 
 
+def _header_value(headers: Mapping[str, object], name: str) -> str | None:
+    direct: Final = as_str(headers.get(name))
+    if direct:
+        return direct
+    target: Final = name.lower()
+    return next(
+        (text for key, value in headers.items() if key.lower() == target and (text := as_str(value))),
+        None,
+    )
+
+
+def trace_controls_from_headers(
+    headers: Mapping[str, object] | None, *, session_id: str | None = None
+) -> TraceControls:
+    if headers is None:
+        return TraceControls(session_id=session_id or None)
+
+    def from_header(control: str) -> str | None:
+        return _header_value(headers, f"{LANGFUSE_HEADER_PREFIX}{control}")
+
+    return TraceControls(
+        name=from_header("trace_name"),
+        user_id=from_header("trace_user_id"),
+        session_id=from_header("session_id") or session_id or None,
+        release=from_header("trace_release"),
+        version=from_header("trace_version") or from_header("version"),
+        mask_input=_is_set(from_header("mask_input")),
+        mask_output=_is_set(from_header("mask_output")),
+    )
+
+
 def caller_trace_controls(kwargs: Mapping[str, object]) -> TraceControls:
     request: Final = as_str_mapping(kwargs.get("litellm_params"))
     if request is None:
