@@ -4,6 +4,7 @@ import sys
 import types
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
+from itertools import chain
 from types import SimpleNamespace
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -278,9 +279,9 @@ async def test_tool_call_rounds_are_capped(monkeypatch, max_agentic_loops, expec
     assert capped_input[-1] == ROUND_CAP_NOTE, capped_input[-1]
     assert capped_input.count(ROUND_CAP_NOTE) == 1, capped_input
     assert _follow_up_tool_history(capped_input) == tuple(
-        (item_type, f"call_{i}")
-        for i in range(1, expected_cap + 1)
-        for item_type in ("function_call", "function_call_output")
+        chain.from_iterable(
+            (("function_call", f"call_{i}"), ("function_call_output", f"call_{i}")) for i in range(1, expected_cap + 1)
+        )
     )
 
 
