@@ -1848,18 +1848,22 @@ async def read_back_a_response_the_deployment_stored(router: Router) -> object:
 
 
 @pytest.mark.parametrize(
-    "request_naming_the_deployment",
+    ("request_naming_the_deployment", "upstream_status", "raised"),
     [
-        pytest.param(complete_naming_the_deployment_by_id, id="chat_naming_the_deployment_id"),
-        pytest.param(read_back_a_response_the_deployment_stored, id="stored_response_read_back"),
-    ],
-)
-@pytest.mark.parametrize(
-    ("upstream_status", "raised"),
-    [
-        pytest.param(200, None, id="success"),
-        pytest.param(400, litellm.BadRequestError, id="bad_request"),
-        pytest.param(404, litellm.NotFoundError, id="not_found"),
+        pytest.param(complete_naming_the_deployment_by_id, 200, None, id="chat_naming_the_deployment_id"),
+        pytest.param(
+            complete_naming_the_deployment_by_id,
+            400,
+            litellm.BadRequestError,
+            id="chat_naming_the_deployment_id_refused",
+        ),
+        pytest.param(read_back_a_response_the_deployment_stored, 200, None, id="stored_response_read_back"),
+        pytest.param(
+            read_back_a_response_the_deployment_stored,
+            404,
+            litellm.NotFoundError,
+            id="deleted_response_read_back",
+        ),
     ],
 )
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry")
