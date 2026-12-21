@@ -3779,12 +3779,11 @@ def test_a_refusal_from_a_host_other_than_anthropics_api_keeps_its_charge(
 
 @pytest.mark.parametrize("stream", (False, True))
 @pytest.mark.parametrize("configured_provider", (None, "anthropic"))
+@pytest.mark.parametrize("url_route", ("https://api.anthropic.com/v1/messages", "/v1/messages"))
 def test_a_refusal_anthropics_api_does_not_bill_stays_free_through_a_pass_through(
-    monkeypatch: pytest.MonkeyPatch, stream: bool, configured_provider: str | None
+    monkeypatch: pytest.MonkeyPatch, url_route: str, stream: bool, configured_provider: str | None
 ) -> None:
-    result: Final = _log_refused_generic_route_call(
-        monkeypatch, "https://api.anthropic.com/v1/messages", stream, configured_provider
-    )
+    result: Final = _log_refused_generic_route_call(monkeypatch, url_route, stream, configured_provider)
 
     assert result["result"].usage.prompt_tokens > 0
     assert result["kwargs"]["response_cost"] == 0.0
@@ -3796,6 +3795,7 @@ def test_a_refusal_anthropics_api_does_not_bill_stays_free_through_a_pass_throug
         ("https://gateway.example.com/v1/messages", True),
         ("https://api.anthropic.com/v1/messages", False),
         (None, False),
+        ("/v1/messages", False),
     ),
 )
 def test_a_refused_stream_that_fails_before_it_ends_is_charged_by_the_same_rule_as_a_finished_one(
