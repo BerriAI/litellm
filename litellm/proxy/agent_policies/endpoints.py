@@ -120,10 +120,12 @@ def _redact_mapping(mapping: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]
             parent = top
             for segment in path[:-1]:
                 nested = parent[segment]
-                assert isinstance(nested, dict)
+                if not isinstance(nested, dict):
+                    raise TypeError(f"Expected dict at redaction path segment {segment!r}")
                 parent = nested
             current = parent[path[-1]]
-            assert isinstance(current, Mapping)
+            if not isinstance(current, Mapping):
+                raise TypeError(f"Expected Mapping at redaction path {path!r}")
             redacted_child = dict(_redact_pairs(current))
             parent[path[-1]] = redacted_child
             next_frontier = (
