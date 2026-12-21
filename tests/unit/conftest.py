@@ -177,6 +177,9 @@ from litellm.llms.gemini.chat import (
 from litellm.proxy.db import (
     tool_registry_writer as tool_registry_writer_module,  # noqa: E402  # same import-time dependency
 )
+from litellm.responses.litellm_completion_transformation.transformation import (  # noqa: E402  # same import-time dependency
+    TOOL_CALLS_CACHE,
+)
 from litellm.router_rust.surface.replay import (  # noqa: E402  # same import-time dependency
     _live_registries as live_router_registries,  # pyright: ignore[reportPrivateUsage]  # the routers the model-cost replay reaches
 )
@@ -348,6 +351,7 @@ def _flush_client_caches() -> None:
     litellm.in_memory_llm_clients_cache.flush_cache()
     image_handling_module.in_memory_cache.flush_cache()
     image_handling_module.pdf_probe_verdicts.flush_cache()
+    TOOL_CALLS_CACHE.flush_cache()
     litellm._redis._FIRST_RESOLUTIONS.clear()
     _reset_aws_auth_caches()
 
