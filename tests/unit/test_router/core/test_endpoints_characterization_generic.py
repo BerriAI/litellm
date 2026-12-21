@@ -536,14 +536,12 @@ async def test_a_response_id_that_names_no_deployment_is_not_found(
 
 
 @pytest.mark.parametrize("endpoint", ["aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"])
-async def test_a_response_id_that_encodes_a_removed_deployment_is_not_found(
+async def test_a_response_id_that_encodes_a_removed_deployment_stays_a_bad_request(
     make_core: MakeCore, host: EndpointHost, endpoint: str
 ):
     core: Final = make_core(model_list=[deployment("g", "d1")])
-    with pytest.raises(litellm.NotFoundError) as raised:
+    with pytest.raises(litellm.BadRequestError, match="model=d2"):
         await _call(core, endpoint, {"response_id": ENCODED_RESPONSE_ID, "model": None})
-    assert raised.value.status_code == 404
-    assert ENCODED_RESPONSE_ID in raised.value.message
     assert host.calls == []
 
 
@@ -557,15 +555,6 @@ async def test_a_default_fallback_that_names_no_deployment_stays_a_bad_request(m
     core: Final = make_core(model_list=TWO_DEPLOYMENTS, default_fallbacks=["missing"])
     with pytest.raises(litellm.BadRequestError, match="model=missing"):
         await core.aget_responses(response_id="resp_plain", model=None)
-    assert host.calls == []
-
-
-async def test_a_removed_deployment_with_a_default_fallback_that_names_no_deployment_stays_a_bad_request(
-    make_core: MakeCore, host: EndpointHost
-):
-    core: Final = make_core(model_list=[deployment("g", "d1")], default_fallbacks=["missing"])
-    with pytest.raises(litellm.BadRequestError, match="model=missing"):
-        await core.aget_responses(response_id=ENCODED_RESPONSE_ID, model=None)
     assert host.calls == []
 
 
