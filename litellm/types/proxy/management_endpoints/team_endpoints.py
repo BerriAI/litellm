@@ -280,4 +280,5 @@ class TeamUserSpendRow(LiteLLMBaseModel):
 class TeamUserSpendResponse(LiteLLMBaseModel):
     start_date: str
     end_date: str
+    scope: Literal["team", "own_keys"] = "team"
     results: tuple[TeamUserSpendRow, ...]
