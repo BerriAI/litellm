@@ -144,6 +144,7 @@ class _Filter(TypedDict):
 
 @with_config(ConfigDict(extra="allow", strict=True, hide_input_in_errors=True))
 class _SanitizationResult(TypedDict):
+    invocationResult: NotRequired[ReadOnly[str]]
     filterResults: NotRequired[ReadOnly[Mapping[str, _Filter] | Sequence[_Filter] | str | int | float | bool | None]]
 
 
@@ -554,11 +555,25 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
     def _skipped_a_filter(self, armor_response: _ModelArmorResponse) -> bool:
         return any(map(self._execution_skipped, self._filter_result_items(armor_response)))
 
+    @staticmethod
+    def _invocation_error(scan: _ModelArmorResponse, *, already_blocks: bool) -> ModelArmorAPIError | None:
+        invocation_result: Final = scan.get("sanitizationResult", {}).get("invocationResult")
+        if already_blocks or invocation_result not in ("PARTIAL", "FAILURE"):
+            return None
+        return ModelArmorAPIError(f"Model Armor scan did not complete (invocationResult={invocation_result})")
+
     def _incomplete_scan_error(
-        self, scan: _ModelArmorResponse, *, skipped_filter_fails: bool, owes_a_rewrite: bool
+        self,
+        scan: _ModelArmorResponse,
+        *,
+        skipped_filter_fails: bool,
+        owes_a_rewrite: bool,
+        invocation_fails: bool = True,
     ) -> ModelArmorAPIError | None:
         if self._should_block_content(scan, allow_sanitization=True):
             return None
+        if invocation_fails and (invocation_error := self._invocation_error(scan, already_blocks=False)) is not None:
+            return invocation_error
         if skipped_filter_fails and self._skipped_a_filter(scan):
             return ModelArmorAPIError("Model Armor skipped a filter, so the content was not fully scanned")
         if owes_a_rewrite and not self._get_sanitized_content(scan) and self._has_deidentify_match(scan):
@@ -758,11 +773,16 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             # masking fallback. Any finding must block, even when mask_request_content is enabled,
             # otherwise a PII-only (SDP deidentify) document would pass through unscrubbed.
             blocked = self._should_block_content(armor_response, allow_sanitization=False)
+            incomplete = self._invocation_error(armor_response, already_blocks=blocked)
             metadata["_model_armor_response"] = self._append_armor_response(
                 metadata.get("_model_armor_response"),
                 self._build_logging_response(armor_response),
             )
-            if blocked or metadata.get("_model_armor_status") == "blocked":
+            if (
+                blocked
+                or (incomplete is not None and fail_on_error)
+                or metadata.get("_model_armor_status") == "blocked"
+            ):
                 metadata["_model_armor_status"] = "blocked"
             else:
                 metadata["_model_armor_status"] = "success"
@@ -772,6 +792,8 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                     status_code=400,
                     detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
                 )
+            if incomplete is not None:
+                self._raise_if_fail_closed(incomplete)
 
     @log_guardrail_information
     async def async_pre_call_hook(
@@ -824,6 +846,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             #   This ensures each request logs its own Model Armor response instead of a potentially stale value
             #   overwritten by another coroutine.
             blocked: Final = self._should_block_content(armor_response, allow_sanitization=self.mask_request_content)
+            incomplete: Final = self._invocation_error(armor_response, already_blocks=blocked)
             if isinstance(data, dict):
                 _, metadata = get_or_create_metadata_bucket(data)  # ensures metadata exists and is unique per request
                 # Accumulate so a prior file scan on the same request is not overwritten by this text scan.
@@ -834,7 +857,11 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 # Pre-compute guardrail status for downstream logging. A blocked response will eventually raise
                 #   an HTTPException, however in scenarios where the caller decides to ignore the exception (e.g.
                 #   fail_on_error=False) we still want the correct status reflected.
-                if blocked or metadata.get("_model_armor_status") == "blocked":
+                if (
+                    blocked
+                    or (incomplete is not None and self.optional_params.get("fail_on_error", True))
+                    or metadata.get("_model_armor_status") == "blocked"
+                ):
                     metadata["_model_armor_status"] = "blocked"
                 else:
                     metadata["_model_armor_status"] = "success"
@@ -849,6 +876,9 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                     status_code=400,
                     detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
                 )
+
+            if incomplete is not None:
+                raise incomplete
 
             # If mask_request_content is enabled, update messages with sanitized content
             if self.mask_request_content:
@@ -918,6 +948,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             )
 
             blocked: Final = self._should_block_content(armor_response, allow_sanitization=self.mask_request_content)
+            incomplete: Final = self._invocation_error(armor_response, already_blocks=blocked)
             # Store the armor response for logging
             if isinstance(data, dict):
                 _, metadata = get_or_create_metadata_bucket(data)
@@ -926,7 +957,11 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                     metadata.get("_model_armor_response"),
                     self._build_logging_response(armor_response),
                 )
-                if blocked or metadata.get("_model_armor_status") == "blocked":
+                if (
+                    blocked
+                    or (incomplete is not None and self.optional_params.get("fail_on_error", True))
+                    or metadata.get("_model_armor_status") == "blocked"
+                ):
                     metadata["_model_armor_status"] = "blocked"
                 else:
                     metadata["_model_armor_status"] = "success"
@@ -941,6 +976,9 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                     status_code=400,
                     detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
                 )
+
+            if incomplete is not None:
+                raise incomplete
 
             # If mask_request_content is enabled, update messages with sanitized content
             if self.mask_request_content:
@@ -1000,7 +1038,12 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 if isinstance(response, ResponsesAPIResponse)
                 else self._should_block_content(armor_response, allow_sanitization=self.mask_response_content)
             )
-            self._log_post_call_armor_response(data, armor_response, blocked=blocked)
+            incomplete: Final = self._invocation_error(armor_response, already_blocks=blocked)
+            self._log_post_call_armor_response(
+                data,
+                armor_response,
+                blocked=blocked or (incomplete is not None and bool(self.optional_params.get("fail_on_error", True))),
+            )
 
             # Add guardrail to applied_guardrails BEFORE potential blocking
             # This ensures guardrail is recorded even when it blocks the request
@@ -1012,6 +1055,9 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                     status_code=400,
                     detail=self._build_block_error_detail("Response blocked by Model Armor", armor_response),
                 )
+
+            if incomplete is not None:
+                raise incomplete
 
             # If mask_response_content is enabled, update response with sanitized content
             if self.mask_response_content:
@@ -1125,12 +1171,19 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             content=message_text, source="model_response", request_data=request_data
         )
         blocked: Final = self._blocks_unmaskable_response(armor_response)
-        self._log_post_call_armor_response(request_data, armor_response, blocked=blocked)
+        incomplete: Final = self._invocation_error(armor_response, already_blocks=blocked)
+        self._log_post_call_armor_response(
+            request_data,
+            armor_response,
+            blocked=blocked or (incomplete is not None and bool(self.optional_params.get("fail_on_error", True))),
+        )
         if blocked:
             raise HTTPException(
                 status_code=400,
                 detail=self._build_block_error_detail("Response blocked by Model Armor", armor_response),
             )
+        if incomplete is not None:
+            raise incomplete
         return self._get_sanitized_content(armor_response)
 
     def _blocks_unmaskable_response(self, armor_response: _ModelArmorResponse) -> bool:
@@ -1384,12 +1437,17 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 content=content,
                 stream_events=all_chunks,
             )
+            incomplete: Final = self._invocation_error(armor_response, already_blocks=blocked)
 
             # Attach Model Armor response & status to this request's metadata to avoid race conditions
             if isinstance(request_data, dict):
                 _, metadata = get_or_create_metadata_bucket(request_data)
                 metadata["_model_armor_response"] = self._build_logging_response(armor_response)
-                metadata["_model_armor_status"] = "blocked" if blocked else "success"
+                metadata["_model_armor_status"] = (
+                    "blocked"
+                    if blocked or (incomplete is not None and self.optional_params.get("fail_on_error", True))
+                    else "success"
+                )
 
             # Add guardrail to applied_guardrails BEFORE potential blocking
             # This ensures guardrail is recorded even when it blocks the request
@@ -1403,6 +1461,9 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                         armor_response,
                     ),
                 )
+
+            if incomplete is not None:
+                raise incomplete
 
             if sanitized_content is not None and isinstance(assembled_response, ResponsesAPIResponse):
                 await self._responses_handler().spread_text_rewrite(
@@ -1491,6 +1552,10 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 skipped_filter_fails=fails_on_a_skipped_filter
                 and not (fails_open_on_error and (rescan or self._has_deidentify_match(scan))),
                 owes_a_rewrite=mask and not rescan,
+                invocation_fails=not (
+                    fails_open_on_error
+                    and (rescan or (self._should_block_content(scan, allow_sanitization=mask) and not logging_only))
+                ),
             )
             if incomplete is not None:
                 verbose_proxy_logger.error(str(incomplete))

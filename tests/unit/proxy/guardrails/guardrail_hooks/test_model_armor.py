@@ -887,6 +887,176 @@ async def test_model_armor_api_error_fail_open_file_scan(fail_on_error: bool):
         assert await guardrail._scan_request_files(messages=messages, data=data) is None
 
 
+def _incomplete_invocation_response(
+    invocation_result: str, filter_results: dict[str, object] | None = None
+) -> dict[str, object]:
+    return {
+        "sanitizationResult": {
+            "invocationResult": invocation_result,
+            "filterMatchState": "NO_MATCH_FOUND",
+            "filterResults": filter_results
+            or {"rai": {"raiFilterResult": {"matchState": "NO_MATCH_FOUND", "executionState": "EXECUTION_SUCCESS"}}},
+        }
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invocation_result", ["PARTIAL", "FAILURE"])
+@pytest.mark.parametrize("fail_on_error", [True, False])
+async def test_model_armor_incomplete_invocation_honors_fail_on_error_in_pre_call(
+    invocation_result: str, fail_on_error: bool
+):
+    """A 200 whose invocationResult is PARTIAL or FAILURE is not a clean scan, so
+    fail_on_error decides whether the prompt proceeds, exactly as for an API failure."""
+    guardrail = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        guardrail_name="model-armor-test",
+        fail_on_error=fail_on_error,
+    )
+    guardrail.make_model_armor_request = AsyncMock(return_value=_incomplete_invocation_response(invocation_result))
+    guardrail.should_run_guardrail = Mock(return_value=True)
+    request_data = {
+        "model": "gpt-4",
+        "messages": [{"role": "user", "content": "synthetic input"}],
+        "metadata": {},
+    }
+
+    if fail_on_error:
+        with pytest.raises(ModelArmorAPIError) as exc_info:
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=MagicMock(spec=DualCache),
+                data=request_data,
+                call_type="completion",
+            )
+        assert exc_info.value.detail == (f"Model Armor scan did not complete (invocationResult={invocation_result})")
+    else:
+        result = await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            cache=MagicMock(spec=DualCache),
+            data=request_data,
+            call_type="completion",
+        )
+        assert result is request_data
+
+
+@pytest.mark.asyncio
+async def test_model_armor_blocking_match_wins_over_incomplete_invocation_when_failing_open():
+    """A filter that already matched blocks on its own verdict, so an incomplete
+    invocation must not turn that block into a fail-open pass."""
+    guardrail = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        guardrail_name="model-armor-test",
+        fail_on_error=False,
+    )
+    guardrail.make_model_armor_request = AsyncMock(
+        return_value=_incomplete_invocation_response(
+            "PARTIAL",
+            {"rai": {"raiFilterResult": {"matchState": "MATCH_FOUND", "executionState": "EXECUTION_SUCCESS"}}},
+        )
+    )
+    guardrail.should_run_guardrail = Mock(return_value=True)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            cache=MagicMock(spec=DualCache),
+            data={
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "synthetic input"}],
+                "metadata": {},
+            },
+            call_type="completion",
+        )
+
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_on_error", [True, False])
+async def test_model_armor_incomplete_invocation_honors_fail_on_error_in_other_hooks(fail_on_error: bool):
+    """Moderation, post-call, streaming, and file scans treat a FAILURE invocation
+    the same way pre-call does instead of reading it as a clean result."""
+    guardrail = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        guardrail_name="model-armor-test",
+        fail_on_error=fail_on_error,
+    )
+    guardrail.make_model_armor_request = AsyncMock(return_value=_incomplete_invocation_response("FAILURE"))
+    guardrail.should_run_guardrail = Mock(return_value=True)
+    request_data = {
+        "model": "gpt-4",
+        "messages": [{"role": "user", "content": "synthetic input"}],
+        "metadata": {},
+    }
+    mock_llm_response = litellm.ModelResponse()
+    mock_llm_response.choices = [litellm.Choices(message=litellm.Message(content="model output"))]
+
+    async def mock_stream():
+        yield litellm.ModelResponseStream(
+            choices=[litellm.types.utils.StreamingChoices(delta=litellm.types.utils.Delta(content="streamed output"))]
+        )
+
+    pdf_b64 = base64.b64encode(b"%PDF-1.4 synthetic").decode()
+    file_messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "file",
+                    "file": {
+                        "file_data": f"data:application/pdf;base64,{pdf_b64}",
+                        "filename": "synthetic.pdf",
+                        "format": "application/pdf",
+                    },
+                }
+            ],
+        }
+    ]
+
+    if fail_on_error:
+        with pytest.raises(ModelArmorAPIError):
+            await guardrail.async_moderation_hook(
+                data=dict(request_data), user_api_key_dict=UserAPIKeyAuth(), call_type="completion"
+            )
+        with pytest.raises(ModelArmorAPIError):
+            await guardrail.async_post_call_success_hook(
+                data=dict(request_data), user_api_key_dict=UserAPIKeyAuth(), response=mock_llm_response
+            )
+        with pytest.raises(ModelArmorAPIError):
+            await guardrail._scan_request_files(messages=file_messages, data={"metadata": {}})
+    else:
+        assert (
+            await guardrail.async_moderation_hook(
+                data=dict(request_data), user_api_key_dict=UserAPIKeyAuth(), call_type="completion"
+            )
+            is not None
+        )
+        assert (
+            await guardrail.async_post_call_success_hook(
+                data=dict(request_data), user_api_key_dict=UserAPIKeyAuth(), response=mock_llm_response
+            )
+            is mock_llm_response
+        )
+        assert await guardrail._scan_request_files(messages=file_messages, data={"metadata": {}}) is None
+
+    chunks = []
+    async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+        user_api_key_dict=UserAPIKeyAuth(), response=mock_stream(), request_data=dict(request_data)
+    ):
+        chunks.append(chunk)
+
+    assert len(chunks) == 1
+    if fail_on_error:
+        assert isinstance(chunks[0], str)
+        assert "invocationResult=FAILURE" in chunks[0]
+    else:
+        assert isinstance(chunks[0], litellm.ModelResponseStream)
+
+
 def test_model_armor_hot_reload_null_stays_sanitized():
     """update_in_memory_litellm_params assigns raw fields; an explicit null in a
     hot-reloaded config must not disable sanitization."""
@@ -5993,6 +6163,44 @@ async def test_apply_guardrail_passes_a_response_model_armor_skipped_a_filter_on
     assert result["texts"] == ["a very large tool result"]
     entries: Final = request_data["metadata"]["standard_logging_guardrail_information"]
     assert [entry["guardrail_status"] for entry in entries] == ["guardrail_failed_to_respond"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invocation_result", ["PARTIAL", "FAILURE"])
+@pytest.mark.parametrize("fail_on_error", [True, False])
+async def test_apply_guardrail_honors_fail_on_error_for_an_incomplete_invocation(
+    invocation_result: str, fail_on_error: bool
+):
+    guardrail = _post_mcp_call_guardrail([_incomplete_invocation_response(invocation_result)], fail_on_error=fail_on_error)
+    inputs = {"texts": ["a very large tool result"]}
+    request_data: Final[dict] = {"metadata": {}}
+
+    if fail_on_error:
+        with pytest.raises(ModelArmorAPIError) as withheld:
+            await guardrail.apply_guardrail(inputs=inputs, request_data=request_data, input_type="response")
+        assert withheld.value.detail == (f"Model Armor scan did not complete (invocationResult={invocation_result})")
+    else:
+        result = await guardrail.apply_guardrail(inputs=inputs, request_data=request_data, input_type="response")
+        assert result is inputs
+
+    entries: Final = request_data["metadata"]["standard_logging_guardrail_information"]
+    assert [entry["guardrail_status"] for entry in entries] == ["guardrail_failed_to_respond"]
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_blocks_a_deidentify_match_on_an_incomplete_invocation_when_failing_open():
+    """With masking off a de-identify match blocks on its own verdict, so a PARTIAL
+    invocation must not turn that block into a fail-open pass."""
+    incomplete_deidentified = _deidentified_armor_response("ssn [REDACTED]")
+    cast(dict, incomplete_deidentified["sanitizationResult"])["invocationResult"] = "PARTIAL"
+    guardrail = _post_mcp_call_guardrail([incomplete_deidentified], mask_response_content=False, fail_on_error=False)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await guardrail.apply_guardrail(
+            inputs={"texts": ["ssn 078-05-1120"]}, request_data={"metadata": {}}, input_type="response"
+        )
+
+    assert exc_info.value.status_code == 400
 
 
 @pytest.mark.asyncio
