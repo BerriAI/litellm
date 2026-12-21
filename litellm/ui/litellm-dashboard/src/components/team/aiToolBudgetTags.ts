@@ -4,6 +4,7 @@ export const AI_TOOL_TAG_PREFIX = "LITELLM_AI_TOOL:";
 
 export type TagBudgetRow = {
   name: string;
+  models?: readonly string[] | null;
   spend?: number | null;
   litellm_budget_table?: {
     max_budget?: number | null;
@@ -55,7 +56,7 @@ export const toToolBudgets = (tags: readonly TagBudgetRow[], teamId: string, use
         max_budget: budget?.max_budget ?? null,
         budget_duration: budget?.budget_duration ?? null,
         budget_reset_at: budget?.budget_reset_at ?? null,
-        tag_exists: true,
+        tag_exists: tag.models != null,
       },
     ];
   });

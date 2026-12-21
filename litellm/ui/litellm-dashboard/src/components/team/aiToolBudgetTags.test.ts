@@ -26,11 +26,17 @@ describe("toToolBudgets", () => {
   const tags = [
     {
       name: "LITELLM_AI_TOOL:cursor:team:demo",
+      models: [],
       spend: 1.5,
       litellm_budget_table: { max_budget: 2, budget_duration: "7d", budget_reset_at: "2026-12-07T00:00:00Z" },
     },
-    { name: "LITELLM_AI_TOOL:cursor:team:demo:user:alice", spend: 0.5, litellm_budget_table: { max_budget: 1 } },
-    { name: "LITELLM_AI_TOOL:user-agent:my-cli:team:demo", spend: 0.25 },
+    {
+      name: "LITELLM_AI_TOOL:cursor:team:demo:user:alice",
+      models: [],
+      spend: 0.5,
+      litellm_budget_table: { max_budget: 1 },
+    },
+    { name: "LITELLM_AI_TOOL:user-agent:my-cli:team:demo", models: [], spend: 0.25 },
     { name: "LITELLM_AI_TOOL:cursor:team:demo-2", spend: 9 },
     { name: "LITELLM_AI_TOOL:cursor:team:other:user:alice", spend: 9 },
     { name: "cursor:team:demo", spend: 9 },
@@ -69,6 +75,21 @@ describe("toToolBudgets", () => {
         tag_exists: true,
       },
     ]);
+  });
+
+  it("marks a tag that only has usage history as not stored, so saving a limit creates it again", () => {
+    const [deleted] = toToolBudgets([{ name: "LITELLM_AI_TOOL:cursor:team:demo", models: null }], "demo");
+    expect(deleted.tag_exists).toBe(false);
+    expect(
+      tagWriteFor(deleted, "demo", undefined, { tool_id: "cursor", max_budget: 4, budget_duration: null }),
+    ).toEqual({
+      path: "/tag/new",
+      body: {
+        name: "LITELLM_AI_TOOL:cursor:team:demo",
+        description: "AI tool budget for cursor, team demo",
+        max_budget: 4,
+      },
+    });
   });
 });
 

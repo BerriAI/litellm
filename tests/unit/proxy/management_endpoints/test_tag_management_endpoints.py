@@ -2090,6 +2090,47 @@ def test_tag_info_and_tag_list_return_the_spend_charged_to_the_tag(monkeypatch):
     assert [tag["spend"] for tag in list_response.json()] == [1.25]
 
 
+class _OneKeyTable:
+    async def find_many(self, where: object) -> list[SimpleNamespace]:
+        return [SimpleNamespace(token="hashed-key")]
+
+
+class _SharedTagSpend:
+    async def group_by(self, by: object, where: object, min: object, max: object) -> list[dict[str, object]]:
+        return [{"tag": "routed-tag", "_min": {"created_at": None}, "_max": {"updated_at": None}}]
+
+
+def test_tag_info_and_tag_list_hide_the_tag_wide_spend_from_an_internal_user(monkeypatch):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    monkeypatch.setattr(
+        proxy_server,
+        "prisma_client",
+        SimpleNamespace(
+            db=SimpleNamespace(
+                litellm_tagtable=_StoredTagTable(None),
+                litellm_dailytagspend=_SharedTagSpend(),
+                litellm_verificationtoken=_OneKeyTable(),
+            )
+        ),
+    )
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="test-user-123", user_role=LitellmUserRoles.INTERNAL_USER
+    )
+    try:
+        info_response = client.post("/tag/info", json={"names": ["routed-tag"]})
+        list_response = client.get("/tag/list")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert info_response.status_code == 200, info_response.text
+    assert "spend" not in info_response.json()["routed-tag"]
+    assert list_response.status_code == 200, list_response.text
+    assert [tag["name"] for tag in list_response.json()] == ["routed-tag"]
+    assert "spend" not in list_response.json()[0]
+
+
 class _OnlyExistingTagTable:
     async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
         return SimpleNamespace(tag_name="existing-tag") if where["tag_name"] == "existing-tag" else None

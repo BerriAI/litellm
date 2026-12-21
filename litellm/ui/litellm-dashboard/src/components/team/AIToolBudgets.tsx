@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { backgroundFetchClient } from "@/lib/http/api";
+import { ApiError } from "@/lib/http/client";
 import { toast } from "@/lib/toast";
 import { formatNumberWithCommas } from "@/utils/dataUtils";
 import {
@@ -49,10 +50,19 @@ const saveBudget = async (
     change,
   );
   if (write === null) return;
-  const { error } =
-    write.path === "/tag/new"
-      ? await backgroundFetchClient.POST("/tag/new", { body: write.body })
-      : await backgroundFetchClient.POST("/tag/update", { body: write.body });
+  if (write.path === "/tag/new") {
+    try {
+      const { error } = await backgroundFetchClient.POST("/tag/new", { body: write.body });
+      if (error) throw error;
+      return;
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 400) throw error;
+    }
+  }
+  const { name, max_budget } = write.body;
+  const { error } = await backgroundFetchClient.POST("/tag/update", {
+    body: { name, max_budget, budget_duration: change.budget_duration },
+  });
   if (error) throw error;
 };
 
@@ -61,7 +71,7 @@ const isSubcent = (value: number) => value > 0 && value < 0.01;
 const money = (value: number) => (isSubcent(value) ? belowCent : `$${formatNumberWithCommas(value, 2)}`);
 const inputAmount = (value: number | null | undefined) => {
   if (value == null) return "";
-  return isSubcent(value) ? belowCent : formatNumberWithCommas(value, 2).replaceAll(",", "");
+  return isSubcent(value) ? value.toFixed(12).replace(/0+$/, "") : formatNumberWithCommas(value, 2).replaceAll(",", "");
 };
 const parseAmount = (draft: string | undefined, saved: number | null) => {
   if (draft === undefined) return saved;

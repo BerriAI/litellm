@@ -8,6 +8,7 @@ type Write = { path: string; body: unknown };
 
 const tag = (name: string, spend: number, max_budget: number | null, budget_duration = "30d"): TagBudgetRow => ({
   name,
+  models: [],
   spend,
   litellm_budget_table: { max_budget, budget_duration, budget_reset_at: "2026-12-07T00:00:00Z" },
 });
@@ -99,4 +100,32 @@ it("updates an existing team tag budget in place and clears its limit without de
   await waitFor(() =>
     expect(writes[1]).toEqual({ path: "/tag/update", body: { name, max_budget: null, budget_duration: "30d" } }),
   );
+});
+
+it("shows a limit under one cent as the exact amount in the editor", async () => {
+  stubTags([tag("LITELLM_AI_TOOL:cursor:team:demo", 0, 0.000001)]);
+  renderWithProviders(<AIToolBudgets teamId="demo" />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "Edit Cursor limit" }));
+
+  expect(screen.getByRole("textbox", { name: "Cursor limit (USD)" })).toHaveValue("0.000001");
+});
+
+it("updates the tag when creating it is refused because it already exists", async () => {
+  const name = "LITELLM_AI_TOOL:claude-code:team:demo";
+  const writes: Write[] = [];
+  vi.stubGlobal("fetch", async (request: Request) => {
+    if (request.method === "GET") return jsonResponse([]);
+    const path = new URL(request.url).pathname;
+    writes.push({ path, body: await request.json() });
+    return path === "/tag/new" ? jsonResponse({ detail: `Tag ${name} already exists` }, 400) : jsonResponse({});
+  });
+  renderWithProviders(<AIToolBudgets teamId="demo" />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "Set Claude Code limit" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Claude Code limit (USD)" }), { target: { value: "5" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save Claude Code limit" }));
+
+  await waitFor(() => expect(writes.map(({ path }) => path)).toEqual(["/tag/new", "/tag/update"]));
+  expect(writes[1].body).toEqual({ name, max_budget: 5, budget_duration: "30d" });
 });
