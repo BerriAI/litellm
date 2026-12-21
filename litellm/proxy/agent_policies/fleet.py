@@ -6,7 +6,7 @@ import json
 import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Final, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
@@ -18,15 +18,20 @@ from litellm.repositories.table_repositories import AgentPolicyFetchStateReposit
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
-FleetRolloutState = Literal["on_latest", "stale", "never_fetched"]
+FleetRolloutState: TypeAlias = Literal["on_latest", "stale", "never_fetched"]
 
 _UNCHANGED_304_DEBOUNCE_SECONDS: Final[float] = 15.0 * 60.0
 _MAX_CACHE_ENTRIES: Final[int] = 10_000
+_MAX_ORG_TEAMS: Final[int] = 1_000
 _STR_TUPLE_ADAPTER: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
 
+_FetchCacheKey: TypeAlias = tuple[str, str]
+_FetchCacheVal: TypeAlias = tuple[str, float]
+_ScopeTuple: TypeAlias = tuple[str | None, str | None, str | None]
+
 # Maps (key_hash, harness) -> (last_policy_checksum, last_write_monotonic_ts)
-_FETCH_STATE_WRITE_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
-_BACKGROUND_TASKS: set[asyncio.Task[None]] = set()
+_FETCH_STATE_WRITE_CACHE: Final[dict[_FetchCacheKey, _FetchCacheVal]] = {}  # mutable-ok: bounded 15-min debounce cache
+_BACKGROUND_TASKS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: tracks live background asyncio tasks
 
 
 class FleetItemStatus(BaseModel):
@@ -214,7 +219,7 @@ def schedule_fetch_state_write(
         return
 
 
-def _token_scope_filter(scope_type: ScopeType, scope_id: str) -> dict[str, object]:
+def _token_scope_filter(scope_type: ScopeType, scope_id: str) -> Mapping[str, object]:
     if scope_type == "team" and scope_id:
         return {"team_id": scope_id}
     if scope_type == "org" and scope_id:
@@ -224,18 +229,14 @@ def _token_scope_filter(scope_type: ScopeType, scope_id: str) -> dict[str, objec
     return {}
 
 
-async def _resolve_checksum_for_tuple(
+async def _resolve_checksum_uncached(
     *,
     prisma_client: "PrismaClient",
     general_settings: Mapping[str, object],
     org_id: str | None,
     team_id: str | None,
     user_id: str | None,
-    cache: dict[tuple[str | None, str | None, str | None], str | None],
 ) -> str | None:
-    cache_key: Final = (org_id, team_id, user_id)
-    if cache_key in cache:
-        return cache[cache_key]
     merged: Final = await service.resolve_effective_policy(
         prisma_client=prisma_client,
         general_settings=general_settings,
@@ -244,9 +245,7 @@ async def _resolve_checksum_for_tuple(
         user_id=user_id,
     )
     settings: Final = extract_claude_code_settings(merged) if merged is not None else None
-    checksum: Final = compute_harness_checksum(settings) if settings is not None else None
-    cache[cache_key] = checksum
-    return checksum
+    return compute_harness_checksum(settings) if settings is not None else None
 
 
 def _classify_item(fetched_checksum: str | None, expected_checksum: str | None) -> FleetRolloutState:
@@ -260,29 +259,34 @@ def _classify_item(fetched_checksum: str | None, expected_checksum: str | None) 
 def _is_token_active(tok: object, now_utc: datetime) -> bool:
     if bool(getattr(tok, "blocked", False)):
         return False
-    expires: object = getattr(tok, "expires", None)
+    expires: Final[object] = getattr(tok, "expires", None)
     if isinstance(expires, datetime):
-        exp_utc = expires if expires.tzinfo is not None else expires.replace(tzinfo=timezone.utc)
+        exp_utc: Final = expires if expires.tzinfo is not None else expires.replace(tzinfo=timezone.utc)
         if exp_utc <= now_utc:
             return False
     elif isinstance(expires, str) and expires.strip():
         try:
-            parsed = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+            parsed: Final = datetime.fromisoformat(expires.replace("Z", "+00:00"))
         except ValueError:
             return True
-        exp_utc = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
-        if exp_utc <= now_utc:
+        parsed_utc: Final = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+        if parsed_utc <= now_utc:
             return False
     return True
 
 
 @runtime_checkable
 class _FindManyTable(Protocol):
-    async def find_many(self, **kwargs: object) -> Sequence[object]: ...
+    async def find_many(
+        self,
+        *,
+        where: Mapping[str, object] | None = None,
+        take: int | None = None,
+    ) -> Sequence[object]: ...
 
 
 def _get_find_many_table(prisma_client: "PrismaClient", attr: str) -> _FindManyTable | None:
-    candidate: object = getattr(prisma_client.db, attr, None)
+    candidate: Final[object] = getattr(prisma_client.db, attr, None)
     if isinstance(candidate, _FindManyTable):
         return candidate
     return None
@@ -290,39 +294,74 @@ def _get_find_many_table(prisma_client: "PrismaClient", attr: str) -> _FindManyT
 
 async def _load_team_org_map(
     prisma_client: "PrismaClient",
-    team_ids: list[str],
-) -> dict[str, str]:
+    team_ids: Sequence[str],
+) -> Mapping[str, str]:
     if not team_ids:
         return {}
     team_table: Final = _get_find_many_table(prisma_client, "litellm_teamtable")
     if team_table is None:
         return {}
-    rows: Final[Sequence[object]] = await team_table.find_many(where={"team_id": {"in": sorted(set(team_ids))}})
-    mapping: dict[str, str] = {}
-    for row in rows:
-        tid: object = getattr(row, "team_id", None)
-        oid: object = getattr(row, "organization_id", None)
-        if tid and oid:
-            mapping[str(tid)] = str(oid)
-    return mapping
+    unique_ids: Final = sorted(set(team_ids))
+    rows: Final[Sequence[object]] = await team_table.find_many(
+        where={"team_id": {"in": unique_ids}},  # bounded-ok: at most limit + 1 distinct team IDs (<= 501)
+    )
+    return {
+        str(tid): str(oid)
+        for row in rows
+        if (tid := getattr(row, "team_id", None)) and (oid := getattr(row, "organization_id", None))
+    }
 
 
 async def _load_org_team_ids(
     prisma_client: "PrismaClient",
     org_id: str,
-) -> list[str]:
+) -> tuple[str, ...]:
     if not org_id:
-        return []
+        return ()
     team_table: Final = _get_find_many_table(prisma_client, "litellm_teamtable")
     if team_table is None:
-        return []
-    rows: Final[Sequence[object]] = await team_table.find_many(where={"organization_id": org_id})
-    result: list[str] = []
-    for row in rows:
-        tid: object = getattr(row, "team_id", None)
-        if tid:
-            result.append(str(tid))
-    return result
+        return ()
+    rows: Final[Sequence[object]] = await team_table.find_many(
+        where={"organization_id": org_id},
+        take=_MAX_ORG_TEAMS,
+    )
+    return tuple(str(tid) for row in rows if (tid := getattr(row, "team_id", None)))
+
+
+async def _load_active_tokens(
+    *,
+    prisma_client: "PrismaClient",
+    scope_type: ScopeType,
+    normalized_id: str,
+    org_team_ids: tuple[str, ...],
+    effective_now: datetime,
+    limit: int,
+) -> tuple[object, ...]:
+    verification_table: Final = _get_find_many_table(prisma_client, "litellm_verificationtoken")
+    if verification_table is None:
+        return ()
+    base_clauses: Final[tuple[Mapping[str, object], ...]] = (
+        {"OR": [{"blocked": None}, {"blocked": False}]},
+        {"OR": [{"expires": None}, {"expires": {"gt": effective_now}}]},
+    )
+    if scope_type == "org" and normalized_id and org_team_ids:
+        org_clause: Final[Mapping[str, object]] = {
+            "OR": [
+                {"organization_id": normalized_id},
+                {
+                    "organization_id": None,
+                    "team_id": {"in": list(org_team_ids)},  # bounded-ok: capped by _MAX_ORG_TEAMS (1000)
+                },
+            ]
+        }
+        token_where: Final[Mapping[str, object]] = {"AND": [*base_clauses, org_clause]}
+    else:
+        token_where = {
+            **_token_scope_filter(scope_type, normalized_id),
+            "AND": list(base_clauses),
+        }
+    found_tokens: Final[Sequence[object]] = await verification_table.find_many(where=token_where, take=limit)
+    return tuple(tok for tok in found_tokens if _is_token_active(tok, effective_now))[:limit]
 
 
 async def get_fleet_status(
@@ -337,44 +376,47 @@ async def get_fleet_status(
 ) -> FleetStatusResponse:
     normalized_id: Final = "" if scope_type == "global" else scope_id.strip()
     effective_now: Final = datetime.now(timezone.utc) if now_utc is None else now_utc
-    checksum_cache: dict[tuple[str | None, str | None, str | None], str | None] = {}
+    checksum_cache: Final[dict[_ScopeTuple, str | None]] = {}  # mutable-ok: per-request memoization cache
 
-    org_team_ids: list[str] = []
-    if scope_type == "org" and normalized_id:
-        org_team_ids = await _load_org_team_ids(prisma_client, normalized_id)
+    async def _resolve_checksum(
+        org_id: str | None,
+        team_id: str | None,
+        user_id: str | None,
+    ) -> str | None:
+        cache_key: Final = (org_id, team_id, user_id)
+        if cache_key in checksum_cache:
+            return checksum_cache[cache_key]
+        checksum: Final = await _resolve_checksum_uncached(
+            prisma_client=prisma_client,
+            general_settings=general_settings,
+            org_id=org_id,
+            team_id=team_id,
+            user_id=user_id,
+        )
+        checksum_cache[cache_key] = checksum
+        return checksum
 
-    token_rows: list[object] = []
-    verification_table: Final = _get_find_many_table(prisma_client, "litellm_verificationtoken")
-    if verification_table is not None:
-        active_clauses: list[dict[str, object]] = [
-            {"OR": [{"blocked": None}, {"blocked": False}]},
-            {"OR": [{"expires": None}, {"expires": {"gt": effective_now}}]},
-        ]
-        if scope_type == "org" and normalized_id and org_team_ids:
-            active_clauses.append(
-                {
-                    "OR": [
-                        {"organization_id": normalized_id},
-                        {"organization_id": None, "team_id": {"in": org_team_ids}},
-                    ]
-                }
-            )
-            token_where: dict[str, object] = {"AND": active_clauses}
-        else:
-            token_where = {
-                **_token_scope_filter(scope_type, normalized_id),
-                "AND": active_clauses,
-            }
-        found_tokens: Sequence[object] = await verification_table.find_many(where=token_where, take=limit)
-        token_rows = [tok for tok in found_tokens if _is_token_active(tok, effective_now)][:limit]
+    org_team_ids: Final[tuple[str, ...]] = (
+        await _load_org_team_ids(prisma_client, normalized_id) if scope_type == "org" and normalized_id else ()
+    )
+    token_rows: Final[tuple[object, ...]] = await _load_active_tokens(
+        prisma_client=prisma_client,
+        scope_type=scope_type,
+        normalized_id=normalized_id,
+        org_team_ids=org_team_ids,
+        effective_now=effective_now,
+        limit=limit,
+    )
 
-    team_ids_to_resolve: list[str] = [
-        str(tid)
-        for tok in token_rows
-        if not getattr(tok, "organization_id", None) and (tid := getattr(tok, "team_id", None))
-    ]
-    if scope_type == "team" and normalized_id:
-        team_ids_to_resolve.append(normalized_id)
+    extra_team_ids: Final[tuple[str, ...]] = (normalized_id,) if scope_type == "team" and normalized_id else ()
+    team_ids_to_resolve: Final[tuple[str, ...]] = (
+        tuple(
+            str(tid)
+            for tok in token_rows
+            if not getattr(tok, "organization_id", None) and (tid := getattr(tok, "team_id", None))
+        )
+        + extra_team_ids
+    )
     team_org_map: Final = await _load_team_org_map(prisma_client, team_ids_to_resolve)
 
     scope_org_id: Final[str | None] = (
@@ -382,66 +424,66 @@ async def get_fleet_status(
         if scope_type == "org" and normalized_id
         else (team_org_map.get(normalized_id) if scope_type == "team" and normalized_id else None)
     )
-    current_checksum: Final = await _resolve_checksum_for_tuple(
-        prisma_client=prisma_client,
-        general_settings=general_settings,
+    current_checksum: Final = await _resolve_checksum(
         org_id=scope_org_id,
         team_id=normalized_id if scope_type == "team" else None,
         user_id=normalized_id if scope_type == "user" else None,
-        cache=checksum_cache,
     )
 
-    selected_hashes: Final = [str(getattr(tok, "token", "") or "") for tok in token_rows if getattr(tok, "token", None)]
+    selected_hashes: Final[tuple[str, ...]] = tuple(
+        str(getattr(tok, "token", "") or "") for tok in token_rows if getattr(tok, "token", None)
+    )
 
-    fetch_by_hash: dict[str, object] = {}
-    if selected_hashes:
-        fetch_rows: Final = await AgentPolicyFetchStateRepository(prisma_client).table.find_many(
-            where={"harness": harness, "key_hash": {"in": selected_hashes}},
+    fetch_rows: Final[Sequence[object]] = (
+        await AgentPolicyFetchStateRepository(prisma_client).table.find_many(
+            where={
+                "harness": harness,
+                "key_hash": {"in": list(selected_hashes)},  # bounded-ok: bounded by fleet query limit (<= 500)
+            },
         )
-        fetch_by_hash = {str(getattr(row, "key_hash", "")): row for row in fetch_rows}
+        if selected_hashes
+        else ()
+    )
+    fetch_by_hash: Final[Mapping[str, object]] = {str(getattr(row, "key_hash", "")): row for row in fetch_rows}
 
-    items: list[FleetItemStatus] = []
-
-    for tok in token_rows:
-        key_hash = str(getattr(tok, "token", "") or "")
-        if not key_hash:
-            continue
-        state = fetch_by_hash.get(key_hash)
-        tok_org = getattr(tok, "organization_id", None)
-        tok_team = getattr(tok, "team_id", None)
-        tok_user = getattr(tok, "user_id", None)
-        effective_org: str | None = str(tok_org) if tok_org else (team_org_map.get(str(tok_team)) if tok_team else None)
-        expected = await _resolve_checksum_for_tuple(
-            prisma_client=prisma_client,
-            general_settings=general_settings,
+    async def _build_item(tok: object) -> FleetItemStatus:
+        key_hash: Final = str(getattr(tok, "token", "") or "")
+        state: Final = fetch_by_hash.get(key_hash)
+        tok_org: Final = getattr(tok, "organization_id", None)
+        tok_team: Final = getattr(tok, "team_id", None)
+        tok_user: Final = getattr(tok, "user_id", None)
+        effective_org: Final[str | None] = (
+            str(tok_org) if tok_org else (team_org_map.get(str(tok_team)) if tok_team else None)
+        )
+        expected: Final = await _resolve_checksum(
             org_id=effective_org,
             team_id=str(tok_team) if tok_team else None,
             user_id=str(tok_user) if tok_user else None,
-            cache=checksum_cache,
         )
-        fetched_checksum = str(getattr(state, "policy_checksum", "")) if state is not None else None
-        raw_layers: object = getattr(state, "layers_applied", ()) if state is not None else ()
-        layers = _STR_TUPLE_ADAPTER.validate_python(raw_layers or ())
-        status = _classify_item(fetched_checksum, expected)
-        items.append(
-            FleetItemStatus(
-                key_hash=key_hash,
-                key_alias=getattr(tok, "key_alias", None) or (getattr(state, "key_alias", None) if state else None),
-                user_id=str(tok_user) if tok_user else None,
-                team_id=str(tok_team) if tok_team else None,
-                org_id=effective_org,
-                fetched_checksum=fetched_checksum,
-                expected_checksum=expected,
-                layers_applied=layers,
-                last_status_code=getattr(state, "last_status_code", None) if state is not None else None,
-                last_fetched_at=getattr(state, "last_fetched_at", None) if state is not None else None,
-                status=status,
-            )
+        fetched_checksum: Final = str(getattr(state, "policy_checksum", "")) if state is not None else None
+        raw_layers: Final[object] = getattr(state, "layers_applied", ()) if state is not None else ()
+        layers: Final = _STR_TUPLE_ADAPTER.validate_python(raw_layers or ())
+        status: Final = _classify_item(fetched_checksum, expected)
+        return FleetItemStatus(
+            key_hash=key_hash,
+            key_alias=getattr(tok, "key_alias", None) or (getattr(state, "key_alias", None) if state else None),
+            user_id=str(tok_user) if tok_user else None,
+            team_id=str(tok_team) if tok_team else None,
+            org_id=effective_org,
+            fetched_checksum=fetched_checksum,
+            expected_checksum=expected,
+            layers_applied=layers,
+            last_status_code=getattr(state, "last_status_code", None) if state is not None else None,
+            last_fetched_at=getattr(state, "last_fetched_at", None) if state is not None else None,
+            status=status,
         )
 
-    on_latest = sum(1 for item in items if item.status == "on_latest")
-    stale = sum(1 for item in items if item.status == "stale")
-    never_fetched = sum(1 for item in items if item.status == "never_fetched")
+    valid_tokens: Final[tuple[object, ...]] = tuple(tok for tok in token_rows if getattr(tok, "token", None))
+    items: Final[tuple[FleetItemStatus, ...]] = tuple([await _build_item(tok) for tok in valid_tokens])
+
+    on_latest: Final = sum(1 for item in items if item.status == "on_latest")
+    stale: Final = sum(1 for item in items if item.status == "stale")
+    never_fetched: Final = sum(1 for item in items if item.status == "never_fetched")
 
     return FleetStatusResponse(
         scope_type=scope_type,
@@ -452,5 +494,5 @@ async def get_fleet_status(
         on_latest=on_latest,
         stale=stale,
         never_fetched=never_fetched,
-        items=tuple(items),
+        items=items,
     )
