@@ -2088,6 +2088,15 @@ def _deserialize_json_list(data: object) -> _EnvVarList | None:
     return [item.model_dump(mode="json") if hasattr(item, "model_dump") else item for item in data]
 
 
+def _config_description_as_text(raw_description: object) -> str | None:
+    """Return a config file ``description`` as text.
+
+    YAML parses unquoted values like ``2024``, ``true`` or a date as
+    non-string types, which ``MCPServer`` rejects.
+    """
+    return None if raw_description is None else str(raw_description)
+
+
 def _normalize_mcp_server_cost_info(mcp_info: MCPInfo) -> None:
     """Coerce ``mcp_server_cost_info`` numeric fields to ``float`` at ingest.
 
@@ -3044,8 +3053,7 @@ class MCPServerManager:
             # Set default values for core fields if not present
             if "server_name" not in mcp_info:
                 mcp_info["server_name"] = server_name
-            raw_description: object = server_config.get("description")
-            config_description: str | None = None if raw_description is None else str(raw_description)
+            config_description: str | None = _config_description_as_text(server_config.get("description"))
             if "description" not in mcp_info and config_description:
                 mcp_info["description"] = config_description
             _normalize_mcp_server_cost_info(mcp_info)
