@@ -2,7 +2,7 @@ import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, NonNegativeInt, PositiveInt, TypeAdapter, ValidationError
@@ -38,6 +38,9 @@ class _CohereRerankInput(BaseModel):
     documents: tuple[str | Mapping[str, object], ...]
     top_n: PositiveInt | None = None
     return_documents: bool | None = None
+    truncate: bool | None = None
+    truncation_direction: Literal["Left", "Right"] | None = None
+    raw_scores: bool | None = None
 
 
 class _TeiRerankItem(BaseModel):
@@ -50,6 +53,7 @@ class _TeiRerankItem(BaseModel):
 _TEI_RERANK_ITEMS: Final = TypeAdapter(tuple[_TeiRerankItem, ...], config=ConfigDict(hide_input_in_errors=True))
 _REGION: Final = TypeAdapter(str)
 TEI_MAX_CLIENT_BATCH_SIZE: Final = 32
+_TEI_OPTIONS: Final = frozenset({"truncate", "truncation_direction", "raw_scores"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,16 +61,39 @@ class TeiRerankBatch:
     offset: int
     query: str
     texts: tuple[str, ...]
+    options: Mapping[str, bool | str]
 
     def body(self) -> bytes:
-        return json.dumps({"query": self.query, "texts": self.texts}).encode("utf-8")
+        return json.dumps({"query": self.query, "texts": self.texts, **self.options}).encode("utf-8")
+
+
+def _first_problem(error: ValidationError) -> str:
+    problem: Final = error.errors(include_url=False)[0]
+    location: Final = ".".join(str(part) for part in problem["loc"])
+    return f"{location}: {problem['msg']}" if location else problem["msg"]
 
 
 def _rerank_input(optional_rerank_params: Mapping[str, object]) -> _CohereRerankInput:
     try:
         return _CohereRerankInput.model_validate(optional_rerank_params)
     except ValidationError as error:
-        raise SagemakerError(status_code=400, message=f"Invalid SageMaker rerank request: {error}") from error
+        raise SagemakerError(
+            status_code=400, message=f"Invalid SageMaker rerank request: {_first_problem(error)}"
+        ) from error
+
+
+def _tei_options(rerank_input: _CohereRerankInput) -> Mapping[str, bool | str]:
+    return MappingProxyType(
+        {
+            name: value
+            for name, value in (
+                ("truncate", rerank_input.truncate),
+                ("truncation_direction", rerank_input.truncation_direction),
+                ("raw_scores", rerank_input.raw_scores),
+            )
+            if value is not None
+        }
+    )
 
 
 def _document_text(document: str | Mapping[str, object]) -> str:
@@ -108,8 +135,11 @@ class SagemakerRerankConfig(BaseRerankConfig):
         optional_params: Mapping[str, object] | None = None,
     ) -> str:
         params: Final = optional_params or _NO_PARAMS
-        custom_url: Final = api_base or params.get("sagemaker_base_url")
-        if isinstance(custom_url, str) and custom_url:
+        sagemaker_base_url: Final = params.get("sagemaker_base_url")
+        custom_url: Final = (
+            sagemaker_base_url if isinstance(sagemaker_base_url, str) and sagemaker_base_url else api_base
+        )
+        if custom_url:
             return custom_url
         region: Final = _REGION.validate_python(params.get("aws_region_name"))
         return f"https://runtime.sagemaker.{region}.{get_aws_dns_suffix(region)}/endpoints/{model}/invocations"
@@ -129,7 +159,7 @@ class SagemakerRerankConfig(BaseRerankConfig):
         return {"Content-Type": "application/json", **headers, **component_header}
 
     def get_supported_cohere_rerank_params(self, model: str) -> list[str]:  # mutable-ok: BaseRerankConfig contract
-        return ["query", "documents", "top_n", "return_documents"]
+        return ["query", "documents", "top_n", "return_documents", *sorted(_TEI_OPTIONS)]
 
     def map_cohere_rerank_params(
         self,
@@ -164,7 +194,16 @@ class SagemakerRerankConfig(BaseRerankConfig):
                 llm_provider="sagemaker",
                 model=model,
             )
-        return {"query": query, "documents": documents, "top_n": top_n, "return_documents": return_documents}
+        tei_options: Final = {
+            name: value for name, value in (non_default_params or _NO_PARAMS).items() if name in _TEI_OPTIONS
+        }
+        return {
+            "query": query,
+            "documents": documents,
+            "top_n": top_n,
+            "return_documents": return_documents,
+            **tei_options,
+        }
 
     def transform_rerank_request(
         self,
@@ -174,26 +213,31 @@ class SagemakerRerankConfig(BaseRerankConfig):
         litellm_params: Mapping[str, object] | None = None,
     ) -> dict[str, object]:  # mutable-ok: BaseRerankConfig contract
         rerank_input: Final = _rerank_input(optional_rerank_params)
-        return {"query": rerank_input.query, "texts": list(_document_texts(rerank_input))}
+        return {"query": rerank_input.query, "texts": list(_document_texts(rerank_input)), **_tei_options(rerank_input)}
 
     def tei_batches(self, optional_rerank_params: Mapping[str, object]) -> tuple[TeiRerankBatch, ...]:
         rerank_input: Final = _rerank_input(optional_rerank_params)
         texts: Final = _document_texts(rerank_input)
+        if not texts:
+            raise SagemakerError(status_code=400, message="SageMaker rerank needs at least one document")
+        options: Final = _tei_options(rerank_input)
         return tuple(
             TeiRerankBatch(
-                offset=offset, query=rerank_input.query, texts=texts[offset : offset + TEI_MAX_CLIENT_BATCH_SIZE]
+                offset=offset,
+                query=rerank_input.query,
+                texts=texts[offset : offset + TEI_MAX_CLIENT_BATCH_SIZE],
+                options=options,
             )
-            for offset in range(0, max(len(texts), 1), TEI_MAX_CLIENT_BATCH_SIZE)
+            for offset in range(0, len(texts), TEI_MAX_CLIENT_BATCH_SIZE)
         )
 
     def tei_batch_items(self, content: bytes, batch: TeiRerankBatch) -> tuple[_TeiRerankItem, ...]:
         try:
             items: Final = _TEI_RERANK_ITEMS.validate_json(content)
         except ValidationError as error:
-            raise _not_a_tei_reply(str(error)) from error
-        out_of_range: Final = tuple(item.index for item in items if item.index >= len(batch.texts))
-        if out_of_range:
-            raise _not_a_tei_reply(f"index {out_of_range[0]} is past the {len(batch.texts)} texts sent")
+            raise _not_a_tei_reply(_first_problem(error)) from error
+        if tuple(sorted(item.index for item in items)) != tuple(range(len(batch.texts))):
+            raise _not_a_tei_reply(f"it must rank each of the {len(batch.texts)} texts sent exactly once")
         return tuple(item.model_copy(update={"index": item.index + batch.offset}) for item in items)
 
     def ranked_response(
@@ -220,7 +264,9 @@ class SagemakerRerankConfig(BaseRerankConfig):
         litellm_params: Mapping[str, object] = _NO_PARAMS,
     ) -> RerankResponse:
         rerank_input: Final = _rerank_input(optional_params)
-        whole_request: Final = TeiRerankBatch(offset=0, query=rerank_input.query, texts=_document_texts(rerank_input))
+        whole_request: Final = TeiRerankBatch(
+            offset=0, query=rerank_input.query, texts=_document_texts(rerank_input), options=_tei_options(rerank_input)
+        )
         return self.ranked_response(self.tei_batch_items(raw_response.content, whole_request), optional_params)
 
     def get_error_class(self, error_message: str, status_code: int, headers: Mapping[str, str]) -> BaseLLMException:

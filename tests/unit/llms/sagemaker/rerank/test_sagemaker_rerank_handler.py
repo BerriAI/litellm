@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from collections.abc import Callable
@@ -263,6 +264,113 @@ async def test_async_rerank_sends_every_batch_and_ranks_them_together() -> None:
     assert response.results == _expected_batched_results(documents)
 
 
+@pytest.mark.asyncio
+async def test_async_rerank_waits_for_each_batch_before_sending_the_next() -> None:
+    documents: Final = _batched_documents()
+    captured: Final[list[httpx.Request]] = []
+    score: Final = _scoring_endpoint(captured, documents)
+    open_calls: Final[set[int]] = set()
+    open_calls_seen_by_each_call: Final[list[int]] = []
+
+    async def score_after_yielding(request: httpx.Request) -> httpx.Response:
+        open_calls.add(id(request))
+        open_calls_seen_by_each_call.append(len(open_calls))
+        await asyncio.sleep(0)
+        open_calls.discard(id(request))
+        return score(request)
+
+    async_client: Final = httpx.AsyncClient(transport=httpx.MockTransport(score_after_yielding))
+    response: Final = await litellm.arerank(
+        model="sagemaker/bge-reranker",
+        query=_QUERY,
+        documents=list(documents),
+        top_n=3,
+        return_documents=True,
+        aws_region_name="eu-west-1",
+        aws_access_key_id=_ACCESS_KEY,
+        aws_secret_access_key=_SECRET_KEY,
+        client=AsyncHTTPHandler(client=async_client),
+    )
+    await async_client.aclose()
+
+    assert open_calls_seen_by_each_call == [1, 1, 1]
+    assert response.results == _expected_batched_results(documents)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_batch_stops_the_async_batches_after_it() -> None:
+    captured: Final[list[httpx.Request]] = []
+
+    async def reject_after_yielding(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        await asyncio.sleep(0)
+        return httpx.Response(400, json={"error": "Input validation error", "error_type": "Validation"})
+
+    async_client: Final = httpx.AsyncClient(transport=httpx.MockTransport(reject_after_yielding))
+    with pytest.raises(litellm.BadRequestError):
+        await litellm.arerank(
+            model="sagemaker/bge-reranker",
+            query=_QUERY,
+            documents=list(_batched_documents()),
+            aws_region_name="eu-west-1",
+            aws_access_key_id=_ACCESS_KEY,
+            aws_secret_access_key=_SECRET_KEY,
+            client=AsyncHTTPHandler(client=async_client),
+        )
+    await async_client.aclose()
+
+    assert [len(json.loads(request.content)["texts"]) for request in captured] == [32]
+
+
+def test_tei_options_the_caller_sets_reach_every_batch() -> None:
+    documents: Final = _batched_documents()[:40]
+    captured: Final[list[httpx.Request]] = []
+
+    litellm.rerank(
+        model="sagemaker/bge-reranker",
+        query=_QUERY,
+        documents=list(documents),
+        truncate=True,
+        truncation_direction="Left",
+        raw_scores=True,
+        aws_region_name="eu-west-1",
+        aws_access_key_id=_ACCESS_KEY,
+        aws_secret_access_key=_SECRET_KEY,
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_scoring_endpoint(captured, documents)))),
+    )
+
+    tei_options: Final = {"truncate": True, "truncation_direction": "Left", "raw_scores": True}
+    assert [json.loads(request.content) for request in captured] == [
+        {"query": _QUERY, "texts": list(documents[0:32]), **tei_options},
+        {"query": _QUERY, "texts": list(documents[32:40]), **tei_options},
+    ]
+
+
+@pytest.mark.parametrize(
+    "request_tei_rejects",
+    [{"documents": []}, {"documents": _DOCUMENTS, "truncation_direction": "Middle"}],
+)
+def test_a_request_tei_would_reject_answers_400_without_calling_the_endpoint(
+    request_tei_rejects: dict[str, object],
+) -> None:
+    captured: Final[list[httpx.Request]] = []
+
+    with pytest.raises(litellm.BadRequestError) as raised:
+        litellm.rerank(
+            model="sagemaker/bge-reranker",
+            query=_QUERY,
+            aws_region_name="eu-west-1",
+            aws_access_key_id=_ACCESS_KEY,
+            aws_secret_access_key=_SECRET_KEY,
+            client=HTTPHandler(client=httpx.Client(transport=_endpoint(captured, _tei_reply))),
+            **request_tei_rejects,
+        )
+
+    assert raised.value.status_code == 400
+    assert "validation error" not in str(raised.value)
+    assert captured == []
+
+
 def test_sagemaker_base_url_replaces_the_regional_url() -> None:
     captured: Final[list[httpx.Request]] = []
     private_url: Final = "https://vpce-0abc.runtime.sagemaker.eu-west-1.vpce.amazonaws.com/endpoints/bge-reranker/invocations"
@@ -281,6 +389,26 @@ def test_sagemaker_base_url_replaces_the_regional_url() -> None:
     (request,) = captured
     assert str(request.url) == private_url
     assert _verified_sigv4_scope(request) == "eu-west-1/sagemaker"
+
+
+def test_sagemaker_base_url_wins_over_api_base_like_sagemaker_chat() -> None:
+    captured: Final[list[httpx.Request]] = []
+    private_url: Final = "https://vpce-0abc.runtime.sagemaker.eu-west-1.vpce.amazonaws.com/endpoints/bge-reranker/invocations"
+
+    litellm.rerank(
+        model="sagemaker/bge-reranker",
+        query=_QUERY,
+        documents=_DOCUMENTS,
+        sagemaker_base_url=private_url,
+        api_base="https://gateway.example.com/rerank",
+        aws_region_name="eu-west-1",
+        aws_access_key_id=_ACCESS_KEY,
+        aws_secret_access_key=_SECRET_KEY,
+        client=HTTPHandler(client=httpx.Client(transport=_endpoint(captured, _tei_reply))),
+    )
+
+    (request,) = captured
+    assert str(request.url) == private_url
 
 
 def test_the_global_litellm_api_base_does_not_receive_signed_sagemaker_requests(
@@ -305,7 +433,15 @@ def test_the_global_litellm_api_base_does_not_receive_signed_sagemaker_requests(
 
 @pytest.mark.parametrize(
     "reply",
-    [{"error": "Model is overloaded"}, [{"index": 0}], [{"index": -1, "score": 0.5}], [{"index": 3, "score": 0.5}]],
+    [
+        {"error": "Model is overloaded"},
+        [{"index": 0}],
+        [{"index": -1, "score": 0.5}],
+        [{"index": 3, "score": 0.5}],
+        [],
+        [{"index": 0, "score": 0.5}, {"index": 1, "score": 0.4}],
+        [{"index": 0, "score": 0.5}, {"index": 0, "score": 0.4}, {"index": 1, "score": 0.3}],
+    ],
 )
 def test_a_reply_that_is_not_a_tei_rerank_list_answers_502_bad_gateway(reply: object) -> None:
     with pytest.raises(litellm.BadGatewayError) as raised:
@@ -323,6 +459,7 @@ def test_a_reply_that_is_not_a_tei_rerank_list_answers_502_bad_gateway(reply: ob
 
     assert raised.value.status_code == 502
     assert "did not return a TEI rerank list" in str(raised.value)
+    assert "validation error" not in str(raised.value)
 
 
 @pytest.mark.parametrize(

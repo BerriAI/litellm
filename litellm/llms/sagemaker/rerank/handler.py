@@ -1,4 +1,3 @@
-import asyncio
 import itertools
 from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass
@@ -92,8 +91,8 @@ class SagemakerRerankHandler(BaseAWSLLM):
         async_client: Final = (
             client if client is not None else get_async_httpx_client(llm_provider=litellm.LlmProviders.SAGEMAKER)
         )
-        replies: Final = await asyncio.gather(*(_apost(async_client, request, timeout) for request in requests))
-        return self._rerank_response(requests, tuple(replies), optional_rerank_params, logging_obj)
+        replies: Final = tuple([await _apost(async_client, request, timeout) for request in requests])
+        return self._rerank_response(requests, replies, optional_rerank_params, logging_obj)
 
     def _rerank_response(
         self,
