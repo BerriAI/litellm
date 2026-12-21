@@ -49,7 +49,7 @@ _GROUPS: Final = (
 )
 _PERMISSION: Final = f"SELECT agents, agent_access_groups FROM {_PERMISSION_TABLE} WHERE object_permission_id = $1"
 _AGENT_IN_GROUPS: Final = (
-    'SELECT agent_id FROM "LiteLLM_AgentsTable" WHERE agent_id = $1 AND agent_access_groups && $2::text[]'
+    'SELECT agent_id FROM "LiteLLM_AgentsTable" WHERE agent_id = ANY($1::text[]) AND agent_access_groups && $2::text[]'
 )
 _OWNER_ROWS: Final = " UNION ALL ".join(
     f'(SELECT 1 AS owner FROM "{table}" WHERE object_permission_id = $1 LIMIT 2)' for table in _PERMISSION_OWNERS
@@ -148,7 +148,9 @@ async def _team_of_member(tx: PrismaTransaction, team_id: str, user_id: str, loc
     return team if not team.blocked and any(member.user_id == user_id for member in team.members_with_roles) else None
 
 
-async def _access(tx: PrismaTransaction, team_id: str, team: _Team, agent_id: str, locking: str) -> TeamAccess:
+async def _access(
+    tx: PrismaTransaction, team_id: str, team: _Team, agent_ids: tuple[str, ...], locking: str
+) -> TeamAccess:
     groups: Final = team.access_group_ids
     shared: Final = " FOR SHARE" if locking else ""
     members: Final = _GROUP_ROWS.validate_python(
@@ -160,8 +162,14 @@ async def _access(tx: PrismaTransaction, team_id: str, team: _Team, agent_id: st
         else _PERMISSION_ROW.validate_python(await tx.query_first(f"{_PERMISSION}{locking}", team.object_permission_id))
     )
     declared: Final = permission.agent_access_groups
-    in_group: Final = bool(declared) and await tx.query_first(f"{_AGENT_IN_GROUPS}{locking}", agent_id, list(declared))
-    own: Final[tuple[str, ...]] = (agent_id,) if in_group else ()
+    own: Final = (
+        tuple(
+            str(row["agent_id"])
+            for row in await tx.query_raw(f"{_AGENT_IN_GROUPS}{locking}", list(agent_ids), list(declared))
+        )
+        if declared
+        else ()
+    )
     return TeamAccess(
         team=TeamIdentity(team_id, team.created_at),
         permission_id=team.object_permission_id,
@@ -184,6 +192,16 @@ async def _or_unavailable(read: Awaitable[T], code: RefusalCode, message: str) -
         return Refused(code, message)
 
 
+async def editable_ids(
+    tx: PrismaTransaction, team_id: str, author: str, agent_ids: tuple[str, ...]
+) -> frozenset[str] | Refused:
+    team: Final = await _team_of_member(tx, team_id, author, "")
+    if team is None:
+        return MEMBERSHIP_REQUIRED
+    access: Final = await _access(tx, team_id, team, agent_ids, "")
+    return frozenset(agent_id for agent_id in agent_ids if access.reaches(agent_id))
+
+
 async def access_of_author(
     tx: PrismaTransaction, team_id: str, author: str, agent_id: str, *, creating: bool
 ) -> TeamAccess | Refused:
@@ -196,7 +214,7 @@ async def access_of_author(
     if isinstance(team, Refused) or team is None:
         return team or MEMBERSHIP_REQUIRED
     access: Final = await _or_unavailable(
-        _access(tx, team_id, team, agent_id, ""), "access_unavailable", "Could not verify team access. Try again."
+        _access(tx, team_id, team, (agent_id,), ""), "access_unavailable", "Could not verify team access. Try again."
     )
     return access if isinstance(access, Refused) or creating or access.reaches(agent_id) else _AGENT_NOT_ALLOWED
 
@@ -209,7 +227,7 @@ async def access_at_review(
         current: Final = await _team_of_member(tx, team.team_id, author, " FOR UPDATE")
         if current is None or current.created_at != team.created_at:
             return TEAM_CHANGED
-        access: Final = await _access(tx, team.team_id, current, agent_id, " FOR UPDATE")
+        access: Final = await _access(tx, team.team_id, current, (agent_id,), " FOR UPDATE")
     except ValidationError:
         return Refused("access_unavailable", "Could not verify team access. Try again.")
     return access if creating or access.reaches(agent_id) else TEAM_CHANGED

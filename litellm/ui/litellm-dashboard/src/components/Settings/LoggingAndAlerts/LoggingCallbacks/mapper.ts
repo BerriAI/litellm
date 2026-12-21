@@ -37,9 +37,17 @@ type SlackPayload = {
 export const slackToPayload = (
   { activeAlerts, ...webhookUrls }: SlackFormValues,
   alertTypes: AlertType[],
+  saved: Readonly<Record<string, string | string[]>> = {},
+  fallback = "",
 ): SlackPayload => ({
   general_settings: {
-    alert_to_webhook_url: Object.fromEntries(alertTypes.map((key) => [key, webhookUrls[key] ?? ""])),
+    alert_to_webhook_url: Object.fromEntries(
+      alertTypes.flatMap((key) => {
+        const value = webhookUrls[key] ?? "";
+        if (!key.startsWith("agent_change_") || value !== String(saved?.[key] || fallback)) return [[key, value]];
+        return saved?.[key] === undefined ? [] : [[key, saved[key]]];
+      }),
+    ),
     alert_types: activeAlerts,
   },
 });
