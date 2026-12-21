@@ -158,21 +158,21 @@ def _configured_deployment_id(deployment: Mapping[str, object]) -> str | None:
     return deployment_id if isinstance(deployment_id, str) else None
 
 
-def _provider_base_model_key(deployment: Mapping[str, object]) -> tuple[str, str | None] | None:
+def _provider_base_model_row(deployment: Mapping[str, object]) -> Mapping[str, str]:
+    """A deployment's ``model_info.base_model`` by the cost-map key of its provider's own row for it,
+    empty when there is no such priced row."""
     base_model: Final = _configured_model_info(deployment).get("base_model")
     params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
-    if not isinstance(base_model, str):
-        return None
-    return base_model, provider_base_model_key(base_model, params.get("model"), params.get("custom_llm_provider"))
+    key: Final = provider_base_model_key(base_model, params.get("model"), params.get("custom_llm_provider"))
+    return {base_model: key} if isinstance(base_model, str) and key is not None else {}
 
 
-def _provider_base_model_keys(deployments: Sequence[Mapping[str, object]]) -> Mapping[str, str]:
-    """Each ``model_info.base_model`` that every deployment configuring it prices under one provider row,
-    by that row's cost-map key."""
-    agreed: Final[dict[str, str | None]] = {}  # mutable-ok: built here
-    for base_model, key in filter(None, map(_provider_base_model_key, deployments)):
-        agreed[base_model] = key if agreed.get(base_model, key) == key else None
-    return {base_model: key for base_model, key in agreed.items() if key is not None}
+def _priced_under_its_provider(deployment: Mapping[str, object]) -> Mapping[str, object]:
+    provider_row: Final = _provider_base_model_row(deployment)
+    if not provider_row:
+        return deployment
+    model_info: Final = _configured_model_info(deployment)
+    return {**deployment, "model_info": {**model_info, "base_model": provider_row[str(model_info["base_model"])]}}
 
 
 def _without_unreadable_mode(entry: object) -> object:
@@ -505,7 +505,7 @@ class HostModelInfo:
                 self._core_get_deployment_model_info(
                     model_id=model_id,
                     model_name=litellm_params.model,
-                    custom_llm_provider=litellm_params.custom_llm_provider,
+                    provider_base_model_row=_provider_base_model_row(model),
                     ignore_unreadable_mode=True,
                 )
                 if model_id is not None
@@ -663,7 +663,7 @@ class HostModelInfo:
         model_id: str,
         model_name: str,
         *,
-        custom_llm_provider: str | None = None,
+        provider_base_model_row: Mapping[str, str] = MappingProxyType({}),
         ignore_unreadable_mode: bool = False,
     ) -> ModelInfo | None:
         """
@@ -681,7 +681,7 @@ class HostModelInfo:
             self._answer_model_info_lookup,
             wire=wire,
             model=model_name,
-            base_model_key=partial(provider_base_model_key, model=model_name, custom_llm_provider=custom_llm_provider),
+            provider_base_model_row=provider_base_model_row,
             ignore_unreadable_mode=ignore_unreadable_mode,
         )
         done: Final = _drive_model_info(call, answer)
@@ -705,17 +705,18 @@ class HostModelInfo:
         wire: "_Wire",
         model: str | None = None,
         *,
-        base_model_key: Callable[[object], str | None] | None = None,
+        provider_base_model_row: Mapping[str, str] = MappingProxyType({}),
         ignore_unreadable_mode: bool = False,
     ) -> object:
         """One cost-map lookup of a model-info merge, answered from this process."""
         match step["lookup"]:
             case "model_info":
                 looked_up: Final = wire.from_wire(step["model"])
-                provider_key: Final = (
-                    base_model_key(looked_up) if base_model_key is not None and looked_up != model else None
+                return self._model_info_row(
+                    provider_base_model_row.get(looked_up, looked_up) if isinstance(looked_up, str) else looked_up,
+                    wire,
+                    step,
                 )
-                return self._model_info_row(provider_key or looked_up, wire, step)
             case "cost_entry":
                 key: Final = str(step["key"])
                 model_cost: Final = litellm.model_cost if step["process"] else self._host.dynamic().model_cost
@@ -810,17 +811,13 @@ class HostModelInfo:
         if not deployments:
             return self._core_get_wildcard_listing_info(model_name, team_id)
         wire: Final = _Wire()
-        call: Final = self._core_handle().model_listing_info([wire.to_wire(deployment) for deployment in deployments])
+        call: Final = self._core_handle().model_listing_info(
+            [wire.to_wire(_priced_under_its_provider(deployment)) for deployment in deployments]
+        )
         done: Final = _drive_model_info(call, partial(self._answer_model_info_lookup, wire=wire))
         listing: Final = as_str_mapping(done["value"]) or {}
-        provider_keys: Final = _provider_base_model_keys(deployments)
         return DeploymentModelListingInfo(
-            cost_map_keys=tuple(
-                dict.fromkeys(
-                    provider_keys.get(key, key)
-                    for key in cast(list[str], listing["cost_map_keys"])  # cast-ok: router-core's key list
-                )
-            ),
+            cost_map_keys=tuple(cast(list[str], listing["cost_map_keys"])),  # cast-ok: router-core's key list
             max_input_tokens=cast("int | None", listing["max_input_tokens"]),  # cast-ok: router-core's limit
             max_output_tokens=cast("int | None", listing["max_output_tokens"]),  # cast-ok: router-core's limit
         )

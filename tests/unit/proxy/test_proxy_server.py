@@ -3677,9 +3677,10 @@ def _register_base_model_rows(provider_row: Mapping[str, object]) -> None:
 
 
 @pytest.mark.parametrize(
-    ("provider_row", "expected_key", "expected_max_input_tokens", "expected_input_cost"),
+    ("litellm_params", "provider_row", "expected_key", "expected_max_input_tokens", "expected_input_cost"),
     [
         pytest.param(
+            {"model": "github_copilot/base-model-60121"},
             {"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06},
             "github_copilot/base-model-60121",
             1000,
@@ -3687,12 +3688,26 @@ def _register_base_model_rows(provider_row: Mapping[str, object]) -> None:
             id="provider row with rates is the row billing uses",
         ),
         pytest.param(
-            {}, "base-model-60121", 2000, 3e-06, id="provider row without rates keeps the base model's own row"
+            {"model": "base-model-60121", "custom_llm_provider": "github_copilot"},
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06},
+            "github_copilot/base-model-60121",
+            1000,
+            1e-06,
+            id="provider named only by custom_llm_provider on a model equal to the base model",
+        ),
+        pytest.param(
+            {"model": "github_copilot/base-model-60121"},
+            {},
+            "base-model-60121",
+            2000,
+            3e-06,
+            id="provider row without rates keeps the base model's own row",
         ),
     ],
 )
 def test_model_info_reads_unprefixed_base_model_under_the_deployment_provider(
     local_model_cost_map: None,
+    litellm_params: Mapping[str, object],
     provider_row: Mapping[str, object],
     expected_key: str,
     expected_max_input_tokens: int,
@@ -3704,7 +3719,7 @@ def test_model_info_reads_unprefixed_base_model_under_the_deployment_provider(
     _register_base_model_rows(provider_row)
     deployment: Final = {
         "model_name": "copilot-model",
-        "litellm_params": {"model": "github_copilot/base-model-60121"},
+        "litellm_params": dict(litellm_params),
         "model_info": {"id": "copilot-deployment", "base_model": "base-model-60121"},
     }
     router: Final = litellm.Router(model_list=[deployment])
@@ -3726,6 +3741,29 @@ def test_model_info_reads_unprefixed_base_model_under_the_deployment_provider(
         (expected_key,),
         expected_max_input_tokens,
     )
+
+
+def test_model_listing_keeps_the_bare_row_of_a_sibling_without_a_base_model(local_model_cost_map: None) -> None:
+    _register_base_model_rows({"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06})
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "mixed-group",
+                "litellm_params": {"model": "github_copilot/base-model-60121"},
+                "model_info": {"id": "copilot-deployment", "base_model": "base-model-60121"},
+            },
+            {
+                "model_name": "mixed-group",
+                "litellm_params": {"model": "base-model-60121", "custom_llm_provider": "openai"},
+                "model_info": {"id": "bare-deployment"},
+            },
+        ]
+    )
+
+    listing: Final = router.get_model_listing_info("mixed-group")
+
+    assert listing is not None
+    assert set(listing.cost_map_keys) == {"github_copilot/base-model-60121", "base-model-60121"}
 
 
 def test_live_session_accept_failure_releases_reservations(
