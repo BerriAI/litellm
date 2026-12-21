@@ -1742,6 +1742,9 @@ class RealTimeStreaming:
             return client_event.get("type") == "response.create"
         return self.provider_config.client_event_starts_response(client_event)
 
+    def _client_event_ends_turn(self, client_event: Mapping[str, object]) -> bool:
+        return self.provider_config is None or self.provider_config.client_event_ends_turn(client_event)
+
     async def _send_proxy_response_create(self, events: Sequence[str]) -> None:
         if await self._refuses_turn_over_token_limit():
             return
@@ -2833,6 +2836,7 @@ class RealTimeStreaming:
                         continue
                     if (
                         self._held_spoken_text_bytes
+                        and self._client_event_ends_turn(client_event)
                         and (screened_text := await self._screen_held_spoken_texts()) is not None
                     ):
                         self._replayed_client_messages = (_spoken_text_item(screened_text), message)

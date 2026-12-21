@@ -5749,9 +5749,17 @@ async def test_a_guardrail_blocked_dialogue_turn_is_refused_and_the_next_turn_is
     assert upstream_frames.count('{"flush":true}') == 1
 
 
-async def test_a_masking_guardrail_masks_text_split_across_dialogue_lines(phrase_guardrail: None) -> None:
+@pytest.mark.parametrize("between_lines", ((), ('{"keep_alive":true}',)), ids=("adjacent", "around_a_keep_alive"))
+async def test_a_masking_guardrail_masks_text_split_across_dialogue_lines(
+    phrase_guardrail: None, between_lines: tuple[str, ...]
+) -> None:
     upstream_frames, client = await _relay_dialogue(
-        (_dialogue_line("Write to test@"), _dialogue_line("example.com today"), '{"type":"session.close"}')
+        (
+            _dialogue_line("Write to test@"),
+            *between_lines,
+            _dialogue_line("example.com today"),
+            '{"type":"session.close"}',
+        )
     )
 
     assert _spoken_texts(upstream_frames) == ["Write to [EMAIL] today"]

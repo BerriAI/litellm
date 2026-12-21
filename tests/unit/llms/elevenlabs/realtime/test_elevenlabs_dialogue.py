@@ -91,6 +91,35 @@ def test_dialogue_uses_the_deployed_model_and_only_the_supported_query_fields(lo
     }
 
 
+def _realtime_config_for_row(model: str, supports_dialogue: bool, monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"elevenlabs/{model}",
+        {"litellm_provider": "elevenlabs", "mode": "audio_speech", "elevenlabs_supports_realtime_dialogue": supports_dialogue},
+    )
+    monkeypatch.delenv("ELEVENLABS_API_BASE", raising=False)
+    config: Final = ProviderConfigManager.get_provider_realtime_config(
+        f"elevenlabs/{model}", LlmProviders.ELEVENLABS, litellm_params={"voice": "speaker"}
+    )
+    assert config is not None
+    return config.get_complete_url(None, model)
+
+
+def test_a_cost_map_row_with_the_dialogue_flag_streams_speech_whatever_its_name(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url: Final = urlsplit(_realtime_config_for_row("eleven_v9_preview", True, monkeypatch))
+    assert (url.netloc, url.path) == ("api.elevenlabs.io", "/v1/text-to-dialogue/stream-input")
+    assert parse_qs(url.query)["model_id"] == ["eleven_v9_preview"]
+
+
+def test_eleven_v4_turbo_is_refused_on_realtime_once_its_row_drops_the_dialogue_flag(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ValueError, match="Unsupported ElevenLabs realtime model"):
+        _realtime_config_for_row(MODEL, False, monkeypatch)
+
+
 def test_only_the_deployment_credential_reaches_elevenlabs(monkeypatch: pytest.MonkeyPatch) -> None:
     config: Final = ElevenLabsDialogueConfig()
     monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)

@@ -350,6 +350,15 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
     def client_event_starts_response(self, client_event: Mapping[str, object]) -> bool:
         return client_event.get("type") == "conversation.item.create"
 
+    def client_event_ends_turn(self, client_event: Mapping[str, object]) -> bool:
+        match client_event:
+            case {"type": "response.create" | "session.close"}:
+                return True
+            case {"flush": True} | {"close_socket": True} if len(client_event) == 1:
+                return True
+            case _:
+                return False
+
     def has_assistant_turn(self) -> bool:
         return False
 
