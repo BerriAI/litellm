@@ -14,6 +14,7 @@ from pydantic import (
 
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.proxy.a2a.agent_card import merge_agent_card, normalize_protocol_version
 from litellm.proxy.agent_endpoints.agent_destinations import check_destinations, check_own_key
 from litellm.proxy.agent_endpoints.agent_fields import ADMIN_PARAMS, CARD_FIELDS, OAUTH_PARAMS, PARAMS, ParamKind
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, FrozenJsonValue, canonical_json_bytes
@@ -37,17 +38,25 @@ _ADMIN_ONLY: Final = frozenset(
     "version spend agent_id created_by updated_by".split()
 )
 _EDITABLE_CARD: Final = frozenset(("description", "url", "skills"))
+_REQUIRED_CARD: Final = frozenset(
+    "name description url version capabilities defaultInputModes defaultOutputModes skills".split()
+)
+_REQUIRED_SKILL: Final = frozenset(("id", "name", "description", "tags"))
+_REQUIRED_PROVIDER: Final = frozenset(("organization", "url"))
+_INTERFACE: Final = frozenset(("url", "protocolVersion", "protocolBinding", "tenant"))
 # The proxy resolves these against its own environment, so a proposal must not be able to name one.
 _SECRET_REFERENCES: Final = ("os.environ/", "oidc/", "aws_kms/")
 _MAP: Final = TypeAdapter(dict[str, object])
 _LIST: Final = TypeAdapter(list[object])
 _CARD: Final = TypeAdapter(AgentCard)
+_INTERFACES: Final = TypeAdapter(list[dict[str, object]])
 _HEADERS: Final = TypeAdapter(dict[str, StrictStr | None])
 _NAMES: Final = TypeAdapter(list[_Name])
 _TEXT: Final[_Kind] = TypeAdapter(str)
+_ADDRESS_PART: Final[TypeAdapter[str]] = TypeAdapter(_AddressPart)
+_NAME: Final[TypeAdapter[str]] = TypeAdapter(_Name)
 _AMOUNT: Final[TypeAdapter[float]] = TypeAdapter(Annotated[float, Field(ge=0, allow_inf_nan=False)])
 _COUNT: Final[TypeAdapter[int]] = TypeAdapter(Annotated[int, Field(ge=0)])
-_ADDRESS_PART: Final[TypeAdapter[str]] = TypeAdapter(_AddressPart)
 _FLAG: Final[_Kind] = TypeAdapter(bool)
 _KINDS: Final[Mapping[ParamKind, _Kind]] = MappingProxyType(
     {
@@ -112,29 +121,46 @@ def _check_params(value: object, kinds: Mapping[str, ParamKind], path: str) -> R
     return None
 
 
-def _check_card(value: object, live: AgentSnapshot) -> Refused | None:
+def _check_card(value: object, live: AgentSnapshot | None) -> Refused | None:
     path: Final = "agent_card_params"
+    if value is None and live is None:
+        return None
     card: Final = _object(value, path)
     if isinstance(card, Refused):
         return card
-    if bad_name := _check_names(card, _EDITABLE_CARD, CARD_FIELDS, f"{path}."):
+    if bad_name := _check_names(card, CARD_FIELDS if live is None else _EDITABLE_CARD, CARD_FIELDS, f"{path}."):
         return bad_name
-    if not card or not live.agent_card_params:
+    if not card or (live is not None and not live.agent_card_params):
         return _invalid(path)
+    if live is None and not card.keys() >= _REQUIRED_CARD:
+        return _invalid(path)
+    if "protocolVersion" in card and normalize_protocol_version(card["protocolVersion"]) is None:
+        return _invalid(f"{path}.protocolVersion")
+    if "supportedInterfaces" in card:
+        if bad_interfaces := _check(_INTERFACES, card["supportedInterfaces"], f"{path}.supportedInterfaces"):
+            return bad_interfaces
+        for interface in _INTERFACES.validate_python(card["supportedInterfaces"]):
+            if not isinstance(interface.get("url"), str) or interface.keys() - _INTERFACE:
+                return _invalid(f"{path}.supportedInterfaces")
     if bad_field := _check(_CARD, card, path):
         return bad_field
+    validated: Final = _CARD.validate_python(card)
+    if any(not _REQUIRED_SKILL.issubset(skill) for skill in validated.get("skills", ())):
+        return _invalid(f"{path}.skills")
+    provider: Final = validated.get("provider")
+    if provider is not None and not _REQUIRED_PROVIDER.issubset(provider):
+        return _invalid(f"{path}.provider")
     # Validation drops the fields a card does not define, at any depth.
-    for name, known in _CARD.validate_python(card).items():
-        if known != card[name]:
-            return _invalid(f"{path}.{name}")
-    return None
+    return next((_invalid(f"{path}.{name}") for name, known in validated.items() if known != card[name]), None)
 
 
-def _check_change(change: Mapping[str, object], live: AgentSnapshot) -> Refused | None:
+def _check_change(change: Mapping[str, object], live: AgentSnapshot | None) -> Refused | None:
     if not change:
         return _invalid("change")
-    if bad_name := _check_names(change, _EDITABLE, _ADMIN_ONLY, ""):
+    if bad_name := _check_names(change, _EDITABLE if live else _EDITABLE | {"agent_name"}, _ADMIN_ONLY, ""):
         return bad_name
+    if live is None and (bad_agent := _check(_NAME, change.get("agent_name"), "agent_name")):
+        return bad_agent
     if "agent_card_params" in change and (bad_card := _check_card(change["agent_card_params"], live)):
         return bad_card
     if change.get("litellm_params") is not None:
@@ -261,10 +287,13 @@ def _in_stored_terms(change: Mapping[str, object], served_at: str) -> Mapping[st
     return {**others, "agent_card_params": rest} if rest else others
 
 
-def _proposed(change: Mapping[str, object], live: AgentSnapshot) -> AgentSnapshot | Refused:
+def _proposed(change: Mapping[str, object], live: AgentSnapshot | None) -> AgentSnapshot | Refused:
     if error := _check_change(change, live):
         return error
-    current: Final = live.columns()
+    name: Final = live.agent_name if live else _merged(change["agent_name"], None, "agent_name")
+    if isinstance(name, Refused):
+        return name
+    current: Final = (live or AgentSnapshot(str(name))).columns()
 
     def edit(column: str) -> FrozenJsonValue | Refused:
         value: Final = _with_known_headers(column, change[column], current[column])
@@ -285,7 +314,7 @@ def _proposed(change: Mapping[str, object], live: AgentSnapshot) -> AgentSnapsho
     return candidate
 
 
-def _accepted(live: AgentSnapshot, candidate: AgentSnapshot) -> AgentSnapshot | Refused:
+def _accepted(live: AgentSnapshot | None, candidate: AgentSnapshot) -> AgentSnapshot | Refused:
     if len(canonical_json_bytes(candidate)) > MAX_CONFIG_BYTES:
         return Refused("config_too_large", "Reduce the proposed configuration to 256 KiB or less.", "change")
     return check_destinations(live, candidate) or check_own_key(live, candidate) or candidate
@@ -297,3 +326,31 @@ def edited(
     """The agent as it would be after ``change``, or why its author may not propose that."""
     candidate: Final = _proposed(_in_stored_terms(change, f"{proxy_url}/a2a/{agent_id}"), live)
     return candidate if isinstance(candidate, Refused) else _accepted(live, candidate)
+
+
+def created(change: Mapping[str, object], *, agent_id: str, proxy_url: str) -> AgentSnapshot | Refused:
+    """The new agent ``change`` describes, with the card the proxy will serve for it under ``agent_id``."""
+    new: Final = _proposed(change, None)
+    if isinstance(new, Refused):
+        return new
+    card: Final = _MAP.validate_json(canonical_json_bytes(new.agent_card_params or {}))
+    served: Final = (
+        merge_agent_card(
+            card,
+            proxy_url=f"{proxy_url}/a2a/{agent_id}",
+            proxy_base_url=proxy_url,
+            name=None if card.get("name") else new.agent_name,
+        )
+        if card
+        else card
+    )
+    complete: Final = AgentSnapshot.from_mapping(
+        {
+            "agent_name": new.agent_name,
+            "agent_card_params": served,
+            "litellm_params": new.litellm_params or {},
+            "static_headers": new.static_headers,
+            "extra_headers": new.extra_headers,
+        }
+    )
+    return _accepted(None, complete.normalized())
