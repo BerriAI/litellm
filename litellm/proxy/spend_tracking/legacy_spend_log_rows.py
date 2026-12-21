@@ -13,6 +13,7 @@ Moved out of ``spend_tracking_utils`` unchanged. The helpers both builders share
 import json
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from enum import Enum
 from functools import reduce
 from types import MappingProxyType
 from typing import (
@@ -437,6 +438,8 @@ def _convert_to_json_serializable_dict(obj: object, visited: set[int] | None = N
             result: Final = obj.model_dump()
             # Recursively process the dumped dict
             return _convert_to_json_serializable_dict(result, visited, max_depth - 1)
+        elif isinstance(obj, Enum):
+            return obj
         elif isinstance(obj, dict):
             return {k: _convert_to_json_serializable_dict(v, visited, max_depth - 1) for k, v in obj.items()}
         elif isinstance(obj, list):

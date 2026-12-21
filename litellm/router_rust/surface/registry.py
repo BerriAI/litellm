@@ -460,7 +460,10 @@ def _inherited_unset_prices(
         model_info.get(field) is not None for field in ("input_cost_per_token", "output_cost_per_token")
     )
     superseded: Final = base_fields_replaced_by(model_info)
-    has_cache_read_price: Final = model_info.get("cache_read_input_token_cost") is not None
+    replaced_cache_read_variants: Final = (
+        *(("_tokens",) if model_info.get("cache_read_input_token_cost") is not None else ()),
+        *(("_batches",) if model_info.get("cache_read_input_token_cost_batches") is not None else ()),
+    )
     modality_rates_of_set_directions: Final = tuple(
         f"{direction}_cost_per_"
         for direction in ("input", "output")
@@ -477,9 +480,7 @@ def _inherited_unset_prices(
             if (
                 _is_token_rate(field)
                 and not (
-                    has_cache_read_price
-                    and field.startswith("cache_read_input_token_cost_")
-                    and field.endswith(("_tokens", "_batches"))
+                    field.startswith("cache_read_input_token_cost_") and field.endswith(replaced_cache_read_variants)
                 )
                 and not field.startswith(modality_rates_of_set_directions)
                 and not (field.endswith("_batches") and field.startswith(batch_rates_of_set_directions))

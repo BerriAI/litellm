@@ -486,6 +486,7 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler as JwksHTTPHandler
 from litellm.llms.openai.live import parse_live_session_start
 from litellm.llms.openai.live.handler import LiveAttach, LiveProviderFrameGate
+from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.messages.dispatch import messages_target
@@ -11078,6 +11079,10 @@ async def async_data_generator(
 
         if error_state is not None:
             stream_completed = True
+            if isinstance(e, ModifyResponseException) and not error_state.started:
+                for block_chunk in OpenAIResponsesHandler().build_block_sse_chunks(e):
+                    yield block_chunk.decode()
+                return
             error_frame: Final = (
                 error_state.format_error(sse_error_payload(client_error)[1])
                 if error_state.terminal_emitted and isinstance(client_error, HTTPException)
@@ -17800,11 +17805,17 @@ def _sort_models(
         elif sort_by == "costs":
             input_cost: Final = model_info.get("input_cost_per_token", 0) or 0
             output_cost: Final = model_info.get("output_cost_per_token", 0) or 0
-            total_cost: Final = sum_of(input_cost, output_cost)
-            # Put 0 or None costs at the end for asc, at the start for desc
-            if total_cost == 0:
-                return float("inf") if not reverse else float("-inf")
-            return total_cost
+            token_cost: Final = sum_of(input_cost, output_cost)
+            per_second_cost: Final = sum_of(
+                model_info.get("input_cost_per_second", 0) or 0,
+                model_info.get("output_cost_per_second", 0) or 0,
+            )
+            # Token-priced models sort ahead of per-second-priced ones, and unpriced models stay last in both orders
+            if token_cost:
+                return (2 if reverse else 0, token_cost)
+            if per_second_cost:
+                return (1, per_second_cost)
+            return (0 if reverse else 2, 0)
 
         elif sort_by == "status":
             # False (config) comes before True (db) for asc

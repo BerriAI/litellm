@@ -1914,11 +1914,7 @@ class CustomStreamWrapper:
         completion_obj: dict[str, object],
     ) -> _ProviderChunkResult:
         response_obj: dict[str, Any] = {}
-        if (
-            isinstance(chunk, ModelResponseStream)
-            and self.custom_llm_provider is not None
-            and self.custom_llm_provider in litellm._custom_providers
-        ):
+        if isinstance(chunk, ModelResponseStream) and self._is_registered_custom_provider():
             _has_content: Final = bool(
                 chunk.choices
                 and chunk.choices[0].delta is not None
@@ -1942,9 +1938,7 @@ class CustomStreamWrapper:
         has_only_generic_fields: Final = generic_chunk is not None and generic_chunk_has_all_required_fields(
             chunk=generic_chunk
         )
-        if has_only_generic_fields or (
-            self.custom_llm_provider and self.custom_llm_provider in litellm._custom_providers
-        ):
+        if has_only_generic_fields or self._is_registered_custom_provider():
             if self.received_finish_reason is not None:
                 _chunk_has_content: Final = generic_chunk is not None and (
                     bool(generic_chunk.get("text", ""))
@@ -2624,6 +2618,9 @@ class CustomStreamWrapper:
             return index in self.tool_call_choice_indices
         return self.tool_call
 
+    def _is_registered_custom_provider(self) -> bool:
+        return self.custom_llm_provider in litellm._custom_providers
+
     def _normalize_tool_call_finish_reason(self, finish_reason: str, index: int) -> str:
         if (
             finish_reason == "stop"
@@ -2758,7 +2755,10 @@ class CustomStreamWrapper:
             or self.intermittent_finish_reason
         )
         model_response.choices[0].finish_reason = self._normalize_tool_call_finish_reason(
-            _finish_reason if _finish_reason is not None else "stop", model_response.choices[0].index
+            _finish_reason or "stop"
+            if self._is_registered_custom_provider()
+            else map_finish_reason(_finish_reason or "stop"),
+            model_response.choices[0].index,
         )
         self._apply_finish_choice_fields(model_response.choices[0])
         close_tag: Final = self._close_open_think_block()

@@ -104,6 +104,7 @@ interface KeyEditViewProps {
   userRole: string | null;
   premiumUser?: boolean;
   editingMemberKeyAsTeamAdmin?: boolean;
+  isViewOnly?: boolean;
 }
 
 const sessionKey = (keyData: KeyResponse) => keyData.token || keyData.token_id;
@@ -120,6 +121,7 @@ function KeyEditSession({
   userRole,
   premiumUser = false,
   editingMemberKeyAsTeamAdmin = false,
+  isViewOnly = false,
 }: KeyEditViewProps) {
   const { t } = useTranslation();
   const canEditGuardrails = premiumUser || (userRole != null && rolesWithWriteAccess.includes(userRole));
@@ -484,6 +486,10 @@ function KeyEditSession({
             <KeyTypeSelect
               id={keyTypeFieldId}
               value={keyTypeFromRoutes(allowedRoutes)}
+              canPickManagement={
+                !isViewOnly &&
+                (isProxyAdminRole(userRole ?? "") || keyData.allowed_routes?.join() === "management_routes")
+              }
               onChange={(value) => {
                 switch (value) {
                   case "default":

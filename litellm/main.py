@@ -2678,6 +2678,7 @@ def _complete_custom_openai(
             get_copilot_default_headers,
             pin_session_authorization,
             with_caller_headers,
+            with_openai_sdk_header_names,
         )
         from litellm.llms.github_copilot.per_user_auth import (
             require_github_copilot_user_session,
@@ -2685,7 +2686,9 @@ def _complete_custom_openai(
 
         user_session: Final = require_github_copilot_user_session(litellm_params)
         copilot_token: Final = user_session.token if user_session is not None else Authenticator().get_api_key()
-        copilot_headers: Final = with_caller_headers(get_copilot_default_headers(copilot_token), headers, extra_headers)
+        copilot_headers: Final = with_openai_sdk_header_names(
+            with_caller_headers(get_copilot_default_headers(copilot_token), headers, extra_headers)
+        )
         pin_session_authorization(
             copilot_headers, copilot_token, user_session.integration_id if user_session is not None else None
         )
