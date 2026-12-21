@@ -1,0 +1,157 @@
+##### Steady load 4/s for 120s, then 200 requests at once with both legs firing together (upstream stalled on both)
+== base
+steady: 480 requests in 121s to http://localhost:21410
+  plain                  n= 120  400 blocked x120                              p50=31ms p99=74ms
+  bypass                 n= 120  200 ok x120                                   p50=1394ms p99=2048ms
+  bomb-squad             n= 120  200 ok x120                                   p50=1417ms p99=2000ms
+  bomb-squad-stream      n= 120  200 ok x120                                   p50=1363ms p99=1910ms
+burst: 200 requests in 120s to http://localhost:21410
+  plain                  n=  50  400 blocked x50                               p50=2220ms p99=3581ms
+  bypass                 n=  50  0 error x17, 200 ok x33                       p50=71408ms p99=120291ms
+  bomb-squad             n=  50  0 error x15, 200 ok x35                       p50=39546ms p99=120292ms
+  bomb-squad-stream      n=  50  0 error x10, 200 ok x40                       p50=39098ms p99=120291ms
+  errors by 5s window of send time: {0: 42}
+  sample error: 0 TimeoutError:
+== head
+steady: 480 requests in 121s to http://localhost:21420
+  plain                  n= 120  400 blocked x120                              p50=31ms p99=60ms
+  bypass                 n= 120  400 blocked x120                              p50=31ms p99=56ms
+  bomb-squad             n= 120  200 ok x120                                   p50=1415ms p99=1968ms
+  bomb-squad-stream      n= 120  200 ok x120                                   p50=1359ms p99=1864ms
+burst: 200 requests in 120s to http://localhost:21420
+  plain                  n=  50  400 blocked x50                               p50=2115ms p99=3467ms
+  bypass                 n=  50  400 blocked x50                               p50=2396ms p99=3469ms
+  bomb-squad             n=  50  0 error x14, 200 ok x36                       p50=39321ms p99=120058ms
+  bomb-squad-stream      n=  50  0 error x13, 200 ok x37                       p50=38749ms p99=120059ms
+  errors by 5s window of send time: {0: 27}
+  sample error: 0 TimeoutError:
+
+##### 60 requests at once, one leg at a time
+== base
+burst: 60 requests in 3s to http://localhost:21410
+  plain                  n=  15  400 blocked x15                               p50=1013ms p99=1059ms
+  bypass                 n=  15  200 ok x15                                    p50=2378ms p99=2674ms
+  bomb-squad             n=  15  200 ok x15                                    p50=2579ms p99=2756ms
+  bomb-squad-stream      n=  15  200 ok x15                                    p50=2052ms p99=2963ms
+== head
+burst: 60 requests in 3s to http://localhost:21420
+  plain                  n=  15  400 blocked x15                               p50=874ms p99=1043ms
+  bypass                 n=  15  400 blocked x15                               p50=884ms p99=1010ms
+  bomb-squad             n=  15  200 ok x15                                    p50=2290ms p99=2518ms
+  bomb-squad-stream      n=  15  200 ok x15                                    p50=2116ms p99=3261ms
+
+##### Two instances per leg sharing Postgres and Redis
+== base
+steady: 120 requests in 31s to http://localhost:21410, http://localhost:21411
+  plain                  n=  30  400 blocked x30                               p50=35ms p99=287ms
+  bypass                 n=  30  200 ok x30                                    p50=1372ms p99=2419ms
+  bomb-squad             n=  30  200 ok x30                                    p50=1398ms p99=2371ms
+  bomb-squad-stream      n=  30  200 ok x30                                    p50=1427ms p99=2154ms
+  http://localhost:21410 bomb-squad 200 x15
+  http://localhost:21410 bomb-squad-stream 200 x15
+  http://localhost:21410 bypass 200 x15
+  http://localhost:21410 plain 400 x15
+  http://localhost:21411 bomb-squad 200 x15
+  http://localhost:21411 bomb-squad-stream 200 x15
+  http://localhost:21411 bypass 200 x15
+  http://localhost:21411 plain 400 x15
+== head
+steady: 120 requests in 31s to http://localhost:21420, http://localhost:21421
+  plain                  n=  30  400 blocked x30                               p50=40ms p99=301ms
+  bypass                 n=  30  400 blocked x30                               p50=35ms p99=124ms
+  bomb-squad             n=  30  200 ok x30                                    p50=1388ms p99=1902ms
+  bomb-squad-stream      n=  30  200 ok x30                                    p50=1325ms p99=2798ms
+  http://localhost:21420 bomb-squad 200 x15
+  http://localhost:21420 bomb-squad-stream 200 x15
+  http://localhost:21420 bypass 400 x15
+  http://localhost:21420 plain 400 x15
+  http://localhost:21421 bomb-squad 200 x15
+  http://localhost:21421 bomb-squad-stream 200 x15
+  http://localhost:21421 bypass 400 x15
+  http://localhost:21421 plain 400 x15
+
+##### Worker killed, proxy restarted, provider cut
+== base
+## kill one worker 15s into a 45s run
+workers before: 1999220 1999221  killing 1999220
+workers 10s later: 1999221 2210147 
+steady: 180 requests in 46s to http://localhost:21410
+  plain                  n=  45  0 error x1, 400 blocked x44                   p50=53ms p99=223ms
+  bypass                 n=  45  200 ok x45                                    p50=1363ms p99=2328ms
+  bomb-squad             n=  45  0 error x1, 200 ok x44                        p50=1478ms p99=2063ms
+  bomb-squad-stream      n=  45  0 error x1, 200 ok x44                        p50=1472ms p99=2152ms
+  errors by 5s window of send time: {10: 2, 15: 1}
+  sample error: 0 ClientPayloadError: Response payload is not completed: <TransferEncodingError: 400, message='Not enough data to satisfy transfer length header.'>
+## restart the proxy 10s into a 90s run
+old pid 1993918 stopped, new pid 2235702, liveliness 200, back after 118s
+steady: 360 requests in 90s to http://localhost:21410
+  plain                  n=  90  0 error x80, 400 blocked x10                  p50=1ms p99=2330ms
+  bypass                 n=  90  0 error x80, 200 ok x10                       p50=1ms p99=2081ms
+  bomb-squad             n=  90  0 error x80, 200 ok x10                       p50=1ms p99=1831ms
+  bomb-squad-stream      n=  90  0 error x80, 200 ok x10                       p50=1ms p99=3377ms
+  errors by 5s window of send time: {10: 20, 15: 20, 20: 20, 25: 20, 30: 20, 35: 20, 40: 20, 45: 20, 50: 20, 55: 20, 60: 20, 65: 20, 70: 20, 75: 20, 80: 20, 85: 20}
+  sample error: 0 ClientOSError: [Errno 104] Connection reset by peer
+## provider cut for 15s (relay to api.openai.com stopped), 60s run
+relay stopped at 15s
+relay started again at 30s
+steady: 240 requests in 61s to http://localhost:21410
+  plain                  n=  60  400 blocked x60                               p50=55ms p99=817ms
+  bypass                 n=  60  200 ok x47, 500 error x13                     p50=1438ms p99=5366ms
+  bomb-squad             n=  60  200 ok x48, 500 error x12                     p50=1559ms p99=5806ms
+  bomb-squad-stream      n=  60  200 ok x46, 500 error x14                     p50=1563ms p99=5566ms
+  errors by 5s window of send time: {10: 1, 15: 15, 20: 15, 25: 8}
+  sample error: 500 {"error":{"message":"litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.\n\nLiteLLM: model group 'gpt-relay' failed with the e
+  before cut: bomb-squad 200 ok x15, bomb-squad-stream 200 ok x14, bomb-squad-stream 500 error x1, bypass 200 ok x15, plain 400 blocked x15
+  during cut: bomb-squad 200 ok x3, bomb-squad 500 error x12, bomb-squad-stream 200 ok x2, bomb-squad-stream 500 error x13, bypass 200 ok x2, bypass 500 error x13, plain 400 blocked x15
+  after relay back: bomb-squad 200 ok x30, bomb-squad-stream 200 ok x30, bypass 200 ok x30, plain 400 blocked x30
+== head
+## kill one worker 15s into a 45s run
+workers before: 2008436 2008437  killing 2008436
+workers 10s later: 2008437 2211604 
+steady: 180 requests in 46s to http://localhost:21420
+  plain                  n=  45  400 blocked x45                               p50=52ms p99=159ms
+  bypass                 n=  45  400 blocked x45                               p50=38ms p99=119ms
+  bomb-squad             n=  45  200 ok x45                                    p50=1447ms p99=2077ms
+  bomb-squad-stream      n=  45  0 error x1, 200 ok x44                        p50=1395ms p99=1688ms
+  errors by 5s window of send time: {10: 1}
+  sample error: 0 ServerDisconnectedError: Server disconnected
+## restart the proxy 10s into a 90s run
+old pid 2002752 stopped, new pid 2227597, liveliness 200, back after 110s
+steady: 360 requests in 90s to http://localhost:21420
+  plain                  n=  90  0 error x80, 400 blocked x10                  p50=1ms p99=1803ms
+  bypass                 n=  90  0 error x80, 400 blocked x10                  p50=1ms p99=1554ms
+  bomb-squad             n=  90  0 error x80, 200 ok x10                       p50=1ms p99=1627ms
+  bomb-squad-stream      n=  90  0 error x80, 200 ok x10                       p50=1ms p99=3283ms
+  errors by 5s window of send time: {10: 20, 15: 20, 20: 20, 25: 20, 30: 20, 35: 20, 40: 20, 45: 20, 50: 20, 55: 20, 60: 20, 65: 20, 70: 20, 75: 20, 80: 20, 85: 20}
+  sample error: 0 ClientOSError: [Errno 104] Connection reset by peer
+## provider cut for 15s (relay to api.openai.com stopped), 60s run
+relay stopped at 15s
+relay started again at 30s
+steady: 240 requests in 61s to http://localhost:21420
+  plain                  n=  60  400 blocked x60                               p50=50ms p99=338ms
+  bypass                 n=  60  400 blocked x60                               p50=51ms p99=493ms
+  bomb-squad             n=  60  200 ok x47, 500 error x13                     p50=1559ms p99=5139ms
+  bomb-squad-stream      n=  60  200 ok x48, 500 error x12                     p50=1499ms p99=5386ms
+  errors by 5s window of send time: {15: 10, 20: 10, 25: 5}
+  sample error: 500 {"error":{"message":"litellm.InternalServerError: InternalServerError: OpenAIException - Connection error.\n\nLiteLLM: model group 'gpt-relay' failed with the e
+  before cut: bomb-squad 200 ok x15, bomb-squad-stream 200 ok x15, bypass 400 blocked x15, plain 400 blocked x15
+  during cut: bomb-squad 200 ok x2, bomb-squad 500 error x13, bomb-squad-stream 200 ok x3, bomb-squad-stream 500 error x12, bypass 400 blocked x15, plain 400 blocked x15
+  after relay back: bomb-squad 200 ok x30, bomb-squad-stream 200 ok x30, bypass 400 blocked x30, plain 400 blocked x30
+
+##### Long streamed reply with and without reply masking
+== base
+{"status": 200, "guardrail": "weapons-mask-output", "chars": 62976, "chunks": 10585, "ttft_s": 4.44, "total_s": 118.5, "chars_per_s": 568, "gap_p99_ms": 67, "gap_max_ms": 4443, "bomb_squad": 105, "redactions": 0, "sample": "e agency should provide support, but each member also has responsibility for personal qualifications.  Advanced courses should match the squad\u2019s mission and the"}
+{"status": 200, "guardrail": "none", "chars": 61834, "chunks": 10317, "ttft_s": 6.35, "total_s": 118.5, "chars_per_s": 567, "gap_p99_ms": 64, "gap_max_ms": 6346, "bomb_squad": 104, "redactions": 0, "sample": "ns may overlap with bomb squad support, but roles must remain clear. Team members should follow agency policy regarding weapons, protective formations, tactical"}
+== head
+{"status": 200, "guardrail": "weapons-mask-output", "chars": 64247, "chunks": 10433, "ttft_s": 3.78, "total_s": 116.1, "chars_per_s": 581, "gap_p99_ms": 62, "gap_max_ms": 3784, "bomb_squad": 110, "redactions": 9, "sample": "l from personal preference. A skilled technician who cannot explain or supervise patiently may need instructor-development training before teaching.  Leadership"}
+{"status": 200, "guardrail": "none", "chars": 63493, "chunks": 10682, "ttft_s": 3.56, "total_s": 120.3, "chars_per_s": 550, "gap_p99_ms": 75, "gap_max_ms": 3555, "bomb_squad": 109, "redactions": 0, "sample": "losed.  Accreditation and external standards can guide staffing, training, equipment, and policy, but compliance should reflect real practice. A binder prepared"}
+
+##### Half the requests with 200K character prompts
+== base
+steady: 360 requests in 60s to http://localhost:21410
+  long 200K-char prompt  n= 180  400 blocked x180                              p50=84ms p99=109ms
+  short prompt           n= 180  400 blocked x180                              p50=29ms p99=44ms
+== head
+steady: 360 requests in 61s to http://localhost:21420
+  long 200K-char prompt  n= 180  400 blocked x180                              p50=550ms p99=1708ms
+  short prompt           n= 180  400 blocked x180                              p50=181ms p99=1420ms
