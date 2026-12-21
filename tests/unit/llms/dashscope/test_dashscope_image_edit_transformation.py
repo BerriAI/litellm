@@ -18,6 +18,7 @@ PNG: Final = base64.b64decode(
 )
 PNG_DATA_URI: Final = f"data:image/png;base64,{base64.b64encode(PNG).decode()}"
 INTL_ENDPOINT: Final = "https://dashscope-intl.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+US_ENDPOINT: Final = "https://dashscope-us.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
 EDITED_URL: Final = "https://dashscope-result.example.com/edited.png"
 EDITED: Final = {
     "output": {"choices": [{"message": {"role": "assistant", "content": [{"image": EDITED_URL}]}}]},
@@ -168,6 +169,50 @@ def test_an_edit_goes_to_the_image_endpoint_on_the_host_its_dashscope_base_names
     )
 
     assert str(seen[0].url) == endpoint
+
+
+@pytest.mark.parametrize(
+    ("provider", "env_prefix", "default_endpoint"),
+    (("qwencloud", "QWENCLOUD", INTL_ENDPOINT), ("qwen_ai_platform", "QWEN_AI_PLATFORM", CHINA_ENDPOINT)),
+)
+@pytest.mark.parametrize(
+    ("chat_base", "image_base", "endpoint"),
+    (
+        (None, None, None),
+        ("https://dashscope-us.aliyuncs.com/compatible-mode/v1", None, US_ENDPOINT),
+        ("https://dashscope-us.aliyuncs.com/compatible-mode/v1", "https://images.example.com/edit", None),
+    ),
+)
+def test_a_qwen_alias_edit_uses_its_own_provider_key_and_image_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    env_prefix: str,
+    default_endpoint: str,
+    chat_base: str | None,
+    image_base: str | None,
+    endpoint: str | None,
+) -> None:
+    for name in ("API_BASE", "API_BASE_IMAGE"):
+        monkeypatch.delenv(f"{env_prefix}_{name}", raising=False)
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "dashscope-key")
+    monkeypatch.setenv("DASHSCOPE_API_BASE", "https://ignored.example.com/compatible-mode/v1")
+    monkeypatch.setenv("DASHSCOPE_API_BASE_IMAGE", "https://ignored.example.com/edit")
+    monkeypatch.setenv(f"{env_prefix}_API_KEY", "alias-key")
+    if chat_base is not None:
+        monkeypatch.setenv(f"{env_prefix}_API_BASE", chat_base)
+    if image_base is not None:
+        monkeypatch.setenv(f"{env_prefix}_API_BASE_IMAGE", image_base)
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+
+    response: Final = litellm.image_edit(
+        model=f"{provider}/qwen-image-2.0", image=PNG, prompt="p", client=_sync_client(seen)
+    )
+
+    assert [image.url for image in response.data or []] == [EDITED_URL]
+    (request,) = seen
+    assert str(request.url) == (image_base or endpoint or default_endpoint)
+    assert request.headers["authorization"] == "Bearer alias-key"
+    assert json.loads(request.content)["input"]["messages"][0]["content"] == [{"image": PNG_DATA_URI}, {"text": "p"}]
 
 
 @pytest.mark.parametrize("api_base", ("https://dashscope.aliyuncs.com/compatible-mode/v1", None))
