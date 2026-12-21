@@ -530,7 +530,6 @@ func patchModelDisplayName(client *Client, modelID, displayName string) error {
 	return err
 }
 
-// Sent as [] rather than omitted so removing every group clears them.
 func patchModelAccessGroups(client *Client, modelID string, groups []string) error {
 	if groups == nil {
 		groups = []string{}
