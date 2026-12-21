@@ -28,9 +28,15 @@ class CallBeside:
     def _end(self, _: "asyncio.Task[_T]") -> None:
         self.ended_at = time.time()
 
+    def _wait_past_call(self, start: object, end: float) -> float:
+        if self.ended_at is None:
+            return 0.0
+        counted_from: Final = max(start, self.ended_at) if isinstance(start, float) else self.ended_at
+        return max(0.0, end - counted_from)
+
     def record_latency_added(self, request_data: Mapping[str, object]) -> None:
         for run in recorded_guardrail_information(request_data):
             if not isinstance(run, dict):
                 continue
             if run.get("guardrail_mode") in _DURING_MODES and isinstance(end := run.get("end_time"), float):
-                run["latency_added"] = 0.0 if self.ended_at is None else max(0.0, end - self.ended_at)
+                run["latency_added"] = self._wait_past_call(run.get("start_time"), end)

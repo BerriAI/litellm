@@ -44,6 +44,19 @@ def test_a_during_run_that_ends_before_the_call_adds_nothing() -> None:
     assert _runs(unfinished)[0]["latency_added"] == 0.0
 
 
+def test_a_during_run_that_starts_after_the_call_ended_counts_only_its_own_run() -> None:
+    beside: Final = CallBeside()
+    beside.ended_at = 100.0
+    request: Final = _request(
+        {"guardrail_mode": "during_call", "start_time": 99.0, "end_time": 100.3},
+        {"guardrail_mode": "during_call", "start_time": 100.3, "end_time": 100.35},
+    )
+
+    beside.record_latency_added(request)
+
+    assert [run["latency_added"] for run in _runs(request)] == [pytest.approx(0.3), pytest.approx(0.05)]
+
+
 def test_runs_the_caller_waited_out_in_full_are_left_unstamped() -> None:
     beside: Final = CallBeside()
     beside.ended_at = 100.0
