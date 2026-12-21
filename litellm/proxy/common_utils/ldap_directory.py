@@ -758,10 +758,7 @@ def _needs_entry_read(
 ) -> bool:
     if searched.get(key, _FAILED_SEARCH) != _FAILED_SEARCH:
         return False
-    if not isinstance(found_group, _Entry):
-        return True
-    unanswered: Final = not searching or key in searched
-    return unanswered and (not _values(found_group, "objectClass") or _is_person(found_group))
+    return key in searched or not searching or not isinstance(found_group, _Entry)
 
 
 @dataclass(frozen=True, slots=True)
@@ -818,7 +815,7 @@ def _next_level(
             **{
                 key: _group_members(client, settings, entry, stop)
                 for key, entry in found_groups.items()
-                if isinstance(entry, _Entry) and users.get(key) in (None, _FAILED_SEARCH, _REFERRED)
+                if isinstance(entry, _Entry) and users.get(key) in (None, _REFERRED)
             },
         }
     )
