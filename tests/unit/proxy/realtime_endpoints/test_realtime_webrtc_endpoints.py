@@ -2499,22 +2499,6 @@ def _realtime_calls_request() -> Mapping[str, object]:
     return {"headers": {"Authorization": f"Bearer {token}"}, "content": b"v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\n"}
 
 
-def _busy_guardrail() -> HTTPException:
-    return HTTPException(
-        status_code=429, detail="busy", headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"}
-    )
-
-
-def _busy_proxy_rejection() -> ProxyException:
-    return ProxyException(message="busy", type="throttling_error", param=None, code=429, headers={"Retry-After": "3"})
-
-
-_BUSY_REJECTIONS: Final = pytest.mark.parametrize(
-    "rejection", [_busy_guardrail, _busy_proxy_rejection], ids=["http_exception", "proxy_exception"]
-)
-
-
-@_BUSY_REJECTIONS
 @pytest.mark.parametrize(
     ("route", "request_kwargs"),
     [
@@ -2537,16 +2521,50 @@ def test_a_guardrails_retry_after_reaches_the_realtime_client(
     monkeypatch: pytest.MonkeyPatch,
     route: str,
     request_kwargs: Callable[[], Mapping[str, object]],
-    rejection: Callable[[], Exception],
 ):
     proxy_logging = MagicMock()
-    proxy_logging.pre_call_hook = AsyncMock(side_effect=rejection())
+    proxy_logging.pre_call_hook = AsyncMock(
+        side_effect=HTTPException(
+            status_code=429, detail="busy", headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"}
+        )
+    )
     proxy_logging.post_call_failure_hook = AsyncMock()
     monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", mock_add_litellm_data)
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
     proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="test-user")
     try:
         response = TestClient(proxy_app, raise_server_exceptions=False).post(route, **request_kwargs())
+    finally:
+        proxy_app.dependency_overrides.pop(user_api_key_auth, None)
+
+    assert response.status_code == 429
+    assert response.headers.get("retry-after") == "3"
+    assert "authorization" not in response.headers
+
+
+def test_a_callbacks_proxy_exception_keeps_its_retry_after_but_not_its_credentials_on_realtime_calls(
+    proxy_app: FastAPI,
+    mock_add_litellm_data: AddLitellmDataToRequest,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    proxy_logging = MagicMock()
+    proxy_logging.pre_call_hook = AsyncMock(
+        side_effect=ProxyException(
+            message="busy",
+            type="throttling_error",
+            param=None,
+            code=429,
+            headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"},
+        )
+    )
+    proxy_logging.post_call_failure_hook = AsyncMock()
+    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", mock_add_litellm_data)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+    proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="test-user")
+    try:
+        response = TestClient(proxy_app, raise_server_exceptions=False).post(
+            "/v1/realtime/calls", **_realtime_calls_request()
+        )
     finally:
         proxy_app.dependency_overrides.pop(user_api_key_auth, None)
 

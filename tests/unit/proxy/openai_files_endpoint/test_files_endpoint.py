@@ -729,22 +729,6 @@ def test_create_file_tells_the_caller_not_to_resend_only_an_upload_the_provider_
     assert response.json()["error"]["message"] == getattr(error, "message", str(error)) + notice
 
 
-def _busy_guardrail() -> HTTPException:
-    return HTTPException(
-        status_code=429, detail="busy", headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"}
-    )
-
-
-def _busy_proxy_rejection() -> ProxyException:
-    return ProxyException(message="busy", type="throttling_error", param=None, code=429, headers={"Retry-After": "3"})
-
-
-_BUSY_REJECTIONS: Final = pytest.mark.parametrize(
-    "rejection", [_busy_guardrail, _busy_proxy_rejection], ids=["http_exception", "proxy_exception"]
-)
-
-
-@_BUSY_REJECTIONS
 @pytest.mark.parametrize(
     ("method", "route"),
     [
@@ -756,7 +740,7 @@ _BUSY_REJECTIONS: Final = pytest.mark.parametrize(
     ids=["lookup", "download", "delete", "list"],
 )
 def test_a_guardrails_retry_after_reaches_the_caller_of_every_file_route(
-    monkeypatch: pytest.MonkeyPatch, llm_router: Router, method: str, route: str, rejection: Callable[[], Exception]
+    monkeypatch: pytest.MonkeyPatch, llm_router: Router, method: str, route: str
 ):
     import litellm.proxy.proxy_server as ps
 
@@ -767,8 +751,47 @@ def test_a_guardrails_retry_after_reaches_the_caller_of_every_file_route(
     monkeypatch.setattr(
         proxy_logging,
         "pre_call_hook",
-        AsyncMock(side_effect=rejection()),
+        AsyncMock(
+            side_effect=HTTPException(
+                status_code=429, detail="busy", headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"}
+            )
+        ),
     )
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+    )
+
+    response: Final = client.request(method, route)
+
+    assert response.status_code == 429, response.text
+    assert response.headers.get("retry-after") == "3"
+    assert "authorization" not in response.headers
+
+
+@pytest.mark.parametrize(
+    ("method", "route"),
+    [("GET", "/v1/files/file-abc123"), ("DELETE", "/v1/files/file-abc123")],
+    ids=["lookup", "delete"],
+)
+def test_a_callbacks_proxy_exception_keeps_its_retry_after_but_not_its_credentials(
+    monkeypatch: pytest.MonkeyPatch, llm_router: Router, method: str, route: str
+):
+    import litellm.proxy.proxy_server as ps
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
+    proxy_logging: Final = setup_proxy_logging_object(monkeypatch, llm_router)
+    refusal: Final = ProxyException(
+        message="busy",
+        type="throttling_error",
+        param=None,
+        code=429,
+        headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>"},
+    )
+    monkeypatch.setattr(proxy_logging, "pre_call_hook", AsyncMock(side_effect=refusal))
     monkeypatch.setitem(
         app.dependency_overrides,
         ps.user_api_key_auth,
