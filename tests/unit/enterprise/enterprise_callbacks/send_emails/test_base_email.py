@@ -379,6 +379,7 @@ async def test_get_invitation_link(base_email_logger):
             return_value=SimpleNamespace(id="new-invitation-id")
         )
         mock_prisma.db.tx = transaction
+        mock_prisma.db.query_raw = mock.AsyncMock(side_effect=[[], [{"ready": 1}], []])
         result = await base_email_logger._get_invitation_link(
             user_id="test-user", base_url="http://test.com"
         )
