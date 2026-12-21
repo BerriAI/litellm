@@ -21493,6 +21493,32 @@ def test_owner_route_update_refusal_names_proxy_admins_without_key_type_advice(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "data",
+    (
+        RegenerateKeyRequest(key="sk-owned", key_type=LiteLLMKeyType.MANAGEMENT),
+        RegenerateKeyRequest(key="sk-owned", allowed_routes=["management_routes"]),
+    ),
+    ids=("key_type", "allowed_routes"),
+)
+async def test_regenerate_refusal_names_management_without_suggesting_other_key_types(
+    data: RegenerateKeyRequest,
+) -> None:
+    with pytest.raises(ProxyException) as exc_info:
+        await regenerate_key_fn(
+            key=None,
+            data=data,
+            user_api_key_dict=UserAPIKeyAuth(user_id="internal-user", user_role=LitellmUserRoles.INTERNAL_USER),
+            litellm_changed_by=None,
+        )
+
+    message: Final = str(exc_info.value.message)
+    assert int(exc_info.value.code) == 403
+    assert "Only proxy admins" in message and "`management` key type" in message
+    assert not any(preset in message for preset in ("llm_api", "read_only"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("incoming", "written"),
     [
         (["llm_api_routes", "/key/spend/report"], None),

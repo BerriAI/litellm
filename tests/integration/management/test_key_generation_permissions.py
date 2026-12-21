@@ -125,6 +125,7 @@ def test_every_key_route_tells_a_team_admin_that_management_needs_a_proxy_admin(
         after: Final = _team_key_rows(gateway, keys.team_id)
 
     _assert_told_management_needs_a_proxy_admin(response)
+    assert ("`read_only` instead" in response.text) is ("regenerate" not in path), response.text
     assert after == before
 
 

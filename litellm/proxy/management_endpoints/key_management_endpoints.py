@@ -1309,9 +1309,11 @@ def resolve_key_allowed_ips(
     return allowed_ips
 
 
+_ALLOWED_ROUTES_REGENERATE_FORBIDDEN_ERROR: Final = (
+    "Only proxy admins can set `allowed_routes` or use the `management` key type on a key."
+)
 _ALLOWED_ROUTES_FORBIDDEN_ERROR: Final = (
-    "Only proxy admins can set `allowed_routes` or use the `management` key type on a key. "
-    "Use `key_type` `default`, `llm_api` or `read_only` instead."
+    f"{_ALLOWED_ROUTES_REGENERATE_FORBIDDEN_ERROR} Use `key_type` `default`, `llm_api` or `read_only` instead."
 )
 _ALLOWED_ROUTES_UPDATE_FORBIDDEN_ERROR: Final = (
     "Only proxy admins can set `management_routes` or custom `allowed_routes` on a key, "
@@ -7606,6 +7608,7 @@ async def regenerate_key_fn(
                 allowed_routes=data.allowed_routes,
                 user_api_key_dict=user_api_key_dict,
                 allowed_routes_was_provided="allowed_routes" in data.model_fields_set,
+                forbidden_error=_ALLOWED_ROUTES_REGENERATE_FORBIDDEN_ERROR,
             )
             check_allowed_passthrough_routes_caller_permission(data, user_api_key_dict)
             check_permissions_caller_permission(
@@ -7625,6 +7628,7 @@ async def regenerate_key_fn(
                 allowed_routes=handle_key_type(data, {}).get("allowed_routes"),
                 user_api_key_dict=user_api_key_dict,
                 allow_safe_presets=True,
+                forbidden_error=_ALLOWED_ROUTES_REGENERATE_FORBIDDEN_ERROR,
             )
 
         # Premium-gate bypass for master-key rotation must verify the
