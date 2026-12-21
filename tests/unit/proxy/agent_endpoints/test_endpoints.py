@@ -694,6 +694,16 @@ class TestAgentRBACProxyAdminViewOnly:
             mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[key_row])
             return test_client.get("/v1/agents", headers={"Authorization": "Bearer k"})
 
+    def test_a_granted_agent_made_managed_and_disabled_since_registry_refresh_is_hidden(self):
+        self.allowed_agents_spy.return_value = RestrictedAgentAccess(frozenset({"agent-1"}))
+        row = {**self.agents[0].model_dump(), "identity_managed": True, "enabled": False, "version": 4}
+        with patch("litellm.proxy.proxy_server.prisma_client") as db:
+            db.writer_db.query_raw = AsyncMock(return_value=[row])
+            db.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
+            response = self.viewer_client.get("/v1/agents", headers={"Authorization": "Bearer k"})
+        assert response.status_code == 200
+        assert response.json() == []
+
     def test_should_scope_view_only_admin_to_allowed_agents(self):
         """The key/team allowlist here excludes every registered agent; a viewer
         on the admin fast path would see everything, so an empty response pins
