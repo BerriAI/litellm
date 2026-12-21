@@ -26,6 +26,8 @@ from litellm.integrations.prometheus import PrometheusLogger
 from litellm.integrations.prometheus_helpers import deployment_state_series
 from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.route_llm_request import route_request
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_cooldowns import RouterCooldowns, RouterCooldownStore
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -1922,6 +1924,68 @@ async def test_a_request_naming_the_deployment_by_id_during_its_cooldown_leaves_
         await router.acompletion(model="prod-chat", messages=[{"role": "user", "content": "hi"}])
 
     assert respx_mock.calls.call_count == 2
+    assert set(deployment_state_values("dep-1")) == {2.0}
+
+
+TEAM_OPENAI_BASE: Final = "https://team-openai.example/v1"
+NO_VECTOR_STORE_FILES: Final = {"object": "list", "data": [], "first_id": None, "last_id": None, "has_more": False}
+
+
+@pytest.mark.parametrize(
+    ("upstream_status", "raised"),
+    [
+        pytest.param(200, None, id="listed"),
+        pytest.param(404, litellm.NotFoundError, id="store_not_found"),
+    ],
+)
+@pytest.mark.usefixtures(
+    "_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry", "proxy_server_imported"
+)
+@pytest.mark.asyncio
+async def test_a_team_vector_store_file_list_during_the_team_deployments_cooldown_leaves_the_state_at_complete_outage(
+    upstream_status: int,
+    raised: type[Exception] | None,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment_state_values: Callable[[str], list[float]],
+) -> None:
+    clock: Final = ManualClock()
+    monkeypatch.setattr(deployment_state_series, "monotonic_seconds", clock)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [PrometheusLogger()])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "internal-team-a-openai",
+                "litellm_params": {"model": "openai/*", "api_key": "fake", "api_base": TEAM_OPENAI_BASE},
+                "model_info": {"id": "dep-1", "team_id": "team-a", "team_public_model_name": "openai/*"},
+            }
+        ]
+    )
+    started: Final = time.time()
+    monkeypatch.setattr(cooldown_callbacks, "wall_seconds", lambda: started + clock.now)
+    await report_router_cooldowns(router, clock, started, ((0.0, 5.0),))
+    error: Final = {"error": {"message": "No vector store found", "type": "invalid_request_error"}}
+    files: Final = respx_mock.get(f"{TEAM_OPENAI_BASE}/vector_stores/vs_team/files").mock(
+        return_value=httpx.Response(upstream_status, json=NO_VECTOR_STORE_FILES if raised is None else error)
+    )
+    list_files: Final = {
+        "model": None,
+        "vector_store_id": "vs_team",
+        "custom_llm_provider": "openai",
+        "metadata": {"user_api_key_team_id": "team-a"},
+    }
+    team_member: Final = UserAPIKeyAuth(api_key="team-a-member-key", team_id="team-a")
+
+    clock.now = 2.0
+    if raised is None:
+        await (await route_request(dict(list_files), router, None, "avector_store_file_list", team_member))
+    else:
+        with pytest.raises(raised):
+            await (await route_request(dict(list_files), router, None, "avector_store_file_list", team_member))
+    await await_scheduled_success_logging()
+
+    assert files.call_count == 1
     assert set(deployment_state_values("dep-1")) == {2.0}
 
 

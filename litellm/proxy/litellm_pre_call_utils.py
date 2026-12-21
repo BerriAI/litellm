@@ -743,13 +743,15 @@ _CLIENT_PRICING_CONTROL_FIELDS: Final = frozenset(CustomPricingLiteLLMParams.mod
 _CLIENT_PRICING_METADATA_FIELDS: Final = frozenset({"model_info"})
 # ``attempted_fallbacks`` and ``original_model_group`` are written by the router
 # and read by spend logs as fact; a client value has no legitimate meaning and no
-# key or team setting keeps it, so the strip is never gated.
+# key or team setting keeps it, so the strip is never gated. ``model_group_size`` tells
+# the Prometheus deployment state that the router picked the deployment from a model group.
 ROUTER_RESERVED_METADATA_FIELDS: Final = frozenset(
     {
         "attempted_fallbacks",
         "client_seen_attempt",
         "deployment_model_name",
         "failed_fallback_attempts",
+        "model_group_size",
         "original_model_group",
         "previous_models",
         "rate_limit_fallback",
