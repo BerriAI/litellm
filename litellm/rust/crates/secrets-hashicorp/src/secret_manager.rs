@@ -151,14 +151,14 @@ fn path_component(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-fn data_key(context: &HashicorpOperationContext) -> String {
+fn data_key(context: &HashicorpOperationContext, default: &str) -> String {
     context
         .data_key
         .as_deref()
         .map(str::trim)
         .filter(|data_key| !data_key.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| "key".to_owned())
+        .unwrap_or_else(|| default.to_owned())
 }
 
 async fn with_timeout<T>(

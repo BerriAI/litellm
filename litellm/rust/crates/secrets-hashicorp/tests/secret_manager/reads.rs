@@ -251,6 +251,62 @@ async fn rejects_description_that_would_replace_the_secret_value(token_values: V
 
 #[rstest]
 #[tokio::test]
+async fn hcp_vault_data_key_names_the_field_read_and_written_unless_the_context_overrides_it() {
+    let server: MockServer = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/secret/data/name"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(read_response(json!({
+                "api_key": "global",
+                "alternate": "override"
+            }))),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/secret/data/name"))
+        .and(body_json(json!({"data": {"api_key": "value"}})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(write_response(2)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let manager: HashicorpVault = manager(
+        &server,
+        &[
+            ("HCP_VAULT_TOKEN", "token"),
+            ("HCP_VAULT_DATA_KEY", " api_key "),
+        ],
+    );
+    let alternate = HashicorpOperationContext {
+        data_key: Some("alternate".to_owned()),
+        ..HashicorpOperationContext::default()
+    };
+
+    assert_eq!(
+        manager
+            .async_read_secret("name")
+            .await
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "global"
+    );
+    assert_eq!(
+        BaseSecretManager::async_read_secret(&manager, "name", &alternate)
+            .await
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "override"
+    );
+    manager
+        .async_write_secret("name", SecretValue::new("value".to_owned()), None)
+        .await
+        .unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn reads_cache_each_data_key_for_the_same_vault_path(token_values: Vec<(&str, &str)>) {
     let server: MockServer = MockServer::start().await;
     Mock::given(method("GET"))

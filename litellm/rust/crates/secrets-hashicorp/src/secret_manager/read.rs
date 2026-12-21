@@ -12,7 +12,7 @@ impl HashicorpVault {
         context: &HashicorpOperationContext,
     ) -> Result<Option<SecretValue>, Error> {
         let location: SecretLocation = self.secret_location_with_context(secret_name, context)?;
-        let data_key: String = data_key(context);
+        let data_key: String = data_key(context, &self.config.data_key);
         let cache_key = CacheKey {
             location: location.clone(),
             data_key: data_key.clone(),
