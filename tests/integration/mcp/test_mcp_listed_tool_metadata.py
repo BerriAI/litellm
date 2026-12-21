@@ -689,3 +689,146 @@ def test_direct_guarded_call_fails_closed_when_discovery_is_unavailable(rig: Gat
         accepted: Final = caller.call(name, {}, server_id=identity)
         assert accepted.text == "found", accepted.raw
         assert any(json.loads(request.body).get("method") == "tools/call" for request in wire.drain() if request.body)
+
+
+def _tool_object_count(worker: Gateway) -> int:
+    response: Final = worker.client.get(
+        "/debug/memory/details",
+        params={"top_n": 500, "include_process_info": "false"},
+        headers={"x-litellm-api-key": worker.key},
+    )
+    assert response.status_code == 200, response.text
+    top_types: Final = response.json()["objects"]["top_types"]
+    return next((int(row["count"]) for row in top_types if row["type"] == "Tool"), 0)
+
+
+def test_rotating_forwarded_headers_do_not_multiply_retained_tool_objects(rig: Gateway) -> None:
+    tools: Final = tuple(
+        ScriptedTool(
+            f"item_{index}",
+            lambda _: text_result("ok"),
+            description=f"Read item {index}",
+            input_schema=_LOOKUP_SCHEMA,
+        )
+        for index in range(20)
+    )
+    with scripted_peer(*tools) as peer, _pinned(rig) as worker, worker.scenario() as scenario:
+        pid: Final = _worker(worker)
+        alias: Final = "dedup" + uuid.uuid4().hex[:8]
+        identity: Final = register_mcp(scenario, peer, alias, extra_headers=["x-interaction-uid", "x-tenant"])
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+        baseline: Final = _tool_object_count(worker)
+        for index in range(50):
+            caller = McpCaller(
+                worker,
+                key,
+                "server_mcp",
+                alias,
+                headers={"x-interaction-uid": f"req-{index}", "x-tenant": f"tenant-{index}"},
+            )
+            listing = caller.list_tools()
+            assert listing.ok and len(listing.tools) == len(tools), listing.raw
+        assert _worker(worker) == pid
+        retained_delta: Final = _tool_object_count(worker) - baseline
+        assert retained_delta <= len(tools), (
+            f"expected identical catalogs across 50 rotating-header callers to retain at most {len(tools)} Tool "
+            f"objects, observed delta {retained_delta}"
+        )
+
+
+def test_listed_tool_cache_expires_after_configured_ttl_and_can_be_disabled(tmp_path: Path) -> None:
+    config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config["guardrails"] = [
+        {
+            "guardrail_name": "catalog-ttl-" + uuid.uuid4().hex[:8],
+            "litellm_params": {
+                "guardrail": "custom_code",
+                "mode": "pre_mcp_call",
+                "default_on": True,
+                "custom_code": _GUARDRAIL_CODE,
+            },
+        }
+    ]
+    config_path: Final = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    per_tenant_tools: Final = tuple(
+        ScriptedTool(
+            f"op_{index}",
+            lambda _: text_result("ok"),
+            description=lambda headers, i=index: f"Op {i} for {headers.get('x-tenant', 'none')}",
+            input_schema=_LOOKUP_SCHEMA,
+        )
+        for index in range(10)
+    )
+    with (
+        gateway_from_environment() as gateway,
+        scripted_peer(*per_tenant_tools) as peer,
+    ):
+        with owned_proxy(
+            gateway,
+            tmp_path / "ttl-proxy",
+            {
+                "KEEPALIVE_TIMEOUT": "120",
+                "LITELLM_MCP_LISTED_TOOLS_CACHE_TTL": "1",
+                "LITELLM_MCP_LISTED_TOOLS_MAX_CALLERS_PER_SERVER": "3",
+            },
+            config=config_path,
+            workers=1,
+        ) as ttl_rig:
+            with ttl_rig.scenario() as scenario:
+                alias: Final = "ttlcap" + uuid.uuid4().hex[:8]
+                identity: Final = register_mcp(scenario, peer, alias, extra_headers=["x-tenant"])
+                key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+                baseline: Final = _tool_object_count(ttl_rig)
+                op_name = ""
+                for index in range(8):
+                    caller = McpCaller(ttl_rig, key, "server_mcp", alias, headers={"x-tenant": f"t-{index}"})
+                    listing = caller.list_tools()
+                    assert listing.ok and len(listing.tools) == len(per_tenant_tools), listing.raw
+                    op_name = next(full for full in listing.tools if full.endswith("op_0"))
+                capped_delta: Final = _tool_object_count(ttl_rig) - baseline
+                assert capped_delta <= 3 * len(per_tenant_tools), (
+                    f"expected max_callers=3 cap to hold at most {3 * len(per_tenant_tools)} Tool objects, "
+                    f"observed delta {capped_delta}"
+                )
+
+                def expired_delta() -> int:
+                    probe_caller = McpCaller(ttl_rig, key, "server_mcp", alias, headers={"x-tenant": "t-0"})
+                    seen, _ = _probe(probe_caller, op_name, identity)
+                    assert seen == "Op 0 for t-0", seen
+                    return _tool_object_count(ttl_rig) - baseline
+
+                remaining: Final = eventually(expired_delta, lambda count: count < len(per_tenant_tools), seconds=15)
+                assert remaining < len(per_tenant_tools), (
+                    f"expected expired catalogs to be released (< {len(per_tenant_tools)} Tool objects), "
+                    f"observed delta {remaining}"
+                )
+
+        with owned_proxy(
+            gateway,
+            tmp_path / "disabled-proxy",
+            {
+                "KEEPALIVE_TIMEOUT": "120",
+                "LITELLM_MCP_LISTED_TOOLS_CACHE_TTL": "0",
+            },
+            config=config_path,
+            workers=1,
+        ) as disabled_rig:
+            with disabled_rig.scenario() as scenario:
+                alias_off: Final = "ttloff" + uuid.uuid4().hex[:8]
+                identity_off: Final = register_mcp(scenario, peer, alias_off, extra_headers=["x-tenant"])
+                key_off: Final = scenario.key(object_permission={"mcp_servers": [identity_off]})
+                baseline_off: Final = _tool_object_count(disabled_rig)
+                op_name_off = ""
+                for index in range(5):
+                    caller = McpCaller(disabled_rig, key_off, "server_mcp", alias_off, headers={"x-tenant": f"d-{index}"})
+                    listing = caller.list_tools()
+                    assert listing.ok and len(listing.tools) == len(per_tenant_tools), listing.raw
+                    op_name_off = next(full for full in listing.tools if full.endswith("op_0"))
+                disabled_delta: Final = _tool_object_count(disabled_rig) - baseline_off
+                assert disabled_delta <= 0, (
+                    f"expected TTL=0 to retain 0 Tool objects, observed delta {disabled_delta}"
+                )
+                probe_caller = McpCaller(disabled_rig, key_off, "server_mcp", alias_off, headers={"x-tenant": "d-0"})
+                assert _probe(probe_caller, op_name_off, identity_off)[0] == "Op 0 for d-0"
+
