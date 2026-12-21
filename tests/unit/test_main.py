@@ -1714,18 +1714,6 @@ async def test_openai_env_base(respx_mock: respx.MockRouter, env_base, openai_ap
         litellm.disable_aiohttp_transport = False
 
 
-def build_database_url(username, password, host, dbname):
-    username_enc = urllib.parse.quote_plus(username)
-    password_enc = urllib.parse.quote_plus(password)
-    dbname_enc = urllib.parse.quote_plus(dbname)
-    return f"postgresql://{username_enc}:{password_enc}@{host}/{dbname_enc}"
-
-
-def test_build_database_url():
-    url = build_database_url("user@name", "p@ss:word", "localhost", "db/name")
-    assert url == "postgresql://user%40name:p%40ss%3Aword@localhost/db%2Fname"
-
-
 def test_bedrock_llama():
     litellm.turn_on_debug()
     from litellm.types.utils import CallTypes
@@ -6739,7 +6727,6 @@ def test_stream_chunk_builder_thinking_blocks():
     assert response.choices[0].message.thinking_blocks is not None
 
 
-import traceback
 
 from litellm.llms.openai.openai import OpenAIChatCompletion
 
@@ -7088,31 +7075,6 @@ def test_mock_completion_infers_provider_when_called_directly_without_one(model:
     assert response._hidden_params.get("custom_llm_provider") == expected_provider
 
 
-def test_mock_request():
-    try:
-        model = "gpt-3.5-turbo"
-        messages = [{"role": "user", "content": "Hey, I'm a mock request"}]
-        response = litellm.mock_completion(model=model, messages=messages, stream=False)
-        print(response)
-        print(type(response))
-    except Exception:
-        traceback.print_exc()
-
-
-def test_streaming_mock_request():
-    try:
-        model = "gpt-3.5-turbo"
-        messages = [{"role": "user", "content": "Hey, I'm a mock request"}]
-        response = litellm.mock_completion(model=model, messages=messages, stream=True)
-        complete_response = ""
-        for chunk in response:
-            complete_response += chunk["choices"][0]["delta"]["content"] or ""
-        if complete_response == "":
-            raise Exception("Empty response received")
-    except Exception:
-        traceback.print_exc()
-
-
 @pytest.mark.asyncio()
 async def test_async_mock_streaming_request():
     generator = await litellm.acompletion(
@@ -7212,32 +7174,28 @@ async def test_mock_tool_calls_reach_the_async_stream() -> None:
 
 
 def test_mock_request_n_greater_than_1():
-    try:
-        model = "gpt-3.5-turbo"
-        messages = [{"role": "user", "content": "Hey, I'm a mock request"}]
-        response = litellm.mock_completion(model=model, messages=messages, n=5)
-        print("response: ", response)
+    response: Final = litellm.mock_completion(
+        model="gpt-3.5-turbo", messages=[{"role": "user", "content": "Hey, I'm a mock request"}], n=5
+    )
 
-        assert len(response.choices) == 5
-        for choice in response.choices:
-            assert choice.message.content == "This is a mock request"
-
-    except Exception:
-        traceback.print_exc()
+    assert [choice.message.content for choice in response.choices] == ["This is a mock request"] * 5
 
 
 @pytest.mark.asyncio()
 async def test_async_mock_streaming_request_n_greater_than_1():
-    generator = await litellm.acompletion(
+    generator: Final = await litellm.acompletion(
         messages=[{"role": "user", "content": "Why is LiteLLM amazing?"}],
         mock_response="LiteLLM is awesome",
         stream=True,
         model="gpt-3.5-turbo",
         n=5,
     )
-    complete_response = ""
-    async for chunk in generator:
-        print(chunk)
+    chunks: Final = [chunk async for chunk in generator]
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in chunks))
+
+    assert [
+        "".join(choice.delta.content or "" for choice in choices if choice.index == index) for index in range(5)
+    ] == ["LiteLLM is awesome"] * 5
 
 
 _ADMISSION_INPUT_TOKENS: Final = 51234

@@ -1002,14 +1002,6 @@ class TestAutoRouterBenchmarks:
         unknown_cost = other.model_copy(update={"savings_estimated_classifier_cost": None})
         assert _benchmark_totals(_summed_agg_row([self.ROW, unknown_cost])).savings_estimated_classifier_cost is None
 
-    def test_tier_names_stay_scoped_to_the_router_type_that_recorded_them(self):
-        quality = self.ROW.model_copy(
-            update={"router_name": "quality-auto", "router_type": "quality", "tier_turns": {"2": 7}}
-        )
-        complexity = self.ROW.model_copy(update={"tier_turns": {"medium": 7}})
-        assert complexity.tier_turns == {"medium": 7}
-        assert quality.tier_turns == {"2": 7}
-
     def test_summed_totals_carry_no_tier_map_because_names_are_router_scoped(self):
         from litellm.proxy.management_endpoints.auto_router_endpoints import _summed_agg_row
 
