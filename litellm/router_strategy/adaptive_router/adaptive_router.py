@@ -476,11 +476,15 @@ class AdaptiveRouter:
                 cell_key = (attribution_type, target_model)
                 if cell_key not in self._cells:
                     continue
-                self._cells[cell_key] = apply_delta(
-                    self._cells[cell_key],
+                current_cell = self._cells[cell_key]
+                updated_cell = apply_delta(
+                    current_cell,
                     d_alpha,
                     d_beta,
                 )
+                if updated_cell == current_cell:
+                    continue
+                self._cells[cell_key] = updated_cell
                 await self.queue.add_state_delta(
                     self.router_name,
                     attribution_type.value,

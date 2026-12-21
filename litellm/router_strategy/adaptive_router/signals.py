@@ -12,6 +12,7 @@ bounded list of recent tool call signatures.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -183,28 +184,50 @@ def _function_field(call: Mapping[str, object], key: str) -> object:
     return require_attributes(call.get("function", {}), _SupportsGet, "get").get(key, "")
 
 
+def _parse_json_arguments(raw: str) -> object:
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return raw
+
+
 def _signature(call: Mapping[str, object]) -> str:
-    """Stable signature for loop detection: name + sorted JSON-ish args."""
+    """Stable signature for loop detection: name + canonicalized JSON args."""
     name: Final = call.get("name") or _function_field(call, "name")
     raw_args: Final = call.get("arguments")
     call_args: Final = _function_field(call, "arguments") if raw_args is None else raw_args
-    args_mapping: Final = as_str_mapping(call_args)
-    if args_mapping is not None and isinstance(call_args, dict):
-        joined: Final = ",".join(f"{k}={args_mapping[k]}" for k in sorted(args_mapping.keys()))
-        return f"{name}({joined})"
-    return f"{name}({call_args})"
+    parsed_args: Final = _parse_json_arguments(call_args) if isinstance(call_args, str) else call_args
+    if isinstance(parsed_args, (Mapping, list)):
+        try:
+            canonical: Final = json.dumps(parsed_args, sort_keys=True, separators=(",", ":"), default=str)
+        except (TypeError, ValueError):
+            canonical = _fallback_canonical(parsed_args)
+        return f"{name}({canonical})"
+    return f"{name}({parsed_args})"
+
+
+def _fallback_canonical(args: Mapping[str, object] | list[object]) -> str:
+    """Render arguments that json.dumps cannot sort, e.g. mappings with mixed key types."""
+    args_mapping: Final = as_str_mapping(args)
+    if args_mapping is not None:
+        joined: Final = ",".join(sorted(f"{k}={args_mapping[k]}" for k in args_mapping))
+        return f"{{{joined}}}"
+    return str(args)
 
 
 def _detect_loop(history: list[str], new_calls: Sequence[Mapping[str, object]]) -> bool:
-    """Fires if any new call's signature appears >= LOOP_REPEAT_THRESHOLD-1 times
-    in recent history (so this call would be the Nth)."""
+    """Fires if any new call's signature reaches LOOP_REPEAT_THRESHOLD occurrences
+    across recent history and earlier calls in the same turn."""
     if not new_calls:
         return False
+    window: Final = list(history[-TOOL_CALL_HISTORY_MAX:])
     for call in new_calls:
         sig = _signature(call)
-        recent_count = history.count(sig)
-        if recent_count >= LOOP_REPEAT_THRESHOLD - 1:
+        if window.count(sig) >= LOOP_REPEAT_THRESHOLD - 1:
             return True
+        window.append(sig)
+        if len(window) > TOOL_CALL_HISTORY_MAX:
+            del window[0]
     return False
 
 

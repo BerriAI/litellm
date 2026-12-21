@@ -214,3 +214,94 @@ def test_loop_detection_reads_name_and_arguments_of_function_tool_calls(
         [{"tool_calls": [_function_tool_call(name, args)]} for name, args in zip(names, arguments, strict=True)]
     )
     assert state.loop_count == expected_loops
+
+
+def test_loop_detection_canonicalizes_json_string_arguments_across_key_order_and_whitespace():
+    calls = [
+        _function_tool_call("read_file", '{"path": "/x", "line": 10}'),
+        _function_tool_call("read_file", '{"line": 10, "path": "/x"}'),
+        _function_tool_call("read_file", '{"path":"/x","line":10}'),
+    ]
+    state, _ = _replay([{"tool_calls": [c]} for c in calls])
+    assert state.loop_count == 1
+
+
+def test_loop_detection_matches_openai_json_string_and_dict_arguments():
+    calls = [
+        _function_tool_call("read_file", '{"filter": {"b": 2, "a": 1}, "path": "/x"}'),
+        {"name": "read_file", "arguments": {"path": "/x", "filter": {"a": 1, "b": 2}}},
+        _function_tool_call("read_file", '{"path":"/x","filter":{"a":1,"b":2}}'),
+    ]
+    state, _ = _replay([{"tool_calls": [c]} for c in calls])
+    assert state.loop_count == 1
+
+
+def test_loop_detection_survives_malformed_json_string_arguments():
+    bad = _function_tool_call("read_file", '{"path": "/x"')
+    state, _ = _replay([{"tool_calls": [bad]} for _ in range(LOOP_REPEAT_THRESHOLD)])
+    assert state.loop_count == 1
+
+
+def test_loop_detection_catches_repeated_parallel_tool_calls_in_same_turn():
+    same_call = _function_tool_call("search", '{"q": "litellm"}')
+    state, deltas = _replay([{"tool_calls": [same_call] * LOOP_REPEAT_THRESHOLD}])
+    assert deltas[0].loop == 1
+    assert state.loop_count == 1
+
+
+def test_loop_detection_combines_prior_history_and_multiple_calls_in_current_turn():
+    same_call = _function_tool_call("search", '{"q": "litellm"}')
+    state, deltas = _replay([
+        {"tool_calls": [same_call]},
+        {"tool_calls": [same_call, same_call]},
+    ])
+    assert deltas[0].loop == 0
+    assert deltas[1].loop == 1
+    assert state.loop_count == 1
+
+
+def test_loop_detection_does_not_false_positive_below_threshold_in_same_turn():
+    same_call = _function_tool_call("search", '{"q": "litellm"}')
+    state, deltas = _replay([{"tool_calls": [same_call] * (LOOP_REPEAT_THRESHOLD - 1)}])
+    assert deltas[0].loop == 0
+    assert state.loop_count == 0
+
+
+def test_loop_detection_canonicalizes_list_arguments_and_nested_key_order():
+    calls = [
+        _function_tool_call("batch", '[{"b": 2, "a": 1}, 3]'),
+        {"name": "batch", "arguments": [{"a": 1, "b": 2}, 3]},
+        _function_tool_call("batch", '[{"a":1,"b":2},3]'),
+    ]
+    state, _ = _replay([{"tool_calls": [c]} for c in calls])
+    assert state.loop_count == 1
+
+
+def test_loop_detection_keeps_scalar_json_string_arguments_stable():
+    calls = [
+        _function_tool_call("lookup", "42"),
+        {"name": "lookup", "arguments": 42},
+        _function_tool_call("lookup", "42"),
+    ]
+    state, _ = _replay([{"tool_calls": [c]} for c in calls])
+    assert state.loop_count == 1
+
+
+def test_loop_detection_handles_mapping_arguments_with_mixed_key_types():
+    calls = [
+        {"name": "lookup", "arguments": {1: "x", "b": 2}},
+        {"name": "lookup", "arguments": {"b": 2, 1: "x"}},
+        {"name": "lookup", "arguments": {1: "x", "b": 2}},
+    ]
+    state, _ = _replay([{"tool_calls": [c]} for c in calls])
+    assert state.loop_count == 1
+
+
+def test_loop_detection_respects_sliding_window_across_same_turn_calls():
+    same_call = _function_tool_call("search", '{"q": "litellm"}')
+    # Distinct filler calls push the first occurrence out of the bounded window before the third one arrives.
+    fillers = [_function_tool_call("other", f'{{"i": {i}}}') for i in range(TOOL_CALL_HISTORY_MAX)]
+    turn = [same_call] + fillers + [same_call, same_call]
+    state, deltas = _replay([{"tool_calls": turn}])
+    assert deltas[0].loop == 0
+    assert state.loop_count == 0

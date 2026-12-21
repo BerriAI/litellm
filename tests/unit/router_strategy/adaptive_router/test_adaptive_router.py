@@ -425,3 +425,48 @@ def test_cell_returns_the_cold_start_prior_for_an_available_model(model):
     cell = r.cell(RequestType.CODE_GENERATION, model)
     assert cell == initial_cell(r.model_to_prefs[model], RequestType.CODE_GENERATION)
     assert cell.total_samples == 0
+
+
+@pytest.mark.asyncio
+async def test_record_turn_does_not_queue_state_delta_when_sample_cap_drops_update():
+    from litellm.router_strategy.adaptive_router.bandit import BanditCell
+    from litellm.router_strategy.adaptive_router.config import SAMPLE_CAP
+
+    r = _make_router()
+    capped = BanditCell(alpha=100.0, beta=float(SAMPLE_CAP - 100))
+    r._cells[(RequestType.GENERAL, "smart")] = capped
+    r.queue.add_state_delta = AsyncMock()
+
+    delta = await r.record_turn(
+        session_id="s-capped",
+        model_name="smart",
+        request_type=RequestType.GENERAL,
+        turn=Turn(user_content="run tool", tool_results=[{"is_error": True, "content": "boom"}]),
+    )
+
+    assert delta.failure == 1
+    assert r._cells[(RequestType.GENERAL, "smart")] == capped
+    r.queue.add_state_delta.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_record_turn_still_queues_delta_that_fits_exactly_up_to_sample_cap():
+    from litellm.router_strategy.adaptive_router.bandit import BanditCell
+    from litellm.router_strategy.adaptive_router.config import SAMPLE_CAP
+
+    r = _make_router()
+    near_cap = BanditCell(alpha=100.0, beta=float(SAMPLE_CAP - 100.5))
+    r._cells[(RequestType.GENERAL, "smart")] = near_cap
+    r.queue.add_state_delta = AsyncMock()
+
+    same_call = {"type": "function", "function": {"name": "search", "arguments": '{"q": "x"}'}}
+    delta = await r.record_turn(
+        session_id="s-near-cap",
+        model_name="smart",
+        request_type=RequestType.GENERAL,
+        turn=Turn(tool_calls=[same_call, same_call, same_call]),
+    )
+
+    assert delta.loop == 1
+    assert r._cells[(RequestType.GENERAL, "smart")].beta == pytest.approx(near_cap.beta + 0.5)
+    r.queue.add_state_delta.assert_awaited_once_with("r1", RequestType.GENERAL.value, "smart", 0.0, 0.5)
