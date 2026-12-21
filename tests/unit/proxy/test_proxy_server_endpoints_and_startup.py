@@ -3,6 +3,7 @@ import contextlib
 import dataclasses
 import gc
 import importlib
+import io
 import itertools
 import json
 import logging
@@ -14,18 +15,20 @@ import time
 import types
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, call, create_autospec, mock_open, patch
+from zoneinfo import ZoneInfo
 
 import fastapi.routing
 import httpx
 import pytest
 import redis
 import redis.asyncio
+import tzlocal
 import yaml
 from fakeredis import FakeRedis, FakeServer
 from fakeredis.aioredis import FakeConnection
@@ -42,6 +45,8 @@ from litellm._logging import turn_on_json, verbose_proxy_logger
 from litellm.caching.caching import RedisCache
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_cluster_cache import RedisClusterCache
+from litellm.constants import MONTHLY_SPEND_REPORT_JOB_ID
+from litellm.integrations.focus.focus_logger import FocusLogger
 from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
 from litellm.litellm_core_utils.get_model_cost_map import (
     GetModelCostMap,
@@ -61,7 +66,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.login_throttle import LoginThrottle
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_utils.banner import LITELLM_BANNER
+from litellm.proxy.common_utils.banner import LITELLM_BANNER, LITELLM_BANNER_ASCII
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import WindowSpendUpdateQueue
 from litellm.proxy.hooks.parallel_request_limiter_v3 import RequestRateLimiterStash
@@ -990,6 +995,7 @@ def _mock_scheduled_proxy_config() -> MagicMock:
     return MagicMock(
         spec=proxy_server_module.ProxyConfig,
         check_periodic_reloads=create_autospec(config.check_periodic_reloads),
+        refresh_cached_skills_when_due=create_autospec(config.refresh_cached_skills_when_due),
         get_credentials=create_autospec(config.get_credentials),
         add_deployment=create_autospec(config.add_deployment),
         reload_search_tools_from_db=create_autospec(config.reload_search_tools_from_db),
@@ -1052,6 +1058,103 @@ async def test_initialize_scheduled_jobs_loads_credentials_only_through_add_depl
         assert mock_proxy_config.add_deployment.call_count == 1
     finally:
         scheduler.shutdown(wait=False)
+
+
+@contextlib.asynccontextmanager
+async def _proxy_scheduler_on_a_host_in(monkeypatch: pytest.MonkeyPatch, zone: str) -> AsyncIterator[object]:
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setenv("TZ", zone)
+    tzlocal.reload_localzone()
+    mock_proxy_logging: Final = MagicMock(spec=ProxyLogging)
+    mock_proxy_logging.slack_alerting_instance = MagicMock()
+    mock_proxy_logging.db_spend_update_writer = MagicMock()
+    try:
+        with (
+            patch("litellm.proxy.proxy_server.proxy_config", _mock_scheduled_proxy_config()),
+            patch("litellm.proxy.proxy_server.store_model_in_db", False),
+        ):
+            await ProxyStartupEvent.initialize_scheduled_background_jobs(
+                general_settings={},
+                prisma_client=MagicMock(),
+                proxy_budget_rescheduler_min_time=1,
+                proxy_budget_rescheduler_max_time=2,
+                proxy_batch_write_at=5,
+                proxy_logging_obj=mock_proxy_logging,
+            )
+        yield proxy_server_module.scheduler
+    finally:
+        proxy_server_module.scheduler.shutdown(wait=False)
+        monkeypatch.undo()
+        tzlocal.reload_localzone()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "just_before_the_change",
+    [
+        datetime(2026, 3, 29, 1, 59, 50, tzinfo=ZoneInfo("Europe/Paris")),
+        datetime(2026, 10, 25, 2, 59, 50, tzinfo=ZoneInfo("Europe/Paris")),
+    ],
+    ids=["spring_forward", "fall_back"],
+)
+async def test_background_jobs_on_a_dst_host_sleep_exactly_until_their_next_fire(
+    monkeypatch: pytest.MonkeyPatch, just_before_the_change: datetime
+) -> None:
+    async with _proxy_scheduler_on_a_host_in(monkeypatch, "Europe/Paris") as scheduler:
+        now: Final = just_before_the_change.astimezone(scheduler.timezone)
+        next_fires: Final = {job.id: job.trigger.get_next_fire_time(now, now) for job in scheduler.get_jobs()}
+
+    sleeps: Final = {job_id: fire.astimezone(scheduler.timezone) - now for job_id, fire in next_fires.items() if fire}
+    real_waits: Final = {
+        job_id: fire.astimezone(timezone.utc) - now.astimezone(timezone.utc)
+        for job_id, fire in next_fires.items()
+        if fire
+    }
+    assert sleeps
+    assert sleeps == real_waits
+
+
+@pytest.mark.asyncio
+async def test_monthly_spend_report_still_fires_at_host_midnight_on_the_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    host_zone: Final = ZoneInfo("America/Los_Angeles")
+    async with _proxy_scheduler_on_a_host_in(monkeypatch, "America/Los_Angeles") as scheduler:
+        fire: Final = scheduler.get_job(MONTHLY_SPEND_REPORT_JOB_ID).trigger.get_next_fire_time(
+            None, datetime(2026, 11, 20, tzinfo=host_zone)
+        )
+
+    local_fire: Final = fire.astimezone(host_zone)
+    assert (local_fire.date(), local_fire.hour) == (date(2026, 12, 1), 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("host_zone", "frequency", "cron_offset_minute", "expected_local_fire"),
+    [
+        pytest.param("America/Los_Angeles", "daily", 90, datetime(2026, 11, 21, 1, 30), id="daily"),
+        pytest.param("Asia/Kolkata", "hourly", 5, datetime(2026, 11, 20, 11, 5), id="hourly"),
+    ],
+)
+async def test_focus_exports_still_fire_at_their_configured_host_local_time(
+    monkeypatch: pytest.MonkeyPatch,
+    host_zone: str,
+    frequency: str,
+    cron_offset_minute: int,
+    expected_local_fire: datetime,
+) -> None:
+    focus_logger: Final = FocusLogger(
+        frequency=frequency,
+        cron_offset_minute=cron_offset_minute,
+        destination_config={"bucket_name": "focus-exports"},
+    )
+    monkeypatch.setattr(litellm, "callbacks", [focus_logger])
+    async with _proxy_scheduler_on_a_host_in(monkeypatch, host_zone) as scheduler:
+        (export_job,) = [job for job in scheduler.get_jobs() if job.func == focus_logger.initialize_focus_export_job]
+        now: Final = datetime(2026, 11, 20, 10, 40, tzinfo=ZoneInfo(host_zone))
+        fire: Final = export_job.trigger.get_next_fire_time(None, now)
+
+    assert fire.astimezone(ZoneInfo(host_zone)).replace(tzinfo=None) == expected_local_fire
 
 
 @pytest.mark.asyncio
@@ -1137,9 +1240,64 @@ async def test_periodic_reload_job_scheduled_without_store_model_in_db(monkeypat
             )
 
         assert scheduler.get_job("periodic_reload_job") is not None
+        assert scheduler.get_job("skill_hub_refresh_job") is not None
         assert scheduler.get_job("add_deployment_job") is None
     finally:
         scheduler.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_ui_settings_saved_on_another_pod_are_applied_without_store_model_in_db(monkeypatch):
+    monkeypatch.delenv("DISABLE_PRISMA_SCHEMA_UPDATE", raising=False)
+    monkeypatch.delenv("STORE_MODEL_IN_DB", raising=False)
+    from types import SimpleNamespace
+
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+    from litellm.proxy.proxy_server import ProxyStartupEvent, ui_settings_cache
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UI_SETTINGS_CACHE_KEY, get_ui_settings_cached
+    from litellm.proxy.utils import ProxyLogging
+
+    mock_prisma_client: Final = MagicMock()
+    mock_prisma_client.db.litellm_config.find_first = AsyncMock(return_value=None)
+    mock_prisma_client.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
+    ui_settings_cache.in_memory_cache.set_cache(UI_SETTINGS_CACHE_KEY, {"enable_new_chat_ui": False})
+    mock_proxy_logging: Final = MagicMock(spec=ProxyLogging)
+    mock_proxy_logging.slack_alerting_instance = MagicMock()
+    mock_proxy_logging.db_spend_update_writer = MagicMock()
+    live_general_settings: Final[dict[str, object]] = {}
+    scheduler: Final = AsyncIOScheduler()
+
+    try:
+        with (
+            patch("litellm.proxy.proxy_server.proxy_config", _mock_scheduled_proxy_config()),
+            patch("litellm.proxy.proxy_server.store_model_in_db", False),
+            patch("litellm.proxy.proxy_server.get_secret_bool", return_value=False),
+            patch("litellm.proxy.proxy_server.general_settings", live_general_settings),
+            patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client),
+            patch("litellm.proxy.proxy_server.AsyncIOScheduler", return_value=scheduler),
+        ):
+            await ProxyStartupEvent.initialize_scheduled_background_jobs(
+                general_settings={},
+                prisma_client=mock_prisma_client,
+                proxy_budget_rescheduler_min_time=1,
+                proxy_budget_rescheduler_max_time=2,
+                proxy_batch_write_at=5,
+                proxy_logging_obj=mock_proxy_logging,
+            )
+            mock_prisma_client.db.litellm_uisettings.find_unique.return_value = SimpleNamespace(
+                ui_settings={"disable_model_add_for_internal_users": True, "enable_new_chat_ui": True}
+            )
+            for job in scheduler.get_jobs():
+                if job.id == "sync_ui_settings_job":
+                    await job.func(*job.args, **job.kwargs)
+            cached_ui_settings: Final = await get_ui_settings_cached()
+
+        assert live_general_settings.get("disable_model_add_for_internal_users") is True
+        assert cached_ui_settings == {"disable_model_add_for_internal_users": True, "enable_new_chat_ui": True}
+    finally:
+        scheduler.shutdown(wait=False)
+        ui_settings_cache.in_memory_cache.delete_cache(UI_SETTINGS_CACHE_KEY)
 
 
 @pytest.mark.asyncio
@@ -1968,6 +2126,7 @@ def _boot_with_general_settings(monkeypatch, tmp_path, general_settings):
         "LITELLM_MASTER_KEY",
         "LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY",
         "LITELLM_MIGRATE_FROM_MASTER_KEY",
+        "LITELLM_MIGRATE_FROM_SALT_KEY",
         "LITELLM_SALT_KEY",
         "WORKER_CONFIG",
         "DATABASE_URL",
@@ -2220,6 +2379,57 @@ async def test_proxy_startup_stops_when_the_requested_migration_fails(monkeypatc
     assert len(notices) == 1
     assert "Could not migrate stored values" in notices[0]
     assert prisma.disconnect_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_proxy_startup_stops_when_the_requested_salt_key_migration_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key"})
+    prisma: Final = _PrismaClientWhoseDatabaseRejectsQueries()
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://nobody@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
+    monkeypatch.setenv("LITELLM_MIGRATE_FROM_SALT_KEY", "the-previous-salt-key")
+    monkeypatch.setenv("LITELLM_SALT_KEY", "the-new-salt-key")
+
+    with (
+        caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"),
+        pytest.raises(RuntimeError, match="permission denied"),
+    ):
+        async with proxy_startup_event(FastAPI()):
+            pass
+
+    notices: Final = [record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message]
+    assert len(notices) == 1
+    assert "Could not migrate stored values from the LITELLM_MIGRATE_FROM_SALT_KEY key" in notices[0]
+    assert prisma.disconnect_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_proxy_startup_says_a_lingering_migrate_from_salt_key_variable_can_be_deleted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key"})
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setenv("LITELLM_MIGRATE_FROM_SALT_KEY", "the-previous-salt-key")
+    monkeypatch.setenv("LITELLM_SALT_KEY", "the-new-salt-key")
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        async with proxy_startup_event(FastAPI()):
+            pass
+
+    notices: Final = [record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message]
+    assert len(notices) == 1
+    assert "you may now delete LITELLM_MIGRATE_FROM_SALT_KEY" in notices[0]
 
 
 @pytest.mark.asyncio
@@ -3981,6 +4191,32 @@ async def test_startup_initializes_string_callbacks_after_all_litellm_settings_l
     assert success_loggers[0].s3_region_name == "us-west-2"
     assert "s3_v2" not in litellm.success_callback
     assert "s3_v2" not in litellm.failure_callback
+
+
+@pytest.mark.parametrize(
+    ("config_text", "expected_warnings"),
+    [
+        ("assistant_settings:\n  custom_llm_provider: openai\n  litellm_params: {}\n", 1),
+        ("litellm_settings: {}\n", 0),
+    ],
+)
+@pytest.mark.asyncio
+async def test_load_config_warns_when_the_ignored_assistant_settings_is_configured(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, config_text: str, expected_warnings: int
+) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(config_text)
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_server_module.ProxyConfig().load_config(router=MagicMock(), config_file_path=str(config_file))
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "assistant_settings" in record.getMessage()
+    ]
+    assert len(warnings) == expected_warnings, caplog.text
+    assert all("/openai pass-through" in message for message in warnings), caplog.text
 
 
 def test_startup_hands_router_to_every_registered_prompt_injection_detector(monkeypatch):
@@ -10585,8 +10821,10 @@ def test_update_config_environment_variables_encrypted_before_write(
         restore()
 
 
+@pytest.mark.parametrize("flag", ("drop_params", "best_effort"))
 def test_update_config_litellm_settings_request_wins_for_non_callback_keys(
     _update_config_setup,
+    flag: str,
 ):
     """Sending {"drop_params": False} when the row holds drop_params: True
     must persist False (request wins). Untouched keys preserved."""
@@ -10596,7 +10834,7 @@ def test_update_config_litellm_settings_request_wins_for_non_callback_keys(
         }
     )
     try:
-        resp = client.post("/config/update", json={"litellm_settings": {"drop_params": False}})
+        resp = client.post("/config/update", json={"litellm_settings": {flag: False}})
         assert resp.status_code == 200
         stored = prisma.db.litellm_config.rows["litellm_settings"]
         assert stored["drop_params"] is False
@@ -11726,6 +11964,17 @@ class TestTransformRequestBannedParams:
             f"Expected 400 for banned param '{banned}', got {response.status_code}: {response.json()}"
         )
 
+    def test_service_key_document_in_api_key_is_rejected(self, client: TestClient) -> None:
+        document: Final = json.dumps({"url": "http://auth.invalid", "clientid": "c", "clientsecret": "s"})
+
+        response: Final = client.post(
+            "/utils/transform_request",
+            json={"call_type": "completion", "request_body": {"model": "sap/gpt-4o", "api_key": document}},
+        )
+
+        assert response.status_code == 400, response.text
+        assert "api_key is not allowed in request body" in response.json()["detail"]["error"]
+
 
 class TestTransformRequestOffEventLoop:
     @pytest.fixture
@@ -12686,14 +12935,14 @@ def test_db_config_sync_keeps_callbacks_it_did_not_register(monkeypatch: pytest.
     pc = ps.ProxyConfig()
 
     pc._add_callbacks_from_db_config(
-        {"litellm_settings": {"success_callback": ["langfuse_otel", "helicone", "humanloop", "supabase"]}}
+        {"litellm_settings": {"success_callback": ["langfuse_otel", "helicone", "humanloop", "promptlayer"]}}
     )
-    assert {"humanloop", "supabase"} <= _runtime_callback_names()
+    assert {"humanloop", "promptlayer"} <= _runtime_callback_names()
 
     pc._add_callbacks_from_db_config({"litellm_settings": {"success_callback": []}})
     remaining: Final = _runtime_callback_names()
     assert {"langfuse_otel", "helicone"} <= remaining
-    assert not {"humanloop", "supabase"} & remaining
+    assert not {"humanloop", "promptlayer"} & remaining
 
 
 def test_db_config_sync_restores_a_code_callback_it_replaced(monkeypatch: pytest.MonkeyPatch):
@@ -14148,6 +14397,7 @@ def test_cache_params_keep_a_refreshed_password_as_a_reference_only_for_the_redi
 async def test_cache_on_with_only_password_refresh_set_still_builds_the_redis_cache_from_the_environment(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
     litellm_settings: dict[str, object],
     expected_password: str | None,
 ) -> None:
@@ -14155,26 +14405,46 @@ async def test_cache_on_with_only_password_refresh_set_still_builds_the_redis_ca
     password_refresh must not turn that into an in-memory cache."""
     from litellm.proxy.proxy_server import ProxyConfig
 
+    clear_password_providers: Final = litellm._redis._refreshing_password_provider.cache_clear
+    clear_password_providers()
+    request.addfinalizer(clear_password_providers)
     monkeypatch.setenv("REDIS_HOST", "redis-host")
     monkeypatch.setenv("REDIS_PORT", "6379")
     monkeypatch.setenv("REDIS_PASSWORD", "environment-password")
     monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
     config_file: Final = tmp_path / "config.yaml"
     config_file.write_text(yaml.dump({"model_list": [], "litellm_settings": litellm_settings}))
-    built_with: Final[list[dict[str, object]]] = []
 
-    def record_cache_params(self: ProxyConfig, cache_params: dict[str, object], enable_redis_auth_cache: bool) -> None:
-        built_with.append(dict(cache_params))
+    class StartupRedis(redis.Redis):
+        def info(self, section: str | None = None) -> dict[str, str]:
+            return {"redis_version": "7.0.0"}
 
-    with (
-        patch.object(ProxyConfig, "init_cache", record_cache_params),
-        patch.object(proxy_server_module, "redis_usage_cache", None),
-    ):
-        await ProxyConfig().load_config(router=MagicMock(), config_file_path=str(config_file))
+        def ping(self) -> bool:
+            return True
 
-    assert [(params.get("type"), params.get("host"), params.get("password")) for params in built_with] == [
-        ("redis", "redis-host", expected_password)
-    ]
+    class AsyncStartupRedis(redis.asyncio.Redis):
+        async def ping(self) -> bool:
+            return True
+
+    monkeypatch.setattr(redis, "Redis", StartupRedis)
+    monkeypatch.setattr(redis.asyncio, "Redis", AsyncStartupRedis)
+    monkeypatch.setattr(proxy_server_module, "redis_usage_cache", None)
+
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file), attach_coordination_redis=False)
+
+    response_cache: Final = litellm.cache
+    assert response_cache is not None
+    backend: Final = response_cache.cache
+    assert isinstance(backend, RedisCache)
+    pool: Final = backend.async_redis_conn_pool
+    assert pool is not None
+    connection: Final = pool.connection_kwargs
+    assert (connection["host"], connection["port"], connection.get("password")) == (
+        "redis-host",
+        6379,
+        expected_password,
+    )
+    assert (connection.get("credential_provider") is not None) is (expected_password is None)
 
 
 def test_config_load_hands_its_redis_clients_the_url_it_resolved_without_reading_it_again(
@@ -17234,6 +17504,7 @@ def test_initialize_jwt_auth_refuses_a_global_audience_or_jwks_url_naming_an_uns
 
 
 def test_spend_capture_rate_check_job_validates_the_boot_settings_and_reads_them_again_on_every_run(monkeypatch):
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", "true")
     from pydantic import ValidationError
 
     from litellm.constants import SPEND_CAPTURE_RATE_CHECK_JOB_ID
@@ -17278,6 +17549,7 @@ def test_spend_capture_rate_check_job_validates_the_boot_settings_and_reads_them
 
 @pytest.mark.asyncio
 async def test_spend_capture_rate_check_job_publishes_to_prometheus_and_alerts(monkeypatch):
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", "true")
     from litellm.integrations.prometheus import PrometheusLogger
     from litellm.proxy.proxy_server import ProxyStartupEvent
 
@@ -17317,6 +17589,7 @@ async def test_spend_capture_rate_check_job_publishes_to_prometheus_and_alerts(m
 
 @pytest.mark.asyncio
 async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is_removed(monkeypatch):
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", "true")
     from litellm.integrations.prometheus import PrometheusLogger
     from litellm.proxy.proxy_server import ProxyStartupEvent
 
@@ -17344,6 +17617,51 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is
 
     await check()
     del general_settings["spend_capture_rate_check"]
+    await check()
+
+    assert len(scheduled_checks) == 1
+    assert prometheus.set_spend_capture_rate.call_args_list == [
+        call(api_provider="openai", capture_rate=0.97),
+        call(api_provider="openai", capture_rate=None),
+        call(api_provider="bedrock", capture_rate=None),
+        call(api_provider="azure", capture_rate=None),
+        call(api_provider="vertex_ai", capture_rate=None),
+        call(api_provider="anthropic", capture_rate=None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_spend_reconciliation_flag_is_turned_off(
+    monkeypatch,
+):
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", "true")
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+
+    scheduler = MagicMock()
+    general_settings: dict[str, object] = {"spend_capture_rate_check": {}}
+    prometheus = MagicMock(spec=PrometheusLogger)
+    monkeypatch.setattr(
+        litellm.logging_callback_manager, "get_custom_loggers_for_type", lambda callback_type: [prometheus]
+    )
+    scheduled_checks = []
+
+    async def fake_scheduled_check(prisma_client, settings, *, pod_lock_manager, alert, publish):
+        scheduled_checks.append(settings)
+        publish("openai", 0.97)
+        return ()
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.run_scheduled_spend_capture_rate_check", fake_scheduled_check)
+    ProxyStartupEvent._initialize_spend_capture_rate_check_job(
+        scheduler=scheduler,
+        proxy_logging_obj=MagicMock(),
+        prisma_client=MagicMock(),
+        read_general_settings=lambda: general_settings,
+    )
+    check = scheduler.add_job.call_args.args[0]
+
+    await check()
+    monkeypatch.delenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION")
     await check()
 
     assert len(scheduled_checks) == 1
@@ -17392,6 +17710,39 @@ async def test_initialize_prints_the_banner_between_blank_lines_in_plain_mode(
     out, err = capfd.readouterr()
     assert err == ""
     assert out.startswith(f"\n{LITELLM_BANNER}\n\n"), out
+
+
+@pytest.mark.asyncio
+async def test_initialize_prints_an_ascii_banner_to_a_stdout_that_cannot_encode_the_block_banner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Windows a redirected stdout is cp1252, which has none of the banner's box-drawing characters, and
+    initialize() runs inside the server lifespan, so raising there exits the proxy before it binds a port."""
+    monkeypatch.setattr(litellm, "json_logs", False)
+    monkeypatch.setattr(litellm, "suppress_startup_output", False)
+    monkeypatch.setenv("LITELLM_DONT_SHOW_FEEDBACK_BOX", "true")
+    raw: Final = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252", errors="strict"))
+
+    await proxy_server_module.initialize()
+
+    sys.stdout.flush()
+    assert raw.getvalue().decode("cp1252").startswith(f"\n{LITELLM_BANNER_ASCII}\n\n")
+
+
+@pytest.mark.asyncio
+async def test_initialize_keeps_the_block_banner_on_an_ascii_stdout_that_click_writes_as_utf8(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "json_logs", False)
+    monkeypatch.setattr(litellm, "suppress_startup_output", False)
+    monkeypatch.setenv("LITELLM_DONT_SHOW_FEEDBACK_BOX", "true")
+    raw: Final = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="ascii", errors="strict"))
+
+    await proxy_server_module.initialize()
+
+    assert raw.getvalue().decode("utf-8").startswith(f"\n{LITELLM_BANNER}\n\n")
 
 
 @pytest.mark.asyncio

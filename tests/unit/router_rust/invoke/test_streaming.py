@@ -1,6 +1,8 @@
 import asyncio
+import io
+import json
 import threading
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
@@ -10,9 +12,11 @@ import anyio
 import httpx
 import pytest
 import pytest_asyncio
+import respx
 from openai import AsyncOpenAI, AsyncStream
-from openai.types import ImageGenCompletedEvent
+from openai.types import ImageGenCompletedEvent, ImageGenPartialImageEvent
 from openai.types.audio import TranscriptionStreamEvent
+from pydantic import BaseModel
 
 import litellm
 from litellm.caching.redis_cache import RedisCache
@@ -61,6 +65,7 @@ from litellm.router_rust.invoke.streaming import (
     open_attempt_stream,
     open_attempt_stream_sync,
     wrap_anthropic_stream,
+    wrap_chat_stream,
     wrap_chat_stream_sync,
 )
 from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
@@ -449,7 +454,19 @@ def test_sync_chat_closes_failed_source_before_releasing_its_pod(stream_attempt:
     assert events == ["upstream closed", "sync Redis"]
 
 
-def _matrix_image_events(body: _LifecycleBody) -> Iterator[ImageGenCompletedEvent]:
+def _matrix_image_events(body: _LifecycleBody) -> Iterator[ImageGenPartialImageEvent | ImageGenCompletedEvent]:
+    yield ImageGenPartialImageEvent.model_validate(
+        {
+            "type": "image_generation.partial_image",
+            "created_at": 1,
+            "b64_json": "AA==",
+            "background": "opaque",
+            "output_format": "png",
+            "quality": "low",
+            "size": "1024x1024",
+            "partial_image_index": 0,
+        }
+    )
     body.after_first_frame()
     yield ImageGenCompletedEvent.model_validate(
         {
@@ -470,7 +487,9 @@ def _matrix_image_events(body: _LifecycleBody) -> Iterator[ImageGenCompletedEven
     )
 
 
-async def _matrix_async_image_events(body: _LifecycleBody) -> AsyncIterator[ImageGenCompletedEvent]:
+async def _matrix_async_image_events(
+    body: _LifecycleBody,
+) -> AsyncIterator[ImageGenPartialImageEvent | ImageGenCompletedEvent]:
     for event in _matrix_image_events(body):
         yield event
 
@@ -768,6 +787,125 @@ async def test_a_deeply_nested_line_with_a_usage_key_does_not_end_the_messages_s
     relayed: Final = b"".join([chunk async for chunk in wrap_anthropic_stream(stream_attempt, upstream())])
 
     assert relayed == b"".join(frames)
+
+
+_BLOCKED_API_BASE: Final = "https://blocked.openai.test/v1"
+_FALLBACK_API_BASE: Final = "https://fallback.openai.test/v1"
+_FALLBACK_IMAGE: Final = "RkFMTEJBQ0s="
+_PNG: Final = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+
+class _ClosableEventStream(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __init__(self, *frames: Mapping[str, object]) -> None:
+        self.body: Final = b"".join(
+            f"event: {frame['type']}\ndata: {json.dumps(dict(frame))}\n\n".encode() for frame in frames
+        )
+        self.closed = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield self.body
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.body
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _event_stream(upstream: _ClosableEventStream) -> httpx.Response:
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=upstream)
+
+
+def _completed_image(prefix: str) -> Mapping[str, object]:
+    return {
+        "type": f"{prefix}.completed",
+        "b64_json": _FALLBACK_IMAGE,
+        "created_at": 1700000000,
+        "size": "1024x1024",
+        "quality": "low",
+        "background": "opaque",
+        "output_format": "png",
+        "usage": {
+            "total_tokens": 220,
+            "input_tokens": 20,
+            "output_tokens": 200,
+            "input_tokens_details": {"text_tokens": 20, "image_tokens": 0},
+        },
+    }
+
+
+_MODERATION_BLOCKED_EVENT: Final = MappingProxyType(
+    {
+        "type": "error",
+        "error": {
+            "type": "image_generation_user_error",
+            "code": "moderation_blocked",
+            "message": "Your request was rejected by the safety system.",
+            "param": None,
+        },
+        "sequence_number": 0,
+    }
+)
+
+
+@pytest.fixture
+def image_router(monkeypatch: pytest.MonkeyPatch) -> Iterator[litellm.Router]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    yield litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": "openai/gpt-image-1", "api_base": api_base, "api_key": "test"},
+            }
+            for name, api_base in (("blocked", _BLOCKED_API_BASE), ("fallback", _FALLBACK_API_BASE))
+        ],
+        content_policy_fallbacks=[{"blocked": ["fallback"]}],
+        num_retries=0,
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+
+async def _streamed_image(router: litellm.Router, kind: str, is_async: bool) -> Sequence[BaseModel]:
+    if kind == "edit":
+        stream: Final = await router.aimage_edit(
+            model="blocked", image=io.BytesIO(_PNG), prompt="Make it blue", stream=True
+        )
+        assert isinstance(stream, AsyncImageStream), type(stream)
+        return [event async for event in stream]
+    if is_async:
+        async_stream: Final = await router.aimage_generation(model="blocked", prompt="A red circle", stream=True)
+        assert isinstance(async_stream, AsyncImageStream), type(async_stream)
+        return [event async for event in async_stream]
+    sync_stream: Final = router.image_generation(model="blocked", prompt="A red circle", stream=True)
+    assert isinstance(sync_stream, ImageStream), type(sync_stream)
+    return list(sync_stream)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "is_async"), [("generation", True), ("generation", False), ("edit", True)], ids=["async", "sync", "edit"]
+)
+async def test_an_image_stream_blocked_before_its_first_event_falls_back_on_content_policy(
+    respx_mock: respx.MockRouter, image_router: litellm.Router, kind: str, is_async: bool
+):
+    path: Final = "generations" if kind == "generation" else "edits"
+    blocked_upstream: Final = _ClosableEventStream(_MODERATION_BLOCKED_EVENT)
+    blocked: Final = respx_mock.post(f"{_BLOCKED_API_BASE}/images/{path}").mock(
+        return_value=_event_stream(blocked_upstream)
+    )
+    fallback: Final = respx_mock.post(f"{_FALLBACK_API_BASE}/images/{path}").mock(
+        return_value=_event_stream(_ClosableEventStream(_completed_image(f"image_{kind}")))
+    )
+
+    events: Final = await _streamed_image(image_router, kind, is_async)
+
+    assert [event.model_dump().get("b64_json") for event in events] == [_FALLBACK_IMAGE]
+    assert (blocked.call_count, fallback.call_count) == (1, 1)
+    assert blocked_upstream.closed
 
 
 @pytest.mark.parametrize("separator", [b"", b" "], ids=["no_space_after_colon", "space_after_colon"])
@@ -1123,3 +1261,184 @@ def test_leased_async_stream_second_sync_close_without_running_loop_is_idempoten
     assert events == ["source_aclose", "lease_released"]
 
 
+@pytest.mark.asyncio
+async def test_wrap_chat_stream_disconnect_after_mid_stream_fallback_exposes_fallback_billing_state() -> None:
+    primary_messages: Final[list[dict[str, str]]] = [{"role": "user", "content": "Say hello"}]
+    fallback_messages: Final[list[dict[str, str]]] = [
+        {"role": "user", "content": "Say hello"},
+        {"role": "assistant", "content": "prefix"},
+    ]
+    primary_logging: Final = Logging(
+        model="gpt-4o-mini",
+        messages=primary_messages,
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="primary-call",
+        function_id="primary-fn",
+        supports_correlation_logging=False,
+    )
+    fallback_logging: Final = Logging(
+        model="claude-sonnet-4-6",
+        messages=fallback_messages,
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="fallback-call",
+        function_id="fallback-fn",
+        supports_correlation_logging=False,
+    )
+
+    role_chunk: Final = ModelResponseStream(
+        id="chatcmpl-primary",
+        model="gpt-4o-mini",
+        choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content=""))],
+    )
+    fb_chunk_1: Final = ModelResponseStream(
+        id="chatcmpl-fallback",
+        model="claude-sonnet-4-6",
+        choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content="Hello "))],
+    )
+    fb_chunk_2: Final = ModelResponseStream(
+        id="chatcmpl-fallback",
+        model="claude-sonnet-4-6",
+        choices=[StreamingChoices(index=0, delta=Delta(content="from fallback"))],
+    )
+    fb_chunk_3: Final = ModelResponseStream(
+        id="chatcmpl-fallback",
+        model="claude-sonnet-4-6",
+        choices=[StreamingChoices(index=0, delta=Delta(content=" never read"))],
+    )
+
+    async def empty_async() -> AsyncGenerator[object, None]:
+        if False:
+            yield None
+
+    primary_source: Final = CustomStreamWrapper(
+        completion_stream=empty_async(),
+        model="gpt-4o-mini",
+        custom_llm_provider="openai",
+        logging_obj=primary_logging,
+    )
+    primary_source.chunks.append(role_chunk)
+
+    fallback_inner: Final = CustomStreamWrapper(
+        completion_stream=empty_async(),
+        model="claude-sonnet-4-6",
+        custom_llm_provider="anthropic",
+        logging_obj=fallback_logging,
+    )
+    fallback_inner._hidden_params = {"model_id": "dep-fallback", "api_base": "https://fallback.example/v1"}
+
+    async def fallback_rest() -> AsyncGenerator[object, None]:
+        fallback_inner.chunks.append(fb_chunk_2)
+        yield fb_chunk_2
+        fallback_inner.chunks.append(fb_chunk_3)
+        yield fb_chunk_3
+
+    class _FakeCore:
+        enable_mid_stream_fallback_continuation: bool = False
+
+        def __init__(self, fallback_stream: object) -> None:
+            self._fallback_stream: Final = fallback_stream
+
+        def outcome_callbacks(self, kwargs: Mapping[str, object], *, sync: bool) -> Mapping[str, bool]:
+            return MappingProxyType({})
+
+        async def report_stream_failure(
+            self, logged: Mapping[str, object], callbacks: Mapping[str, bool], *, sent: Mapping[str, object]
+        ) -> None:
+            return None
+
+        async def report_stream_success(
+            self,
+            logged: Mapping[str, object],
+            last: object,
+            callbacks: Mapping[str, bool],
+            *,
+            cached_tokens: int = 0,
+        ) -> None:
+            return None
+
+        async def recover_stream(
+            self,
+            recovery: str,
+            op: str,
+            request: Mapping[str, object],
+            origin: Mapping[str, object],
+            failure: BaseException,
+            *,
+            caller_key_origin: str | None = None,
+        ) -> object:
+            return self._fallback_stream
+
+    fallback_attempt: Final = StreamAttempt(
+        core=cast("RustCore", _FakeCore(None)),
+        op="acompletion",
+        request={"model": "stream-primary", "messages": fallback_messages},
+        kwargs={},
+        group="stream-fallback",
+        order=None,
+        depth=1,
+        level=1,
+        deployment_id="dep-fallback",
+        attempted_retries=0,
+    )
+    fallback_inner.chunks.append(fb_chunk_1)
+    fallback_wrapped: Final = wrap_chat_stream(
+        fallback_attempt,
+        fallback_inner,
+        _FirstChunk(chunk=fb_chunk_1, rest=fallback_rest()),
+    )
+
+    primary_attempt: Final = StreamAttempt(
+        core=cast("RustCore", _FakeCore(fallback_wrapped)),
+        op="acompletion",
+        request={"model": "stream-primary", "messages": primary_messages},
+        kwargs={},
+        group="stream-primary",
+        order=None,
+        depth=0,
+        level=0,
+        deployment_id="dep-primary",
+        attempted_retries=0,
+    )
+
+    async def primary_rest() -> AsyncGenerator[object, None]:
+        raise MidStreamFallbackError(
+            message="upstream reset after role chunk",
+            model="gpt-4o-mini",
+            llm_provider="openai",
+            original_exception=litellm.APIConnectionError(
+                message="upstream reset after role chunk",
+                model="gpt-4o-mini",
+                llm_provider="openai",
+            ),
+            generated_content="",
+            is_pre_first_chunk=False,
+        )
+        yield None  # pragma: no cover
+
+    wrapped: Final = wrap_chat_stream(
+        primary_attempt,
+        primary_source,
+        _FirstChunk(chunk=role_chunk, rest=primary_rest()),
+    )
+
+    received: Final[list[object]] = []
+    received.append(await anext(wrapped))
+    received.append(await anext(wrapped))
+    received.append(await anext(wrapped))
+    await wrapped.aclose()
+
+    assert len(received) == 3
+    assert wrapped.model == "claude-sonnet-4-6"
+    assert wrapped.custom_llm_provider == "anthropic"
+    assert wrapped.messages == fallback_messages
+    assert wrapped.chunks == [fb_chunk_1, fb_chunk_2]
+
+    partial: Final = litellm.stream_chunk_builder(chunks=wrapped.chunks, messages=wrapped.messages)
+    assert partial is not None
+    assert partial.id == "chatcmpl-fallback"
+    assert partial.usage is not None
+    assert partial.usage.completion_tokens > 0

@@ -21,7 +21,6 @@ from types import MappingProxyType
 from typing import Final
 
 import pytest
-
 from e2e_http import ProbeResult
 from e2e_metadata import Domain, Route, Subject, meta
 from models import DateRangeParams
@@ -169,9 +168,11 @@ def test_schema_listed_spend_routes_are_responsive(client: SpendClient) -> None:
         route=Route.SPEND_REPORTING,
     )
 )
-def test_capture_rate_reports_or_names_the_missing_billing_key(client: SpendClient) -> None:
+def test_capture_rate_reports_or_names_the_missing_billing_key_or_the_experimental_flag(client: SpendClient) -> None:
     result: Final = client.probe(_CAPTURE_RATE_ROUTE, params=_date_range())
     print(f"{_CAPTURE_RATE_ROUTE} -> {result.status_code}\n{result.body[:600]}")
-    assert result.status_code == 200 or (result.status_code == 503 and "OPENAI_ADMIN_KEY is not set" in result.body), (
-        f"{_CAPTURE_RATE_ROUTE} -> {result.status_code}\n{result.body[:600]}"
-    )
+    assert (
+        result.status_code == 200
+        or (result.status_code == 503 and "OPENAI_ADMIN_KEY is not set" in result.body)
+        or (result.status_code == 404 and "LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION=true" in result.body)
+    ), f"{_CAPTURE_RATE_ROUTE} -> {result.status_code}\n{result.body[:600]}"

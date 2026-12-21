@@ -1,8 +1,8 @@
 import json
 import re
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequence
 from itertools import chain
-from types import MappingProxyType
+from types import MappingProxyType, TracebackType
 from typing import Annotated, Final, TypeAlias, TypeVar, cast
 
 from pydantic import (
@@ -424,6 +424,33 @@ def _is_single_content(contents: object) -> bool:
     return isinstance(contents, dict)
 
 
+class GoogleGenAISSEStream(AsyncGenerator[bytes, None]):
+    def __init__(self, byte_stream: AsyncGenerator[bytes, None], bridged: Mapping[str, object]) -> None:
+        self._byte_stream: Final = byte_stream
+        self._hidden_params: Final[dict[str, object]] = dict(bridged)  # mutable-ok: the proxy tags it
+
+    async def __anext__(self) -> bytes:
+        return await self._byte_stream.__anext__()
+
+    async def asend(self, value: None) -> bytes:
+        return await self._byte_stream.asend(value)
+
+    async def athrow(
+        self,
+        typ: BaseException | type[BaseException],
+        val: object = None,
+        tb: TracebackType | None = None,
+    ) -> bytes:
+        if val is None and tb is None:
+            return await self._byte_stream.athrow(typ)
+        if isinstance(typ, BaseException):
+            return await self._byte_stream.athrow(typ, None, tb)
+        return await self._byte_stream.athrow(typ, val, tb)
+
+    async def aclose(self) -> None:
+        await self._byte_stream.aclose()
+
+
 class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
     """
     Wrapper for streaming Google GenAI generate_content responses.
@@ -560,7 +587,7 @@ class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
             else:
                 yield chunk
 
-    async def async_google_genai_sse_wrapper(self) -> AsyncIterator[bytes]:
+    async def async_google_genai_sse_wrapper(self) -> AsyncGenerator[bytes, None]:
         """
         Async version of google_genai_sse_wrapper.
         """
@@ -711,7 +738,7 @@ class GoogleGenAIAdapter:
     def translate_completion_output_params_streaming(
         self,
         completion_stream: object,
-    ) -> AsyncIterator[bytes] | None:
+    ) -> AsyncGenerator[bytes, None] | None:
         """Transform streaming completion output to Google GenAI format"""
         google_genai_wrapper: Final = GoogleGenAIStreamWrapper(completion_stream=completion_stream)
         # Return the SSE-wrapped version for proper event formatting

@@ -1,7 +1,7 @@
 import { Bell } from "lucide-react";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
-import type { ParseKeys, TFunction } from "i18next";
+import type { TFunction } from "i18next";
 import React, { useEffect, useState } from "react";
 import { Controller, FormProvider, useFormContext } from "react-hook-form";
 import { Trans, useTranslation } from "react-i18next";
@@ -49,6 +49,7 @@ import type {
   SlackFormValues,
 } from "./Settings/LoggingAndAlerts/LoggingCallbacks/schema";
 import { AlertingObject } from "./Settings/LoggingAndAlerts/LoggingCallbacks/types";
+import { alerts_to_UI_NAME } from "./Settings/LoggingAndAlerts/slackAlertLabels";
 import { parseErrorMessage } from "./shared/errorUtils";
 
 const DEFAULT_DYNAMIC_PARAM_TYPE = "text";
@@ -419,20 +420,6 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
         : [...activeAlerts, alertName],
     );
   };
-  const alerts_to_UI_NAME = {
-    llm_exceptions: "loggingAndAlerts.alertTypes.labels.llmExceptions",
-    llm_too_slow: "loggingAndAlerts.alertTypes.labels.llmTooSlow",
-    llm_requests_hanging: "loggingAndAlerts.alertTypes.labels.llmRequestsHanging",
-    budget_alerts: "loggingAndAlerts.alertTypes.labels.budgetAlerts",
-    user_spend_thresholds: "loggingAndAlerts.alertTypes.labels.userSpendThresholds",
-    user_spend_anomalies: "loggingAndAlerts.alertTypes.labels.userSpendAnomalies",
-    db_exceptions: "loggingAndAlerts.alertTypes.labels.dbExceptions",
-    daily_reports: "loggingAndAlerts.alertTypes.labels.dailyReports",
-    outage_alerts: "loggingAndAlerts.alertTypes.labels.outageAlerts",
-    region_outage_alerts: "loggingAndAlerts.alertTypes.labels.regionOutageAlerts",
-    model_deprecation_warnings: "loggingAndAlerts.alertTypes.labels.modelDeprecationWarnings",
-    performance_alerts: "loggingAndAlerts.alertTypes.labels.performanceAlerts",
-  } satisfies Partial<Record<AlertType, ParseKeys>>;
   const slackAlertTypes = Object.keys(alerts_to_UI_NAME) as (keyof typeof alerts_to_UI_NAME)[];
 
   useEffect(() => {

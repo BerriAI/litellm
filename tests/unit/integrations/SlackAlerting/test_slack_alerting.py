@@ -1753,3 +1753,90 @@ async def test_key_created_email_reports_failure_when_the_smtp_server_refuses(mo
     )
 
     assert delivered is False
+
+
+@pytest.mark.asyncio
+async def test_key_created_email_carries_the_usable_key_instead_of_its_hash(monkeypatch):
+    sent_html: Final[list[str]] = []
+
+    async def capture_email(receiver_email, subject, html):
+        sent_html.append(html)
+        return True
+
+    monkeypatch.setattr("litellm.proxy.utils.send_email", capture_email)
+
+    delivered = await SlackAlerting(alerting=["email"]).send_key_created_or_user_invited_email(
+        webhook_event=WebhookEvent(
+            event="key_created",
+            event_group=Litellm_EntityType.KEY,
+            event_message="API Key Created",
+            token="hashed-token",
+            spend=0.0,
+            max_budget=None,
+            user_id="alice",
+            user_email="alice@example.com",
+        ),
+        virtual_key="usable-virtual-key",
+    )
+
+    assert delivered is True
+    assert "usable-virtual-key" in sent_html[0]
+    assert "hashed-token" not in sent_html[0]
+
+
+@pytest.mark.asyncio
+async def test_key_created_email_shows_a_custom_key_with_markup_characters_as_typed(monkeypatch):
+    sent_html: Final[list[str]] = []
+
+    async def capture_email(receiver_email, subject, html):
+        sent_html.append(html)
+        return True
+
+    monkeypatch.setattr("litellm.proxy.utils.send_email", capture_email)
+
+    await SlackAlerting(alerting=["email"]).send_key_created_or_user_invited_email(
+        webhook_event=WebhookEvent(
+            event="key_created",
+            event_group=Litellm_EntityType.KEY,
+            event_message="API Key Created",
+            token="hashed-token",
+            spend=0.0,
+            max_budget=None,
+            user_id="alice",
+            user_email="alice@example.com",
+        ),
+        virtual_key="custom<b>&key",
+    )
+
+    assert "custom&lt;b&gt;&amp;key" in sent_html[0]
+    assert "custom<b>&key" not in sent_html[0]
+
+
+@pytest.mark.asyncio
+async def test_key_created_email_leaves_the_key_out_when_the_operator_turns_it_off(monkeypatch):
+    sent_html: Final[list[str]] = []
+
+    async def capture_email(receiver_email, subject, html):
+        sent_html.append(html)
+        return True
+
+    monkeypatch.setattr("litellm.proxy.utils.send_email", capture_email)
+    monkeypatch.setenv("EMAIL_INCLUDE_API_KEY", "false")
+
+    await SlackAlerting(alerting=["email"]).send_key_created_or_user_invited_email(
+        webhook_event=WebhookEvent(
+            event="key_created",
+            event_group=Litellm_EntityType.KEY,
+            event_message="API Key Created",
+            token="hashed-token",
+            spend=0.0,
+            max_budget=None,
+            user_id="alice",
+            user_email="alice@example.com",
+        ),
+        virtual_key="usable-virtual-key",
+    )
+
+    assert "usable-virtual-key" not in sent_html[0]
+    assert "hashed-token" not in sent_html[0]
+    assert "retrieve from dashboard" in sent_html[0]

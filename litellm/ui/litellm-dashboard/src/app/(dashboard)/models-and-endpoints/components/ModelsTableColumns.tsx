@@ -15,7 +15,12 @@ import { Button } from "@/components/ui/button";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Switch } from "@/components/ui/switch";
 import { getDisplayModelName } from "@/components/view_model/model_name_display";
-import { copyToClipboard, formatPerSecondCost } from "@/utils/dataUtils";
+import {
+  copyToClipboard,
+  billedInputPerSecond,
+  formatInputPerSecondCost,
+  formatPerSecondCost,
+} from "@/utils/dataUtils";
 import i18n from "@/i18n/i18n";
 
 export const MODEL_ID_COLUMN_ID = "model_info_id";
@@ -215,21 +220,30 @@ function CredentialsCell({ credentialName, label }: { credentialName: string | u
   );
 }
 
-function CreatedByCell({ model }: { model: ModelData }) {
+function createdByText(model: ModelData, premiumUser: boolean, t: TFunction): { primary: string; secondary: string } {
+  if (!model.model_info?.db_model) {
+    return { primary: t("modelsAndEndpoints.modelsTableColumns.createdBy.definedInConfig"), secondary: "-" };
+  }
+  const { created_by: createdBy, created_at: createdAt } = model.model_info;
+  if (!premiumUser && !createdBy && !createdAt) {
+    return { primary: t("modelsAndEndpoints.modelsTableColumns.createdBy.enterpriseFeature"), secondary: "-" };
+  }
+  return {
+    primary: createdBy || t("modelsAndEndpoints.modelsTableColumns.createdBy.unknown"),
+    secondary: formatShortDate(createdAt) ?? t("modelsAndEndpoints.modelsTableColumns.createdBy.unknownDate"),
+  };
+}
+
+function CreatedByCell({ model, premiumUser }: { model: ModelData; premiumUser: boolean }) {
   const { t } = useTranslation();
-  const isConfigModel = !model.model_info?.db_model;
-  const createdAt = formatShortDate(model.model_info.created_at);
-  const primary = isConfigModel
-    ? t("modelsAndEndpoints.modelsTableColumns.createdBy.definedInConfig")
-    : model.model_info.created_by || t("modelsAndEndpoints.modelsTableColumns.createdBy.unknown");
-  const secondaryForDbModel = createdAt ?? t("modelsAndEndpoints.modelsTableColumns.createdBy.unknownDate");
+  const { primary, secondary } = createdByText(model, premiumUser, t);
 
   return (
     <div className="flex min-w-0 flex-col gap-0.5">
       <span className="max-w-44 truncate text-sm text-foreground" title={primary}>
         {primary}
       </span>
-      <span className="truncate text-xs text-muted-foreground">{isConfigModel ? "-" : secondaryForDbModel}</span>
+      <span className="truncate text-xs text-muted-foreground">{secondary}</span>
     </div>
   );
 }
@@ -245,8 +259,9 @@ function CostRow({ label, value }: { label: string; value: string }) {
 
 function CostsCell({ model }: { model: ModelData }) {
   const { t } = useTranslation();
-  const { input_cost: inputCost, output_cost: outputCost, output_cost_per_second: perSecond } = model;
-  const hasPerSecond = perSecond != null;
+  const { input_cost: inputCost, output_cost: outputCost, output_cost_per_second: outputPerSecond } = model;
+  const inputPerSecond = billedInputPerSecond(model.input_cost_per_second, outputPerSecond, model.model_info?.mode);
+  const hasPerSecond = inputPerSecond != null || outputPerSecond != null;
   const showInput = inputCost != null && (!hasPerSecond || Number(inputCost) > 0);
   const showOutput = outputCost != null && (!hasPerSecond || Number(outputCost) > 0);
 
@@ -269,10 +284,16 @@ function CostsCell({ model }: { model: ModelData }) {
           {showOutput && (
             <CostRow label={t("modelsAndEndpoints.modelsTableColumns.costs.output")} value={`$${outputCost}`} />
           )}
-          {hasPerSecond && (
+          {inputPerSecond != null && (
+            <CostRow
+              label={t("modelsAndEndpoints.modelsTableColumns.costs.input")}
+              value={formatInputPerSecondCost(inputPerSecond)}
+            />
+          )}
+          {outputPerSecond != null && (
             <CostRow
               label={t("modelsAndEndpoints.modelsTableColumns.costs.output")}
-              value={formatPerSecondCost(perSecond)}
+              value={formatPerSecondCost(outputPerSecond)}
             />
           )}
         </div>
@@ -421,6 +442,7 @@ export interface ModelsTableColumnDeps {
   userRole: string;
   userID: string;
   isViewOnly: boolean;
+  premiumUser: boolean;
   onModelIdClick: (modelId: string) => void;
   onTeamIdClick: (teamId: string) => void;
   onDeleteClick?: (modelId: string) => void;
@@ -434,6 +456,7 @@ export const getModelsTableColumns = (
     userRole,
     userID,
     isViewOnly,
+    premiumUser,
     onModelIdClick,
     onTeamIdClick,
     onDeleteClick,
@@ -508,7 +531,7 @@ export const getModelsTableColumns = (
     enableSorting: true,
     size: 180,
     minSize: 110,
-    cell: ({ row }) => <CreatedByCell model={row.original} />,
+    cell: ({ row }) => <CreatedByCell model={row.original} premiumUser={premiumUser} />,
   },
   {
     id: UPDATED_AT_COLUMN_ID,
