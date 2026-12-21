@@ -8,7 +8,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from itertools import chain
-from typing import TYPE_CHECKING, Final, Literal, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Final,
+    Literal,
+    TypeGuard,  # noqa: TID251  # _conforms narrows only what its TypeAdapter accepted
+    TypeVar,
+)
 
 from fastapi import HTTPException
 from pydantic import JsonValue, TypeAdapter, ValidationError
@@ -52,6 +58,7 @@ _SKIP_FLAGS: Final = ("skip_system_message_in_guardrail", "skip_tool_message_in_
 _VIEW_SETTINGS: Final = (*_SKIP_FLAGS, "scan_tool_calls_as_text")
 _NO_REQUEST_VIEW: Final = ScreeningFailed("Check Point can't see the request this answer belongs to")
 _DIFFERENT_SHAPE: Final = "Check Point returned a rewrite of a different shape"
+_INVALID_REWRITE: Final = "Check Point returned an invalid rewrite"
 _MESSAGES: Final = TypeAdapter(list[AllMessageValues])
 _TOOLS: Final = TypeAdapter(list[ChatCompletionToolParam])
 _TOOL_CALLS: Final = TypeAdapter(list[ChatCompletionMessageToolCall])
@@ -146,19 +153,13 @@ class CheckPointGuardrail(CustomGuardrail):
         rewritten: Final = rewritten_request.get("messages")
         if not isinstance(rewritten, list):
             return ScreeningFailed("Check Point returned no request rewrite", verdict.screening_id)
-        tools: Final = (
-            _validated(_TOOLS, rewritten_request.get("tools"), verdict.screening_id)
-            if inputs.get("tools") and "tools" in rewritten_request
-            else None
-        )
-        if isinstance(tools, ScreeningFailed):
-            return tools
-        tools_update: Final = GenericGuardrailAPIInputs() if tools is None else GenericGuardrailAPIInputs(tools=tools)
+        tools_update: Final = _tools_update(inputs, rewritten_request, verdict.screening_id)
+        if isinstance(tools_update, ScreeningFailed):
+            return tools_update
         if inputs.get("structured_messages"):
-            messages: Final = _validated(_MESSAGES, rewritten, verdict.screening_id)
-            if isinstance(messages, ScreeningFailed):
-                return messages
-            return {**inputs, "structured_messages": messages, **tools_update}
+            if not _conforms(rewritten, _MESSAGES):
+                return ScreeningFailed(_INVALID_REWRITE, verdict.screening_id)
+            return {**inputs, "structured_messages": rewritten, **tools_update}
         texts: Final = _texts(rewritten, len(inputs.get("texts") or []), verdict.screening_id)
         return texts if isinstance(texts, ScreeningFailed) else {**inputs, "texts": texts, **tools_update}
 
@@ -403,7 +404,28 @@ def _validated(adapter: TypeAdapter[_T], rewrite: JsonValue, screening_id: str |
     try:
         return adapter.validate_python(rewrite)
     except ValidationError:
-        return ScreeningFailed("Check Point returned an invalid rewrite", screening_id)
+        return ScreeningFailed(_INVALID_REWRITE, screening_id)
+
+
+def _tools_update(
+    inputs: GenericGuardrailAPIInputs, rewritten_request: Mapping[str, JsonValue], screening_id: str | None
+) -> GenericGuardrailAPIInputs | ScreeningFailed:
+    if not inputs.get("tools") or "tools" not in rewritten_request:
+        return GenericGuardrailAPIInputs()
+    tools: Final = rewritten_request["tools"]
+    if not _conforms(tools, _TOOLS):
+        return ScreeningFailed(_INVALID_REWRITE, screening_id)
+    return GenericGuardrailAPIInputs(tools=tools)
+
+
+def _conforms(rewrite: object, adapter: TypeAdapter[_T]) -> TypeGuard[_T]:  # guard-ok: the adapter validates the value
+    """Checks a rewrite without replacing it with the validated copy, which turns `Iterable` content into one-shot
+    iterators and drops keys the TypedDicts don't declare."""
+    try:
+        _ = adapter.validate_python(rewrite)
+    except ValidationError:
+        return False
+    return True
 
 
 def _blocked(verdict: screening.Verdict) -> Blocked:
