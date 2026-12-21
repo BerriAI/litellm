@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from itertools import chain
 from typing import Final, Literal, Protocol
 from urllib.parse import urlsplit
 
@@ -25,40 +26,39 @@ def _parse_posix_weekday(token: str, *, allow_sunday_seven: bool) -> int:
     raise ValueError(f"Invalid day_of_week value: {token!r}")
 
 
+def _parse_posix_weekday_numbers(base: str, *, step: int, has_step: bool) -> tuple[int, ...] | range:
+    if base == "*":
+        return range(0, 7, step)
+    if "-" in base:
+        bounds: Final = base.split("-")
+        if len(bounds) != 2:
+            raise ValueError(f"Invalid day_of_week range: {base!r}")
+        start: Final = _parse_posix_weekday(bounds[0], allow_sunday_seven=False)
+        end: Final = _parse_posix_weekday(bounds[1], allow_sunday_seven=start != 0)
+        if start > end:
+            raise ValueError(f"Invalid day_of_week range: {base!r}")
+        return range(start, end + 1, step)
+    single: Final = _parse_posix_weekday(base, allow_sunday_seven=False)
+    return range(single % 7, 7, step) if has_step else (single % 7,)
+
+
+def _parse_posix_weekday_part(part: str) -> tuple[str, ...]:
+    pieces: Final = part.split("/")
+    if len(pieces) > 2:
+        raise ValueError(f"Invalid day_of_week expression: {part!r}")
+    has_step: Final = len(pieces) == 2
+    if has_step and (not pieces[1].isdigit() or int(pieces[1]) <= 0):
+        raise ValueError(f"Invalid day_of_week step: {part!r}")
+    step: Final = int(pieces[1]) if has_step else 1
+    days: Final = _parse_posix_weekday_numbers(pieces[0], step=step, has_step=has_step)
+    return tuple(POSIX_WEEKDAY_NAMES[day % 7] for day in days)
+
+
 def _posix_day_of_week_to_apscheduler(field: str) -> str:
     if field == "*":
         return "*"
-    selected: Final[list[str]] = []  # mutable-ok: accumulates normalized weekday names in order
-    for part in field.split(","):
-        pieces = part.split("/")
-        if len(pieces) > 2:
-            raise ValueError(f"Invalid day_of_week expression: {part!r}")
-        base = pieces[0]
-        if len(pieces) == 2:
-            if not pieces[1].isdigit() or int(pieces[1]) <= 0:
-                raise ValueError(f"Invalid day_of_week step: {part!r}")
-            step = int(pieces[1])
-        else:
-            step = 1
-        if base == "*":
-            days: tuple[int, ...] | range = range(0, 7, step)
-        elif "-" in base:
-            bounds = base.split("-")
-            if len(bounds) != 2:
-                raise ValueError(f"Invalid day_of_week range: {base!r}")
-            start = _parse_posix_weekday(bounds[0], allow_sunday_seven=False)
-            end = _parse_posix_weekday(bounds[1], allow_sunday_seven=start != 0)
-            if start > end:
-                raise ValueError(f"Invalid day_of_week range: {base!r}")
-            days = range(start, end + 1, step)
-        else:
-            single = _parse_posix_weekday(base, allow_sunday_seven=False)
-            days = range(single % 7, 7, step) if len(pieces) == 2 else (single % 7,)
-        for day in days:
-            name = POSIX_WEEKDAY_NAMES[day % 7]
-            if name not in selected:
-                selected.append(name)
-    return ",".join(selected)
+    names: Final = chain.from_iterable(_parse_posix_weekday_part(part) for part in field.split(","))
+    return ",".join(dict.fromkeys(names))
 
 
 def ldap_cron_trigger(expression: str) -> CronScheduleTrigger:

@@ -2,7 +2,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from threading import Event
 from typing import Final
 
@@ -672,31 +672,33 @@ async def test_configured_ldap_and_litellm_identity_fields_create_and_fill_the_t
     assert prisma.writer_db.litellm_usertable.rows["bob"].teams == []
 
 
+def _fire_days_in_window(trigger: CronScheduleTrigger, start: datetime, end: datetime) -> tuple[int, ...]:
+    nxt: Final = trigger.get_next_fire_time(None, start)
+    if nxt is None or nxt >= end:
+        return ()
+    return (nxt.day, *_fire_days_in_window(trigger, nxt + timedelta(microseconds=1), end))
+
+
 @pytest.mark.parametrize(
     ("expression", "expected_days"),
     [
-        ("0 1 * * 0", [20]),
-        ("0 1 * * 7", [20]),
-        ("0 1 * * 0,6", [20, 26]),
-        ("0 1 * * 1-5", [21, 22, 23, 24, 25]),
-        ("0 1 * * */2", [20, 22, 24, 26]),
-        ("0 1 * * 1-5/2", [21, 23, 25]),
-        ("0 1 * * 5-7", [20, 25, 26]),
-        ("0 1 * * mon-fri", [21, 22, 23, 24, 25]),
-        ("0 1 * * fri-sun", [20, 25, 26]),
-        ("0 1 * * sun-tue", [20, 21, 22]),
+        ("0 1 * * 0", (20,)),
+        ("0 1 * * 7", (20,)),
+        ("0 1 * * 0,6", (20, 26)),
+        ("0 1 * * 1-5", (21, 22, 23, 24, 25)),
+        ("0 1 * * */2", (20, 22, 24, 26)),
+        ("0 1 * * 1-5/2", (21, 23, 25)),
+        ("0 1 * * 5-7", (20, 25, 26)),
+        ("0 1 * * mon-fri", (21, 22, 23, 24, 25)),
+        ("0 1 * * fri-sun", (20, 25, 26)),
+        ("0 1 * * sun-tue", (20, 21, 22)),
     ],
 )
-def test_cron_trigger_uses_standard_posix_weekday_numbering(expression: str, expected_days: list[int]) -> None:
+def test_cron_trigger_uses_standard_posix_weekday_numbering(expression: str, expected_days: tuple[int, ...]) -> None:
     trigger: Final = ldap_cron_trigger(expression)
     week_start: Final = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)  # Sunday
     week_end: Final = datetime(2026, 12, 27, 0, 0, tzinfo=timezone.utc)
-    fired_days: list[int] = []  # mutable-ok: collects firing days across one week
-    cursor: datetime | None = trigger.get_next_fire_time(None, week_start)
-    while cursor is not None and cursor < week_end:
-        fired_days.append(cursor.day)
-        cursor = trigger.get_next_fire_time(cursor, cursor)
-    assert fired_days == expected_days
+    assert _fire_days_in_window(trigger, week_start, week_end) == expected_days
 
 
 @pytest.mark.parametrize("expression", ["0 1 * * 8", "0 1 * * 5-1", "0 1 * * */0", "0 1 * * 1,,2", "0 1 * * foo"])
