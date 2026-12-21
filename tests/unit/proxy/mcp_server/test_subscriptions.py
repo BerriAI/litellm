@@ -12,7 +12,14 @@ from mcp.server.context import ServerRequestContext
 from mcp.server.session import ServerSession
 from mcp.server.subscriptions import ListenHandler
 from mcp.shared.subscriptions import PromptsListChanged, ToolsListChanged
-from mcp.types import ListToolsRequest, ListToolsResult, SubscriptionFilter, SubscriptionsListenRequestParams
+from mcp.types import (
+    INVALID_REQUEST,
+    REQUEST_TIMEOUT,
+    ListToolsRequest,
+    ListToolsResult,
+    SubscriptionFilter,
+    SubscriptionsListenRequestParams,
+)
 
 from litellm.mcp_client.client import MCPClient
 from litellm.proxy._types import UserAPIKeyAuth
@@ -304,6 +311,25 @@ async def test_partial_legacy_resource_setup_only_unsubscribes_accepted_resource
         ("resources/subscribe", "test://denied"),
         ("resources/unsubscribe", "test://allowed"),
     ]
+
+
+@pytest.mark.parametrize(("code", "lost"), [(INVALID_REQUEST, True), (REQUEST_TIMEOUT, False)])
+@pytest.mark.asyncio
+async def test_idle_legacy_listener_reports_a_forgotten_upstream_session_as_lost(
+    monkeypatch: pytest.MonkeyPatch, code: int, lost: bool
+) -> None:
+    import anyio
+
+    session: Final = Mock()
+    session.server_capabilities = None
+    session.send_ping = AsyncMock(side_effect=MCPError(code=code, message="Ping failed"))
+    deadline: Final = anyio.move_on_after
+    monkeypatch.setattr(subscriptions.anyio, "move_on_after", lambda seconds, **kw: deadline(0.001, **kw))
+    events: Final = subscriptions.LegacyNotifications()
+    with pytest.raises(MCPError, match="Ping failed") as raised:
+        async with events.listen(session, SubscriptionFilter()) as listener:
+            await anext(listener)
+    assert isinstance(raised.value, subscriptions.UpstreamSessionLost) is lost
 
 
 @pytest.mark.asyncio
@@ -639,6 +665,11 @@ def _fail_before_connecting(error: Exception) -> Callable[..., Awaitable[None]]:
         ("2025-11-25", _fail_after_setting_up(ConnectionError("All connection attempts failed")), True),
         ("2025-11-25", _fail_after_setting_up(httpx2.ConnectError("All connection attempts failed")), True),
         ("2025-11-25", _fail_after_setting_up(httpx2.RemoteProtocolError("Server disconnected")), True),
+        (
+            "2025-11-25",
+            _fail_after_setting_up(subscriptions.UpstreamSessionLost(code=-32600, message="Session not found")),
+            True,
+        ),
         (
             "2025-11-25",
             _fail_after_setting_up(HTTPException(status_code=403, detail="Subscription caller changed")),

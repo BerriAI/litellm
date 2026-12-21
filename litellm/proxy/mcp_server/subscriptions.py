@@ -26,6 +26,7 @@ from mcp.shared.subscriptions import (
     event_to_notification,
 )
 from mcp.types import (
+    REQUEST_TIMEOUT,
     EmptyResult,
     ListPromptsRequest,
     ListPromptsResult,
@@ -151,7 +152,12 @@ class LegacyNotifications:
                     raise event
                 return event
             if idle.cancel_called and self._session is not None:
-                await self._session.send_ping()
+                try:
+                    await self._session.send_ping()
+                except MCPError as error:
+                    if error.error.code == REQUEST_TIMEOUT:
+                        raise
+                    raise UpstreamSessionLost(code=error.error.code, message=error.error.message) from error
 
     @asynccontextmanager
     async def listen(
@@ -195,10 +201,14 @@ class _RelayStart:
             self.announce(SubscriptionFilter())
 
 
+class UpstreamSessionLost(MCPError):
+    pass
+
+
 def _upstream_is_lost(error: Exception, *, session_opened: bool) -> bool:
     if isinstance(error, (TimeoutError, httpx2.TimeoutException)):
         return False
-    return not session_opened or isinstance(error, (ConnectionError, httpx2.TransportError))
+    return not session_opened or isinstance(error, (ConnectionError, httpx2.TransportError, UpstreamSessionLost))
 
 
 async def _run_relay(
