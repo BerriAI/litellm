@@ -3,7 +3,7 @@ from types import UnionType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, Union, get_args, get_origin
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from pydantic import fields as pyd_fields
 
 import litellm
@@ -46,6 +46,11 @@ class _EventModelClass(Protocol):
     def model_fields(self) -> Mapping[str, pyd_fields.FieldInfo]: ...
 
     def model_validate(self, obj: Mapping[str, object]) -> ResponsesAPIStreamingResponse: ...
+
+    def model_construct(
+        self,
+        **values: object,  # kwargs-ok: mirrors pydantic's BaseModel.model_construct, which takes the raw event fields
+    ) -> ResponsesAPIStreamingResponse: ...
 
 
 class _ModelFieldsCarrier(Protocol):
@@ -90,7 +95,7 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
     def custom_llm_provider(self) -> LlmProviders:
         return LlmProviders.VOLCENGINE
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Volcengine Responses API: only documented parameters are supported.
         """
@@ -108,7 +113,9 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
             headers=typed_headers,
         )
 
-    def validate_environment(self, headers: dict, model: str, litellm_params: GenericLiteLLMParams | None) -> dict:
+    def validate_environment(
+        self, headers: dict[str, object], model: str, litellm_params: GenericLiteLLMParams | None
+    ) -> dict[str, object]:
         """
         Build auth headers for Volcengine Responses API.
         """
@@ -132,7 +139,7 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
     def get_complete_url(
         self,
         api_base: str | None,
-        litellm_params: dict,
+        litellm_params: object,
     ) -> str:
         """
         Construct Volcengine Responses API endpoint.
@@ -158,7 +165,7 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
         response_api_optional_params: ResponsesAPIOptionalRequestParams,
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Volcengine Responses API aligns with OpenAI parameters.
         Remove parameters not supported by the public docs.
@@ -185,7 +192,7 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
         input: str | ResponseInputParam,
         response_api_optional_request_params: dict,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
+        headers: dict[str, str],
     ) -> dict:
         """
         Volcengine rejects any undocumented fields (including extra_body). Fail fast
@@ -243,7 +250,13 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
 
         patched_chunk = self._fill_missing_fields(chunk, event_pydantic_model)
 
-        return event_pydantic_model.model_validate(patched_chunk)
+        try:
+            return event_pydantic_model.model_validate(patched_chunk)
+        except ValidationError:
+            verbose_logger.debug(
+                "Volcengine Responses API: falling back to model_construct for %s stream event.", event_type
+            )
+            return event_pydantic_model.model_construct(**chunk)
 
     def transform_response_api_response(
         self,
@@ -284,11 +297,11 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
         response_id: str,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> tuple[str, dict]:
+        headers: object,
+    ) -> tuple[str, dict[str, object]]:
         encoded_response_id: Final = encode_url_path_segment(response_id, field_name="response_id")
         url: Final = f"{api_base}/{encoded_response_id}"
-        data: Final[dict] = {}
+        data: Final[dict[str, object]] = {}
         return url, data
 
     def transform_delete_response_api_response(
@@ -317,7 +330,7 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
         response_id: str,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
+        headers: object,
     ) -> tuple[str, dict[str, str]]:
         encoded_response_id: Final = encode_url_path_segment(response_id, field_name="response_id")
         url: Final = f"{api_base}/{encoded_response_id}"
@@ -350,13 +363,13 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
         response_id: str,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
+        headers: object,
         after: str | None = None,
         before: str | None = None,
         include: list[str] | None = None,
         limit: int = 20,
         order: Literal["asc", "desc"] = "desc",
-    ) -> tuple[str, dict]:
+    ) -> tuple[str, dict[str, object]]:
         encoded_response_id: Final = encode_url_path_segment(response_id, field_name="response_id")
         url: Final = join_api_base(api_base, f"{encoded_response_id}/input_items")
         return url, list_input_items_query_params(after=after, before=before, include=include, limit=limit, order=order)
@@ -365,7 +378,7 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
         self,
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
-    ) -> dict:
+    ) -> dict[str, object]:
         try:
             return self._parsed_response_body(raw_response)
         except Exception:
@@ -379,11 +392,11 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
         response_id: str,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> tuple[str, dict]:
+        headers: object,
+    ) -> tuple[str, dict[str, object]]:
         encoded_response_id: Final = encode_url_path_segment(response_id, field_name="response_id")
         url: Final = join_api_base(api_base, f"{encoded_response_id}/cancel")
-        data: Final[dict] = {}
+        data: Final[dict[str, object]] = {}
         return url, data
 
     def transform_cancel_response_api_response(

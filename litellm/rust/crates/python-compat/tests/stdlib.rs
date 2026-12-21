@@ -2,11 +2,12 @@
 
 use litellm_python_compat::{
     datetime::{IsoDateTime, UtcDateTime, fromisoformat},
-    format::fixed,
+    format::format_fixed,
     number::{self, PyNumber},
     unicode::isspace,
     urllib::quote,
 };
+use rstest::rstest;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -16,6 +17,7 @@ struct Fixtures {
     fromisoformat: Vec<FromIsoFormat>,
     fixed: Vec<Fixed>,
     number_str: Vec<NumberStr>,
+    int_of_float_text: Vec<IntOfFloatText>,
     isspace: Vec<u32>,
 }
 
@@ -55,6 +57,12 @@ struct NumberStr {
     value: Option<PyNumber>,
     float: Option<String>,
     str: String,
+}
+
+#[derive(Deserialize)]
+struct IntOfFloatText {
+    text: String,
+    int: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -109,15 +117,41 @@ fn utc_fields_match_datetime() {
     }
 }
 
+#[rstest]
+fn a_clock_reading_has_the_fields_of_its_timestamp() {
+    for row in fixtures().utc {
+        let offset = std::time::Duration::from_secs(row.seconds.unsigned_abs());
+        let whole = if row.seconds < 0 {
+            std::time::UNIX_EPOCH - offset
+        } else {
+            std::time::UNIX_EPOCH + offset
+        };
+        let at = whole
+            + std::time::Duration::from_micros(u64::from(row.micros))
+            + std::time::Duration::from_nanos(999);
+        assert_eq!(
+            UtcDateTime::from_system_time(at),
+            UtcDateTime::from_timestamp(row.seconds, row.micros),
+            "{} {}",
+            row.seconds,
+            row.micros
+        );
+    }
+}
+
 #[test]
 fn fromisoformat_matches_datetime() {
     for row in fixtures().fromisoformat {
         let expected = match (row.naive, row.aware) {
-            (Some(micros), None) => Some(IsoDateTime::Naive(micros)),
-            (None, Some(micros)) => Some(IsoDateTime::Aware(micros)),
+            (Some(micros), None) => Some((true, micros)),
+            (None, Some(micros)) => Some((false, micros)),
             _ => None,
         };
-        assert_eq!(fromisoformat(&row.text), expected, "{:?}", row.text);
+        let read = fromisoformat(&row.text).map(|at| match at {
+            IsoDateTime::Naive(micros) => (true, micros),
+            IsoDateTime::Aware { utc, .. } => (false, utc),
+        });
+        assert_eq!(read, expected, "{:?}", row.text);
     }
 }
 
@@ -126,7 +160,7 @@ fn fixed_matches_format() {
     for row in fixtures().fixed {
         let value = row.value.value();
         assert_eq!(
-            fixed(value, row.precision),
+            format_fixed(value, row.precision),
             row.text,
             "{value:?} .{}f",
             row.precision
@@ -154,4 +188,12 @@ fn isspace_matches_str_isspace() {
         .map(u32::from)
         .collect();
     assert_eq!(ours, fixtures().isspace);
+}
+
+#[test]
+fn int_of_float_text_matches_int_of_float() {
+    for row in fixtures().int_of_float_text {
+        let read = number::int_of_float_text(&row.text).map(|value| value.to_string());
+        assert_eq!(read, row.int, "{:?}", row.text);
+    }
 }

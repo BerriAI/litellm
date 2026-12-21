@@ -9,8 +9,14 @@ pub struct UnitPrice(f64);
 #[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
 pub struct Usd(f64);
 
+/// A factor on a call's token costs. `new` reads an uplift, never below 1, and a `DiscountMultiplier` is the only
+/// way to one below it
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub struct Multiplier(f64);
+
+/// A factor that lowers a call's token costs, above 0 and never above 1
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub struct DiscountMultiplier(f64);
 
 impl UnitPrice {
     pub fn new(usd_per_unit: f64) -> Option<Self> {
@@ -18,6 +24,9 @@ impl UnitPrice {
     }
     pub fn get(self) -> f64 {
         self.0
+    }
+    pub fn halved(self) -> Self {
+        Self(self.0 * 0.5)
     }
 }
 
@@ -35,6 +44,22 @@ impl Usd {
 impl Multiplier {
     pub fn new(factor: f64) -> Option<Self> {
         (factor.is_finite() && factor >= 1.0).then_some(Self(factor))
+    }
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+/// A discount is applied the way an uplift is, as one more factor on the call's token costs
+impl From<DiscountMultiplier> for Multiplier {
+    fn from(discount: DiscountMultiplier) -> Self {
+        Self(discount.0)
+    }
+}
+
+impl DiscountMultiplier {
+    pub fn new(factor: f64) -> Option<Self> {
+        (factor > 0.0 && factor <= 1.0).then_some(Self(factor))
     }
     pub fn get(self) -> f64 {
         self.0
@@ -87,8 +112,9 @@ mod serde_impls {
     use std::fmt;
 
     use serde::de::{self, Deserialize, Deserializer, Visitor};
+    use serde::ser::{Serialize, Serializer};
 
-    use super::{Multiplier, UnitPrice};
+    use super::{DiscountMultiplier, Multiplier, UnitPrice};
 
     #[derive(Clone, Copy)]
     struct Number(&'static str);
@@ -120,7 +146,7 @@ mod serde_impls {
         }
     }
 
-    fn checked<'de, D: Deserializer<'de>, T>(
+    fn deserialize_checked<'de, D: Deserializer<'de>, T>(
         deserializer: D,
         expected: Number,
         new: fn(f64) -> Option<T>,
@@ -130,15 +156,43 @@ mod serde_impls {
             .ok_or_else(|| de::Error::invalid_value(de::Unexpected::Float(number), &expected))
     }
 
+    impl Serialize for UnitPrice {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_f64(self.0)
+        }
+    }
+
+    impl Serialize for Multiplier {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_f64(self.0)
+        }
+    }
+
     impl<'de> Deserialize<'de> for UnitPrice {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            checked(deserializer, Number("a non-negative USD amount"), Self::new)
+            deserialize_checked(deserializer, Number("a non-negative USD amount"), Self::new)
+        }
+    }
+
+    impl Serialize for DiscountMultiplier {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_f64(self.0)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for DiscountMultiplier {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserialize_checked(
+                deserializer,
+                Number("a discount multiplier above 0 and at most 1"),
+                Self::new,
+            )
         }
     }
 
     impl<'de> Deserialize<'de> for Multiplier {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            checked(
+            deserialize_checked(
                 deserializer,
                 Number("a multiplier of at least 1"),
                 Self::new,
@@ -153,7 +207,19 @@ mod schema {
 
     use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 
-    use super::{Multiplier, UnitPrice};
+    use super::{DiscountMultiplier, Multiplier, UnitPrice};
+
+    impl JsonSchema for DiscountMultiplier {
+        fn inline_schema() -> bool {
+            true
+        }
+        fn schema_name() -> Cow<'static, str> {
+            "DiscountMultiplier".into()
+        }
+        fn json_schema(_: &mut SchemaGenerator) -> Schema {
+            json_schema!({"type": "number", "exclusiveMinimum": 0, "maximum": 1})
+        }
+    }
 
     impl JsonSchema for UnitPrice {
         fn inline_schema() -> bool {
@@ -208,6 +274,17 @@ mod tests {
     #[case::nan(f64::NAN, false)]
     fn multiplier_is_never_a_discount(#[case] value: f64, #[case] accepted: bool) {
         assert_eq!(Multiplier::new(value).is_some(), accepted);
+    }
+
+    #[rstest]
+    #[case::discount(0.7, true)]
+    #[case::neutral(1.0, true)]
+    #[case::uplift(1.1, false)]
+    #[case::free(0.0, false)]
+    #[case::negative(-0.5, false)]
+    #[case::nan(f64::NAN, false)]
+    fn discount_multiplier_only_lowers_a_cost(#[case] value: f64, #[case] accepted: bool) {
+        assert_eq!(DiscountMultiplier::new(value).is_some(), accepted);
     }
 
     #[rstest]

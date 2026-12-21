@@ -1,9 +1,10 @@
 import asyncio
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Final, cast
 
 import pytest
+import time_machine
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from prisma.errors import DataError, RawQueryError, TransactionExpiredError
@@ -26,6 +27,8 @@ from tests.unit.proxy.management_helpers.test_customer_hierarchy import (
     Record,
     Table,
 )
+
+MID_MONTH: Final = datetime(2026, 6, 10, 12, tzinfo=timezone.utc)
 
 if TYPE_CHECKING:
     from prisma import Prisma
@@ -1752,6 +1755,7 @@ def test_customer_org_upsert_merges_templates_without_replacing_customer_member_
     assert inherited.json()["effective_budget"]["max_budget"] == 200
 
 
+@time_machine.travel(MID_MONTH)
 def test_resubmitting_a_templates_duration_keeps_its_reset_clock() -> None:
     """An edit that repeats the duration a template already runs must not push its window out: the reset job
     owes that window a clearing, and a re-stamped clock would skip it. A changed duration starts a new window."""
@@ -1796,6 +1800,7 @@ def test_resubmitting_a_templates_duration_keeps_its_reset_clock() -> None:
     assert rewound.json()["budget_reset_at"] < first_reset_at
 
 
+@time_machine.travel(MID_MONTH)
 def test_budget_reset_at_is_read_from_the_governing_budget_row() -> None:
     """Customer rows carry no reset clock: an org or team reports its budget's window, and a member reports
     its unexpired override's window when that override has a duration, otherwise its template's."""

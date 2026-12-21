@@ -7,6 +7,8 @@ from fastapi import Response
 from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter
 
+from litellm.proxy.deps.database import DatabaseDep
+
 READINESS_BODY: Final = TypeAdapter(dict[str, object])
 
 
@@ -16,11 +18,11 @@ def configure_executor() -> None:
     )
 
 
-async def worker_readiness() -> JSONResponse:
+async def worker_readiness(database: DatabaseDep) -> JSONResponse:
     from litellm.proxy.health_endpoints._health_endpoints import health_readiness
 
     response: Final = Response()
-    body: Final = READINESS_BODY.validate_python(await health_readiness(response))
+    body: Final = READINESS_BODY.validate_python(await health_readiness(response, database))
     return JSONResponse(
         content=body, status_code=response.status_code, headers={"x-integration-worker-pid": str(os.getpid())}
     )
@@ -65,3 +67,26 @@ def configure_readiness() -> None:
     app.add_api_route("/health/integration-database", worker_database, include_in_schema=False)
     app.add_api_route("/health/integration-deployment-ids", worker_deployment_ids, include_in_schema=False)
     app.add_api_route("/health/integration-general-setting", worker_general_setting, include_in_schema=False)
+
+
+async def worker_redis_recovery(sentinel: str) -> JSONResponse:
+    import litellm
+    from litellm.proxy.proxy_server import user_api_key_cache
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    assert user_api_key_cache.has_redis
+    assert litellm.cache is not None
+    value: Final = await user_api_key_cache.async_get_cache(key=AuthObject.user(sentinel + ":input"))
+    if value != sentinel:
+        return JSONResponse(content={"native": False})
+    batched: Final = user_api_key_cache.store.declare_set(AuthObject.user(sentinel + ":native"), value, 30)
+    assert batched is not None
+    await batched
+    await litellm.cache.async_add_cache(result=value, cache_key=sentinel + ":response", ttl=30)
+    return JSONResponse(content={"native": True})
+
+
+def configure_redis_recovery() -> None:
+    from litellm.proxy.proxy_server import app
+
+    app.add_api_route("/health/integration-redis-recovery", worker_redis_recovery, include_in_schema=False)

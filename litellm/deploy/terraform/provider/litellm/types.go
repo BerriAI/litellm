@@ -1,5 +1,7 @@
 package litellm
 
+import "encoding/json"
+
 // ProviderConfig holds the configuration for the LiteLLM provider.
 type ProviderConfig struct {
 	APIBase            string
@@ -35,6 +37,15 @@ type ModelInfoPatchFields struct {
 	DisplayName string `json:"display_name"`
 }
 
+type ModelAccessGroupsPatch struct {
+	ModelInfo ModelAccessGroupsPatchFields `json:"model_info"`
+}
+
+type ModelAccessGroupsPatchFields struct {
+	ID           string   `json:"id"`
+	AccessGroups []string `json:"access_groups"`
+}
+
 // ModelRequest represents a request to create or update a model.
 type ModelRequest struct {
 	ModelName     string                 `json:"model_name"`
@@ -59,6 +70,7 @@ type TeamResponse struct {
 	MaxBudget                *float64               `json:"max_budget,omitempty"`
 	SoftBudget               *float64               `json:"soft_budget,omitempty"`
 	BudgetDuration           string                 `json:"budget_duration,omitempty"`
+	BudgetLimits             []teamBudgetLimit      `json:"budget_limits,omitempty"`
 	Models                   []string               `json:"models"`
 	Blocked                  bool                   `json:"blocked,omitempty"`
 	TeamMemberPermissions    []string               `json:"team_member_permissions,omitempty"`
@@ -73,11 +85,21 @@ type TeamResponse struct {
 	ModelRPMLimit            map[string]interface{} `json:"model_rpm_limit,omitempty"`
 	ModelTPMLimit            map[string]interface{} `json:"model_tpm_limit,omitempty"`
 	AllowedPassthroughRoutes []string               `json:"allowed_passthrough_routes,omitempty"`
+	RouterSettings           map[string]interface{} `json:"router_settings,omitempty"`
 	TeamMemberBudgetTable    *TeamMemberBudgetTable `json:"team_member_budget_table,omitempty"`
 }
 
-// TeamMemberBudgetTable is the team's default member budget row, the only place /team/info returns team_member_model_max_budget.
+type teamBudgetLimit struct {
+	BudgetDuration string  `json:"budget_duration"`
+	MaxBudget      float64 `json:"max_budget"`
+}
+
+// TeamMemberBudgetTable is the team's default member budget row returned by /team/info.
 type TeamMemberBudgetTable struct {
+	MaxBudget      *float64               `json:"max_budget,omitempty"`
+	BudgetDuration string                 `json:"budget_duration,omitempty"`
+	RPMLimit       *int                   `json:"rpm_limit,omitempty"`
+	TPMLimit       *int                   `json:"tpm_limit,omitempty"`
 	ModelMaxBudget map[string]interface{} `json:"model_max_budget,omitempty"`
 }
 
@@ -106,8 +128,10 @@ type LiteLLMParams struct {
 	APIBase                        string                 `json:"api_base,omitempty"`
 	APIVersion                     string                 `json:"api_version,omitempty"`
 	Model                          string                 `json:"model"`
-	InputCostPerToken              float64                `json:"input_cost_per_token,omitempty"`
-	OutputCostPerToken             float64                `json:"output_cost_per_token,omitempty"`
+	InputCostPerToken              *float64               `json:"input_cost_per_token,omitempty"`
+	OutputCostPerToken             *float64               `json:"output_cost_per_token,omitempty"`
+	CacheReadInputTokenCost        *float64               `json:"cache_read_input_token_cost,omitempty"`
+	CacheCreationInputTokenCost    *float64               `json:"cache_creation_input_token_cost,omitempty"`
 	InputCostPerPixel              float64                `json:"input_cost_per_pixel,omitempty"`
 	OutputCostPerPixel             float64                `json:"output_cost_per_pixel,omitempty"`
 	InputCostPerSecond             float64                `json:"input_cost_per_second,omitempty"`
@@ -125,13 +149,14 @@ type LiteLLMParams struct {
 
 // ModelInfo represents information about a model.
 type ModelInfo struct {
-	ID          string `json:"id"`
-	DBModel     bool   `json:"db_model"`
-	BaseModel   string `json:"base_model"`
-	Tier        string `json:"tier"`
-	Mode        string `json:"mode"`
-	TeamID      string `json:"team_id,omitempty"`
-	DisplayName string `json:"display_name,omitempty"`
+	ID           string   `json:"id"`
+	DBModel      bool     `json:"db_model"`
+	BaseModel    string   `json:"base_model,omitempty"`
+	Tier         string   `json:"tier,omitempty"`
+	Mode         string   `json:"mode"`
+	TeamID       string   `json:"team_id,omitempty"`
+	DisplayName  string   `json:"display_name,omitempty"`
+	AccessGroups []string `json:"access_groups,omitempty"`
 }
 
 // Key represents a LiteLLM API key.
@@ -204,18 +229,45 @@ type MCPServerRequest struct {
 	URL             string            `json:"url"`
 	MCPInfo         *MCPInfo          `json:"mcp_info,omitempty"`
 	MCPAccessGroups []string          `json:"mcp_access_groups,omitempty"`
+	AllowedTools    []string          `json:"allowed_tools,omitempty"`
 	Command         string            `json:"command,omitempty"`
 	Args            []string          `json:"args,omitempty"`
 	Env             map[string]string `json:"env,omitempty"`
 	Credentials     *MCPCredentials   `json:"credentials,omitempty"`
+
+	Issuer                string `json:"issuer,omitempty"`
+	AuthorizationURL      string `json:"authorization_url,omitempty"`
+	TokenURL              string `json:"token_url,omitempty"`
+	RegistrationURL       string `json:"registration_url,omitempty"`
+	OAuth2Flow            string `json:"oauth2_flow,omitempty"`
+	TokenExchangeEndpoint string `json:"token_exchange_endpoint,omitempty"`
+	Audience              string `json:"audience,omitempty"`
+	SubjectTokenType      string `json:"subject_token_type,omitempty"`
+	TokenExchangeProfile  string `json:"token_exchange_profile,omitempty"`
 }
 
-// MCPCredentials is the secret material the proxy uses against an MCP server.
-// The proxy encrypts it at rest and redacts it on read, so it is never read back.
 type MCPCredentials struct {
-	AuthValue    string `json:"auth_value,omitempty"`
-	ClientID     string `json:"client_id,omitempty"`
-	ClientSecret string `json:"client_secret,omitempty"`
+	Scopes                     []string `json:"scopes,omitempty"`
+	TokenEndpointAuthMethod    string   `json:"token_endpoint_auth_method,omitempty"`
+	UpstreamResource           string   `json:"upstream_resource,omitempty"`
+	ClientPrivateKeyID         string   `json:"client_private_key_id,omitempty"`
+	ClientAssertionSigningAlg  string   `json:"client_assertion_signing_alg,omitempty"`
+	IDJAGResourceTokenEndpoint string   `json:"id_jag_resource_token_endpoint,omitempty"`
+	IDJAGResource              string   `json:"id_jag_resource,omitempty"`
+	IDJAGResourceClientID      string   `json:"id_jag_resource_client_id,omitempty"`
+	IDJAGSubjectSource         string   `json:"id_jag_subject_source,omitempty"`
+	ClientPrivateKey           string   `json:"client_private_key,omitempty"`
+	IDJAGResourceClientSecret  string   `json:"id_jag_resource_client_secret,omitempty"`
+	AuthValue                  string   `json:"auth_value,omitempty"`
+	ClientID                   string   `json:"client_id,omitempty"`
+	ClientSecret               string   `json:"client_secret,omitempty"`
+	AWSAccessKeyID             string   `json:"aws_access_key_id,omitempty"`
+	AWSSecretAccessKey         string   `json:"aws_secret_access_key,omitempty"`
+	AWSSessionToken            string   `json:"aws_session_token,omitempty"`
+	AWSRegionName              string   `json:"aws_region_name,omitempty"`
+	AWSServiceName             string   `json:"aws_service_name,omitempty"`
+	AWSRoleName                string   `json:"aws_role_name,omitempty"`
+	AWSSessionName             string   `json:"aws_session_name,omitempty"`
 }
 
 // MCPServerResponse represents a response from the API containing MCP server information.
@@ -234,6 +286,7 @@ type MCPServerResponse struct {
 	UpdatedBy        string              `json:"updated_by,omitempty"`
 	Teams            []map[string]string `json:"teams,omitempty"`
 	MCPAccessGroups  []string            `json:"mcp_access_groups,omitempty"`
+	AllowedTools     []string            `json:"allowed_tools,omitempty"`
 	MCPInfo          *MCPInfo            `json:"mcp_info,omitempty"`
 	Status           string              `json:"status,omitempty"`
 	LastHealthCheck  string              `json:"last_health_check,omitempty"`
@@ -241,6 +294,17 @@ type MCPServerResponse struct {
 	Command          string              `json:"command,omitempty"`
 	Args             []string            `json:"args,omitempty"`
 	Env              map[string]string   `json:"env,omitempty"`
+
+	Credentials           json.RawMessage `json:"credentials"`
+	Issuer                string          `json:"issuer,omitempty"`
+	AuthorizationURL      string          `json:"authorization_url,omitempty"`
+	TokenURL              string          `json:"token_url,omitempty"`
+	RegistrationURL       string          `json:"registration_url,omitempty"`
+	OAuth2Flow            string          `json:"oauth2_flow,omitempty"`
+	TokenExchangeEndpoint string          `json:"token_exchange_endpoint,omitempty"`
+	Audience              string          `json:"audience,omitempty"`
+	SubjectTokenType      string          `json:"subject_token_type,omitempty"`
+	TokenExchangeProfile  string          `json:"token_exchange_profile,omitempty"`
 }
 
 // CredentialRequest represents a request to create or update a credential.
@@ -302,6 +366,7 @@ type VectorStoreInfoRequest struct {
 }
 
 type JWTKeyMappingRequest struct {
+	JWTIssuer     string `json:"jwt_issuer,omitempty"`
 	JWTClaimName  string `json:"jwt_claim_name"`
 	JWTClaimValue string `json:"jwt_claim_value"`
 	Key           string `json:"key,omitempty"`
@@ -311,6 +376,7 @@ type JWTKeyMappingRequest struct {
 
 type JWTKeyMappingUpdateRequest struct {
 	ID          string `json:"id"`
+	JWTIssuer   string `json:"jwt_issuer"`
 	Key         string `json:"key,omitempty"`
 	Token       string `json:"token,omitempty"`
 	Description string `json:"description"`
@@ -323,6 +389,7 @@ type JWTKeyMappingDeleteRequest struct {
 
 type JWTKeyMappingResponse struct {
 	ID            string `json:"id"`
+	JWTIssuer     string `json:"jwt_issuer,omitempty"`
 	JWTClaimName  string `json:"jwt_claim_name"`
 	JWTClaimValue string `json:"jwt_claim_value"`
 	Description   string `json:"description,omitempty"`

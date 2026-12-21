@@ -10,6 +10,7 @@ import json
 import time
 import uuid
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
@@ -17,7 +18,9 @@ import httpx
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
+import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     decoded_json_object,
@@ -27,7 +30,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
 from litellm.llms.gigachat.utils import convert_usage, get_api_base
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
@@ -143,14 +146,14 @@ class GigaChatConfig(BaseConfig):
 
     def validate_environment(
         self,
-        headers: dict,  # mutable-ok: mutates in place per GigaChat OAuth setup
+        headers: dict[str, object],  # mutable-ok: mutates in place per GigaChat OAuth setup
         model: str,
         messages: Sequence[AllMessageValues],
         optional_params: Mapping[str, object],
         litellm_params: Mapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:  # mutable-ok: base class contract returns dict for httpx
+    ) -> dict[str, object]:  # mutable-ok: base class contract returns dict for httpx
         """
         Set up headers with OAuth token.
         """
@@ -182,16 +185,23 @@ class GigaChatConfig(BaseConfig):
             "response_format",
         ]
 
+    def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
+        return "drops"
+
     def map_openai_params(
         self,
         non_default_params: Mapping[str, object],
-        optional_params: dict,  # mutable-ok: mutated in place per GigaChat mapping
+        optional_params: dict[str, object],  # mutable-ok: mutated in place per GigaChat mapping
         model: str,
         drop_params: bool,
-    ) -> dict:  # mutable-ok: base class contract returns dict
+    ) -> dict[str, object]:  # mutable-ok: base class contract returns dict
         """Map OpenAI parameters to GigaChat parameters."""
         request_params: Final = tool_params_without_hosted_mcp(
-            dict(non_default_params), model=model, route="gigachat", drop_params=drop_params
+            dict(non_default_params),
+            model=model,
+            route="gigachat",
+            drop_params=drop_params,
+            handling=self.hosted_mcp_tool_handling(model),
         )
         for param, value in request_params.items():
             if param == "stream":
@@ -250,7 +260,7 @@ class GigaChatConfig(BaseConfig):
 
         return optional_params
 
-    def _convert_tools_to_functions(self, tools: Sequence) -> Sequence[dict]:
+    def _convert_tools_to_functions(self, tools: Sequence[object]) -> Sequence[dict[str, object]]:
         """Convert OpenAI tools format to GigaChat functions format."""
         return [
             {
@@ -326,7 +336,7 @@ class GigaChatConfig(BaseConfig):
             verbose_logger.error("Failed to upload image: %s", e)
             return None
 
-    def _transform_list_content(self, content: Sequence) -> tuple[str, Sequence[object]]:
+    def _transform_list_content(self, content: Sequence[object]) -> tuple[str, Sequence[object]]:
         """
         Extract text, image and file attachments from a multimodal message content list.
 
@@ -367,7 +377,7 @@ class GigaChatConfig(BaseConfig):
         optional_params: Mapping[str, object],
         litellm_params: Mapping[str, object],
         headers: Mapping[str, object],
-    ) -> dict:  # mutable-ok: request payload sent to httpx
+    ) -> dict[str, object]:  # mutable-ok: request payload sent to httpx
         """Transform OpenAI request to GigaChat format."""
         giga_messages: Final = self._transform_messages(messages)
 
@@ -394,9 +404,9 @@ class GigaChatConfig(BaseConfig):
 
         return request_data
 
-    def _transform_messages(self, messages: Sequence[AllMessageValues]) -> Sequence[dict]:
+    def _transform_messages(self, messages: Sequence[AllMessageValues]) -> Sequence[dict[str, object]]:
         """Transform OpenAI messages to GigaChat format."""
-        transformed: Final[list[dict]] = []  # mutable-ok: accumulator for building transformed messages
+        transformed: Final[list[dict[str, object]]] = []  # mutable-ok: accumulator for building transformed messages
 
         for i, msg in enumerate(messages):
             message = dict(msg)
@@ -450,10 +460,10 @@ class GigaChatConfig(BaseConfig):
         raw_response: httpx.Response,
         model_response: ModelResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: Mapping[str, object],
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         encoding: Tokenizer | None,
         api_key: str | None = None,
         json_mode: bool | None = None,
@@ -539,7 +549,7 @@ class GigaChatConfig(BaseConfig):
         self,
         error_message: str,
         status_code: int,
-        headers: dict | httpx.Headers,
+        headers: dict[str, object] | httpx.Headers,
     ) -> BaseLLMException:
         """Return GigaChat error class."""
         return GigaChatError(
@@ -561,4 +571,15 @@ class GigaChatConfig(BaseConfig):
             streaming_response=streaming_response,
             sync_stream=sync_stream,
             json_mode=json_mode,
+        )
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_key=target.api_key
+            or litellm.api_key
+            or litellm.gigachat_key
+            or get_secret_str("GIGACHAT_API_KEY")
+            or get_secret_str("GIGACHAT_CREDENTIALS"),
+            headers=target.headers or litellm.headers or {},
         )

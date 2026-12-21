@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-litellm-callbacks-spend-log.workspace = true
+litellm-spend-log-row.workspace = true
 litellm-db.workspace = true
 litellm-error.workspace = true
 litellm-python-compat.workspace = true
