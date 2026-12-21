@@ -337,7 +337,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
   const [alerts, setAlerts] = useState<any[]>([]);
   const [selectedCallback, setSelectedCallback] = useState<string | null>(null);
   const [catchAllWebhookURL, setCatchAllWebhookURL] = useState<string>("");
-  const [alertToWebhooks, setAlertToWebhooks] = useState<Record<string, string>>({});
+  const [alertToWebhooks, setAlertToWebhooks] = useState<Record<string, string | string[]>>({});
   const slackForm = useZodForm(slackSchema, { defaultValues: { activeAlerts: [] } });
   const { setValue: setSlackValue } = slackForm;
   const activeAlerts = slackForm.watch("activeAlerts");
@@ -571,7 +571,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
       return;
     }
 
-    const payload = slackToPayload(values, slackAlertTypes);
+    const payload = slackToPayload(values, slackAlertTypes, alertToWebhooks, catchAllWebhookURL);
 
     try {
       await setCallbacksCall(accessToken, payload);
