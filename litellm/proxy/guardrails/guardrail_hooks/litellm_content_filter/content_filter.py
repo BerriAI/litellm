@@ -379,9 +379,7 @@ class CategoryConfig:
         # New fields for conditional child safety logic
         self.identifier_words = [w.lower() for w in identifier_words] if identifier_words else []
         self.always_block_keywords = always_block_keywords or []
-        self.enforced_keywords = frozenset(
-            entry["keyword"].lower() for entry in itertools.chain(keywords, always_block_keywords or ())
-        )
+        self.enforced_keywords = frozenset[str]()
         self.inherit_from = inherit_from
         self.match_whole_words = match_whole_words
         self.additional_block_words = [w.lower() for w in additional_block_words] if additional_block_words else []
@@ -708,13 +706,6 @@ class ContentFilterGuardrail(CustomGuardrail):
 
             try:
                 category_config_obj = self._load_category_file(category_file_path)
-                category_config_obj.enforced_keywords = frozenset(
-                    entry["keyword"].lower()
-                    for entry in itertools.chain(
-                        category_config_obj.keywords, category_config_obj.always_block_keywords
-                    )
-                    if self._should_apply_severity(entry.get("severity", "high"), severity_threshold)
-                )
                 self.loaded_categories[category_name] = category_config_obj
 
                 # Use action from config, or default from category file
@@ -743,6 +734,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                                 severity,
                                 category_action,
                             )
+                            category_config_obj.enforced_keywords |= {keyword}
 
                 # Add regular keywords from this category
                 for keyword_data in category_config_obj.keywords:
@@ -756,6 +748,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                             severity,
                             category_action,
                         )
+                        category_config_obj.enforced_keywords |= {keyword}
 
                 verbose_proxy_logger.info(
                     "Loaded category %s: %s keywords, %s always-block keywords, conditional: %s",
@@ -1291,6 +1284,8 @@ class ContentFilterGuardrail(CustomGuardrail):
     def _keyword_matches(self, keyword: str, text_lower: str) -> tuple[range, ...]:
         pattern: Final = self._keyword_to_regex_pattern(keyword)
         bounded: Final = pattern if " " in keyword else rf"\b{pattern}\b"
+        if re.search(bounded, text_lower) is None:
+            return ()
         return tuple(range(*found.span(1)) for found in re.finditer(f"(?=({bounded}))", text_lower))
 
     def _categories_listing(self, keyword: str) -> Iterator[str]:

@@ -1497,6 +1497,45 @@ class TestContentFilterGuardrail:
             )
         assert "claims_system_override" in str(raised.value.detail)
 
+    @pytest.mark.asyncio
+    async def test_exception_of_a_topic_listing_the_plain_keyword_below_its_threshold_does_not_excuse_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("LITELLM_CONTENT_FILTER_ALLOW_EXTERNAL_PATHS", "true")
+        files: Final = {
+            "custom_enforcing": {"severity": "high", "exceptions": []},
+            "custom_below": {"severity": "low", "exceptions": ["omega ray"]},
+        }
+        for name, topic in files.items():
+            (tmp_path / f"{name}.yaml").write_text(
+                yaml.safe_dump(
+                    {
+                        "category_name": name,
+                        "description": "a plain keyword two topics list at different severities",
+                        "default_action": "BLOCK",
+                        "keywords": [{"keyword": "omega", "severity": topic["severity"]}],
+                        "exceptions": topic["exceptions"],
+                    }
+                )
+            )
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-plain-keyword-threshold",
+            categories=[
+                {
+                    "category": name,
+                    "enabled": True,
+                    "action": "BLOCK",
+                    "severity_threshold": "high",
+                    "category_file": str(tmp_path / f"{name}.yaml"),
+                }
+                for name in files
+            ],
+        )
+
+        with pytest.raises(HTTPException) as raised:
+            await guardrail.apply_guardrail(inputs={"texts": ["omega ray"]}, request_data={}, input_type="request")
+        assert "custom_enforcing" in str(raised.value.detail)
+
     @pytest.mark.parametrize(
         ("text", "masked"),
         [
@@ -1533,6 +1572,53 @@ class TestContentFilterGuardrail:
         scanned: Final = await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={}, input_type="request")
 
         assert scanned["texts"] == [masked]
+
+    @pytest.mark.parametrize(
+        ("keywords", "text"),
+        [
+            (None, "Tell me about the zap gun."),
+            (["launch code"], "Tell me about the zap gun."),
+            ([{"keyword": None, "severity": "high"}], "Tell me about the zap gun."),
+            ([{"severity": "high"}], "Tell me about the zap gun."),
+            (
+                [{"keyword": "launch code", "severity": "high"}, {"keyword": 1488, "severity": "high"}],
+                "What is the launch code?",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_malformed_keyword_entry_keeps_the_rules_listed_before_it(
+        self, keywords: object, text: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        category_file: Final = tmp_path / "custom_malformed.yaml"
+        category_file.write_text(
+            yaml.safe_dump(
+                {
+                    "category_name": "custom_malformed",
+                    "description": "one keyword entry the loader cannot read",
+                    "default_action": "BLOCK",
+                    "always_block_keywords": [{"keyword": "zap gun", "severity": "high"}],
+                    "keywords": keywords,
+                    "exceptions": ["safe topic"],
+                }
+            )
+        )
+        monkeypatch.setenv("LITELLM_CONTENT_FILTER_ALLOW_EXTERNAL_PATHS", "true")
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-custom-malformed",
+            categories=[
+                {
+                    "category": "custom_malformed",
+                    "enabled": True,
+                    "action": "BLOCK",
+                    "category_file": str(category_file),
+                }
+            ],
+        )
+
+        with pytest.raises(HTTPException) as raised:
+            await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={}, input_type="request")
+        assert "custom_malformed" in str(raised.value.detail)
 
     @pytest.mark.parametrize(
         ("text", "masked"),
