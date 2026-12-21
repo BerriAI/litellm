@@ -20390,3 +20390,36 @@ def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body()
         original_exception=_MappingProxyBodyError()
     )
     assert fallback_info.get("provider_specific_fields") == {"innererror": {"code": "ContentFiltered"}}
+
+
+def test_get_error_information_unwraps_mid_stream_fallback_error() -> None:
+    from litellm.exceptions import InternalServerError, MidStreamFallbackError
+
+    inner = InternalServerError(
+        message="Anthropic overloaded",
+        response=None,
+        llm_provider="anthropic",
+        model="claude-sonnet-4-5",
+    )
+    wrapper = MidStreamFallbackError(
+        message="MidStreamFallbackError: overloaded",
+        original_exception=inner,
+        model="claude-sonnet-4-5",
+        llm_provider="anthropic",
+    )
+
+    info = StandardLoggingPayloadSetup.get_error_information(wrapper)
+    assert info["error_class"] == "InternalServerError"
+    assert info["error_code"] == "500"
+    assert info["llm_provider"] == "anthropic"
+
+
+def test_get_error_information_preserves_non_stream_errors() -> None:
+    class ProviderError(Exception):
+        original_exception = ValueError("inner")
+        status_code = 502
+
+    info = StandardLoggingPayloadSetup.get_error_information(ProviderError("outer"))
+    assert info["error_class"] == "ProviderError"
+    assert info["error_code"] == "502"
+    assert info["error_message"] == "outer"

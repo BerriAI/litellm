@@ -3627,13 +3627,7 @@ class CustomStreamWrapper:
         # that diagnostic log line still carries the failing stream's own
         # trace_id/session_id instead of the consumer's (or an empty one).
         if mapped_exception is None:
-            if isinstance(e, OpenAIError):
-                mapped_exception = e
-            else:
-                try:
-                    mapped_exception = self._map_stream_exception(e)
-                except Exception as mapping_error:
-                    mapped_exception = mapping_error
+            mapped_exception = self._get_mapped_stream_exception(e)
         self._restore_consumer_correlation_context()
 
         def _normalize_status_code(exc: Exception) -> int | None:
