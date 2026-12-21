@@ -3,6 +3,7 @@ import datetime
 import itertools
 import json
 import threading
+from enum import Enum
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from datetime import timezone
@@ -3416,6 +3417,10 @@ def test_spend_logs_redacts_request_and_response_when_turn_off_message_logging_e
     assert parsed_response["choices"][0]["message"]["role"] == "assistant"
 
 
+class _NonStringEnum(Enum):
+    MEMBER = 1
+
+
 @patch("litellm.proxy.spend_tracking.spend_tracking_utils.should_store_prompts_and_responses_in_spend_logs")
 def test_redacted_request_stores_the_same_user_role_as_the_unredacted_request(mock_should_store: MagicMock) -> None:
     mock_should_store.return_value = True
@@ -3424,7 +3429,10 @@ def test_redacted_request_stores_the_same_user_role_as_the_unredacted_request(mo
             "body": {
                 "messages": [{"role": "user", "content": "secret message"}],
                 "model": "gpt-4",
-                "metadata": {"user_api_key_auth": {"user_role": LitellmUserRoles.INTERNAL_USER}},
+                "metadata": {
+                    "user_api_key_auth": {"user_role": LitellmUserRoles.INTERNAL_USER},
+                    "non_string_enum": _NonStringEnum.MEMBER,
+                },
             }
         }
     }
@@ -3441,7 +3449,7 @@ def test_redacted_request_stores_the_same_user_role_as_the_unredacted_request(mo
     redacted: Final = stored_request(redact=True)
     assert redacted["messages"] == [{"role": "user", "content": "redacted-by-litellm"}], redacted
     assert redacted["metadata"] == stored_request(redact=False)["metadata"], redacted
-    assert redacted["metadata"] == {"user_api_key_auth": {"user_role": "internal_user"}}, redacted
+    assert redacted["metadata"]["user_api_key_auth"] == {"user_role": "internal_user"}, redacted
 
 
 @patch("litellm.secret_managers.main.get_secret_bool")

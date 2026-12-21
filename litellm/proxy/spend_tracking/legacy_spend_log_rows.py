@@ -439,7 +439,7 @@ def _convert_to_json_serializable_dict(obj: object, visited: set[int] | None = N
             # Recursively process the dumped dict
             return _convert_to_json_serializable_dict(result, visited, max_depth - 1)
         elif isinstance(obj, Enum):
-            return _convert_to_json_serializable_dict(obj.value, visited, max_depth - 1)
+            return obj
         elif isinstance(obj, dict):
             return {k: _convert_to_json_serializable_dict(v, visited, max_depth - 1) for k, v in obj.items()}
         elif isinstance(obj, list):
