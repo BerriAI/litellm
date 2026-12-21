@@ -8,7 +8,9 @@ use futures_util::{SinkExt, StreamExt};
 use http::{HeaderMap, HeaderValue};
 use litellm_http::{
     ClientIdentity, ClientVariant, EnvironmentProxies, Error, HttpClientConfig, HttpClientPool,
-    HttpSettings, Resolution, Verify, media::PublicDnsResolver, websocket::connect,
+    HttpSettings, Resolution, Verify,
+    media::PublicDnsResolver,
+    websocket::{MessageLimit, connect},
 };
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use rstest::{Context, rstest};
@@ -121,7 +123,7 @@ async fn open(
     let client = HttpClientPool::new(Arc::new(PublicDnsResolver))
         .client(config, ClientVariant::WebSocket)
         .unwrap();
-    connect(&client, url, headers, None).await
+    connect(&client, url, headers, None, MessageLimit::Transport).await
 }
 
 async fn echo_once<S: AsyncRead + AsyncWrite + Unpin>(
@@ -555,10 +557,55 @@ async fn a_handshake_that_never_answers_times_out_as_dispatched() {
         &format!("ws://{address}/responses"),
         HeaderMap::new(),
         Some(std::time::Duration::from_millis(100)),
+        MessageLimit::Transport,
     )
     .await
     .map(drop)
     .unwrap_err();
 
     assert!(error.may_have_reached_provider());
+}
+
+async fn serve_message(size: usize) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = socket.send(Message::Binary("x".repeat(size).into())).await;
+        let _ = socket.next().await;
+    });
+    address
+}
+
+const OVER_TRANSPORT_FRAME_LIMIT: usize = 17 << 20;
+
+#[rstest]
+#[case::within_bytes(MessageLimit::Bytes(8), 8, true)]
+#[case::over_bytes(MessageLimit::Bytes(8), 9, false)]
+#[case::unlimited(MessageLimit::Unlimited, OVER_TRANSPORT_FRAME_LIMIT, true)]
+#[case::transport(MessageLimit::Transport, OVER_TRANSPORT_FRAME_LIMIT, false)]
+#[tokio::test]
+async fn a_message_over_the_limit_fails_the_read(
+    #[case] limit: MessageLimit,
+    #[case] size: usize,
+    #[case] delivered: bool,
+) {
+    let address = serve_message(size).await;
+    let client = HttpClientPool::new(Arc::new(PublicDnsResolver))
+        .client(&config(Verify::BuiltInRoots), ClientVariant::WebSocket)
+        .unwrap();
+    let mut socket = connect(
+        &client,
+        &format!("ws://{address}"),
+        HeaderMap::new(),
+        None,
+        limit,
+    )
+    .await
+    .unwrap();
+
+    let read = socket.next().await.unwrap();
+
+    assert_eq!(read.is_ok(), delivered);
 }
