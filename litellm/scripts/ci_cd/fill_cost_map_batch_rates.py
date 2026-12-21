@@ -14,13 +14,14 @@ import json
 import re
 import sys
 from collections.abc import Mapping, Sequence
+from itertools import chain
 from pathlib import Path
 from typing import Final
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT))
 
-from litellm.cost.shared.batch_rates import DerivedRate, derived_batch_rates, takes_batches  # noqa: E402
+from litellm.cost.shared.batch_rates import DerivedRate, derived_batch_rates, takes_batches  # noqa: E402  # path first
 
 COST_MAP_PATHS: Final = (
     REPO_ROOT / "model_prices_and_context_window.json",
@@ -53,37 +54,48 @@ def _with_comma(line: str) -> str:
     return line if line.endswith((",", "{")) else f"{line},"
 
 
-def _filled_row(lines: Sequence[str], missing: Mapping[str, DerivedRate]) -> list[str]:
+def _written(lines: Sequence[str], index: int, new: Sequence[str], last_field: int) -> Sequence[str]:
+    if not new:
+        return (lines[index],)
+    if index == last_field and not lines[index].endswith(","):
+        return (_with_comma(lines[index]), *new[:-1], new[-1].removesuffix(","))
+    return (lines[index], *new)
+
+
+def _filled_row(lines: Sequence[str], missing: Mapping[str, DerivedRate]) -> Sequence[str]:
     fields: Final = {
         json.loads(match.group(1)): index for index, line in enumerate(lines) if (match := _FIELD.match(line))
     }
-    added: Final[dict[int, list[str]]] = {}
-    for field, rate in missing.items():
-        added.setdefault(_anchor(fields, rate, 0), []).append(f"        {json.dumps(field)}: {json.dumps(rate.rate)},")
+    anchored: Final = tuple(
+        (_anchor(fields, rate, 0), f"        {json.dumps(field)}: {json.dumps(rate.rate)},")
+        for field, rate in missing.items()
+    )
     last_field: Final = max(fields.values())
-    filled: Final[list[str]] = []
-    for index, line in enumerate(lines):
-        new: Final = added.get(index, [])
-        if not new:
-            filled.append(line)
-        elif index == last_field and not line.endswith(","):
-            filled.extend([_with_comma(line), *new[:-1], new[-1].removesuffix(",")])
-        else:
-            filled.extend([line, *new])
-    return filled
+    return tuple(
+        chain.from_iterable(
+            _written(lines, index, tuple(line for anchor, line in anchored if anchor == index), last_field)
+            for index in range(len(lines))
+        )
+    )
+
+
+def _filled_span(lines: Sequence[str], rows: Mapping[str, object]) -> Sequence[str]:
+    match: Final = _ROW_START.match(lines[0])
+    missing: Final = missing_batch_rates(rows.get(json.loads(match.group(1)))) if match else {}
+    return _filled_row(lines, missing) if missing else lines
 
 
 def filled(text: str) -> str:
     """``text``, a cost map file, with each missing batch rate written under the standard rate it discounts"""
     rows: Final = json.loads(text)
     lines: Final = text.split("\n")
-    starts: Final = [index for index, line in enumerate(lines) if _ROW_START.match(line)]
-    out: Final[list[str]] = lines[: starts[0]] if starts else list(lines)
-    for start, end in zip(starts, [*starts[1:], len(lines)]):
-        match: Final = _ROW_START.match(lines[start])
-        missing: Final = missing_batch_rates(rows.get(json.loads(match.group(1)))) if match else {}
-        out.extend(_filled_row(lines[start:end], missing) if missing else lines[start:end])
-    return "\n".join(out)
+    starts: Final = tuple(index for index, line in enumerate(lines) if _ROW_START.match(line))
+    if not starts:
+        return text
+    spans: Final = zip(starts, (*starts[1:], len(lines)))
+    return "\n".join(
+        (*lines[: starts[0]], *chain.from_iterable(_filled_span(lines[start:end], rows) for start, end in spans))
+    )
 
 
 def main() -> int:
