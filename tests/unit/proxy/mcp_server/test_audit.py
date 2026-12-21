@@ -58,3 +58,14 @@ async def test_a_row_names_who_made_the_change(
 ) -> None:
     await audit_mcp_server_change("created", "server", caller, after=_server("first"), changed_by="named-in-header")
     assert rows[0].changed_by == author
+
+
+@pytest.mark.asyncio
+async def test_audit_omits_signed_urls_even_inside_display_metadata(rows: list[LiteLLM_AuditLogs]) -> None:
+    signed: Final = "https://host.example/secret-path?signature=private"
+    record: Final = _server("first").model_copy(
+        update={"source_url": signed, "byok_api_key_help_url": signed, "mcp_info": {"logo_url": signed}}
+    )
+    await audit_mcp_server_change("created", "server", UserAPIKeyAuth(user_id="someone"), after=record)
+    assert rows[0].updated_values
+    assert "private" not in rows[0].updated_values and "secret-path" not in rows[0].updated_values
