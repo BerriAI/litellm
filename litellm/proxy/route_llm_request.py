@@ -149,8 +149,8 @@ async def _route_user_config_request(
 def _keeping_unbalanceable_deployments(router_config: Mapping[str, object]) -> Mapping[str, object]:
     """``router_config`` without the negative, infinite or NaN ``weight``, ``rpm`` or ``tpm`` values the
     router refuses, so the request is served instead of failing. A deployment holding one is dropped when
-    its model group has a deployment without one that loads in this environment, and otherwise loses only that value. A config that sets
-    ``ignore_invalid_deployments`` itself is built as sent."""
+    its model group has a deployment without one that loads in this environment, and otherwise loses only
+    that value. A config that sets ``ignore_invalid_deployments`` itself is built as sent."""
     if router_config.get("ignore_invalid_deployments") is not None:
         return router_config
     deployments: Final = as_object_list(router_config.get("model_list")) or ()
