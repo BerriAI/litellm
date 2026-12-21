@@ -327,7 +327,7 @@ def _cost_request(
         standard_built_in_tools_params=standard_built_in_tools_params,
         litellm_logging_obj=litellm_logging_obj,
         service_tier=billable_service_tier,
-        completion_window=requested_completion_window(call_type, optional_params),
+        completion_window=requested_completion_window(call_type, completion_response, optional_params),
         data_residency=data_residency,
         vertex_location=vertex_location,
         response_api_base=response_api_base,

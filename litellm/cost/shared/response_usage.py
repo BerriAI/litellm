@@ -27,7 +27,7 @@ from litellm.types.decisions import (
 )
 from litellm.types.extraction import ExtractionResponse, ExtractionUsage
 from litellm.types.interactions import InteractionsAPIResponse
-from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponseAPIUsage
+from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import (
     CacheCreationTokenDetails,
@@ -111,15 +111,27 @@ def requested_background_options(request_params: Mapping[str, object] | None) ->
     return as_str_mapping(sent.get("background_options")) or None
 
 
-_COMPLETION_WINDOW_CALL_TYPES: Final = frozenset({"responses", "aresponses", "get_responses", "aget_responses"})
+_RESPONSES_CALL_TYPES: Final = frozenset({"responses", "aresponses", "get_responses", "aget_responses"})
+_INFERRED_CALL_TYPES: Final = frozenset({"completion", "acompletion"})
 
 
-def requested_completion_window(call_type: str | None, optional_params: Mapping[str, object] | None) -> str | None:
+def _is_responses_call(call_type: str | None, completion_response: object) -> bool:
+    """`completion_cost` reads a call type the caller left out as a completion, so a Responses API response
+    priced that way still counts."""
+    return call_type in _RESPONSES_CALL_TYPES or (
+        (call_type is None or call_type in _INFERRED_CALL_TYPES)
+        and isinstance(completion_response, ResponsesAPIResponse)
+    )
+
+
+def requested_completion_window(
+    call_type: str | None, completion_response: object, optional_params: Mapping[str, object] | None
+) -> str | None:
     """The `background_options.completion_window` a background Responses API request asked for, which the
     provider's response does not report back. Only a call the provider ran in the background has one."""
     if (
-        call_type not in _COMPLETION_WINDOW_CALL_TYPES
-        or not optional_params
+        not optional_params
+        or not _is_responses_call(call_type, completion_response)
         or not requests_background(optional_params)
     ):
         return None

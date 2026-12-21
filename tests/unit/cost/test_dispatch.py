@@ -6485,7 +6485,7 @@ _WINDOWED_STANDARD_COST: Final = 1_000 * 4e-6 + 2_000 * 1e-6 + 3_000 * 5e-6 + 50
 def _windowed_responses_cost(
     optional_params: Mapping[str, object],
     data_residency: str | None = None,
-    call_type: CallTypesLiteral = "aresponses",
+    call_type: CallTypesLiteral | None = "aresponses",
     background: bool = True,
 ) -> float:
     return completion_cost(
@@ -6524,7 +6524,10 @@ def _windowed_responses_cost(
         ),
         pytest.param({"extra_body": {"background_options": {"completion_window": "8h"}}}, 0.5, id="8h_in_extra_body"),
         pytest.param(
-            {"background": False, "extra_body": {"background": True, "background_options": {"completion_window": "8h"}}},
+            {
+                "background": False,
+                "extra_body": {"background": True, "background_options": {"completion_window": "8h"}},
+            },
             0.5,
             id="background_in_extra_body",
         ),
@@ -6567,6 +6570,16 @@ def test_openai_background_completion_window_discounts_every_token_rate_on_stand
     assert _windowed_responses_cost(optional_params) == pytest.approx(_WINDOWED_STANDARD_COST * expected_factor)
 
 
+def test_a_background_responses_call_priced_without_a_call_type_keeps_its_completion_window_discount(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "openai/windowed-test", dict(_WINDOWED_ROW))
+
+    cost: Final = _windowed_responses_cost({"background_options": {"completion_window": "8h"}}, call_type=None)
+
+    assert cost == pytest.approx(_WINDOWED_STANDARD_COST * 0.5)
+
+
 def test_openai_background_completion_window_discount_compounds_with_the_regional_uplift(
     _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -6596,7 +6609,6 @@ def test_a_row_without_completion_window_discounts_bills_a_windowed_call_at_stan
     [
         pytest.param("aresponses", False, id="foreground_create"),
         pytest.param("acompact_responses", True, id="compact"),
-        pytest.param("acompletion", True, id="chat_completion"),
     ],
 )
 def test_a_completion_window_only_discounts_a_call_the_provider_ran_in_the_background(
