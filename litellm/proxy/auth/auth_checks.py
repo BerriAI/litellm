@@ -4052,7 +4052,7 @@ async def delete_cache_access_object(
 ) -> None:
     key: Final = AuthObject.access_group(access_group_id).key
 
-    user_api_key_cache.delete_cache(key=key)
+    await evict_and_broadcast(cache_keys=(key,), user_api_key_cache=user_api_key_cache)
 
     ## UPDATE REDIS CACHE ##
     if proxy_logging_obj is not None:

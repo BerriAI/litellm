@@ -188,6 +188,35 @@ describe("modelInfoCall", () => {
     expect(parsed.searchParams.has("search")).toBe(false);
     expect(parsed.searchParams.get("page")).toBe("2");
     expect(parsed.searchParams.get("exclude_auto_routers")).toBe("true");
+    expect(parsed.searchParams.get("include_team_models")).toBe("true");
+  });
+
+  it("sends include_team_models=false when includeTeamModels option is false", async () => {
+    const mockFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: [] }), { status: 200 }));
+    global.fetch = mockFetch as any;
+
+    await Networking.modelInfoCall(
+      "token",
+      "user",
+      "Admin",
+      1,
+      1000,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { includeTeamModels: false, suppressToast: true },
+    );
+
+    const parsed = new URL(mockFetch.mock.calls[0][0] as string, "http://example.com");
+    expect(parsed.pathname).toBe("/v2/model/info");
+    expect(parsed.searchParams.get("include_team_models")).toBe("false");
   });
 });
 
@@ -1417,5 +1446,41 @@ describe("team member add error messages", () => {
 
     rejectWith({});
     await expect(addMember()).rejects.toThrow(fallback);
+  });
+});
+
+describe("credential calls address a credential by its exact name", () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  const requestedPath = async (call: () => Promise<unknown>) => {
+    const mockFetch = vi.fn().mockImplementation(async () => new Response(JSON.stringify({}), { status: 200 }));
+    global.fetch = mockFetch as unknown as typeof global.fetch;
+    await call();
+    const sent = mockFetch.mock.calls[0][0] as string | Request;
+    return new URL(typeof sent === "string" ? sent : sent.url, "http://example.com").pathname;
+  };
+
+  it.each([
+    ["credentialDeleteCall", () => Networking.credentialDeleteCall("token", "Openrouter 11/08 "), "/credentials/"],
+    [
+      "credentialUpdateCall",
+      () => Networking.credentialUpdateCall("token", "Openrouter 11/08 ", { credential_info: {} }),
+      "/credentials/",
+    ],
+    [
+      "credentialGetCall",
+      () => Networking.credentialGetCall("token", "Openrouter 11/08 ", null),
+      "/credentials/by_name/",
+    ],
+  ])("%s keeps the trailing space and the slash of a legacy name", async (_name, call, prefix) => {
+    expect(await requestedPath(call)).toBe(`${prefix}Openrouter%2011/08%20`);
+  });
+
+  it("escapes characters that would otherwise end the path", async () => {
+    expect(await requestedPath(() => Networking.credentialDeleteCall("token", "a?b#c"))).toBe("/credentials/a%3Fb%23c");
   });
 });
