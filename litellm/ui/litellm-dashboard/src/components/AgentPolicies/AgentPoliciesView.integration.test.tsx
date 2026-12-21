@@ -12,11 +12,14 @@ vi.mock("next/navigation", () => ({
   useSearchParams: () => mockSearchParams,
 }));
 
+const mockAuthState = {
+  accessToken: "test-token",
+  userRole: "Admin",
+  isViewOnly: false,
+};
+
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
-  default: () => ({
-    accessToken: "test-token",
-    userRole: "Admin",
-  }),
+  default: () => mockAuthState,
 }));
 
 vi.mock("@/app/(dashboard)/hooks/useCan", () => ({
@@ -25,7 +28,9 @@ vi.mock("@/app/(dashboard)/hooks/useCan", () => ({
 
 vi.mock("@/components/networking", () => ({
   getProxyBaseUrl: () => "http://localhost:4000",
-  teamListCall: vi.fn().mockResolvedValue([{ team_id: "team-payments", team_alias: "Payments" }]),
+  teamListCall: vi.fn().mockResolvedValue([
+    { team_id: "team-payments", team_alias: "Payments", organization_id: "org-fintech" },
+  ]),
 }));
 
 const mockListAgentPolicies = vi.fn();
@@ -50,27 +55,32 @@ vi.mock("@/lib/toast", () => ({
 describe("AgentPoliciesView", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockListAgentPolicies.mockResolvedValue([
-      {
-        policy_id: "pol-global",
-        scope_type: "global",
-        scope_id: "",
-        config: {
-          claude_code: {
-            permissions: { disableBypassPermissionsMode: "disable" },
-          },
+    mockAuthState.userRole = "Admin";
+    mockAuthState.isViewOnly = false;
+
+    const storedPolicy = {
+      policy_id: "pol-global",
+      scope_type: "global",
+      scope_id: "",
+      config: {
+        claude_code: {
+          permissions: { disableBypassPermissionsMode: "disable" },
         },
-        locked_keys: ["claude_code.permissions.disableBypassPermissionsMode"],
       },
-    ]);
-    mockUpsertAgentPolicy.mockResolvedValue({
+      locked_keys: ["claude_code.permissions.disableBypassPermissionsMode"],
+    };
+    mockListAgentPolicies.mockResolvedValue([storedPolicy]);
+
+    const upsertResult = {
       policy_id: "pol-global",
       scope_type: "global",
       scope_id: "",
       config: {},
       locked_keys: [],
-    });
-    mockFetchEffectiveAgentPolicy.mockResolvedValue({
+    };
+    mockUpsertAgentPolicy.mockResolvedValue(upsertResult);
+
+    const effectiveResult = {
       layers_applied: ["global"],
       effective_config: {
         claude_code: {
@@ -87,10 +97,11 @@ describe("AgentPoliciesView", () => {
       harness_output: {
         permissions: { disableBypassPermissionsMode: "disable" },
       },
-    });
+    };
+    mockFetchEffectiveAgentPolicy.mockResolvedValue(effectiveResult);
   });
 
-  it("loads stored policies, toggles MCP governance, and saves via PUT /agent_policies", async () => {
+  it("loads stored policies, toggles MCP governance, preserves multiline input, and saves via PUT /agent_policies", async () => {
     render(<AgentPoliciesView />);
 
     expect(await screen.findByText("global")).toBeInTheDocument();
@@ -98,23 +109,36 @@ describe("AgentPoliciesView", () => {
     const mcpToggle = screen.getByRole("switch", { name: /Block local MCPs/i });
     fireEvent.click(mcpToggle);
 
+    const deniedToolsInput = screen.getByRole("textbox", { name: /Denied Tool Rules/i });
+    fireEvent.change(deniedToolsInput, { target: { value: "Bash(rm -rf:*)\n" } });
+    expect(deniedToolsInput).toHaveValue("Bash(rm -rf:*)\n");
+
     const saveButton = screen.getByRole("button", { name: "Save Policy" });
     fireEvent.click(saveButton);
 
-    await waitFor(() => {
-      expect(mockUpsertAgentPolicy).toHaveBeenCalledWith(
-        "test-token",
-        expect.objectContaining({
-          scope_type: "global",
-          scope_id: "",
-          config: expect.objectContaining({
-            claude_code: expect.objectContaining({
-              allowManagedMcpServersOnly: true,
-              deniedMcpServers: [{ serverName: "*" }],
-            }),
-          }),
+    const expectedPayload = expect.objectContaining({
+      scope_type: "global",
+      scope_id: "",
+      config: expect.objectContaining({
+        claude_code: expect.objectContaining({
+          allowManagedMcpServersOnly: true,
+          allowedMcpServers: [],
         }),
-      );
+      }),
     });
+
+    await waitFor(() => {
+      expect(mockUpsertAgentPolicy).toHaveBeenCalledWith("test-token", expectedPayload);
+    });
+  });
+
+  it("disables edit controls for read-only proxy admins", async () => {
+    mockAuthState.isViewOnly = true;
+    render(<AgentPoliciesView />);
+
+    expect(await screen.findByText("global")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save Policy" })).not.toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: /Block local MCPs/i })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("textbox", { name: /Denied Tool Rules/i })).toBeDisabled();
   });
 });

@@ -23090,9 +23090,9 @@
       "blockLocalLabel": "Block local MCPs — LiteLLM MCP Gateway only",
       "blockLocalHint": "Sets allowManagedMcpServersOnly and denies unmanaged local MCP servers.",
       "lockManagedOnly": "Lock MCP managed-only setting",
-      "allowedLabel": "Approved MCP Gateway Server Names (one per line)",
-      "lockAllowed": "Lock approved MCP servers",
-      "allowedPlaceholder": "litellm-mcp-gateway\ninternal-docs-mcp"
+      "allowedLabel": "Approved MCP Gateway Server URLs (one per line)",
+      "lockAllowed": "Lock approved MCP server URLs",
+      "allowedPlaceholder": "https://litellm.example.com/mcp/*\nhttps://mcp.internal.example.com/*"
     },
     "safety": {
       "title": "Safety & Permissions",

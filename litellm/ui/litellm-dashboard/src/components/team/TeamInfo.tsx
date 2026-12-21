@@ -39,7 +39,7 @@ import { modelGroupHref, modelOrAccessGroupHref } from "@/utils/entityLinks";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input as UIInput } from "@/components/ui/input";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { SimpleTooltip, TooltipProvider } from "@/components/ui/tooltip";
@@ -3058,12 +3058,13 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           </div>
         </div>
         {canViewAgentPolicies && (
-          <Button variant="outline" size="sm" asChild>
-            <Link href={`${uiHref("agent-policies")}?scope=team&scope_id=${encodeURIComponent(info.team_id)}`}>
-              <ShieldCheck className="mr-1.5 h-4 w-4" />
-              {t("teams.teamInfo.editAgentPolicy")}
-            </Link>
-          </Button>
+          <Link
+            href={`${uiHref("agent-policies")}?scope=team&scope_id=${encodeURIComponent(info.team_id)}`}
+            className={buttonVariants({ variant: "outline", size: "sm" })}
+          >
+            <ShieldCheck className="mr-1.5 h-4 w-4" />
+            {t("teams.teamInfo.editAgentPolicy")}
+          </Link>
         )}
       </div>
 

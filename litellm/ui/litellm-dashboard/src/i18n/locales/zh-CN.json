@@ -22679,9 +22679,9 @@
       "blockLocalLabel": "阻止本地 MCP — 仅允许 LiteLLM MCP Gateway",
       "blockLocalHint": "启用 allowManagedMcpServersOnly 并拒绝未托管的本地 MCP 服务器。",
       "lockManagedOnly": "锁定仅托管 MCP 设置",
-      "allowedLabel": "已批准的 MCP Gateway 服务器名称（每行一个）",
-      "lockAllowed": "锁定已批准 MCP 服务器",
-      "allowedPlaceholder": "litellm-mcp-gateway\ninternal-docs-mcp"
+      "allowedLabel": "已批准的 MCP Gateway 服务器 URL（每行一个）",
+      "lockAllowed": "锁定已批准 MCP 服务器 URL",
+      "allowedPlaceholder": "https://litellm.example.com/mcp/*\nhttps://mcp.internal.example.com/*"
     },
     "safety": {
       "title": "安全与权限",

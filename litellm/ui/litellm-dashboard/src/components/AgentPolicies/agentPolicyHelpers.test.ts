@@ -21,24 +21,25 @@ describe("agentPolicyHelpers", () => {
       codex: { approval_policy: "on-request" },
     };
 
-    const updated = applyGuidedClaudeControls(initial, {
+    const fullPatch = {
       blockLocalMcps: true,
-      allowedMcpGatewayServers: ["litellm-mcp-gateway"],
+      allowedMcpGatewayServers: ["https://litellm.example.com/mcp/*"],
       disableBypassMode: true,
       allowManagedHooksOnly: true,
       deniedTools: ["Bash(rm -rf:*)", "Edit(migrations/**)"],
       defaultSonnetModel: "claude-sonnet-4-6",
       defaultOpusModel: "claude-opus-4-6",
       enabledPlugins: ["sec-skills@internal"],
-    });
+    };
+    const updated = applyGuidedClaudeControls(initial, fullPatch);
 
     expect(updated.codex).toEqual({ approval_policy: "on-request" });
     const claude = updated.claude_code as Record<string, unknown>;
     expect(claude.extraKnownMarketplaces).toEqual({ internal: { source: "github", repo: "acme/plugins" } });
     expect(claude.hooks).toEqual({ PreToolUse: [{ matcher: "Bash", hooks: [] }] });
     expect(claude.allowManagedMcpServersOnly).toBe(true);
-    expect(claude.deniedMcpServers).toEqual([{ serverName: "*" }]);
-    expect(claude.allowedMcpServers).toEqual([{ serverName: "litellm-mcp-gateway" }]);
+    expect(claude.deniedMcpServers).toBeUndefined();
+    expect(claude.allowedMcpServers).toEqual([{ serverUrl: "https://litellm.example.com/mcp/*" }]);
     expect(claude.allowManagedHooksOnly).toBe(true);
     expect(claude.permissions).toEqual({
       disableBypassPermissionsMode: "disable",
@@ -51,34 +52,52 @@ describe("agentPolicyHelpers", () => {
     expect(claude.enabledPlugins).toEqual({ "sec-skills@internal": true });
 
     const extracted = extractGuidedClaudeControls(updated);
-    expect(extracted).toEqual({
-      blockLocalMcps: true,
-      allowedMcpGatewayServers: ["litellm-mcp-gateway"],
-      disableBypassMode: true,
-      allowManagedHooksOnly: true,
-      deniedTools: ["Bash(rm -rf:*)", "Edit(migrations/**)"],
-      defaultSonnetModel: "claude-sonnet-4-6",
-      defaultOpusModel: "claude-opus-4-6",
-      enabledPlugins: ["sec-skills@internal"],
+    expect(extracted).toEqual(fullPatch);
+  });
+
+  it("preserves deny-all allowedMcpServers, serverCommand rules, and disabled plugins on unrelated guided edits", () => {
+    const initial = {
+      claude_code: {
+        allowManagedMcpServersOnly: true,
+        allowedMcpServers: [],
+        enabledPlugins: { "risky@public": false, "sec-skills@internal": true },
+      },
+    };
+    const patched = applyGuidedClaudeControls(initial, { defaultSonnetModel: "claude-sonnet-4-6" });
+    const claude = patched.claude_code as Record<string, unknown>;
+    expect(claude.allowedMcpServers).toEqual([]);
+    expect(claude.enabledPlugins).toEqual({ "risky@public": false, "sec-skills@internal": true });
+    expect(claude.env).toEqual({ ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-4-6" });
+
+    const withCommand = {
+      claude_code: {
+        allowedMcpServers: [{ serverCommand: ["npx", "-y", "internal-mcp"] }],
+      },
+    };
+    const updatedUrls = applyGuidedClaudeControls(withCommand, {
+      allowedMcpGatewayServers: ["https://litellm.example.com/mcp/*"],
     });
+    const claudeCmd = updatedUrls.claude_code as Record<string, unknown>;
+    expect(claudeCmd.allowedMcpServers).toEqual([
+      { serverCommand: ["npx", "-y", "internal-mcp"] },
+      { serverUrl: "https://litellm.example.com/mcp/*" },
+    ]);
   });
 
   it("clears guided keys cleanly when toggled off", () => {
-    const enabled = applyGuidedClaudeControls(
-      {},
-      {
-        blockLocalMcps: true,
-        allowedMcpGatewayServers: ["gw"],
-        disableBypassMode: true,
-        allowManagedHooksOnly: true,
-        deniedTools: ["Bash(rm:*)"],
-        defaultSonnetModel: "sonnet",
-        defaultOpusModel: "",
-        enabledPlugins: ["p1"],
-      },
-    );
+    const enabledPatch = {
+      blockLocalMcps: true,
+      allowedMcpGatewayServers: ["https://litellm.example.com/mcp/*"],
+      disableBypassMode: true,
+      allowManagedHooksOnly: true,
+      deniedTools: ["Bash(rm:*)"],
+      defaultSonnetModel: "sonnet",
+      defaultOpusModel: "",
+      enabledPlugins: ["p1"],
+    };
+    const enabled = applyGuidedClaudeControls({}, enabledPatch);
 
-    const cleared = applyGuidedClaudeControls(enabled, {
+    const clearedPatch = {
       blockLocalMcps: false,
       allowedMcpGatewayServers: [],
       disableBypassMode: false,
@@ -87,7 +106,8 @@ describe("agentPolicyHelpers", () => {
       defaultSonnetModel: "",
       defaultOpusModel: "",
       enabledPlugins: [],
-    });
+    };
+    const cleared = applyGuidedClaudeControls(enabled, clearedPatch);
 
     expect(cleared).toEqual({});
   });
@@ -118,8 +138,8 @@ describe("agentPolicyHelpers", () => {
     expect(removed).toEqual({ claude_code: { a: 1 } });
   });
 
-  it("parses newline or comma separated lists and formats provenance rows", () => {
-    expect(parseLineList(" a , b \n c \n ")).toEqual(["a", "b", "c"]);
+  it("parses newline separated lists and formats provenance rows", () => {
+    expect(parseLineList(" a \n b \n\n c \n ")).toEqual(["a", "b", "c"]);
     const rows = buildProvenanceRows(
       {
         claude_code: {
@@ -131,7 +151,7 @@ describe("agentPolicyHelpers", () => {
         "claude_code.permissions.disableBypassPermissionsMode": { set_by: "global", locked_by: "global" },
       },
     );
-    expect(rows).toEqual([
+    const expectedRows = [
       {
         path: "claude_code.permissions.deny",
         valuePreview: '["Bash(rm:*)"]',
@@ -144,6 +164,7 @@ describe("agentPolicyHelpers", () => {
         setBy: "global",
         lockedBy: "global",
       },
-    ]);
+    ];
+    expect(rows).toEqual(expectedRows);
   });
 });

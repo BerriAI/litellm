@@ -38,6 +38,10 @@ function cloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+function isGuidedServerUrlEntry(entry: unknown): entry is { serverUrl: string } {
+  return isRecord(entry) && typeof entry.serverUrl === "string";
+}
+
 export function getHarnessSection(
   config: Record<string, unknown>,
   harness: AgentPolicyHarness,
@@ -67,20 +71,10 @@ export function extractGuidedClaudeControls(config: Record<string, unknown>): Gu
 
   const allowedMcpRaw = Array.isArray(claude.allowedMcpServers) ? claude.allowedMcpServers : [];
   const allowedMcpGatewayServers = allowedMcpRaw
-    .map((entry) => {
-      if (typeof entry === "string") return entry;
-      if (isRecord(entry) && typeof entry.serverName === "string") return entry.serverName;
-      if (isRecord(entry) && typeof entry.serverUrl === "string") return entry.serverUrl;
-      return null;
-    })
-    .filter((item): item is string => Boolean(item));
+    .filter(isGuidedServerUrlEntry)
+    .map((entry) => entry.serverUrl);
 
-  const deniedMcpRaw = Array.isArray(claude.deniedMcpServers) ? claude.deniedMcpServers : [];
-  const hasWildcardMcpDeny = deniedMcpRaw.some(
-    (entry) =>
-      entry === "*" || (isRecord(entry) && (entry.serverName === "*" || entry.serverUrl === "*")),
-  );
-  const blockLocalMcps = claude.allowManagedMcpServersOnly === true || hasWildcardMcpDeny;
+  const blockLocalMcps = claude.allowManagedMcpServersOnly === true;
 
   const deniedTools = Array.isArray(permissions.deny)
     ? permissions.deny.filter((item): item is string => typeof item === "string")
@@ -104,111 +98,133 @@ export function extractGuidedClaudeControls(config: Record<string, unknown>): Gu
   };
 }
 
-export function applyGuidedClaudeControls(
-  config: Record<string, unknown>,
-  controls: GuidedClaudeControls,
-): Record<string, unknown> {
-  const claude = getHarnessSection(config, "claude_code");
-  const permissions: Record<string, unknown> = isRecord(claude.permissions) ? { ...claude.permissions } : {};
-  const env: Record<string, unknown> = isRecord(claude.env) ? { ...claude.env } : {};
-
-  if (controls.blockLocalMcps) {
-    claude.allowManagedMcpServersOnly = true;
-    claude.deniedMcpServers = [{ serverName: "*" }];
-  } else {
-    delete claude.allowManagedMcpServersOnly;
-    if (Array.isArray(claude.deniedMcpServers)) {
-      const remaining = claude.deniedMcpServers.filter(
-        (entry) =>
-          entry !== "*" && !(isRecord(entry) && (entry.serverName === "*" || entry.serverUrl === "*")),
-      );
-      if (remaining.length > 0) {
-        claude.deniedMcpServers = remaining;
-      } else {
-        delete claude.deniedMcpServers;
+function applyMcpPatch(claude: Record<string, unknown>, patch: Partial<GuidedClaudeControls>): void {
+  if (patch.blockLocalMcps !== undefined) {
+    if (patch.blockLocalMcps) {
+      claude.allowManagedMcpServersOnly = true;
+      if (claude.allowedMcpServers === undefined) {
+        claude.allowedMcpServers = [];
+      }
+    } else {
+      delete claude.allowManagedMcpServersOnly;
+      if (Array.isArray(claude.allowedMcpServers) && claude.allowedMcpServers.length === 0) {
+        delete claude.allowedMcpServers;
       }
     }
   }
 
-  const cleanedServers = controls.allowedMcpGatewayServers.map((s) => s.trim()).filter(Boolean);
-  if (cleanedServers.length > 0) {
-    claude.allowedMcpServers = cleanedServers.map((serverName) => ({ serverName }));
-  } else {
-    delete claude.allowedMcpServers;
+  if (patch.allowedMcpGatewayServers !== undefined) {
+    const existingRaw = Array.isArray(claude.allowedMcpServers) ? claude.allowedMcpServers : [];
+    const preservedNonGuided = existingRaw.filter((entry) => !isGuidedServerUrlEntry(entry));
+    const cleanedServers = patch.allowedMcpGatewayServers.map((s) => s.trim()).filter(Boolean);
+    const mergedRules = [...preservedNonGuided, ...cleanedServers.map((serverUrl) => ({ serverUrl }))];
+    if (mergedRules.length > 0) {
+      claude.allowedMcpServers = mergedRules;
+    } else if (claude.allowManagedMcpServersOnly === true) {
+      claude.allowedMcpServers = [];
+    } else {
+      delete claude.allowedMcpServers;
+    }
   }
+}
 
-  if (controls.disableBypassMode) {
-    permissions.disableBypassPermissionsMode = "disable";
-  } else {
-    delete permissions.disableBypassPermissionsMode;
+function applyPermissionsPatch(claude: Record<string, unknown>, patch: Partial<GuidedClaudeControls>): void {
+  if (patch.disableBypassMode === undefined && patch.deniedTools === undefined) {
+    return;
   }
-
-  const cleanedDeniedTools = controls.deniedTools.map((t) => t.trim()).filter(Boolean);
-  if (cleanedDeniedTools.length > 0) {
-    permissions.deny = cleanedDeniedTools;
-  } else {
-    delete permissions.deny;
+  const permissions: Record<string, unknown> = isRecord(claude.permissions) ? { ...claude.permissions } : {};
+  if (patch.disableBypassMode !== undefined) {
+    if (patch.disableBypassMode) {
+      permissions.disableBypassPermissionsMode = "disable";
+    } else {
+      delete permissions.disableBypassPermissionsMode;
+    }
   }
-
+  if (patch.deniedTools !== undefined) {
+    const cleanedDeniedTools = patch.deniedTools.map((t) => t.trim()).filter(Boolean);
+    if (cleanedDeniedTools.length > 0) {
+      permissions.deny = cleanedDeniedTools;
+    } else {
+      delete permissions.deny;
+    }
+  }
   if (Object.keys(permissions).length > 0) {
     claude.permissions = permissions;
   } else {
     delete claude.permissions;
   }
+}
 
-  if (controls.allowManagedHooksOnly) {
-    claude.allowManagedHooksOnly = true;
-  } else {
-    delete claude.allowManagedHooksOnly;
+function applyEnvPatch(claude: Record<string, unknown>, patch: Partial<GuidedClaudeControls>): void {
+  if (patch.defaultSonnetModel === undefined && patch.defaultOpusModel === undefined) {
+    return;
   }
-
-  const sonnet = controls.defaultSonnetModel.trim();
-  if (sonnet) {
-    env.ANTHROPIC_DEFAULT_SONNET_MODEL = sonnet;
-  } else {
-    delete env.ANTHROPIC_DEFAULT_SONNET_MODEL;
+  const env: Record<string, unknown> = isRecord(claude.env) ? { ...claude.env } : {};
+  if (patch.defaultSonnetModel !== undefined) {
+    const sonnet = patch.defaultSonnetModel.trim();
+    if (sonnet) env.ANTHROPIC_DEFAULT_SONNET_MODEL = sonnet;
+    else delete env.ANTHROPIC_DEFAULT_SONNET_MODEL;
   }
-
-  const opus = controls.defaultOpusModel.trim();
-  if (opus) {
-    env.ANTHROPIC_DEFAULT_OPUS_MODEL = opus;
-  } else {
-    delete env.ANTHROPIC_DEFAULT_OPUS_MODEL;
+  if (patch.defaultOpusModel !== undefined) {
+    const opus = patch.defaultOpusModel.trim();
+    if (opus) env.ANTHROPIC_DEFAULT_OPUS_MODEL = opus;
+    else delete env.ANTHROPIC_DEFAULT_OPUS_MODEL;
   }
-
   if (Object.keys(env).length > 0) {
     claude.env = env;
   } else {
     delete claude.env;
   }
+}
 
-  const cleanedPlugins = controls.enabledPlugins.map((p) => p.trim()).filter(Boolean);
-  if (cleanedPlugins.length > 0) {
-    const pluginMap: Record<string, boolean> = {};
-    for (const plugin of cleanedPlugins) {
-      pluginMap[plugin] = true;
+function applyPluginsPatch(claude: Record<string, unknown>, patch: Partial<GuidedClaudeControls>): void {
+  if (patch.enabledPlugins === undefined) {
+    return;
+  }
+  const existingPlugins: Record<string, unknown> = isRecord(claude.enabledPlugins) ? { ...claude.enabledPlugins } : {};
+  const nextPlugins: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(existingPlugins)) {
+    if (value !== true) {
+      nextPlugins[name] = value;
     }
-    claude.enabledPlugins = pluginMap;
+  }
+  for (const plugin of patch.enabledPlugins.map((p) => p.trim()).filter(Boolean)) {
+    nextPlugins[plugin] = true;
+  }
+  if (Object.keys(nextPlugins).length > 0) {
+    claude.enabledPlugins = nextPlugins;
   } else {
     delete claude.enabledPlugins;
   }
+}
 
+export function applyGuidedClaudeControls(
+  config: Record<string, unknown>,
+  patch: Partial<GuidedClaudeControls>,
+): Record<string, unknown> {
+  const claude = getHarnessSection(config, "claude_code");
+  applyMcpPatch(claude, patch);
+  applyPermissionsPatch(claude, patch);
+  if (patch.allowManagedHooksOnly !== undefined) {
+    if (patch.allowManagedHooksOnly) claude.allowManagedHooksOnly = true;
+    else delete claude.allowManagedHooksOnly;
+  }
+  applyEnvPatch(claude, patch);
+  applyPluginsPatch(claude, patch);
   return setHarnessSection(config, "claude_code", claude);
 }
 
-export function toggleLockedPath(lockedKeys: readonly string[], path: string, locked: boolean): string[] {
-  const next = new Set(lockedKeys);
-  if (locked) {
-    next.add(path);
-  } else {
-    next.delete(path);
+export function toggleLockedPath(lockedKeys: readonly string[], path: string, lock: boolean): string[] {
+  const cleaned = lockedKeys.map((k) => k.trim()).filter(Boolean);
+  if (lock) {
+    return cleaned.includes(path) ? cleaned : [...cleaned, path].sort();
   }
-  return Array.from(next).sort();
+  return cleaned.filter((k) => k !== path);
 }
 
-export function parseLineList(text: string): string[] {
-  return text
-    .split(/\r?\n|,/)
+export function parseLineList(raw: string): string[] {
+  return raw
+    .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
 }
@@ -221,7 +237,7 @@ export function parseHarnessJsonInput(raw: string): { value?: Record<string, unk
   try {
     const parsed: unknown = JSON.parse(trimmed);
     if (!isRecord(parsed)) {
-      return { error: "Policy configuration must be a JSON object." };
+      return { error: "Harness config must be a JSON object." };
     }
     return { value: parsed };
   } catch (err) {
@@ -229,16 +245,22 @@ export function parseHarnessJsonInput(raw: string): { value?: Record<string, unk
   }
 }
 
-function getValueAtDotPath(obj: Record<string, unknown>, dotPath: string): unknown {
+function getAtPath(obj: unknown, dotPath: string): unknown {
   const parts = dotPath.split(".");
-  let cursor: unknown = obj;
+  let current: unknown = obj;
   for (const part of parts) {
-    if (!isRecord(cursor) || !(part in cursor)) {
+    if (!isRecord(current) || !(part in current)) {
       return undefined;
     }
-    cursor = cursor[part];
+    current = current[part];
   }
-  return cursor;
+  return current;
+}
+
+function formatValuePreview(value: unknown): string {
+  if (value === undefined) return "—";
+  if (typeof value === "string") return value;
+  return JSON.stringify(value);
 }
 
 export function buildProvenanceRows(
@@ -247,18 +269,10 @@ export function buildProvenanceRows(
 ): ProvenanceRow[] {
   return Object.entries(provenance)
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([path, entry]) => {
-      const value = getValueAtDotPath(effectiveConfig, path);
-      let valuePreview = "—";
-      if (value !== undefined) {
-        const serialized = typeof value === "string" ? value : JSON.stringify(value);
-        valuePreview = serialized.length > 80 ? `${serialized.slice(0, 77)}...` : serialized;
-      }
-      return {
-        path,
-        valuePreview,
-        setBy: entry.set_by,
-        lockedBy: entry.locked_by ?? null,
-      };
-    });
+    .map(([path, entry]) => ({
+      path,
+      valuePreview: formatValuePreview(getAtPath(effectiveConfig, path)),
+      setBy: entry.set_by,
+      lockedBy: entry.locked_by ?? null,
+    }));
 }
