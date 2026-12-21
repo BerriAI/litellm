@@ -148513,12 +148513,12 @@
     },
     "fal_ai/bytedance/seedance-2.6/text-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"fal bills $0.0226 per 1k tokens (720p), $0.0248 per 1k tokens (1080p), and $0.0100 per 1k tokens (4k) with tokens = h*w*seconds*24/1024; per second rates derived from that formula at 1280x720, 1920x1080, and 3840x2160; output_cost_per_second is the default resolution 720p rate"},
+        "metadata": {"comment":"fal bills $0.0234 per 1k tokens (720p), $0.0256 per 1k tokens (1080p), and $0.0104 per 1k tokens (4k) with tokens = h*w*seconds*24/1024; per second rates derived from that formula at 1280x720, 1920x1080, and 3840x2160; output_cost_per_second is the default resolution 720p rate"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.48816,
-        "output_cost_per_second_1080p": 1.20528,
-        "output_cost_per_second_4k": 1.944,
-        "output_cost_per_second_720p": 0.48816,
+        "output_cost_per_second": 0.50544,
+        "output_cost_per_second_1080p": 1.24416,
+        "output_cost_per_second_4k": 2.02176,
+        "output_cost_per_second_720p": 0.50544,
         "source": "https://fal.ai/models/bytedance/seedance-2.6/text-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -148532,12 +148532,12 @@
     },
     "fal_ai/bytedance/seedance-2.6/image-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"fal bills $0.0226 per 1k tokens (720p), $0.0248 per 1k tokens (1080p), and $0.0100 per 1k tokens (4k) with tokens = h*w*seconds*24/1024; per second rates derived from that formula at 1280x720, 1920x1080, and 3840x2160; output_cost_per_second is the default resolution 720p rate"},
+        "metadata": {"comment":"fal bills $0.0234 per 1k tokens (720p), $0.0256 per 1k tokens (1080p), and $0.0104 per 1k tokens (4k) with tokens = h*w*seconds*24/1024; per second rates derived from that formula at 1280x720, 1920x1080, and 3840x2160; output_cost_per_second is the default resolution 720p rate"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.48816,
-        "output_cost_per_second_1080p": 1.20528,
-        "output_cost_per_second_4k": 1.944,
-        "output_cost_per_second_720p": 0.48816,
+        "output_cost_per_second": 0.50544,
+        "output_cost_per_second_1080p": 1.24416,
+        "output_cost_per_second_4k": 2.02176,
+        "output_cost_per_second_720p": 0.50544,
         "source": "https://fal.ai/models/bytedance/seedance-2.6/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
