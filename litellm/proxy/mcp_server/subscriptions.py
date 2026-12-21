@@ -7,6 +7,7 @@ from itertools import chain
 from typing import Final, NoReturn
 
 import anyio
+import httpx2
 from anyio.abc import TaskGroup, TaskStatus
 from fastapi import HTTPException
 from mcp import ClientSession, MCPError
@@ -192,6 +193,12 @@ class _RelayStart:
     def skip(self) -> None:
         if not self.announced.is_set():
             self.announce(SubscriptionFilter())
+
+
+def _upstream_is_lost(error: Exception, *, session_opened: bool) -> bool:
+    if isinstance(error, (TimeoutError, httpx2.TimeoutException)):
+        return False
+    return not session_opened or isinstance(error, (ConnectionError, httpx2.TransportError))
 
 
 async def _run_relay(
@@ -695,8 +702,7 @@ class GatewaySubscriptions:
                     lambda error: (
                         ctx.protocol_version != "2026-07-28"
                         and not params.notifications.resource_subscriptions
-                        and not isinstance(error, TimeoutError)
-                        and not (reached.is_set() and isinstance(error, MCPError))
+                        and _upstream_is_lost(error, session_opened=reached.is_set())
                     ),
                     start,
                 )

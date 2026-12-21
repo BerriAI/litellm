@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, Mock, PropertyMock
 
+import httpx2
 import pytest
 from fastapi import HTTPException
 from mcp import MCPError
@@ -611,15 +612,21 @@ async def _lose_connection_while_setting_up(connected: Callable[[Mock], Awaitabl
     await connected(session)
 
 
-async def _lose_connection_after_setting_up(connected: Callable[[Mock], Awaitable[None]], **_: object) -> None:
-    session: Final = Mock()
-    session.server_capabilities = None
-    await connected(session)
-    raise ConnectionError("All connection attempts failed")
+def _fail_after_setting_up(error: Exception) -> Callable[..., Awaitable[None]]:
+    async def run_with_session(connected: Callable[[Mock], Awaitable[None]], **_: object) -> None:
+        session: Final = Mock()
+        session.server_capabilities = None
+        await connected(session)
+        raise error
+
+    return run_with_session
 
 
-async def _never_answer(*_: object, **__: object) -> None:
-    raise TimeoutError
+def _fail_before_connecting(error: Exception) -> Callable[..., Awaitable[None]]:
+    async def run_with_session(*_: object, **__: object) -> None:
+        raise error
+
+    return run_with_session
 
 
 @pytest.mark.asyncio
@@ -627,10 +634,19 @@ async def _never_answer(*_: object, **__: object) -> None:
     ("revision", "failing_upstream", "healthy_relay_survives"),
     [
         ("2025-11-25", _refuse_connection, True),
+        ("2025-11-25", _fail_before_connecting(MCPError(code=-32022, message="Upstream rejected initialize")), True),
         ("2025-11-25", _lose_connection_while_setting_up, True),
-        ("2025-11-25", _lose_connection_after_setting_up, True),
+        ("2025-11-25", _fail_after_setting_up(ConnectionError("All connection attempts failed")), True),
+        ("2025-11-25", _fail_after_setting_up(httpx2.ConnectError("All connection attempts failed")), True),
+        ("2025-11-25", _fail_after_setting_up(httpx2.RemoteProtocolError("Server disconnected")), True),
+        (
+            "2025-11-25",
+            _fail_after_setting_up(HTTPException(status_code=403, detail="Subscription caller changed")),
+            False,
+        ),
         ("2025-11-25", _reject_after_connecting, False),
-        ("2025-11-25", _never_answer, False),
+        ("2025-11-25", _fail_before_connecting(TimeoutError()), False),
+        ("2025-11-25", _fail_before_connecting(httpx2.ReadTimeout("timed out")), False),
         ("2026-07-28", _refuse_connection, False),
     ],
 )
@@ -671,7 +687,6 @@ async def test_only_a_lost_upstream_of_a_legacy_client_leaves_sibling_relays_run
         else:
             with pytest.raises(BaseException, match="unhandled errors in a TaskGroup"):
                 await asyncio.wait_for(listener, 1)
-            assert not opened.is_set()
     finally:
         listener.cancel()
         await asyncio.gather(listener, return_exceptions=True)
