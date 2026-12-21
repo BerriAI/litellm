@@ -116,6 +116,13 @@ func resourceLiteLLMModel() *schema.Resource {
 				Optional:    true,
 				Description: "Human-readable name returned as display_name by /v1/models, shown in client model pickers instead of model_name",
 			},
+			"access_groups": {
+				Type:        schema.TypeSet,
+				Optional:    true,
+				Computed:    true,
+				Elem:        &schema.Schema{Type: schema.TypeString},
+				Description: "Model access groups this model belongs to (model_info.access_groups). A key or team whose models list contains a group name can use every model tagged with it. When omitted, groups already on the model are left untouched and not tracked; set to [] to remove all groups. Do not manage membership of the same group for the same models both here and with litellm_access_group.",
+			},
 			"mode": {
 				Type:     schema.TypeString,
 				Optional: true,

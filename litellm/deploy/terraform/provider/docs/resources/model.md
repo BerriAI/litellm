@@ -130,6 +130,8 @@ The following arguments are supported:
 
 * `display_name` - (Optional) string. Human-readable name stored in `model_info.display_name` and returned as `display_name` by `/v1/models`, so clients such as Claude Code and Claude Desktop show it in their model picker instead of `model_name`. When unset, clients fall back to `model_name`.
 
+* `access_groups` - (Optional, Computed) set of strings. Model access groups stored in `model_info.access_groups`; a key or team whose `models` list contains a group name can use every model tagged with it. When omitted, groups already on the model are left untouched and are not tracked in state (no diff), so removing the attribute from configuration does not remove the groups from the model; set it to `[]` to remove them all. Do not manage membership of the same group for the same models both here and with `litellm_access_group`.
+
 * `mode` - (Optional) string. The intended use of the model. Valid values are:
   * `completion`
   * `embedding`
