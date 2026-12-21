@@ -477,8 +477,8 @@ pub struct AttemptError {
     /// `retry_skip_deployment_id`, then `failed_deployment_id`): an exception raised again keeps
     /// the id its first failure stamped, whichever deployment raised it now.
     pub failed_deployment_id: Option<String>,
-    /// The provider's error text, which the cooldown record Python writes keeps
-    /// (`exception_received`, masked past 50 characters) and `invalid_as_sent` reads.
+    /// The provider's error text, kept only for the cooldown record Python writes
+    /// (`exception_received`, masked past 50 characters).
     pub detail: Option<Arc<str>>,
     /// The exception's class names, most specific first (its `__mro__`), for the rules Python
     /// decides by `isinstance`. Empty when the host reports none; the kind then stands in.
@@ -581,13 +581,22 @@ impl AttemptError {
     }
 
     /// The request itself is invalid as sent: a follow-up to a response no provider holds, a
-    /// Responses message without a role, which OpenAI's API refuses too, or a thinking block the
-    /// provider bound to a different conversation. A lenient deployment would answer what the
-    /// error refused, so neither a retry nor a fallback runs.
+    /// Responses message without a role, which OpenAI's API refuses too, or signed thinking from
+    /// another conversation. A lenient deployment would answer what the error refused, so neither
+    /// a retry nor a fallback runs.
     pub fn invalid_as_sent(&self) -> bool {
         self.is_a("UnknownPreviousResponseError")
             || self.is_a("MissingResponsesMessageRoleError")
-            || self
+            || self.is_thinking_binding_mismatch()
+    }
+
+    /// Anthropic's 400 for a signed thinking block replayed under a different conversation
+    /// (`is_anthropic_thinking_binding_mismatch_error`): the caller gets it back to repair the
+    /// history, so a fallback must not answer the stale thinking on another group's spend.
+    fn is_thinking_binding_mismatch(&self) -> bool {
+        self.status == Some(400)
+            && self.kind == FailureKind::BadRequest
+            && self
                 .detail
                 .as_deref()
                 .is_some_and(is_anthropic_thinking_binding_mismatch_error)
@@ -628,6 +637,37 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    const BINDING_MISMATCH: &str = "litellm.BadRequestError: AnthropicException - messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.";
+
+    #[rstest]
+    #[case::a_binding_mismatch(FailureKind::BadRequest, 400, Some(BINDING_MISMATCH), true)]
+    #[case::another_bad_request(
+        FailureKind::BadRequest,
+        400,
+        Some("messages.1.content.0: Invalid `signature` in `thinking` block"),
+        false
+    )]
+    #[case::a_bad_request_without_text(FailureKind::BadRequest, 400, None, false)]
+    #[case::a_server_error_quoting_it(
+        FailureKind::InternalServer,
+        500,
+        Some(BINDING_MISMATCH),
+        false
+    )]
+    fn thinking_bound_to_another_conversation_is_invalid_as_sent(
+        #[case] kind: FailureKind,
+        #[case] status: u16,
+        #[case] detail: Option<&str>,
+        #[case] invalid: bool,
+    ) {
+        let mut failed = AttemptError::new(kind, Some(status));
+        failed.detail = detail.map(Into::into);
+        assert_eq!(
+            (failed.invalid_as_sent(), failed.ends_retries()),
+            (invalid, invalid)
+        );
+    }
 
     #[rstest]
     #[case::a_server_error(500, FailureKind::InternalServer)]

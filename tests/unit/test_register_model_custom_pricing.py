@@ -1655,51 +1655,54 @@ def test_long_prompt_bills_cached_tokens_at_the_deployment_rate(
             router_model_id=deployment_id,
         )
         assert cost == pytest.approx(1000 * _CUSTOM_INPUT_RATE + 275000 * expected_rate)
-        for field in ("cache_read_input_token_cost_batches", "cache_read_input_token_cost_above_272k_tokens_batches"):
-            assert litellm.model_cost[deployment_id].get(field) == (catalog[field] if cache_rate is None else None)
     finally:
         _restore_model_cost_entries(original_entries)
         del router
 
 
+_REAL_TIME_CACHE_RATE_ONLY: Final = {"cache_read_input_token_cost": 1e-5}
+_FREE_REAL_TIME_CACHE_RATE_ONLY: Final = {"cache_read_input_token_cost": 0}
+_BATCH_CACHE_RATE: Final = {"cache_read_input_token_cost": 1e-5, "cache_read_input_token_cost_batches": 3e-6}
+_THRESHOLD_BATCH_CACHE_RATE: Final = {
+    **_BATCH_CACHE_RATE,
+    "cache_read_input_token_cost_above_272k_tokens_batches": 4e-6,
+}
+
+
 @pytest.mark.parametrize(
-    ("cache_prices", "expected_rate"),
+    ("cache_prices", "prompt_tokens", "expected_rate"),
     [
-        pytest.param({"cache_read_input_token_cost": 0}, 0, id="free"),
-        pytest.param({"cache_read_input_token_cost": 1e-5}, 1e-5, id="paid"),
-        pytest.param(
-            {"cache_read_input_token_cost": 1e-5, "cache_read_input_token_cost_batches": 3e-6}, 3e-6, id="batch-rate"
-        ),
-        pytest.param(
-            {
-                "cache_read_input_token_cost": 1e-5,
-                "cache_read_input_token_cost_batches": 3e-6,
-                "cache_read_input_token_cost_above_272k_tokens_batches": 4e-6,
-            },
-            4e-6,
-            id="threshold-batch-rate",
-        ),
-        pytest.param({}, None, id="unset"),
+        pytest.param(_FREE_REAL_TIME_CACHE_RATE_ONLY, 20000, None, id="free-real-time-rate-short"),
+        pytest.param(_REAL_TIME_CACHE_RATE_ONLY, 20000, None, id="real-time-rate-short"),
+        pytest.param(_REAL_TIME_CACHE_RATE_ONLY, 276000, None, id="real-time-rate-long"),
+        pytest.param(_BATCH_CACHE_RATE, 20000, 3e-6, id="batch-rate-short"),
+        pytest.param(_BATCH_CACHE_RATE, 276000, 3e-6, id="batch-rate-long"),
+        pytest.param(_THRESHOLD_BATCH_CACHE_RATE, 20000, 3e-6, id="threshold-batch-rate-short"),
+        pytest.param(_THRESHOLD_BATCH_CACHE_RATE, 276000, 4e-6, id="threshold-batch-rate-long"),
+        pytest.param({}, 20000, None, id="unset-short"),
+        pytest.param({}, 276000, None, id="unset-long"),
     ],
 )
-def test_long_batch_prompt_bills_cached_tokens_at_the_deployment_rate(
-    cache_prices: dict[str, float], expected_rate: float | None
+def test_batch_bills_cached_tokens_at_a_batch_cache_rate(
+    cache_prices: dict[str, float], prompt_tokens: int, expected_rate: float | None
 ) -> None:
+    """A real-time cache read price is no batch price, so a batch keeps the cost map's batch cache rate until the
+    deployment sets a batch cache rate of its own."""
     from litellm import Router
     from litellm.cost.batch.calculator import batch_cost_calculator
     from litellm.types.utils import Usage
 
-    deployment_id: Final = "long-batch-prompt-cache-price"
+    deployment_id: Final = "batch-prompt-cache-price"
     backend_model: Final = "openai/gpt-5.4"
     original_entries: Final = _snapshot_model_cost_entries(["gpt-5.4", backend_model, deployment_id])
     catalog: Final = litellm.model_cost["gpt-5.4"]
-    cached_rate: Final = (
-        catalog["cache_read_input_token_cost_above_272k_tokens_batches"] if expected_rate is None else expected_rate
-    )
+    variant: Final = "_above_272k_tokens_batches" if prompt_tokens > 272000 else "_batches"
+    cached_rate: Final = catalog[f"cache_read_input_token_cost{variant}"] if expected_rate is None else expected_rate
+    cached_tokens: Final = prompt_tokens - 1000
     router: Final = Router(
         model_list=[
             {
-                "model_name": "long-batch-prompt",
+                "model_name": "batch-prompt",
                 "litellm_params": {"model": backend_model, "api_key": "unused", **cache_prices},
                 "model_info": {"id": deployment_id},
             }
@@ -1707,16 +1710,16 @@ def test_long_batch_prompt_bills_cached_tokens_at_the_deployment_rate(
     )
     try:
         usage: Final = Usage(
-            prompt_tokens=276000,
+            prompt_tokens=prompt_tokens,
             completion_tokens=0,
-            total_tokens=276000,
-            prompt_tokens_details={"cached_tokens": 275000},
+            total_tokens=prompt_tokens,
+            prompt_tokens_details={"cached_tokens": cached_tokens},
         )
         prompt_cost, completion_cost = batch_cost_calculator(
             usage, model=backend_model, custom_llm_provider="openai", model_info=litellm.model_cost[deployment_id]
         )
         assert prompt_cost == pytest.approx(
-            1000 * catalog["input_cost_per_token_above_272k_tokens_batches"] + 275000 * cached_rate
+            1000 * catalog[f"input_cost_per_token{variant}"] + cached_tokens * cached_rate
         )
         assert completion_cost == 0
     finally:
