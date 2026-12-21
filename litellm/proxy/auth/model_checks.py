@@ -409,7 +409,10 @@ class AvailableModels:
     team_alias_targets: Mapping[str, str] = field(default_factory=lambda: MappingProxyType[str, str]({}))
 
     def described_by_targets(self, entries: Iterable[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
-        return tuple((name, self.team_alias_targets.get(name, lookup_id)) for name, lookup_id in entries)
+        return tuple(
+            (name, self.team_alias_targets.get(name, lookup_id) if lookup_id == name else lookup_id)
+            for name, lookup_id in entries
+        )
 
 
 @dataclass(frozen=True, slots=True)

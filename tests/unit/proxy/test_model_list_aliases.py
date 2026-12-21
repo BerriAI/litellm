@@ -507,6 +507,25 @@ async def test_a_key_lists_a_team_alias_to_a_model_its_team_does_not_list(router
     assert await proxy_server.model_info(model_id="fast", user_api_key_dict=caller) == {**target, "id": "fast"}
 
 
+@pytest.mark.asyncio
+async def test_a_team_alias_listed_in_place_of_its_target_reads_like_the_model_the_key_alias_sends_it_to(
+    router: Router,
+) -> None:
+    caller: Final = _team_member(
+        models=["gpt-4.1-mini", "gpt-4.1"],
+        team_models=["gpt-4.1-mini"],
+        team_model_aliases={"fast": "gpt-4.1"},
+        aliases={"gpt-4.1": "gpt-4.1-mini"},
+    )
+    served_caller: Final = _team_member(models=["gpt-4.1-mini"])
+
+    assert "fast" in await _v1_models(caller)
+    groups: Final = await _model_group_rows(caller)
+    assert groups["fast"] == {**(await _model_group_rows(served_caller))["gpt-4.1-mini"], "model_group": "fast"}
+    served: Final = await proxy_server.model_info(model_id="gpt-4.1-mini", user_api_key_dict=served_caller)
+    assert await proxy_server.model_info(model_id="fast", user_api_key_dict=caller) == {**served, "id": "fast"}
+
+
 def _key_holding_a_team_alias_target(target: str) -> UserAPIKeyAuth:
     return _team_member(
         models=["gpt-4.1-mini", target], team_models=["gpt-4.1-mini"], team_model_aliases={"fast": target}
