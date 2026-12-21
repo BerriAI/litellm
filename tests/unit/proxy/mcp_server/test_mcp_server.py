@@ -3327,6 +3327,24 @@ async def test_gateway_initialize_serves_upstream_instructions_to_callers_connec
     assert upstream.authorizations("initialize") == (accepted,)
 
 
+@pytest.mark.asyncio
+async def test_gateway_initialize_serves_upstream_instructions_to_a_caller_waiting_on_one_that_disconnects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    accepted: Final = _bearer("caller-credential")
+    upstream: Final = ProfileUpstream(only_accepts=accepted)
+    _install_a_server_forwarding_the_callers_authorization(monkeypatch, upstream)
+
+    disconnecting: Final = asyncio.create_task(_gateway_initialize_instructions_forwarding(accepted))
+    waiting: Final = asyncio.create_task(_gateway_initialize_instructions_forwarding(accepted))
+    while not upstream.requests:
+        await asyncio.sleep(0)
+    disconnecting.cancel()
+
+    assert await waiting == "instructions for caller_credential"
+    assert upstream.authorizations("initialize") == (accepted,)
+
+
 def _oauth_scope() -> dict[str, object]:
     return {
         "type": "http",
