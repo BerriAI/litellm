@@ -1223,6 +1223,17 @@ def _statements_on_deliveries(delivery_database: psycopg.Connection[tuple[object
     ).fetchall()
 
 
+async def _statements_on_deliveries_become(
+    delivery_database: psycopg.Connection[tuple[object, ...]], *, running: bool
+) -> bool:
+    deadline: Final = time.monotonic() + 15
+    while bool(_statements_on_deliveries(delivery_database)) is not running:
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.05)
+    return True
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("upkeep", ["backlog", "storage", "cleanup_applied"])
 async def test_an_upkeep_statement_the_client_gave_up_on_is_ended_by_the_database(
@@ -1231,12 +1242,13 @@ async def test_an_upkeep_statement_the_client_gave_up_on_is_ended_by_the_databas
     _insert(delivery_database, (_row("a"),))
     repository: Final = AccountingDeliveryRepository(delivery_client, transaction_timeout=timedelta(seconds=3))
     with _delivery_table_held(delivery_database):
+        call: Final = asyncio.create_task(getattr(repository, upkeep)())
+        assert await _statements_on_deliveries_become(delivery_database, running=True), "the statement started"
         with pytest.raises(Exception):  # noqa: B017, PT011  # the client and the database can each report the cutoff first
-            await asyncio.wait_for(getattr(repository, upkeep)(), timeout=30)
-        await asyncio.sleep(2)
-        left_running: Final = _statements_on_deliveries(delivery_database)
+            await asyncio.wait_for(call, timeout=30)
+        ended: Final = await _statements_on_deliveries_become(delivery_database, running=False)
 
-    assert left_running == [], "the statement that outlived its transaction is gone from the server"
+    assert ended, "the statement that outlived its transaction is gone from the server"
 
 
 @pytest.mark.asyncio
@@ -1252,8 +1264,7 @@ async def test_a_backlog_count_and_a_cleanup_are_skipped_while_another_worker_co
     other_worker: Final = AccountingDeliveryRepository(delivery_client)
     with _delivery_table_held(delivery_database):
         slow_count: Final = asyncio.create_task(counting.backlog())
-        while not _statements_on_deliveries(delivery_database):
-            await asyncio.sleep(0.05)
+        assert await _statements_on_deliveries_become(delivery_database, running=True)
         skipped: Final = await asyncio.wait_for(
             asyncio.gather(other_worker.backlog(), other_worker.cleanup_applied()), timeout=10
         )
