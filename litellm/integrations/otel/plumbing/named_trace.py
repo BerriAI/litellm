@@ -367,10 +367,10 @@ def _json_object(body: bytes) -> Mapping[str, object]:
 
 def _loads(body: bytes) -> object:
     try:
-        import orjson
+        import meteorjson
     except ImportError:
         return _DECODED_BODY.validate_python(json.loads(body))
-    return _DECODED_BODY.validate_python(orjson.loads(body))
+    return _DECODED_BODY.validate_python(meteorjson.loads(body))
 
 
 def _route_of(scope: Scope) -> str:

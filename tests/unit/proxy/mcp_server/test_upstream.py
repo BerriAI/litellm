@@ -1835,6 +1835,67 @@ async def test_local_forwarded_token_401_is_relayed_with_discovery_and_invalid_t
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_idp")
+@pytest.mark.parametrize(
+    ("request_path", "expected_metadata", "managed_uses_aggregate"),
+    [
+        ("/mcp", "https://proxy.example/.well-known/oauth-protected-resource/mcp/billing", True),
+        ("/mcp/", "https://proxy.example/.well-known/oauth-protected-resource/mcp/billing", True),
+        ("/toolset/ts1/mcp", "https://proxy.example/.well-known/oauth-protected-resource/mcp/billing", True),
+        ("/mcp/billing,peer", "https://proxy.example/.well-known/oauth-protected-resource/mcp/billing", True),
+        ("/billing,peer/mcp", "https://proxy.example/.well-known/oauth-protected-resource/mcp/billing", True),
+        ("/mcp/billing", "https://proxy.example/.well-known/oauth-protected-resource/mcp/billing", False),
+        ("/billing/mcp", "https://proxy.example/.well-known/oauth-protected-resource/billing/mcp", False),
+    ],
+)
+async def test_local_forwarded_token_403_keeps_raw_scope_and_server_metadata_on_shared_routes(
+    request_path: str,
+    expected_metadata: str,
+    managed_uses_aggregate: bool,
+) -> None:
+    from litellm.proxy.mcp_server.oauth_utils import encode_upstream_scope
+    from litellm.proxy.mcp_server.scope_challenge import OAuthScopeResponse
+    from litellm.proxy.mcp_server.upstream import check_forwarded_token
+
+    server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **_CHECKED})
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await check_forwarded_token(server, _bearer(_token({"scp": "Other.Read"})))
+
+    sent: Final[list[Mapping[str, object]]] = []
+
+    async def _capture(message: Mapping[str, object]) -> None:
+        sent.append(message)
+
+    gate: Final = OAuthScopeResponse(_capture, "https://proxy.example", request_path)
+    gate.deny(refused.value)
+    await gate({"type": "http.response.start", "status": 200, "headers": []})
+    assert sent[0]["status"] == 403
+    headers: Final = dict(
+        (k.decode().lower(), v.decode())
+        for k, v in TypeAdapter(list[tuple[bytes, bytes]]).validate_python(sent[0]["headers"])
+    )
+    assert headers["www-authenticate"] == (
+        f'Bearer resource_metadata="{expected_metadata}", error="insufficient_scope", scope="Billing.Read"'
+    )
+
+    managed: Final = MCPUpstreamAuthError(
+        403, None, "billing", required_scope="Billing.Read", server_id="billing"
+    ).to_http_exception("https://proxy.example", request_path)
+    expected_managed_metadata: Final = (
+        "https://proxy.example/.well-known/oauth-protected-resource" if managed_uses_aggregate else expected_metadata
+    )
+    expected_managed_scope: Final = (
+        encode_upstream_scope("billing", "Billing.Read") if managed_uses_aggregate else "Billing.Read"
+    )
+    assert managed.headers == {
+        "www-authenticate": (
+            f'Bearer resource_metadata="{expected_managed_metadata}", '
+            f'error="insufficient_scope", scope="{expected_managed_scope}"'
+        )
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
 async def test_scope_challenge_omits_accepted_alternative_when_missing_required_satisfies_it() -> None:
     from litellm.proxy.mcp_server.upstream import check_forwarded_token
 

@@ -1,10 +1,61 @@
 import { describe, expect, it } from "vitest";
 
-import { artifactViewerHref, selectableVisibilities } from "./utils";
+import { allowsNewInvites, artifactViewerHref, selectableVisibilities } from "./utils";
 
 const EVERYTHING = { publicLinks: true, everyone: true, team: true };
 
+describe("allowsNewInvites", () => {
+  it.each([
+    ["none", false],
+    ["users", true],
+    ["public", true],
+    [null, true],
+    [undefined, true],
+  ] as const)("under a limit of %s", (maxAudience, allowed) => {
+    expect(allowsNewInvites(maxAudience)).toBe(allowed);
+  });
+});
+
 describe("selectableVisibilities", () => {
+  it("offers the organization only for an artifact that belongs to one", () => {
+    expect(selectableVisibilities({ ...EVERYTHING, org: true }, "private")).toEqual([
+      "private",
+      "team",
+      "org",
+      "everyone",
+      "public",
+    ]);
+    expect(selectableVisibilities(EVERYTHING, "private")).not.toContain("org");
+  });
+
+  it.each([
+    ["none", ["private"]],
+    ["users", ["private"]],
+    ["team", ["private", "team"]],
+    ["org", ["private", "team", "org"]],
+    ["everyone", ["private", "team", "org", "everyone"]],
+    ["public", ["private", "team", "org", "everyone", "public"]],
+  ] as const)("offers nothing wider than an admin's limit of %s", (maxAudience, offered) => {
+    expect(selectableVisibilities({ ...EVERYTHING, org: true, maxAudience }, "private")).toEqual(offered);
+  });
+
+  it("treats no limit as every audience the gateway allows", () => {
+    expect(selectableVisibilities({ ...EVERYTHING, org: true, maxAudience: null }, "private")).toEqual([
+      "private",
+      "team",
+      "org",
+      "everyone",
+      "public",
+    ]);
+  });
+
+  it("keeps the current audience selectable when a later limit no longer allows it", () => {
+    expect(selectableVisibilities({ ...EVERYTHING, maxAudience: "users" }, "everyone")).toEqual([
+      "private",
+      "everyone",
+    ]);
+  });
+
   it("offers public only when the gateway allows public links", () => {
     expect(selectableVisibilities({ ...EVERYTHING, publicLinks: false }, "private")).toEqual([
       "private",

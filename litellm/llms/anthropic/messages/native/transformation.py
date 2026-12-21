@@ -21,7 +21,7 @@ from litellm.anthropic_beta_headers_manager import (
 )
 from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX
 from litellm.exceptions import AuthenticationError, UnsupportedParamsError
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, keyword_arguments
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, keyword_arguments
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE, warn_non_string_reasoning_effort
 from litellm.litellm_core_utils.url_utils import ensure_api_route
@@ -135,6 +135,14 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
     def _resolved_provider(self) -> str:
         return self.custom_llm_provider or "anthropic"
 
+    @property
+    def _beta_headers_provider(self) -> str:
+        return self._resolved_provider
+
+    @property
+    def _deployment_thinking_capabilities(self) -> frozenset[str]:
+        return frozenset()
+
     def _drop_thinking(
         self,
         optional_params: MutableMapping[str, object],  # mutable-ok: edits optional params in place
@@ -200,11 +208,11 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         ]
 
     def should_filter_anthropic_beta_headers(self) -> bool:
-        return self._resolved_provider != "anthropic"
+        return self._beta_headers_provider != "anthropic"
 
     def supports_message_threads(self) -> bool:
         return is_beta_header_supported_by_bundled_config(
-            ANTHROPIC_BETA_HEADER_VALUES.MESSAGE_THREADS_2026_08_12.value, self._resolved_provider
+            ANTHROPIC_BETA_HEADER_VALUES.MESSAGE_THREADS_2026_08_12.value, self._beta_headers_provider
         )
 
     def supports_safeguards(self) -> bool:
@@ -215,7 +223,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         """
         return not self.should_filter_anthropic_beta_headers() or (
             ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value
-            not in get_unsupported_headers(self._resolved_provider)
+            not in get_unsupported_headers(self._beta_headers_provider)
         )
 
     def drops_safeguards(self, safeguards: object, drop_params: bool) -> bool:
@@ -391,7 +399,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         system_content: Final = [
             block
             for source in (
-                anthropic_messages_request.get("system"),
+                anthropic_messages_request.get("system") or None,
                 *(m.get("content") for m in hoisted),
             )
             for block in as_system_content_blocks(source)
@@ -675,7 +683,9 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         from litellm.exceptions import BadRequestError as _BadRequestError
         from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 
-        if AnthropicConfig.is_adaptive_thinking_model(model, custom_llm_provider):
+        if "supports_adaptive_thinking" in self._deployment_thinking_capabilities or (
+            AnthropicConfig.is_adaptive_thinking_model(model, custom_llm_provider)
+        ):
             return
 
         output_config: Final = optional_params.get("output_config")
@@ -762,6 +772,19 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         if thinking_enabled or effort_enabled:
             optional_params.pop("temperature", None)
 
+    def _drop_incompatible_temperature_unless_deployment_is_adaptive(
+        self,
+        model: str,
+        optional_params: dict[str, object],  # mutable-ok: edits optional params in place
+    ) -> None:
+        thinking: Final = as_str_mapping(optional_params.get("thinking"))
+        legacy_thinking: Final = thinking is not None and thinking.get("type") == "enabled"
+        if "supports_adaptive_thinking" in self._deployment_thinking_capabilities and not legacy_thinking:
+            return
+        self._drop_incompatible_temperature_for_thinking(
+            model=model, optional_params=optional_params, custom_llm_provider=self._resolved_provider
+        )
+
     def anthropic_api_version(self, headers: Mapping[str, object], api_base: str | None) -> str | None:
         serves_versions: Final = self._resolved_provider == "anthropic" and serves_anthropic_api_versions(
             AnthropicModelInfo.resolve_anthropic_api_base(api_base)
@@ -772,7 +795,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         """False on legs whose final ``anthropic_beta`` list is only known after this transform (Bedrock Invoke),
         which strip beta-gated fields themselves once that list exists, and on providers with no row in
         ``anthropic_beta_headers_config.json``, whose filter drops every beta and so cannot say which fields fail."""
-        return has_beta_headers_config(self._resolved_provider)
+        return has_beta_headers_config(self._beta_headers_provider)
 
     def transform_anthropic_messages_request(
         self,
@@ -830,6 +853,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             model=model,
             optional_params=anthropic_messages_optional_request_params,
             custom_llm_provider=self._resolved_provider,
+            deployment_capabilities=self._deployment_thinking_capabilities,
         )
         dropped_budget: Final = AnthropicModelInfo.translate_legacy_thinking_for_adaptive_model_silently(
             model=model,
@@ -846,7 +870,11 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             max_tokens=max_tokens,
             custom_llm_provider=self._resolved_provider,
         )
-        if thinking_drop_params and disables_thinking(requested_thinking):
+        always_on_thinking_dropped: Final = (
+            "thinking_always_on" in self._deployment_thinking_capabilities
+            and "thinking" not in anthropic_messages_optional_request_params
+        )
+        if thinking_drop_params and disables_thinking(requested_thinking) and not always_on_thinking_dropped:
             self._drop_clear_thinking_edits(
                 optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
                 model=model,
@@ -854,10 +882,9 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                 max_tokens=max_tokens,  # pyright: ignore[reportUnknownArgumentType]  # max_tokens is popped from the bare request dict
             )
 
-        self._drop_incompatible_temperature_for_thinking(
+        self._drop_incompatible_temperature_unless_deployment_is_adaptive(
             model=model,
             optional_params=anthropic_messages_optional_request_params,
-            custom_llm_provider=self._resolved_provider,
         )
 
         dropped_sampling_params: Final = sampling_params_to_drop(

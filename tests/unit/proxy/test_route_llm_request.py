@@ -3371,6 +3371,60 @@ async def test_user_config_router_enforces_its_limit_across_proxy_requests(
     )
 
 
+async def _user_config_answers(deployments: list[dict[str, object]], requests: int) -> set[str | None]:
+    answers: Final = [
+        await (
+            await route_request(
+                {
+                    "model": "weighted",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "user_config": {"model_list": deployments},
+                },
+                None,
+                None,
+                "acompletion",
+            )
+        )
+        for _ in range(requests)
+    ]
+    await _settle_router_accounting()
+    return {_answer_text(answer) for answer in answers}
+
+
+def _answer_text(answer: object) -> str | None:
+    assert isinstance(answer, litellm.ModelResponse)
+    choice: Final = answer.choices[0]
+    assert isinstance(choice, litellm.Choices)
+    return choice.message.content
+
+
+def _answering_deployment(answer: str, **routing_metrics: float) -> dict[str, object]:
+    return {
+        "model_name": "weighted",
+        "litellm_params": {"model": "openai/gpt-5.5", "api_key": "<API_KEY>", "mock_response": answer, **routing_metrics},
+    }
+
+
+@pytest.mark.parametrize("metric", ["weight", "rpm", "tpm"])
+@pytest.mark.parametrize("unbalanceable", [-1, float("nan"), float("inf")])
+@pytest.mark.asyncio
+async def test_user_config_deployment_with_an_unbalanceable_metric_gets_no_share_next_to_a_valid_peer(
+    metric: str, unbalanceable: float
+) -> None:
+    deployments: Final = [
+        _answering_deployment("unbalanceable", **{metric: unbalanceable}),
+        _answering_deployment("valid", **{metric: 1000}),
+    ]
+
+    assert await _user_config_answers(deployments, requests=10) == {"valid"}
+
+
+@pytest.mark.parametrize("unbalanceable", [-1, float("nan")])
+@pytest.mark.asyncio
+async def test_user_config_with_only_an_unbalanceable_weight_is_still_served(unbalanceable: float) -> None:
+    assert await _user_config_answers([_answering_deployment("only", weight=unbalanceable)], requests=1) == {"only"}
+
+
 @pytest.mark.asyncio
 async def test_overlapping_user_config_requests_share_one_rpm_limit(fake_redis_port: int) -> None:
     def request() -> Coroutine[None, None, str]:

@@ -1,5 +1,5 @@
 """Runs destructive migrations once every live worker has shipped the same newest migration for the
-quiet window.
+quiet window, and tells this worker which unique key ``LiteLLM_DailyTeamSpend`` has until then.
 
 A destructive migration is a SQL file in ``litellm_proxy_extras/destructive_migrations``. It holds the
 destructive half of an expand and contract schema change, which cannot be a Prisma migration because
@@ -12,7 +12,11 @@ predates the column reports none, which counts as another one. A file is run onl
 when every live row carries this build's newest migration and none of them saw another within the
 quiet window. A worker reads that without any lock first, and only once it holds takes the advisory
 lock and locks the heartbeat table to check again and run the file, so another worker cannot register
-in between and nothing is locked while the fleet is still waiting. Request handling never queries for this.
+in between and nothing is locked while the fleet is still waiting.
+
+Request handling never queries for this. Writers read ``defaulted_key_columns`` from memory,
+which the heartbeat job refreshes, and a writer whose statement fails refreshes it once
+before retrying.
 """
 
 from __future__ import annotations
@@ -41,9 +45,14 @@ DESTRUCTIVE_MIGRATION_ADVISORY_LOCK_KEY: Final = 7_265_114_001
 DEFAULT_QUIET_SECONDS: Final = 3600
 DESTRUCTIVE_MIGRATION_TRANSACTION_TIMEOUT: Final = timedelta(minutes=10)
 FAILED_STEP_RETRY_SECONDS: Final = 3600
+WIDE_TEAM_SPEND_KEY_COLUMNS: Final = ("user_id", "ai_tool")
 
 APPLIED_SQL: Final = 'SELECT migration_name FROM "LiteLLM_DestructiveMigration"'
 RECORD_SQL: Final = 'INSERT INTO "LiteLLM_DestructiveMigration" (migration_name) VALUES ($1) ON CONFLICT DO NOTHING'
+WIDE_TEAM_SPEND_KEY_SQL: Final = """
+SELECT 1 FROM pg_indexes
+WHERE schemaname = current_schema() AND indexname = 'LiteLLM_DailyTeamSpend_dimensions_key'
+"""
 
 CENSUS_SQL: Final = """
 SELECT
@@ -85,6 +94,7 @@ class DestructiveMigration:
 _CENSUS_ROWS: Final = TypeAdapter(tuple[_Census, ...])
 _LOCK_ROWS: Final = TypeAdapter(tuple[_LockRow, ...])
 _APPLIED_ROWS: Final = TypeAdapter(tuple[_AppliedRow, ...])
+_ROWS: Final = TypeAdapter(tuple[object, ...])
 _SHIPPED_READER_NAME: Final = "shipped_destructive_migrations"
 _SHIPPED_READER: Final = TypeAdapter[Callable[[], object]](Callable[[], object])
 _SHIPPED: Final = TypeAdapter(tuple[tuple[str, tuple[str, ...]], ...])
@@ -111,6 +121,11 @@ def destructive_migrations_enabled() -> bool:
     return os.getenv("LITELLM_DISABLE_DESTRUCTIVE_MIGRATIONS", "").lower() not in ("1", "true")
 
 
+def is_conflict_key_mismatch(error: Exception) -> bool:
+    """True when Postgres rejected an upsert before writing because its conflict target matches no unique index."""
+    return "no unique or exclusion constraint matching the ON CONFLICT specification" in str(error)
+
+
 class DestructiveMigrationRunner:
     def __init__(
         self,
@@ -120,8 +135,14 @@ class DestructiveMigrationRunner:
         self.migrations: Final = migrations
         self.retry_after_failure_seconds: Final = retry_after_failure_seconds
         self._pending: tuple[DestructiveMigration, ...] = ()
+        self._wide_team_spend_key = False
         self._finished = False
         self._retry_not_before = 0.0
+
+    def defaulted_key_columns(self, table_name: str) -> tuple[str, ...]:
+        """Extra conflict columns a daily spend upsert must name while an older release's wider key is in place."""
+        wide: Final = table_name == "LiteLLM_DailyTeamSpend" and self._wide_team_spend_key
+        return WIDE_TEAM_SPEND_KEY_COLUMNS if wide else ()
 
     async def refresh(self, prisma_client: PrismaClient) -> tuple[DestructiveMigration, ...]:
         """Re-read which files have not run, until all have. Keeps the last known answer if the database cannot say."""
@@ -132,7 +153,10 @@ class DestructiveMigrationRunner:
             primary: Final = db.writer if isinstance(db, RoutingPrismaWrapper) else db
             async with db_span("read_destructive_migrations", None):
                 self._pending = await self._not_applied(primary.query_raw)
-            self._finished = not self._pending
+                self._wide_team_spend_key = bool(
+                    _ROWS.validate_python(await primary.query_raw(WIDE_TEAM_SPEND_KEY_SQL))
+                )
+            self._finished = not self._pending and not self._wide_team_spend_key
         except Exception as refresh_err:  # noqa: BLE001  # a failed read must never take down the worker
             verbose_proxy_logger.warning("Could not read pending destructive migrations: %s", refresh_err)
         return self._pending
@@ -144,6 +168,10 @@ class DestructiveMigrationRunner:
             [row["migration_name"] for row in _APPLIED_ROWS.validate_python(await query_raw(APPLIED_SQL))]
         )
         return tuple(migration for migration in self.migrations if migration.name not in applied)
+
+    async def refresh_after_key_mismatch(self, error: Exception, prisma_client: PrismaClient) -> None:
+        if is_conflict_key_mismatch(error):
+            _ = await self.refresh(prisma_client)
 
     async def tick(self, prisma_client: PrismaClient) -> None:
         """Refresh, run whatever is now safe, and refresh again if anything ran.

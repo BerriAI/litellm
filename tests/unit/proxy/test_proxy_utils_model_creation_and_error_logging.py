@@ -3,7 +3,7 @@ import datetime as real_datetime
 import json
 import smtplib
 import traceback
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 import httpx
@@ -200,6 +200,83 @@ async def test_proxy_only_error_log_keeps_tags_and_drops_caller_logging_fields(
     assert details["litellm_params"][metadata_field]["tags"] == ["t"]
     assert details["litellm_params"]["metadata"]["user_api_key_team_id"] == "team-a"
     assert details["litellm_params"][metadata_field]["user_api_key_team_id"] == "team-a"
+
+
+_CALLER_TRACE: Final = {
+    "session_id": "private-session",
+    "trace_id": "private-trace",
+    "trace_name": "private-name",
+    "trace_user_id": "private-user",
+}
+
+
+def _logged_caller_trace(logger: "litellm.Logging", metadata_field: str) -> Mapping[str, object]:
+    logged: Final = logger.model_call_details["litellm_params"][metadata_field]
+    return {key: logged.get(key) for key in _CALLER_TRACE}
+
+
+def _request_with_prepared_logger(metadata_field: str) -> dict[str, object]:  # mutable-ok: _handle_logging_proxy_only_error takes and edits this dict
+    body: Final = {metadata_field: {**_CALLER_TRACE, "tags": ["keep"]}}
+    request_data: Final[dict[str, object]] = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        "litellm_call_id": "request-call",
+        "litellm_trace_id": _CALLER_TRACE["trace_id"],
+        "litellm_session_id": _CALLER_TRACE["session_id"],
+        "proxy_server_request": {"body": body},
+        metadata_field: {**body[metadata_field], "requester_metadata": body[metadata_field].copy()},
+    }
+    logger, _ = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=real_datetime.datetime.now(),
+        **request_data,
+    )
+    request_data["litellm_logging_obj"] = logger
+    return request_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_field", ["metadata", "litellm_metadata"])
+async def test_authenticated_rejection_keeps_caller_session_and_trace_on_prepared_logger(
+    metadata_field: str,
+) -> None:
+    request_data: Final = _request_with_prepared_logger(metadata_field)
+    logger: Final = request_data["litellm_logging_obj"]
+    await ProxyLogging(user_api_key_cache=DualCache())._handle_logging_proxy_only_error(
+        request_data=request_data,
+        user_api_key_dict=UserAPIKeyAuth(team_id="team-a", request_route="/v1/chat/completions"),
+        route="/v1/chat/completions",
+        original_exception=HTTPException(status_code=429, detail="Rate limit"),
+    )
+
+    payload: Final = logger.model_call_details["standard_logging_object"]
+    assert "keep" in payload["request_tags"]
+    assert payload["metadata"]["user_api_key_team_id"] == "team-a"
+    assert payload["trace_id"] == _CALLER_TRACE["session_id"], payload
+    assert _logged_caller_trace(logger, metadata_field) == _CALLER_TRACE
+    assert logger.litellm_trace_id == _CALLER_TRACE["trace_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_field", ["metadata", "litellm_metadata"])
+async def test_auth_rejection_before_logger_setup_drops_caller_session_id(metadata_field: str) -> None:
+    request_data: Final[dict[str, object]] = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        metadata_field: {**_CALLER_TRACE, "tags": ["keep"]},
+    }
+    await ProxyLogging(user_api_key_cache=DualCache())._handle_logging_proxy_only_error(
+        request_data=request_data,
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-rejected", request_route="/v1/chat/completions"),
+        route="/v1/chat/completions",
+        original_exception=HTTPException(status_code=401, detail="Invalid key"),
+        error_type=ProxyErrorTypes.auth_error,
+    )
+
+    details: Final = request_data["litellm_logging_obj"].model_call_details
+    for value in _CALLER_TRACE.values():
+        assert value not in str(details)
 
 
 @pytest.mark.asyncio
@@ -1581,6 +1658,27 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
         logging_obj.model_call_details = model_call_details
         return logging_obj
 
+    async def _failed_responses_prompt_tokens(
+        self, request_input: Sequence[Mapping[str, object]], request_route: str, dispatched_call_type: str | None
+    ) -> int:
+        from datetime import datetime
+
+        request_data: Final[dict[str, object]] = {
+            "litellm_logging_obj": self._logging_obj(
+                {
+                    "first_api_call_start_time": datetime.now(),
+                    "model": FAILURE_USAGE_MODEL,
+                    "messages": request_input,
+                    "call_type": "aresponses",
+                }
+            ),
+            "metadata": {},
+        }
+        await self._run(request_data, request_route=request_route, dispatched_call_type=dispatched_call_type)
+        usage: Final = request_data["combined_usage_object"]
+        assert isinstance(usage, Usage)
+        return usage.prompt_tokens
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "request_route, dispatched_call_type",
@@ -1589,22 +1687,8 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
     async def test_a_failed_responses_request_counts_its_input_from_the_newest_compaction_item(
         self, request_route, dispatched_call_type
     ):
-        from datetime import datetime
-
         async def prompt_tokens(request_input):
-            request_data = {
-                "litellm_logging_obj": self._logging_obj(
-                    {
-                        "first_api_call_start_time": datetime.now(),
-                        "model": FAILURE_USAGE_MODEL,
-                        "messages": request_input,
-                        "call_type": "aresponses",
-                    }
-                ),
-                "metadata": {},
-            }
-            await self._run(request_data, request_route=request_route, dispatched_call_type=dispatched_call_type)
-            return request_data["combined_usage_object"].prompt_tokens
+            return await self._failed_responses_prompt_tokens(request_input, request_route, dispatched_call_type)
 
         resent = await prompt_tokens(
             [COMPACTION_INSTRUCTIONS, *COMPACTED_HISTORY, COMPACTION_ITEM, TURN_AFTER_COMPACTION]
@@ -1612,6 +1696,27 @@ class TestPostCallFailureHookEstimatesDispatchedInputTokens:
 
         assert resent == await prompt_tokens([COMPACTION_INSTRUCTIONS, COMPACTION_ITEM, TURN_AFTER_COMPACTION])
         assert resent < await prompt_tokens([COMPACTION_INSTRUCTIONS, *COMPACTED_HISTORY, TURN_AFTER_COMPACTION])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "request_route, dispatched_call_type",
+        [("/v1/responses", None), ("/cursor/chat/completions", "aresponses")],
+    )
+    async def test_a_failed_responses_request_leaves_resent_gemini_web_searches_out_of_its_input(
+        self, request_route: str, dispatched_call_type: str | None
+    ) -> None:
+        from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
+
+        searches: Final = [
+            search.model_dump() for search in gemini_web_search_calls("resp_1", ["fig tree", "plum tree"])
+        ]
+
+        async def prompt_tokens(request_input: Sequence[Mapping[str, object]]) -> int:
+            return await self._failed_responses_prompt_tokens(request_input, request_route, dispatched_call_type)
+
+        assert await prompt_tokens([*COMPACTED_HISTORY, *searches, TURN_AFTER_COMPACTION]) == await prompt_tokens(
+            [*COMPACTED_HISTORY, TURN_AFTER_COMPACTION]
+        )
 
     @pytest.mark.asyncio
     async def test_timed_out_request_estimates_input_tokens_priced_at_input_rate(self):
@@ -2625,6 +2730,56 @@ def test_create_model_info_response_omits_non_string_mode():
     )
 
     assert "mode" not in response
+
+
+def test_create_model_info_response_includes_supported_endpoints_from_lookup():
+    response = create_model_info_response(
+        model_id="some-image-model",
+        provider="openai",
+        llm_router=None,
+        get_model_info=lambda _model: _fake_model_info(
+            mode="image_generation", supported_endpoints=["/v1/images/generations", "/v1/images/edits"]
+        ),
+    )
+
+    assert response["supported_endpoints"] == ("/v1/images/generations", "/v1/images/edits")
+
+
+def test_create_model_info_response_omits_supported_endpoints_when_undeclared():
+    response = create_model_info_response(
+        model_id="some-model",
+        provider="openai",
+        llm_router=None,
+        get_model_info=lambda _model: _fake_model_info(mode="chat"),
+    )
+
+    assert "supported_endpoints" not in response
+
+
+def test_create_model_info_response_reads_supported_endpoints_from_deployment_model_info():
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "team-image",
+                "litellm_params": {"model": "openai/custom-image-a", "api_key": "test-key"},
+                "model_info": {
+                    "mode": "image_generation",
+                    "supported_endpoints": ["/v1/images/generations", "/v1/images/edits"],
+                },
+            },
+            {
+                "model_name": "team-image",
+                "litellm_params": {"model": "openai/custom-image-b", "api_key": "test-key"},
+                "model_info": {"mode": "image_generation", "supported_endpoints": ["/v1/images/generations"]},
+            },
+        ]
+    )
+
+    response = create_model_info_response(
+        model_id="team-image", provider="openai", llm_router=router, get_model_info=_raise_unmapped
+    )
+
+    assert response["supported_endpoints"] == ("/v1/images/generations",)
 
 
 class TestPostCallFailureHookLLMExceptionAlerting:
@@ -6187,3 +6342,26 @@ async def test_post_mcp_call_hook_runs_a_native_hook_guardrail_only_when_it_supp
     )
 
     assert (guardrail.call_count, [item.text for item in returned.content]) == (expected_calls, [expected_text])
+
+
+def test_create_model_info_response_omits_supported_endpoints_when_a_deployment_declares_none():
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "team-image",
+                "litellm_params": {"model": "openai/custom-image-c", "api_key": "test-key"},
+                "model_info": {"mode": "image_generation", "supported_endpoints": ["/v1/images/generations"]},
+            },
+            {
+                "model_name": "team-image",
+                "litellm_params": {"model": "openai/custom-image-d", "api_key": "test-key"},
+                "model_info": {"mode": "image_generation", "supported_endpoints": []},
+            },
+        ]
+    )
+
+    response = create_model_info_response(
+        model_id="team-image", provider="openai", llm_router=router, get_model_info=_raise_unmapped
+    )
+
+    assert "supported_endpoints" not in response

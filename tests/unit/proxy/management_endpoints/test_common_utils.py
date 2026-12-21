@@ -1219,6 +1219,54 @@ class TestUserHasAdminPrivilegesGuard:
         assert result is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["team", "organization"])
+@pytest.mark.parametrize(
+    "target_id, role, allowed",
+    [
+        ("member", LitellmUserRoles.INTERNAL_USER, True),
+        ("member", LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, True),
+        ("member", LitellmUserRoles.PROXY_ADMIN, False),
+        ("member", LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, False),
+        ("default_user_id", None, False),
+    ],
+)
+async def test_invitation_respects_current_target_role(
+    scope: str, target_id: str, role: LitellmUserRoles | None, allowed: bool
+) -> None:
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    def user(user_id: str, org_role: LitellmUserRoles) -> LiteLLM_UserTable:
+        timestamp = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        membership = LiteLLM_OrganizationMembershipTable(
+            user_id=user_id, organization_id="org", user_role=org_role, created_at=timestamp, updated_at=timestamp
+        )
+        return LiteLLM_UserTable(
+            user_id=user_id,
+            teams=["team"] if scope == "team" else [],
+            organization_memberships=[membership] if scope == "organization" else [],
+        )
+
+    caller = UserAPIKeyAuth(user_id="manager", user_role=LitellmUserRoles.INTERNAL_USER)
+    manager = user("manager", LitellmUserRoles.ORG_ADMIN)
+    member = user(target_id, LitellmUserRoles.INTERNAL_USER)
+    cache = UserApiKeyCache()
+    await cache.async_set_cache(key=AuthObject.user("manager"), value=manager, model_type=LiteLLM_UserTable)
+    await cache.async_set_cache(key=AuthObject.user(target_id), value=member, model_type=LiteLLM_UserTable)
+    target = member.model_copy(update={"user_role": role})
+    team = LiteLLM_TeamTable(team_id="team", members_with_roles=[Member(user_id="manager", role="admin")])
+    client = MagicMock()
+    client.db.litellm_teamtable.find_many = AsyncMock(return_value=[team])
+
+    with patch(  # test-quality-ok: the database read boundary
+        "litellm.proxy.auth.auth_checks.UserRepository.resolve_for_auth", AsyncMock(return_value=target)
+    ):
+        assert await admin_can_invite_user(target_id, caller, client, cache) is allowed
+        proxy_admin = UserAPIKeyAuth(user_id="operator", user_role=LitellmUserRoles.PROXY_ADMIN)
+        assert await admin_can_invite_user(target_id, proxy_admin, client, cache) is True
+
+
 class TestAdminCanInviteUserGuard:
     @pytest.mark.asyncio
     async def test_no_user_lookup_when_prisma_is_none(self):

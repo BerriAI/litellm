@@ -2,6 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use crate::base_llm::messages::context::MessagesModelCapabilities;
+use crate::base_llm::messages::final_turn::{
+    is_raw_unsigned_thinking_block, is_unsigned_thinking_block,
+};
 use fancy_regex::Regex;
 use litellm_auth::CredentialPlacement;
 use litellm_secret_value::SecretValue;
@@ -689,22 +692,22 @@ pub fn filter_billing_headers_from_system(
 pub fn strip_billing_metadata_from_system(
     system: Recognized<SystemPrompt>,
 ) -> Option<Recognized<SystemPrompt>> {
-    filter_billing_headers_from_system(system).filter(|kept| match kept {
-        Recognized::Known(SystemPrompt::Text(text)) => !text.is_empty(),
-        Recognized::Unrecognized(Value::Object(fields)) => !fields.is_empty(),
-        _ => true,
-    })
+    filter_billing_headers_from_system(system).and_then(non_empty_system)
+}
+
+/// The system prompt Python pops instead of sending: an empty string or an empty object.
+pub fn non_empty_system(system: Recognized<SystemPrompt>) -> Option<Recognized<SystemPrompt>> {
+    match &system {
+        Recognized::Known(SystemPrompt::Text(text)) if text.is_empty() => None,
+        Recognized::Unrecognized(Value::Object(fields)) if fields.is_empty() => None,
+        _ => Some(system),
+    }
 }
 
 /// Blocks carrying another provider's encrypted reasoning go, and a message left with no blocks
 /// goes with them, as Python's native route strips them.
 pub fn strip_encrypted_reasoning_blocks(messages: Vec<Message>) -> Vec<Message> {
     retain_blocks(messages, |_, block| !is_encrypted_reasoning_block(block))
-}
-
-fn is_unsigned_thinking_block(block: &ContentBlock) -> bool {
-    block.is_type(ContentBlockType::Thinking)
-        && block.signature.as_deref().is_none_or(str::is_empty)
 }
 
 /// Python's `strip_unsignable_thinking_blocks_for_claude` once the encrypted strip has run: Claude
@@ -1419,14 +1422,6 @@ pub fn strip_raw_encrypted_reasoning_blocks(message: Value) -> Option<Value> {
     })
 }
 
-fn is_raw_unsigned_thinking_block(block: &Value) -> bool {
-    raw_block_type(block) == Some("thinking")
-        && block
-            .get("signature")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
-}
-
 pub fn strip_raw_unsigned_thinking_blocks(message: Value) -> Option<Value> {
     with_raw_blocks(message, |blocks| {
         let kept: Vec<Value> = blocks
@@ -1436,6 +1431,10 @@ pub fn strip_raw_unsigned_thinking_blocks(message: Value) -> Option<Value> {
             .collect();
         (kept == blocks || !kept.is_empty()).then_some(kept)
     })
+}
+
+pub fn is_anthropic_missing_leading_thinking_error(error_text: &str) -> bool {
+    error_text.contains("must start with a thinking block")
 }
 
 pub fn is_anthropic_invalid_thinking_block_error(error_text: &str) -> bool {
@@ -1476,11 +1475,9 @@ pub fn is_anthropic_thinking_binding_mismatch_error(error_text: &str) -> bool {
         .contains("bound to a different conversation")
 }
 
-pub fn anthropic_request_errors_on_thinking_binding_mismatch(request_body: &Value) -> bool {
-    request_body
-        .pointer("/thinking/block_binding/prefix_mismatch_behavior")
-        .and_then(Value::as_str)
-        == Some("error")
+pub fn is_anthropic_thinking_strip_error(error_text: &str) -> bool {
+    is_anthropic_invalid_thinking_block_error(error_text)
+        && !is_anthropic_thinking_binding_mismatch_error(error_text)
 }
 
 fn is_thinking_value_block(block: &Value) -> bool {
@@ -1519,17 +1516,43 @@ pub fn strip_thinking_blocks_from_anthropic_messages_request(request_body: Value
     Value::Object(body)
 }
 
+fn is_clear_thinking_edit(edit: &Value) -> bool {
+    edit.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|edit_type| edit_type.starts_with("clear_thinking_"))
+}
+
 fn has_clear_thinking_edit(body: &serde_json::Map<String, Value>) -> bool {
     body.get("context_management")
         .and_then(|context_management| context_management.get("edits"))
         .and_then(Value::as_array)
-        .is_some_and(|edits| {
-            edits.iter().any(|edit| {
-                edit.get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|edit_type| edit_type.starts_with("clear_thinking_"))
-            })
-        })
+        .is_some_and(|edits| edits.iter().any(is_clear_thinking_edit))
+}
+
+pub fn without_clear_thinking_edits(request_body: Value) -> Value {
+    let Value::Object(mut body) = request_body else {
+        return request_body;
+    };
+    if !has_clear_thinking_edit(&body) {
+        return Value::Object(body);
+    }
+    let left_nothing_to_manage = match body.get_mut("context_management") {
+        Some(Value::Object(context_management)) => {
+            if let Some(Value::Array(edits)) = context_management.get_mut("edits") {
+                edits.retain(|edit| !is_clear_thinking_edit(edit));
+            }
+            context_management.len() == 1
+                && context_management
+                    .get("edits")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+        }
+        _ => false,
+    };
+    if left_nothing_to_manage {
+        body.shift_remove("context_management");
+    }
+    Value::Object(body)
 }
 
 static CLAUDE_STRICT_TOOLS_REJECTION: LazyLock<Regex> = LazyLock::new(|| {
@@ -3571,6 +3594,7 @@ mod tests {
             unmapped,
             MessagesModelCapabilities {
                 supports_reasoning: false,
+                known_non_reasoning: false,
                 supports_adaptive_thinking: false,
                 thinking_always_on: false,
                 supports_between_tools_thinking: false,
@@ -3667,6 +3691,10 @@ mod tests {
         "thinking_binding_mismatch_error",
         is_anthropic_thinking_binding_mismatch_error
     )]
+    #[case::missing_leading_thinking(
+        "missing_leading_thinking_error",
+        is_anthropic_missing_leading_thinking_error
+    )]
     fn error_texts_match_the_cases_shared_with_python(
         #[case] table: &str,
         #[case] recognizes: fn(&str) -> bool,
@@ -3679,22 +3707,6 @@ mod tests {
             .map(|(name, _, _)| name)
             .collect();
         assert_eq!(mismatched, Vec::<&String>::new());
-    }
-
-    #[rstest]
-    #[case::pinned(json!({"thinking": {"block_binding": {"prefix_mismatch_behavior": "error"}}}), true)]
-    #[case::other_behavior(json!({"thinking": {"block_binding": {"prefix_mismatch_behavior": "drop"}}}), false)]
-    #[case::string_binding(json!({"thinking": {"block_binding": "strict"}}), false)]
-    #[case::no_thinking(json!({"messages": []}), false)]
-    #[case::not_an_object(json!(["thinking"]), false)]
-    fn a_pinned_binding_is_the_caller_asking_for_the_error(
-        #[case] body: Value,
-        #[case] expected: bool,
-    ) {
-        assert_eq!(
-            anthropic_request_errors_on_thinking_binding_mismatch(&body),
-            expected
-        );
     }
 
     #[rstest]
