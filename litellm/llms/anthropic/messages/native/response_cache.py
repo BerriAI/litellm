@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Final, cast
 import litellm
 from litellm._logging import verbose_logger
 from litellm.caching.caching_handler import create_cache_write_task, is_response_without_output
+from litellm.litellm_core_utils.core_helpers import FinishEvidence, finish_evidence_of
+from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.llms.anthropic.messages.native.streaming_iterator import (
     AnthropicMessagesStreamingResponse,
     BaseAnthropicMessagesStreamingIterator,
@@ -14,12 +16,13 @@ from litellm.llms.anthropic.messages.native.streaming_iterator import (
     is_message_stop_chunk,
     is_provider_error_chunk,
 )
+from litellm.responses.streaming_iterator import partial_responses_incomplete_event_on_disconnect
 from litellm.types.caching import CACHED_STREAM_EVENTS_KEY
 
 if TYPE_CHECKING:
     from litellm.caching.caching_handler import LLMCachingHandler
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-    from litellm.types.llms.openai import AllMessageValues
+    from litellm.types.llms.openai import AllMessageValues, ResponseIncompleteEvent
     from litellm.types.utils import ModelResponseStream
 
 _EMPTY_MAPPING: Final[Mapping[str, object]] = MappingProxyType({})
@@ -46,7 +49,9 @@ class AnthropicMessagesStreamCacheWriter:
         self.collected_chunks: list[bytes] = []  # mutable-ok: rebuilding a tuple per SSE chunk is quadratic
         self.persisted = False
         self._hidden_params: dict[str, object] = dict(  # mutable-ok: callers stamp cache_key in here
-            stream.hidden_params if isinstance(stream, AnthropicMessagesStreamingResponse) else _EMPTY_MAPPING
+            stream.hidden_params
+            if isinstance(stream, AnthropicMessagesStreamingResponse)
+            else get_hidden_params(stream) or _EMPTY_MAPPING
         )
 
     @property
@@ -54,10 +59,18 @@ class AnthropicMessagesStreamCacheWriter:
         return getattr(self.stream, "has_buffered_provider_output", False) is True
 
     @property
+    def litellm_logging_obj(self) -> "LiteLLMLoggingObj | None":
+        return self.stream.litellm_logging_obj if isinstance(self.stream, AnthropicMessagesStreamingResponse) else None
+
+    @property
     def chunks(self) -> "list[ModelResponseStream] | None":
         return cast(  # cast-ok: chunks is a list of ModelResponseStream on the inner stream
             "list[ModelResponseStream] | None", getattr(self.stream, "chunks", None)
         )
+
+    @property
+    def finish_evidence(self) -> FinishEvidence:
+        return finish_evidence_of(self.stream)
 
     @property
     def messages(self) -> "list[AllMessageValues] | None":
@@ -70,6 +83,9 @@ class AnthropicMessagesStreamCacheWriter:
         return cast(  # cast-ok: model is a str on the inner stream
             "str | None", getattr(self.stream, "model", None)
         )
+
+    def partial_response_on_disconnect(self) -> "ResponseIncompleteEvent | None":
+        return partial_responses_incomplete_event_on_disconnect(self.stream)
 
     def __aiter__(self) -> "AnthropicMessagesStreamCacheWriter":
         return self

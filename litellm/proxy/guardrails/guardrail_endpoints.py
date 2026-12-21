@@ -7,25 +7,35 @@ import copy
 import inspect
 import json
 import os
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType, UnionType
-from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar, Union, cast, get_args, get_origin
-from urllib.parse import urlparse
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, Union, cast, get_args, get_origin
+from urllib.parse import ParseResult, ParseResultBytes, urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
-from litellm.integrations.custom_guardrail import CustomGuardrail, GuardrailSetupError
+from litellm.exceptions import ModifyResponseException
+from litellm.integrations.custom_guardrail import (
+    CustomGuardrail,
+    GuardrailSetupError,
+    _append_slg_to_litellm_params,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # share the guardrail logging bridge, which takes a bare list
+    _sync_guardrail_info_to_logging_obj,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # share the guardrail logging bridge, which takes a bare dict
+)
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.litellm_core_utils.url_utils import SSRFError, async_validate_outbound_url
 from litellm.proxy._types import AUDIT_ACTIONS, LitellmTableNames, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.callback_utils import CALLBACK_VAR_ENCRYPTED_PREFIX
 from litellm.proxy.common_utils.openai_error_payload import status_typed_proxy_exception
 from litellm.proxy.common_utils.path_utils import is_within, safe_join
 from litellm.proxy.guardrails.content_filter_data import CATEGORIES_DIR, DATA_ROOTS, category_dirs, find_category_file
+from litellm.proxy.guardrails.endpoint_image_scan import ignores_messages, scan_images
 from litellm.proxy.guardrails.guardrail_hooks.custom_code.bounded_execution import (
     ExecutionTimeoutError,
     await_with_timeout,
@@ -38,10 +48,13 @@ from litellm.proxy.guardrails.guardrail_hooks.custom_code.sandbox import (
 )
 from litellm.proxy.guardrails.guardrail_registry import (
     GuardrailRegistry,
+    MountedGuardrailError,
     configured_event_hooks,
     contains_encrypted_marker,
     decrypt_guardrail_litellm_params,
     encrypt_guardrail_litellm_params,
+    guardrail_from_db_row,
+    mounted_guardrail_class,
     parse_tolerant_litellm_params,
 )
 from litellm.proxy.guardrails.response_handlers import (
@@ -55,6 +68,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     user_api_key_has_admin_view,
 )
 from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, is_audit_logging_enabled
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import GuardrailsRepository
 from litellm.types.guardrails import (
@@ -80,9 +94,15 @@ from litellm.types.guardrails import (
     with_tolerated_stream_scope,
 )
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.llms.openai import (
+    ChatCompletionImageObject,
+    ChatCompletionTextObject,
+    ChatCompletionUserMessage,
+)
 from litellm.types.proxy.guardrails.guardrail_hooks.hide_secrets import (
     HideSecretsGuardrailConfigModel,
 )
+from litellm.types.utils import GenericGuardrailAPIInputs
 
 if TYPE_CHECKING:
     from types import CodeType
@@ -351,7 +371,7 @@ async def list_guardrails_v2(
             else []
         )
 
-        excluded_guardrail_ids: Final[set] = set()
+        excluded_guardrail_ids: Final[set[str | None]] = set()
         if not is_admin:
             caller_team_ids: Final = await _get_user_team_ids(user_api_key_dict)
             allowed: Final[list[Guardrail]] = []
@@ -366,7 +386,7 @@ async def list_guardrails_v2(
             guardrails = allowed
 
         guardrail_configs: Final[list[GuardrailInfoResponse]] = []
-        seen_guardrail_ids: Final[set] = excluded_guardrail_ids.copy()
+        seen_guardrail_ids: Final[set[str | None]] = excluded_guardrail_ids.copy()
         for guardrail in guardrails:
             litellm_params: LitellmParams | dict | None = guardrail.get("litellm_params")
             litellm_params_dict = (
@@ -452,6 +472,41 @@ async def list_guardrails_v2(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+async def _save_admin_guardrail(
+    guardrail: Guardrail,
+    prisma_client: "PrismaClient",
+    *,
+    guardrail_id: str | None = None,
+    preserve_activation: bool = False,
+) -> Guardrail:
+    from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
+
+    mounted: Final = mounted_guardrail_class(guardrail)
+    prepared: Final = (
+        IN_MEMORY_GUARDRAIL_HANDLER.prepare_mounted_guardrail(guardrail, guardrail_id=guardrail_id)
+        if mounted is not None and not preserve_activation
+        else None
+    )
+    activation: Final = prepared.class_name if prepared is not None else None
+    saved: Final = (
+        await GUARDRAIL_REGISTRY.add_guardrail_to_db(
+            guardrail=guardrail, prisma_client=prisma_client, activated_mounted_class=activation
+        )
+        if guardrail_id is None
+        else await GUARDRAIL_REGISTRY.update_guardrail_in_db(
+            guardrail_id=guardrail_id,
+            guardrail=guardrail,
+            prisma_client=prisma_client,
+            activated_mounted_class=activation,
+            preserve_activation=mounted is not None and preserve_activation,
+        )
+    )
+    saved_id: Final = _as_str_object_mapping(saved).get("guardrail_id")
+    if prepared is not None and isinstance(saved_id, str):
+        IN_MEMORY_GUARDRAIL_HANDLER.install_mounted_guardrail(saved_id, guardrail, prepared)
+    return saved
+
+
 class CreateGuardrailRequest(LiteLLMBaseModel):
     guardrail: Guardrail
 
@@ -523,24 +578,27 @@ async def create_guardrail(
     if prisma_client is None:
         raise HTTPException(status_code=500, detail="Prisma client not initialized")
 
-    _reject_encrypted_litellm_params(request.guardrail.get("litellm_params"))
+    guardrail: Final = cast(  # cast-ok: request.guardrail minus team_id keeps the Guardrail shape
+        Guardrail, {key: value for key, value in request.guardrail.items() if key != "team_id"}
+    )
+    _reject_encrypted_litellm_params(guardrail.get("litellm_params"))
 
     try:
-        result = await GUARDRAIL_REGISTRY.add_guardrail_to_db(guardrail=request.guardrail, prisma_client=prisma_client)
+        result = await _save_admin_guardrail(guardrail=guardrail, prisma_client=prisma_client)
 
         guardrail_name: Final = result.get("guardrail_name", "Unknown")
         guardrail_id: Final = result.get("guardrail_id", "Unknown")
 
         try:
             IN_MEMORY_GUARDRAIL_HANDLER.initialize_guardrail(
-                guardrail=cast(Guardrail, result),
+                guardrail=result,
                 source="db",
                 reject_invalid_logging_only_scope=True,
             )
             verbose_proxy_logger.info(
                 "Immediate sync: Successfully initialized guardrail '%s' (ID: %s)", guardrail_name, guardrail_id
             )
-        except (ValueError, TypeError, CustomCodeCompilationError, GuardrailSetupError) as init_error:
+        except (ValueError, TypeError, re.error, CustomCodeCompilationError, GuardrailSetupError) as init_error:
             # Configuration error — roll back the DB write so the guardrail isn't orphaned
             if prisma_client is not None:
                 try:
@@ -566,6 +624,8 @@ async def create_guardrail(
             after={**result, "status": _NEW_GUARDRAIL_STATUS},
         )
         return result
+    except MountedGuardrailError as exc:
+        raise HTTPException(status_code=400, detail=f"Guardrail configuration error: {exc}") from exc
     except HTTPException:
         raise
     except Exception as e:
@@ -657,7 +717,7 @@ async def update_guardrail(
             raise HTTPException(status_code=404, detail=f"Guardrail with ID {guardrail_id} not found")
 
         result: Final = _as_str_object_mapping(
-            await GUARDRAIL_REGISTRY.update_guardrail_in_db(
+            await _save_admin_guardrail(
                 guardrail_id=guardrail_id,
                 guardrail=request.guardrail,
                 prisma_client=prisma_client,
@@ -707,6 +767,8 @@ async def update_guardrail(
             after=saved_guardrail,
         )
         return result
+    except MountedGuardrailError as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid guardrail configuration, update rejected: {exc}") from exc
     except HTTPException as e:
         raise e
     except Exception as e:
@@ -807,8 +869,14 @@ class RegisterGuardrailRequest(LiteLLMBaseModel):
     guardrail_info: dict[str, object] | None = None
     team_id: str | None = None
 
-    def get_litellm_params_dict(self) -> dict[str, Any]:
+    def get_litellm_params_dict(self) -> Mapping[str, object]:
         return dict(self.litellm_params)
+
+
+def _parsed_api_base(api_base: object) -> ParseResult | ParseResultBytes:
+    return urlparse(  # pyright: ignore[reportCallIssue, reportUnknownVariableType]  # urlparse raises its own error
+        api_base  # pyright: ignore[reportArgumentType]  # urlparse raises its own error
+    )
 
 
 class RegisterGuardrailResponse(LiteLLMBaseModel):
@@ -895,12 +963,12 @@ async def register_guardrail(
             detail=f"Only guardrails with litellm_params.guardrail={GENERIC_GUARDRAIL_API!r} are accepted for registration",
         )
     api_base: Final = params.get("api_base")
-    if not api_base:
+    if not isinstance(api_base, str) or not api_base:
         raise HTTPException(
             status_code=400,
             detail="litellm_params.api_base is required for generic_guardrail_api",
         )
-    parsed: Final = urlparse(api_base)
+    parsed: Final = _parsed_api_base(api_base)
     if parsed.scheme not in ("http", "https"):
         raise HTTPException(
             status_code=400,
@@ -911,6 +979,10 @@ async def register_guardrail(
             status_code=400,
             detail="litellm_params.api_base must contain a valid hostname",
         )
+    try:
+        await async_validate_outbound_url(api_base)
+    except SSRFError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     mode: Final = params.get("mode")
     if mode is None:
         raise HTTPException(
@@ -1219,15 +1291,19 @@ async def approve_guardrail_submission(
                 status_code=500,
                 detail="Guardrail litellm_params is missing or invalid",
             )
-        guardrail_dict: Final = {
+        guardrail_fields: Final = {
             "guardrail_id": row.guardrail_id,
             "guardrail_name": row.guardrail_name,
-            "litellm_params": decrypted_params,
+            "litellm_params": litellm_params,
             "guardrail_info": guardrail_info or {},
             "team_id": row.team_id,
         }
+        guardrail: Final = guardrail_from_db_row(guardrail_fields.items())
         try:
-            IN_MEMORY_GUARDRAIL_HANDLER.initialize_guardrail(guardrail=cast(Guardrail, guardrail_dict), source="db")
+            if decrypted_params.get("guardrail") == GENERIC_GUARDRAIL_API:
+                IN_MEMORY_GUARDRAIL_HANDLER.initialize_guardrail(guardrail=guardrail, source="db")
+            else:
+                IN_MEMORY_GUARDRAIL_HANDLER.sync_guardrail_from_db(guardrail=guardrail)
             verbose_proxy_logger.info(
                 "Approved guardrail %s (ID: %s) and initialized in memory",
                 row.guardrail_name,
@@ -1453,23 +1529,30 @@ async def patch_guardrail(
             guardrail_name=guardrail_name or "",
             litellm_params=litellm_params,
             guardrail_info=guardrail_info,
+            team_id=_as_str_object_mapping(existing_guardrail).get("team_id"),
         )
         result: Final = _as_str_object_mapping(
-            await GUARDRAIL_REGISTRY.update_guardrail_in_db(
+            await _save_admin_guardrail(
                 guardrail_id=guardrail_id,
                 guardrail=guardrail,
                 prisma_client=prisma_client,
+                preserve_activation=not requested_litellm_params,
             )
         )
 
         guardrail_name = result.get("guardrail_name", "Unknown")
+        changes_logging_only_settings: Final = bool(
+            {"logging_only_scope", "logging_only_continue_on_input_failure"} & set(requested_litellm_params)
+        )
+        changes_tool_description_scan_mode: Final = (
+            bool({"mode", "scan_tool_descriptions_as_text"} & set(requested_litellm_params))
+            and litellm_params.scan_tool_descriptions_as_text is True
+        )
 
         try:
             IN_MEMORY_GUARDRAIL_HANDLER.sync_guardrail_from_db(
-                guardrail=guardrail,
-                reject_invalid_logging_only_scope=bool(
-                    {"logging_only_scope", "logging_only_continue_on_input_failure"} & set(requested_litellm_params)
-                ),
+                guardrail=cast(Guardrail, result) if mounted_guardrail_class(guardrail) else guardrail,
+                reject_invalid_logging_only_scope=changes_logging_only_settings or changes_tool_description_scan_mode,
             )
             verbose_proxy_logger.info(
                 "Immediate sync: Successfully updated guardrail '%s' (ID: %s)", guardrail_name, guardrail_id
@@ -1506,6 +1589,8 @@ async def patch_guardrail(
             after=result,
         )
         return result
+    except MountedGuardrailError as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid guardrail configuration, update rejected: {exc}") from exc
     except HTTPException as e:
         raise e
     except Exception as e:
@@ -1828,7 +1913,7 @@ async def validate_blocked_words_file(request: dict[str, str]):
             return {"valid": False, "error": "'blocked_words' must be a list"}
 
         # Validate each entry
-        errors: Final = []
+        errors: Final[list[str]] = []
         for idx, word_data in enumerate(blocked_words_list):
             if not isinstance(word_data, dict):
                 errors.append(f"Entry {idx}: must be an object")
@@ -2096,7 +2181,7 @@ def _extract_fields_recursive(
             detail=f"Max depth of {DEFAULT_MAX_RECURSE_DEPTH} exceeded while processing model fields. Please check the model structure for excessive nesting.",
         )
 
-    fields: Final = {}
+    fields: Final[dict[str, object]] = {}
 
     for field_name, field in model.model_fields.items():
         field_annotation = field.annotation
@@ -2280,6 +2365,7 @@ class TestCustomCodeGuardrailResponse(LiteLLMBaseModel):
 
 @router.post(
     "/guardrails/test_custom_code",
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["Guardrails"],
     response_model=TestCustomCodeGuardrailResponse,
 )
@@ -2504,9 +2590,19 @@ def _patch_logging_obj_for_guardrail(litellm_logging_obj: _GuardrailLoggingObj, 
     """Configure the logging object so Langfuse/OTEL extract input and output correctly."""
     litellm_logging_obj.call_type = "pass_through_endpoint"
     litellm_logging_obj.model_call_details["call_type"] = "pass_through_endpoint"
-    litellm_logging_obj.update_messages(
-        request.messages if request.messages else [{"role": "user", "content": request.text}]
+    litellm_logging_obj.update_messages(request.messages if request.messages else [_logged_user_message(request)])
+
+
+def _logged_user_message(request: ApplyGuardrailRequest) -> ChatCompletionUserMessage:
+    if not request.images:
+        return {"role": "user", "content": request.text}
+    text_parts: Final[tuple[ChatCompletionTextObject, ...]] = (
+        ({"type": "text", "text": request.text},) if request.text else ()
     )
+    image_parts: Final[tuple[ChatCompletionImageObject, ...]] = tuple(
+        {"type": "image_url", "image_url": {"url": image}} for image in request.images
+    )
+    return {"role": "user", "content": [*text_parts, *image_parts]}
 
 
 async def _guardrail_response_after_success_hook(
@@ -2526,6 +2622,58 @@ async def _guardrail_response_after_success_hook(
     except Exception:
         verbose_proxy_logger.exception("apply_guardrail: post_call_success_hook failed")
     return response
+
+
+async def _run_guardrail(
+    active_guardrail: CustomGuardrail,
+    request: ApplyGuardrailRequest,
+    request_data: dict[str, object],  # mutable-ok: the guardrail records its verdict on the request dict
+    input_type: Literal["request", "response"],
+) -> GenericGuardrailAPIInputs:
+    if request.images:
+        if request.messages and not request.text and ignores_messages(active_guardrail):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Guardrail '{request.guardrail_name}' scans 'text' and ignores 'messages', "
+                    "so put the text to scan in 'text'."
+                ),
+            )
+        await scan_images(active_guardrail, request.images, request_data, input_type)
+        if not request.text and not request.messages:
+            return {"texts": []}
+    return await active_guardrail.apply_guardrail(
+        inputs={"texts": [request.text]},
+        request_data=request_data,
+        input_type=input_type,
+    )
+
+
+async def _run_guardrail_answering_blocks(
+    active_guardrail: CustomGuardrail,
+    request: ApplyGuardrailRequest,
+    request_data: dict[str, object],  # mutable-ok: the guardrail records its verdict on the request dict
+    input_type: Literal["request", "response"],
+) -> GenericGuardrailAPIInputs:
+    try:
+        return await _run_guardrail(active_guardrail, request, request_data, input_type)
+    except ModifyResponseException as block:
+        if getattr(active_guardrail, "disable_exception_on_block", False) is not True:
+            raise
+        return {"texts": [block.message]}
+
+
+def _record_verdict_for_logging(
+    request_data: dict[str, object],  # mutable-ok: the logging bridge takes the request dict itself
+    data: dict[str, object],  # mutable-ok: the logged request receives the guardrail's verdict
+    litellm_logging_obj: object,
+) -> None:
+    metadata: Final = as_str_mapping(request_data.get("metadata")) or {}
+    records: Final = as_object_list(metadata.get("standard_logging_guardrail_information"))
+    if not records:
+        return
+    _append_slg_to_litellm_params(data, list(records))
+    _sync_guardrail_info_to_logging_obj(request_data, litellm_logging_obj)
 
 
 async def _emit_guardrail_success_logs(
@@ -2562,8 +2710,16 @@ async def _emit_guardrail_success_logs(
     return updated_response
 
 
-@router.post("/guardrails/apply_guardrail", response_model=GuardrailEndpointResponse)
-@router.post("/apply_guardrail", response_model=GuardrailEndpointResponse)
+@router.post(
+    "/guardrails/apply_guardrail",
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
+    response_model=GuardrailEndpointResponse,
+)
+@router.post(
+    "/apply_guardrail",
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
+    response_model=GuardrailEndpointResponse,
+)
 async def apply_guardrail(
     fastapi_request: Request,
     request: ApplyGuardrailRequest,
@@ -2586,12 +2742,17 @@ async def apply_guardrail(
         proxy_logging_obj,
         version,
     )
-    from litellm.proxy.utils import handle_exception_on_proxy
+    from litellm.proxy.utils import (
+        GUARDRAIL_ENDPOINT_FAILURE,
+        GUARDRAIL_ENDPOINT_FAILURE_KEY,
+        handle_exception_on_proxy,
+    )
 
     data: dict[str, object] = {
         "guardrail_name": request.guardrail_name,
         "input": [request.text],
         "messages": request.messages or [],
+        **({"images": list(request.images)} if request.images else {}),
         "metadata": {"route": "/apply_guardrail"},
     }
     litellm_logging_obj = None
@@ -2605,7 +2766,11 @@ async def apply_guardrail(
         active_guardrail: Final[CustomGuardrail | None] = await get_initialized_guardrail_with_read_through(
             guardrail_name=request.guardrail_name
         )
-        if active_guardrail is None:
+        caller_team: Final = {"metadata": {"user_api_key_team_id": user_api_key_dict.team_id}}
+        if active_guardrail is None or not (
+            user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
+            or active_guardrail.team_scope_allows(caller_team)
+        ):
             raise HTTPException(
                 status_code=404,
                 detail=f"Guardrail '{request.guardrail_name}' not found. Please ensure the guardrail is configured in your LiteLLM proxy.",
@@ -2631,14 +2796,16 @@ async def apply_guardrail(
         response_handler: Final = GUARDRAIL_RESPONSE_HANDLERS[request.response_format]
         request_data: Final = dict(response_handler.prepare_request_data(request))
         input_type: Final = response_handler.resolve_input_type(request, active_guardrail)
-        guardrailed_inputs: Final = await active_guardrail.apply_guardrail(
-            inputs={"texts": [request.text]},
-            request_data=request_data,
-            input_type=input_type,
-        )
+        try:
+            guardrailed_inputs: Final = await _run_guardrail_answering_blocks(
+                active_guardrail, request, request_data, input_type
+            )
+        finally:
+            _record_verdict_for_logging(request_data, data, litellm_logging_obj)
         response: Final = response_handler.build_response(request, guardrailed_inputs, request_data)
     except Exception as e:
-        if litellm_logging_obj is not None and not isinstance(e, HTTPException):
+        if litellm_logging_obj is not None:
+            data[GUARDRAIL_ENDPOINT_FAILURE_KEY] = GUARDRAIL_ENDPOINT_FAILURE
             try:
                 await litellm_logging_obj.async_failure_handler(
                     exception=e,

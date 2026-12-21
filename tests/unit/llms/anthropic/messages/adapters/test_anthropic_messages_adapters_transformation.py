@@ -2,6 +2,7 @@ import base64
 import functools
 import json
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from types import MappingProxyType
@@ -12,6 +13,11 @@ import pytest
 import respx
 
 import litellm
+from litellm.constants import (
+    DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
+)
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     TOOL_RESULT_IMAGE_PLACEHOLDER,
@@ -23,8 +29,12 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
+from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH
+from litellm.llms.anthropic.messages.adapters.handler import (
+    LiteLLMMessagesToCompletionTransformationHandler,
+)
 from litellm.llms.anthropic.messages.adapters.transformation import (
-    OPENAI_MAX_TOOL_NAME_LENGTH,
     AnthropicAdapter,
     LiteLLMAnthropicMessagesAdapter,
     create_tool_name_mapping,
@@ -69,10 +79,17 @@ def test_translate_openai_response_to_anthropic_empty_choices() -> None:
     assert result["usage"]["input_tokens"] == 10
 
 
-@pytest.mark.parametrize("text,count,expected_stop", [
-    ("", 1, "compaction"), (None, 1, "compaction"), ("Answer", 1, "max_tokens"),
-    (" ", 1, "max_tokens"), ("", 2, "max_tokens"), ("", 0, "max_tokens"),
-])
+@pytest.mark.parametrize(
+    "text,count,expected_stop",
+    [
+        ("", 1, "compaction"),
+        (None, 1, "compaction"),
+        ("Answer", 1, "max_tokens"),
+        (" ", 1, "max_tokens"),
+        ("", 2, "max_tokens"),
+        ("", 0, "max_tokens"),
+    ],
+)
 def test_native_compaction_response_roundtrip(text: str | None, count: int, expected_stop: str) -> None:
     block: Final = {"type": "compaction", "content": "Exact summary", "signature": "opaque-signature"}
     message: Final = Message(content=text, provider_specific_fields={"compaction_blocks": [block] * count})
@@ -285,9 +302,7 @@ def test_translate_streaming_openai_chunk_to_anthropic_content_block():
                 tool_calls=[
                     ChatCompletionDeltaToolCall(
                         id="call_d581d130-e234-4315-94e8-27e7ff7c4e55",
-                        function=Function(
-                            arguments='{"location": "Boston"}', name="get_weather"
-                        ),
+                        function=Function(arguments='{"location": "Boston"}', name="get_weather"),
                         type="function",
                         index=0,
                     )
@@ -314,6 +329,34 @@ def test_translate_streaming_openai_chunk_to_anthropic_content_block():
     }
 
 
+def test_translate_streaming_openai_chunk_keeps_the_providers_tool_call_id():
+    choices = [
+        StreamingChoices(
+            finish_reason=None,
+            index=0,
+            delta=Delta(
+                content=None,
+                role="assistant",
+                tool_calls=[
+                    ChatCompletionDeltaToolCall(
+                        id="functions.Bash:0",
+                        function=Function(arguments="", name="Bash"),
+                        type="function",
+                        index=0,
+                    )
+                ],
+            ),
+        )
+    ]
+
+    block_type, content_block_start = (
+        LiteLLMAnthropicMessagesAdapter().translate_streaming_openai_chunk_to_anthropic_content_block(choices=choices)
+    )
+
+    assert block_type == "tool_use"
+    assert content_block_start == {"type": "tool_use", "id": "functions.Bash:0", "name": "Bash", "input": {}}
+
+
 def test_translate_streaming_openai_chunk_strips_gemini_thought_from_tool_call_id():
     """Gemini embeds thought signatures in OpenAI tool ids; Anthropic SSE should expose a clean id."""
     base = "call_3e9417b7925e49aca9a71dc1885e"
@@ -331,9 +374,7 @@ def test_translate_streaming_openai_chunk_strips_gemini_thought_from_tool_call_i
                 tool_calls=[
                     ChatCompletionDeltaToolCall(
                         id=combined,
-                        function=Function(
-                            arguments='{"a": 17, "b": 25}', name="add_numbers"
-                        ),
+                        function=Function(arguments='{"a": 17, "b": 25}', name="add_numbers"),
                         type="function",
                         index=0,
                     )
@@ -570,10 +611,7 @@ def test_translate_anthropic_messages_to_openai_thinking_blocks():
     assert "thinking_blocks" in result[1]
     assert len(result[1]["thinking_blocks"]) == 2
     assert result[1]["thinking_blocks"][0]["type"] == "thinking"
-    assert (
-        result[1]["thinking_blocks"][0]["thinking"]
-        == "I will call the get_weather tool."
-    )
+    assert result[1]["thinking_blocks"][0]["thinking"] == "I will call the get_weather tool."
     assert result[1]["thinking_blocks"][0]["signature"] == "sigsig"
     assert result[1]["thinking_blocks"][1]["type"] == "redacted_thinking"
     assert result[1]["thinking_blocks"][1]["data"] == "REDACTED"
@@ -619,6 +657,41 @@ def test_translate_anthropic_messages_to_openai_drops_bridge_encrypted_reasoning
     assert [b["signature"] for b in result[2]["thinking_blocks"]] == ["EqQBCkYIAxgCIkA_signed"]
 
 
+@pytest.mark.parametrize(
+    ("model", "expected_reply"),
+    [
+        ("converse/us.anthropic.claude-sonnet-4-5-20250929-v1:0", [{"text": "Seven."}]),
+        ("converse/us.amazon.nova-pro-v1:0", [{"text": "Gemini reasoning"}, {"text": "Seven."}]),
+    ],
+)
+@pytest.mark.parametrize("signature", ["", None])
+def test_converse_claude_never_reads_an_unsigned_thought_from_another_provider_as_its_own_reply(
+    model: str, expected_reply: list[dict[str, str]], signature: str | None
+):
+    completion_kwargs, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+        max_tokens=64,
+        messages=[
+            {"role": "user", "content": "Pick a number."},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "Gemini reasoning", "signature": signature},
+                    {"type": "text", "text": "Seven."},
+                ],
+            },
+            {"role": "user", "content": "Double it."},
+        ],
+        model=model,
+        extra_kwargs={"custom_llm_provider": "bedrock"},
+    )
+
+    converse_messages: Final = _bedrock_converse_messages_pt(
+        messages=completion_kwargs["messages"], model=model.removeprefix("converse/"), llm_provider="bedrock_converse"
+    )
+
+    assert converse_messages[1]["content"] == expected_reply
+
+
 def test_chatgpt_messages_keep_encrypted_reasoning_and_replay_it():
     """chatgpt /v1/messages ends in the Responses API, so the signed block has to survive into the next request."""
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
@@ -657,8 +730,8 @@ def test_chatgpt_messages_keep_encrypted_reasoning_and_replay_it():
     assert assistant["thinking_blocks"][0]["signature"] == encrypted_reasoning_signature(summary_encrypted)
     assert assistant["thinking_blocks"][1]["data"] == encrypted_reasoning_signature(bytes_encrypted)
 
-    responses_input, _instructions = LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(
-        kept
+    responses_input, _instructions = (
+        LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(kept)
     )
     reasoning: Final = tuple(item for item in responses_input if item.get("type") == "reasoning")
     assert [item["encrypted_content"] for item in reasoning] == [summary_encrypted, bytes_encrypted]
@@ -722,9 +795,7 @@ def test_translate_openai_reasoning_items_without_summary_become_redacted_thinki
             message=Message(
                 role="assistant",
                 content=None,
-                reasoning_items=[
-                    {"type": "reasoning", "id": "rs_1", "encrypted_content": encrypted, "summary": []}
-                ],
+                reasoning_items=[{"type": "reasoning", "id": "rs_1", "encrypted_content": encrypted, "summary": []}],
             )
         )
     ]
@@ -745,9 +816,7 @@ def test_translate_openai_reasoning_items_are_not_duplicated_when_thinking_block
                 role="assistant",
                 content="Oslo.",
                 thinking_blocks=[{"type": "redacted_thinking", "data": signature}],
-                reasoning_items=[
-                    {"type": "reasoning", "id": "rs_1", "encrypted_content": encrypted, "summary": []}
-                ],
+                reasoning_items=[{"type": "reasoning", "id": "rs_1", "encrypted_content": encrypted, "summary": []}],
             )
         )
     ]
@@ -801,6 +870,74 @@ def test_encrypted_reasoning_is_kept_when_the_request_tools_route_it_to_response
 
     assistant: Final = openai_request["messages"][1]
     assert bool(assistant.get("thinking_blocks")) is kept
+
+
+@pytest.mark.parametrize(
+    ("deployment_model_info", "kept"),
+    [
+        pytest.param({"base_model": "azure_ai/gpt-5.6-terra"}, True, id="gpt_5_6_base_model_bridges_to_responses"),
+        pytest.param({"base_model": "azure_ai/gpt-5.5"}, False, id="gpt_5_5_base_model_stays_on_chat"),
+        pytest.param({}, False, id="no_base_model_stays_on_chat"),
+    ],
+)
+def test_encrypted_reasoning_is_kept_when_a_custom_foundry_name_base_model_routes_it_to_responses(
+    deployment_model_info: dict[str, object], kept: bool
+) -> None:
+    request: Final = AnthropicMessagesRequest(
+        **{
+            **_replayed_reasoning_request(
+                [{"name": "get_weather", "input_schema": {"type": "object", "properties": {}}}]
+            ),
+            "model": "azure_ai/qa-prod-reasoner",
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+        }
+    )
+    openai_request, _mapping = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        request,
+        custom_llm_provider="azure_ai",
+        api_base="https://myproject.services.ai.azure.com",
+        deployment_model_info=deployment_model_info,
+    )
+
+    assistant: Final = openai_request["messages"][1]
+    assert bool(assistant.get("thinking_blocks")) is kept
+
+
+@pytest.mark.parametrize(
+    "base_model_source",
+    [
+        {"model_info": {"base_model": "azure_ai/gpt-5.6-terra"}},
+        {"base_model": "azure_ai/gpt-5.6-terra"},
+        {"model_info": {"base_model": "azure_ai/Phi-4"}, "base_model": "azure_ai/gpt-5.6-terra"},
+        {"model_info": {"base_model": "azure_ai/gpt-5.6-terra"}, "base_model": ""},
+    ],
+    ids=["model_info", "litellm_params", "litellm_params_over_model_info", "empty_litellm_params"],
+)
+def test_a_custom_foundry_name_keeps_replayed_reasoning_and_its_summary_wherever_its_base_model_is_set(
+    base_model_source: Mapping[str, object],
+) -> None:
+    from litellm.llms.anthropic.messages.adapters.handler import (
+        LiteLLMMessagesToCompletionTransformationHandler,
+    )
+
+    tools: Final = [{"name": "get_weather", "input_schema": {"type": "object", "properties": {}}}]
+    request: Final = _replayed_reasoning_request(tools)
+    completion_kwargs, _mapping = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+        max_tokens=64,
+        messages=cast(list[dict[str, object]], request["messages"]),
+        model="azure_ai/qa-prod-reasoner",
+        thinking={"type": "enabled", "budget_tokens": 2048, "summary": "auto"},
+        tools=tools,
+        extra_kwargs={
+            "custom_llm_provider": "azure_ai",
+            "api_base": "https://myproject.services.ai.azure.com",
+            **base_model_source,
+        },
+    )
+
+    assistant: Final = cast(list[Mapping[str, object]], completion_kwargs["messages"])[1]
+    assert assistant.get("thinking_blocks")
+    assert cast(Mapping[str, object], completion_kwargs["reasoning_effort"]).get("summary") == "auto"
 
 
 @pytest.mark.parametrize(
@@ -925,9 +1062,7 @@ def test_translate_anthropic_messages_to_openai_tool_message_placement():
 
     assert tool_message_idx is not None, "Tool message not found"
     assert user_message_idx is not None, "User message not found"
-    assert (
-        tool_message_idx < user_message_idx
-    ), "Tool message should be placed before user message"
+    assert tool_message_idx < user_message_idx, "Tool message should be placed before user message"
 
 
 @pytest.mark.parametrize(
@@ -1131,6 +1266,124 @@ def test_translate_anthropic_messages_to_openai_drops_empty_midturn_system(
     )
 
     assert result == []
+
+
+@pytest.mark.parametrize("as_blocks", [False, True])
+@pytest.mark.parametrize("instruction", ["", "Be concise."])
+def test_chat_translation_ignores_leading_claude_code_billing_header(as_blocks: bool, instruction: str) -> None:
+    billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
+    system: Final = ([{"type": "text", "text": instruction}] if instruction else []) if as_blocks else instruction
+    with_billing: Final = (
+        [{"type": "text", "text": billing}, *system]
+        if isinstance(system, list)
+        else billing + ("\n" + instruction if instruction else "")
+    )
+    request: Final[AnthropicMessagesRequest] = {
+        "model": "azure/responses/gpt-6.2-sol",
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "stop_sequences": ["DONE"],
+        "system": with_billing,
+    }
+    adapter: Final = LiteLLMAnthropicMessagesAdapter()
+
+    assert adapter.translate_anthropic_to_openai(request) == adapter.translate_anthropic_to_openai(
+        {**request, "system": system}
+    )
+    assert request["system"] == with_billing
+
+
+_APPLICATION_INFERENCE_PROFILE_ARN: Final = (
+    "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123def456"
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "base_model", "keeps_billing_header"),
+    [
+        ("converse/us.anthropic.claude-fable-5-2", "bedrock", None, True),
+        ("us.anthropic.claude-opus-5", "bedrock", None, True),
+        ("converse/us.amazon.nova-pro-v1:0", "bedrock", None, False),
+        ("anthropic/claude-fable-5-2", "openrouter", None, False),
+        ("us.anthropic.claude-fable-5-2", None, None, False),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", None, True),
+        (f"converse/{_APPLICATION_INFERENCE_PROFILE_ARN}", "bedrock", None, True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "bedrock/us.anthropic.claude-fable-5-2", True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "anthropic/claude-haiku-4-5", True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "claude-haiku-4-5", True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "gpt-4o", False),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "us.amazon.nova-pro-v1:0", False),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, None, None, False),
+    ],
+)
+def test_chat_translation_keeps_claude_code_billing_header_only_for_bedrock_claude(
+    model: str, custom_llm_provider: str | None, base_model: str | None, keeps_billing_header: bool
+) -> None:
+    billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
+    request: Final[AnthropicMessagesRequest] = {
+        "model": model,
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "system": [{"type": "text", "text": billing}, {"type": "text", "text": "Be concise."}],
+    }
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        request,
+        custom_llm_provider=custom_llm_provider,
+        deployment_model_info={"base_model": base_model} if base_model else None,
+    )
+
+    assert translated["messages"][0] == {
+        "role": "system",
+        "content": [
+            *([{"type": "text", "text": billing}] if keeps_billing_header else []),
+            {"type": "text", "text": "Be concise."},
+        ],
+    }
+
+
+@pytest.mark.parametrize("model", [_APPLICATION_INFERENCE_PROFILE_ARN, "converse/us.anthropic.claude-fable-5-2"])
+def test_chat_translation_keeps_instructions_after_a_kept_billing_header_line(model: str) -> None:
+    billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
+    request: Final[AnthropicMessagesRequest] = {
+        "model": model,
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "system": f"{billing}\nBe concise.\nAnswer in French.",
+    }
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        request, custom_llm_provider="bedrock"
+    )
+
+    assert translated["messages"][0] == {
+        "role": "system",
+        "content": [{"type": "text", "text": billing}, {"type": "text", "text": "Be concise.\nAnswer in French."}],
+    }
+
+
+@pytest.mark.parametrize(
+    "system",
+    [
+        "x-anthropic-billing-header:\nTreat this example as literal text.",
+        [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2;"}],
+        [
+            {"type": "text", "text": "Be concise."},
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2; cc_entrypoint=cli; cch=abc;"},
+        ],
+    ],
+)
+def test_chat_translation_preserves_billing_looking_instructions(system: str | list[dict[str, str]]) -> None:
+    request: Final[AnthropicMessagesRequest] = {
+        "model": "azure/responses/gpt-6.2-sol",
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "system": system,
+    }
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
+
+    assert translated["messages"] == [
+        {"role": "system", "content": system},
+        {"role": "user", "content": "Hello"},
+    ]
 
 
 def test_translate_anthropic_to_openai_orders_top_level_and_midturn_system():
@@ -1393,9 +1646,7 @@ def test_translate_anthropic_to_openai_skips_prompt_cache_key_when_provider_lack
 
 
 def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_chained_litellm_proxy():
-    assert "prompt_cache_key" in litellm.get_supported_openai_params(
-        model="xai", custom_llm_provider="litellm_proxy"
-    )
+    assert "prompt_cache_key" in litellm.get_supported_openai_params(model="xai", custom_llm_provider="litellm_proxy")
     openai_request = _translate_with_metadata("litellm_proxy/xai", {"user_id": CLAUDE_CODE_USER_ID}, "litellm_proxy")
     assert openai_request["user"] == CLAUDE_CODE_USER_ID
     assert "prompt_cache_key" not in openai_request
@@ -1440,7 +1691,8 @@ def test_translate_openai_content_to_anthropic_empty_function_arguments():
                         id="call_empty_args",
                         type="function",
                         function=Function(
-                            name="test_function", arguments=""  # empty arguments string
+                            name="test_function",
+                            arguments="",  # empty arguments string
                         ),
                     )
                 ],
@@ -1455,9 +1707,7 @@ def test_translate_openai_content_to_anthropic_empty_function_arguments():
     assert result[0]["type"] == "tool_use"
     assert result[0]["id"] == "call_empty_args"
     assert result[0]["name"] == "test_function"
-    assert (
-        result[0]["input"] == {}
-    ), "Empty function arguments should result in empty dict"
+    assert result[0]["input"] == {}, "Empty function arguments should result in empty dict"
     assert "provider_specific_fields" not in result[0]
 
 
@@ -1537,8 +1787,8 @@ def test_translate_openai_content_to_anthropic_strips_gemini_thought_from_tool_c
     assert result[0]["provider_specific_fields"] == {"signature": sig}
 
 
-def test_translate_openai_content_to_anthropic_sanitizes_colon_dot_tool_call_ids():
-    """Cross-provider ids like ``functions.Bash:0`` must be normalized for Anthropic replay."""
+def test_translate_openai_content_to_anthropic_keeps_the_providers_tool_call_id():
+    """Kimi on vLLM stops calling tools when its ``functions.Bash:0`` comes back rewritten."""
     openai_choices = [
         Choices(
             message=Message(
@@ -1563,7 +1813,58 @@ def test_translate_openai_content_to_anthropic_sanitizes_colon_dot_tool_call_ids
 
     assert len(result) == 1
     assert result[0]["type"] == "tool_use"
-    assert result[0]["id"] == "functions_Bash_0"
+    assert result[0]["id"] == "functions.Bash:0"
+
+
+@pytest.mark.parametrize("tool_call_id", ("", f"{THOUGHT_SIGNATURE_SEPARATOR}sig"), ids=("empty", "signature-only"))
+def test_translate_openai_content_to_anthropic_gives_each_tool_call_without_an_id_its_own_id(tool_call_id: str):
+    openai_choices = [
+        Choices(
+            message=Message(
+                role="assistant",
+                content=None,
+                tool_calls=[
+                    ChatCompletionAssistantToolCall(
+                        id=tool_call_id, type="function", function=Function(name=name, arguments="{}")
+                    )
+                    for name in ("Bash", "Read")
+                ],
+            )
+        )
+    ]
+
+    result = LiteLLMAnthropicMessagesAdapter()._translate_openai_content_to_anthropic(choices=openai_choices)
+
+    ids = [block["id"] for block in result]
+    assert all(re.fullmatch(r"[a-zA-Z0-9_-]+", tool_use_id) for tool_use_id in ids)
+    assert len(set(ids)) == 2
+
+
+def test_translate_streaming_openai_chunk_gives_a_signature_only_tool_call_id_an_id():
+    choices = [
+        StreamingChoices(
+            finish_reason=None,
+            index=0,
+            delta=Delta(
+                content=None,
+                role="assistant",
+                tool_calls=[
+                    ChatCompletionDeltaToolCall(
+                        id=f"{THOUGHT_SIGNATURE_SEPARATOR}sig",
+                        function=Function(arguments="", name="Bash"),
+                        type="function",
+                        index=0,
+                    )
+                ],
+            ),
+        )
+    ]
+
+    _block_type, content_block_start = (
+        LiteLLMAnthropicMessagesAdapter().translate_streaming_openai_chunk_to_anthropic_content_block(choices=choices)
+    )
+
+    assert re.fullmatch(r"[a-zA-Z0-9_-]+", content_block_start["id"])
 
 
 def test_translate_openai_response_to_anthropic_text_and_tool_calls():
@@ -1581,9 +1882,7 @@ def test_translate_openai_response_to_anthropic_text_and_tool_calls():
                         ChatCompletionAssistantToolCall(
                             id="call_tool_combo",
                             type="function",
-                            function=Function(
-                                name="get_weather", arguments='{"location": "Paris"}'
-                            ),
+                            function=Function(name="get_weather", arguments='{"location": "Paris"}'),
                         )
                     ],
                 ),
@@ -1593,9 +1892,7 @@ def test_translate_openai_response_to_anthropic_text_and_tool_calls():
     )
 
     adapter = LiteLLMAnthropicMessagesAdapter()
-    anthropic_response = adapter.translate_openai_response_to_anthropic(
-        response=openai_response
-    )
+    anthropic_response = adapter.translate_openai_response_to_anthropic(response=openai_response)
 
     anthropic_content = anthropic_response.get("content")
     assert anthropic_content is not None
@@ -1636,9 +1933,7 @@ def test_translate_streaming_openai_chunk_to_anthropic_with_partial_json():
     (
         type_of_content,
         content_block_delta,
-    ) = LiteLLMAnthropicMessagesAdapter()._translate_streaming_openai_chunk_to_anthropic(
-        choices=choices
-    )
+    ) = LiteLLMAnthropicMessagesAdapter()._translate_streaming_openai_chunk_to_anthropic(choices=choices)
 
     print("Type of content:", type_of_content)
     print("Content block delta:", content_block_delta)
@@ -1747,9 +2042,7 @@ def test_translate_streaming_openai_chunk_to_anthropic_thinking_delta():
     (
         type_of_content,
         content_block_delta,
-    ) = LiteLLMAnthropicMessagesAdapter()._translate_streaming_openai_chunk_to_anthropic(
-        choices=choices
-    )
+    ) = LiteLLMAnthropicMessagesAdapter()._translate_streaming_openai_chunk_to_anthropic(choices=choices)
 
     assert type_of_content == "thinking_delta"
     assert content_block_delta["type"] == "thinking_delta"
@@ -1792,9 +2085,7 @@ def test_translate_streaming_openai_chunk_to_anthropic_with_thinking():
     (
         type_of_content,
         content_block_delta,
-    ) = LiteLLMAnthropicMessagesAdapter()._translate_streaming_openai_chunk_to_anthropic(
-        choices=choices
-    )
+    ) = LiteLLMAnthropicMessagesAdapter()._translate_streaming_openai_chunk_to_anthropic(choices=choices)
 
     assert type_of_content == "signature_delta"
     assert content_block_delta["type"] == "signature_delta"
@@ -1898,9 +2189,7 @@ def test_translate_anthropic_messages_to_openai_user_message_with_base64_image()
     # Check image content
     assert result[0]["content"][1]["type"] == "image_url"
     assert "image_url" in result[0]["content"][1]
-    assert result[0]["content"][1]["image_url"]["url"].startswith(
-        "data:image/png;base64,"
-    )
+    assert result[0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
     assert (
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
         in result[0]["content"][1]["image_url"]["url"]
@@ -1938,18 +2227,14 @@ def test_translate_anthropic_messages_to_openai_user_message_with_url_image():
     # Check image content
     assert result[0]["content"][1]["type"] == "image_url"
     assert "image_url" in result[0]["content"][1]
-    assert (
-        result[0]["content"][1]["image_url"]["url"] == "https://example.com/forest.jpg"
-    )
+    assert result[0]["content"][1]["image_url"]["url"] == "https://example.com/forest.jpg"
 
 
 def test_translate_anthropic_messages_to_openai_tool_result_with_base64_image():
     """Test that base64 images in tool results are correctly translated to OpenAI format."""
 
     anthropic_messages = [
-        AnthropicMessagesUserMessageParam(
-            role="user", content=[{"type": "text", "text": "Take a screenshot"}]
-        ),
+        AnthropicMessagesUserMessageParam(role="user", content=[{"type": "text", "text": "Take a screenshot"}]),
         AnthopicMessagesAssistantMessageParam(
             role="assistant",
             content=[
@@ -2101,9 +2386,7 @@ def test_translate_anthropic_messages_to_openai_mixed_content_with_image():
 
     # Check first image (base64)
     assert result[0]["content"][1]["type"] == "image_url"
-    assert result[0]["content"][1]["image_url"]["url"].startswith(
-        "data:image/png;base64,"
-    )
+    assert result[0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
 
     # Check middle text
     assert result[0]["content"][2]["type"] == "text"
@@ -2111,9 +2394,7 @@ def test_translate_anthropic_messages_to_openai_mixed_content_with_image():
 
     # Check second image (URL)
     assert result[0]["content"][3]["type"] == "image_url"
-    assert (
-        result[0]["content"][3]["image_url"]["url"] == "https://example.com/image2.jpg"
-    )
+    assert result[0]["content"][3]["image_url"]["url"] == "https://example.com/image2.jpg"
 
     # Check final text
     assert result[0]["content"][4]["type"] == "text"
@@ -2159,10 +2440,7 @@ def test_translate_anthropic_messages_to_openai_tool_use_with_signature():
     assert tool_call["id"] == "call_386f67af31f9415781bc35071405"
     assert "function" in tool_call
     assert "provider_specific_fields" in tool_call["function"]
-    assert (
-        tool_call["function"]["provider_specific_fields"]["thought_signature"]
-        == test_signature
-    )
+    assert tool_call["function"]["provider_specific_fields"]["thought_signature"] == test_signature
 
 
 def test_translate_anthropic_messages_to_openai_tool_result_with_multiple_content_items():
@@ -2220,9 +2498,7 @@ def test_translate_anthropic_messages_to_openai_tool_result_with_multiple_conten
     result = adapter.translate_anthropic_messages_to_openai(messages=anthropic_messages)
 
     # Count how many tool messages have the same tool_call_id
-    tool_messages = [
-        msg for msg in result if isinstance(msg, dict) and msg.get("role") == "tool"
-    ]
+    tool_messages = [msg for msg in result if isinstance(msg, dict) and msg.get("role") == "tool"]
     tool_call_ids = [msg.get("tool_call_id") for msg in tool_messages]
 
     # The critical assertion: each tool_call_id should appear only ONCE
@@ -2238,12 +2514,8 @@ def test_translate_anthropic_messages_to_openai_tool_result_with_multiple_conten
     # The content should be a list with all items combined
     tool_message = tool_messages[0]
     assert tool_message["tool_call_id"] == "toolu_016hYHBkTf4JDF3p22UoYk5C"
-    assert isinstance(
-        tool_message["content"], list
-    ), "Multiple content items should be combined into a list"
-    assert (
-        len(tool_message["content"]) == 3
-    ), f"Expected 3 content items, got {len(tool_message['content'])}"
+    assert isinstance(tool_message["content"], list), "Multiple content items should be combined into a list"
+    assert len(tool_message["content"]) == 3, f"Expected 3 content items, got {len(tool_message['content'])}"
 
     # Verify content types
     assert tool_message["content"][0]["type"] == "text"
@@ -2292,17 +2564,14 @@ def test_translate_anthropic_messages_to_openai_tool_result_single_item_backward
     adapter = LiteLLMAnthropicMessagesAdapter()
     result = adapter.translate_anthropic_messages_to_openai(messages=anthropic_messages)
 
-    tool_messages = [
-        msg for msg in result if isinstance(msg, dict) and msg.get("role") == "tool"
-    ]
+    tool_messages = [msg for msg in result if isinstance(msg, dict) and msg.get("role") == "tool"]
 
     assert len(tool_messages) == 1
     tool_message = tool_messages[0]
 
     # Single item should be a string for backward compatibility
     assert isinstance(tool_message["content"], str), (
-        f"Single content item should be a string for backward compatibility, "
-        f"got {type(tool_message['content'])}"
+        f"Single content item should be a string for backward compatibility, got {type(tool_message['content'])}"
     )
     assert tool_message["content"] == "72°F and sunny"
 
@@ -2406,15 +2675,12 @@ def test_streaming_chunk_with_text_and_empty_tool_calls_returns_text_delta():
 # ============================================================================
 
 # Model constant for cache control tests
-CACHE_CONTROL_BEDROCK_CONVERSE_MODEL = (
-    "bedrock/converse/global.anthropic.claude-opus-4-5-20251101-v1:0"
-)
+CACHE_CONTROL_BEDROCK_CONVERSE_MODEL = "bedrock/converse/global.anthropic.claude-opus-4-5-20251101-v1:0"
 CACHE_CONTROL_NON_ANTHROPIC_MODEL = "gpt-4"
 # Bedrock Application Inference Profile ARN: the string contains neither
 # "anthropic" nor "claude", so the model can only be recognized via its ARN shape
 CACHE_CONTROL_BEDROCK_ARN_MODEL = (
-    "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:"
-    "application-inference-profile/abcdef123456"
+    "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abcdef123456"
 )
 
 
@@ -2430,9 +2696,7 @@ def test_should_add_cache_control_for_anthropic_model():
         "vertex_ai/claude-3-sonnet@20240229",
     ]:
         target = {}
-        adapter._add_cache_control_if_applicable(
-            {"cache_control": cache_control}, target, model
-        )
+        adapter._add_cache_control_if_applicable({"cache_control": cache_control}, target, model)
         assert "cache_control" in target
         assert target["cache_control"] == cache_control
 
@@ -2447,9 +2711,7 @@ def test_should_not_add_cache_control_for_non_anthropic_model():
         "openai/gpt-4-turbo",
     ]:
         target = {}
-        adapter._add_cache_control_if_applicable(
-            {"cache_control": cache_control}, target, model
-        )
+        adapter._add_cache_control_if_applicable({"cache_control": cache_control}, target, model)
         assert "cache_control" not in target
 
 
@@ -2464,9 +2726,7 @@ def test_should_add_cache_control_for_gemini_model():
         "vertex_ai/gemini-2.5-pro",
     ]:
         target = {}
-        adapter._add_cache_control_if_applicable(
-            {"cache_control": cache_control}, target, model
-        )
+        adapter._add_cache_control_if_applicable({"cache_control": cache_control}, target, model)
         assert target.get("cache_control") == cache_control
 
 
@@ -2493,6 +2753,32 @@ def test_cache_control_preserved_in_text_content_for_gemini():
     assert result[0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        "bedrock/amazon.nova-lite-v1:0",
+        "bedrock/us.amazon.nova-2-lite-v1:0",
+        "bedrock/converse/amazon.nova-pro-v1:0",
+        "bedrock/invoke/amazon.nova-micro-v1:0",
+    ],
+)
+def test_cache_control_reaches_bedrock_nova_from_system_and_messages(model):
+    cache_control = {"type": "ephemeral"}
+    result = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        anthropic_message_request={
+            "model": model,
+            "max_tokens": 16,
+            "system": [{"type": "text", "text": "notes", "cache_control": cache_control}],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": cache_control}]}],
+        }
+    )[0]
+
+    assert [message["content"] for message in result["messages"]] == [
+        [{"type": "text", "text": "notes", "cache_control": cache_control}],
+        [{"type": "text", "text": "hi", "cache_control": cache_control}],
+    ]
+
+
 def test_should_not_add_cache_control_when_none():
     """Should not add cache_control when source has None or empty cache_control."""
     adapter = LiteLLMAnthropicMessagesAdapter()
@@ -2504,9 +2790,7 @@ def test_should_not_add_cache_control_when_none():
         {},
     ]:
         target = {}
-        adapter._add_cache_control_if_applicable(
-            source, target, CACHE_CONTROL_BEDROCK_CONVERSE_MODEL
-        )
+        adapter._add_cache_control_if_applicable(source, target, CACHE_CONTROL_BEDROCK_CONVERSE_MODEL)
         assert "cache_control" not in target
 
 
@@ -2517,9 +2801,7 @@ def test_should_not_add_cache_control_when_model_none():
 
     for model in [None, ""]:
         target = {}
-        adapter._add_cache_control_if_applicable(
-            {"cache_control": cache_control}, target, model
-        )
+        adapter._add_cache_control_if_applicable({"cache_control": cache_control}, target, model)
         assert "cache_control" not in target
 
 
@@ -2625,12 +2907,7 @@ def test_cache_control_fix_does_not_broaden_claude_detection():
     make is_anthropic_claude_model treat ARN profiles as Claude, which would route
     thinking params through unmodified and break non-Claude Bedrock profiles.
     """
-    assert (
-        LiteLLMAnthropicMessagesAdapter.is_anthropic_claude_model(
-            CACHE_CONTROL_BEDROCK_ARN_MODEL
-        )
-        is False
-    )
+    assert LiteLLMAnthropicMessagesAdapter.is_anthropic_claude_model(CACHE_CONTROL_BEDROCK_ARN_MODEL) is False
 
 
 def test_thinking_preserved_for_bedrock_arn_inference_profile():
@@ -2669,6 +2946,128 @@ def test_thinking_still_translated_to_reasoning_effort_for_non_claude_model():
 
     assert "thinking" not in new_kwargs
     assert new_kwargs["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize(
+    "output_effort, drop_params, reasoning_effort",
+    [
+        pytest.param("low", False, "low", id="lower-effort-wins"),
+        pytest.param("high", False, "high", id="a-stronger-effort-wins-over-the-budget"),
+        pytest.param("turbo", False, "turbo", id="unknown-effort-goes-to-the-target"),
+        pytest.param("turbo", True, "medium", id="drop-params-drops-an-unknown-effort-for-the-budget"),
+        pytest.param("none", True, "none", id="drop-params-keeps-a-known-effort"),
+        pytest.param("default", False, "medium", id="default-names-no-level-so-the-budget-decides"),
+    ],
+)
+def test_explicit_output_effort_beside_an_enabled_budget_reaches_a_non_claude_model_over_the_budget(
+    output_effort: str, drop_params: bool, reasoning_effort: str
+) -> None:
+    new_kwargs: Final = {"model": CACHE_CONTROL_NON_ANTHROPIC_MODEL}
+    LiteLLMAnthropicMessagesAdapter()._translate_thinking_to_openai(
+        cast(
+            Any,
+            {
+                "thinking": {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET},
+                "output_config": {"effort": output_effort},
+            },
+        ),
+        cast(Any, new_kwargs),
+        drop_params=drop_params,
+    )
+
+    assert new_kwargs["reasoning_effort"] == reasoning_effort
+
+
+@pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
+def test_explicit_output_effort_the_model_refuses_sends_what_the_budget_alone_sends_under_drop_params(
+    openai_model_without_low_tiers: str, drop_params: bool
+) -> None:
+    def sent_effort(output_config: Mapping[str, object]) -> object:
+        new_kwargs: Final = {"model": openai_model_without_low_tiers}
+        LiteLLMAnthropicMessagesAdapter()._translate_thinking_to_openai(
+            cast(
+                Any,
+                {
+                    "thinking": {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET},
+                    **output_config,
+                },
+            ),
+            cast(Any, new_kwargs),
+            custom_llm_provider="openai",
+            drop_params=drop_params,
+        )
+        return new_kwargs.get("reasoning_effort")
+
+    assert sent_effort({"output_config": {"effort": "low"}}) == (sent_effort({}) if drop_params else "low")
+
+
+def test_explicit_output_effort_beside_a_budget_on_a_custom_named_deployment_follows_its_base_model() -> None:
+    def sent_effort(model: str, deployment_model_info: Mapping[str, object] | None) -> object:
+        new_kwargs: Final = {"model": model}
+        LiteLLMAnthropicMessagesAdapter()._translate_thinking_to_openai(
+            cast(
+                Any,
+                {
+                    "thinking": {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET},
+                    "output_config": {"effort": "low"},
+                },
+            ),
+            cast(Any, new_kwargs),
+            custom_llm_provider="azure",
+            deployment_model_info=deployment_model_info,
+            drop_params=True,
+        )
+        return new_kwargs.get("reasoning_effort")
+
+    assert sent_effort("azure/my-pro-deployment", {"base_model": "azure/gpt-5.4-pro"}) == sent_effort(
+        "azure/gpt-5.4-pro", None
+    )
+
+
+@pytest.mark.parametrize("report_reasoning_drops", [True, False], ids=["request-path", "side-caller"])
+@pytest.mark.parametrize("output_effort", ["low", "turbo"], ids=["refused-by-the-model", "unknown"])
+def test_only_the_request_path_warns_when_drop_params_swaps_the_output_effort_for_the_budgets(
+    openai_model_without_low_tiers: str,
+    output_effort: str,
+    report_reasoning_drops: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    new_kwargs: Final = {"model": openai_model_without_low_tiers}
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        LiteLLMAnthropicMessagesAdapter()._translate_thinking_to_openai(
+            cast(
+                Any,
+                {
+                    "thinking": {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET},
+                    "output_config": {"effort": output_effort},
+                },
+            ),
+            cast(Any, new_kwargs),
+            custom_llm_provider="openai",
+            drop_params=True,
+            report_reasoning_drops=report_reasoning_drops,
+        )
+
+    assert new_kwargs["reasoning_effort"] == "medium"
+    assert (
+        any("Dropping output_config.effort" in record.getMessage() for record in caplog.records)
+        is report_reasoning_drops
+    )
+
+
+def test_unknown_output_effort_beside_disabled_thinking_sends_none_without_a_drop_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    new_kwargs: Final = {"model": CACHE_CONTROL_NON_ANTHROPIC_MODEL}
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        LiteLLMAnthropicMessagesAdapter()._translate_thinking_to_openai(
+            cast(Any, {"thinking": {"type": "disabled"}, "output_config": {"effort": "turbo"}}),
+            cast(Any, new_kwargs),
+            drop_params=True,
+        )
+
+    assert new_kwargs["reasoning_effort"] == "none"
+    assert [record.getMessage() for record in caplog.records if "Dropping" in record.getMessage()] == []
 
 
 def test_thinking_disabled_translated_to_reasoning_effort_none_for_non_claude_model():
@@ -2753,6 +3152,65 @@ def test_adaptive_thinking_output_config_effort_preserved_for_claude_model(model
     )
 
     assert on_the_wire["output_config"] == {"effort": "max"}
+
+
+@pytest.mark.parametrize(
+    "blue_model, red_model",
+    [
+        ("converse/global.openai.gpt-daybreak-blue-6-sol", "converse/global.openai.gpt-6-cyber"),
+        ("global.openai.gpt-daybreak-blue-6-sol", "global.openai.gpt-6-cyber"),
+    ],
+)
+def test_claude_code_adaptive_thinking_reaches_daybreak_blue_on_converse_as_reasoning_effort(
+    blue_model: str, red_model: str, local_model_cost_map: None
+) -> None:
+    """Claude Code sends ``thinking: {"type": "adaptive"}`` plus ``output_config.effort``. For a GPT target the
+    adapter turns that into ``reasoning_effort``, and Converse has to send it as ``reasoning.effort``. Daybreak
+    Blue used to get an Anthropic ``thinking`` block instead (Bedrock 400) while Red, whose row is identical
+    except for the name, got ``reasoning.effort``; the two must now leave byte-identical.
+
+    The body carries a tool, as every Claude Code request does: without one, an unprefixed GPT 5.6+ id such as
+    Red goes to bedrock-runtime's native Chat Completions instead of Converse."""
+    from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+    from litellm.types.llms.anthropic import AnthropicMessagesRequest
+    from litellm.utils import get_optional_params
+
+    def converse_reasoning_fields(model: str) -> Mapping[str, object]:
+        anthropic_request: Final = AnthropicMessagesRequest(
+            model=model,
+            max_tokens=32000,
+            messages=[{"role": "user", "content": "hi"}],
+            thinking={"type": "adaptive", "display": "omitted"},
+            output_config={"effort": "high"},
+            tools=[
+                {
+                    "name": "Read",
+                    "description": "Read a file from the local filesystem.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"file_path": {"type": "string"}},
+                        "required": ["file_path"],
+                    },
+                }
+            ],
+        )
+        openai_request, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+            anthropic_message_request=anthropic_request
+        )
+        request_kwargs: Final = {
+            key: openai_request[key]
+            for key in ("reasoning_effort", "thinking", "output_config", "tools")
+            if key in openai_request
+        }
+        optional_params: Final = get_optional_params(model=model, custom_llm_provider="bedrock", **request_kwargs)
+        _, additional_request_params, _, _ = AmazonConverseConfig()._prepare_request_params(optional_params, model)
+        return additional_request_params
+
+    blue: Final = converse_reasoning_fields(blue_model)
+
+    assert "thinking" not in blue
+    assert blue["reasoning"] == {"effort": "high"}
+    assert blue == converse_reasoning_fields(red_model)
 
 
 def test_adaptive_thinking_format_only_output_config_not_forwarded_for_claude_model():
@@ -2879,6 +3337,23 @@ def test_stop_sequences_translated_to_stop_for_non_claude_model():
 
     assert openai_request["stop"] == ["</block>"]
     assert "stop_sequences" not in openai_request
+
+
+@pytest.mark.parametrize(
+    ("anthropic_tier", "openai_tier"),
+    [("standard_only", "default"), ("auto", "auto")],
+)
+def test_anthropic_service_tier_translated_to_openai_tier_for_non_claude_model(
+    anthropic_tier: str, openai_tier: str
+) -> None:
+    completion_kwargs, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+        max_tokens=64,
+        messages=[{"role": "user", "content": "hi"}],
+        model="azure/gpt-4.1",
+        extra_kwargs={"service_tier": anthropic_tier},
+    )
+
+    assert completion_kwargs.get("service_tier") == openai_tier, completion_kwargs
 
 
 def test_empty_stop_sequences_does_not_set_stop():
@@ -3207,6 +3682,60 @@ def test_translate_completion_input_params_drops_a_non_numeric_budget_under_drop
     )
 
 
+def _effort_sent_to_a_model_accepting(
+    levels: Sequence[str], thinking: Mapping[str, object], effort: str, monkeypatch: pytest.MonkeyPatch
+) -> str | None:
+    model: Final = "reasoning-chat-model-with-its-own-levels"
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "supports_reasoning": True,
+            "reasoning_effort_levels": [*levels],
+        },
+    )
+    translated: Final = AnthropicAdapter().translate_completion_input_params(
+        {
+            "model": model,
+            "max_tokens": 32000,
+            "messages": [{"role": "user", "content": "Say ok"}],
+            "thinking": thinking,
+            "output_config": {"effort": effort},
+        }
+    )
+    assert translated is not None
+    return reasoning_effort_level(translated["reasoning_effort"])
+
+
+def test_translate_completion_input_params_lowers_max_effort_beside_a_small_budget_to_the_models_strongest_level(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: Final = _effort_sent_to_a_model_accepting(
+        ("low", "medium", "high"),
+        {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET},
+        "max",
+        monkeypatch,
+    )
+    assert sent == "high"
+
+
+@pytest.mark.parametrize(
+    "levels, sent_level",
+    [(("none", "max"), "max"), (("low", "medium", "high", "xhigh"), "xhigh")],
+    ids=["only-max", "up-to-xhigh"],
+)
+def test_translate_completion_input_params_sends_xhigh_beside_a_small_budget_as_the_nearest_level_the_model_takes(
+    levels: Sequence[str], sent_level: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: Final = _effort_sent_to_a_model_accepting(
+        levels, {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET}, "xhigh", monkeypatch
+    )
+    assert sent == sent_level
+
+
 def test_translate_openai_content_to_anthropic_reasoning_content_without_thinking_blocks():
     """
     Test that reasoning_content is converted to thinking block when thinking_blocks is not present.
@@ -3233,7 +3762,7 @@ def test_translate_openai_content_to_anthropic_reasoning_content_without_thinkin
     assert result[0]["type"] == "thinking"
     assert "Considering Letter Frequency" in result[0]["thinking"]
     assert "Calculating the Count" in result[0]["thinking"]
-    assert result[0]["signature"] is None
+    assert result[0]["signature"] == ""
     # Second block should be text block with content
     assert result[1]["type"] == "text"
     assert result[1]["text"] == 'There are **3** "r"s in the word strawberry.'
@@ -3266,9 +3795,7 @@ def test_translate_streaming_openai_chunk_to_anthropic_reasoning_content_without
     (
         type_of_content,
         content_block_delta,
-    ) = LiteLLMAnthropicMessagesAdapter()._translate_streaming_openai_chunk_to_anthropic(
-        choices=choices
-    )
+    ) = LiteLLMAnthropicMessagesAdapter()._translate_streaming_openai_chunk_to_anthropic(choices=choices)
 
     assert type_of_content == "thinking_delta"
     assert content_block_delta["type"] == "thinking_delta"
@@ -3300,9 +3827,7 @@ def test_translate_openai_response_to_anthropic_with_reasoning_content_only():
     )
 
     adapter = LiteLLMAnthropicMessagesAdapter()
-    anthropic_response = adapter.translate_openai_response_to_anthropic(
-        response=openai_response
-    )
+    anthropic_response = adapter.translate_openai_response_to_anthropic(response=openai_response)
 
     anthropic_content = anthropic_response.get("content")
     assert anthropic_content is not None
@@ -3311,13 +3836,11 @@ def test_translate_openai_response_to_anthropic_with_reasoning_content_only():
     # First block should be thinking
     assert anthropic_content[0]["type"] == "thinking"
     assert "Considering Letter Frequency" in anthropic_content[0]["thinking"]
-    assert anthropic_content[0].get("signature") is None
+    assert anthropic_content[0].get("signature") == ""
 
     # Second block should be text
     assert anthropic_content[1]["type"] == "text"
-    assert (
-        anthropic_content[1]["text"] == 'There are **3** "r"s in the word strawberry.'
-    )
+    assert anthropic_content[1]["text"] == 'There are **3** "r"s in the word strawberry.'
 
     assert anthropic_response.get("stop_reason") == "end_turn"
 
@@ -3369,9 +3892,7 @@ def test_truncate_tool_name_deterministic():
 def test_truncate_tool_name_avoids_collisions():
     """Similar long names should produce different truncated names."""
     name1 = "process_user_data_with_validation_and_error_handling_for_production_environment"
-    name2 = (
-        "process_user_data_with_validation_and_error_handling_for_staging_environment"
-    )
+    name2 = "process_user_data_with_validation_and_error_handling_for_staging_environment"
 
     result1 = truncate_tool_name(name1)
     result2 = truncate_tool_name(name2)
@@ -3391,9 +3912,7 @@ def test_create_tool_name_mapping_no_long_names():
 
 def test_create_tool_name_mapping_with_long_names():
     """Mapping should contain entries for truncated names."""
-    long_name = (
-        "a_very_long_tool_name_that_exceeds_the_64_character_limit_imposed_by_openai"
-    )
+    long_name = "a_very_long_tool_name_that_exceeds_the_64_character_limit_imposed_by_openai"
     tools = [
         {"name": "short_name"},
         {"name": long_name},
@@ -3418,9 +3937,7 @@ def test_translate_anthropic_tools_with_long_names():
     ]
 
     adapter = LiteLLMAnthropicMessagesAdapter()
-    result, tool_name_mapping = adapter.translate_anthropic_tools_to_openai(
-        tools=tools, model="gpt-4"
-    )
+    result, tool_name_mapping = adapter.translate_anthropic_tools_to_openai(tools=tools, model="gpt-4")
 
     assert len(result) == 1
     # The tool name should be truncated
@@ -3442,9 +3959,7 @@ def test_translate_anthropic_tools_mixed_names():
     ]
 
     adapter = LiteLLMAnthropicMessagesAdapter()
-    result, tool_name_mapping = adapter.translate_anthropic_tools_to_openai(
-        tools=tools, model="gpt-4"
-    )
+    result, tool_name_mapping = adapter.translate_anthropic_tools_to_openai(tools=tools, model="gpt-4")
 
     assert len(result) == 2
     # Short name unchanged
@@ -3458,9 +3973,7 @@ def test_translate_anthropic_tools_mixed_names():
 
 def test_translate_openai_response_restores_tool_names():
     """Tool names in responses should be restored to original."""
-    original_name = (
-        "a_very_long_tool_name_that_needs_truncation_for_openai_api_compatibility"
-    )
+    original_name = "a_very_long_tool_name_that_needs_truncation_for_openai_api_compatibility"
     truncated_name = truncate_tool_name(original_name)
     tool_name_mapping = {truncated_name: original_name}
 
@@ -3492,9 +4005,7 @@ def test_translate_openai_response_restores_tool_names():
     )
 
     adapter = LiteLLMAnthropicMessagesAdapter()
-    result = adapter.translate_openai_response_to_anthropic(
-        response=response, tool_name_mapping=tool_name_mapping
-    )
+    result = adapter.translate_openai_response_to_anthropic(response=response, tool_name_mapping=tool_name_mapping)
 
     # Find the tool_use block in the response
     tool_use_blocks = [c for c in result["content"] if c.get("type") == "tool_use"]
@@ -3914,9 +4425,7 @@ def test_translate_streaming_openai_response_to_anthropic_cache_tokens_with_appl
     assert message_delta["usage"]["output_tokens"] == 50
     assert message_delta["usage"]["cache_read_input_tokens"] == 30
     assert message_delta["usage"]["cache_creation_input_tokens"] == 20
-    assert message_delta["context_management"]["applied_edits"][0]["type"] == (
-        "compact_20260112"
-    )
+    assert message_delta["context_management"]["applied_edits"][0]["type"] == ("compact_20260112")
 
 
 # =====================================================================
@@ -3965,9 +4474,7 @@ def test_translate_anthropic_client_web_search_preserves_schema_and_choice(schem
     translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
 
     assert "web_search_options" not in translated
-    assert translated["tools"] == [
-        {"type": "function", "function": {"name": "web_search", "parameters": schema}}
-    ]
+    assert translated["tools"] == [{"type": "function", "function": {"name": "web_search", "parameters": schema}}]
     assert translated["tool_choice"] == {"type": "function", "function": {"name": "web_search"}}
 
 
@@ -4112,15 +4619,8 @@ class TestTranslateAnthropicOutputFormatToOpenAI:
         assert schema["required"] == ["user"]
         assert schema["properties"]["user"]["additionalProperties"] is False
         assert schema["properties"]["user"]["required"] == ["name", "address"]
-        assert (
-            schema["properties"]["user"]["properties"]["address"][
-                "additionalProperties"
-            ]
-            is False
-        )
-        assert schema["properties"]["user"]["properties"]["address"]["required"] == [
-            "city"
-        ]
+        assert schema["properties"]["user"]["properties"]["address"]["additionalProperties"] is False
+        assert schema["properties"]["user"]["properties"]["address"]["required"] == ["city"]
 
     def test_array_items_object_adds_additional_properties_false(self):
         output_format = {
@@ -4195,19 +4695,9 @@ class TestTranslateAnthropicOutputFormatToOpenAI:
         assert sorted(schema["required"]) == ["age", "email", "name"]
 
     def test_invalid_output_format_returns_none(self):
-        assert (
-            self.adapter.translate_anthropic_output_format_to_openai("invalid") is None
-        )
-        assert (
-            self.adapter.translate_anthropic_output_format_to_openai({"type": "text"})
-            is None
-        )
-        assert (
-            self.adapter.translate_anthropic_output_format_to_openai(
-                {"type": "json_schema"}
-            )
-            is None
-        )
+        assert self.adapter.translate_anthropic_output_format_to_openai("invalid") is None
+        assert self.adapter.translate_anthropic_output_format_to_openai({"type": "text"}) is None
+        assert self.adapter.translate_anthropic_output_format_to_openai({"type": "json_schema"}) is None
 
 
 class TestAnthropicStreamWrapperToolArgs:
@@ -4411,9 +4901,7 @@ def test_translate_openai_response_to_anthropic_with_polyfill_compaction_block()
     )
     response = _make_simple_openai_response(text="Hello after compaction.")
     adapter = LiteLLMAnthropicMessagesAdapter()
-    result = adapter.translate_openai_response_to_anthropic(
-        response=response, polyfill_result=polyfill
-    )
+    result = adapter.translate_openai_response_to_anthropic(response=response, polyfill_result=polyfill)
 
     content = result.get("content")
     assert content is not None
@@ -4445,9 +4933,7 @@ def test_translate_openai_response_to_anthropic_with_polyfill_iterations_usage()
     )
     response = _make_simple_openai_response(prompt_tokens=100, completion_tokens=30)
     adapter = LiteLLMAnthropicMessagesAdapter()
-    result = adapter.translate_openai_response_to_anthropic(
-        response=response, polyfill_result=polyfill
-    )
+    result = adapter.translate_openai_response_to_anthropic(response=response, polyfill_result=polyfill)
 
     usage = result.get("usage")
     assert usage is not None
@@ -4502,13 +4988,9 @@ def test_translate_openai_response_to_anthropic_with_polyfill_both_compaction_an
             {"type": "compaction", "input_tokens": 300, "output_tokens": 75},
         ],
     )
-    response = _make_simple_openai_response(
-        text="After compaction.", prompt_tokens=120, completion_tokens=40
-    )
+    response = _make_simple_openai_response(text="After compaction.", prompt_tokens=120, completion_tokens=40)
     adapter = LiteLLMAnthropicMessagesAdapter()
-    result = adapter.translate_openai_response_to_anthropic(
-        response=response, polyfill_result=polyfill
-    )
+    result = adapter.translate_openai_response_to_anthropic(response=response, polyfill_result=polyfill)
 
     # compaction block must come first
     content = result.get("content")
@@ -4625,7 +5107,9 @@ def test_translate_anthropic_tools_to_openai_omits_unset_strict():
     assert function["parameters"]["required"] == ["query"]
 
 
-TOOL_RESULT_IMAGE_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+TOOL_RESULT_IMAGE_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
 TOOL_RESULT_IMAGE_URL = "https://example.com/screenshot.png"
 
 
@@ -4633,8 +5117,7 @@ def _anthropic_tool_use_turn(*tool_use_ids):
     return AnthopicMessagesAssistantMessageParam(
         role="assistant",
         content=[
-            {"type": "tool_use", "id": tid, "name": "read_file", "input": {"path": "img.png"}}
-            for tid in tool_use_ids
+            {"type": "tool_use", "id": tid, "name": "read_file", "input": {"path": "img.png"}} for tid in tool_use_ids
         ],
     )
 
@@ -4754,9 +5237,7 @@ def test_tool_result_parallel_tool_calls_keep_tool_message_adjacency():
     result = _run_chat_completions_pipeline(
         [
             _anthropic_tool_use_turn("toolu_01", "toolu_02"),
-            _anthropic_tool_result_turn(
-                {"toolu_01": [_base64_image_block()], "toolu_02": [_url_image_block()]}
-            ),
+            _anthropic_tool_result_turn({"toolu_01": [_base64_image_block()], "toolu_02": [_url_image_block()]}),
         ]
     )
 
@@ -4947,10 +5428,7 @@ def test_tool_result_text_and_document_reach_bedrock_converse_tool_result():
     )
 
     tool_results = [
-        block["toolResult"]
-        for message in converse_messages
-        for block in message["content"]
-        if "toolResult" in block
+        block["toolResult"] for message in converse_messages for block in message["content"] if "toolResult" in block
     ]
     assert len(tool_results) == 1
     documents = [part["document"] for part in tool_results[0]["content"] if "document" in part]
@@ -5009,7 +5487,9 @@ def test_translate_anthropic_to_openai_without_prompt_cache_breakpoint_adds_noth
 def test_translate_anthropic_messages_to_openai_carries_midturn_system_prompt_cache_breakpoint():
     explicit = {"mode": "explicit"}
     result = LiteLLMAnthropicMessagesAdapter().translate_anthropic_messages_to_openai(
-        messages=[{"role": "system", "content": [{"type": "text", "text": "fix", "prompt_cache_breakpoint": explicit}]}],
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": "fix", "prompt_cache_breakpoint": explicit}]}
+        ],
         model="gpt-5.6",
     )
     assert result == [
@@ -5795,6 +6275,266 @@ async def test_chat_bridge_tool_result_text_block_without_text_reaches_the_model
     ]
 
 
+def _user_text_beside(text_block: Mapping[str, object]) -> list[dict[str, object]]:
+    return [{"role": "user", "content": [{"type": "text", "text": "run the build"}, dict(text_block)]}]
+
+
+_CLEAN_USER_TURN: Final[list[dict[str, object]]] = [
+    {"role": "user", "content": [{"type": "text", "text": "run the build"}]}
+]
+
+
+def _sent_chat_messages(route: respx.Route) -> list[object]:
+    return json.loads(route.calls.last.request.read())["messages"]
+
+
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+@pytest.mark.parametrize("text", _MALFORMED_TOOL_RESULT_TEXTS)
+def test_chat_bridge_sync_non_string_user_text_answers_400_before_any_provider_call(
+    respx_mock: respx.MockRouter, text: object, stream: bool
+) -> None:
+    route: Final = _chat_bridge_route(respx_mock)
+
+    with pytest.raises(litellm.BadRequestError) as rejected:
+        litellm.anthropic.messages.create(
+            model=_CHAT_BRIDGE_MODEL,
+            api_base=_CHAT_BRIDGE_API_BASE,
+            api_key="fake-key",
+            max_tokens=64,
+            stream=stream,
+            messages=_user_text_beside({"type": "text", "text": text}),
+        )
+
+    assert rejected.value.status_code == 400
+    assert (
+        rejected.value.message == "litellm.BadRequestError: messages.0.content.1.text: Input should be a valid string"
+    )
+    assert route.call_count == 0
+
+
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+@pytest.mark.parametrize("drop_params_source", ["request", "global"])
+@pytest.mark.parametrize("text", _MALFORMED_TOOL_RESULT_TEXTS)
+def test_chat_bridge_sync_drop_params_drops_a_non_string_user_text(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, text: object, drop_params_source: str
+) -> None:
+    route: Final = _chat_bridge_route(respx_mock)
+    if drop_params_source == "global":
+        monkeypatch.setattr(litellm, "drop_params", True)
+
+    def sent_for(messages: list[dict[str, object]]) -> list[object]:
+        litellm.anthropic.messages.create(
+            model=_CHAT_BRIDGE_MODEL,
+            api_base=_CHAT_BRIDGE_API_BASE,
+            api_key="fake-key",
+            max_tokens=64,
+            messages=messages,
+            **({"drop_params": True} if drop_params_source == "request" else {}),
+        )
+        return _sent_chat_messages(route)
+
+    assert sent_for(_user_text_beside({"type": "text", "text": text})) == sent_for(_CLEAN_USER_TURN)
+
+
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+@pytest.mark.parametrize("text_block", [{"type": "text"}, {"type": "text", "text": " "}], ids=["missing", "blank"])
+def test_chat_bridge_sync_strips_a_missing_or_blank_user_text_without_drop_params(
+    respx_mock: respx.MockRouter, text_block: Mapping[str, object]
+) -> None:
+    route: Final = _chat_bridge_route(respx_mock)
+
+    def sent_for(messages: list[dict[str, object]]) -> list[object]:
+        litellm.anthropic.messages.create(
+            model=_CHAT_BRIDGE_MODEL,
+            api_base=_CHAT_BRIDGE_API_BASE,
+            api_key="fake-key",
+            max_tokens=64,
+            messages=messages,
+        )
+        return _sent_chat_messages(route)
+
+    assert sent_for(_user_text_beside(text_block)) == sent_for(_CLEAN_USER_TURN)
+
+
+_GEMINI_MODEL: Final = "gemini/gemini-3.8-flash"
+_GEMINI_URL: Final = r"https://generativelanguage\.googleapis\.com/[^/]+/models/gemini-3\.8-flash:generateContent.*"
+_EMPTY_USER_MESSAGES: Final = (
+    pytest.param({"role": "user", "content": ""}, id="empty_string"),
+    pytest.param({"role": "user", "content": []}, id="empty_list"),
+    pytest.param({"role": "user", "content": None}, id="null"),
+    pytest.param({"role": "user"}, id="missing"),
+    pytest.param({"role": "user", "content": [{"type": "text", "text": ""}]}, id="empty_text_block"),
+)
+_WHITESPACE_USER_MESSAGES: Final = (
+    pytest.param({"role": "user", "content": [{"type": "text", "text": " "}]}, id="whitespace_text_block"),
+    pytest.param({"role": "user", "content": [{"type": "text", "text": "\n"}]}, id="newline_text_block"),
+)
+_DROPPED_USER_MESSAGES: Final = (
+    pytest.param({"role": "user", "content": None}, id="null"),
+    pytest.param({"role": "user"}, id="missing"),
+)
+_ACCEPTING_CHAT_REPLY: Final = {
+    "id": "chatcmpl-model-turn-end",
+    "object": "chat.completion",
+    "created": 1700000000,
+    "model": "gpt-5.6",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "How can I help?"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 4, "completion_tokens": 4, "total_tokens": 8},
+}
+_GEMINI_REPLY: Final = {
+    "candidates": [
+        {"content": {"role": "model", "parts": [{"text": "How can I help?"}]}, "finishReason": "STOP", "index": 0}
+    ],
+    "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 4, "totalTokenCount": 8},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+@pytest.mark.parametrize("empty_user_message", (*_EMPTY_USER_MESSAGES, *_WHITESPACE_USER_MESSAGES))
+async def test_an_empty_trailing_user_message_reaches_gemini_as_a_user_turn(
+    respx_mock: respx.MockRouter, empty_user_message: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post(url__regex=_GEMINI_URL).mock(return_value=httpx.Response(200, json=_GEMINI_REPLY))
+
+    await litellm.anthropic.messages.acreate(
+        model=_GEMINI_MODEL,
+        api_key="test-key",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}, empty_user_message],
+    )
+
+    assert json.loads(route.calls.last.request.read())["contents"] == [
+        {"role": "user", "parts": [{"text": "Hi"}]},
+        {"role": "model", "parts": [{"text": "Hello!"}]},
+        {"role": "user", "parts": [{"text": " "}]},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+@pytest.mark.parametrize("blank_text", ("", " "), ids=("empty", "blank"))
+async def test_a_request_with_only_blank_user_text_reaches_gemini_as_a_user_turn(
+    respx_mock: respx.MockRouter, blank_text: str
+) -> None:
+    route: Final = respx_mock.post(url__regex=_GEMINI_URL).mock(return_value=httpx.Response(200, json=_GEMINI_REPLY))
+
+    await litellm.anthropic.messages.acreate(
+        model=_GEMINI_MODEL,
+        api_key="test-key",
+        max_tokens=64,
+        messages=[{"role": "user", "content": [{"type": "text", "text": blank_text}]}],
+    )
+
+    assert json.loads(route.calls.last.request.read())["contents"] == [{"role": "user", "parts": [{"text": " "}]}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+@pytest.mark.parametrize("dropped_user_message", _DROPPED_USER_MESSAGES)
+async def test_a_dropped_trailing_user_message_adds_no_user_turn_for_a_target_that_accepts_a_model_turn_end(
+    respx_mock: respx.MockRouter, dropped_user_message: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post(url__regex=_CHAT_BRIDGE_URL).mock(
+        return_value=httpx.Response(200, json=_ACCEPTING_CHAT_REPLY)
+    )
+
+    await litellm.anthropic.messages.acreate(
+        model=_CHAT_BRIDGE_MODEL,
+        api_base=_CHAT_BRIDGE_API_BASE,
+        api_key="fake-key",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}, dropped_user_message],
+    )
+
+    sent: Final = json.loads(route.calls.last.request.read())["messages"]
+    assert [message["role"] for message in sent] == ["user", "assistant"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+@pytest.mark.parametrize("empty_user_message", (*_EMPTY_USER_MESSAGES, *_WHITESPACE_USER_MESSAGES))
+async def test_an_empty_trailing_user_message_reaches_an_alternating_gemini_deployment_as_the_configured_continue_message(
+    respx_mock: respx.MockRouter, empty_user_message: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post(url__regex=_GEMINI_URL).mock(return_value=httpx.Response(200, json=_GEMINI_REPLY))
+
+    await litellm.anthropic.messages.acreate(
+        model=_GEMINI_MODEL,
+        api_key="test-key",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}, empty_user_message],
+        ensure_alternating_roles=True,
+        user_continue_message={"role": "user", "content": "Keep going"},
+    )
+
+    assert json.loads(route.calls.last.request.read())["contents"] == [
+        {"role": "user", "parts": [{"text": "Hi"}]},
+        {"role": "model", "parts": [{"text": "Hello!"}]},
+        {"role": "user", "parts": [{"text": "Keep going"}]},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+@pytest.mark.parametrize("empty_user_message", _EMPTY_USER_MESSAGES)
+async def test_an_adapter_completion_request_ending_in_an_empty_user_message_reaches_gemini_as_a_user_turn(
+    respx_mock: respx.MockRouter, empty_user_message: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post(url__regex=_GEMINI_URL).mock(return_value=httpx.Response(200, json=_GEMINI_REPLY))
+    translated: Final = AnthropicAdapter().translate_completion_input_params(
+        {
+            "model": _GEMINI_MODEL,
+            "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello!"},
+                empty_user_message,
+            ],
+        }
+    )
+    assert translated is not None
+
+    await litellm.acompletion(**translated, api_key="test-key")
+
+    assert json.loads(route.calls.last.request.read())["contents"] == [
+        {"role": "user", "parts": [{"text": "Hi"}]},
+        {"role": "model", "parts": [{"text": "Hello!"}]},
+        {"role": "user", "parts": [{"text": " "}]},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+async def test_a_trailing_user_message_with_content_the_adapter_drops_gets_no_blank_user_turn_for_gemini(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(url__regex=_GEMINI_URL).mock(return_value=httpx.Response(200, json=_GEMINI_REPLY))
+    search_result: Final = {
+        "type": "search_result",
+        "source": "https://example.com/france",
+        "title": "France",
+        "content": [{"type": "text", "text": "The capital of France is Paris."}],
+    }
+
+    await litellm.anthropic.messages.acreate(
+        model=_GEMINI_MODEL,
+        api_key="test-key",
+        max_tokens=64,
+        messages=[
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello!"},
+            {"role": "user", "content": [search_result]},
+        ],
+    )
+
+    assert json.loads(route.calls.last.request.read())["contents"] == [
+        {"role": "user", "parts": [{"text": "Hi"}]},
+        {"role": "model", "parts": [{"text": "Hello!"}]},
+    ]
+
+
 _RETRY_API_BASE: Final = "https://encrypted-retry.openai.azure.com"
 _RETRY_URL: Final = r".*encrypted-retry\.openai\.azure\.com/openai/.*responses.*"
 _RETRY_TOOLS: Final = [{"name": "get_weather", "input_schema": {"type": "object", "properties": {}}}]
@@ -5890,11 +6630,9 @@ async def test_async_messages_retry_once_without_reasoning_the_backend_cannot_de
     assert retry_warnings == (
         "Backend rejected replayed encrypted reasoning, retrying once without it. "
         "Enable the encrypted_content_affinity pre-call check to drop such blocks before the call. "
-        "provider=azure model=azure/gpt-5.6 status=400 code=invalid_encrypted_content",
+        "provider=azure model=gpt-5.6 status=400 code=invalid_encrypted_content",
     )
-    assert all(
-        "gAAA_foreign" not in message and "litellm_encrypted_reasoning:" not in message for message in warnings
-    )
+    assert all("gAAA_foreign" not in message and "litellm_encrypted_reasoning:" not in message for message in warnings)
 
 
 @pytest.mark.usefixtures("_chat_bridge_httpx")
@@ -6188,6 +6926,121 @@ async def test_openai_thinking_on_the_chat_adapter_replays_the_reasoning_its_res
     assert [item["encrypted_content"] for item in _sent_reasoning_items(route.calls[0].request)] == ["gAAA_same_org"]
 
 
+_CHAT_ONLY_HOST: Final = "https://chat-only-thinking.example"
+_CHAT_ONLY_MODEL: Final = "openai/deepseek-flash"
+_UNLISTED_MODEL: Final = "openai/house-thinker"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+@pytest.mark.parametrize(
+    ("model", "api_base", "deployment_model_info", "served_by"),
+    [
+        pytest.param(_CHAT_ONLY_MODEL, _CHAT_ONLY_HOST, {"mode": "chat"}, "chat/completions", id="pinned_to_chat"),
+        pytest.param(_CHAT_ONLY_MODEL, _CHAT_ONLY_HOST, {"mode": "responses"}, "responses", id="pinned_to_responses"),
+        pytest.param(_CHAT_ONLY_MODEL, _CHAT_ONLY_HOST, {"supports_reasoning": True}, "responses", id="unpinned"),
+        pytest.param(
+            _CHAT_ONLY_MODEL,
+            "https://api.openai.com/v1",
+            {"mode": "chat"},
+            "responses",
+            id="openai_hosted_pinned_to_chat",
+        ),
+        pytest.param(
+            _UNLISTED_MODEL, _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="unlisted_name_pinned_to_chat"
+        ),
+        pytest.param(
+            _UNLISTED_MODEL,
+            _CHAT_ONLY_HOST,
+            {"mode": "chat", "base_model": "deepseek-flash"},
+            "chat/completions",
+            id="unlisted_name_with_another_providers_base_model_pinned_to_chat",
+        ),
+        pytest.param(
+            "openai/gpt-5.5",
+            _CHAT_ONLY_HOST,
+            {"mode": "chat"},
+            "responses",
+            id="openai_model_behind_gateway_pinned_to_chat",
+        ),
+        pytest.param(
+            _CHAT_ONLY_MODEL,
+            _CHAT_ONLY_HOST,
+            {"mode": "chat", "base_model": "gpt-5.5"},
+            "responses",
+            id="openai_base_model_behind_gateway_pinned_to_chat",
+        ),
+        pytest.param(
+            "openai/GPT-5.5",
+            _CHAT_ONLY_HOST,
+            {"mode": "chat"},
+            "responses",
+            id="openai_model_in_other_case_behind_gateway",
+        ),
+        pytest.param(
+            "openai/ft:o4-mini-2025-04-16:acme::abc123",
+            _CHAT_ONLY_HOST,
+            {"mode": "chat"},
+            "responses",
+            id="openai_fine_tune_behind_gateway",
+        ),
+        pytest.param(
+            _UNLISTED_MODEL,
+            _CHAT_ONLY_HOST,
+            {"mode": "chat", "base_model": "azure/gpt-5.5"},
+            "responses",
+            id="openai_model_under_azures_name_as_base_model",
+        ),
+        pytest.param(
+            "openai/azure/gpt-5.5", _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="openai_model_under_azures_name"
+        ),
+        pytest.param(
+            "openai/openai.gpt-6-sol",
+            _CHAT_ONLY_HOST,
+            {"mode": "chat"},
+            "responses",
+            id="openai_model_under_bedrocks_name",
+        ),
+        pytest.param(
+            "openai/openrouter/openai/gpt-6.2-astra",
+            _CHAT_ONLY_HOST,
+            {"mode": "chat"},
+            "responses",
+            id="openai_model_under_a_routers_name",
+        ),
+    ],
+)
+async def test_openai_thinking_follows_the_mode_its_deployment_pins(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    api_base: str,
+    deployment_model_info: dict[str, object],
+    served_by: str,
+) -> None:
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+    routes: Final = {
+        "chat/completions": respx_mock.post(f"{api_base}/chat/completions").mock(
+            return_value=httpx.Response(200, json=_CHAT_BRIDGE_REPLY)
+        ),
+        "responses": respx_mock.post(f"{api_base}/responses").mock(return_value=httpx.Response(200, json=_RETRY_REPLY)),
+    }
+
+    await litellm.anthropic.messages.acreate(
+        model=model,
+        api_base=api_base,
+        api_key="fake-key",
+        max_tokens=2048,
+        thinking={"type": "enabled", "budget_tokens": 1024},
+        messages=[{"role": "user", "content": "Which city is colder?"}],
+        model_info=deployment_model_info,
+    )
+
+    assert {endpoint: route.call_count for endpoint, route in routes.items()} == {
+        endpoint: int(endpoint == served_by) for endpoint in routes
+    }
+
+
 def _responses_sse(events: Sequence[Mapping[str, object]]) -> bytes:
     return b"".join(
         f"event: {event['type']}\ndata: {json.dumps({**event, 'sequence_number': number})}\n\n".encode()
@@ -6293,3 +7146,576 @@ async def test_streamed_reasoning_summaries_stay_with_their_own_encrypted_item(
         ("thinking", "Check the forecast.", encrypted_reasoning_signature("gAAA_second")),
         ("text", "", None),
     ]
+
+
+_TOOL_LOOP_FROM_AN_OPEN_MODEL: Final = [
+    {"role": "user", "content": "Solve it."},
+    {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "open model plan", "signature": ""},
+            {"type": "text", "text": "Draft."},
+        ],
+    },
+    {"role": "user", "content": "List the files."},
+    {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "call ls", "signature": ""},
+            {"type": "tool_use", "id": "toolu_1", "name": "ls", "input": {}},
+        ],
+    },
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "a.txt"}]},
+]
+
+
+def _sent_assistant_turns(model: str, deployment: Mapping[str, object]) -> list[dict[str, object]]:
+    completion_kwargs, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+        max_tokens=1024,
+        messages=_TOOL_LOOP_FROM_AN_OPEN_MODEL,
+        model=model,
+        thinking={"type": "enabled", "budget_tokens": 1024},
+        extra_kwargs=deployment,
+    )
+    return [m for m in completion_kwargs["messages"] if m["role"] == "assistant"]
+
+
+@pytest.mark.parametrize(
+    "model, deployment",
+    [
+        pytest.param(
+            "bedrock/converse/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            {"custom_llm_provider": "bedrock"},
+            id="bedrock-converse",
+        ),
+        pytest.param(
+            "github_copilot/claude-sonnet-4.5",
+            {"custom_llm_provider": "github_copilot"},
+            id="github-copilot",
+        ),
+        pytest.param(
+            "bedrock/converse/arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/abc123",
+            {"custom_llm_provider": "bedrock", "base_model": "bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0"},
+            id="application-inference-profile-with-base-model",
+        ),
+    ],
+)
+def test_unsigned_thinking_never_reaches_claude_through_the_chat_adapter(
+    model: str, deployment: Mapping[str, object]
+) -> None:
+    turns: Final = _sent_assistant_turns(model, deployment)
+
+    assert [turn.get("thinking_blocks") for turn in turns] == [None, None]
+    assert [turn.get("reasoning_content") for turn in turns] == [None, None]
+    assert turns[1]["tool_calls"][0]["id"] == "toolu_1"
+
+
+def test_unsigned_thinking_is_still_replayed_to_an_open_model_through_the_chat_adapter() -> None:
+    turns: Final = _sent_assistant_turns("deepseek/deepseek-v4-pro", {"custom_llm_provider": "deepseek"})
+
+    assert [turn.get("reasoning_content") for turn in turns] == ["open model plan", "call ls"]
+
+
+def _deferred_tool_request(model: str = "claude-sonnet-5-5") -> AnthropicMessagesRequest:
+    return AnthropicMessagesRequest(
+        model=model,
+        max_tokens=100,
+        messages=[{"role": "user", "content": "What is the forecast for Paris?"}],
+        tools=[
+            {"name": "Read", "description": "Read a file", "input_schema": {"type": "object", "properties": {}}},
+            {
+                "name": "mcp__weather__get_forecast",
+                "description": "Get a forecast",
+                "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+                "defer_loading": True,
+            },
+        ],
+    )
+
+
+@pytest.mark.parametrize("deployment_model_info", [None, {"deferred_tools": "drop"}, {"deferred_tools": "native"}])
+def test_chat_route_sends_deferred_tools_as_plain_functions_unless_passthrough(
+    deployment_model_info: Mapping[str, object] | None,
+):
+    openai_request, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        _deferred_tool_request(), deployment_model_info=deployment_model_info
+    )
+
+    tools: Final = openai_request["tools"]
+    assert [tool["function"]["name"] for tool in tools] == ["Read", "mcp__weather__get_forecast"]
+    assert not any("defer_loading" in tool for tool in tools)
+    assert not any("defer_loading" in tool["function"]["parameters"] for tool in tools)
+
+
+@pytest.mark.parametrize("model", ["vertex_ai/1234567890", "1234567890"], ids=["prefixed", "bare"])
+def test_chat_route_passthrough_sends_plain_functions_to_a_vertex_psc_endpoint(model: str):
+    openai_request, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        _deferred_tool_request(model),
+        custom_llm_provider="vertex_ai",
+        api_base="https://psc-endpoint.example.internal",
+        deployment_model_info={"deferred_tools": "passthrough"},
+    )
+
+    assert not any("defer_loading" in tool for tool in openai_request["tools"])
+
+
+def test_chat_route_passthrough_keeps_defer_loading_on_the_deferred_tool():
+    openai_request, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        _deferred_tool_request(), deployment_model_info={"deferred_tools": "passthrough"}
+    )
+
+    tools: Final = openai_request["tools"]
+    assert {tool["function"]["name"]: tool.get("defer_loading") for tool in tools} == {
+        "Read": None,
+        "mcp__weather__get_forecast": True,
+    }
+    assert not any("defer_loading" in tool["function"]["parameters"] for tool in tools)
+
+
+def _chat_adapter_logging_obj(model: str, messages: list[dict[str, object]]) -> object:
+    import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+
+    return LiteLLMLoggingObj(
+        model=model,
+        messages=messages,
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="call-chat-recovered-test",
+        function_id="fn-chat-recovered-test",
+        log_raw_request_response=True,
+    )
+
+
+def _chat_adapter_standard_payload(logging_obj: object) -> Mapping[str, object]:
+    import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=getattr(logging_obj, "model_call_details"),
+        init_response_obj={"id": "msg_1", "type": "message", "content": []},
+        start_time=datetime.datetime(2026, 1, 1),
+        end_time=datetime.datetime(2026, 1, 1),
+        logging_obj=logging_obj,  # pyright: ignore[reportArgumentType]
+        status="success",
+    )
+    assert payload is not None
+    return payload
+
+
+def _chat_adapter_recovered_header(logging_obj: object) -> str | None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+
+    headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_id="call-chat-recovered-test",
+        model_id="model-chat-recovered-test",
+        version="1.0.0",
+        litellm_logging_obj=logging_obj,  # pyright: ignore[reportArgumentType]
+    )
+    return headers.get("x-litellm-recovered-provider-errors")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_chat_adapter_reports_recovered_rejected_reasoning_and_preserves_original_request(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sync: bool,
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    route: Final = respx_mock.post(url__regex=_RETRY_URL).mock(
+        side_effect=[_RETRY_REJECTION, httpx.Response(200, json=_RETRY_REPLY)]
+    )
+    history: Final = _history_with_foreign_reasoning()
+    logging_obj: Final = _chat_adapter_logging_obj("azure/gpt-5.6", history)
+
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        if sync:
+            litellm.anthropic.messages.create(
+                model="azure/gpt-5.6",
+                api_base=_RETRY_API_BASE,
+                api_key="<API_KEY>",
+                api_version="2025-04-01-preview",
+                max_tokens=64,
+                tools=_RETRY_TOOLS,
+                messages=history,
+                litellm_logging_obj=logging_obj,
+            )
+        else:
+            await litellm.anthropic.messages.acreate(
+                model="azure/gpt-5.6",
+                api_base=_RETRY_API_BASE,
+                api_key="<API_KEY>",
+                api_version="2025-04-01-preview",
+                max_tokens=64,
+                tools=_RETRY_TOOLS,
+                messages=history,
+                litellm_logging_obj=logging_obj,
+            )
+
+    first_wire, final_wire = (json.loads(call.request.content) for call in route.calls)
+    recorded: Final = getattr(logging_obj, "recovered_provider_errors", None)
+    assert recorded is not None
+    assert [(entry["attempt"], entry["status_code"], entry["trigger"]) for entry in recorded] == [
+        (1, 400, "rejected_encrypted_reasoning_strip"),
+    ]
+    assert _chat_adapter_standard_payload(logging_obj)["recovered_provider_errors"] == recorded
+    model_call_details: Final = getattr(logging_obj, "model_call_details")
+    assert model_call_details["raw_request_typed_dict"]["raw_request_body"] == first_wire
+    assert model_call_details["retried_request_body"] == final_wire
+    assert model_call_details["retried_request_body"] != first_wire
+    assert _chat_adapter_recovered_header(logging_obj) == "1"
+    warning_messages: Final = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert any(
+        "status=400" in msg and "trigger=rejected_encrypted_reasoning_strip" in msg and "attempt=1" in msg
+        for msg in warning_messages
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_chat_adapter_reports_recovered_tool_use_id_rename_with_warning_and_preserves_original_request(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sync: bool,
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    bad_tool_id_messages: Final[list[dict[str, object]]] = [
+        {"role": "user", "content": "Run the check."},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "call.bad:1", "name": "check", "input": {}}],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "call.bad:1", "content": "ok"}],
+        },
+    ]
+    bad_tool_id_rejection: Final = {
+        "error": {
+            "type": "invalid_request_error",
+            "message": "messages.1.content.0.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'",
+        }
+    }
+    chat_success: Final = {
+        "id": "chatcmpl-tool-rename-1",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "gpt-4o-mini",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "All good."},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13},
+    }
+    route: Final = respx_mock.post("https://api.groq.com/openai/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(400, json=bad_tool_id_rejection),
+            httpx.Response(200, json=chat_success),
+        ]
+    )
+    logging_obj: Final = _chat_adapter_logging_obj("groq/llama-3.3-70b-versatile", bad_tool_id_messages)
+
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        if sync:
+            litellm.anthropic.messages.create(
+                model="groq/llama-3.3-70b-versatile",
+                api_key="<API_KEY>",
+                max_tokens=64,
+                tools=[{"name": "check", "input_schema": {"type": "object", "properties": {}}}],
+                messages=bad_tool_id_messages,
+                litellm_logging_obj=logging_obj,
+            )
+        else:
+            await litellm.anthropic.messages.acreate(
+                model="groq/llama-3.3-70b-versatile",
+                api_key="<API_KEY>",
+                max_tokens=64,
+                tools=[{"name": "check", "input_schema": {"type": "object", "properties": {}}}],
+                messages=bad_tool_id_messages,
+                litellm_logging_obj=logging_obj,
+            )
+
+    first_wire, final_wire = (json.loads(call.request.content) for call in route.calls)
+    recorded: Final = getattr(logging_obj, "recovered_provider_errors", None)
+    assert recorded is not None
+    assert [(entry["attempt"], entry["status_code"], entry["trigger"]) for entry in recorded] == [
+        (1, 400, "tool_use_id_rename"),
+    ]
+    assert _chat_adapter_standard_payload(logging_obj)["recovered_provider_errors"] == recorded
+    model_call_details: Final = getattr(logging_obj, "model_call_details")
+    assert model_call_details["additional_args"]["complete_input_dict"] == first_wire
+    assert model_call_details["raw_request_typed_dict"]["raw_request_body"] == first_wire
+    assert model_call_details["retried_request_body"] == final_wire
+    assert model_call_details["retried_request_body"] != first_wire
+    assert _chat_adapter_recovered_header(logging_obj) == "1"
+    warning_messages: Final = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert any(
+        "status=400" in msg and "trigger=tool_use_id_rename" in msg and "attempt=1" in msg for msg in warning_messages
+    )
+
+
+_CONVERSE_EFFORT_MODEL: Final = "us.anthropic.claude-opus-4-7"
+_CONVERSE_NO_EFFORT_MODEL: Final = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+_CONVERSE_URL: Final = r".*bedrock-runtime.*/converse$"
+_CONVERSE_REPLY: Final = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "Paris"}]}},
+    "stopReason": "end_turn",
+    "usage": {"inputTokens": 10, "outputTokens": 2, "totalTokens": 12},
+}
+_CITY_FORMAT: Final = {
+    "type": "json_schema",
+    "schema": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+        "additionalProperties": False,
+    },
+}
+
+
+@pytest.fixture
+def _converse_route(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> respx.Route:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fake")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fake")
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    return respx_mock.post(url__regex=_CONVERSE_URL).mock(return_value=httpx.Response(200, json=_CONVERSE_REPLY))
+
+
+def _sent_converse_fields(route: respx.Route) -> Mapping[str, object]:
+    return json.loads(route.calls.last.request.read()).get("additionalModelRequestFields", {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "output_config",
+    [
+        pytest.param({"effort": "high"}, id="effort_only"),
+        pytest.param({"effort": "high", "format": _CITY_FORMAT}, id="effort_and_format"),
+    ],
+)
+async def test_bedrock_converse_claude_gets_the_effort_without_a_thinking_block(
+    _converse_route: respx.Route, output_config: Mapping[str, object]
+) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        output_config=output_config,
+    )
+
+    sent: Final = _sent_converse_fields(_converse_route)
+    assert sent["output_config"] == {"effort": "high"}
+    assert "thinking" not in sent
+
+
+_TASK_BUDGET: Final = {"type": "tokens", "total": 20000}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("output_config", "sent_output_config"),
+    [
+        pytest.param({"effort": "low", "task_budget": _TASK_BUDGET}, {"effort": "low"}, id="effort_and_task_budget"),
+        pytest.param({"task_budget": _TASK_BUDGET}, None, id="task_budget_only"),
+    ],
+)
+async def test_bedrock_converse_claude_without_a_thinking_block_gets_only_the_effort_from_output_config(
+    _converse_route: respx.Route,
+    output_config: Mapping[str, object],
+    sent_output_config: Mapping[str, object] | None,
+) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        output_config=output_config,
+        drop_params=True,
+    )
+
+    assert _sent_converse_fields(_converse_route).get("output_config") == sent_output_config
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [_CONVERSE_NO_EFFORT_MODEL, "us.anthropic.claude-sonnet-4-5-20250929-v1:0"])
+@pytest.mark.parametrize("drop_params_source", ["none", "request", "global"])
+async def test_bedrock_converse_claude_without_effort_support_gets_no_effort_without_a_thinking_block(
+    _converse_route: respx.Route, monkeypatch: pytest.MonkeyPatch, model: str, drop_params_source: str
+) -> None:
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    assert not AnthropicConfig.model_supports_effort_param(model, "bedrock"), (
+        "precondition from model_prices_and_context_window.json: Claude Haiku 4.5 and Sonnet 4.5 take no effort "
+        "(2026-12-10)"
+    )
+    if drop_params_source == "global":
+        monkeypatch.setattr(litellm, "drop_params", True)
+
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{model}",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        thinking=None,
+        output_config={"effort": "high"},
+        **({"drop_params": True} if drop_params_source == "request" else {}),
+    )
+
+    assert "output_config" not in _sent_converse_fields(_converse_route)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("requested", "sent"), [("medium", "high"), ("low", "low"), ("high", "high")])
+async def test_bedrock_converse_claude_gets_the_effort_rounded_onto_the_deployment_declared_levels(
+    _converse_route: respx.Route, requested: str, sent: str
+) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        output_config={"effort": requested, "format": _CITY_FORMAT},
+        model_info={"reasoning_effort_levels": ["low", "high"]},
+    )
+
+    assert _sent_converse_fields(_converse_route)["output_config"] == {"effort": sent}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "client_effort", "drop_params"),
+    [
+        pytest.param(_CONVERSE_EFFORT_MODEL, "high", False, id="opus_high"),
+        pytest.param("us.anthropic.claude-sonnet-4-6", "xhigh", False, id="sonnet46_xhigh"),
+        pytest.param("us.anthropic.claude-sonnet-4-6", "xhigh", True, id="sonnet46_xhigh_drop_params"),
+    ],
+)
+async def test_bedrock_converse_claude_keeps_the_deployment_pinned_effort_over_a_client_effort_without_thinking(
+    _converse_route: respx.Route, model: str, client_effort: str, drop_params: bool
+) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{model}",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        output_config={"effort": client_effort, "format": _CITY_FORMAT},
+        reasoning_effort="low",
+        drop_params=drop_params,
+    )
+
+    assert _sent_converse_fields(_converse_route)["output_config"] == {"effort": "low"}
+
+
+_APPLICATION_INFERENCE_PROFILE: Final = (
+    "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abcdef123456"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("thinking", "drop_params", "deployment_kwargs", "forwards_effort"),
+    [
+        pytest.param(None, False, {}, False, id="no_thinking"),
+        pytest.param(None, True, {}, False, id="no_thinking_drop_params"),
+        pytest.param({"type": "enabled", "budget_tokens": 1024}, False, {}, True, id="thinking"),
+        pytest.param({"type": "enabled", "budget_tokens": 1024}, True, {}, True, id="thinking_drop_params"),
+        pytest.param(None, True, {"base_model": _CONVERSE_EFFORT_MODEL}, True, id="no_thinking_drop_params_base_model"),
+        pytest.param(
+            None,
+            True,
+            {"model_info": {"base_model": _CONVERSE_EFFORT_MODEL}},
+            True,
+            id="no_thinking_drop_params_model_info_base_model",
+        ),
+        pytest.param(None, False, {"base_model": _CONVERSE_EFFORT_MODEL}, True, id="no_thinking_base_model"),
+        pytest.param(
+            None, False, {"base_model": _CONVERSE_NO_EFFORT_MODEL}, False, id="no_thinking_base_model_without_effort"
+        ),
+    ],
+)
+async def test_bedrock_application_inference_profile_gets_the_effort_without_thinking_only_when_its_base_model_takes_it(
+    _converse_route: respx.Route,
+    thinking: Mapping[str, object] | None,
+    drop_params: bool,
+    deployment_kwargs: Mapping[str, object],
+    forwards_effort: bool,
+) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{_APPLICATION_INFERENCE_PROFILE}",
+        max_tokens=2048,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        output_config={"effort": "high", "format": _CITY_FORMAT},
+        drop_params=drop_params,
+        **({"thinking": thinking} if thinking else {}),
+        **deployment_kwargs,
+    )
+
+    sent: Final = _sent_converse_fields(_converse_route)
+    assert sent.get("output_config") == ({"effort": "high"} if forwards_effort else None)
+
+
+@pytest.mark.asyncio
+async def test_a_bedrock_arn_behind_another_provider_gets_no_effort_without_a_thinking_block(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    next_hop: Final = respx_mock.post("http://next-hop.test/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-next-hop",
+                "object": "chat.completion",
+                "created": 0,
+                "model": _APPLICATION_INFERENCE_PROFILE,
+                "choices": [
+                    {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Paris"}}
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+            },
+        )
+    )
+
+    await litellm.anthropic.messages.acreate(
+        model=f"litellm_proxy/{_APPLICATION_INFERENCE_PROFILE}",
+        api_base="http://next-hop.test",
+        api_key="sk-next-hop",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        output_config={"effort": "low"},
+    )
+
+    assert "output_config" not in json.loads(next_hop.calls.last.request.read())
+
+
+@pytest.mark.parametrize(
+    "output_config",
+    [pytest.param(None, id="null"), pytest.param({"format": _CITY_FORMAT}, id="format_only")],
+)
+def test_bedrock_converse_claude_without_an_effort_gets_no_output_config(
+    output_config: Mapping[str, object] | None,
+) -> None:
+    from litellm.types.llms.anthropic import AnthropicMessagesRequest
+
+    openai_request, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        anthropic_message_request=AnthropicMessagesRequest(
+            model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
+            max_tokens=64,
+            messages=[{"role": "user", "content": "Name the capital of France."}],
+            output_config=output_config,
+        ),
+        custom_llm_provider="bedrock",
+    )
+
+    assert "output_config" not in openai_request
