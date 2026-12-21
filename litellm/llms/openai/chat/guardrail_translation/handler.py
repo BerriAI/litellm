@@ -336,34 +336,19 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         projected: Final = {**data, "messages": [row for row, _ in rows]}
         guarded: Final = await self.process_input_messages(projected, guardrail, logging_obj)
         returned: Final = as_object_list(guarded.get("messages"))
-        if returned is None or len(returned) != len(rows):
+        if returned is None:
             raise unappliable_request_rewrite(guardrail.guardrail_name)
-
-        def restore(index: int) -> object:
-            if not index or not rows[index - 1][1]:
-                return returned[index]
-            row: Final = _assistant_turn(returned[index])
-            note: Final = _assistant_turn(returned[index - 1])
-            if row is None or note is None:
-                raise unappliable_request_rewrite(guardrail.guardrail_name)
-            commentary: Final = note.get("content")
-            if not isinstance(commentary, str):
-                raise unappliable_request_rewrite(guardrail.guardrail_name)
-            fields: Final = as_str_mapping(row.get("provider_specific_fields")) or {}
-            retained: Final = {
-                key: value
-                for key, value in fields.items()
-                if key != "commentary_annotations" or commentary == original_notes[index - 1]
-            }
-            return {**row, "provider_specific_fields": {**retained, "commentary": commentary}}
-
-        restored: Final = tuple(restore(i) for i, (_, is_note) in enumerate(rows) if not is_note)
+        restored: Final = _rows_with_notes_restored(rows, original_notes, returned)
         data.update(
             {
                 **guarded,
-                "messages": [
-                    _written_back(original, message) for original, message in zip(messages, restored, strict=True)
-                ],
+                "messages": (
+                    list(returned)
+                    if restored is None
+                    else [
+                        _written_back(original, message) for original, message in zip(messages, restored, strict=True)
+                    ]
+                ),
             }
         )
         return data
@@ -1658,6 +1643,36 @@ def _guardrail_rows(message: Mapping[str, object]) -> Iterator[tuple[Mapping[str
     fields: Final = as_str_mapping(plain.get("provider_specific_fields")) or {}
     yield {"role": "assistant", "content": commentary}, True
     yield {**plain, "provider_specific_fields": {k: v for k, v in fields.items() if k != "commentary"}}, False
+
+
+def _answer_with_note(note: object, answer: object, original_note: object) -> Mapping[str, object] | None:
+    row: Final = _assistant_turn(answer)
+    note_turn: Final = _assistant_turn(note)
+    commentary: Final = None if note_turn is None else note_turn.get("content")
+    if row is None or not isinstance(commentary, str):
+        return None
+    fields: Final = as_str_mapping(row.get("provider_specific_fields")) or {}
+    retained: Final = {
+        key: value for key, value in fields.items() if key != "commentary_annotations" or commentary == original_note
+    }
+    return {**row, "provider_specific_fields": {**retained, "commentary": commentary}}
+
+
+def _rows_with_notes_restored(
+    rows: Sequence[tuple[Mapping[str, object], bool]], original_notes: Sequence[object], returned: Sequence[object]
+) -> tuple[object, ...] | None:
+    if len(returned) != len(rows):
+        return None
+    answers: Final = MappingProxyType(
+        {
+            index: _answer_with_note(returned[index - 1], returned[index], original_notes[index - 1])
+            for index in range(1, len(rows))
+            if rows[index - 1][1]
+        }
+    )
+    if any(answer is None for answer in answers.values()):
+        return None
+    return tuple(answers.get(index, row) for index, row in enumerate(returned) if not rows[index][1])
 
 
 def _assistant_turn(message: object) -> Mapping[str, object] | None:

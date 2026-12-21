@@ -2160,6 +2160,22 @@ async def test_replayed_commentary_masked_without_changing_answer_or_other_field
 
 
 @pytest.mark.asyncio
+async def test_replayed_note_keeps_its_citations_when_the_guardrail_leaves_it_unchanged() -> None:
+    fields: Final = {
+        "commentary": "Checking moon",
+        "commentary_annotations": [{"start_index": 0, "end_index": 8, "url": "https://example.test/note"}],
+    }
+    message: Final = {"role": "assistant", "content": "Hello world", "provider_specific_fields": fields}
+
+    result: Final = await OpenAIChatCompletionsHandler().process_input_messages(
+        {"messages": [{"role": "user", "content": "Hi"}, message]},
+        TestOpenAIChatCompletionsHandlerStreamingOutput._world_masking_guardrail(),
+    )
+
+    assert result["messages"][1] == {**message, "content": "Hello [MASKED]", "provider_specific_fields": fields}
+
+
+@pytest.mark.asyncio
 async def test_second_guardrail_masks_the_callers_noted_message() -> None:
     class MaskMoon(CustomGuardrail):
         async def apply_guardrail(
@@ -2300,22 +2316,53 @@ class _StructuredHistoryRewriter(CustomGuardrail):
     "replacement",
     [
         ({"role": "assistant", "content": "Combined"},),
-        ({"role": "system", "content": "Summary"}, {"role": "assistant", "content": "Answer"}),
         (
+            {"role": "user", "content": "Hi"},
+            {"role": "system", "content": "Summary"},
+            {"role": "assistant", "content": "Answer"},
+            {"role": "user", "content": "And now?"},
+        ),
+        (
+            {"role": "user", "content": "Hi"},
             {"role": "assistant", "content": [{"type": "text", "text": "Summary"}]},
             {"role": "assistant", "content": "Answer"},
+            {"role": "user", "content": "And now?"},
+        ),
+        (
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Note"},
+            {"role": "user", "content": "Answer"},
+            {"role": "user", "content": "And now?"},
+        ),
+        ({"role": "system", "content": "Summary"}, {"role": "user", "content": "And now?"}),
+        (
+            {"role": "system", "content": "Policy"},
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Note"},
+            {"role": "assistant", "content": "Answer"},
+            {"role": "user", "content": "And now?"},
         ),
     ],
-    ids=["merged-turns", "note-changed-role", "multipart-note"],
+    ids=[
+        "merged-turns",
+        "note-changed-role",
+        "multipart-note",
+        "answer-changed-role",
+        "history-compressed",
+        "row-added",
+    ],
 )
-async def test_rejects_structured_rewrites_that_cannot_be_restored_to_a_commentary_field(
+async def test_sends_a_structured_rewrite_that_reshapes_the_noted_rows_as_the_guardrail_returned_it(
     replacement: tuple[AllMessageValues, ...],
 ) -> None:
-    message: Final = {"role": "assistant", "content": "Answer", "provider_specific_fields": {"commentary": "Note"}}
-    guardrail: Final = _StructuredHistoryRewriter(replacement)
-    with pytest.raises(UnappliableRequestRewrite) as error:
-        await OpenAIChatCompletionsHandler().process_input_messages({"messages": [message]}, guardrail)
-    assert error.value.guardrail_name == "history-rewriter"
+    noted: Final = {"role": "assistant", "content": "Answer", "provider_specific_fields": {"commentary": "Note"}}
+    data: Final = {
+        "messages": [{"role": "user", "content": "Hi"}, noted, {"role": "user", "content": "And now?"}],
+    }
+
+    await OpenAIChatCompletionsHandler().process_input_messages(data, _StructuredHistoryRewriter(replacement))
+
+    assert data["messages"] == list(replacement)
 
 
 @pytest.mark.asyncio
