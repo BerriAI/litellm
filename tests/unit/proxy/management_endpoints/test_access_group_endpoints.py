@@ -738,7 +738,8 @@ def test_delete_access_group_cleans_up_teams_and_keys(client_and_mocks):
     mock_access_group_table.delete.assert_awaited_once_with(where={"access_group_id": "ag-to-delete"})
 
 
-def test_delete_access_group_detaches_group_from_agents(client_and_mocks):
+@pytest.mark.parametrize("rename", [False, True])
+def test_delete_access_group_detaches_group_from_agents(client_and_mocks, rename: bool):
     """Delete strips the group from every agent that had it attached, so agents are not left
     pointing at a group that no longer exists (which would deny them every model, server and agent)."""
     client, mock_prisma, mock_access_group_table, _mock_cache, _mock_proxy_logging = client_and_mocks
@@ -751,14 +752,13 @@ def test_delete_access_group_detaches_group_from_agents(client_and_mocks):
     agent_with_group.agent_id = "agent-1"
     agent_with_group.access_group_ids = ["ag-keep", "ag-to-delete"]
     mock_agents_table.find_many = AsyncMock(return_value=[agent_with_group])
-    global_agent_registry.register_agent(
-        AgentResponse(
-            agent_id="agent-1",
-            agent_name="detach-test-agent",
-            agent_card_params={"name": "detach-test-agent", "url": "http://localhost:9", "version": "1"},
-            access_group_ids=["ag-keep", "ag-to-delete"],
-        )
+    original: Final = AgentResponse(
+        agent_id="agent-1",
+        agent_name="detach-test-agent",
+        agent_card_params={"name": "detach-test-agent", "url": "http://localhost:9", "version": "1"},
+        access_group_ids=["ag-keep", "ag-to-delete"],
     )
+    global_agent_registry.register_agent_from_db(original.model_dump())
 
     try:
         resp = client.delete("/v1/access_group/ag-to-delete")
@@ -772,8 +772,54 @@ def test_delete_access_group_detaches_group_from_agents(client_and_mocks):
         registered = global_agent_registry.get_agent_by_id("agent-1")
         assert registered is not None
         assert tuple(registered.access_group_ids or ()) == ("ag-keep",)
+
+        latest: Final = registered.model_copy(update={"agent_name": "detach-renamed"}) if rename else None
+        primary: Final = MagicMock(litellm_agentstable=MagicMock(find_unique=AsyncMock(return_value=latest)))
+        asyncio.run(global_agent_registry.apply_committed_agent(MagicMock(writer_db=primary), "agent-1", latest))
+        assert global_agent_registry.get_agent_list(("detach-test-agent", "detach-renamed")) == (
+            (latest,) if rename else ()
+        )
     finally:
         global_agent_registry.deregister_agent("detach-test-agent")
+        global_agent_registry.deregister_agent("detach-renamed")
+
+
+@pytest.mark.asyncio
+async def test_deletion_detaches_the_group_even_if_an_older_agent_read_finishes_later(
+    client_and_mocks: _ClientAndMocks, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.agent_endpoints import agent_registry
+    from litellm.proxy.management_endpoints.access_group_endpoints import delete_access_group
+
+    monkeypatch.setattr(agent_registry, "AGENT_RECONCILE_LOCK", asyncio.Lock())
+    _, client, groups, _, _ = client_and_mocks
+    agent: Final = AgentResponse(
+        agent_id="pending", agent_name="pending", agent_card_params={}, access_group_ids=["removed", "kept"]
+    )
+    started: Final = asyncio.Event()
+    deleted: Final = asyncio.Event()
+
+    async def read(*, where: object, include: object) -> AgentResponse:
+        started.set()
+        await deleted.wait()
+        return agent
+
+    client.writer_db.litellm_agentstable.find_unique = read
+    client.db.litellm_agentstable.find_many.return_value = [agent]
+    groups.find_unique.return_value = _make_access_group_record(access_group_id="removed")
+    groups.delete.side_effect = lambda **_: deleted.set()
+    admin: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    pending: Final = asyncio.create_task(global_agent_registry.apply_committed_agent(client, agent.agent_id, agent))
+    try:
+        await started.wait()
+        await delete_access_group("removed", admin)
+        await pending
+        cached: Final = global_agent_registry.get_agent_by_id(agent.agent_id)
+        assert cached is not None and tuple(cached.access_group_ids or ()) == ("kept",)
+    finally:
+        deleted.set()
+        await pending
+        global_agent_registry.deregister_agent(agent.agent_name)
 
 
 def test_delete_access_group_without_attached_agents_leaves_agents_untouched(client_and_mocks):

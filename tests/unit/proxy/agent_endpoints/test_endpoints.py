@@ -182,7 +182,7 @@ def test_identity_settings_edit_preserves_runtime_configuration_on_readback(
 ) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
-    from tests.unit.proxy.agent_endpoints.test_agent_registry import _stored_agent_row
+    from tests.unit.proxy.agent_endpoints.test_agent_registry import _stored_agent_row, _transactional_prisma
 
     runtime: Final = {
         "agent_card_params": {} if cardless else _sample_agent_card_params(),
@@ -194,19 +194,11 @@ def test_identity_settings_edit_preserves_runtime_configuration_on_readback(
     }
     row: Final = _stored_agent_row(runtime)
     table: Final = _AgentPersistence(row)
-    from contextlib import asynccontextmanager
-
-    database: Final = SimpleNamespace(
-        litellm_agentstable=table,
-        litellm_verificationtoken=SimpleNamespace(find_many=AsyncMock(return_value=[])),
-    )
-
-    @asynccontextmanager
-    async def _tx():
-        yield database
-
-    database.tx = _tx
-    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=database, writer_db=database))
+    database: Final = _transactional_prisma()
+    database.db.litellm_agentstable = table
+    database.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test-only")
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", AgentRegistry())
 
     response: Final = client.request(
