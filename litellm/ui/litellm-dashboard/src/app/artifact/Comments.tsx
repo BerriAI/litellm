@@ -7,7 +7,8 @@ import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import { backgroundFetchClient, fetchClient } from "@/lib/http/api";
+import { backgroundFetchClient } from "@/lib/http/api";
+import { ApiError } from "@/lib/http/client";
 import type { components } from "@/lib/http/schema";
 import { toast } from "@/lib/toast";
 import { getLocalStorageItem, setLocalStorageItem } from "@/utils/localStorageUtils";
@@ -239,10 +240,10 @@ export function Comments({
     mutationFn: async (change: Change) => {
       if ("comment_id" in change) {
         const params = { path: { artifact_id: id, comment_id: change.comment_id } };
-        if (change.resolved === undefined) await fetchClient.DELETE(itemRoute, { params });
-        else await fetchClient.PATCH(itemRoute, { params, body: { resolved: change.resolved } });
+        if (change.resolved === undefined) await backgroundFetchClient.DELETE(itemRoute, { params });
+        else await backgroundFetchClient.PATCH(itemRoute, { params, body: { resolved: change.resolved } });
       } else {
-        await fetchClient.POST(route, { params: { path: { artifact_id: id } }, body: change });
+        await backgroundFetchClient.POST(route, { params: { path: { artifact_id: id } }, body: change });
       }
     },
     onSuccess: async (_, change) => {
@@ -252,8 +253,15 @@ export function Comments({
         setDeleting(undefined);
       } else setDraft((current) => (current === change ? { body: "" } : { ...current, body: "" }));
     },
-    onError: (error) => {
-      toast.error(error.message);
+    onError: (error, change) => {
+      const isReply = "parent_id" in change && change.parent_id;
+      if (error instanceof ApiError && error.status === 404 && isReply) {
+        toast.error(t("artifacts.comments.unavailable"));
+      } else if (error instanceof ApiError && typeof error.body === "string") {
+        toast.error(t("artifacts.comments.saveError"));
+      } else {
+        toast.error(error.message);
+      }
       void query.refetch();
     },
   });
