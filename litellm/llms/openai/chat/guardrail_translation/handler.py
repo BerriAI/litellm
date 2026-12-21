@@ -1193,10 +1193,14 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
             if isinstance(content, str) and content_idx_optional is None:
                 # Replace string content with guardrail response
+                if guardrail_response != content:
+                    _drop_thinking_text_segments(choice)
                 choice.message.content = guardrail_response
 
             elif isinstance(content, list) and content_idx_optional is not None:
                 # Replace specific text item in list content
+                if guardrail_response != content[content_idx_optional]["text"]:
+                    _drop_thinking_text_segments(choice)
                 content[content_idx_optional]["text"] = guardrail_response
 
     async def _apply_guardrail_responses_to_output_tool_calls(
@@ -1631,6 +1635,14 @@ def _write_choice_json_mode_preamble_text(choice: Choices | StreamingChoices, pr
     payload: Final = choice.message if isinstance(choice, Choices) else choice.delta
     existing: Final = as_str_mapping(payload.provider_specific_fields) or {}
     payload.provider_specific_fields = {**existing, JSON_MODE_PREAMBLE_TEXT_KEY: preamble}
+
+
+def _drop_thinking_text_segments(choice: Choices) -> None:
+    fields: Final = choice.message.provider_specific_fields
+    if not isinstance(fields, dict) or "thinking_text_segments" not in fields:
+        return
+    remaining: Final = {key: value for key, value in fields.items() if key != "thinking_text_segments"}
+    choice.message.provider_specific_fields = remaining or None
 
 
 def _choice_rewritable_texts(choice: Choices | StreamingChoices) -> Iterator[tuple[tuple[int, int | None], str]]:
