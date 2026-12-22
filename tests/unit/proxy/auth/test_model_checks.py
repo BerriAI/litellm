@@ -3129,7 +3129,7 @@ def _wildcard_router(
         "custom_llm_provider": custom_llm_provider,
         "check_provider_endpoint": check_provider_endpoint,
     }
-    litellm_params: Final = {"model": deployment_model, "api_base": _SERVER_API_BASE, "api_key": "sk-listing"} | {
+    litellm_params: Final = {"model": deployment_model, "api_base": _SERVER_API_BASE, "api_key": "<API_KEY>"} | {
         key: value for key, value in optional_params.items() if value is not None
     }
     return Router(model_list=[{"model_name": model_name, "litellm_params": litellm_params}])
@@ -3261,7 +3261,7 @@ def test_every_id_a_catch_all_pinned_to_a_live_listing_lists_reaches_the_id_the_
     from litellm.proxy.auth.model_checks import expand_wildcard_deployments_for_model_info
 
     monkeypatch.setattr(litellm, "check_provider_endpoint", True)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-pinned-catch-all")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "<API_KEY>")
     router: Final = _wildcard_router(model_name, "*", custom_llm_provider="openai")
     v1_models: Final = _v1_models(router, model_name)
     model_info_names: Final = [
@@ -3425,7 +3425,7 @@ def test_a_keys_wildcard_no_deployment_serves_lists_no_name_the_live_listing_lac
 
     monkeypatch.setattr(litellm, "check_provider_endpoint", True)
     monkeypatch.setenv("OPENAI_API_BASE", _SERVER_API_BASE)
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-listing")
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
     key_listing: Final = get_complete_model_list(
         key_models=[key_model],
         team_models=[],
@@ -3435,7 +3435,7 @@ def test_a_keys_wildcard_no_deployment_serves_lists_no_name_the_live_listing_lac
         llm_router=_wildcard_router("bt/*", "openai/*"),
     )
 
-    assert set(key_listing) <= {f"openai/{served_id}" for served_id in (_SERVED_ORG_ID, _SERVED_HUB_ID)}
+    assert key_listing == []
 
 
 @pytest.mark.asyncio
