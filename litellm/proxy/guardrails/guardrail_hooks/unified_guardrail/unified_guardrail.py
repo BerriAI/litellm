@@ -35,10 +35,17 @@ from litellm.litellm_core_utils.core_helpers import (
     get_or_create_metadata_bucket,
     loads_json_object,
 )
-from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
+from litellm.litellm_core_utils.guardrail_token_map import loggable_reply, token_maps_of
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
+from litellm.litellm_core_utils.served_output_texts import (
+    ServedTexts,
+    record_served_output_texts,
+    served_output_texts,
+    served_stream_output_texts,
+)
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import streamed_prompt_fields
+from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.llms import get_guardrail_translation_mapping, load_guardrail_translation_mappings
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields
 from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
@@ -204,13 +211,40 @@ def _restores_reply(guardrail: CustomGuardrail, request_data: _RequestData) -> b
 
 
 def _forget_real_values(guardrail: CustomGuardrail, request_data: _RequestData) -> None:
-    """Once a restored reply is over, drop the token_map and the reply a translation handler left on the request,
-    so failure callbacks never get either."""
+    """Failure callbacks get the request, so neither the token_map nor a restored reply may stay on it."""
     if not _restores_reply(guardrail, request_data):
         return
     token_maps_of(request_data.get("litellm_logging_obj")).drop(guardrail.guardrail_name)
     for key in ("response", "responses"):
         request_data.pop(key, None)
+
+
+def _log_texts_before_restoring(
+    guardrail: CustomGuardrail, request_data: _RequestData, texts: ServedTexts | None
+) -> None:
+    """The log shows what other guardrails made of the reply, still with placeholders. A second token_map guardrail
+    may read a reply the first one already restored, so then the log keeps the model's own text."""
+    logging_obj: Final = request_data.get("litellm_logging_obj")
+    only_this_one: Final = token_maps_of(logging_obj).restoring_guardrails() == (guardrail.guardrail_name,)
+    if isinstance(logging_obj, Logging) and only_this_one:
+        record_served_output_texts(logging_obj.model_call_details, texts)
+
+
+def _reply_to_rewrite(guardrail: CustomGuardrail, request_data: _RequestData, response: object) -> object:
+    """The success log and the response cache hold ``response``, so a restored reply is a copy of it."""
+    if not _restores_reply(guardrail, request_data):
+        return response
+    _log_texts_before_restoring(guardrail, request_data, served_output_texts(response))
+    return copy.deepcopy(response)
+
+
+async def _finish_restored_stream(
+    guardrail: CustomGuardrail, request_data: _RequestData, received: Sequence[object]
+) -> None:
+    _forget_real_values(guardrail, request_data)
+    if _restores_reply(guardrail, request_data):
+        texts: Final = await offload_token_count(served_stream_output_texts)(received)
+        _log_texts_before_restoring(guardrail, request_data, texts)
 
 
 def _held_choices(held_chars_per_choice: Mapping[int, int]) -> frozenset[int]:
@@ -454,13 +488,12 @@ class UnifiedLLMGuardrails(CustomLogger):
         call_type: CallTypesLiteral,
         user_api_key_dict: UserAPIKeyAuth,
     ) -> None:
-        """Let this guardrail keep a token_map for a chat completions request whose whole reply it can rewrite.
-        Without a slot a token_map refuses the request."""
+        """Without a slot, a token_map this guardrail returns refuses the request."""
         from litellm.proxy.utils import pipeline_managed_guardrail_names
 
         if not guardrail.supports_token_map() or guardrail.scan_raw_request:
             return
-        if call_type not in (CallTypes.acompletion.value, CallTypes.completion.value):
+        if call_type != CallTypes.acompletion.value:
             return
         if _can_be_answered_with_an_unrewritable_call(data):
             return
@@ -547,7 +580,9 @@ class UnifiedLLMGuardrails(CustomLogger):
         if guardrail_to_apply.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call) is not True:
             return
 
-        verbose_proxy_logger.debug("async_post_call_success_hook response: %s", response)
+        verbose_proxy_logger.debug(
+            "async_post_call_success_hook response: %s", loggable_reply(data.get("litellm_logging_obj"), response)
+        )
 
         call_type: CallTypesLiteral | None = None
         if user_api_key_dict.request_route is not None:
@@ -593,12 +628,10 @@ class UnifiedLLMGuardrails(CustomLogger):
 
         endpoint_translation: Final = _as_endpoint_translation(mappings[CallTypes(call_type)]())
 
-        # The success log and the response cache hold the provider's response object, so the restored
-        # reply is a copy and the placeholders stay in both.
-        served: Final = copy.deepcopy(response) if _restores_reply(guardrail_to_apply, data) else response
+        reply: Final = _reply_to_rewrite(guardrail_to_apply, data, response)
         try:
             response = await endpoint_translation.process_output_response(
-                response=served,
+                response=reply,
                 guardrail_to_apply=guardrail_to_apply,
                 litellm_logging_obj=data.get("litellm_logging_obj"),
                 user_api_key_dict=user_api_key_dict,
@@ -1081,7 +1114,7 @@ class UnifiedLLMGuardrails(CustomLogger):
             )
             raise
         finally:
-            _forget_real_values(guardrail_to_apply, request_data)
+            await _finish_restored_stream(guardrail_to_apply, request_data, responses_so_far)
 
     @staticmethod
     async def _scan_uninspected_tool_calls_after_disconnect(

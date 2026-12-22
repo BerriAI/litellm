@@ -28,6 +28,8 @@ NO_TOKEN_MAP: Final = "no-token-map"
 TOKEN_MAP_MALFORMED: Final = "token-map-malformed"
 TOKEN_MAP_MALFORMED_FAILS_OPEN: Final = "token-map-malformed-fails-open"
 REPLY_MODERATION: Final = "reply-moderation"
+REPLY_MASKER: Final = "reply-masker"
+HIDDEN_WORD: Final = "[HIDDEN]"
 MODEL: Final = "token-map-model"
 DOWN_MODEL: Final = "token-map-down"
 GUARDED_MODEL: Final = "token-map-guarded"
@@ -72,17 +74,16 @@ def _unfinished(text: str, placeholder: str) -> int:
 
 
 def _pii_service(request: Request) -> Reply:
-    """A guardrail service that swaps emails (or the name) for numbered placeholders and answers with the map.
-    Asked about a reply, it puts the first email back itself, as a service that keeps its own map does."""
     body: Final = _JSON.validate_json(request.body)
     params: Final = object_value(body.get("additional_provider_specific_params") or {})
     texts: Final = [str(text) for text in list_value(body.get("texts") or [])]
     if body["input_type"] == "response":
-        restored: Final = [text.replace(EMAIL_PLACEHOLDER, EMAIL) for text in texts]
-        holdback: Final = [_unfinished(text, EMAIL_PLACEHOLDER) for text in restored]
+        swapped: Final = ("Writing", HIDDEN_WORD) if params.get("kind") == "reply_words" else (EMAIL_PLACEHOLDER, EMAIL)
+        rewritten: Final = [text.replace(*swapped) for text in texts]
+        holdback: Final = [_unfinished(text, swapped[0]) for text in rewritten]
         return Reply(
             body=json.dumps(
-                {"action": "GUARDRAIL_INTERVENED", "texts": restored, "stream_holdback_chars": holdback}
+                {"action": "GUARDRAIL_INTERVENED", "texts": rewritten, "stream_holdback_chars": holdback}
             ).encode()
         )
     joined: Final = "\n".join(texts)
@@ -178,9 +179,6 @@ def _complete(identity: str, text: str, call: ToolCall | None, choices: int) -> 
 
 
 def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
-    """A scripted chat provider that writes back every placeholder it was sent. Setting ``fails_once`` makes it
-    answer its next request with a 500."""
-
     def respond(request: Request) -> Reply:
         if request.method == "GET":
             return Reply(body=b'{"object":"list","data":[]}')
@@ -204,7 +202,7 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
             else None
         )
         if body.get("stream"):
-            return _streamed(identity, text, call, pause=0.1 if body.get("user") == SLOW_READER else 0)
+            return _streamed(identity, text, call, pause=0.3 if body.get("user") == SLOW_READER else 0)
         count: Final = body.get("n")
         return _complete(identity, text, call, count if isinstance(count, int) else 1)
 
@@ -217,13 +215,19 @@ def _model(name: str, api_base: str, **params: JsonValue) -> dict[str, JsonValue
 
 
 def _guardrail(
-    name: str, api_base: str, *, incremental: bool = True, fail_on_error: bool = True, **service: JsonValue
+    name: str,
+    api_base: str,
+    *,
+    incremental: bool = True,
+    fail_on_error: bool = True,
+    mode: Sequence[str] = ("pre_call", "post_call"),
+    **service: JsonValue,
 ) -> dict[str, JsonValue]:
     return {
         "guardrail_name": name,
         "litellm_params": {
             "guardrail": "generic_guardrail_api",
-            "mode": ["pre_call", "post_call"],
+            "mode": list(mode),
             "default_on": False,
             "api_base": api_base,
             "api_key": "synthetic-guardrail-key",
@@ -281,6 +285,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                                 "streaming_end_of_stream_only": True,
                             },
                         },
+                        _guardrail(REPLY_MASKER, pii.url, mode=("post_call",), kind="reply_words"),
                         _guardrail(TOKEN_MAP, pii.url),
                         _guardrail(TOKEN_MAP_NAMES, pii.url, kind="names"),
                         _guardrail(TOKEN_MAP_BLOCK_ONLY, pii.url, incremental=False),
@@ -640,3 +645,16 @@ def test_a_reply_guardrail_listed_before_the_token_map_guardrail_reads_the_reply
     assert served.status == 200, served.raw
     assert served.text == f"Writing to {EMAIL}."
     assert moderated and all(EMAIL_PLACEHOLDER in body and EMAIL not in body for body in moderated), moderated
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_the_logs_of_a_restored_reply_keep_what_an_earlier_guardrail_hid(rig: Rig, stream: bool) -> None:
+    marker: Final = _marker()
+
+    served: Final = _chat(rig, marker, f"Email {EMAIL}", [REPLY_MASKER, TOKEN_MAP], stream=stream)
+
+    assert served.status == 200, served.raw
+    assert served.text == f"{HIDDEN_WORD} to {EMAIL}."
+    logs: Final = _spend_rows(rig, marker)
+    assert f"{HIDDEN_WORD} to {EMAIL_PLACEHOLDER}." in logs
+    assert "Writing to" not in logs and EMAIL not in logs, logs

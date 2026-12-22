@@ -817,8 +817,7 @@ class GenericGuardrailAPI(CustomGuardrail):
         return True
 
     def runs_post_call_deployment_hook(self, request_data: Mapping[str, object]) -> bool:
-        """A reply this request restores from a token_map is restored by the proxy after the response is cached
-        and handed to logging, never by the deployment-level hook that runs before both."""
+        """That hook runs before the reply is cached and logged, and both have to keep the placeholders."""
         if token_maps_of(request_data.get("litellm_logging_obj")).parked(self.guardrail_name) is not None:
             return False
         return super().runs_post_call_deployment_hook(request_data)

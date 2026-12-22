@@ -57,12 +57,19 @@ def test_a_value_restored_into_json_is_read_back_unchanged(value: str) -> None:
     assert json.loads(restored) == {"field": value, value: 1}
 
 
+@pytest.mark.parametrize("placeholder", ["\u27e8PERSON_1\u27e9", '<P "1">', "<P\\1>"])
+@pytest.mark.parametrize("ascii_only", [True, False])
+def test_a_placeholder_json_has_to_escape_is_still_found_in_json(placeholder: str, ascii_only: bool) -> None:
+    written: Final = json.dumps({"name": f"Dr. {placeholder}"}, ensure_ascii=ascii_only)
+    restored: Final = restored_text(written, token_map_of({placeholder: "Ann"}), as_json=True)
+    assert json.loads(restored.text) == {"name": "Dr. Ann"}
+
+
 def test_a_value_restored_into_plain_text_is_not_escaped() -> None:
     assert restored_text("He said <V>", token_map_of({"<V>": 'say "hi"'})).text == 'He said say "hi"'
 
 
 def _streamed(text: str, token_map: TokenMap) -> tuple[str, ...]:
-    """What a client has received after each character of ``text`` arrives, the unsettled ending held back."""
     rounds: Final = tuple(restored_text(text[:length], token_map) for length in range(1, len(text) + 1))
     return tuple(each.text[: len(each.text) - each.unsettled] for each in rounds)
 
@@ -171,6 +178,21 @@ def test_a_placeholder_that_would_stand_for_two_values_is_refused(second_guardra
     assert token_maps.park("emails", {"<EMAIL_1>": EMAIL}) is None
     assert token_maps.park(second_guardrail, {"<EMAIL_1>": "raj.patel@example.org"}) == CONFLICTING_TOKEN_MAP
     assert _values(token_maps, "emails") == {"<EMAIL_1>": EMAIL}
+
+
+@pytest.mark.parametrize(("first", "second"), [("PHONE_1", "PHONE_10"), ("PHONE_10", "PHONE_1")])
+def test_a_placeholder_inside_another_guardrails_placeholder_is_refused(first: str, second: str) -> None:
+    token_maps: Final = _open_for("mobile", "office")
+    assert token_maps.park("mobile", {first: "555-0001"}) is None
+    assert token_maps.park("office", {second: "555-0010"}) == CONFLICTING_TOKEN_MAP
+    assert token_maps.parked("office") is None
+
+
+def test_two_guardrails_may_return_the_same_placeholders_and_one_may_use_overlapping_ones() -> None:
+    token_maps: Final = _open_for("mobile", "office")
+    phones: Final = {"PHONE_1": "555-0001", "PHONE_10": "555-0010"}
+    assert token_maps.park("mobile", phones) is None
+    assert token_maps.park("office", phones) is None
 
 
 def test_a_value_that_holds_an_earlier_guardrails_placeholder_is_kept_restored() -> None:

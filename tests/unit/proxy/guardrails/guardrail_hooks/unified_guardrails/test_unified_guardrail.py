@@ -7,7 +7,7 @@ import io
 import itertools
 import json
 import logging
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Iterator, Mapping
 from datetime import datetime
 from queue import SimpleQueue
 from types import MappingProxyType, SimpleNamespace
@@ -18,6 +18,7 @@ import httpx
 import pytest
 
 import litellm
+from litellm._logging import verbose_logger, verbose_proxy_logger
 from litellm.caching import DualCache
 from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import (
@@ -3654,8 +3655,6 @@ CHAT_KEY: Final = UserAPIKeyAuth(api_key="test-key", request_route="/v1/chat/com
 def _pii_guardrail(
     received: SimpleQueue[str], *, returns_token_map: bool = True, **params: object
 ) -> GenericGuardrailAPI:
-    """A guardrail whose service swaps the email for a placeholder on every text it is sent."""
-
     def answer(request: httpx.Request) -> httpx.Response:
         body: Final = json.loads(request.content)
         received.put(body["input_type"])
@@ -3712,7 +3711,6 @@ async def _through_the_proxy(
     key: UserAPIKeyAuth | None = None,
     **fields: object,
 ) -> dict[str, object]:
-    """The request as the proxy sends it on, after its own pre-call pass ran ``guardrails`` over it."""
     data: Final = {
         "model": "gpt-4o",
         "messages": [{"role": "user", "content": f"My email is {EMAIL}"}],
@@ -3732,7 +3730,6 @@ async def _through_the_proxy(
 def _restoring_request(
     values: Mapping[str, str], **fields: object
 ) -> tuple[GenericGuardrailAPI, Logging, dict[str, object]]:
-    """A chat request whose guardrail already answered the request side with ``values`` as its token_map."""
     guardrail: Final = _pii_guardrail(
         SimpleQueue(), streaming_transform_mode="incremental_diff", streaming_sampling_rate=1
     )
@@ -3743,12 +3740,12 @@ def _restoring_request(
 
 
 def _tool_call_chunk(
-    index: int, *, call_id: str | None = None, name: str | None = None, arguments: str = ""
+    index: int, *, call_id: str | None = None, name: str | None = None, arguments: str = "", choice: int = 0
 ) -> ModelResponseStream:
     return ModelResponseStream(
         choices=[
             StreamingChoices(
-                index=0,
+                index=choice,
                 delta=Delta(
                     content=None,
                     tool_calls=[
@@ -3772,6 +3769,22 @@ def _streamed_tool_call_arguments(out: list[object]) -> str:
         for choice in getattr(item, "choices", None) or []
         for tool_call in choice.delta.tool_calls or []
     )
+
+
+@contextlib.contextmanager
+def _debug_logs(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
+    loggers: Final = (verbose_logger, verbose_proxy_logger)
+    with (
+        caplog.at_level(logging.DEBUG, logger=verbose_logger.name),
+        caplog.at_level(logging.DEBUG, logger=verbose_proxy_logger.name),
+    ):
+        for logger in loggers:
+            logger.addHandler(caplog.handler)
+        try:
+            yield
+        finally:
+            for logger in loggers:
+                logger.removeHandler(caplog.handler)
 
 
 async def _served_stream(request: dict[str, object], chunks: list[ModelResponseStream]) -> list[object]:
@@ -3948,6 +3961,57 @@ class TestTokenMapReplies:
         assert "response" not in request
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+    async def test_debug_logs_of_a_restored_reply_never_show_the_real_value(
+        self, stream: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        guardrail, _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=stream)
+        arguments: Final = json.dumps({"email": PLACEHOLDER})
+        call: Final = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": arguments}}
+        reply: Final = Message(role="assistant", content=f"Hello {PLACEHOLDER}", tool_calls=[call])
+
+        with _debug_logs(caplog):
+            if stream:
+                served: Final = await _served_stream(
+                    request,
+                    [
+                        _stream_chunk(f"Hello {PLACEHOLDER}"),
+                        _tool_call_chunk(0, call_id="call_1", name="lookup", arguments=arguments),
+                        _stream_chunk("", finish_reason="tool_calls"),
+                    ],
+                )
+                assert EMAIL in "".join(map(_delta_text, served)) and EMAIL in _streamed_tool_call_arguments(served)
+            else:
+                await UnifiedLLMGuardrails().async_post_call_success_hook(
+                    data=request,
+                    user_api_key_dict=CHAT_KEY,
+                    response=ModelResponse(choices=[Choices(index=0, message=reply)]),
+                )
+
+        logged: Final = "\n".join(record.getMessage() for record in caplog.records)
+        assert "Processed output response" in logged and "Guardrail response" in logged
+        assert EMAIL not in logged
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_reads_an_already_restored_reply_keeps_it_out_of_its_debug_logs(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _, log, _ = _restoring_request({PLACEHOLDER: EMAIL})
+        later: Final = _pii_guardrail(SimpleQueue(), returns_token_map=False, guardrail_name="later")
+        restored: Final = Message(role="assistant", content=f"Hello {EMAIL}")
+
+        with _debug_logs(caplog):
+            await UnifiedLLMGuardrails().async_post_call_success_hook(
+                data=_chat_request(later, log),
+                user_api_key_dict=CHAT_KEY,
+                response=ModelResponse(choices=[Choices(index=0, message=restored)]),
+            )
+
+        logged: Final = "\n".join(record.getMessage() for record in caplog.records)
+        assert "Processing choice" in logged
+        assert EMAIL not in logged
+
+    @pytest.mark.asyncio
     async def test_a_guardrail_that_returns_no_token_map_rewrites_the_provider_reply_itself_as_before(self) -> None:
         received: Final[SimpleQueue[str]] = SimpleQueue()
         guardrail: Final = _pii_guardrail(received, returns_token_map=False)
@@ -4069,6 +4133,31 @@ class TestTokenMapReplies:
         assert _streamed_tool_call_arguments(chunks) == '{"name": "<EMAIL_k7f>"}'
 
     @pytest.mark.asyncio
+    async def test_every_streamed_tool_call_of_every_choice_is_restored_with_its_own_arguments(self) -> None:
+        guardrail, log, request = _restoring_request({"<A>": "Ann", "<B>": "Bob", "<C>": "Cy"}, stream=True, n=2)
+
+        out: Final = await _served_stream(
+            request,
+            [
+                _tool_call_chunk(0, call_id="a", name="look", arguments='["<A>"]', choice=0),
+                _tool_call_chunk(0, call_id="c", name="look", arguments='["<C', choice=1),
+                _tool_call_chunk(1, call_id="b", name="look", arguments='["<B>"]', choice=0),
+                _tool_call_chunk(0, arguments='>"]', choice=1),
+                ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="tool_calls")]),
+                ModelResponseStream(choices=[StreamingChoices(index=1, delta=Delta(), finish_reason="tool_calls")]),
+            ],
+        )
+
+        fragments: Final = [
+            ((choice.index, tool_call.index), tool_call.function.arguments or "")
+            for item in out
+            for choice in item.choices
+            for tool_call in choice.delta.tool_calls or []
+        ]
+        calls: Final = {key: "".join(text for at, text in fragments if at == key) for key, _ in fragments}
+        assert calls == {(0, 0): '["Ann"]', (0, 1): '["Bob"]', (1, 0): '["Cy"]'}
+
+    @pytest.mark.asyncio
     async def test_a_guardrail_without_a_token_map_still_passes_streamed_tool_calls_through_as_they_arrive(
         self,
     ) -> None:
@@ -4121,3 +4210,4 @@ class TestTokenMapReplies:
         assert EMAIL in _delta_text(first)
         assert kept_while_streaming is not None and kept_while_streaming.values == {PLACEHOLDER: EMAIL}
         assert kept_after is not None and kept_after.values == {}
+        assert not {"response", "responses"} & request.keys()

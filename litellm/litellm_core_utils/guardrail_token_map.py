@@ -1,12 +1,9 @@
-"""The real values a guardrail swapped for placeholders in one request, kept on that request's own logging
-object, and their return to the reply. Both can be personal data, so nothing here prints either."""
-
 from __future__ import annotations
 
 import json
 import re
 from bisect import bisect_right
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
@@ -22,8 +19,8 @@ INVALID_TOKEN_MAP: Final = (
     "strings to string values, so the request was refused"
 )
 CONFLICTING_TOKEN_MAP: Final = (
-    "the guardrail returned a token_map that gives a placeholder this request already uses a different value, "
-    "so the request was refused"
+    "the guardrail returned a token_map with a placeholder that this request already uses for a different value or "
+    "that overlaps a placeholder of another guardrail, so the request was refused"
 )
 UNRESTORABLE_TOKEN_MAP: Final = (
     "the guardrail returned a token_map, which is only restored on proxy /chat/completions requests that run the "
@@ -36,21 +33,46 @@ _VALUES: Final = TypeAdapter(dict[Annotated[str, Field(min_length=1)], str], con
 
 
 @dataclass(frozen=True, slots=True, repr=False)
-class TokenMap:
+class _Lookup:
     values: Mapping[str, str]
     pattern: re.Pattern[str]
     ordered: tuple[str, ...]
     longest: int
 
 
-def token_map_of(values: Mapping[str, str]) -> TokenMap:
+@dataclass(frozen=True, slots=True, repr=False)
+class TokenMap:
+    values: Mapping[str, str]
+    in_text: _Lookup
+    in_json: _Lookup
+
+
+def _lookup_of(values: Mapping[str, str]) -> _Lookup:
     longest_first: Final = sorted(values, key=len, reverse=True)
-    return TokenMap(
+    return _Lookup(
         values=MappingProxyType(dict(values)),
         pattern=re.compile("|".join(map(re.escape, longest_first)) or "(?!)"),
         ordered=tuple(sorted(values)),
         longest=max(map(len, values), default=0),
     )
+
+
+def _inside_json(text: str, *, ascii_only: bool) -> str:
+    return json.dumps(text, ensure_ascii=ascii_only)[1:-1]
+
+
+def token_map_of(values: Mapping[str, str]) -> TokenMap:
+    escaped: Final = {placeholder: _inside_json(value, ascii_only=False) for placeholder, value in values.items()}
+    in_json: Final = {
+        **{_inside_json(placeholder, ascii_only=True): value for placeholder, value in escaped.items()},
+        **{_inside_json(placeholder, ascii_only=False): value for placeholder, value in escaped.items()},
+    }
+    return TokenMap(values=MappingProxyType(dict(values)), in_text=_lookup_of(values), in_json=_lookup_of(in_json))
+
+
+def _overlaps(placeholders: _Lookup, others: Iterable[str]) -> bool:
+    found: Final = ((placeholders.pattern.search(other), other) for other in others)
+    return any(match is not None and match.group() != other for match, other in found)
 
 
 _DROPPED: Final = token_map_of({})
@@ -70,25 +92,24 @@ def _could_grow_into_a_placeholder(ending: str, ordered: tuple[str, ...]) -> boo
 
 def restored_text(text: str, token_map: TokenMap, *, as_json: bool = False) -> RestoredText:
     """``text`` with every placeholder replaced by its value, the longest placeholder winning where two start
-    at the same place. With ``as_json`` each value is escaped for the inside of a JSON string."""
+    at the same place. With ``as_json`` both are read and written as the inside of a JSON string."""
+    lookup: Final = token_map.in_json if as_json else token_map.in_text
 
     def value(match: re.Match[str]) -> str:
-        real: Final = token_map.values[match.group()]
-        return json.dumps(real, ensure_ascii=False)[1:-1] if as_json else real
+        return lookup.values[match.group()]
 
-    window: Final = range(max(0, len(text) - token_map.longest + 1), len(text))
-    growing: Final = next((at for at in window if _could_grow_into_a_placeholder(text[at:], token_map.ordered)), None)
+    window: Final = range(max(0, len(text) - lookup.longest + 1), len(text))
+    growing: Final = next((at for at in window if _could_grow_into_a_placeholder(text[at:], lookup.ordered)), None)
     if growing is None:
-        return RestoredText(token_map.pattern.sub(value, text), 0)
-    matches: Final = token_map.pattern.finditer(text)
+        return RestoredText(lookup.pattern.sub(value, text), 0)
+    matches: Final = lookup.pattern.finditer(text)
     cut: Final = next((match.start() for match in matches if match.start() < growing < match.end()), growing)
-    ending: Final = token_map.pattern.sub(value, text[cut:])
-    return RestoredText(token_map.pattern.sub(value, text[:cut]) + ending, len(ending))
+    ending: Final = lookup.pattern.sub(value, text[cut:])
+    return RestoredText(lookup.pattern.sub(value, text[:cut]) + ending, len(ending))
 
 
 class GuardrailTokenMaps:
-    """One request's token maps by guardrail name, None for a guardrail that may still return one. A copy of the
-    logging object shares them, so dropping them leaves no copy behind."""
+    """One request's token maps by guardrail name, None for a guardrail that may still return one."""
 
     __slots__ = ("_maps",)
 
@@ -102,8 +123,7 @@ class GuardrailTokenMaps:
         self._maps = MappingProxyType({guardrail_name: None, **self._maps})
 
     def park(self, guardrail_name: str | None, returned: object) -> str | None:
-        """Keep a returned token_map for this guardrail's reply, or say why the request has to be refused. A value
-        holding a placeholder of an earlier guardrail is kept restored, since that guardrail may run first."""
+        """Keep a returned token_map for this guardrail's reply, or say why the request has to be refused."""
         try:
             values: Final = _VALUES.validate_python(returned)
         except ValidationError:
@@ -115,17 +135,19 @@ class GuardrailTokenMaps:
         added: Final = {placeholder: restored_text(value, known).text for placeholder, value in values.items()}
         if any(known.values.get(placeholder, value) != value for placeholder, value in added.items()):
             return CONFLICTING_TOKEN_MAP
-        kept: Final = {**(self._maps[guardrail_name] or _DROPPED).values, **added}
-        if len(kept) > MAX_TOKEN_MAP_ENTRIES:
+        kept: Final = token_map_of({**(self._maps[guardrail_name] or _DROPPED).values, **added})
+        if len(kept.values) > MAX_TOKEN_MAP_ENTRIES:
             return INVALID_TOKEN_MAP
-        self._maps = MappingProxyType({**self._maps, guardrail_name: token_map_of(kept)})
+        others: Final = tuple(held for name, held in self._maps.items() if held is not None and name != guardrail_name)
+        if any(_overlaps(kept.in_text, other.values) or _overlaps(other.in_text, kept.values) for other in others):
+            return CONFLICTING_TOKEN_MAP
+        self._maps = MappingProxyType({**self._maps, guardrail_name: kept})
         return None
 
     def parked(self, guardrail_name: str | None) -> TokenMap | None:
         return self._maps.get(guardrail_name)
 
     def drop(self, guardrail_name: str | None = None) -> None:
-        """Forget the real values, for one guardrail or for all of them. The request stays marked as restored."""
         self._maps = MappingProxyType(
             {
                 name: _DROPPED if token_map is not None and guardrail_name in (None, name) else token_map
@@ -133,11 +155,17 @@ class GuardrailTokenMaps:
             }
         )
 
+    def restoring_guardrails(self) -> tuple[str | None, ...]:
+        return tuple(name for name, token_map in self._maps.items() if token_map is not None)
+
     def restores_reply(self) -> bool:
-        """Whether a guardrail returned a token_map for this request, so its logs keep the placeholders."""
-        return any(token_map is not None for token_map in self._maps.values())
+        return bool(self.restoring_guardrails())
 
 
 def token_maps_of(carrier: object) -> GuardrailTokenMaps:
     held: Final = attribute_or_none(carrier, "guardrail_token_maps")
     return held if isinstance(held, GuardrailTokenMaps) else GuardrailTokenMaps()
+
+
+def loggable_reply(carrier: object, reply: object) -> object:
+    return "<restored from a token_map, not logged>" if token_maps_of(carrier).restores_reply() else reply

@@ -3215,8 +3215,6 @@ def _pii_guardrail(
     action: str = "GUARDRAIL_INTERVENED",
     **params: object,
 ) -> GenericGuardrailAPI:
-    """A guardrail whose service swaps the email for a placeholder and answers with the token_map."""
-
     def answer(request: httpx.Request) -> httpx.Response:
         body: Final = json.loads(request.content)
         received.put(body["input_type"])

@@ -174,7 +174,6 @@ def _call_details(data: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _masks_output(data: Mapping[str, object]) -> bool:
-    """The caller asked for it, or the reply holds real values a guardrail's token_map put back."""
     restored: Final = token_maps_of(data.get("litellm_logging_obj")).restores_reply()
     return restored or caller_trace_controls(_call_details(data)).mask_output
 
