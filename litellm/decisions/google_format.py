@@ -1,3 +1,4 @@
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import chain
@@ -123,6 +124,8 @@ class GoogleDecisionsCarry:
     body: Mapping[str, JsonValue]
     systemone_fields: Mapping[str, JsonValue]
     unsupported: tuple[str, ...]
+    non_http_uris: tuple[str, ...]
+    body_without_non_http_uris: Mapping[str, JsonValue]
 
 
 GOOGLE_REQUEST_KEY: Final = GOOGLE_DECISIONS_REQUEST_KWARG
@@ -132,6 +135,7 @@ _GOOGLE_FIELDS: Final = frozenset({"input", "questions"})
 _SYSTEMONE_MEDIA_FIELDS: Final = ("images", "audio", "videos")
 _NOT_FORWARDED_FIELDS: Final = _GOOGLE_FIELDS | {"state", "assets", *_SYSTEMONE_MEDIA_FIELDS, GOOGLE_REQUEST_KEY}
 _STATE_SEPARATOR: Final = "\n\n"
+_HTTP_URL: Final = re.compile(r"(?i)https?://\S+")
 
 
 def _blocks(body: GoogleDecisionsRequestBody) -> tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...]:
@@ -168,6 +172,26 @@ def _missing_field(block: GoogleDecisionsText | GoogleDecisionsMedia) -> str | N
 
 def _carried(block: GoogleDecisionsText | GoogleDecisionsMedia) -> bool:
     return _missing_field(block) is None
+
+
+def _has_non_http_uri(block: GoogleDecisionsText | GoogleDecisionsMedia) -> bool:
+    return isinstance(block, GoogleDecisionsMedia) and block.uri is not None and not _HTTP_URL.fullmatch(block.uri)
+
+
+def _non_http_uris(blocks: tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...]) -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(
+            f"{block.type} block `uri` that is not an http(s) URL" for block in blocks if _has_non_http_uri(block)
+        )
+    )
+
+
+def _input_without_non_http_uris(
+    sent: JsonValue, blocks: tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...]
+) -> JsonValue:
+    if isinstance(sent, list):
+        return [entry for entry, block in zip(sent, blocks, strict=True) if not _has_non_http_uri(block)]
+    return [] if any(map(_has_non_http_uri, blocks)) else sent
 
 
 def _extra_fields(owner: str, model: LiteLLMPydanticObjectBase) -> tuple[str, ...]:
@@ -288,7 +312,14 @@ def google_carry(value: object) -> GoogleDecisionsCarry | None:
         body: Final = _REQUEST_ADAPTER.validate_python(google)
     except ValidationError:
         return None
-    return GoogleDecisionsCarry(body=google, systemone_fields=_systemone_fields(body), unsupported=_unsupported(body))
+    blocks: Final = _blocks(body)
+    return GoogleDecisionsCarry(
+        body=google,
+        systemone_fields=_systemone_fields(body),
+        unsupported=_unsupported(body),
+        non_http_uris=_non_http_uris(blocks),
+        body_without_non_http_uris={**google, "input": _input_without_non_http_uris(google["input"], blocks)},
+    )
 
 
 def unchanged_google_carry(data: Mapping[str, object]) -> GoogleDecisionsCarry | None:

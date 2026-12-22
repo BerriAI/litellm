@@ -3647,3 +3647,132 @@ def test_a_google_block_the_proxy_cannot_send_elsewhere_is_a_400_unless_drop_par
         block["text"] for block in (_GOOGLE_INPUT[0], unsupported_block) if block["type"] == "text"
     )
     assert (sent["state"], "audio" in sent, "documents" in sent) == (expected_state, False, False)
+
+
+@pytest.mark.parametrize(
+    "gcs_block",
+    (
+        {"type": "image", "uri": "gs://private-bucket/photo.png", "mime_type": "image/png"},
+        {"type": "document", "uri": "gs://private-bucket/contract.pdf", "mime_type": "application/pdf"},
+        {"type": "video", "uri": "gs://private-bucket/clip.mp4", "mime_type": "video/mp4"},
+    ),
+    ids=("image", "document", "video"),
+)
+@pytest.mark.parametrize("drop_flag", ("drop_params", "best_effort", "deployment"))
+def test_a_google_block_with_a_non_http_uri_never_reaches_gemini(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    gcs_block: Mapping[str, object],
+    drop_flag: str,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+    request: Final = {"model": "decider", "input": [_GOOGLE_INPUT[0], gcs_block], "questions": _GOOGLE_QUESTIONS}
+
+    rejected: Final = client.post("/v1beta/decisions", json=request)
+
+    assert rejected.status_code == 400, rejected.text
+    assert not upstream.called
+
+    if drop_flag == "deployment":
+        _route_decider_to(
+            monkeypatch, {"model": "gemini/gemini-decision-2", "api_key": "test-key", "drop_params": True}
+        )
+    dropped: Final = client.post(
+        "/v1beta/decisions", json=request if drop_flag == "deployment" else {**request, drop_flag: True}
+    )
+
+    assert dropped.status_code == 200, dropped.text
+    assert json.loads(upstream.calls[0].request.content)["input"] == [_GOOGLE_INPUT[0]]
+
+
+class _LoggedKwargsRecorder(CustomLogger):
+    def __init__(self, opt_out: str) -> None:
+        super().__init__(
+            turn_off_message_logging=opt_out == "turn_off_message_logging", message_logging=opt_out != "message_logging"
+        )
+        self.logged: Final[list[dict[str, str]]] = []  # mutable-ok: collects what each success event hands the callback
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.logged.append(
+            {
+                "kwargs": str(kwargs),
+                "litellm_params": str(kwargs.get("litellm_params")),
+                "standard_logging_object": str(kwargs.get("standard_logging_object")),
+            }
+        )
+
+
+_PROMPT_SECRET: Final = "order 7731 for jane.doe@example.com arrived cracked"
+_DECISIONS_PROMPT_REQUESTS: Final = pytest.mark.parametrize(
+    ("endpoint", "request_body"),
+    (
+        (
+            "/v1beta/decisions",
+            {"model": "decider", "input": [{"type": "text", "text": _PROMPT_SECRET}], "questions": _GOOGLE_QUESTIONS},
+        ),
+        ("/v1/systemone", {**_REQUEST, "state": _PROMPT_SECRET}),
+    ),
+    ids=("google", "systemone"),
+)
+
+
+def _logged_decisions_call(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    request_body: Mapping[str, object],
+    opt_out: str,
+) -> Mapping[str, str]:
+    recorder: Final = _LoggedKwargsRecorder(opt_out)
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", opt_out == "proxy")
+    if endpoint == "/v1beta/decisions":
+        _route_decider_to_gemini(monkeypatch)
+        respx_mock.post(_GEMINI_DECISIONS_URL).respond(json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE})
+    else:
+        respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_RESPONSE)
+
+    response: Final = client.post(endpoint, json=request_body)
+
+    assert response.status_code == 200, response.text
+    (logged,) = recorder.logged
+    return logged
+
+
+@pytest.mark.parametrize("opt_out", ("proxy", "message_logging"))
+@_DECISIONS_PROMPT_REQUESTS
+def test_a_callback_with_message_logging_off_never_receives_the_decisions_input(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    request_body: Mapping[str, object],
+    opt_out: str,
+) -> None:
+    logged: Final = _logged_decisions_call(client, respx_mock, monkeypatch, endpoint, request_body, opt_out)
+
+    assert _PROMPT_SECRET not in logged["kwargs"]
+
+
+@_DECISIONS_PROMPT_REQUESTS
+def test_a_callback_that_turns_off_message_logging_gets_redacted_decisions_params_and_payload(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    request_body: Mapping[str, object],
+) -> None:
+    logged: Final = _logged_decisions_call(
+        client, respx_mock, monkeypatch, endpoint, request_body, "turn_off_message_logging"
+    )
+
+    assert _PROMPT_SECRET not in logged["litellm_params"]
+    assert _PROMPT_SECRET not in logged["standard_logging_object"]

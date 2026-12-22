@@ -315,6 +315,16 @@ def _sent_systemone_fields(fields: SystemOneRequestFields) -> Mapping[str, objec
     }
 
 
+def _google_body(
+    carried: GoogleDecisionsCarry, kwargs: Mapping[str, object]
+) -> Mapping[str, object] | _UnsentGoogleFields:
+    if not carried.non_http_uris:
+        return carried.body
+    if _drops_params(kwargs):
+        return carried.body_without_non_http_uris
+    return _UnsentGoogleFields(carried.non_http_uris, changed_by_hook=False)
+
+
 def _google_request(
     sent: RequestFields,
     provider_config: BaseDecisionsConfig,
@@ -329,7 +339,7 @@ def _google_request(
         and sends_caller_request
         and _sent_systemone_fields(sent) == carried.systemone_fields
     ):
-        return carried.body
+        return _google_body(carried, kwargs)
     if carried.unsupported and not _drops_params(kwargs):
         return _UnsentGoogleFields(carried.unsupported, changed_by_hook=provider_config.takes_google_requests)
     return None
