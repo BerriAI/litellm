@@ -214,9 +214,7 @@ def _decoded(delivery: _ClaimedDelivery) -> DeliveryProjection | None:
 
 async def _end_statements_after(transaction: LedgerTransaction, timeout: timedelta) -> None:
     """A transaction's own timeout does not end a statement that is waiting on a row lock, so the database is told to."""
-    _ = await transaction.query_raw(
-        "SELECT set_config('statement_timeout', $1, true)", str(max(1, int(timeout.total_seconds() * 1000)))
-    )
+    _ = await transaction.execute_raw(f"SET LOCAL statement_timeout = {max(1, int(timeout.total_seconds() * 1000))}")
 
 
 def _is_lock_timeout(error: Exception) -> bool:

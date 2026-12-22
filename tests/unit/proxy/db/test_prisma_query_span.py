@@ -484,6 +484,19 @@ def test_every_prisma_call_site_in_the_proxy_renders_a_bounded_postgres_span_nam
     assert half_named == [], f"Prisma call sites that would ship a half-named or legacy span: {half_named}"
 
 
+def test_no_production_sql_calls_set_config_which_pins_connections_behind_rds_proxy() -> None:
+    """RDS Proxy pins a PostgreSQL connection on ``set_config`` even when it is transaction-local, but not on
+    ``SET LOCAL`` inside a transaction (docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html,
+    read 2026-12-22)."""
+    calls: Final = re.compile(r"\bset_config\(\s*['$]", re.IGNORECASE)
+    pinning: Final = [
+        f"{module.path.relative_to(_REPO)}:{node.lineno}"
+        for module, node in ((module, node) for module in _modules() for node in ast.walk(module.tree))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and calls.search(node.value)
+    ]
+    assert pinning == [], f"SQL that pins the connection, use SET LOCAL in a transaction instead: {pinning}"
+
+
 def test_every_model_in_the_prisma_schema_is_a_renderable_span_table() -> None:
     schema: Final = (_REPO / "litellm/schema.prisma").read_text()
     declared: Final = frozenset(re.findall(r"^model (\w+) \{", schema, re.MULTILINE))
