@@ -793,9 +793,16 @@ class GoogleGenAIAdapter:
     ) -> list[AllMessageValues]:
         """Transform Google GenAI contents to OpenAI messages format"""
         system_parts: Final = system_instruction.get("parts", ()) if system_instruction else ()
+        system_texts: Final = tuple(
+            ChatCompletionTextObject(type="text", text=part["text"]) for part in system_parts if part.get("text")
+        )
         system_messages: Final = (
-            (ChatCompletionSystemMessage(role="system", content=system_parts[0]["text"]),)
-            if system_parts and "text" in system_parts[0]
+            (
+                ChatCompletionSystemMessage(
+                    role="system", content=system_texts[0]["text"] if len(system_texts) == 1 else list(system_texts)
+                ),
+            )
+            if system_texts
             else ()
         )
         return [

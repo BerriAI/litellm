@@ -37,6 +37,25 @@ def test_system_instruction_handling():
     assert completion_request["messages"][1]["content"] == "Hello"
 
 
+def test_every_system_instruction_part_reaches_the_model():
+    completion_request = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="gpt-3.5-turbo",
+        contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
+        systemInstruction={"parts": [{"text": "You are a helpful assistant"}, {"text": "Always answer in French"}]},
+    )
+
+    assert completion_request["messages"] == [
+        {
+            "role": "system",
+            "content": [
+                {"type": "text", "text": "You are a helpful assistant"},
+                {"type": "text", "text": "Always answer in French"},
+            ],
+        },
+        {"role": "user", "content": "Hello"},
+    ]
+
+
 def test_parameters_json_schema_transformation():
     """Test that parametersJsonSchema is correctly transformed to parameters"""
     adapter = GoogleGenAIAdapter()
