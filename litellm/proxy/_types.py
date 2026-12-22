@@ -2733,7 +2733,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     )
     ldap_sync: LDAPSyncSettings | None = Field(
         None,
-        description="Periodically synchronize LDAP groups to teams and existing users' memberships. Requires Redis.",
+        description=(
+            "Periodically synchronize LDAP groups, including nested and ranged ones, to team memberships, "
+            "optionally creating missing users. Requires Redis."
+        ),
     )
 
     access_group_rules: tuple[AccessGroupRule, ...] | None = None

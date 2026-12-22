@@ -1,6 +1,7 @@
 import json
 import logging
 from datetime import datetime, timedelta, timezone
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -10,6 +11,7 @@ from fastapi.testclient import TestClient
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.constants import DEFAULT_CRON_JOB_LOCK_TTL_SECONDS
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
+from litellm.redis.lock_scripts import EXTEND_IF_OWNER
 
 
 class MockRedisCache:
@@ -379,11 +381,13 @@ class FakeRedisLockStore:
 
     def __init__(self):
         self.store: dict = {}
+        self.ttls: dict = {}
 
     async def async_set_cache(self, key, value, nx=False, ttl=None, **kwargs):
         if nx and key in self.store:
             return None
         self.store[key] = json.dumps(value)
+        self.ttls[key] = ttl
         return True
 
     async def async_get_cache(self, key, **kwargs):
@@ -393,13 +397,38 @@ class FakeRedisLockStore:
     async def async_delete_cache(self, key, **kwargs):
         return 1 if self.store.pop(key, None) is not None else 0
 
+    async def async_refresh_ttl(self, key, ttl=None):
+        if key not in self.store:
+            return False
+        self.ttls[key] = ttl
+        return True
+
     def async_register_script(self, script):
         async def _run(keys, args):
             key = keys[0]
-            if self.store.get(key) == args[0]:
-                del self.store[key]
+            if self.store.get(key) != args[0]:
+                return 0
+            if script == EXTEND_IF_OWNER:
+                self.ttls[key] = int(args[1]) / 1000
                 return 1
-            return 0
+            del self.store[key]
+            return 1
+
+        return _run
+
+
+class _ScriptingFailsOnceLockStore(FakeRedisLockStore):
+    def __init__(self):
+        super().__init__()
+        self.registrations = 0
+
+    def async_register_script(self, script):
+        self.registrations += 1
+        if self.registrations > 1:
+            return super().async_register_script(script)
+
+        async def _run(keys, args):
+            raise ConnectionError("redis down")
 
         return _run
 
@@ -471,3 +500,36 @@ async def test_acquire_lock_own_lock_not_reentrant(pod_lock_manager, mock_redis)
 
     assert await pod_lock_manager.acquire_lock(cronjob_id="test_job", allow_reentrant=False) is False
     assert await pod_lock_manager.acquire_lock(cronjob_id="test_job") is True
+
+
+@pytest.mark.asyncio
+async def test_extend_lock_renews_only_the_lock_this_pod_holds():
+    redis: Final = FakeRedisLockStore()
+    holder: Final = PodLockManager(redis_cache=redis)
+    other: Final = PodLockManager(redis_cache=redis)
+    lock_key: Final = PodLockManager.get_redis_lock_key("ldap_team_sync")
+    assert await holder.acquire_lock(cronjob_id="ldap_team_sync", ttl=60) is True
+
+    assert await other.extend_lock("ldap_team_sync", 300) is False
+    assert redis.ttls[lock_key] == 60
+    assert await holder.extend_lock("ldap_team_sync", 300) is True
+    assert redis.ttls[lock_key] == 300
+    assert redis.store[lock_key] == json.dumps(holder.pod_id)
+
+
+@pytest.mark.asyncio
+async def test_extend_lock_reads_as_lost_when_redis_fails_and_renews_again_once_redis_is_back():
+    redis: Final = _ScriptingFailsOnceLockStore()
+    holder: Final = PodLockManager(redis_cache=redis)
+    lock_key: Final = PodLockManager.get_redis_lock_key("ldap_team_sync")
+    assert await holder.acquire_lock(cronjob_id="ldap_team_sync", ttl=60) is True
+
+    assert await holder.extend_lock("ldap_team_sync", 300) is False
+    assert redis.ttls[lock_key] == 60
+    assert await holder.extend_lock("ldap_team_sync", 300) is True
+    assert redis.ttls[lock_key] == 300
+
+
+@pytest.mark.asyncio
+async def test_extend_lock_without_redis_reports_the_lock_as_lost():
+    assert await PodLockManager(redis_cache=None).extend_lock("ldap_team_sync", 300) is False

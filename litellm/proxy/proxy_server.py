@@ -11986,6 +11986,8 @@ class ProxyStartupEvent:
                 pod_lock_manager=proxy_logging_obj.db_spend_update_writer.pod_lock_manager,
                 user_api_key_cache=user_api_key_cache,
                 proxy_logging_obj=proxy_logging_obj,
+                license_check=_license_check,
+                litellm_proxy_admin_name=litellm_proxy_admin_name,
             )
 
         cls._initialize_spend_capture_rate_check_job(

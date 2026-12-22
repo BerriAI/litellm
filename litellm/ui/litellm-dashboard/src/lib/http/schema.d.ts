@@ -34324,7 +34324,7 @@ export interface components {
             key_expiry_alert_days?: number | null;
             /** @description key manager to load keys from / decrypt keys with */
             key_management_system?: components["schemas"]["KeyManagementSystem"] | null;
-            /** @description Periodically synchronize LDAP groups to teams and existing users' memberships. Requires Redis. */
+            /** @description Periodically synchronize LDAP groups, including nested and ranged ones, to team memberships, optionally creating missing users. Requires Redis. */
             ldap_sync?: components["schemas"]["LDAPSyncSettings"] | null;
             /**
              * Master Key
@@ -38946,6 +38946,13 @@ export interface components {
              * @default uid
              */
             member_lookup_attribute: string;
+            /** Provision Filter */
+            provision_filter?: string | null;
+            /**
+             * Provision Users
+             * @default false
+             */
+            provision_users: boolean;
             /**
              * Server Url
              * @default
@@ -38961,6 +38968,10 @@ export interface components {
              * @default 30
              */
             timeout_seconds: number;
+            /** User Email Attribute */
+            user_email_attribute?: string | null;
+            /** User Id Attribute */
+            user_id_attribute?: string | null;
             /**
              * User Match Attribute
              * @default mail
