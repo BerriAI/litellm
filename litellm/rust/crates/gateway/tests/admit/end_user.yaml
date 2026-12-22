@@ -1,5 +1,5 @@
-# A body's `metadata.user_id` names the request's end user to the proxy, which reads that end
-# user's row and refuses the request over its budget or its model list. The gateway reads the row
+# A request names its end user to the proxy by the customer headers, then the body's `user`,
+# `litellm_metadata.user`, `metadata.user_id` and `safety_identifier`. The proxy reads that end user's row and refuses the request over its budget or its model list. The gateway reads the row
 # the same way and serves a request whose end user has no row, or a row that only describes it.
 # An end user whose row holds anything the Rust app does not apply goes to Python, whoever the
 # caller is, over the column when the gateway copies it and over `end_user` when it declines the
@@ -124,14 +124,19 @@ requests:
     body: {model: claude, max_tokens: 16, messages: []}
     expect: rust
 
-  - name: an end user in metadata and in the body's user
+  - name: an end user over its budget in the body's user, read before the metadata
     headers: {authorization: Bearer sk-bare}
     body: {model: claude, max_tokens: 16, messages: [], user: eu-broke, metadata: {user_id: eu-new}}
     expect: python
     reason: body
-    over: unread_key
+    over: end_user
 
-  - name: an end user in metadata and in litellm_metadata
+  - name: the body's user, read before an end user over its budget in the metadata
+    headers: {authorization: Bearer sk-bare}
+    body: {model: claude, max_tokens: 16, messages: [], user: eu-new, metadata: {user_id: eu-broke}}
+    expect: rust
+
+  - name: an end user over its budget in litellm_metadata, read before the metadata
     headers: {authorization: Bearer sk-bare}
     body:
       model: claude
@@ -141,9 +146,19 @@ requests:
       metadata: {user_id: eu-new}
     expect: python
     reason: body
-    over: unread_key
+    over: end_user
 
-  - name: an end user in metadata and in safety_identifier
+  - name: litellm_metadata, read before an end user over its budget in the metadata
+    headers: {authorization: Bearer sk-bare}
+    body:
+      model: claude
+      max_tokens: 16
+      messages: []
+      litellm_metadata: {user: eu-new}
+      metadata: {user_id: eu-broke}
+    expect: rust
+
+  - name: the metadata, read before an end user over its budget in safety_identifier
     headers: {authorization: Bearer sk-bare}
     body:
       model: claude
@@ -151,20 +166,44 @@ requests:
       messages: []
       safety_identifier: eu-broke
       metadata: {user_id: eu-new}
+    expect: rust
+
+  - name: an end user over its budget in safety_identifier alone
+    headers: {authorization: Bearer sk-bare}
+    body: {model: claude, max_tokens: 16, messages: [], safety_identifier: eu-broke}
     expect: python
     reason: body
-    over: unread_key
+    over: end_user
 
-  - name: an end user in metadata and in the customer header
+  - name: an end user over its budget in the customer header, read before the body
     headers: {authorization: Bearer sk-bare, x-litellm-customer-id: eu-broke}
-    body: {model: claude, max_tokens: 16, messages: [], metadata: {user_id: eu-new}}
+    body: {model: claude, max_tokens: 16, messages: [], user: eu-new}
     expect: python
-    reason: headers
-    over: proxy_header
+    reason: body
+    over: end_user
 
-  - name: an end user in metadata and in the end user header
+  - name: the customer header, read before an end user over its budget in the end user header
+    headers:
+      authorization: Bearer gateway-key
+      x-litellm-customer-id: eu-new
+      x-litellm-end-user-id: eu-broke
+    body: {model: claude, max_tokens: 16, messages: [], user: eu-broke}
+    expect: rust
+
+  - name: an end user over its budget in the end user header
     headers: {authorization: Bearer gateway-key, x-litellm-end-user-id: eu-broke}
-    body: {model: claude, max_tokens: 16, messages: [], metadata: {user_id: eu-new}}
+    body: {model: claude, max_tokens: 16, messages: []}
     expect: python
-    reason: headers
-    over: proxy_header
+    reason: body
+    over: end_user
+
+  - name: litellm_metadata holding more than the end user
+    headers: {authorization: Bearer sk-bare}
+    body:
+      model: claude
+      max_tokens: 16
+      messages: []
+      litellm_metadata: {user: eu-new, tags: [a]}
+    expect: python
+    reason: body
+    over: litellm_metadata

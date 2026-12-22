@@ -26,6 +26,10 @@ struct Controls {
 
 type Prepared = (Map<String, Value>, CacheOptions);
 
+/// The params Python keys a cached answer by that never reach the provider, so the request sent
+/// there does not tell them apart.
+const KEYED_PARAMS: [&str; 2] = ["user", "safety_identifier"];
+
 /// The `Cache-Control` directives the proxy turns into cache controls.
 const HEADER_CONTROLS: [&str; 2] = ["no-cache", "no-store"];
 
@@ -53,8 +57,9 @@ impl ResponseCaching {
 /// Whose answers a cached answer may be served to. A key is named by the hash its row is stored
 /// under, so every credential that stands for one key shares its answers. A JWT that acts as
 /// itself is named by its verified claims, so only that token shares them. Callers served while
-/// the database is unavailable are one caller, apart from every other.
-fn scope<R: Rows<Key: StoredKey>>(caller: &Caller<R>) -> String {
+/// the database is unavailable are one caller, apart from every other. A body that sends one of
+/// [`KEYED_PARAMS`] shares them only with a body that sends the same.
+fn scope<R: Rows<Key: StoredKey>>(caller: &Caller<R>, body: &Map<String, Value>) -> String {
     let (authority, id) = match (&caller.credential, caller.hash()) {
         (Credential::Jwt { jwt, .. }, _) => {
             let claims = Value::Object(jwt.claims.clone()).to_string();
@@ -67,7 +72,16 @@ fn scope<R: Rows<Key: StoredKey>>(caller: &Caller<R>) -> String {
         (_, Some(hash)) => ("litellm:virtual-key", hash.as_str().to_owned()),
         (_, None) => ("litellm:master-key", "master".to_owned()),
     };
-    serde_json::json!([authority, id, id]).to_string()
+    let sent: Map<String, Value> = KEYED_PARAMS
+        .into_iter()
+        .filter_map(|param| Some((param.to_owned(), body.get(param)?.clone())))
+        .filter(|(_, value)| !value.is_null())
+        .collect();
+    match sent.is_empty() {
+        true => serde_json::json!([authority, id, id]),
+        false => serde_json::json!([authority, id, id, sent]),
+    }
+    .to_string()
 }
 
 pub(crate) fn prepare<R: Rows<Key: StoredKey>>(
@@ -100,7 +114,7 @@ pub(crate) fn prepare<R: Rows<Key: StoredKey>>(
             ttl: controls.ttl.map(duration).transpose()?,
             max_age: controls.max_age.map(duration).transpose()?,
         },
-        scope: CacheScope::Isolated(scope(identity)),
+        scope: CacheScope::Isolated(scope(identity, &body)),
     };
     Ok((
         body.into_iter()
@@ -147,6 +161,7 @@ fn duration(seconds: f64) -> Result<Duration, BodyError> {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use serde_json::json;
 
     use super::*;
     use crate::test_support::{Held, jwt, key};
@@ -168,20 +183,54 @@ mod tests {
         #[case] caller: Caller<Held>,
         #[case] expected: &str,
     ) {
-        assert_eq!(scope(&caller), expected);
+        assert_eq!(scope(&caller, &Map::new()), expected);
+    }
+
+    fn in_scope(caller: &Caller<Held>) -> String {
+        scope(caller, &Map::new())
+    }
+
+    #[rstest]
+    #[case::the_same_user(json!({"user": "a"}), json!({"user": "a"}), true)]
+    #[case::another_user(json!({"user": "a"}), json!({"user": "b"}), false)]
+    #[case::no_user(json!({"user": "a"}), json!({}), false)]
+    #[case::a_null_user(json!({"user": null}), json!({}), true)]
+    #[case::another_safety_identifier(
+        json!({"safety_identifier": "a"}),
+        json!({"safety_identifier": "b"}),
+        false
+    )]
+    #[case::the_same_name_in_another_param(
+        json!({"user": "a"}),
+        json!({"safety_identifier": "a"}),
+        false
+    )]
+    #[case::another_litellm_metadata_user(
+        json!({"litellm_metadata": {"user": "a"}}),
+        json!({"litellm_metadata": {"user": "b"}}),
+        true
+    )]
+    fn a_cached_answer_is_shared_only_under_the_same_keyed_params(
+        #[case] first: Value,
+        #[case] second: Value,
+        #[case] shared: bool,
+    ) {
+        let [first, second] = [first, second]
+            .map(|body| scope(&Caller::<Held>::master_key(None), body.as_object().unwrap()));
+        assert_eq!(first == second, shared);
     }
 
     #[test]
     fn a_jwt_shares_cached_answers_only_with_the_same_token() {
-        let alice = scope(&jwt(serde_json::json!({"sub": "alice", "exp": 1})));
+        let alice = in_scope(&jwt(serde_json::json!({"sub": "alice", "exp": 1})));
         let [_, claims_hash, _]: [String; 3] = serde_json::from_str(&alice).unwrap();
 
         let scopes = [
-            scope(&jwt(serde_json::json!({"sub": "alice", "exp": 1}))),
-            scope(&jwt(serde_json::json!({"sub": "alice", "exp": 2}))),
-            scope(&jwt(serde_json::json!({"sub": "bob", "exp": 1}))),
-            scope(&Caller::<Held>::master_key(None)),
-            scope(&key(&claims_hash, false)),
+            in_scope(&jwt(serde_json::json!({"sub": "alice", "exp": 1}))),
+            in_scope(&jwt(serde_json::json!({"sub": "alice", "exp": 2}))),
+            in_scope(&jwt(serde_json::json!({"sub": "bob", "exp": 1}))),
+            in_scope(&Caller::<Held>::master_key(None)),
+            in_scope(&key(&claims_hash, false)),
         ]
         .map(|other| other == alice);
 

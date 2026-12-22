@@ -419,7 +419,7 @@ async fn a_group_no_host_only_router_setting_reaches_is_answered_in_rust() {
     assert!(received.try_recv().is_err());
 }
 
-const WITH_A_PROXY_PARAM: &str = r#"{"model":"claude","max_tokens":8,"user":"end-user","messages":[{"role":"user","content":"hi"}]}"#;
+const WITH_A_PROXY_PARAM: &str = r#"{"model":"claude","max_tokens":8,"litellm_metadata":{"tags":["paid"]},"messages":[{"role":"user","content":"hi"}]}"#;
 const GPT: &str = r#"{"model":"gpt","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
 const NOPE: &str = r#"{"model":"nope","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
 

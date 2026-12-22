@@ -94,9 +94,14 @@ requests:
 
   - name: proxy param
     headers: {authorization: Bearer gateway-key}
-    body: {model: claude, max_tokens: 16, messages: [], user: end-user}
+    body: {model: claude, max_tokens: 16, messages: [], litellm_metadata: {tags: [paid]}}
     expect: python
     reason: body
+
+  - name: an end user in the user param
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: [], user: end-user}
+    expect: rust
 
   - name: an end user, which the proxy reads no row for without a database
     headers: {authorization: Bearer gateway-key}
@@ -172,6 +177,6 @@ requests:
 
   - name: the body outranks the model
     headers: {authorization: Bearer gateway-key}
-    body: {model: deepseek, max_tokens: 16, messages: [], user: end-user}
+    body: {model: deepseek, max_tokens: 16, messages: [], litellm_metadata: {tags: [paid]}}
     expect: python
     reason: body

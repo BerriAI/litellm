@@ -8,7 +8,7 @@ use axum::http::{
 use litellm_config::{LiteLlmSettings, PassThroughEndpoint};
 use litellm_gateway_inference::{client_headers, messages::INCLUDE_COST_HEADER};
 
-use super::{Admit, Reason, Refused, config::messages_only};
+use super::{Admit, Reason, Refused, config::messages_only, end_user::CUSTOMER_HEADERS};
 use crate::callbacks::{
     prometheus,
     registration::{self, HostFact},
@@ -117,7 +117,9 @@ pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
         (
             "proxy_header",
             headers.keys().map(|name| name.as_str()).any(|name| {
-                name.starts_with("x-litellm-") && !SERVED_PROXY_HEADERS.contains(&name)
+                name.starts_with("x-litellm-")
+                    && !SERVED_PROXY_HEADERS.contains(&name)
+                    && !CUSTOMER_HEADERS.contains(&name)
             }),
         ),
         (
@@ -125,6 +127,13 @@ pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
             headers
                 .get(TEAM_HEADER)
                 .is_some_and(|team| team.to_str().is_err()),
+        ),
+        (
+            "customer_header",
+            CUSTOMER_HEADERS
+                .iter()
+                .filter_map(|name| headers.get(*name))
+                .any(|customer| customer.to_str().is_err()),
         ),
         ("content_encoding", headers.contains_key(CONTENT_ENCODING)),
         (
@@ -233,6 +242,20 @@ mod tests {
         assert_eq!(
             messages(DROP_PARAMS, MESSAGES, &[(TEAM_HEADER, "équipe")]).as_deref(),
             Some(TEAM_HEADER)
+        );
+    }
+
+    #[rstest]
+    #[case::ascii("eu-1", None)]
+    #[case::not_ascii("équipe", Some("customer_header"))]
+    fn a_customer_header_is_served_as_ascii(
+        #[case] customer: &str,
+        #[case] over: Option<&str>,
+        #[values("x-litellm-customer-id", "x-litellm-end-user-id")] name: &str,
+    ) {
+        assert_eq!(
+            messages(DROP_PARAMS, MESSAGES, &[(name, customer)]).as_deref(),
+            over
         );
     }
 
