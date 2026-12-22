@@ -94,6 +94,7 @@ from litellm.proxy.mcp_server.scope_challenge import (
     is_listing_request,
     is_tool_call_request,
 )
+from litellm.proxy.mcp_server.single_server_names import HiddenPrefix, hidden_prefix, hide_server_prefix
 from litellm.proxy.mcp_server.ui_session_utils import (
     ActingUser,
     GrantedToolsetIds,
@@ -741,6 +742,7 @@ if MCP_AVAILABLE:
                 verbose_logger.warning("Failed to log MCP SDK rejection")
             raise
 
+    server.middleware.insert(0, hide_server_prefix)
     server.middleware.extend((finish_scope_response, GatewayVersionPolicy(), _log_sdk_rejection))
     server.create_initialization_options = types.MethodType(_gateway_create_initialization_options, server)
     sse: Final[SseServerTransport] = SseServerTransport("/sse/messages")
@@ -1564,7 +1566,7 @@ if MCP_AVAILABLE:
             return f"ip:{hashlib.sha256(client_ip.encode('utf-8')).hexdigest()}"
         return "anonymous"
 
-    def _admission_auth_body(body: bytes, scoped_to: Sequence[str] = ()) -> bytes:
+    def _admission_auth_body(body: bytes, scoped_to: Sequence[str] = (), hidden: HiddenPrefix | None = None) -> bytes:
         """Return only the JSON-RPC method, and the tool name and server scope of a tools/call, for admission auth."""
         try:
             data: Final = TypeAdapter(dict[str, object]).validate_json(body)
@@ -1580,7 +1582,8 @@ if MCP_AVAILABLE:
         tool_name: Final = string_field(data.get("params"), "name") if method == "tools/call" else None
         if tool_name is None:
             return json.dumps({"method": method}).encode()
-        return json.dumps({"method": method, "params": {"name": tool_name}, "mcp_servers": list(scoped_to)}).encode()
+        gateway_name: Final = tool_name if hidden is None else hidden.add_to(tool_name)
+        return json.dumps({"method": method, "params": {"name": gateway_name}, "mcp_servers": list(scoped_to)}).encode()
 
     def _initialize_envelope(body: bytes) -> Mapping[str, object] | None:
         if not body:
@@ -2505,7 +2508,7 @@ if MCP_AVAILABLE:
     ) -> JSONResponse | None:
         try:
             envelope: Final = JSONRPCRequest.model_validate_json(body)
-            operation: Final = _INTERACTION_REQUEST.validate_json(body)
+            sent: Final = _INTERACTION_REQUEST.validate_json(body)
         except ValidationError:
             return None
         headers: Final = StarletteRequest(scope).headers
@@ -2513,6 +2516,14 @@ if MCP_AVAILABLE:
             classify_inbound_request(envelope.model_dump(by_alias=True), headers=dict(headers)), InboundLadderRejection
         ):
             return None
+        hidden: Final = hidden_prefix(scope, sent.method)
+        operation: Final = (
+            sent
+            if hidden is None or isinstance(sent, ReadResourceRequest)
+            else sent.model_copy(
+                update={"params": sent.params.model_copy(update={"name": hidden.add_to(sent.params.name)})}
+            )
+        )
         try:
             state: Final = await operations.validate_continuation(operation, context)
         except MCPError as error:
@@ -2701,6 +2712,7 @@ if MCP_AVAILABLE:
                             .split(",")
                             if name.strip()
                         ),
+                        hidden=hidden_prefix(scope, "tools/call"),
                     )
 
                 scope[MCP_PEEKED_BODY_SCOPE_KEY] = admission_auth_body
