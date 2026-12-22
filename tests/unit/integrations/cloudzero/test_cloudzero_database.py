@@ -35,6 +35,23 @@ async def test_get_usage_data_parameterized(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.asyncio
+async def test_whole_days_reads_every_row_of_the_dates_updated_in_the_window(monkeypatch: pytest.MonkeyPatch):
+    start = datetime(2024, 5, 1, 9, tzinfo=timezone.utc)
+    end = datetime(2024, 5, 1, 11, tzinfo=timezone.utc)
+    db, query_mock = _setup_db(monkeypatch, [])
+
+    await db.get_usage_data(start_time_utc=start, end_time_utc=end, whole_days=True)
+
+    query_text, *params = query_mock.await_args.args
+    assert (
+        'WHERE dus.date IN (SELECT dus.date FROM "LiteLLM_DailyUserSpend" dus '
+        "WHERE ($1::timestamptz IS NULL OR dus.updated_at >= $1::timestamptz) "
+        "AND ($2::timestamptz IS NULL OR dus.updated_at <= $2::timestamptz))" in " ".join(query_text.split())
+    )
+    assert params == [start, end]
+
+
+@pytest.mark.asyncio
 async def test_get_usage_data_handles_missing_filters(monkeypatch: pytest.MonkeyPatch):
     """When no filters provided the params should be None placeholders."""
     db, query_mock = _setup_db(monkeypatch, [])
