@@ -630,6 +630,10 @@ mod tests {
         Some("model_list.litellm_params.model of provider sagemaker")
     )]
     #[case::on_the_list(Ok(LlmProviders::AzureAi), None)]
+    #[case::served_in_rust_but_priced_in_python(
+        Ok(LlmProviders::Aiand),
+        Some("model_list.litellm_params.model of provider aiand")
+    )]
     fn a_provider_the_rust_route_was_not_compared_on_names_its_group(
         #[case] provider: Result<LlmProviders, String>,
         #[case] over: Option<&str>,

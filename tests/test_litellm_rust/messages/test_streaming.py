@@ -62,7 +62,10 @@ async def test_stream_relays_provider_events_and_logs_success_once_after_the_las
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ("anthropic/claude-sonnet-5", "edenai/openai/gpt-5"))
+@pytest.mark.parametrize(
+    "model",
+    ("anthropic/claude-sonnet-5", "edenai/openai/gpt-5", "perplexity_orchestrator/anthropic/claude-sonnet-5"),
+)
 async def test_an_opted_in_stream_carries_its_cost_whoever_prices_the_provider(
     server: RecordingServer, model: str
 ) -> None:

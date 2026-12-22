@@ -20,6 +20,7 @@ mod workload_identity;
 
 use futures_util::FutureExt;
 use litellm_auth::AuthServices;
+use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_host::interceptors::Interceptors;
 use litellm_inference::context::CallContext;
 use litellm_inference::outbound::ExchangeObserver;
@@ -314,6 +315,15 @@ pub fn filters_beta_headers(model: &str, custom_llm_provider: Option<&str>) -> b
         .is_some_and(|provider| provider.config().filters_beta_headers())
 }
 
+/// Whether Python's config for the call reads `litellm.api_key`, so a host that holds that key hands
+/// it over.
+pub fn reads_module_api_key(custom_llm_provider: &str, model: &str) -> bool {
+    LlmProviders::try_from(custom_llm_provider)
+        .ok()
+        .and_then(|provider| messages_provider(provider, model))
+        .is_some_and(|provider| provider.config().reads_module_api_key())
+}
+
 /// Whether `pricing` holds a price for `request` sent to `model` named and identified as the route names and
 /// identifies it when it prices the answer. A call it holds none for is left `Deferred`. A request offering web search
 /// needs a search price too, since a row without one leaves a call that searched `Deferred`
@@ -377,6 +387,9 @@ mod tests {
     #[case::azure_ai_claude("azure_ai/claude-haiku-5-5", None, true)]
     #[case::azure_ai_gpt("azure_ai/gpt-5.5", None, false)]
     #[case::provider_named_beside_a_bare_model("claude-opus-5-5", Some("vertex_ai"), true)]
+    #[case::registry_host("aiand/any-model", None, true)]
+    #[case::registry_host_listing_the_model("hostinger_router/claude-sonnet-5", None, true)]
+    #[case::registry_host_not_listing_the_model("hostinger_router/gpt-5.2", None, false)]
     #[case::unknown_provider("nowhere/claude-opus-5-5", None, false)]
     fn serves_only_what_python_sends_to_the_native_route(
         #[case] model: &str,
@@ -406,6 +419,23 @@ mod tests {
             super::filters_beta_headers(model, custom_llm_provider),
             expected
         );
+    }
+
+    #[rstest]
+    #[case::registry_host("aiand", "any-model", true)]
+    #[case::registry_host_not_listing_the_model("hostinger_router", "gpt-5.2", false)]
+    #[case::minimax("minimax", "MiniMax-M2.1", true)]
+    #[case::tencent("tencent", "hy3", true)]
+    #[case::edenai("edenai", "openai/gpt-5", true)]
+    #[case::deepseek("deepseek", "deepseek-chat", true)]
+    #[case::anthropic("anthropic", "claude-opus-5-5", false)]
+    #[case::unknown_provider("nowhere", "claude-opus-5-5", false)]
+    fn only_configs_that_fall_back_to_the_module_key_read_it(
+        #[case] provider: &str,
+        #[case] model: &str,
+        #[case] reads: bool,
+    ) {
+        assert_eq!(super::reads_module_api_key(provider, model), reads);
     }
 
     struct PricesOnly(&'static str, &'static str);

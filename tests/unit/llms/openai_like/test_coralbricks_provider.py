@@ -8,6 +8,7 @@ import respx
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 CORALBRICKS_MODEL: Final = "coralbricks/deepseek-v4.1-flash-fast"
 CORALBRICKS_MODEL_ID: Final = "deepseek-v4.1-flash-fast"
@@ -176,6 +177,7 @@ async def test_coralbricks_anthropic_messages_request(monkeypatch: pytest.Monkey
             },
         )
         response: Final = await litellm.anthropic.messages.acreate(
+            client=AsyncHTTPHandler(),
             model=CORALBRICKS_MODEL,
             messages=[{"role": "user", "content": "Say hello"}],
             max_tokens=32,
@@ -354,6 +356,7 @@ async def test_coralbricks_anthropic_messages_cost_includes_cache_write_and_free
             },
         )
         response: Final = await litellm.anthropic.messages.acreate(
+            client=AsyncHTTPHandler(),
             model=CORALBRICKS_MODEL,
             messages=[{"role": "user", "content": "Say hello"}],
             max_tokens=32,

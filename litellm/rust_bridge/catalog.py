@@ -193,6 +193,23 @@ RESPONSES_PYTHON_FEATURES: Final = COMMON_PYTHON_FEATURES | {
     Feature.DEPLOYMENT_HOOK,
 }
 
+REGISTRY_MESSAGES_PROVIDERS: Final = frozenset(
+    {
+        "aiand",
+        "coralbricks",
+        "cortecs",
+        "cysuo",
+        "hostinger_router",
+        "inferenceapis",
+        "meta",
+        "oathbreaker",
+        "openinfer",
+        "perplexity_orchestrator",
+        "prism",
+        "sail",
+    }
+)
+
 RULES: Final[Rules] = (
     RouteRule(Route.CHAT_COMPLETIONS, Rollout.PYTHON_ONLY, features=CHAT_PYTHON_FEATURES),
     RouteRule(Route.CHAT_COMPLETIONS, Rollout.PYTHON_ONLY),
@@ -222,6 +239,14 @@ RULES: Final[Rules] = (
                 "vertex_ai",
             }
         ),
+        targets=frozenset({Target.MESSAGES}),
+    ),
+    # The providers.json hosts Rust has a config for. One that starts listing /v1/messages stays on Python until
+    # it is added here and to `LlmProviders` in Rust.
+    RouteRule(
+        Route.MESSAGES,
+        Rollout.RUST_REQUIRED,
+        providers=REGISTRY_MESSAGES_PROVIDERS,
         targets=frozenset({Target.MESSAGES}),
     ),
     RouteRule(Route.MESSAGES, Rollout.PYTHON_ONLY),

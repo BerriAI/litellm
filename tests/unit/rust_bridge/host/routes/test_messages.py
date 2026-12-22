@@ -221,12 +221,13 @@ def test_rust_messages_keep_authenticated_metadata_when_filtering_optional_field
     assert settings["additional_drop_params"] == ()
 
 
-def test_the_key_hash_never_reaches_edenai() -> None:
+@pytest.mark.parametrize("model", ["edenai/openai/gpt-5", "aiand/m"])
+def test_the_key_hash_only_reaches_a_native_messages_route(model: str) -> None:
     from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages_key_hash_stamp
 
     with messages_key_hash_stamp(MessagesKeyHashStamp("authenticated-id", None)):
         body: Final = messages_host.body_params(
-            {"model": "edenai/openai/gpt-5", "messages": [], "max_tokens": 8, "metadata": {"user_id": "caller-id"}},
+            {"model": model, "messages": [], "max_tokens": 8, "metadata": {"user_id": "caller-id"}},
             asynchronous=True,
         )
 
@@ -2010,6 +2011,18 @@ _AVAILABLE: Final = ({"type": "dangerous_tool_use", "status": {"type": "availabl
             _CLASSIFIER_SETTINGS,
             False,
             id="claude",
+        ),
+        pytest.param(
+            {"model": "aiand/claude-sonnet-4-5", "safeguards": _DANGEROUS_TOOL_USE},
+            _CLASSIFIER_SETTINGS,
+            True,
+            id="claude-on-a-host-without-safeguards",
+        ),
+        pytest.param(
+            {"model": "aiand/claude-sonnet-4-5", "safeguards": _DANGEROUS_TOOL_USE},
+            {},
+            False,
+            id="unconfigured-host-without-safeguards",
         ),
         pytest.param(
             {"model": "anthropic/parity-tool-model", "safeguards": _DANGEROUS_TOOL_USE}, {}, False, id="unconfigured"

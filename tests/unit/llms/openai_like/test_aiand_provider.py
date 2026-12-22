@@ -12,6 +12,7 @@ from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.health_check_helpers import wildcard_health_check_models
 from litellm.litellm_core_utils.model_retirement import is_past_deprecation_date
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
 from litellm.utils import ProviderConfigManager
@@ -214,13 +215,17 @@ async def test_aiand_anthropic_messages_reach_ai_and_with_the_thinking_budget(mo
                 "type": "message",
                 "role": "assistant",
                 "model": "zai-org/glm-5.3",
-                "content": [{"type": "thinking", "thinking": "A greeting", "signature": ""}, {"type": "text", "text": "Hello"}],
+                "content": [
+                    {"type": "thinking", "thinking": "A greeting", "signature": ""},
+                    {"type": "text", "text": "Hello"},
+                ],
                 "stop_reason": "end_turn",
                 "stop_sequence": None,
                 "usage": {"input_tokens": 4, "output_tokens": 3},
             },
         )
         response: Final = await litellm.anthropic.messages.acreate(
+            client=AsyncHTTPHandler(),
             model="aiand/zai-org/glm-5.3",
             messages=[{"role": "user", "content": "Say hello"}],
             max_tokens=2048,

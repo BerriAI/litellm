@@ -7,6 +7,7 @@ import respx
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 OATHBREAKER_MODELS: Final = (
     "oathbreaker-glm-5.3",
@@ -257,6 +258,7 @@ async def test_an_anthropic_messages_request_goes_to_oathbreaker_messages_with_s
             },
         )
         response: Final = await litellm.anthropic.messages.acreate(
+            client=AsyncHTTPHandler(),
             model=f"oathbreaker/{model}",
             messages=[{"role": "user", "content": "ping"}],
             max_tokens=512,
@@ -302,6 +304,7 @@ async def test_a_callers_thinking_and_effort_reach_oathbreaker_messages_unchange
             },
         )
         await litellm.anthropic.messages.acreate(
+            client=AsyncHTTPHandler(),
             model=f"oathbreaker/{model}",
             messages=[{"role": "user", "content": "ping"}],
             max_tokens=4096,

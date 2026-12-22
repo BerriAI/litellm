@@ -81,6 +81,10 @@ impl MessagesEndpoint for DeepSeekMessagesConfig {
 }
 
 impl MessagesAuth for DeepSeekMessagesConfig {
+    fn reads_module_api_key(&self) -> bool {
+        true
+    }
+
     fn secret_names(&self) -> &'static [&'static str] {
         &[
             DEEPSEEK_API_KEY_ENV,

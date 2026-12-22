@@ -57,6 +57,7 @@ def build_sdist(sdist_directory: str, config_settings: Mapping[str, str | list[s
                 for name in (
                     "LICENSE",
                     "model_prices_and_context_window.json",
+                    "litellm/llms/openai_like/providers.json",
                     "litellm/rust/Cargo.toml",
                     "litellm/rust/Cargo.lock",
                     *filter(None, crates),
