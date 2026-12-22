@@ -22,6 +22,7 @@ from litellm.llms.openai.decisions.transformation import (
 from litellm.llms.parallel_ai.decisions.transformation import ParallelAIDecisionsConfig
 from litellm.types.decisions import (
     DecisionsAudio,
+    DecisionsDocument,
     DecisionsIRMessages,
     DecisionsIRRequest,
     DecisionsIRResponse,
@@ -39,7 +40,7 @@ _DROPPED_IMAGE_PART: Final = OpenAIDecisionInputImage(type="input_image", image_
 _Slotted = TypeVar("_Slotted")
 
 
-def _wire_clip(clip: DecisionsAudio | DecisionsVideo) -> str | Mapping[str, str]:
+def _wire_clip(clip: DecisionsAudio | DecisionsVideo | DecisionsDocument) -> str | Mapping[str, str]:
     return clip if isinstance(clip, str) else {"content_type": clip.content_type, "base64": clip.base64}
 
 
@@ -47,6 +48,7 @@ def _media_fields(request: DecisionsIRRequest) -> Mapping[str, object]:
     return {
         **({"audio": tuple(_wire_clip(clip) for clip in request.audio)} if request.audio else {}),
         **({"videos": tuple(_wire_clip(clip) for clip in request.videos)} if request.videos else {}),
+        **({"documents": tuple(_wire_clip(doc) for doc in request.documents)} if request.documents else {}),
     }
 
 
@@ -151,6 +153,9 @@ class _LiteLLMProxyHop(BaseDecisionsConfig):
     def supports_video_input(self, model: str, custom_llm_provider: str, deployment_flag: bool | None) -> bool:
         return deployment_flag is not False
 
+    def supports_pdf_input(self, model: str, custom_llm_provider: str, deployment_flag: bool | None) -> bool:
+        return deployment_flag is not False
+
     def transform_decisions_response(
         self,
         model: str,
@@ -203,7 +208,8 @@ class LiteLLMProxyDecisionsConfig(_LiteLLMProxyHop, OpenAIDecisionsConfig):
         custom_llm_provider: str,
     ) -> Mapping[str, object] | UnsupportedDecisionsRequest:
         body: Final = ir_to_openai_request(
-            self.request_model(model), _messages_keeping_dropped_positions(replace(request, audio=(), videos=()))
+            self.request_model(model),
+            _messages_keeping_dropped_positions(replace(request, audio=(), videos=(), documents=())),
         )
         if isinstance(body, UnsupportedDecisionsRequest):
             return body
