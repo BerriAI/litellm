@@ -1,10 +1,15 @@
+from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi.testclient import TestClient
 
 
+import litellm
 import litellm.proxy.proxy_server as ps
+from litellm.constants import CLOUDZERO_EXPORT_INTERVAL_MINUTES
+from litellm.integrations.cloudzero.cloudzero import CloudZeroLogger
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.proxy_server import app
 
@@ -98,15 +103,11 @@ async def test_get_cloudzero_settings_success(client, monkeypatch):
     monkeypatch.setattr(ps, "prisma_client", mock_prisma)
 
     # Mock the decrypt function to return a decrypted key
-    with patch(
-        "litellm.proxy.spend_tracking.cloudzero_endpoints.decrypt_value_helper"
-    ) as mock_decrypt:
+    with patch("litellm.proxy.spend_tracking.cloudzero_endpoints.decrypt_value_helper") as mock_decrypt:
         mock_decrypt.return_value = "decrypted_api_key"
 
         # Mock the masker
-        with patch(
-            "litellm.proxy.spend_tracking.cloudzero_endpoints._sensitive_masker"
-        ) as mock_masker:
+        with patch("litellm.proxy.spend_tracking.cloudzero_endpoints._sensitive_masker") as mock_masker:
             mock_masker.mask_dict.return_value = {"api_key": "test****key"}
 
             app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
@@ -188,3 +189,18 @@ async def test_get_cloudzero_settings_empty_param_value(client, monkeypatch):
         mock_litellm_config.find_first.assert_awaited_once()
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
+@pytest.mark.asyncio
+async def test_the_cloudzero_callback_alone_schedules_the_automatic_export(monkeypatch):
+    monkeypatch.setattr(ps, "prisma_client", None)
+    monkeypatch.setattr(litellm, "callbacks", [CloudZeroLogger(api_key="key", connection_id="connection")])
+    scheduler = AsyncIOScheduler()
+
+    await ps.ProxyStartupEvent._initialize_spend_tracking_background_jobs(scheduler=scheduler)
+
+    assert [
+        job.trigger.interval
+        for job in scheduler.get_jobs()
+        if isinstance(getattr(job.func, "__self__", None), CloudZeroLogger)
+    ] == [timedelta(minutes=CLOUDZERO_EXPORT_INTERVAL_MINUTES)]

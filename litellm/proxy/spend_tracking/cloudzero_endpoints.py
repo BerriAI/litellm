@@ -307,14 +307,16 @@ def is_cloudzero_setup_in_config() -> bool:
     """
     Check if CloudZero is setup in config.yaml or environment variables.
 
-    CloudZero is considered setup in config if:
-    - "cloudzero" is in the callbacks list in config.yaml, OR
+    CloudZero is considered setup in config if "cloudzero" is in the callbacks list in config.yaml, which startup
+    replaces with a CloudZeroLogger.
+
     Returns:
         bool: True if CloudZero is configured, False otherwise
     """
     import litellm
+    from litellm.integrations.cloudzero.cloudzero import CloudZeroLogger
 
-    return "cloudzero" in litellm.callbacks
+    return any(cb == "cloudzero" or isinstance(cb, CloudZeroLogger) for cb in litellm.callbacks)
 
 
 async def is_cloudzero_setup() -> bool:
