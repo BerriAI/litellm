@@ -1173,6 +1173,35 @@ def test_get_complete_model_list_includes_wildcard_routes_when_requested():
     assert any(m.startswith("bedrock/") and m != "bedrock/*" for m in result)
 
 
+def test_vertex_ai_wildcard_lists_bundled_models_when_check_provider_endpoint_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "vertex_ai/*",
+                "litellm_params": {"model": "vertex_ai/*"},
+            },
+        ]
+    )
+
+    result: Final = get_complete_model_list(
+        key_models=[],
+        team_models=[],
+        proxy_model_list=["vertex_ai/*"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+    )
+
+    assert result
+    assert all(m.startswith("vertex_ai/") and m != "vertex_ai/*" for m in result)
+
+
 def test_add_known_models_refreshes_models_by_provider_for_wildcard_expansion():
     """models_by_provider was a frozen import-time snapshot of set unions, so cost map
     reloads (which call add_known_models) never reached wildcard expansion until a

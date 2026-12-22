@@ -10280,6 +10280,12 @@ def _get_valid_models_from_provider_api(
 
             _model_cache.set_cached_model_info(custom_llm_provider, litellm_params, models)
             return models
+        except NotImplementedError:
+            verbose_logger.debug(
+                "Provider %s does not implement endpoint model discovery; falling back to bundled models.",
+                custom_llm_provider,
+            )
+            return list(bundled_provider_models(custom_llm_provider))
         except (httpx.TimeoutException, OAuthTokenTimeout) as e:
             verbose_logger.warning("Error getting valid models: %s", e)
             _model_cache.set_failed_model_listing(

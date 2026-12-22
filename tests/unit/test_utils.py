@@ -11011,6 +11011,23 @@ def test_get_valid_models_asks_a_provider_once_when_many_listings_start_together
     assert (listings, catalog.call_count) == (frozenset({("openrouter/anthropic/claude-haiku-5-5",)}), 1)
 
 
+def test_get_valid_models_falls_back_to_bundled_catalog_when_endpoint_discovery_not_implemented(
+    reset_mock_cache: None,
+) -> None:
+    from litellm.utils import bundled_provider_models
+
+    expected: Final = list(bundled_provider_models("vertex_ai"))
+    assert expected
+
+    listed: Final = get_valid_models(
+        check_provider_endpoint=True,
+        custom_llm_provider="vertex_ai",
+        litellm_params=LiteLLM_Params(model="vertex_ai/*"),
+    )
+
+    assert listed == expected
+
+
 @pytest.fixture
 def isolated_openai_model_sets(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
