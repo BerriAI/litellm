@@ -316,6 +316,7 @@ def _build_hold_back_iterator(
     custom_llm_provider: str = "anthropic",
     model: str = "claude-sonnet-4-20250514",
     api_base: str | None = None,
+    base_model: str | None = None,
 ) -> AgenticAnthropicStreamingIterator:
     return AgenticAnthropicStreamingIterator(
         completion_stream=stream,
@@ -326,7 +327,7 @@ def _build_hold_back_iterator(
         anthropic_messages_optional_request_params={},
         logging_obj=MagicMock(),
         custom_llm_provider=custom_llm_provider,
-        kwargs={"api_base": api_base} if api_base else {},
+        kwargs={key: value for key, value in (("api_base", api_base), ("base_model", base_model)) if value},
         hold_back=True,
         server_fulfilled_tool_names=server_fulfilled_tool_names,
         ping_interval_seconds=ping_interval_seconds,
@@ -1206,14 +1207,18 @@ class TestAgenticStreamingIteratorHoldBack:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("custom_llm_provider", "model"),
+        ("custom_llm_provider", "model", "base_model"),
         [
-            ("anthropic", "claude-sonnet-4-20250514"),
-            ("bedrock_mantle", "anthropic.claude-haiku-4-5"),
-            ("databricks", "databricks-claude-sonnet-4-5"),
+            ("anthropic", "claude-sonnet-4-20250514", None),
+            ("bedrock_mantle", "anthropic.claude-haiku-4-5", None),
+            ("databricks", "databricks-claude-sonnet-4-5", None),
+            ("anthropic", "house-sonnet", "claude-sonnet-4-5"),
+            ("openai", "house-sonnet", "claude-sonnet-4-5"),
         ],
     )
-    async def test_a_follow_up_on_claude_drops_its_thinking_when_the_live_part_had_none(self, custom_llm_provider, model):
+    async def test_a_follow_up_on_claude_drops_its_thinking_when_the_live_part_had_none(
+        self, custom_llm_provider, model, base_model
+    ):
         """Claude rejects the follow-up's thinking in the client's next request even with no live thinking beside it."""
         follow_up: Final = _follow_up_stream_thinking_first(_thinking_block(0, "Follow-up thinking."))
         iterator: Final = _build_hold_back_iterator(
@@ -1221,6 +1226,7 @@ class TestAgenticStreamingIteratorHoldBack:
             _hooks_returning(MockAsyncStream(follow_up)),
             custom_llm_provider=custom_llm_provider,
             model=model,
+            base_model=base_model,
         )
 
         events: Final = _wire_events(await _drain_without_pings(iterator))

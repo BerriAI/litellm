@@ -430,8 +430,12 @@ class AgenticAnthropicStreamingIterator:
 
     def _target_verifies_thinking_signatures(self) -> bool:
         api_base: Final = self._kwargs.get("api_base")
-        return verifies_claude_thinking_signatures(
-            self._custom_llm_provider, self._model, api_base if isinstance(api_base, str) else None
+        base_model: Final = self._kwargs.get("base_model")
+        return any(
+            verifies_claude_thinking_signatures(
+                self._custom_llm_provider, name, api_base if isinstance(api_base, str) else None
+            )
+            for name in (self._model, base_model if isinstance(base_model, str) else "")
         )
 
     def _buffer_holds_server_fulfilled_tool_use(self) -> bool:
