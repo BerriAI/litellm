@@ -9222,7 +9222,17 @@ def _proxy_auth_settings(proxy: _ProxyAuthSettings) -> Mapping[str, object]:
     return proxy.general_settings
 
 
+def names_vector_stores(request_body: Mapping[str, object]) -> bool:
+    return request_body.get("vector_store_ids") is not None or any(
+        "vector_store_ids" in (as_str_mapping(tool) or {}) for tool in _request_tools(request_body)
+    )
+
+
 async def vector_store_access_check_for_caller(store_ids: tuple[str, ...], caller: UserAPIKeyAuth) -> None:
+    await vector_store_access_check_for_request({"vector_store_ids": list(store_ids)}, caller)
+
+
+async def vector_store_access_check_for_request(request_body: Mapping[str, object], caller: UserAPIKeyAuth) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UI_TEAM_ID
     from litellm.proxy.auth.user_api_key_auth import team_object_from_token
@@ -9270,7 +9280,7 @@ async def vector_store_access_check_for_caller(store_ids: tuple[str, ...], calle
         else None
     )
     await vector_store_access_check(
-        request_body={"vector_store_ids": list(store_ids)},
+        request_body=request_body,
         team_object=team,
         valid_token=caller,
         user_object=user,
