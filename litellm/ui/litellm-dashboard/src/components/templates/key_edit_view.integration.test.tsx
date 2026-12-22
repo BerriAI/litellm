@@ -2001,7 +2001,7 @@ describe("KeyEditView", () => {
         updated_at: "",
         updated_by: "",
       });
-      vi.mocked(fetchMCPServers).mockImplementation(async (_token, teamId) =>
+      vi.mocked(fetchMCPServers).mockImplementation(async (_token, { teamId } = {}) =>
         teamId ? [server("srv-a", "team-wiki")] : [server("srv-a", "team-wiki"), server("srv-b", "direct-grant")],
       );
       testQueryClient.clear();
