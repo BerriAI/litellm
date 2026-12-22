@@ -5,6 +5,7 @@ Test DynamoAI Guardrails integration
 import importlib
 import json
 import os
+from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -12,7 +13,9 @@ import respx
 
 import litellm
 from litellm.caching.caching import DualCache
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.guardrails.guardrail_hooks.dynamoai import DynamoAIGuardrails
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
@@ -201,6 +204,36 @@ async def test_post_call_hook_skips_dynamoai_when_the_reply_has_no_text(respx_mo
 
     assert result is None
     assert route.called is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+async def test_a_streamed_chat_reply_is_sent_to_dynamoai_once_it_is_assembled(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    route = respx_mock.post(_ANALYZE_URL).respond(json=_BLOCK_VERDICT)
+    monkeypatch.setattr(litellm, "callbacks", [_post_call_guardrail()])
+    messages = [{"role": "user", "content": "hi"}]
+
+    await ProxyBaseLLMRequestProcessing._run_deferred_stream_guardrails(
+        captured_data={"model": "gpt-5.5", "messages": messages},
+        captured_user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"),
+        captured_logging_obj=Logging(
+            model="gpt-5.5",
+            messages=messages,
+            stream=True,
+            call_type="acompletion",
+            start_time=datetime.now(),
+            litellm_call_id="dynamoai-stream",
+            function_id="test",
+        ),
+        assembled_response=_assistant_reply("This is harmful content"),
+        cache_hit=False,
+    )
+
+    assert [json.loads(call.request.content) for call in route.calls] == [
+        {"messages": [{"role": "assistant", "content": "This is harmful content"}]}
+    ]
 
 
 @pytest.fixture(autouse=True)

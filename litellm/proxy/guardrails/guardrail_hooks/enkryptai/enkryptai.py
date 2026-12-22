@@ -6,7 +6,6 @@
 # +-------------------------------------------------------------+
 
 import os
-from collections.abc import AsyncGenerator, AsyncIterable, Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Literal, Optional
 
@@ -34,7 +33,6 @@ from litellm.types.utils import (
     GenericGuardrailAPIInputs,
     GuardrailStatus,
     LLMResponseTypes,
-    ModelResponseStream,
 )
 
 if TYPE_CHECKING:
@@ -76,6 +74,7 @@ class EnkryptAIGuardrails(CustomGuardrail):
         kwargs.setdefault("supported_event_hooks", list(self.get_supported_event_hooks()))
 
         super().__init__(guardrail_name=guardrail_name, **kwargs)
+        self.streaming_buffer_until_moderated = True
 
         verbose_proxy_logger.debug(
             "EnkryptAI Guardrail initialized with guardrail_name: %s, policy_name: %s",
@@ -463,24 +462,6 @@ class EnkryptAIGuardrails(CustomGuardrail):
                 raise ValueError(error_message)
 
         return inputs
-
-    async def async_post_call_streaming_iterator_hook(
-        self,
-        user_api_key_dict: UserAPIKeyAuth,
-        response: AsyncIterable[ModelResponseStream],
-        request_data: Mapping[str, object],
-    ) -> AsyncGenerator[ModelResponseStream, None]:
-        """
-        Passes the entire stream to the guardrail
-
-        This is useful for guardrails that need to see the entire response, such as PII masking.
-
-        See Aim guardrail implementation for an example - https://github.com/BerriAI/litellm/blob/d0e022cfacb8e9ebc5409bb652059b6fd97b45c0/litellm/proxy/guardrails/guardrail_hooks/aim.py#L168
-
-        Triggered by mode: 'post_call'
-        """
-        async for item in response:
-            yield item
 
     @staticmethod
     def get_config_model():

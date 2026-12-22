@@ -6,7 +6,7 @@
 # +-------------------------------------------------------------+
 
 import os
-from collections.abc import AsyncGenerator, AsyncIterable, Mapping
+from collections.abc import Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
@@ -27,7 +27,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.dynamoai import (
     DynamoAIRequest,
     DynamoAIResponse,
 )
-from litellm.types.utils import CallTypesLiteral, GuardrailStatus, LLMResponseTypes, ModelResponseStream
+from litellm.types.utils import CallTypesLiteral, GuardrailStatus, LLMResponseTypes
 
 if TYPE_CHECKING:
     from litellm.types.proxy.guardrails.guardrail_hooks.dynamoai import DynamoAIGuardrailConfigModel
@@ -445,22 +445,6 @@ class DynamoAIGuardrails(CustomGuardrail):
 
         # Add guardrail to applied guardrails header
         add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
-
-    async def async_post_call_streaming_iterator_hook(
-        self,
-        user_api_key_dict: UserAPIKeyAuth,
-        response: AsyncIterable[ModelResponseStream],
-        request_data: dict[str, object],
-    ) -> AsyncGenerator[ModelResponseStream, None]:
-        """
-        Passes the entire stream to the guardrail
-
-        This is useful for guardrails that need to see the entire response, such as PII masking.
-
-        Triggered by mode: 'post_call'
-        """
-        async for item in response:
-            yield item
 
     @staticmethod
     def get_config_model() -> "type[DynamoAIGuardrailConfigModel]":

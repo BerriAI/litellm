@@ -4,17 +4,23 @@ Tests for EnkryptAI guardrail integration
 This test file tests the EnkryptAI guardrail implementation.
 """
 
+import json
 import os
+from collections.abc import AsyncIterator
+from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+import respx
 
 import litellm
 from litellm import ModelResponse
+from litellm.caching.caching import DualCache
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.enkryptai import EnkryptAIGuardrails
-from litellm.types.utils import Choices, Message
+from litellm.proxy.utils import ProxyLogging
+from litellm.types.utils import Choices, Delta, Message, ModelResponseStream, StreamingChoices
 
 
 @pytest.fixture
@@ -363,3 +369,81 @@ class TestEnkryptAIGuardrailHooks:
         response_json = "invalid"
         status = enkryptai_guardrail._determine_guardrail_status(response_json)
         assert status == "guardrail_failed_to_respond"
+
+
+def _chat_stream_chunk(text: str | None, finish_reason: str | None = None) -> ModelResponseStream:
+    return ModelResponseStream(
+        id="chatcmpl-1",
+        model="gpt-5.5",
+        choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content=text), finish_reason=finish_reason)],
+    )
+
+
+def _anthropic_event(event: str, body: dict[str, object]) -> bytes:
+    return f"event: {event}\ndata: {json.dumps({'type': event, **body})}\n\n".encode()
+
+
+_STREAMED_REPLIES = [
+    pytest.param(
+        "/v1/chat/completions",
+        (_chat_stream_chunk("you "), _chat_stream_chunk("fool"), _chat_stream_chunk(None, "stop")),
+        id="chat",
+    ),
+    pytest.param(
+        "/v1/messages",
+        (
+            _anthropic_event("message_start", {"message": {"id": "msg_1", "role": "assistant", "content": []}}),
+            _anthropic_event("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}),
+            _anthropic_event("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "you fool"}}),
+            _anthropic_event("content_block_stop", {"index": 0}),
+            _anthropic_event("message_delta", {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}),
+            _anthropic_event("message_stop", {}),
+        ),
+        id="messages",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.parametrize(("route", "chunks"), _STREAMED_REPLIES)
+@pytest.mark.parametrize("violates", [True, False])
+async def test_a_streamed_reply_is_held_until_enkryptai_passes_it(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    chunks: tuple[ModelResponseStream | bytes, ...],
+    violates: bool,
+) -> None:
+    detect = respx_mock.post("https://enkryptai.example.test/guardrails/policy/detect").respond(
+        json={"summary": {"toxicity": ["insult"] if violates else []}, "details": {}}
+    )
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            EnkryptAIGuardrails(
+                api_key="test-api-key",
+                api_base="https://enkryptai.example.test",
+                guardrail_name="enkryptai-post-call",
+                event_hook="post_call",
+                default_on=True,
+            )
+        ],
+    )
+
+    async def upstream() -> AsyncIterator[ModelResponseStream | bytes]:
+        for chunk in chunks:
+            yield chunk
+
+    served: list[object] = []  # mutable-ok: collects what the client received before the block
+    with pytest.raises(ValueError, match="Guardrail failed") if violates else nullcontext():
+        async for chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+            response=upstream(),
+            user_api_key_dict=UserAPIKeyAuth(request_route=route),
+            request_data={"model": "gpt-5.5", "messages": [{"role": "user", "content": "hi"}]},
+        ):
+            served.append(chunk)
+
+    assert [json.loads(call.request.content)["text"] for call in detect.calls] == ["you fool"]
+    assert served == ([] if violates else list(chunks))

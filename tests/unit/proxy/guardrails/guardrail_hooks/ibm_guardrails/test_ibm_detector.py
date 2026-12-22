@@ -1,10 +1,14 @@
 import json
+from datetime import datetime
 
 import pytest
 import respx
 
+import litellm
 from litellm.caching.caching import DualCache
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.guardrails.guardrail_hooks.ibm_guardrails.ibm_detector import IBMGuardrailDetector
 
 pytestmark = pytest.mark.usefixtures("httpx_transport")
@@ -122,3 +126,41 @@ async def test_orchestrator_detection_blocks_the_request_and_names_the_detector(
         )
 
     assert "- HAP (detector: hap-detector, score: 0.970)\n  Text: 'hello'" in str(blocked.value)
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_chat_reply_is_sent_to_the_detector_once_it_is_assembled(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    route = respx_mock.post(_DETECTOR_SERVER_URL).respond(json=[[_HAP_DETECTION]])
+    guardrail = IBMGuardrailDetector(
+        guardrail_name="ibm-guard",
+        auth_token="ibm-token",
+        base_url=_BASE_URL,
+        detector_id="hap-detector",
+        is_detector_server=True,
+        event_hook="post_call",
+        default_on=True,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    messages = [{"role": "user", "content": "hi"}]
+
+    await ProxyBaseLLMRequestProcessing._run_deferred_stream_guardrails(
+        captured_data={"model": "gpt-5.5", "messages": messages},
+        captured_user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"),
+        captured_logging_obj=Logging(
+            model="gpt-5.5",
+            messages=messages,
+            stream=True,
+            call_type="acompletion",
+            start_time=datetime.now(),
+            litellm_call_id="ibm-stream",
+            function_id="test",
+        ),
+        assembled_response=litellm.ModelResponse(
+            choices=[{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hello"}}]
+        ),
+        cache_hit=False,
+    )
+
+    assert [json.loads(call.request.content)["contents"] for call in route.calls] == [["hello"]]
