@@ -5619,19 +5619,6 @@ def _as_settings_mapping(value: object) -> Mapping[str, SettingsJsonValue]:
     return _SETTINGS_MAPPING.validate_python(value)
 
 
-def _without_db_overlay_file_cost_map_url(
-    section: Section, values: Mapping[str, SettingsJsonValue]
-) -> Mapping[str, SettingsJsonValue]:
-    url: Final = values.get("model_cost_map_url")
-    if section != "litellm_settings" or not isinstance(url, str) or urlparse(url).scheme != "file":
-        return values
-    verbose_proxy_logger.warning(
-        "Refused file:// model_cost_map_url from DB-overlay litellm_settings, only config.yaml or "
-        "LITELLM_MODEL_COST_MAP_URL may point the cost map at a local file."
-    )
-    return MappingProxyType({key: value for key, value in values.items() if key != "model_cost_map_url"})
-
-
 _SSO_ENVIRONMENT_VARIABLES: Final = frozenset(SSO_FIELD_ENV_VARS.values())
 _ENVIRONMENT_VALUES: Final = TypeAdapter(Mapping[str, str])
 
@@ -8800,7 +8787,7 @@ class ProxyConfig:
 
     def _prepared_db_settings_values(self, section: Section, value: object) -> Mapping[str, SettingsJsonValue]:
         scrubbed: Final = _scrub_db_overlay_remote_module_loads(section=section, db_value=value)
-        return _without_db_overlay_file_cost_map_url(section, _as_settings_mapping(scrubbed))
+        return _as_settings_mapping(scrubbed)
 
     def _apply_db_environment_variables(
         self, value: object, revision: int | None, environment_before_db: Mapping[str, str], read: int

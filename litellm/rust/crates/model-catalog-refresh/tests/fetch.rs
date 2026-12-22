@@ -823,8 +823,7 @@ async fn a_missing_file_fails_once_with_the_io_error() {
 
 #[cfg(unix)]
 #[rstest]
-#[tokio::test]
-async fn a_file_read_that_never_returns_fails_at_the_fetch_timeout() {
+fn a_file_read_that_never_returns_fails_at_the_fetch_timeout_without_holding_up_shutdown() {
     let directory = tempfile::tempdir().unwrap();
     let fifo = directory.path().join("cost.json");
     assert!(
@@ -839,7 +838,19 @@ async fn a_file_read_that_never_returns_fails_at_the_fetch_timeout() {
         timeout: Duration::from_millis(200),
         ..POLICY
     };
-    let outcome = tokio::time::timeout(Duration::from_secs(5), fetched(&url, policy)).await;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let outcome = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), fetched(&url, policy)).await
+    });
+    let (dropped, shutdown) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(runtime);
+        dropped.send(())
+    });
+    let shut_down = shutdown.recv_timeout(Duration::from_secs(5));
     drop(
         std::fs::OpenOptions::new()
             .read(true)
@@ -855,6 +866,10 @@ async fn a_file_read_that_never_returns_fails_at_the_fetch_timeout() {
         format!("error fetching {url}: could not read the cost map file: timed out")
     );
     assert!(!failed.retryable);
+    assert!(
+        shut_down.is_ok(),
+        "runtime shutdown waited on the stuck file read"
+    );
 }
 
 fn file_of(length: u64) -> tempfile::NamedTempFile {

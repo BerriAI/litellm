@@ -19,7 +19,7 @@ tracing.workspace = true
 percent-encoding.workspace = true
 reqwest.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "time"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 url.workspace = true
 
 [dev-dependencies]

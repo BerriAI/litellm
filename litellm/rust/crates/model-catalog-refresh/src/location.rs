@@ -50,7 +50,7 @@ impl Location {
             "gs" => Ok(Self::Gcs(GcsUri::try_from(url)?)),
             "file" => url
                 .split_once(':')
-                .filter(|(_, path)| path.starts_with('/'))
+                .filter(|(_, path)| path.starts_with('/') && parsed.host().is_none())
                 .and_then(|_| parsed.to_file_path().ok())
                 .map(Self::File)
                 .ok_or_else(Error::invalid_file_url),

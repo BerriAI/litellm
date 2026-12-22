@@ -1,6 +1,5 @@
 use litellm_secret_value::SecretValue;
-
-use crate::Location;
+use url::Url;
 
 /// Whether a host looks for a cost map beyond the bundled one
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,7 +13,7 @@ impl Remote {
     /// The local override turns the remote document off. Offline mode does too, unless the URL names a local file,
     /// which needs no network
     pub fn new(url: SecretValue, local_only: bool, offline: bool) -> Self {
-        let local_file = matches!(Location::parse(url.expose()), Ok(Location::File(_)));
+        let local_file = Url::parse(url.expose()).is_ok_and(|parsed| parsed.scheme() == "file");
         match local_only || (offline && !local_file) {
             true => Self::Off,
             false => Self::At(url),
@@ -56,6 +55,14 @@ mod tests {
         #[case] remote: Remote,
     ) {
         assert_eq!(Remote::new(FILE.into(), local_only, offline), remote);
+    }
+
+    #[rstest]
+    #[case::another_host("file://tmp/cost.json")]
+    #[case::relative("file:cost.json")]
+    #[case::upper_case_scheme("FILE:///srv/prices/cost.json")]
+    fn offline_mode_keeps_any_file_url_so_a_bad_one_fails_with_its_reason(#[case] url: &str) {
+        assert_eq!(Remote::new(url.into(), false, true), Remote::At(url.into()));
     }
 
     #[rstest]

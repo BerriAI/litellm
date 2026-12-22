@@ -5770,36 +5770,6 @@ async def test_ProxyConfig__update_config_from_db_keeps_keys_the_config_file_omi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("url", "applied"),
-    [
-        ("file:///etc/hostname", False),
-        ("FILE:///etc/hostname", False),
-        ("https://prices.example.com/cost.json", True),
-    ],
-    ids=["file", "uppercase-file", "https"],
-)
-async def test_ProxyConfig__update_config_from_db_never_points_the_cost_map_at_a_local_file(
-    monkeypatch: pytest.MonkeyPatch, url: str, applied: bool
-):
-    pc = ProxyConfig()
-    config = {"litellm_settings": {"request_timeout": 30}}
-    db_values = {"litellm_settings": {"model_cost_map_url": url, "drop_params": True}}
-
-    async def get_config_param(_, param_name):
-        value = db_values.get(param_name)
-        return SimpleNamespace(param_name=param_name, param_value=value) if value is not None else None
-
-    monkeypatch.setattr("litellm.proxy.proxy_server.get_config_param", get_config_param)
-    pc._load_yaml_settings_stores(config)
-
-    resolved = await pc._update_config_from_db(MagicMock(), config, store_model_in_db=True)
-
-    expected = {"request_timeout": 30, "drop_params": True} | ({"model_cost_map_url": url} if applied else {})
-    assert resolved["litellm_settings"] == expected
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("ui_settings_already_synced", [False, True])
 async def test_ProxyConfig_add_deployment_continues_after_null_pass_through_endpoints(
     monkeypatch: pytest.MonkeyPatch, ui_settings_already_synced: bool

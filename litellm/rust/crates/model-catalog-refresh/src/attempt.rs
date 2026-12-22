@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -10,7 +11,6 @@ use litellm_s3::sdk::config::retry::RetryConfig;
 use litellm_s3::sdk::config::timeout::TimeoutConfig;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::header::{ETAG, HeaderMap, RETRY_AFTER};
-use tokio::io::AsyncReadExt;
 use url::Url;
 
 use crate::{Error, GcsAccess, GcsUri, RETRYABLE_STATUSES, S3Access};
@@ -203,16 +203,7 @@ pub(crate) async fn gcs(
 
 /// A missing or unreadable file stays that way, so no failure is retried
 pub(crate) async fn file(path: &Path, timeout: Duration) -> Result<Fetched, Rejected> {
-    let read = async {
-        let mut body = Vec::new();
-        tokio::fs::File::open(path)
-            .await?
-            .take(MAX_BODY_BYTES + 1)
-            .read_to_end(&mut body)
-            .await?;
-        Ok::<_, std::io::Error>(body)
-    };
-    let body = tokio::time::timeout(timeout, read)
+    let body = tokio::time::timeout(timeout, read_off_the_runtime(path.to_owned()))
         .await
         .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
         .map_err(|error| Rejected::fatal(Error::file_read(error)))?;
@@ -220,6 +211,22 @@ pub(crate) async fn file(path: &Path, timeout: Duration) -> Result<Fetched, Reje
         return Err(Rejected::fatal(Error::body_too_large(MAX_BODY_BYTES)));
     }
     Ok(Fetched { body, etag: None })
+}
+
+async fn read_off_the_runtime(path: PathBuf) -> std::io::Result<Vec<u8>> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("cost-map-file".into())
+        .spawn(move || sender.send(read_capped(&path)))?;
+    receiver.await.map_err(std::io::Error::other)?
+}
+
+fn read_capped(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_BODY_BYTES + 1)
+        .read_to_end(&mut body)?;
+    Ok(body)
 }
 
 async fn bounded_token<T>(
