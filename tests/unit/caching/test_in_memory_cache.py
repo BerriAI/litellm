@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from unittest.mock import AsyncMock
 
+from litellm.caching import in_memory_cache as in_memory_cache_module
 from litellm.caching.in_memory_cache import InMemoryCache
 
 
@@ -146,6 +147,29 @@ def test_in_memory_cache_oversized_write_does_not_evict_existing_entries() -> No
     in_memory_cache.set_cache(key="oversized", value={"response": "a" * 5000})
 
     assert in_memory_cache.get_cache(key="kept") == {"response": "ok"}
+    assert in_memory_cache.get_cache(key="oversized") is None
+
+
+def test_in_memory_cache_oversized_overwrite_drops_the_stale_entry() -> None:
+    in_memory_cache: Final = InMemoryCache(max_size_per_item=1)
+    in_memory_cache.set_cache(key="team", value={"members": ["a"]})
+
+    in_memory_cache.set_cache(key="team", value={"members": ["a" * 5000]})
+
+    assert in_memory_cache.get_cache(key="team") is None
+
+
+def test_in_memory_cache_max_size_per_item_defaults_to_the_environment_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(in_memory_cache_module, "MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB", 8)
+    in_memory_cache: Final = InMemoryCache()
+    within_limit: Final = {"response": "a" * 5000}
+
+    in_memory_cache.set_cache(key="within_limit", value=within_limit)
+    in_memory_cache.set_cache(key="oversized", value={"response": "a" * 10000})
+
+    assert in_memory_cache.get_cache(key="within_limit") == within_limit
     assert in_memory_cache.get_cache(key="oversized") is None
 
 

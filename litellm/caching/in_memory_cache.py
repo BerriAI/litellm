@@ -36,7 +36,7 @@ def _json_default(value: object) -> object:
         return "0" * len(value)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {field.name: getattr(value, field.name) for field in dataclasses.fields(value)}
-    return str(value)
+    return type(value).__name__
 
 
 def _serialize(value: object) -> str:
@@ -54,7 +54,7 @@ class InMemoryCache(BaseCache):
         max_size_in_memory: int | None = DEFAULT_MAX_SIZE_IN_MEMORY,
         default_ttl: int
         | None = 600,  # default ttl is 10 minutes. At maximum litellm rate limiting logic requires objects to be in memory for 1 minute
-        max_size_per_item: int | None = 1024,  # 1MB = 1024KB
+        max_size_per_item: int | None = None,
         clock: Callable[[], float] | None = None,
     ):
         """
@@ -199,6 +199,7 @@ class InMemoryCache(BaseCache):
             if kwargs.get("preserve_newer_response") is True and self._has_newer_response(key, value):
                 return
             if not self.check_value_size(_UNTYPED_VALUE.validate_python(value)):
+                self._remove_key(key)
                 return
             # Always prune expired/outdated heap roots before inserting.
             # This keeps expiration_heap bounded even when the live cache stays
