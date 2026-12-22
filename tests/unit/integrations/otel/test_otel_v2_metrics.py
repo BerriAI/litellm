@@ -33,7 +33,7 @@ pytest.importorskip("opentelemetry")
 
 from opentelemetry.sdk.metrics import MeterProvider  # noqa: E402
 from opentelemetry.sdk.metrics.export import DataPointT, InMemoryMetricReader  # noqa: E402
-from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View  # noqa: E402
+from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View  # noqa: E402  # opentelemetry is imported after pytest.importorskip
 
 import litellm  # noqa: E402
 from litellm.constants import (  # noqa: E402
@@ -48,7 +48,7 @@ from litellm.integrations.otel.model.semconv import (  # noqa: E402
     GenAIOperation,
     MetricBuckets,
 )
-from litellm.integrations.otel.plumbing.histograms import create_histogram  # noqa: E402
+from litellm.integrations.otel.plumbing.histograms import create_histogram  # noqa: E402  # opentelemetry is imported after pytest.importorskip
 from litellm.integrations.otel.plumbing.metrics import (  # noqa: E402
     METRIC_METADATA_COMBINATION_LIMIT,
     METRIC_METADATA_VALUE_MAX_LENGTH,
@@ -207,16 +207,16 @@ def test_all_six_metrics_emitted_when_enabled():
     ],
 )
 def test_histogram_buckets_resolve_sub_second_values(metric: str, boundaries: tuple[float, ...]):
-    points = _drive_success(InMemoryMetricReader())[metric]
+    points: Final = _drive_success(InMemoryMetricReader())[metric]
 
     assert {tuple(dp.explicit_bounds) for dp in points} == {boundaries}
     assert min(boundaries) < 5, "the SDK default puts every value under 5 into one bucket"
 
 
 def test_operator_view_overrides_the_default_histogram_buckets():
-    operator_boundaries = (1.0, 2.0)
-    reader = InMemoryMetricReader()
-    logger = OpenTelemetryV2(
+    operator_boundaries: Final = (1.0, 2.0)
+    reader: Final = InMemoryMetricReader()
+    logger: Final = OpenTelemetryV2(
         config=OpenTelemetryV2Config(exporter="in_memory", enable_metrics=True),
         meter_provider=MeterProvider(
             metric_readers=[reader],
@@ -243,7 +243,7 @@ class _MeterWithoutBucketAdvisory:
 
 
 def test_histogram_is_still_created_on_an_api_without_the_bucket_advisory():
-    histogram = create_histogram(
+    histogram: Final = create_histogram(
         _MeterWithoutBucketAdvisory(),  # pyright: ignore[reportArgumentType]  # stands in for a pre-1.30.0 Meter
         name=OPERATION_DURATION,
         unit="s",
