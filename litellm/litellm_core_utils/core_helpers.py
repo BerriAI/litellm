@@ -1098,17 +1098,12 @@ def safe_deep_copy(data):
     if litellm.safe_memory_mode is True:
         return data
 
-    litellm_parent_otel_span: object | None = None
-    # Step 1: Remove the litellm_parent_otel_span
-    litellm_parent_otel_span = None
+    # Step 1: Take each bucket's litellm_parent_otel_span out, since a span is not picklable
+    parent_otel_spans: dict[str, object] = {}  # mutable-ok: filled per bucket below
     if isinstance(data, dict):
-        # remove litellm_parent_otel_span since this is not picklable
-        if "metadata" in data and "litellm_parent_otel_span" in data["metadata"]:
-            litellm_parent_otel_span = data["metadata"].pop("litellm_parent_otel_span")
-            data["metadata"]["litellm_parent_otel_span"] = "placeholder"
-        if "litellm_metadata" in data and "litellm_parent_otel_span" in data["litellm_metadata"]:
-            litellm_parent_otel_span = data["litellm_metadata"].pop("litellm_parent_otel_span")
-            data["litellm_metadata"]["litellm_parent_otel_span"] = "placeholder"
+        for bucket in ("metadata", "litellm_metadata"):
+            if isinstance(data.get(bucket), dict) and "litellm_parent_otel_span" in data[bucket]:
+                parent_otel_spans[bucket] = data[bucket].pop("litellm_parent_otel_span")
 
     # Step 2: Per-key deepcopy with fallback
     if isinstance(data, dict):
@@ -1124,12 +1119,10 @@ def safe_deep_copy(data):
         except Exception:
             new_data = data
 
-    # Step 3: re-add the litellm_parent_otel_span after doing a deep copy
-    if isinstance(data, dict) and litellm_parent_otel_span is not None:
-        if "metadata" in data and "litellm_parent_otel_span" in data["metadata"]:
-            data["metadata"]["litellm_parent_otel_span"] = litellm_parent_otel_span
-        if "litellm_metadata" in data and "litellm_parent_otel_span" in data["litellm_metadata"]:
-            data["litellm_metadata"]["litellm_parent_otel_span"] = litellm_parent_otel_span
+    # Step 3: Give each bucket its own span back, on the caller's data and on the copy
+    for bucket, span in parent_otel_spans.items():
+        data[bucket]["litellm_parent_otel_span"] = span
+        new_data[bucket]["litellm_parent_otel_span"] = span
     return new_data
 
 

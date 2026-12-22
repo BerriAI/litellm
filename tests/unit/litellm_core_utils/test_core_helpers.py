@@ -50,6 +50,7 @@ from litellm.litellm_core_utils.core_helpers import (
     qualify_provider_stripped_model,
     reconstruct_model_name,
     redact_nested_match_and_regex_keys,
+    safe_deep_copy,
     require_attributes,
     require_get,
     response_cost_in_hidden_params,
@@ -1344,3 +1345,29 @@ class TestAgentAttributionSurvivesASecondMetadataBucket:
         resolved: Final = self._resolve(stamped, {"_panw_pre_call_scanned_c2": True})
 
         assert "agent_actor_chain" not in resolved
+
+
+@pytest.mark.parametrize(
+    "buckets",
+    (("metadata",), ("litellm_metadata",), ("metadata", "litellm_metadata")),
+)
+def test_safe_deep_copy_keeps_each_metadata_bucket_s_own_otel_span(buckets: tuple[str, ...]) -> None:
+    spans: Final = {bucket: threading.Lock() for bucket in buckets}
+    data: Final = {bucket: {"litellm_parent_otel_span": span, "tags": ["a"]} for bucket, span in spans.items()}
+
+    copied: Final = safe_deep_copy(data)
+
+    for bucket, span in spans.items():
+        assert copied[bucket]["litellm_parent_otel_span"] is span, f"the copy of {bucket} lost its span"
+        assert data[bucket]["litellm_parent_otel_span"] is span, f"the caller's {bucket} lost its span"
+        assert copied[bucket]["tags"] == ["a"]
+        assert copied[bucket]["tags"] is not data[bucket]["tags"], f"the copy of {bucket} shares the caller's tags"
+
+
+def test_safe_deep_copy_leaves_a_missing_otel_span_missing() -> None:
+    data: Final = {"metadata": {"litellm_parent_otel_span": None}}
+
+    copied: Final = safe_deep_copy(data)
+
+    assert copied == {"metadata": {"litellm_parent_otel_span": None}}
+    assert data == {"metadata": {"litellm_parent_otel_span": None}}
