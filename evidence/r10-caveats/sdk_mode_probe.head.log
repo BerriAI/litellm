@@ -1,0 +1,5 @@
+litellm file: ~/wt/lit11195-cav-h7/litellm/__init__.py
+has no_log_mode: True
+mode=skip no-log=False events=[('success', "[{'role': 'user', 'content': 'secret prompt marker sdkprobe42'}]")]
+mode=skip no-log=True events=[]
+mode=redact no-log=True events=[]
