@@ -1,4 +1,5 @@
 use indexmap::IndexMap;
+use litellm_python_compat::pydantic::ValidatedU64;
 use serde::{Deserialize, de::Error as _};
 use serde_json::{Map, Value};
 
@@ -225,16 +226,21 @@ where
 }
 
 /// Token counts. The cache counts are read from providers but never written to callers
+#[serde_with::serde_as]
 #[macro_rules_attribute::apply(crate::wire_type)]
 #[derive(Default)]
 pub struct DecisionsUsage {
     #[serde(default)]
+    #[serde_as(deserialize_as = "ValidatedU64")]
     pub input_tokens: u64,
     #[serde(default)]
+    #[serde_as(deserialize_as = "ValidatedU64")]
     pub output_tokens: u64,
     #[serde(default, skip_serializing)]
+    #[serde_as(deserialize_as = "ValidatedU64")]
     pub cached_tokens: u64,
     #[serde(default, skip_serializing)]
+    #[serde_as(deserialize_as = "ValidatedU64")]
     pub cache_write_tokens: u64,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -268,6 +274,23 @@ mod tests {
         let read: SystemOneQuestion = serde_json::from_value(question.clone()).unwrap();
 
         assert_eq!(serde_json::to_value(read).unwrap(), question);
+    }
+
+    #[rstest]
+    #[case::text(json!("1000"), Some(1000))]
+    #[case::whole_float(json!(1000.0), Some(1000))]
+    #[case::separated(json!("1_000"), Some(1000))]
+    #[case::past_i64(json!(9_223_372_036_854_775_808_u64), Some(9_223_372_036_854_775_808))]
+    #[case::fraction(json!(2.5), None)]
+    #[case::exponent_text(json!("1e3"), None)]
+    #[case::null(json!(null), None)]
+    fn a_token_count_reads_as_pydantic_reads_an_int(
+        #[case] count: Value,
+        #[case] expected: Option<u64>,
+    ) {
+        let read = serde_json::from_value::<DecisionsUsage>(json!({"input_tokens": count}));
+
+        assert_eq!(read.ok().map(|usage| usage.input_tokens), expected);
     }
 
     #[rstest]

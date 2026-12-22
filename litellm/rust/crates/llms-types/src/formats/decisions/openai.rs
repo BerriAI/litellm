@@ -1,3 +1,4 @@
+use litellm_python_compat::pydantic::ValidatedU64;
 use serde_json::{Map, Value};
 
 use super::media::{DecisionsBox, DecisionsMedia, null_as_empty};
@@ -299,43 +300,55 @@ pub enum OpenAIDecisionAnswer {
     Refusal(OpenAIRefusalAnswer),
 }
 
+#[serde_with::serde_as]
 #[macro_rules_attribute::apply(crate::wire_type)]
 #[derive(Default)]
 pub struct OpenAIDecisionCacheWriteTokensDetails {
     #[serde(default)]
+    #[serde_as(deserialize_as = "ValidatedU64")]
     pub ttl_30m_tokens: u64,
     #[serde(default)]
+    #[serde_as(deserialize_as = "ValidatedU64")]
     pub ttl_12h_tokens: u64,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
+#[serde_with::serde_as]
 #[macro_rules_attribute::apply(crate::wire_type)]
 #[derive(Default)]
 pub struct OpenAIDecisionInputTokensDetails {
     #[serde(default)]
+    #[serde_as(deserialize_as = "ValidatedU64")]
     pub cached_tokens: u64,
     #[serde(default)]
+    #[serde_as(deserialize_as = "ValidatedU64")]
     pub cache_write_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens_details: Option<OpenAIDecisionCacheWriteTokensDetails>,
 }
 
+#[serde_with::serde_as]
 #[macro_rules_attribute::apply(crate::wire_type)]
 #[derive(Default)]
 pub struct OpenAIDecisionOutputTokensDetails {
     #[serde(default)]
+    #[serde_as(deserialize_as = "ValidatedU64")]
     pub reasoning_tokens: u64,
 }
 
+#[serde_with::serde_as]
 #[macro_rules_attribute::apply(crate::wire_type)]
 pub struct OpenAIDecisionUsage {
+    #[serde_as(deserialize_as = "ValidatedU64")]
     pub input_tokens: u64,
     #[serde(default)]
     pub input_tokens_details: OpenAIDecisionInputTokensDetails,
+    #[serde_as(deserialize_as = "ValidatedU64")]
     pub output_tokens: u64,
     #[serde(default)]
     pub output_tokens_details: OpenAIDecisionOutputTokensDetails,
+    #[serde_as(deserialize_as = "ValidatedU64")]
     pub total_tokens: u64,
 }
 
@@ -355,6 +368,28 @@ mod tests {
 
     use rstest::rstest;
     use serde_json::json;
+
+    #[rstest]
+    fn an_openai_usage_reads_its_counts_as_pydantic_reads_ints() {
+        let usage: OpenAIDecisionUsage = serde_json::from_value(json!({
+            "input_tokens": "1000",
+            "input_tokens_details": {"cached_tokens": 4.0, "cache_write_tokens": "2"},
+            "output_tokens": 3.0,
+            "total_tokens": "1_003",
+        }))
+        .unwrap();
+
+        assert_eq!(
+            serde_json::to_value(usage).unwrap(),
+            json!({
+                "input_tokens": 1000,
+                "input_tokens_details": {"cached_tokens": 4, "cache_write_tokens": 2},
+                "output_tokens": 3,
+                "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 1003,
+            })
+        );
+    }
 
     #[rstest]
     #[case::text(json!("Is this spam?"), json!("Is this spam?"))]

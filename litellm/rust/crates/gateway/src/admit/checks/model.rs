@@ -242,6 +242,9 @@ const CLOUD_CREDENTIAL_PROVIDERS: [LlmProviders; 3] = [
     LlmProviders::VertexAi,
 ];
 
+/// An `api_key` that names a token Python fetches for each call instead of holding it.
+const OIDC_REFERENCE: &str = "oidc/";
+
 fn signs_itself(params: &LitellmParams) -> bool {
     resolve_llm_provider(
         &params.model,
@@ -315,6 +318,13 @@ fn params(api: Api, params: &LitellmParams) -> Vec<Box<str>> {
         (
             "request_timeout",
             is_no_seconds(extra.get("request_timeout")),
+        ),
+        (
+            "api_key",
+            api != Api::Messages
+                && api_key
+                    .as_ref()
+                    .is_some_and(|key| key.expose().starts_with(OIDC_REFERENCE)),
         ),
         (
             "extra_headers",
@@ -708,6 +718,10 @@ mod tests {
     #[case::a_header_that_is_no_text(
         "    litellm_params:\n      model: hosted_vllm/judge-1\n      extra_headers: {x-a: 123}\n",
         Some("model_list.litellm_params.extra_headers")
+    )]
+    #[case::a_key_that_names_an_oidc_token(
+        "    litellm_params:\n      model: openai/luna\n      api_key: oidc/env/DECISIONS_TOKEN\n",
+        Some("model_list.litellm_params.api_key")
     )]
     #[case::the_decisions_params_and_flags(
         "    litellm_params:\n      model: openai/luna\n      api_key: provider-key\n      safety_identifier: u\n      extra_headers: {x-a: b}\n    model_info:\n      mode: decisions\n      supports_box_questions: true\n",

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{body_json, header, method, path},
+    matchers::{body_json, body_partial_json, header, method, path},
 };
 
 fn systemone_body() -> Value {
@@ -437,6 +437,56 @@ async fn a_fallback_target_sends_its_own_body_params() {
     assert_eq!(
         support::json(response).await["answers"]["urgent"]["noul"],
         json!(0.4)
+    );
+}
+
+#[rstest]
+#[case::a_full_context_window(
+    r#"{"error":{"message":"This model's maximum context length is 10","type":"invalid_request_error","param":"input","code":"context_length_exceeded"}}"#,
+    0.4
+)]
+#[case::another_bad_request(r#"{"error":{"message":"bad"}}"#, 0.6)]
+#[tokio::test]
+async fn a_full_context_window_takes_its_own_fallback(#[case] refused: &str, #[case] noul: f64) {
+    let failing = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_string(refused))
+        .mount(&failing)
+        .await;
+    let answering = MockServer::start().await;
+    for (model, noul) in [("long", 0.4), ("backup", 0.6)] {
+        Mock::given(body_partial_json(json!({"model": model})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": model,
+                "answers": {"urgent": {"type": "noul", "noul": noul}},
+            })))
+            .mount(&answering)
+            .await;
+    }
+    let deployment = |name: &str, model: &str, upstream: &MockServer| {
+        json!({"model_name": name, "litellm_params": {
+            "model": format!("hosted_vllm/{model}"), "api_base": format!("{}/v1", upstream.uri()), "api_key": "test-key",
+        }})
+    };
+    let app = support::app_with_models(
+        json!([
+            deployment("public/model", "judge-1", &failing),
+            deployment("long", "long", &answering),
+            deployment("backup", "backup", &answering),
+        ]),
+        json!({
+            "num_retries": 0,
+            "context_window_fallbacks": [{"public/model": ["long"]}],
+            "fallbacks": [{"public/model": ["backup"]}],
+        }),
+    );
+
+    let response = support::post(app, "/v1/systemone", systemone_body()).await;
+
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        support::json(response).await["answers"]["urgent"]["noul"],
+        json!(noul)
     );
 }
 

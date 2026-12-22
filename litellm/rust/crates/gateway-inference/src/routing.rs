@@ -109,6 +109,13 @@ pub trait RouteAttempt: Send + Sync {
     /// route's calls to no context window, so each route says so itself.
     fn prompt(&self) -> Option<Prompt<'_>>;
 
+    /// The kind and status the route's own exception for a provider's error answer has, where the
+    /// router picks a fallback by that exception and not by the answer's status alone.
+    fn failure_kind(status: u16, body: &str, provider: &str) -> Option<(FailureKind, u16)> {
+        let _ = (status, body, provider);
+        None
+    }
+
     /// The stream of an outcome and the reader of its format: its outcome is reported to the
     /// router as it is read, and another attempt may answer in its place while it has sent no
     /// content. `None` for a complete answer.
@@ -158,7 +165,7 @@ pub async fn attempt<H: Host, A: RouteAttempt>(
     attempt: &Attempt,
 ) -> Result<Served<Attempted<A::Output>>, AttemptFailure<Error>> {
     let (output, recorded) = record::attempt(&attempt.deployment, route.run(attempt)).await;
-    let mut output = output.map_err(|error| attempt_failure(attempt, error))?;
+    let mut output = output.map_err(|error| attempt_failure::<A>(attempt, error))?;
     let tracks_usage = has_catalog_limit(gateway, &attempt.deployment).then_some(true);
     let Some(chunks) = A::stream_chunks(&mut output) else {
         let total_tokens = A::counts(&output).map_or(0, Counts::total);
@@ -273,9 +280,18 @@ pub(crate) fn route_failure(
 /// A route's failed `attempt` as router-core reads it to decide retries and cooldowns. The
 /// failure carries its deployment's own `num_retries`, as Python's exception does, which is the
 /// retry budget when the request names none.
-pub fn attempt_failure(attempt: &Attempt, error: Error) -> AttemptFailure<Error> {
+pub fn attempt_failure<A: RouteAttempt>(attempt: &Attempt, error: Error) -> AttemptFailure<Error> {
     let facts = match &error {
-        Error::Route(route) => route_failure(route, no_response_error()),
+        Error::Route(route) => route_failure(route, no_response_error()).map(|mut facts| {
+            if let Some((status, body)) = route.upstream_response()
+                && let Some((kind, status)) =
+                    A::failure_kind(status, body, attempt.deployment.provider())
+            {
+                facts.kind = kind;
+                facts.status = Some(status);
+            }
+            facts
+        }),
         Error::Ocr(ocr) => ocr
             .upstream_response()
             .map(|response| AttemptError::from_provider(response.status, response.body, None)),
@@ -874,7 +890,7 @@ mod tests {
             let (sent, recorded) =
                 record::attempt(&attempt.deployment, self.route.run(attempt)).await;
             let sent = (
-                sent.map_err(|error| attempt_failure(attempt, error))?,
+                sent.map_err(|error| attempt_failure::<A>(attempt, error))?,
                 recorded,
             );
             Ok(Served {

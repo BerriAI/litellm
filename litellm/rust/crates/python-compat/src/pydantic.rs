@@ -133,3 +133,15 @@ impl<'de> DeserializeAs<'de, i64> for ValidatedI64 {
             .ok_or_else(|| D::Error::custom("expected an integer in the i64 range"))
     }
 }
+
+/// [`validate_int`] as a `serde_with` adapter on a count, failing where pydantic raises or the
+/// integer is negative or does not fit a `u64`.
+pub struct ValidatedU64;
+
+impl<'de> DeserializeAs<'de, u64> for ValidatedU64 {
+    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+        validate_int(&Value::deserialize(deserializer)?)
+            .and_then(|number| u64::try_from(number).ok())
+            .ok_or_else(|| D::Error::custom("expected an integer in the u64 range"))
+    }
+}
