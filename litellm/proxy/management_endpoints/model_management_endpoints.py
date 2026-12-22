@@ -45,6 +45,7 @@ from litellm.constants import (
     LITELLM_PROXY_ADMIN_NAME,
     TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS,
 )
+from litellm.cost.shared.model_resolution import provider_base_model_key
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -1506,11 +1507,21 @@ def _live_cost_map_model(db_model: Deployment, listed_row: _ListedRow) -> str | 
     )
 
 
+def _served_litellm_params(db_model: Deployment, llm_router: Router | None) -> Mapping[str, object]:
+    live: Final = llm_router.registry().deployment(db_model.model_info.id or "") if llm_router is not None else None
+    return (
+        _decrypted_litellm_params(db_model.litellm_params) if live is None else _dump_without_none(live.litellm_params)
+    )
+
+
 def _looked_up_model(
     db_model: Deployment, incoming_model_info: Mapping[str, object], listed_row: _ListedRow
 ) -> str | None:
     base_model: Final = incoming_model_info.get("base_model")
-    return base_model if isinstance(base_model, str) else _live_cost_map_model(db_model, listed_row)
+    if not isinstance(base_model, str):
+        return _live_cost_map_model(db_model, listed_row)
+    served: Final = _served_litellm_params(db_model, listed_row.llm_router)
+    return provider_base_model_key(base_model, served.get("model"), served.get("custom_llm_provider")) or base_model
 
 
 def _cost_map_entry(
@@ -1518,13 +1529,6 @@ def _cost_map_entry(
 ) -> Mapping[str, object]:
     lookup: Final = _looked_up_model(db_model, incoming_model_info, listed_row)
     return MappingProxyType({}) if lookup is None else model_info_cost_map_entry(lookup)
-
-
-def _served_litellm_params(db_model: Deployment, llm_router: Router | None) -> Mapping[str, object]:
-    live: Final = llm_router.registry().deployment(db_model.model_info.id or "") if llm_router is not None else None
-    return (
-        _decrypted_litellm_params(db_model.litellm_params) if live is None else _dump_without_none(live.litellm_params)
-    )
 
 
 def _displayed_entry(
