@@ -184,3 +184,16 @@ async def test_a_failed_follow_up_bills_every_round_that_already_ran():
     usage, cost = logging_obj.record_partial_usage_for_failure.call_args.args
     assert cost == pytest.approx(0.003 + 0.004)
     assert (usage.prompt_tokens, usage.completion_tokens) == (20, 4)
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_in_the_capped_reply_is_not_run():
+    """The capped follow-up carries no tools, but a provider can still answer with a call. The rounds stop there."""
+    first: Final = _round("resp_1", 0.001, call_id="c1")
+    provider: Final = _Provider(((_round("resp_2", 0.001, call_id="c2"), None),))
+
+    rounds: Final = await run_tool_rounds(first, None, (first.output[0],), "look up", _steps(provider, max_rounds=1))
+
+    assert isinstance(rounds, ToolRounds)
+    assert [capped for _, capped in provider.sent] == [True]
+    assert [result["tool_call_id"] for result in rounds.tool_results] == ["c1"]
