@@ -17,15 +17,9 @@ from litellm.constants import (
 from litellm.cost.billing.anthropic import ANTHROPIC_ADMIN_KEY_ENV_VAR
 from litellm.cost.billing.openai import OPENAI_ADMIN_API_BASE_ENV_VAR, OPENAI_ADMIN_KEY_ENV_VAR
 from litellm.proxy.spend_tracking.spend_capture_rate import (
-    AZURE_BILLED_LITELLM_PROVIDERS,
     BEDROCK_BILLED_LITELLM_PROVIDERS,
-    VERTEX_AI_BILLED_LITELLM_PROVIDERS,
     AwsBillingTransport,
-    AzureBillingScope,
-    AzureBillingTransport,
     BedrockBillingScope,
-    GcpBillingScope,
-    GcpBillingTransport,
     ProviderBillingCredentialMissing,
     ProviderBillingRequestFailed,
     alert_message,
@@ -79,8 +73,6 @@ _UNFILTERED_OPENAI_SCOPE: Final = bill_scope(
     openai_project_ids=(),
     anthropic_workspace_ids=(),
     bedrock_scope=BedrockBillingScope(),
-    azure_scope=AzureBillingScope(),
-    gcp_scope=GcpBillingScope(),
 )
 
 
@@ -502,8 +494,6 @@ def test_settings_reject_typos_and_out_of_range_values():
     with pytest.raises(ValidationError, match="threshold"):
         SpendCaptureRateCheckSettings.model_validate({"threshold": 1.5})
     with pytest.raises(ValidationError, match="providers"):
-        SpendCaptureRateCheckSettings.model_validate({"providers": []})
-    with pytest.raises(ValidationError, match="providers"):
         SpendCaptureRateCheckSettings.model_validate({"providers": ["cohere"]})
     with pytest.raises(ValidationError, match="lookback_days"):
         SpendCaptureRateCheckSettings.model_validate({"lookback_days": SPEND_CAPTURE_RATE_MAX_RANGE_DAYS + 1})
@@ -840,119 +830,57 @@ async def test_an_unreadable_bedrock_bill_alerts_instead_of_reporting_a_rate():
     assert "could not read the bedrock bill" in alert.await_args.args[0]
 
 
+def test_a_config_that_still_names_azure_or_vertex_ai_loads_with_only_the_supported_providers(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
+        settings: Final = SpendCaptureRateCheckSettings.model_validate(
+            {
+                "providers": ["openai", "azure", "vertex_ai", "bedrock"],
+                "threshold": 0.8,
+                "azure_cost_management_scopes": ["/subscriptions/aaaa"],
+                "azure_cost_service_names": ["Azure OpenAI"],
+                "gcp_billing_export_table": "billing-admin.billing.export_v1",
+                "gcp_billing_service_names": ["Vertex AI"],
+                "gcp_billing_project_ids": ["llm-prod"],
+            }
+        )
+
+    assert (settings.providers, settings.threshold) == (("openai", "bedrock"), 0.8)
+    assert "azure, azure_cost_management_scopes" in caplog.text and "vertex_ai" in caplog.text
+
+
 @pytest.mark.asyncio
-async def test_check_compares_azure_spend_against_the_cost_management_bill_of_the_configured_scopes():
-    requests: list[tuple[str, Mapping[str, object]]] = []
-
-    async def token(endpoint):
-        return "token"
-
-    async def post(url, body, headers):
-        requests.append((url, body))
-        columns = [{"name": "CostUSD"}, {"name": "UsageDate"}, {"name": "Currency"}]
-        return httpx.Response(200, json={"properties": {"columns": columns, "rows": [[80, 20260922, "USD"]]}})
-
-    prisma = _fake_prisma([{"date": "2026-09-22", "spend": 100.0}])
+async def test_a_config_that_names_only_removed_providers_checks_nothing() -> None:
     alert: Final = AsyncMock()
-    publish = MagicMock()
+    publish: Final = MagicMock()
 
-    (report,) = await run_spend_capture_rate_check(
-        prisma,
-        SpendCaptureRateCheckSettings(
-            providers=("azure",),
-            lookback_days=1,
-            settle_days=1,
-            upper_threshold=1.1,
-            azure_cost_management_scopes=("/subscriptions/aaaa",),
-            azure_cost_service_names=("Azure OpenAI",),
-        ),
+    results: Final = await run_spend_capture_rate_check(
+        _fake_prisma([]),
+        SpendCaptureRateCheckSettings.model_validate({"providers": ["azure", "vertex_ai"]}),
         alert=alert,
         publish=publish,
         today=date(2026, 9, 23),
-        azure_transport=AzureBillingTransport(token=token, http_post=post),
     )
 
-    assert isinstance(report, CaptureRateReport)
-    assert (report.provider, report.capture_rate, report.above_threshold) == ("azure", 1.25, True)
-    url, body = requests[0]
-    assert url.startswith("https://management.azure.com/subscriptions/aaaa/providers/Microsoft.CostManagement/query?")
-    assert body["dataset"]["filter"]["dimensions"]["values"] == ["Azure OpenAI"]
-    assert prisma.db.query_raw.await_args.args[3] == AZURE_BILLED_LITELLM_PROVIDERS
-    publish.assert_called_once_with("azure", 1.25)
-    assert "azure" in alert.await_args.args[0] and "125.0%" in alert.await_args.args[0]
+    assert results == ()
+    alert.assert_not_awaited()
+    publish.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_azure_without_a_configured_scope_alerts_instead_of_reading_a_bill():
-    alert: Final = AsyncMock()
-
-    (result,) = await run_spend_capture_rate_check(
-        _fake_prisma([]),
-        SpendCaptureRateCheckSettings(providers=("azure",)),
-        alert=alert,
-        publish=MagicMock(),
-        today=date(2026, 9, 23),
+def test_settings_that_named_only_removed_providers_load_again_after_being_saved() -> None:
+    saved: Final = SpendCaptureRateCheckSettings.model_validate({"providers": ["azure"], "threshold": 0.8}).model_dump(
+        exclude_unset=True
     )
 
-    assert isinstance(result, ProviderBillingRequestFailed)
-    assert "azure_cost_management_scopes" in alert.await_args.args[0]
+    reloaded: Final = SpendCaptureRateCheckSettings.model_validate(saved)
+
+    assert (reloaded.providers, reloaded.threshold) == ((), 0.8)
 
 
-@pytest.mark.asyncio
-async def test_check_compares_vertex_ai_spend_against_the_billing_export_table():
-    requests: list[tuple[str, Mapping[str, object]]] = []
-
-    async def token(project_id):
-        return "token"
-
-    async def post(url, body, headers):
-        requests.append((url, body))
-        row = {"f": [{"v": "2026-09-22"}, {"v": "USD"}, {"v": "200"}]}
-        return httpx.Response(200, json={"jobComplete": True, "rows": [row]})
-
-    prisma = _fake_prisma([{"date": "2026-09-22", "spend": 100.0}])
-    alert: Final = AsyncMock()
-    publish = MagicMock()
-
-    (report,) = await run_spend_capture_rate_check(
-        prisma,
-        SpendCaptureRateCheckSettings(
-            providers=("vertex_ai",),
-            lookback_days=1,
-            settle_days=1,
-            gcp_billing_export_table="billing-admin.billing.export_v1",
-            gcp_billing_project_ids=("llm-prod",),
-        ),
-        alert=alert,
-        publish=publish,
-        today=date(2026, 9, 23),
-        gcp_transport=GcpBillingTransport(token=token, http_post=post),
-    )
-
-    assert isinstance(report, CaptureRateReport)
-    assert (report.provider, report.capture_rate, report.below_threshold) == ("vertex_ai", 0.5, True)
-    url, body = requests[0]
-    assert url == "https://bigquery.googleapis.com/bigquery/v2/projects/billing-admin/queries"
-    assert "FROM `billing-admin.billing.export_v1`" in body["query"]
-    assert prisma.db.query_raw.await_args.args[3] == VERTEX_AI_BILLED_LITELLM_PROVIDERS
-    publish.assert_called_once_with("vertex_ai", 0.5)
-    assert "vertex_ai" in alert.await_args.args[0] and "50.0%" in alert.await_args.args[0]
-
-
-@pytest.mark.asyncio
-async def test_vertex_ai_without_a_configured_export_table_alerts_instead_of_reading_a_bill():
-    alert: Final = AsyncMock()
-
-    (result,) = await run_spend_capture_rate_check(
-        _fake_prisma([]),
-        SpendCaptureRateCheckSettings(providers=("vertex_ai",)),
-        alert=alert,
-        publish=MagicMock(),
-        today=date(2026, 9, 23),
-    )
-
-    assert isinstance(result, ProviderBillingRequestFailed)
-    assert "gcp_billing_export_table" in alert.await_args.args[0]
+def test_a_removed_provider_does_not_excuse_an_unknown_setting() -> None:
+    with pytest.raises(ValidationError, match="threshhold"):
+        SpendCaptureRateCheckSettings.model_validate({"providers": ["azure"], "threshhold": 0.85})
 
 
 def _anthropic_cost_page(day: str, cents: str) -> dict[str, object]:

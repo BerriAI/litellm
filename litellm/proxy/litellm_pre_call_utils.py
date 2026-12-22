@@ -105,6 +105,7 @@ from litellm.llms.anthropic.messages.utils import (
     prompt_cache_key_from_user_id,
 )
 from litellm.proxy._types import (
+    STORED_CALLBACK_ENTRY,
     AddTeamCallback,
     CommonProxyErrors,
     LitellmDataForBackendLLMCall,
@@ -668,6 +669,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
 )
 
 _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
+    "user_api_key",
     "used_client_oauth_token",
     "claude_subscription_usage",
     "disable_global_guardrails",
@@ -990,6 +992,22 @@ def _key_or_team_allows_client_mock_response(
         user_api_key_dict=user_api_key_dict,
         metadata_key=_ALLOW_CLIENT_MOCK_RESPONSE_METADATA_KEY,
     )
+
+
+def drop_client_set_user_api_key_fields(
+    fields: MutableMapping[str, object],  # mutable-ok: strips the request dict later hooks and logging share
+) -> None:
+    user_api_key_fields: Final = tuple(key for key in fields if key.startswith("user_api_key_"))
+    for key in user_api_key_fields:
+        fields.pop(key)
+
+
+def drop_client_set_user_api_key_metadata_fields(
+    data: MutableMapping[str, object],  # mutable-ok: strips the metadata the request carries on
+) -> None:
+    for slot in ("metadata", "litellm_metadata"):
+        if (raw := data.get(slot)) is not None and _holds_metadata_object(raw):
+            drop_client_set_user_api_key_fields(normalized_metadata_slot(data, slot))
 
 
 def _key_or_team_allows_client_message_redaction_opt_out(
@@ -1571,7 +1589,9 @@ def convert_key_logging_metadata_to_callback(
 
 def _is_valid_logging_callback_var(name: str, value: object) -> bool:
     try:
-        AddTeamCallback.model_validate({"callback_name": "", "callback_vars": {name: value}})
+        AddTeamCallback.model_validate(
+            {"callback_name": "", "callback_vars": {name: value}}, context={STORED_CALLBACK_ENTRY: True}
+        )
     except PydanticValidationError:
         return False
     return True
@@ -1606,7 +1626,7 @@ def get_validated_callback_metadata(item: object, *, source: str) -> AddTeamCall
         )
         return None
     try:
-        return AddTeamCallback.model_validate(_detached_logging_entry(entry))
+        return AddTeamCallback.model_validate(_detached_logging_entry(entry), context={STORED_CALLBACK_ENTRY: True})
     except PydanticValidationError as e:
         verbose_proxy_logger.warning(
             "Ignoring invalid %s callback metadata, invalid fields: %s",
@@ -2547,7 +2567,7 @@ class LiteLLMProxyRequestSetup:
             return user_api_key_dict
         header_value: Final = LiteLLMProxyRequestSetup._get_case_insensitive_header(headers, header_name)
         if header_value:
-            user_api_key_dict.user_id = header_value
+            user_api_key_dict.apply_user_attribution(header_value)
             return user_api_key_dict
         return user_api_key_dict
 
@@ -3700,12 +3720,14 @@ async def add_litellm_data_to_request(
     from litellm.proxy.proxy_server import llm_router, premium_user
     from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretFields
 
-    apply_best_effort_alias(cast("dict[str, object]", data))  # cast-ok: JSON request keys are strings
+    _body: Final = cast("dict[str, object]", data)  # cast-ok: JSON request keys are strings
+    apply_best_effort_alias(_body)
     # Strip internal-only keys from user input before the proxy sets its own.
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
     _allow_client_mock_response: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
     _allow_client_message_redaction_opt_out = _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
+    drop_client_set_user_api_key_fields(_body)
     for _internal_key in _UNTRUSTED_ROOT_CONTROL_FIELDS:
         if _allow_client_mock_response and _internal_key in _CLIENT_MOCK_CONTROL_FIELDS:
             continue
@@ -5559,6 +5581,24 @@ def _policy_match_tags(request_data: Mapping[str, object], metadata_variable_nam
     return list(tags) if tags else None
 
 
+def policy_match_context(
+    data: Mapping[str, object], metadata_variable_name: str, user_api_key_dict: UserAPIKeyAuth
+) -> "PolicyMatchContext":
+    """The team, key, model and tags of a request that policy attachments are matched against."""
+    from litellm.types.proxy.policy_engine import PolicyMatchContext
+
+    _team_alias: Final = user_api_key_dict.team_alias
+    _key_alias: Final = user_api_key_dict.key_alias
+    return PolicyMatchContext.model_validate(
+        {
+            "team_alias": _team_alias if isinstance(_team_alias, str) else None,
+            "key_alias": _key_alias if isinstance(_key_alias, str) else None,
+            "model": data.get("model"),
+            "tags": _policy_match_tags(data, metadata_variable_name),
+        }
+    )
+
+
 async def add_guardrails_from_policy_engine(
     data: dict[str, object],  # mutable-ok: pops the request's policies and records the resolved guardrails in place
     metadata_variable_name: str,
@@ -5584,7 +5624,6 @@ async def add_guardrails_from_policy_engine(
     """
     from litellm._logging import verbose_proxy_logger
     from litellm.proxy.policy_engine.policy_registry import get_policy_registry
-    from litellm.types.proxy.policy_engine import PolicyMatchContext
 
     # Extract dynamic policies from request body (if present)
     request_body_policies_raw: Final = data.pop("policies", None)
@@ -5599,18 +5638,7 @@ async def add_guardrails_from_policy_engine(
         verbose_proxy_logger.debug("Policy engine not initialized, skipping policy matching")
         return
 
-    # Extract tags and build context
-    all_tags: Final = _policy_match_tags(data, metadata_variable_name)
-    _team_alias: Final = user_api_key_dict.team_alias
-    _key_alias: Final = user_api_key_dict.key_alias
-    context: Final = PolicyMatchContext.model_validate(
-        {
-            "team_alias": _team_alias if isinstance(_team_alias, str) else None,
-            "key_alias": _key_alias if isinstance(_key_alias, str) else None,
-            "model": data.get("model"),
-            "tags": all_tags,
-        }
-    )
+    context: Final = policy_match_context(data, metadata_variable_name, user_api_key_dict)
 
     verbose_proxy_logger.debug(
         "Policy engine: matching policies for context team_alias=%s, key_alias=%s, model=%s, tags=%s",

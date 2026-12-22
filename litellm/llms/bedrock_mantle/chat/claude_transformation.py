@@ -1,10 +1,14 @@
 from collections.abc import Mapping
 
-from litellm.llms.base_llm.chat.transformation import BaseConfig
+from litellm.llms.base_llm.chat.transformation import BaseConfig, ChatCallTarget
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.chat.mantle.transformation import AmazonMantleConfig
 from litellm.llms.bedrock_mantle.chat.transformation import BedrockMantleChatConfig
-from litellm.llms.bedrock_mantle.common_utils import BedrockMantleAuthMixin, is_mantle_claude_model
+from litellm.llms.bedrock_mantle.common_utils import (
+    BedrockMantleAuthMixin,
+    is_mantle_claude_model,
+    mantle_chat_call_target,
+)
 from litellm.llms.bedrock_mantle.messages.transformation import build_mantle_native_messages_url
 
 
@@ -27,6 +31,9 @@ class BedrockMantleClaudeChatConfig(BedrockMantleAuthMixin, AmazonMantleConfig):
         stream: bool | None = None,
     ) -> str:
         return build_mantle_native_messages_url(api_base=api_base, litellm_params=litellm_params)
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return mantle_chat_call_target(target, type(self).get_config())
 
 
 def bedrock_mantle_chat_config(model: str, model_info: Mapping[str, object] | None = None) -> BaseConfig:

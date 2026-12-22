@@ -37,12 +37,12 @@ from litellm.llms.anthropic.chat.transformation import (
 )
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
-from litellm.llms.bedrock.common_utils import BedrockError
+from litellm.llms.bedrock.common_utils import BedrockError, BedrockModelInfo
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, ContentBlock, ConverseTokenUsageBlock, RequestObject
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponseStream
-from tests.unit.conftest import NativeStructuredOutputKey
+from tests.unit.conftest import NativeStructuredOutputKey, remove_cost_map_field, write_cost_map_field
 from tests.unit.llms.bedrock.passthrough.guardrail_translation.test_handler import _build_event_stream_frame
 
 
@@ -1961,6 +1961,43 @@ def test_bedrock_converse_like_non_stream_posts_to_the_api_base_as_given(
         client=HTTPHandler(),
     )
 
+    assert response.choices[0].message.content == "ok"
+
+
+@pytest.mark.parametrize("model", ["us.openai.gpt-5.6-terra", "us.xai.grok-4.6"])
+@pytest.mark.respx(assert_all_called=True)
+def test_converse_like_sends_a_converse_body_for_models_that_default_to_native_chat_completions(
+    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    assert BedrockModelInfo.get_bedrock_route(model) == "chat_completions", (
+        f"{model} no longer defaults to native Chat Completions, so it does not cover this regression"
+    )
+    route: Final = respx_mock.post("https://some-api-url/models").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model=f"bedrock/converse_like/{model}",
+        messages=[{"role": "user", "content": "Tell me a joke"}],
+        max_tokens=16,
+        api_key="Token",
+        api_base="https://some-api-url/models",
+        client=HTTPHandler(),
+    )
+
+    assert json.loads(route.calls[0].request.content) == {
+        "messages": [{"role": "user", "content": [{"text": "Tell me a joke"}]}],
+        "inferenceConfig": {"maxTokens": 16},
+    }
     assert response.choices[0].message.content == "ok"
 
 
@@ -7385,10 +7422,10 @@ def test_native_output_decision_ignores_thinking_and_honors_explicit_opt_out(
     tool_choice: Mapping[str, object] | None,
 ) -> None:
     model: Final = "us.anthropic.claude-haiku-5-5"
-    monkeypatch.setitem(litellm.model_cost[model], "supports_forced_tool_use", forced_tool_use)
+    write_cost_map_field(monkeypatch, model, "supports_forced_tool_use", forced_tool_use)
     if map_flag is None and model_info is None:
-        monkeypatch.delitem(litellm.model_cost[model], "supports_bedrock_native_structured_output_by_default")
-        monkeypatch.setitem(litellm.model_cost[model], "supports_native_structured_output", False)
+        remove_cost_map_field(monkeypatch, model, "supports_bedrock_native_structured_output_by_default")
+        write_cost_map_field(monkeypatch, model, "supports_native_structured_output", False)
     else:
         set_native_structured_output(model, "bedrock" if map_flag else None)
 
@@ -12070,6 +12107,9 @@ def test_update_optional_params_with_thinking_tokens_bool_thinking_does_not_cras
         ("us.anthropic.claude-fable-5", None),
         ("us.anthropic.claude-opus-5-5", None),
         ("us.anthropic.claude-sonnet-5-5", {"type": "between_tools"}),
+        ("anthropic.claude-sonnet-5-6", None),
+        ("us.anthropic.claude-sonnet-5-6", None),
+        ("global.anthropic.claude-sonnet-5-6", None),
         ("us.anthropic.claude-opus-4-8", {"type": "disabled"}),
     ],
 )
