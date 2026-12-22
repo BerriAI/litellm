@@ -328,6 +328,12 @@ def _seconds(run: Mapping[str, JsonValue], field: str) -> float:
     return value
 
 
+def _counts_its_wait_past_a_one_second_call(run: Mapping[str, JsonValue]) -> bool:
+    """A run that outlasts the 1 s call counts its wait past the call's end, even when a busy host stretches the
+    call to twice its length."""
+    return _seconds(run, "duration") - 2 * _CALL_SECONDS < _seconds(run, "latency_added") < _seconds(run, "duration")
+
+
 def _mean_ms(runs: Sequence[Mapping[str, JsonValue]], field: str) -> float:
     return 1000 * sum(_seconds(run, field) for run in runs) / len(runs)
 
@@ -369,7 +375,7 @@ def test_a_during_call_guardrail_that_outlasts_the_model_call_counts_only_the_wa
     stored: Final = _stored_runs(rig, "slow")
     assert len(stored) == 3, stored
     assert detail["avgLatency"] < _mean_ms(stored, "duration") - 500 * _CALL_SECONDS, (detail, stored)
-    assert all(0 < _seconds(run, "latency_added") < _seconds(run, "duration") for run in stored), stored
+    assert all(_counts_its_wait_past_a_one_second_call(run) for run in stored), stored
     assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "latency_added"), abs=0.1), (detail, stored)
     assert _overview_latency(rig, "slow") == detail["avgLatency"]
 
@@ -401,7 +407,7 @@ def test_a_during_mcp_call_guardrail_that_outlasts_the_tool_call_counts_only_the
     stored: Final = _stored_runs(rig, "mcp-slow")
     assert len(stored) == 2, stored
     assert detail["avgLatency"] < _mean_ms(stored, "duration") - 500 * _CALL_SECONDS, (detail, stored)
-    assert all(0 < _seconds(run, "latency_added") < _seconds(run, "duration") for run in stored), stored
+    assert all(_counts_its_wait_past_a_one_second_call(run) for run in stored), stored
     assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "latency_added"), abs=0.1), (detail, stored)
     assert _overview_latency(rig, "mcp-slow") == detail["avgLatency"]
 
@@ -426,7 +432,9 @@ def test_a_during_mcp_call_guardrail_outlasting_an_openapi_tool_counts_the_wait_
     detail: Final = _settled(rig, "openapi", 2)
     stored: Final = _stored_runs(rig, "openapi")
     assert len(stored) == 2, stored
-    assert all(0 < _seconds(run, "latency_added") <= _seconds(run, "duration") for run in stored), stored
+    assert all(
+        _seconds(run, "duration") / 2 < _seconds(run, "latency_added") <= _seconds(run, "duration") for run in stored
+    ), stored
     assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "latency_added"), abs=0.1), (detail, stored)
 
 

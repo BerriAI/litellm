@@ -364,7 +364,10 @@ def _timings(runs: Sequence[Mapping[str, JsonValue]]) -> tuple[tuple[JsonValue, 
 def _assert_only_the_wait_past_the_call_counts(rig: _Rig, cell: str, runs: int) -> None:
     detail, stored = _settled(rig, cell, runs)
     assert detail["avgLatency"] < _mean_ms(stored, "duration") - 500 * _CALL_SECONDS, (detail, _timings(stored))
-    assert all(0 < _seconds(run, "latency_added") < _seconds(run, "duration") for run in stored), _timings(stored)
+    assert all(
+        _seconds(run, "duration") - 2 * _CALL_SECONDS < _seconds(run, "latency_added") < _seconds(run, "duration")
+        for run in stored
+    ), _timings(stored)
     assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "latency_added"), abs=0.1), (detail, stored)
     assert _overview_latency(rig, cell) == detail["avgLatency"]
 
@@ -504,7 +507,10 @@ def test_a_during_call_record_that_starts_after_the_model_call_ended_counts_only
     text_scans: Final = by_start[1::2]
     assert all(_seconds(run, "duration") >= _DOCUMENT_SCAN_SECONDS for run in document_scans), by_start
     assert all(
-        0 < _seconds(run, "latency_added") < _seconds(run, "duration") - 0.5 * _CALL_SECONDS for run in document_scans
+        _seconds(run, "duration") - 2 * _CALL_SECONDS
+        < _seconds(run, "latency_added")
+        < _seconds(run, "duration") - 0.5 * _CALL_SECONDS
+        for run in document_scans
     ), by_start
     assert all(
         _seconds(run, "latency_added") == pytest.approx(_seconds(run, "end_time") - _seconds(run, "start_time"))
