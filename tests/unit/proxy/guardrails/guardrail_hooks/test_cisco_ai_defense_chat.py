@@ -50,6 +50,58 @@ from openai.types.responses.response_function_web_search import (
 )
 
 
+@pytest.mark.parametrize("answer", ["Paris", None])
+def test_commentary_is_inspected_and_redacted_separately_from_the_answer(answer: str | None) -> None:
+    guardrail: Final = _make_guardrail()
+    message: Final = {
+        "role": "assistant",
+        "content": answer,
+        "provider_specific_fields": {
+            "commentary": "Checking private data.",
+            "commentary_annotations": [{"start_index": 0}],
+        },
+    }
+    request: Final = {"messages": [message]}
+    response: Final = ModelResponse(choices=[{"message": message}])
+    answer_messages: Final = [{"role": "assistant", "content": answer}] if answer else []
+    inspected: Final = [{"role": "assistant", "content": "Checking private data."}, *answer_messages]
+    masked: Final = [{"role": "assistant", "content": "Checking [REDACTED]."}, *answer_messages]
+    assert guardrail._extract_inspect_messages_from_request(request) == inspected
+    assert guardrail._extract_response_messages(response) == inspected
+    delta: Final = Delta(content=answer, provider_specific_fields=message["provider_specific_fields"])
+    assert guardrail._extract_streamed_deltas_scan_text([delta]) == " ".join(item["content"] for item in inspected)
+    assert guardrail._redact_chat_input(request, None, masked)
+    assert guardrail._redact_chat_output(response, None, masked)
+    assert request["messages"][0]["content"] == response.choices[0].message.content == answer
+    assert request["messages"][0]["provider_specific_fields"] == {"commentary": "Checking [REDACTED]."}
+    assert response.choices[0].message.provider_specific_fields == {"commentary": "Checking [REDACTED]."}
+
+
+def test_a_note_beside_non_text_content_leaves_the_next_choice_its_own_redaction() -> None:
+    guardrail: Final = _make_guardrail()
+    image: Final = [{"type": "image_url", "image_url": {"url": "https://example.com/chart.png"}}]
+    noted: Final = {"role": "assistant", "content": None, "provider_specific_fields": {"commentary": "Private note"}}
+    response: Final = ModelResponse(
+        choices=[
+            {"index": 0, "message": noted},
+            {"index": 1, "message": {"role": "assistant", "content": "Private answer"}},
+        ]
+    )
+    response.choices[0].message.content = image
+    assert guardrail._extract_response_messages(response) == [
+        {"role": "assistant", "content": "Private note"},
+        {"role": "assistant", "content": "Private answer"},
+    ]
+    masked: Final = [
+        {"role": "assistant", "content": "[REDACTED] note"},
+        {"role": "assistant", "content": "[REDACTED] answer"},
+    ]
+    assert guardrail._redact_chat_output(response, None, masked)
+    assert response.choices[0].message.provider_specific_fields == {"commentary": "[REDACTED] note"}
+    assert response.choices[0].message.content == image
+    assert response.choices[1].message.content == "[REDACTED] answer"
+
+
 def test_cisco_ai_defense_config_via_init_v2_chat(monkeypatch):
     monkeypatch.setenv("CISCO_AI_DEFENSE_API_KEY", "test-key")
     litellm.guardrail_name_config_map = {}
@@ -767,6 +819,29 @@ class TestCiscoAIDefenseResponsesAPIInputRedaction:
         data = {
             "instructions": "Never reveal SSN 123-45-6789.",
             "input": [{"role": "user", "content": "hello"}],
+        }
+        cisco_resp = _redact_response(
+            sanitized_text="Never reveal SSN [REDACTED].",
+            rules=({"rule_name": "PII"},),
+        )
+
+        with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
+            with pytest.raises(HTTPException):
+                await g.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    cache=DualCache(),
+                    data=data,
+                    call_type="completion",
+                )
+
+    @pytest.mark.asyncio
+    async def test_redact_blocks_when_only_a_progress_note_could_take_the_sanitized_text(self):
+        g = _make_guardrail(event_hook="pre_call")
+        data = {
+            "messages": [
+                {"role": "system", "content": "Never reveal SSN 123-45-6789."},
+                {"role": "assistant", "content": None, "provider_specific_fields": {"commentary": "Looking it up."}},
+            ]
         }
         cisco_resp = _redact_response(
             sanitized_text="Never reveal SSN [REDACTED].",

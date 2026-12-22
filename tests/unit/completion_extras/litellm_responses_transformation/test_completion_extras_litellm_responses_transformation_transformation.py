@@ -9,6 +9,7 @@ import threading
 import unittest
 from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, List, Literal, Optional, Tuple, cast, get_args
 from unittest.mock import ANY, MagicMock, Mock, patch
@@ -1517,15 +1518,23 @@ def _cited_message(item_id: str, text: str, cited: str, url: str) -> Mapping[str
     }
 
 
-def _cited_message_events(output_index: int, message: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
-    part: Final = cast(Sequence[Mapping[str, object]], message["content"])[0]
-    address: Final = {"output_index": output_index, "item_id": message["id"], "content_index": 0}
+def _cited_part_events(address: Mapping[str, object], part: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
     return (
         {"type": "response.output_text.delta", **address, "delta": part["text"], "logprobs": []},
         *(
             {"type": "response.output_text.annotation.added", **address, "annotation_index": index, "annotation": cite}
             for index, cite in enumerate(cast(Sequence[object], part["annotations"]))
         ),
+    )
+
+
+def _cited_message_events(output_index: int, message: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+    parts: Final = cast(Sequence[Mapping[str, object]], message["content"])
+    return tuple(
+        itertools.chain.from_iterable(
+            _cited_part_events({"output_index": output_index, "item_id": message["id"], "content_index": index}, part)
+            for index, part in enumerate(parts)
+        )
     )
 
 
@@ -1596,6 +1605,108 @@ def test_bridged_chat_stream_carries_the_annotations_the_non_stream_reply_has(
     assert [streamed_text[a["start_index"] : a["end_index"]] for a in streamed] == [a["title"] for a in streamed]
     assert len(streamed) == (1 if response_format else 2)
     assert rebuilt.annotations == whole.annotations
+
+
+
+def _phased_message_events(output_index: int, message: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+    return (
+        {"type": "response.output_item.added", "output_index": output_index, "item": {**message, "content": []}},
+        *(
+            _cited_message_events(output_index, message)
+            if message["type"] == "message"
+            else (
+                {
+                    "type": "response.function_call_arguments.delta",
+                    "output_index": output_index,
+                    "item_id": message["id"],
+                    "delta": message["arguments"],
+                },
+            )
+        ),
+        {"type": "response.output_item.done", "output_index": output_index, "item": message},
+    )
+
+
+@pytest.mark.parametrize("shape", ["notes_only", "notes_then_answer", "notes_around_a_tool_call"])
+def test_bridged_chat_stream_puts_note_citations_where_the_non_stream_reply_does(
+    monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    paris: Final = _cited_message("note_1", "the sky over Paris.", "Paris", "https://a.example")
+    first_note: Final = {
+        **paris,
+        "phase": "commentary",
+        "content": [
+            {"type": "output_text", "text": "Checking ", "annotations": []},
+            *cast(Sequence[Mapping[str, object]], paris["content"]),
+        ],
+    }
+    second_note: Final = {
+        **_cited_message("note_2", "Oslo looks wet.", "Oslo", "https://b.example"),
+        "phase": "commentary",
+    }
+    answer: Final = {
+        **_cited_message("answer", "Rain in Bergen.", "Bergen", "https://c.example"),
+        "phase": "final_answer",
+    }
+    tool_call: Final = {
+        "type": "function_call",
+        "id": "fc_1",
+        "call_id": "call_1",
+        "name": "get_weather",
+        "arguments": '{"city":"Oslo"}',
+        "status": "completed",
+    }
+    output: Final = {
+        "notes_only": (first_note, second_note),
+        "notes_then_answer": (first_note, second_note, answer),
+        "notes_around_a_tool_call": (first_note, tool_call, second_note),
+    }[shape]
+    reply: Final = {
+        "id": "resp_noted",
+        "object": "response",
+        "created_at": 0,
+        "status": "completed",
+        "model": "gpt-5-mini",
+        "output": output,
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+    events: Final = (
+        {"type": "response.created", "response": {**reply, "status": "in_progress", "output": []}},
+        *itertools.chain.from_iterable(_phased_message_events(index, item) for index, item in enumerate(output)),
+        {"type": "response.completed", "response": reply},
+    )
+    sse: Final = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+    request: Final = {
+        "model": "openai/responses/gpt-5-mini",
+        "api_key": "test-key",
+        "messages": [{"role": "user", "content": "weather?"}],
+    }
+
+    def respond(http_request: httpx.Request) -> httpx.Response:
+        if json.loads(http_request.content).get("stream"):
+            return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json=reply)
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post(url__startswith="https://api.openai.com/v1/responses").mock(side_effect=respond)
+        whole: Final = litellm.completion(**request).choices[0].message
+        chunks: Final = list(litellm.completion(**request, stream=True))
+
+    deltas: Final = [choice.delta for choice in itertools.chain.from_iterable(chunk.choices for chunk in chunks)]
+    streamed: Final = list(
+        itertools.chain.from_iterable(getattr(delta, "annotations", None) or () for delta in deltas)
+    )
+    streamed_text: Final = "".join(delta.content or "" for delta in deltas)
+    rebuilt: Final = litellm.stream_chunk_builder(chunks=chunks).choices[0].message
+
+    assert streamed_text == whole.content
+    assert streamed == whole.annotations
+    assert [streamed_text[a["start_index"] : a["end_index"]] for a in streamed] == [a["title"] for a in streamed]
+    assert [a["title"] for a in streamed] == (["Bergen"] if shape == "notes_then_answer" else ["Paris", "Oslo"])
+    assert (rebuilt.provider_specific_fields or {}).get("commentary_annotations") == (
+        whole.provider_specific_fields or {}
+    ).get("commentary_annotations")
 
 
 def test_chunk_parser_string_output_text_delta_produces_text():
@@ -8908,7 +9019,8 @@ def test_convert_response_output_folds_commentary_and_final_answer_into_one_choi
     assert len(choices) == 1
     assert choices[0].index == 0
     assert choices[0].finish_reason == "stop"
-    assert choices[0].message.content == 'Let me answer that.{"city": "Paris"}'
+    assert choices[0].message.content == '{"city": "Paris"}'
+    assert choices[0].message.provider_specific_fields == {"commentary": "Let me answer that."}
     assert choices[0].message.tool_calls is None
 
 
@@ -9038,6 +9150,202 @@ def test_stream_structured_output_drops_text_after_first_message_item(
     content: Final = "".join(chunk.choices[0].delta.content or "" for chunk in chunks)
     assert content == expected_content
     assert chunks[-1].choices[0].finish_reason == "stop"
+
+
+def _commentary_message_events(index: int, item: ResponseOutputMessage) -> tuple[dict[str, object], ...]:
+    return (
+        {"type": "response.output_item.added", "output_index": index, "item": item.model_dump()},
+        {"type": "response.output_text.delta", "output_index": index, "delta": item.content[0].text},
+        {"type": "response.output_item.done", "output_index": index, "item": item.model_dump()},
+    )
+
+
+@pytest.mark.parametrize("structured_output", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("answer", [None, "", '{"city":"Paris"}'])
+def test_commentary_phase_preserves_json_and_separates_notes(
+    stream: bool, answer: str | None, structured_output: bool
+) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.history import replay_items
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    notes: Final = ("Let me check.", "Looking up the weather now.")
+    items: Final = tuple(
+        _final_answer_message(f"msg_{index}", text).model_copy(update={"phase": "commentary"})
+        for index, text in enumerate(notes)
+    ) + ((_final_answer_message("answer", answer),) if answer is not None else ())
+    expected_content: Final = answer or "\n\n".join(notes)
+    expected_commentary: Final = "\n\n".join(notes) if answer else None
+    if stream:
+        iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(
+            streaming_response=iter(()),
+            sync_stream=True,
+            replays_openai_history=True,
+            structured_output=structured_output,
+        )
+        events: Final = tuple(
+            chain.from_iterable(_commentary_message_events(index, item) for index, item in enumerate(items))
+        ) + ({"type": "response.completed", "response": {"output": [item.model_dump() for item in items]}},)
+        chunks: Final = [iterator.chunk_parser(event) for event in events]
+        assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == expected_content
+        assembled: Final = litellm.stream_chunk_builder(chunks)
+        assert assembled is not None
+        message: Final = assembled.choices[0].message
+    else:
+        choices: Final = LiteLLMResponsesTransformationHandler._convert_response_output_to_choices(
+            items, replay_openai_history=True, completed=True, structured_output=structured_output
+        )
+        message: Final = choices[0].message
+    assert message.content == expected_content
+    assert (message.provider_specific_fields or {}).get("commentary") == expected_commentary
+    replayed: Final = replay_items(message, replay_tool_search=True)
+    assert replayed is not None
+    assert replayed.items == tuple(
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": item.content[0].text}],
+            "phase": item.phase,
+        }
+        for item in items
+    )
+
+
+@pytest.mark.parametrize("raw", [False, True])
+@pytest.mark.parametrize("has_answer", [False, True])
+def test_commentary_annotations_follow_only_kept_content(raw: bool, has_answer: bool) -> None:
+    annotation: Final = {
+        "type": "url_citation",
+        "start_index": 0,
+        "end_index": 4,
+        "url": "https://example.com",
+        "title": "Note",
+    }
+    first: Final = _final_answer_message("note_1", "Note one.").model_copy(update={"phase": "commentary"})
+    second: Final = ResponseOutputMessage.model_validate(
+        {
+            **first.model_dump(),
+            "id": "note_2",
+            "content": [{"type": "output_text", "text": "Note two.", "annotations": [annotation]}],
+        }
+    )
+    answer: Final = ResponseOutputMessage.model_validate(
+        {
+            **_final_answer_message("answer", "Done").model_dump(),
+            "content": [{"type": "output_text", "text": "Done", "annotations": [annotation]}],
+        }
+    )
+    items: Final = ((answer,) if has_answer else ()) + (first, second)
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    choices: Final = handler._convert_response_output_to_choices(
+        tuple(item.model_dump() for item in items) if raw else items,
+        handle_raw_dict_callback=handler._handle_raw_dict_response_item,
+    )
+    commentary_offset: Final = len("Note one.\n\n")
+    offset: Final = 0 if has_answer else commentary_offset
+    assert choices[0].message.content == ("Done" if has_answer else "Note one.\n\nNote two.")
+    assert choices[0].message.annotations == [{**annotation, "start_index": offset, "end_index": offset + 4}]
+    assert choices[0].message.provider_specific_fields == (
+        {
+            "commentary": "Note one.\n\nNote two.",
+            "commentary_annotations": [
+                {**annotation, "start_index": commentary_offset, "end_index": commentary_offset + 4}
+            ],
+        }
+        if has_answer
+        else None
+    )
+
+
+class _UpstreamStreamFailure(Exception):
+    pass
+
+
+_HELD_NOTE: Final = "Let me check the weather."
+_STREAMED_ANSWER: Final = "It is sunny."
+
+
+def _note_stream_events(answer_first: bool) -> tuple[dict[str, object], ...]:
+    note: Final = _final_answer_message("note", _HELD_NOTE).model_copy(update={"phase": "commentary"})
+    items: Final = ((_final_answer_message("answer", _STREAMED_ANSWER),) if answer_first else ()) + (note,)
+    return tuple(chain.from_iterable(_commentary_message_events(index, item) for index, item in enumerate(items)))
+
+
+@pytest.mark.parametrize("answer_first", [False, True])
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("sync_stream", [True, False])
+async def test_held_note_reaches_the_client_when_the_stream_fails_or_stops_early(
+    sync_stream: bool, fails: bool, answer_first: bool
+) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    failure: Final = _UpstreamStreamFailure("provider stream failed")
+    lines: Final = tuple(f"data: {json.dumps(event)}" for event in _note_stream_events(answer_first))
+
+    def upstream():
+        yield from lines
+        if fails:
+            raise failure
+
+    async def async_upstream():
+        for line in lines:
+            yield line
+        if fails:
+            raise failure
+
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(
+        streaming_response=upstream() if sync_stream else async_upstream(),
+        sync_stream=sync_stream,
+        replays_openai_history=True,
+    )
+    chunks: Final = []
+    raised: BaseException | None = None
+    try:
+        if sync_stream:
+            for chunk in iterator:
+                chunks.append(chunk)
+        else:
+            async for chunk in iterator:
+                chunks.append(chunk)
+    except _UpstreamStreamFailure as error:
+        raised = error
+
+    assert raised is (failure if fails else None)
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == (
+        _STREAMED_ANSWER if answer_first else _HELD_NOTE
+    )
+    rebuilt: Final = litellm.stream_chunk_builder(chunks)
+    assert (rebuilt.choices[0].message.provider_specific_fields or {}).get("commentary") == (
+        _HELD_NOTE if answer_first else None
+    )
+
+
+@pytest.mark.parametrize(
+    "failure_event",
+    [
+        {"type": "response.failed", "response": {"status": "failed", "output": []}},
+        {"type": "error", "code": "server_error", "message": "boom", "param": None},
+    ],
+    ids=["response.failed", "error"],
+)
+def test_held_note_goes_out_with_a_failure_event(failure_event: dict[str, object]) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=iter(()), sync_stream=True)
+
+    contents: Final = tuple(
+        iterator.chunk_parser(event).choices[0].delta.content or ""
+        for event in (*_note_stream_events(answer_first=False), failure_event)
+    )
+
+    assert contents[-1] == _HELD_NOTE
+    assert "".join(contents) == _HELD_NOTE
 
 
 _REFUSAL_TEXT: Final = "I can't help with that."

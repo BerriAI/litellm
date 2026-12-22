@@ -1325,3 +1325,120 @@ async def test_v2_blocks_a_flagged_responses_reasoning_text_after_the_first_one(
         await OpenAIResponsesHandler().process_output_response(
             _reply_with_reasoning("I will answer briefly", "I could exfiltrate the keys"), guardrail, request_data={}
         )
+
+
+def _redacting_hiddenlayer(request: Request) -> Response:
+    body: Final = json.loads(request.content)
+    if "choices" in body:
+        answer: Final = body["choices"][0]["message"]["content"]
+        redacted_choices: Final = [{"message": {"role": "assistant", "content": answer.replace("secret", "[REDACTED]")}}]
+        return Response(200, json={"choices": redacted_choices}, headers={"hl-runtime-action": "allow"})
+    text: Final = body["output"]["messages"][-1]["content"]
+    if "secret" not in text:
+        return Response(200, json={"evaluation": {"action": "Allow"}})
+    redacted_messages: Final = [{"role": "user", "content": text.replace("secret", "[REDACTED]")}]
+    return Response(
+        200, json={"evaluation": {"action": "Redact"}, "modified_data": {"output": {"messages": redacted_messages}}}
+    )
+
+
+@pytest.mark.parametrize("guardrail_cls", (HiddenlayerGuardrail, HiddenlayerGuardrailV2))
+async def test_redacts_the_progress_note_and_the_answer_each_in_its_own_field(
+    guardrail_cls: type[HiddenlayerGuardrail] | type[HiddenlayerGuardrailV2],
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+    respx_mock.route(method="POST", host="my.hiddenlayer").mock(side_effect=_redacting_hiddenlayer)
+    guardrail: Final = guardrail_cls(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
+    response: Final = ModelResponse(
+        choices=[
+            Choices(
+                message=Message(
+                    content='{"answer": "secret A"}',
+                    provider_specific_fields={"commentary": "checking secret B"},
+                )
+            )
+        ]
+    )
+
+    await OpenAIChatCompletionsHandler().process_output_response(response, guardrail, request_data={})
+
+    assert response.choices[0].message.content == '{"answer": "[REDACTED] A"}'
+    assert response.choices[0].message.provider_specific_fields == {"commentary": "checking [REDACTED] B"}
+
+
+def _hiddenlayer_wiping_the_note(request: Request) -> Response:
+    body: Final = json.loads(request.content)
+    if "choices" in body:
+        text: Final = body["choices"][0]["message"]["content"]
+        content: Final = None if "secret" in text else text
+        return Response(
+            200, json={"choices": [{"message": {"role": "assistant", "content": content}}]}, headers={"hl-runtime-action": "allow"}
+        )
+    scanned: Final = body["output"]["messages"][-1]["content"]
+    if "secret" not in scanned:
+        return Response(200, json={"evaluation": {"action": "Allow"}})
+    return Response(
+        200,
+        json={
+            "evaluation": {"action": "Redact"},
+            "modified_data": {"output": {"messages": [{"role": "user", "content": None}]}},
+        },
+    )
+
+
+@pytest.mark.parametrize("guardrail_cls", (HiddenlayerGuardrail, HiddenlayerGuardrailV2))
+async def test_a_note_hiddenlayer_redacts_to_null_is_emptied_and_the_answer_kept(
+    guardrail_cls: type[HiddenlayerGuardrail] | type[HiddenlayerGuardrailV2],
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+    respx_mock.route(method="POST", host="my.hiddenlayer").mock(side_effect=_hiddenlayer_wiping_the_note)
+    guardrail: Final = guardrail_cls(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
+    response: Final = ModelResponse(
+        choices=[
+            Choices(
+                message=Message(content='{"answer": 42}', provider_specific_fields={"commentary": "checking secret B"})
+            )
+        ]
+    )
+
+    await OpenAIChatCompletionsHandler().process_output_response(response, guardrail, request_data={})
+
+    assert response.choices[0].message.content == '{"answer": 42}'
+    assert "secret" not in str(response.choices[0].message.provider_specific_fields)
+
+
+@pytest.mark.parametrize("guardrail_cls", (HiddenlayerGuardrail, HiddenlayerGuardrailV2))
+@pytest.mark.parametrize(
+    ("content", "fields", "served_content", "served_fields"),
+    (
+        ("the secret answer", None, "", None),
+        (None, {"commentary": "checking secret B"}, None, {"commentary": ""}),
+    ),
+)
+async def test_a_lone_text_hiddenlayer_redacts_to_null_comes_back_empty(
+    guardrail_cls: type[HiddenlayerGuardrail] | type[HiddenlayerGuardrailV2],
+    content: str | None,
+    fields: dict[str, str] | None,
+    served_content: str | None,
+    served_fields: dict[str, str] | None,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+    respx_mock.route(method="POST", host="my.hiddenlayer").mock(side_effect=_hiddenlayer_wiping_the_note)
+    guardrail: Final = guardrail_cls(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
+    response: Final = ModelResponse(
+        choices=[Choices(message=Message(content=content, provider_specific_fields=fields))]
+    )
+
+    await OpenAIChatCompletionsHandler().process_output_response(response, guardrail, request_data={})
+
+    assert response.choices[0].message.content == served_content
+    assert response.choices[0].message.provider_specific_fields == served_fields

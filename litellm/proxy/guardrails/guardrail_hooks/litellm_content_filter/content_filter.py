@@ -34,6 +34,12 @@ from litellm.constants import (
 )
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    chunk_notes,
+    drop_citations_of_rewritten_notes,
+    message_commentary,
+    write_message_commentary,
+)
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.path_utils import is_within, try_safe_join
 from litellm.proxy.guardrails.content_filter_data import (
@@ -150,6 +156,7 @@ class _CategoryConfigView(TypedDict):
 
 
 _STREAMED_DELTA_FIELDS: Final = ("content", "refusal")
+_STREAMED_NOTE_FIELD: Final = "commentary"
 
 
 def _as_text(value: object) -> str:
@@ -162,7 +169,10 @@ def _streamed_choice_texts(choice: StreamingChoices | TextChoices) -> tuple[tupl
     delta: Final = attribute_or_none(choice, "delta")
     if not delta:
         return ()
-    return tuple((field, _as_text(attribute_or_none(delta, field))) for field in _STREAMED_DELTA_FIELDS)
+    return (
+        *((field, _as_text(attribute_or_none(delta, field))) for field in _STREAMED_DELTA_FIELDS),
+        (_STREAMED_NOTE_FIELD, message_commentary(delta) or ""),
+    )
 
 
 def _streamed_texts(item: object) -> Iterator[tuple[StreamingChoices | TextChoices, str, str]]:
@@ -2305,6 +2315,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         masked_entity_count: Final[dict[str, int]] = {}
         status: GuardrailStatus = "success"
         exception_str: str = ""
+        rewritten_notes: frozenset[object] = frozenset()  # rebind-ok: the choices whose note this stream rewrote
 
         verbose_proxy_logger.info(
             "ContentFilterGuardrail: Starting robust streaming masking for model %s", request_data.get("model")
@@ -2314,14 +2325,16 @@ class ContentFilterGuardrail(CustomGuardrail):
             async for item, stream_ended in _stream_then_end_of_stream_chunk(
                 response, lambda last_item: _end_of_stream_chunk(last_item, state_by_choice)
             ):
+                notes_before = chunk_notes(item)
                 for choice, field, new_content in _streamed_texts(item):
                     choice_index = getattr(choice, "index", 0)
                     if not isinstance(choice_index, int):
                         choice_index = 0
                     state_key = (choice_index, field)
 
-                    is_final = stream_ended or bool(getattr(choice, "finish_reason", None))
-                    if not new_content and not is_final:
+                    is_note = field == _STREAMED_NOTE_FIELD
+                    is_final = is_note or stream_ended or bool(getattr(choice, "finish_reason", None))
+                    if not new_content and (is_note or not is_final):
                         continue
 
                     previous_state = state_by_choice.get(state_key, _StreamedChoiceState())
@@ -2356,6 +2369,8 @@ class ContentFilterGuardrail(CustomGuardrail):
                     released_text = masked_text[previous_state.yielded_masked_text_len : safe_to_yield_len]
                     if isinstance(choice, TextChoices):
                         choice.text = released_text
+                    elif is_note:
+                        write_message_commentary(choice.delta, released_text)
                     else:
                         setattr(choice.delta, field, released_text)
                     next_state = replace(
@@ -2372,6 +2387,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                     state_by_choice[state_key] = self._trim_streamed_choice_buffer(next_state, masked_text, plan)
                     scan_seconds += time.perf_counter() - trim_started
 
+                rewritten_notes = drop_citations_of_rewritten_notes(item, notes_before, rewritten_notes)
                 if stream_ended and not any(text for _, _, text in _streamed_texts(item)):
                     continue
                 yield item

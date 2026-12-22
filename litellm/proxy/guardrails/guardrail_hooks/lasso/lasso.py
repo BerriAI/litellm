@@ -47,6 +47,7 @@ from litellm.llms.anthropic.common_utils import (
     write_anthropic_server_tool_calls,
     write_request_server_tool_calls,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary, write_message_commentary
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -266,6 +267,8 @@ class LassoGuardrail(CustomGuardrail):
                 if not hasattr(choice, "message"):
                     continue
                 msg = choice.message
+                if commentary := message_commentary(msg):
+                    response_messages.append({"role": "assistant", "content": commentary})
                 if msg.content:
                     response_messages.append({"role": "assistant", "content": msg.content})
                 for call in (*anthropic_server_tool_calls(msg), *(getattr(msg, "tool_calls", None) or ())):
@@ -524,7 +527,7 @@ class LassoGuardrail(CustomGuardrail):
         # Positional cursor only works if Lasso echoes every text message back.
         # Skip text remap on count mismatch to avoid writing masked content
         # onto the wrong original message.
-        original_text_count: Final = sum(
+        original_text_count: Final = sum(1 for message in original_messages if message_commentary(message)) + sum(
             1
             for m in original_messages
             if m.get("role") != "tool"
@@ -547,6 +550,9 @@ class LassoGuardrail(CustomGuardrail):
             msg = dict(orig_msg)
             role = msg.get("role")
             content = msg.get("content")
+            if message_commentary(msg) and isinstance(fields := msg.get("provider_specific_fields"), dict):
+                msg["provider_specific_fields"] = dict(fields)
+            text_cursor = self._apply_commentary_mask(msg, masked_text, text_cursor, apply_text_cursor)
 
             if role == "tool":
                 tool_call_id = msg.get("tool_call_id")
@@ -675,6 +681,8 @@ class LassoGuardrail(CustomGuardrail):
         for msg in messages:
             role = msg.get("role", "")
             content = msg.get("content")
+            if commentary := message_commentary(msg):
+                expanded.append({"role": role, "content": commentary})
 
             if role == "tool":
                 tool_call_id = msg.get("tool_call_id")
@@ -939,6 +947,13 @@ class LassoGuardrail(CustomGuardrail):
                     violated_deputies.append(deputy)
         return violated_deputies
 
+    @staticmethod
+    def _apply_commentary_mask(message: object, masked_text: Sequence[str], cursor: int, enabled: bool) -> int:
+        if not enabled or cursor >= len(masked_text) or not message_commentary(message):
+            return cursor
+        write_message_commentary(message, masked_text[cursor])
+        return cursor + 1
+
     def _apply_masking_to_model_response(
         self,
         model_response: litellm.ModelResponse,
@@ -958,7 +973,9 @@ class LassoGuardrail(CustomGuardrail):
                 masked_text.append(content)
 
         # Count text-bearing choices to verify 1:1 mapping with masked texts.
-        original_text_count = sum(1 for c in model_response.choices if hasattr(c, "message") and c.message.content)
+        original_text_count: Final = sum(
+            1 for c in model_response.choices if hasattr(c, "message") and c.message.content
+        ) + sum(1 for c in model_response.choices if hasattr(c, "message") and message_commentary(c.message))
         apply_text: Final = original_text_count == len(masked_text)
         if not apply_text and masked_text:
             verbose_proxy_logger.warning(
@@ -974,6 +991,8 @@ class LassoGuardrail(CustomGuardrail):
             if not hasattr(choice, "message"):
                 continue
             msg = choice.message
+
+            text_cursor = self._apply_commentary_mask(msg, masked_text, text_cursor, apply_text)
 
             if msg.content and apply_text and text_cursor < len(masked_text):
                 msg.content = masked_text[text_cursor]

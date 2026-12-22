@@ -2,12 +2,15 @@
 
 import asyncio
 import contextlib
+import copy
 import gc
 import io
 import itertools
 import json
 import logging
+import re
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
+from itertools import chain
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -995,7 +998,7 @@ def _stream_chunk(content, finish_reason=None, index=0):
     )
 
 
-async def _drive_stream(handler, guardrail, chunks, request_route="/v1/chat/completions"):
+async def _drive_stream(handler, guardrail, chunks, request_route="/v1/chat/completions", as_sent=False):
     async def _mock_stream():
         for chunk in chunks:
             yield chunk
@@ -1008,7 +1011,7 @@ async def _drive_stream(handler, guardrail, chunks, request_route="/v1/chat/comp
         response=_mock_stream(),
         request_data=request_data,
     ):
-        out.append(item)
+        out.append(copy.deepcopy(item) if as_sent else item)
     return out
 
 
@@ -2043,18 +2046,26 @@ class TestStreamingTransform:
             assert received[0] == received[0].lower()
         assert guardrail.received_texts[-1] == ["aa bb cc"]
 
-    def test_accumulate_keys_by_choice_index_not_position(self):
-        """Single-choice chunks carrying a non-zero .index (n>1 streaming) must be
-        keyed by index, not enumerate position (which would collapse to 0)."""
-        handler = OpenAIChatCompletionsHandler()
-        chunks = [
-            _stream_chunk("hello", index=1),
-            _stream_chunk(" world", index=1),
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("parts", [("hello", " world"), (None, None)])
+    async def test_incremental_stream_keeps_commentary_on_its_original_choice(
+        self, parts: tuple[str | None, str | None]
+    ) -> None:
+        chunks: Final = [
+            _stream_chunk(parts[0], index=1),
+            _stream_chunk(parts[1], index=1, finish_reason="stop"),
         ]
-
-        accumulated = handler._accumulate_string_content_by_choice_index(chunks)
-
-        assert accumulated == {1: "hello world"}
+        chunks[-1].choices[0].delta.provider_specific_fields = {"commentary": "private note"}
+        delivered: Final = await _drive_stream(UnifiedLLMGuardrails(), _StreamingTextGuardrail(), chunks)
+        choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in delivered))
+        assert {choice.index for choice in choices} == {1}
+        assert (
+            "".join(choice.delta.content or "" for choice in choices) == "".join(part or "" for part in parts).upper()
+        )
+        assert [
+            choice.delta.provider_specific_fields for choice in choices if choice.delta.provider_specific_fields
+        ] == [{"commentary": "PRIVATE NOTE"}]
+        assert choices[-1].finish_reason == "stop"
 
     @pytest.mark.asyncio
     async def test_terminal_chunk_not_guardrailed_twice(self):
@@ -2539,6 +2550,225 @@ class _MarkerBlockingScanGuardrail(_ScanCountingGuardrail):
                 message="blocked", model="gpt-4", request_data=request_data, guardrail_name=self.guardrail_name
             )
         return recorded
+
+
+class _NewestMarkerGuardrail(_ScanCountingGuardrail):
+    def rewrite(self, text: str) -> str:
+        return "[withheld]" if "BLOCKME" in text else text
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        **kwargs: object,
+    ) -> GenericGuardrailAPIInputs:
+        recorded: Final = await super().apply_guardrail(inputs, request_data, input_type, **kwargs)
+        texts: Final = recorded.get("texts") or []
+        if texts and "BLOCKME" in texts[-1]:
+            raise ModifyResponseException(
+                message="blocked", model="gpt-4", request_data=request_data, guardrail_name=self.guardrail_name
+            )
+        return {**recorded, "texts": [self.rewrite(text) for text in texts]}
+
+
+class _NewestMarkerMaskingGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return text.replace("BLOCKME", "[masked]")
+
+
+class _NewestMarkerTaggingGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return f"[reviewed] {text}"
+
+
+class _LaterNoteJoiningGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return text.replace("Fetching\n\nnow.", "Fetching now.") if "Still" in text else text
+
+
+class _LaterNoteJoiningMaskingGuardrail(_LaterNoteJoiningGuardrail):
+    def rewrite(self, text: str) -> str:
+        return super().rewrite(text).replace("BLOCKME", "[masked]")
+
+
+class _StatelessNoteJoiningGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return " ".join(text.split("\n\n"))
+
+
+class _TaggingNoteJoiningGuardrail(_NewestMarkerGuardrail):
+    def joiner(self) -> str:
+        return " "
+
+    def rewrite(self, text: str) -> str:
+        return "[reviewed] " + self.joiner().join(text.split("\n\n"))
+
+
+class _TaggingNewlineJoiningGuardrail(_TaggingNoteJoiningGuardrail):
+    def joiner(self) -> str:
+        return "\n"
+
+
+class _TaggingBarJoiningGuardrail(_TaggingNoteJoiningGuardrail):
+    def joiner(self) -> str:
+        return " | "
+
+
+class _ClosingLineGuardrail(_NewestMarkerGuardrail):
+    def closing_line(self, text: str) -> str | None:
+        return "[AI-generated]"
+
+    def rewrite(self, text: str) -> str:
+        masked: Final = text.replace("BLOCKME", "[masked]")
+        body: Final = tuple(paragraph for paragraph in masked.split("\n\n") if not re.fullmatch(r"\[[^]]*\]", paragraph))
+        closing: Final = self.closing_line(masked)
+        return "\n\n".join((*body, closing)) if closing else masked
+
+
+class _RedactionNoticeGuardrail(_ClosingLineGuardrail):
+    def closing_line(self, text: str) -> str | None:
+        return "[Some text was redacted.]" if "[masked]" in text else None
+
+
+class _RedactionCountGuardrail(_ClosingLineGuardrail):
+    def closing_line(self, text: str) -> str | None:
+        return f"[{text.count('[masked]')} redacted]" if "[masked]" in text else None
+
+
+class _FirstRepeatSofteningGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return text.replace("now.", "soon.", 1) if "Still" in text else text
+
+
+class _MaskingDisclaimerGuardrail(_NewestMarkerGuardrail):
+    def closing_break(self) -> str:
+        return "\n\n"
+
+    def mask(self, text: str) -> str:
+        return text.replace("BLOCKME", "[masked]")
+
+    def rewrite(self, text: str) -> str:
+        closing: Final = f"{self.closing_break()}[AI-generated]"
+        body: Final = self.mask(text).replace(closing, "").replace("[AI-generated]", "")
+        return f"{body}{closing}"
+
+
+class _LineDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
+    def closing_break(self) -> str:
+        return "\n"
+
+
+class _IndentedDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
+    def closing_break(self) -> str:
+        return "\n\n    -- "
+
+
+class _ContextNameDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
+    def mask(self, text: str) -> str:
+        return text.replace("Jordan", "[redacted name]") if "phone" in text else text
+
+
+class _ContextNameLineDisclaimerGuardrail(_ContextNameDisclaimerGuardrail):
+    def closing_break(self) -> str:
+        return "\n"
+
+
+class _ContextNameNoticeGuardrail(_ClosingLineGuardrail):
+    def closing_line(self, text: str) -> str | None:
+        return "[names hidden]" if "[name]" in text else "[AI-generated]"
+
+    def rewrite(self, text: str) -> str:
+        return super().rewrite(text.replace("Jordan", "[name]") if "phone" in text else text)
+
+
+class _JoiningDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
+    def mask(self, text: str) -> str:
+        return " ".join(text.replace("\n\n[AI-generated]", "").split("\n\n"))
+
+
+class _BarJoiningDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
+    def mask(self, text: str) -> str:
+        return " | ".join(text.replace("\n\n[AI-generated]", "").split("\n\n"))
+
+
+class _SofteningPunctuatingGuardrail(_FirstRepeatSofteningGuardrail):
+    def rewrite(self, text: str) -> str:
+        softened: Final = super().rewrite(text)
+        return softened if softened.endswith(".") else f"{softened}."
+
+
+class _ClosingExclamationGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return f"{text.replace('!', '')}!"
+
+
+class _ContextNameAddedSentenceGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return text.replace("Jordan now.", "[redacted name] now. Please hold.") if "phone" in text else text
+
+
+class _ContextNameLinePerNoteGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        masked: Final = text.replace("Jordan", "[redacted name]") if "phone" in text else text
+        notes: Final = (note.removesuffix("\n(checked)") for note in masked.split("\n\n"))
+        return "\n\n".join(f"{note}\n(checked)" for note in notes)
+
+
+class _TaggedParagraphGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        paragraphs: Final = (paragraph for paragraph in text.split("\n\n") if paragraph != "[ok]")
+        return "\n\n".join(f"{paragraph.replace('BLOCKME', '[masked]')}\n\n[ok]" for paragraph in paragraphs)
+
+
+class _InlineDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
+    def closing_break(self) -> str:
+        return " "
+
+
+class _CrlfDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
+    def closing_break(self) -> str:
+        return "\r\n"
+
+
+class _TaggingLineDisclaimerGuardrail(_LineDisclaimerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return f"[reviewed] {super().rewrite(text)}"
+
+
+class _ReviewedSentenceGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return f"{text.replace(' This note was reviewed.', '')} This note was reviewed."
+
+
+class _NewlineJoiningGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return "\n".join(text.split("\n\n"))
+
+
+class _TaggingJoiningDisclaimerGuardrail(_JoiningDisclaimerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return f"[reviewed] {super().rewrite(text)}"
+
+
+class _TrimmingDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
+    def mask(self, text: str) -> str:
+        return "\n\n".join(paragraph.strip() for paragraph in text.split("\n\n"))
+
+
+class _HardBreakDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
+    def mask(self, text: str) -> str:
+        return re.sub(r"(?<=\S)\n(?!\n)", "  \n", text)
+
+
+class _ParagraphIndentingGuardrail(_NewestMarkerGuardrail):
+    def rewrite(self, text: str) -> str:
+        return text.replace("\n\n ", "\n\n").replace("\n\n", "\n\n ")
+
+
+class _NewlineJoiningDisclaimerGuardrail(_MaskingDisclaimerGuardrail):
+    def mask(self, text: str) -> str:
+        return "\n".join(text.replace("\n\n[AI-generated]", "").split("\n\n"))
 
 
 class _MarkerHttpErrorScanGuardrail(_ScanCountingGuardrail):
@@ -3076,6 +3306,723 @@ class TestStreamingScanDedup:
 
         assert len(out) == 4
         assert [scan["texts"] for scan in guardrail.scans] == [["abc"]]
+
+    @pytest.mark.asyncio
+    async def test_chat_chunk_releasing_a_progress_note_is_scanned_before_the_client_gets_it(self):
+        guardrail = _MarkerBlockingScanGuardrail(sampling_rate=5)
+        note_chunk = ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(
+                        content="{", role="assistant", provider_specific_fields={"commentary": "Fetching BLOCKME now."}
+                    ),
+                )
+            ]
+        )
+        chunks = [note_chunk, _stream_chunk('"a"'), _stream_chunk(":"), _stream_chunk("1"), _stream_chunk("}")]
+
+        out = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks)
+
+        sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
+        assert not any("BLOCKME" in text for text in sent)
+        assert any("blocked" in text for text in sent)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("guardrail_type", "notes", "expected_notes"),
+        [
+            (_NewestMarkerGuardrail, ("Fetching BLOCKME now.",), "[withheld]"),
+            (_NewestMarkerGuardrail, ("Fetching now.", None, "Still BLOCKME."), "Fetching now.\n\n[withheld]"),
+            (
+                _NewestMarkerMaskingGuardrail,
+                ("Fetching now.", None, "Still BLOCKME."),
+                "Fetching now.\n\nStill [masked].",
+            ),
+            (
+                _NewestMarkerTaggingGuardrail,
+                ("Fetching now.", None, "Still fetching."),
+                "[reviewed] Fetching now.\n\nStill fetching.",
+            ),
+            (
+                _LaterNoteJoiningGuardrail,
+                ("Fetching\n\nnow.", None, "Still fetching."),
+                "Fetching\n\nnow.\n\nStill fetching.",
+            ),
+            (
+                _LaterNoteJoiningGuardrail,
+                ("Fetching\n\nnow.", None, "Still\n\nfetching."),
+                "Fetching\n\nnow.\n\nStill\n\nfetching.",
+            ),
+            (
+                _StatelessNoteJoiningGuardrail,
+                ("Fetching.", None, "Still fetching.", "Almost done."),
+                "Fetching.\n\n Still fetching.\n\n Almost done.",
+            ),
+            (
+                _TaggingNoteJoiningGuardrail,
+                ("Fetching.", None, "Still fetching.", "Almost done."),
+                "[reviewed] Fetching.\n\n Still fetching.\n\n Almost done.",
+            ),
+            (
+                _NewestMarkerGuardrail,
+                ("\n\n  Fetching now.", None, "\n    - still\n    - fetching"),
+                "\n\n  Fetching now.\n\n\n    - still\n    - fetching",
+            ),
+            (
+                _NewestMarkerGuardrail,
+                ("Looking it up.", None, "Looking it up.", "Looking it up."),
+                "Looking it up.\n\nLooking it up.\n\nLooking it up.",
+            ),
+            (
+                _StatelessNoteJoiningGuardrail,
+                ("Fetching now.\n", None, "Still fetching.", "Almost done."),
+                "Fetching now.\n\n\nStill fetching.\n\n Almost done.",
+            ),
+            (
+                _StatelessNoteJoiningGuardrail,
+                ("Fetching now.\n", None, "Still\n\nfetching.", "Almost done."),
+                "Fetching now.\n\n\n \nStill fetching.\n\n Almost done.",
+            ),
+            (
+                _LaterNoteJoiningMaskingGuardrail,
+                ("Fetching\n\nnow.", None, "Still BLOCKME."),
+                "Fetching\n\nnow.\n\nStill [masked].",
+            ),
+            (
+                _StatelessNoteJoiningGuardrail,
+                ("Looking.\n", None, "Looking."),
+                "Looking.\n\n\nLooking.",
+            ),
+            (
+                _RedactionNoticeGuardrail,
+                ("Fetching BLOCKME now.", None, "Still BLOCKME.", "Almost done."),
+                "Fetching [masked] now.\n\n[Some text was redacted.]\n\nStill [masked].\n\nAlmost done.",
+            ),
+            (
+                _ClosingLineGuardrail,
+                ("Looking.", None, "Looking."),
+                "Looking.\n\n[AI-generated]\n\nLooking.",
+            ),
+            (
+                _RedactionCountGuardrail,
+                ("Fetching BLOCKME now.", None, "Still BLOCKME."),
+                "Fetching [masked] now.\n\n[1 redacted]\n\nStill [masked].\n\n[2 redacted]",
+            ),
+            (
+                _FirstRepeatSofteningGuardrail,
+                ("Fetching\n\nnow.", None, "Still\n\nnow."),
+                "Fetching\n\nnow.\n\nStill\n\nnow.",
+            ),
+            (
+                _ClosingLineGuardrail,
+                ("Looking.", "Found it.", "Checking.\n\nFound it."),
+                "Looking.\n\n[AI-generated]\n\nFound it.\n\nChecking.\n\nFound it.",
+            ),
+            (
+                _MaskingDisclaimerGuardrail,
+                ("Checking BLOCKME now.\n", None, "Still BLOCKME."),
+                "Checking [masked] now.\n\n\n[AI-generated]\n\nStill [masked].",
+            ),
+            (
+                _ContextNameDisclaimerGuardrail,
+                ("Calling Jordan.", None, "Found the phone."),
+                "Calling Jordan.\n\n[AI-generated]\n\nFound the phone.",
+            ),
+            (
+                _ContextNameNoticeGuardrail,
+                ("Calling Jordan.", None, "Found the phone."),
+                "Calling Jordan.\n\n[AI-generated]\n\nFound the phone.\n\n[names hidden]",
+            ),
+            (
+                _SofteningPunctuatingGuardrail,
+                ("Fetching now.", None, "Still fetching"),
+                "Fetching now.\n\nStill fetching.",
+            ),
+            (
+                _JoiningDisclaimerGuardrail,
+                ("Fetching.", None, "Still fetching."),
+                "Fetching.\n\n[AI-generated]\n\n Still fetching.",
+            ),
+            (
+                _NewestMarkerMaskingGuardrail,
+                ("Fetching now.\n", None, "Still BLOCKME."),
+                "Fetching now.\n\n\nStill [masked].",
+            ),
+            (
+                _LineDisclaimerGuardrail,
+                ("Fetching now.", None, "Still fetching."),
+                "Fetching now.\n[AI-generated]\n\nStill fetching.",
+            ),
+            (
+                _LineDisclaimerGuardrail,
+                ("Fetching now.\n", None, "Still BLOCKME."),
+                "Fetching now.\n\n[AI-generated]\n\nStill [masked].",
+            ),
+            (
+                _ContextNameLineDisclaimerGuardrail,
+                ("Calling Jordan.", None, "Found the phone."),
+                "Calling Jordan.\n[AI-generated]\n\nFound the phone.",
+            ),
+            (
+                _LineDisclaimerGuardrail,
+                ("Checking.\n\nOne moment.", None, "Grabbing.\n\nOne moment."),
+                "Checking.\n\nOne moment.\n[AI-generated]\n\nGrabbing.\n\nOne moment.",
+            ),
+            (
+                _IndentedDisclaimerGuardrail,
+                ("Fetching now.", None, "Still BLOCKME."),
+                "Fetching now.\n\n    -- [AI-generated]\n\nStill [masked].",
+            ),
+            (
+                _TaggingNewlineJoiningGuardrail,
+                ("Fetching.", None, "Still fetching.", "Almost done."),
+                "[reviewed] Fetching.\n\n\nStill fetching.\n\n\nAlmost done.",
+            ),
+            (
+                _TaggingBarJoiningGuardrail,
+                ("Fetching.", None, "Still fetching.", "Almost done."),
+                "[reviewed] Fetching.\n\n | Still fetching.\n\n | Almost done.",
+            ),
+            (
+                _JoiningDisclaimerGuardrail,
+                ("Fetching.", None, "Still\n\nfetching."),
+                "Fetching.\n\n[AI-generated]\n\n Still fetching.",
+            ),
+            (
+                _ClosingExclamationGuardrail,
+                ("Fetching now", None, "Still fetching"),
+                "Fetching now!\n\nStill fetching!",
+            ),
+            (
+                _ContextNameLinePerNoteGuardrail,
+                ("Calling Jordan.", None, "Found the phone."),
+                "Calling Jordan.\n(checked)\n\nFound the phone.\n(checked)",
+            ),
+            (
+                _ContextNameAddedSentenceGuardrail,
+                ("Calling Jordan now.", None, "Found the phone."),
+                "Calling Jordan now.\n\nFound the phone.",
+            ),
+            (
+                _InlineDisclaimerGuardrail,
+                ("Fetching now.", None, "Still BLOCKME."),
+                "Fetching now. [AI-generated]\n\nStill [masked].",
+            ),
+            (
+                _CrlfDisclaimerGuardrail,
+                ("Fetching now.", None, "Still fetching."),
+                "Fetching now.\r\n[AI-generated]\n\nStill fetching.",
+            ),
+            (
+                _ReviewedSentenceGuardrail,
+                ("Fetching now.", None, "Still fetching."),
+                "Fetching now. This note was reviewed.\n\nStill fetching.",
+            ),
+            (
+                _InlineDisclaimerGuardrail,
+                ("Checking.\n\nOne moment.", None, "Grabbing.\n\nOne moment."),
+                "Checking.\n\nOne moment. [AI-generated]\n\nGrabbing.\n\nOne moment.",
+            ),
+            (
+                _InlineDisclaimerGuardrail,
+                ("Checking.\nOne moment.", None, "Grabbing.\nOne moment."),
+                "Checking.\nOne moment. [AI-generated]\n\nGrabbing.\nOne moment.",
+            ),
+            (
+                _InlineDisclaimerGuardrail,
+                ("Checking.\n\n", None, "\n\nStill BLOCKME."),
+                "Checking.\n\n [AI-generated]\n\n\n\nStill [masked].",
+            ),
+            (
+                _TaggingLineDisclaimerGuardrail,
+                ("Fetching now.", None, "\n\nStill fetching."),
+                "[reviewed] Fetching now.\n[AI-generated]\n\n\n\nStill fetching.",
+            ),
+            (
+                _NewlineJoiningGuardrail,
+                ("Fetching now.", None, "\n    - still\n    - fetching"),
+                "Fetching now.\n\n\n\n    - still\n    - fetching",
+            ),
+            (
+                _TaggingNewlineJoiningGuardrail,
+                ("Fetching.", None, "\n    - still"),
+                "[reviewed] Fetching.\n\n\n\n    - still",
+            ),
+            (
+                _TaggingJoiningDisclaimerGuardrail,
+                ("Fetching now.", None, "Fetching now."),
+                "[reviewed] Fetching now.\n\n[AI-generated]\n\n Fetching now.",
+            ),
+            (
+                _TrimmingDisclaimerGuardrail,
+                ("Fetching now.", None, " Still fetching."),
+                "Fetching now.\n\n[AI-generated]\n\nStill fetching.",
+            ),
+            (
+                _InlineDisclaimerGuardrail,
+                ("Calling BLOCKME.", None, "Still BLOCKME."),
+                "Calling [masked]. [AI-generated]\n\nStill [masked].",
+            ),
+            (
+                _ParagraphIndentingGuardrail,
+                ("Fetching now.", None, "Still fetching."),
+                "Fetching now.\n\n Still fetching.",
+            ),
+            (
+                _NewlineJoiningDisclaimerGuardrail,
+                ("Fetching now.", None, "\n    - still"),
+                "Fetching now.\n\n[AI-generated]\n\n\n\n    - still",
+            ),
+            (
+                _MaskingDisclaimerGuardrail,
+                ("Fetching now. ", None, "Still fetching. ", "Almost done. "),
+                "Fetching now. \n\n[AI-generated]\n\nStill fetching. \n\nAlmost done. ",
+            ),
+            (
+                _MaskingDisclaimerGuardrail,
+                ("Fetching now.\r\n", None, "Still fetching.\r\n", "Almost done.\r\n"),
+                "Fetching now.\r\n\n\n[AI-generated]\n\nStill fetching.\r\n\n\nAlmost done.\r\n",
+            ),
+            (
+                _InlineDisclaimerGuardrail,
+                ("Fetching now.\n", None, "Still fetching.\n", "Almost done.\n"),
+                "Fetching now.\n [AI-generated]\n\nStill fetching.\n\n\nAlmost done.\n",
+            ),
+            (
+                _RedactionNoticeGuardrail,
+                ("Fetching BLOCKME. ", None, "Still fetching. ", "Almost done. "),
+                "Fetching [masked]. \n\n[Some text was redacted.]\n\nStill fetching. \n\nAlmost done. ",
+            ),
+            (
+                _HardBreakDisclaimerGuardrail,
+                ("Fetching now.\n", None, "Still fetching.\n", "Almost done.\n"),
+                "Fetching now.  \n\n\n[AI-generated]\n\nStill fetching.  \n\n\nAlmost done.  \n",
+            ),
+            (
+                _NewlineJoiningDisclaimerGuardrail,
+                ("Fetching now.\r\n", None, "Still fetching.\r\n"),
+                "Fetching now.\r\n\n\n[AI-generated]\n\n\nStill fetching.\r\n",
+            ),
+            (
+                _TrimmingDisclaimerGuardrail,
+                (" Fetching now. ", None, " Still fetching. "),
+                "Fetching now.\n\n[AI-generated]\n\nStill fetching.",
+            ),
+            (
+                _JoiningDisclaimerGuardrail,
+                ("Fetching now.", None, "Almost done.\n\n"),
+                "Fetching now.\n\n[AI-generated]\n\n Almost done. ",
+            ),
+            (
+                _TrimmingDisclaimerGuardrail,
+                ("Fetching now.", None, "\nStill fetching. \n"),
+                "Fetching now.\n\n[AI-generated]\n\n\nStill fetching.\n",
+            ),
+            (
+                _TrimmingDisclaimerGuardrail,
+                ("Fetching now.\n\n", None, "\nStill fetching.\n\n "),
+                "Fetching now.\n\n\n\n[AI-generated]\n\n\nStill fetching.\n",
+            ),
+            pytest.param(
+                _MaskingDisclaimerGuardrail,
+                ("Fetching now." + " " * 100_000, None, "Still fetching." + " " * 100_000),
+                "Fetching now." + " " * 100_000 + "\n\n[AI-generated]\n\nStill fetching." + " " * 100_000,
+                marks=pytest.mark.timeout(10),
+            ),
+            pytest.param(
+                _FirstRepeatSofteningGuardrail,
+                ("Fetching now." + "\n" * 100_000, None, "Still fetching."),
+                "Fetching now." + "\n" * 100_000 + "\n\nStill fetching.",
+                marks=pytest.mark.timeout(10),
+            ),
+            pytest.param(
+                _ClosingLineGuardrail,
+                ("Fetching " * 3_000 + "[AI-generated]", None, "Fetching " * 3_000 + "[AI-generated]"),
+                "Fetching " * 3_000 + "[AI-generated]\n\n[AI-generated]\n\n" + "Fetching " * 3_000 + "[AI-generated]",
+                marks=pytest.mark.timeout(10),
+            ),
+            (
+                _NewestMarkerTaggingGuardrail,
+                ("Retrying.", None, "Timed out. Retrying.", "Timed out. Retrying."),
+                "[reviewed] Retrying.\n\nTimed out. Retrying.\n\nTimed out. Retrying.",
+            ),
+            (
+                _StatelessNoteJoiningGuardrail,
+                ("Fetching now.\r\n", None, "Still fetching.\r\n"),
+                "Fetching now.\r\n\n\nStill fetching.\r\n",
+            ),
+            (
+                _ClosingLineGuardrail,
+                ("Still working.\n\n[AI-generated]", None, *("Still working.\n\n[AI-generated]",) * 2),
+                "\n\n".join(("Still working.\n\n[AI-generated]",) * 3),
+            ),
+            pytest.param(
+                _ClosingLineGuardrail,
+                (
+                    "Checking the weather now." + "\n" * 100_000,
+                    None,
+                    "Still grabbing some bread." + "\n" * 100_002 + "[AI-generated] done." + "\n" * 100_000,
+                ),
+                "Checking the weather now."
+                + "\n" * 100_002
+                + "[AI-generated]\n\nStill grabbing some bread."
+                + "\n" * 100_002
+                + "[AI-generated] done."
+                + "\n" * 100_000,
+                marks=pytest.mark.timeout(10),
+            ),
+            (
+                _IndentedDisclaimerGuardrail,
+                ("Fetching now.", None, "[AI-generated]"),
+                "Fetching now.\n\n    -- [AI-generated]",
+            ),
+            (
+                _FirstRepeatSofteningGuardrail,
+                ("Fetching\n\nnow.", None, "Still\n\nnow.", "Still\n\nnow."),
+                "Fetching\n\nnow.\n\nStill\n\nnow.\n\nStill\n\nnow.",
+            ),
+            (
+                _IndentedDisclaimerGuardrail,
+                ("Fetching now.", None, "Working.\n\n[AI-generated]"),
+                "Fetching now.\n\n    -- [AI-generated]\n\nWorking.\n\n",
+            ),
+            (
+                _ClosingLineGuardrail,
+                ("Checking the weather.", None, "Still checking.\n\n[AI-generated] done. [AI-generated]"),
+                "Checking the weather.\n\n[AI-generated]\n\nStill checking.\n\n[AI-generated] done. [AI-generated]",
+            ),
+            (
+                _ClosingLineGuardrail,
+                ("Fetching now.", None, "Still BLOCKME.\n\n[AI-generated] done."),
+                "Fetching now.\n\n[AI-generated]\n\nStill [masked].\n\n[AI-generated] done.",
+            ),
+            (
+                _ClosingLineGuardrail,
+                ("Checking the weather.", None, "\n[AI-generated] Still checking."),
+                "Checking the weather.\n\n[AI-generated]\n\n\n[AI-generated] Still checking.",
+            ),
+            (
+                _MaskingDisclaimerGuardrail,
+                (
+                    "Still grabbing some BLOCKME.\n\n[AI-generated]",
+                    None,
+                    *("Still grabbing some BLOCKME.\n\n[AI-generated]",) * 2,
+                ),
+                "Still grabbing some [masked].\n\n[AI-generated]\n\n"
+                "Still grabbing some [masked].\n\nStill grabbing some [masked].",
+            ),
+            (
+                _MaskingDisclaimerGuardrail,
+                (
+                    "Still grabbing some BLOCKME.\n\n[AI-generated]",
+                    None,
+                    "Almost done with the BLOCKME.\n\n[AI-generated]",
+                ),
+                "Still grabbing some [masked].\n\n[AI-generated]\n\nAlmost done with the [masked].",
+            ),
+            (
+                _LineDisclaimerGuardrail,
+                (
+                    "Still grabbing some BLOCKME.\n[AI-generated]",
+                    None,
+                    *("Still grabbing some BLOCKME.\n[AI-generated]",) * 2,
+                ),
+                "Still grabbing some [masked].\n[AI-generated]\n\n"
+                "Still grabbing some [masked].\n\nStill grabbing some [masked].",
+            ),
+            (
+                _TaggedParagraphGuardrail,
+                (
+                    "I am checking the weather now.\n",
+                    None,
+                    "Still grabbing some BLOCKME while I finish.",
+                    None,
+                    "Almost done with the summary.",
+                ),
+                "I am checking the weather now.\n\n\n[ok]\n\n\n[ok]\n\n[ok]\n\n"
+                "Still grabbing some [masked] while I finish.\n\n[ok]\n\nAlmost done with the summary.\n\n[ok]",
+            ),
+            (
+                _TaggedParagraphGuardrail,
+                ("Fetching.\n", None, "[ok] Done."),
+                "Fetching.\n\n\n[ok]\n\n\n[ok]\n\n[ok]\n\n[ok] Done.\n\n[ok]",
+            ),
+            (
+                _BarJoiningDisclaimerGuardrail,
+                ("Fetching.", None, "Still fetching."),
+                "Fetching.\n\n[AI-generated]\n\n | Still fetching.",
+            ),
+        ],
+        ids=[
+            "note-before-the-answer",
+            "note-after-the-answer-started",
+            "word-masked-in-a-later-note",
+            "sent-note-rewritten-again-by-a-later-scan",
+            "sent-note-joined-by-a-later-scan",
+            "sent-note-joined-by-a-later-scan-before-a-two-paragraph-note",
+            "every-note-joined-again-by-each-scan",
+            "every-note-tagged-and-joined-again-by-each-scan",
+            "notes-starting-with-whitespace-left-as-the-model-wrote-them",
+            "the-same-note-repeated-by-the-model",
+            "note-ending-in-a-newline-joined-by-later-scans",
+            "note-ending-in-a-newline-joined-by-later-scans-before-a-two-paragraph-note",
+            "sent-note-joined-and-later-note-masked-by-the-same-scan",
+            "the-same-note-repeated-after-one-ending-in-a-newline",
+            "redaction-notice-kept-once-at-the-end-of-each-scan",
+            "closing-line-kept-once-at-the-end-of-each-scan-on-a-repeated-note",
+            "redaction-count-updated-at-the-end-of-each-scan",
+            "sent-note-changed-where-it-ends-like-the-later-note",
+            "closing-line-kept-once-after-a-note-ending-like-a-sent-one",
+            "closing-line-kept-once-after-a-note-ending-in-a-newline",
+            "closing-line-kept-once-when-a-later-scan-changes-a-sent-note",
+            "changed-closing-line-sent-when-a-later-scan-changes-a-sent-note",
+            "ending-added-to-the-new-note-sent-when-a-later-scan-changes-a-sent-note",
+            "join-space-kept-before-the-new-note-when-the-closing-line-was-sent",
+            "word-masked-in-a-later-note-after-one-ending-in-a-newline",
+            "closing-line-after-one-newline-sent-once",
+            "closing-line-after-one-newline-sent-once-after-a-note-ending-in-a-newline",
+            "closing-line-after-one-newline-sent-once-when-a-later-scan-changes-a-sent-note",
+            "closing-line-after-one-newline-kept-last-when-every-note-ends-the-same",
+            "indented-closing-paragraph-sent-once-before-a-masked-note",
+            "newline-join-kept-when-each-scan-tags-the-notes-again",
+            "bar-join-kept-when-each-scan-tags-the-notes-again",
+            "closing-line-sent-once-after-a-joined-note-with-its-own-paragraph-break",
+            "ending-on-the-same-line-sent-with-the-new-note",
+            "line-after-every-note-sent-with-the-new-note-when-a-later-scan-changes-a-sent-note",
+            "sentence-a-later-scan-adds-after-a-sent-note-not-sent",
+            "closing-after-a-space-sent-once",
+            "closing-after-a-crlf-line-break-sent-once",
+            "closing-sentence-sent-once",
+            "closing-after-a-space-sent-once-when-every-note-ends-with-the-same-paragraph",
+            "closing-after-a-space-sent-once-when-every-note-ends-with-the-same-line",
+            "line-breaks-a-note-starts-with-kept-when-the-closing-moves-past-it",
+            "line-breaks-a-note-starts-with-kept-when-each-scan-tags-the-notes-again",
+            "newline-a-note-starts-with-kept-after-the-newline-join",
+            "newline-a-note-starts-with-kept-after-the-newline-join-when-each-scan-tags-the-notes-again",
+            "repeated-note-sent-alone-when-each-scan-tags-and-joins-the-notes-before-a-closing",
+            "space-a-note-starts-with-dropped-when-the-guardrail-trims-it-before-a-closing",
+            "closing-after-a-space-sent-once-when-the-sent-note-is-masked",
+            "indent-the-guardrail-adds-after-the-note-break-sent-without-an-extra-blank-line",
+            "newline-a-note-starts-with-kept-after-the-newline-join-before-a-closing",
+            "space-each-note-ends-with-kept-before-a-closing-paragraph",
+            "crlf-each-note-ends-with-kept-before-a-closing-paragraph",
+            "newline-each-note-ends-with-kept-before-a-closing-after-a-space",
+            "space-each-note-ends-with-kept-before-a-redaction-notice",
+            "line-break-each-note-ends-with-kept-when-the-guardrail-adds-spaces-before-it-and-a-closing",
+            "crlf-a-note-ends-with-kept-whole-after-the-newline-join-before-a-closing",
+            "spaces-around-a-note-dropped-when-the-guardrail-trims-them-before-a-closing",
+            "blank-line-a-note-ends-with-sent-as-the-space-join-the-guardrail-wrote-before-a-closing",
+            "line-break-a-note-starts-with-sent-once-when-the-guardrail-trims-notes-before-a-closing",
+            "fewest-closing-line-breaks-sent-with-a-trimmed-note-that-ends-in-a-blank-line",
+            "long-space-run-each-note-ends-with-kept-before-a-closing-without-stalling",
+            "long-line-break-run-a-note-ends-with-kept-without-stalling-when-the-guardrail-changes-an-earlier-note",
+            "repeated-words-each-note-ends-with-kept-without-stalling-when-notes-end-in-the-closing-text",
+            "note-repeated-after-one-it-ends-with-when-each-scan-tags-the-notes-again",
+            "crlf-each-note-ends-with-kept-when-each-scan-joins-the-notes-again",
+            "repeated-note-ending-in-the-closing-text-sent-whole-each-time-the-guardrail-drops-it",
+            "long-line-break-run-before-the-closing-text-in-a-later-note-kept-without-stalling-or-resending-it",
+            "note-that-is-only-the-closing-text-not-sent-again-when-the-guardrail-drops-it",
+            "two-paragraph-note-repeated-after-the-guardrail-changes-a-sent-note-sent-as-written",
+            "note-ending-in-the-closing-text-sent-without-it-when-the-guardrail-moves-the-closing-after-it",
+            "note-ending-like-the-closing-that-holds-the-closing-text-once-more-sent-without-a-second-closing",
+            "masked-note-holding-the-closing-text-sent-without-a-second-closing",
+            "note-opening-on-a-new-line-with-the-closing-text-sent-without-a-second-closing",
+            "repeated-note-ending-in-a-masked-word-and-the-closing-text-sent-in-order",
+            "later-note-ending-in-a-masked-word-and-the-closing-text-sent-in-order",
+            "repeated-note-ending-in-a-masked-word-and-a-closing-line-sent-in-order",
+            "added-line-sent-after-a-later-note-when-the-sent-note-ended-in-a-single-line-break",
+            "added-line-sent-after-a-later-note-that-opens-with-the-added-line-text",
+            "closing-not-sent-again-when-the-guardrail-joins-notes-with-a-bar-before-a-closing",
+        ],
+    )
+    async def test_chat_note_a_guardrail_rewrites_reaches_the_client_rewritten_while_the_answer_is_the_newest_text(
+        self,
+        guardrail_type: type[_NewestMarkerGuardrail],
+        notes: tuple[str | None, ...],
+        expected_notes: str,
+    ):
+        def noted_chunk(content: str, note: str) -> ModelResponseStream:
+            return ModelResponseStream(
+                choices=[
+                    StreamingChoices(
+                        index=0,
+                        delta=Delta(content=content, role="assistant", provider_specific_fields={"commentary": note}),
+                    )
+                ]
+            )
+
+        chunks: Final = [
+            noted_chunk(content, note) if note else _stream_chunk(content)
+            for content, note in itertools.zip_longest(("{", '"a"', ":", "1", "}"), notes)
+        ]
+
+        out: Final = await _drive_stream(
+            UnifiedLLMGuardrails(), guardrail_type(sampling_rate=5), chunks, as_sent=True
+        )
+
+        sent_notes: Final = [(item.choices[0].delta.provider_specific_fields or {}).get("commentary") for item in out]
+        assert not any("BLOCKME" in item.model_dump_json() for item in out)
+        assert ("\n\n".join(filter(None, sent_notes)), "".join(_delta_text(item) for item in out)) == (
+            expected_notes,
+            '{"a":1}',
+        )
+
+    @pytest.mark.asyncio
+    async def test_chat_notes_held_with_a_tool_call_reach_the_client_once_as_the_guardrail_rewrote_them(self):
+        from litellm.types.utils import ChatCompletionDeltaToolCall, Function
+
+        def tool_chunk(note: str, arguments: str) -> ModelResponseStream:
+            tool_call: Final = ChatCompletionDeltaToolCall(
+                id="call_1", index=0, type="function", function=Function(name="get_weather", arguments=arguments)
+            )
+            return ModelResponseStream(
+                choices=[
+                    StreamingChoices(
+                        index=0, delta=Delta(tool_calls=[tool_call], provider_specific_fields={"commentary": note})
+                    )
+                ]
+            )
+
+        chunks: Final = [
+            tool_chunk("Looking up", '{"city":'),
+            tool_chunk("the weather.", ' "Paris"}'),
+            _stream_chunk(None, finish_reason="tool_calls"),
+        ]
+
+        guardrail: Final = _StatelessNoteJoiningGuardrail(sampling_rate=3)
+        guardrail.streaming_buffer_until_moderated = True
+        guardrail.streaming_buffer_release_on_scan = True
+
+        out: Final = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks, as_sent=True)
+
+        assert [(item.choices[0].delta.provider_specific_fields or {}).get("commentary") for item in out] == [
+            "Looking up the weather.",
+            "",
+            None,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_chat_tool_turn_chunk_releasing_a_note_as_content_is_scanned_before_the_client_gets_it(self):
+        from litellm.types.utils import ChatCompletionDeltaToolCall, Function
+
+        guardrail = _MarkerBlockingScanGuardrail(sampling_rate=5)
+
+        def tool_chunk(content, arguments):
+            tool_call = ChatCompletionDeltaToolCall(
+                id="call_1", index=0, type="function", function=Function(name="get_weather", arguments=arguments)
+            )
+            return ModelResponseStream(
+                choices=[StreamingChoices(index=0, delta=Delta(content=content, tool_calls=[tool_call]))]
+            )
+
+        chunks = [
+            tool_chunk("Fetching BLOCKME before the lookup.", '{"ci'),
+            tool_chunk(None, 'ty":'),
+            tool_chunk(None, ' "Par'),
+            tool_chunk(None, 'is"}'),
+        ]
+
+        out = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks)
+
+        sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
+        assert not any("BLOCKME" in text for text in sent)
+        assert any("blocked" in text for text in sent)
+
+    @pytest.mark.asyncio
+    async def test_chat_final_chunk_releasing_a_note_only_reply_is_scanned_before_the_client_gets_it(self):
+        guardrail = _MarkerBlockingScanGuardrail(sampling_rate=5)
+        chunks = [_stream_chunk(""), _stream_chunk("Fetching BLOCKME before the lookup.", finish_reason="stop")]
+
+        out = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks)
+
+        sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
+        assert not any("BLOCKME" in text for text in sent)
+        assert any("blocked" in text for text in sent)
+
+    @pytest.mark.asyncio
+    async def test_chat_note_only_reply_whose_finish_comes_in_its_own_chunk_is_scanned_before_the_client_gets_it(self):
+        guardrail = _MarkerBlockingScanGuardrail(sampling_rate=5)
+        notes = ModelResponseStream(
+            choices=[StreamingChoices(index=0, delta=Delta(content="Fetching BLOCKME before the lookup."))],
+            provider_specific_fields={"phase": "commentary"},
+        )
+        chunks = [_stream_chunk(""), notes, _stream_chunk(None, finish_reason="length")]
+
+        out = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks)
+
+        sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
+        assert not any("BLOCKME" in text for text in sent)
+        assert any("blocked" in text for text in sent)
+
+    @pytest.mark.asyncio
+    async def test_chat_notes_released_right_before_a_provider_failure_are_scanned_before_the_client_gets_them(self):
+        guardrail = _MarkerBlockingScanGuardrail(sampling_rate=5)
+
+        async def upstream():
+            yield _stream_chunk("")
+            yield ModelResponseStream(
+                choices=[StreamingChoices(index=0, delta=Delta(content="Fetching BLOCKME before the lookup."))],
+                provider_specific_fields={"phase": "commentary"},
+            )
+            raise RuntimeError("upstream timed out")
+
+        out = []
+        with contextlib.suppress(RuntimeError):
+            async for item in UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route="/v1/chat/completions"),
+                response=upstream(),
+                request_data={"guardrail_to_apply": guardrail, "model": "gpt-4"},
+            ):
+                out.append(item)
+
+        sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
+        assert not any("BLOCKME" in text for text in sent)
+        assert any("blocked" in text for text in sent)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("replays_openai_history", [False, True], ids=["other_provider", "openai_or_azure"])
+    async def test_bridged_notes_released_right_before_a_provider_failure_are_scanned_on_every_provider(
+        self, replays_openai_history: bool
+    ):
+        from litellm.completion_extras.litellm_responses_transformation.transformation import (
+            OpenAiResponsesToChatCompletionStreamIterator,
+        )
+
+        note: Final = {
+            "id": "note",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "phase": "commentary",
+            "content": [{"type": "output_text", "text": "Fetching BLOCKME before the lookup.", "annotations": []}],
+        }
+        events: Final = (
+            {"type": "response.output_item.added", "output_index": 0, "item": note},
+            {"type": "response.output_text.delta", "output_index": 0, "delta": "Fetching BLOCKME before the lookup."},
+            {"type": "response.output_item.done", "output_index": 0, "item": note},
+        )
+
+        async def provider_stream():
+            for event in events:
+                yield f"data: {json.dumps(event)}"
+            raise TimeoutError("provider timed out")
+
+        bridge: Final = OpenAiResponsesToChatCompletionStreamIterator(
+            streaming_response=provider_stream(), sync_stream=False, replays_openai_history=replays_openai_history
+        )
+        out = []
+        with contextlib.suppress(TimeoutError):
+            async for item in UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route="/v1/chat/completions"),
+                response=bridge,
+                request_data={"guardrail_to_apply": _MarkerBlockingScanGuardrail(sampling_rate=5), "model": "gpt-4"},
+            ):
+                out.append(item)
+
+        sent = [item.model_dump_json() if isinstance(item, ModelResponseStream) else str(item) for item in out]
+        assert not any("BLOCKME" in text for text in sent)
+        assert any("blocked" in text for text in sent)
 
     @pytest.mark.asyncio
     async def test_chat_finish_chunk_carrying_tool_calls_is_still_scanned(self):

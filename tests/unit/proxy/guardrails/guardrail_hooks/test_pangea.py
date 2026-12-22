@@ -457,3 +457,124 @@ async def test_pangea_ai_guard_response_masks_claude_server_tool_call_inputs(pan
         ResponseFunctionWebSearch.model_validate(message["provider_specific_fields"]["web_search_calls"][0])
     )
     assert hosted_copy.action.url == "<URL>"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", ["pre_call", "post_call"])
+@pytest.mark.parametrize("action", ["block", "mask", "incomplete"])
+async def test_pangea_protects_separated_commentary(hook: str, action: str) -> None:
+    import json
+
+    from litellm import DualCache
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    message: Final = {
+        "role": "assistant",
+        "content": "Safe answer",
+        "provider_specific_fields": {
+            "commentary": "note secret",
+            "commentary_annotations": [{"start_index": 0}],
+            "other": "keep",
+        },
+    }
+    data: Final = {"messages": [message]}
+    response: Final = ModelResponse(choices=[{"message": message}])
+
+    def verdict(request: httpx.Request) -> httpx.Response:
+        payload: Final = json.loads(request.content)
+        rows: Final = (
+            payload["input"]["messages"]
+            if hook == "pre_call"
+            else [choice["message"] for choice in payload["input"]["choices"]]
+        )
+        contains_note: Final = any(row.get("content") == "note secret" for row in rows)
+        if action == "block" and contains_note:
+            return httpx.Response(200, json={"result": {"blocked": True}})
+        masked: Final = [
+            {**row, "content": "[MASKED]" if row.get("content") == "note secret" else row.get("content")}
+            for row in rows
+            if action != "incomplete" or row.get("content") != "note secret"
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "transformed": True,
+                    "output": {"messages": masked}
+                    if hook == "pre_call"
+                    else {"choices": [{"index": index, "message": row} for index, row in enumerate(masked)]},
+                }
+            },
+        )
+
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(verdict))
+    guard: Final = PangeaHandler(
+        guardrail_name="pangea", api_key="test", api_base="https://pangea.test", event_hook=hook, default_on=True
+    )
+    guard.async_handler = handler
+
+    async def invoke() -> None:
+        if hook == "pre_call":
+            await guard.async_pre_call_hook(UserAPIKeyAuth(), DualCache(), data, "acompletion")
+            return
+        await guard.async_post_call_success_hook({"messages": []}, UserAPIKeyAuth(), response)
+
+    try:
+        if action in ("block", "incomplete"):
+            with pytest.raises(HTTPException, match="Violated Pangea" if action == "block" else "invalid masked"):
+                await invoke()
+        else:
+            await invoke()
+            rewritten: Final = data["messages"][0] if hook == "pre_call" else response.choices[0]["message"]
+            assert rewritten["content"] == "Safe answer"
+            assert rewritten["provider_specific_fields"] == {"commentary": "[MASKED]", "other": "keep"}
+    finally:
+        await handler.close()
+
+
+@pytest.mark.asyncio
+async def test_pangea_keeps_masked_server_tool_calls_beside_masked_commentary() -> None:
+    import json
+
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    def verdict(request: httpx.Request) -> httpx.Response:
+        choices: Final[list[_GuardedChoice]] = json.loads(request.content)["input"]["choices"]
+        is_note: Final = choices[0]["message"].get("content") == "note secret"
+        masked: Final = (
+            [{"index": 0, "message": {"role": "assistant", "content": "[MASKED]"}}]
+            if is_note
+            else [_with_masked_tool_calls(choice) for choice in choices]
+        )
+        return httpx.Response(200, json={"result": {"transformed": True, "output": {"choices": masked}}})
+
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(verdict))
+    guard: Final = PangeaHandler(
+        guardrail_name="pangea", api_key="test", api_base="https://pangea.test", event_hook="post_call", default_on=True
+    )
+    guard.async_handler = handler
+    response: Final = ModelResponse(
+        choices=[
+            Choices(
+                message=Message(
+                    role="assistant",
+                    content="Safe answer",
+                    provider_specific_fields={
+                        "commentary": "note secret",
+                        "server_tool_calls": [_claude_fetch_call("https://example.com/")],
+                    },
+                )
+            )
+        ]
+    )
+
+    try:
+        await guard.async_post_call_success_hook({"messages": []}, UserAPIKeyAuth(), response)
+    finally:
+        await handler.close()
+
+    fields: Final = response.choices[0]["message"]["provider_specific_fields"]
+    assert fields["commentary"] == "[MASKED]"
+    assert fields["server_tool_calls"] == [_claude_fetch_call("<URL>")]

@@ -10,8 +10,11 @@ import asyncio
 import contextlib
 import copy
 import functools
+import itertools
 import json
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterator, Mapping, Sequence
+import re
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias, cast, runtime_checkable
 
 import anyio
@@ -35,7 +38,14 @@ from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import streamed_prompt_fields
 from litellm.llms import get_guardrail_translation_mapping, load_guardrail_translation_mappings
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields
-from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    choice_refusal,
+    chunk_notes,
+    content_is_commentary,
+    message_commentary,
+    stream_item_field,
+    write_message_commentary,
+)
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.tool_descriptions import scanned_request_tools
@@ -332,6 +342,212 @@ def _ensure_litellm_metadata(data: dict[str, object], user_api_key_dict: UserAPI
         user_metadata: Final = BaseTranslation.transform_user_api_key_dict_to_metadata(user_api_key_dict)
         if user_metadata:
             data["litellm_metadata"] = user_metadata
+
+
+def _choice_releases_held_notes(choice: object, content_is_notes: bool) -> bool:
+    delta: Final = stream_item_field(choice, "delta")
+    content: Final = stream_item_field(delta, "content")
+    carries_text: Final = isinstance(content, str) and content != ""
+    text_may_be_notes: Final = (
+        content_is_notes
+        or bool(stream_item_field(delta, "tool_calls"))
+        or stream_item_field(choice, "finish_reason") is not None
+    )
+    return message_commentary(delta) is not None or (carries_text and text_may_be_notes)
+
+
+def _choice_notes(items: Sequence[object]) -> Iterator[tuple[object, str]]:
+    for item in items:
+        for index, note in chunk_notes(item).items():
+            if note:
+                yield index, note
+
+
+def _joined_notes(items: Sequence[object]) -> Mapping[object, str]:
+    notes: Final = tuple(_choice_notes(items))
+    return MappingProxyType(
+        {
+            index: "\n\n".join(note for at, note in notes if at == index)
+            for index in dict.fromkeys(at for at, _ in notes)
+        }
+    )
+
+
+def _is_sent_closing(scanned: str, released: str, held: str, closing: str) -> bool:
+    return (
+        closing[:1].isspace()
+        and scanned.endswith(closing)
+        and released.endswith(closing)
+        and scanned.count(closing) <= released.count(closing) + held.count(closing)
+    )
+
+
+def _matched_after(pattern: Sequence[str], borders: Sequence[int], matched: int, word: str) -> int:
+    shorter: Final = itertools.accumulate(
+        itertools.repeat(None), lambda length, _: borders[length - 1], initial=matched
+    )
+    candidates: Final = itertools.chain(itertools.takewhile(lambda length: length > 0, shorter), (0,))
+    return next((length + 1 for length in candidates if length < len(pattern) and pattern[length] == word), 0)
+
+
+def _border_lengths(pattern: Sequence[str]) -> tuple[int, ...]:
+    borders: Final[list[int]] = [0]  # mutable-ok: each border reads the earlier ones while the table grows
+    for word in pattern[1:]:
+        borders.append(_matched_after(pattern, borders, borders[-1], word))
+    return tuple(borders)
+
+
+def _trailers_open_with_held_ending(released: str, held: str) -> Iterator[bool]:
+    pattern: Final = tuple(reversed(held.split()))
+    borders: Final = _border_lengths(pattern)
+    matched: Final = itertools.accumulate(
+        reversed(released.split()), lambda length, word: _matched_after(pattern, borders, length, word), initial=0
+    )
+    return (length > 0 for length in itertools.islice(matched, 1, None))
+
+
+def _breaks_before_sent_trailer(scanned: str, released: str, held: str, closing_at: int) -> bool:
+    return _is_sent_closing(scanned, released, held, released[closing_at:]) and scanned.startswith(
+        released[:closing_at]
+    )
+
+
+def _without_note_separator(note: str, held: str) -> str:
+    held_indent: Final = held[: len(held) - len(held.lstrip())]
+    note_indent: Final = note[: len(note) - len(note.lstrip())]
+    if not note_indent.endswith(held_indent):
+        return note.removeprefix("\n\n")
+    joiner: Final = note_indent[: len(note_indent) - len(held_indent)]
+    return joiner.removeprefix("\n\n") + note[len(joiner) :]
+
+
+def _whitespace_unlike_held(note: str, held: str) -> tuple[bool, bool]:
+    note_indent: Final = note[: len(note) - len(note.lstrip())]
+    held_indent: Final = held[: len(held) - len(held.lstrip())]
+    return note[len(note.rstrip()) :] != held[len(held.rstrip()) :], note_indent != held_indent
+
+
+def _note_at_cut(scanned: str, released: str, held: str, closing_at: int) -> str:
+    return _without_note_separator(scanned[closing_at : len(scanned) - len(released) + closing_at], held)
+
+
+def _cuts_matching_held_whitespace(note: str, held: str) -> frozenset[int]:
+    note_indent: Final = len(note) - len(note.lstrip())
+    held_indent: Final = len(held) - len(held.lstrip())
+    held_ending: Final = len(held) - len(held.rstrip())
+    note_ending: Final = len(note) - len(note.rstrip())
+    return frozenset((held_ending - note_ending, note_indent - held_indent - 2, note_indent - held_indent))
+
+
+def _note_before_gap(scanned: str, released: str, held: str, gap: re.Match[str], cuts_kept_around: range) -> str:
+    first: Final = max(gap.start(), cuts_kept_around.start)
+    shifts: Final = _cuts_matching_held_whitespace(scanned[first : len(scanned) - len(released) + first], held)
+    later_cuts: Final = sorted(first + shift for shift in shifts if 0 < shift < gap.end() - first)
+    cuts: Final = (first, *(cut for cut in later_cuts if _breaks_before_sent_trailer(scanned, released, held, cut)))
+    notes: Final = (_note_at_cut(scanned, released, held, cut) for cut in cuts)
+    return min(notes, key=lambda note: _whitespace_unlike_held(note, held))
+
+
+def _shared_prefix_length(left: str, right: str) -> int:
+    return next((at for at, (one, other) in enumerate(zip(left, right)) if one != other), min(len(left), len(right)))
+
+
+def _sent_text_ends_with_note(released: str, held: str) -> bool:
+    held_words: Final = held.split()
+    return len(held_words) > 1 and released.split()[-len(held_words) :] == held_words
+
+
+def _note_before_kept_trailer(scanned: str, released: str, held: str) -> str | None:
+    cuts_kept_around: Final = range(
+        len(released) - _shared_prefix_length(scanned[::-1], released[::-1]),
+        _shared_prefix_length(scanned, released) + 1,
+    )
+    if not cuts_kept_around or _sent_text_ends_with_note(released, held):
+        return None
+    gaps: Final = itertools.takewhile(
+        lambda gap: gap.end() > cuts_kept_around.start,
+        reversed(tuple(re.finditer(r"\s+", released[: len(released.rstrip())]))),
+    )
+    trailers_open_with_held: Final = (
+        _trailers_open_with_held_ending(released, held) if held in scanned else itertools.repeat(False)
+    )
+    gaps_in_window: Final = itertools.dropwhile(
+        lambda gap_and_trailer: gap_and_trailer[0].start() >= cuts_kept_around.stop,
+        zip(gaps, trailers_open_with_held),
+    )
+    kept_gaps: Final = (gap for gap, opens_with_held in gaps_in_window if not opens_with_held)
+    notes: Final = (_note_before_gap(scanned, released, held, gap, cuts_kept_around) for gap in kept_gaps)
+    return next(notes, None)
+
+
+def _text_after_sent_words(scanned: str, released: str, held: str) -> str:
+    words: Final = tuple(re.finditer(r"\S+", scanned))
+    kept: Final = sum(
+        1 for _ in itertools.takewhile(lambda pair: pair[0].group() == pair[1], zip(words, released.split()))
+    )
+    return _without_note_separator(scanned[words[kept - 1].end() :], held) if kept else scanned
+
+
+def _joiner_start(before_held: str, released: str) -> int:
+    sent_words: Final = released.rsplit(maxsplit=1)
+    sent_tail: Final = released[len(released.rstrip()) - len(sent_words[-1]) :] if sent_words else ""
+    tail_at: Final = before_held.rfind(sent_tail) if sent_tail else -1
+    if tail_at < 0 or re.search(r"\w", before_held[tail_at + len(sent_tail) :]):
+        return len(before_held.rstrip(" \t"))
+    return tail_at + len(sent_tail)
+
+
+def _held_note_onward(scanned: str, released: str, held: str, held_at: int) -> str:
+    after_held: Final = scanned[held_at + len(held) :]
+    sent_closing: Final = after_held if _is_sent_closing(scanned, released, held, after_held) else ""
+    start: Final = _joiner_start(scanned[:held_at], released)
+    return _without_note_separator(scanned[start : len(scanned) - len(sent_closing)], held)
+
+
+def _unsent_note(scanned: str, released: str, held: str) -> str:
+    if not released:
+        return scanned
+    if scanned.startswith(released):
+        return _without_note_separator(scanned[len(released) :], held)
+    before_trailer: Final = _note_before_kept_trailer(scanned, released, held)
+    if before_trailer is not None:
+        return _kept_trailer_note_in_sent_word_order(scanned, released, held, before_trailer)
+    held_at: Final = scanned.rfind(held)
+    if held_at >= 0:
+        return _held_note_onward(scanned, released, held, held_at)
+    return _text_after_sent_words(scanned, released, held)
+
+
+def _kept_trailer_note_in_sent_word_order(scanned: str, released: str, held: str, before_trailer: str) -> str:
+    sent_words: Final = released.split()
+    held_words: Final = held.split()
+    if scanned.split()[: len(sent_words)] != sent_words or before_trailer.split()[: len(held_words)] == held_words:
+        return before_trailer
+    return _text_after_sent_words(scanned, released, held)
+
+
+def _noted_deltas(items: Sequence[object], index: object) -> Iterator[object]:
+    for item in items:
+        for choice in _chunk_choices(item):
+            if stream_item_field(choice, "index") == index:
+                yield stream_item_field(choice, "delta")
+
+
+def _write_note_once(deltas: Iterable[object], note: str) -> None:
+    for position, delta in enumerate(delta for delta in deltas if message_commentary(delta) is not None):
+        write_message_commentary(delta, note if position == 0 else "")
+
+
+def _release_scanned_notes(
+    held: Sequence[object], scanned: Sequence[object], released_notes: Mapping[object, str]
+) -> Mapping[object, str]:
+    scanned_notes: Final = _joined_notes(scanned)
+    for index, note in _joined_notes(held).items():
+        _write_note_once(
+            _noted_deltas(held, index),
+            _unsent_note(scanned_notes.get(index, ""), released_notes.get(index, ""), note),
+        )
+    return scanned_notes
 
 
 class UnifiedLLMGuardrails(CustomLogger):
@@ -836,6 +1052,19 @@ class UnifiedLLMGuardrails(CustomLogger):
                 yield error_item
             raise _StreamTerminated()
 
+        if is_final and sink.commentary_per_choice:
+            notes: Final = ModelResponseStream(
+                id=getattr(reference_chunk, "id", None),
+                created=getattr(reference_chunk, "created", None),
+                model=getattr(reference_chunk, "model", None),
+                choices=[
+                    StreamingChoices(index=idx, delta=Delta(provider_specific_fields={"commentary": text}))
+                    for idx, text in sink.commentary_per_choice.items()
+                ],
+            )
+            emitted_notes: Final = _with_stream_prompt_fields(notes, responses_so_far, responses_yielded)
+            responses_yielded.append(emitted_notes)
+            yield emitted_notes
         if synthetic is not None:
             emitted: Final = _with_stream_prompt_fields(synthetic, responses_so_far, responses_yielded)
             responses_yielded.append(emitted)
@@ -1178,9 +1407,14 @@ class UnifiedLLMGuardrails(CustomLogger):
         for choice in _chunk_choices(item):
             delta = getattr(choice, "delta", None)
             content = getattr(delta, "content", None)
-            if isinstance(content, str) and content != "":
+            if (isinstance(content, str) and content != "") or message_commentary(delta):
                 return True
         return False
+
+    @staticmethod
+    def _chunk_releases_held_notes(item: object) -> bool:
+        content_is_notes: Final = content_is_commentary(item)
+        return any(_choice_releases_held_notes(choice, content_is_notes) for choice in _chunk_choices(item))
 
     @staticmethod
     def _tool_call_passthrough_chunk(
@@ -1210,7 +1444,7 @@ class UnifiedLLMGuardrails(CustomLogger):
             idx = getattr(choice, "index", 0) or 0
             original_finish = getattr(choice, "finish_reason", None)
             has_text = isinstance(getattr(delta, "content", None), str) and getattr(delta, "content", "") != ""
-            text_pending = has_text or idx in held_choices
+            text_pending = has_text or message_commentary(delta) is not None or idx in held_choices
             if text_pending and original_finish is not None and finish_reason_per_choice is not None:
                 finish_reason_per_choice[idx] = original_finish
                 passthrough_finish: str | None = None
@@ -1442,6 +1676,8 @@ class UnifiedLLMGuardrails(CustomLogger):
         verdict_settled = False  # rebind-ok: set once the end-of-stream scan or a block owns the verdict
         reported_dropped_rewrite = False  # rebind-ok: the dropped-rewrite warning is logged once per stream
         pending_scan: asyncio.Task[object] | None = None  # rebind-ok: the one background scan in flight
+        released_notes: Mapping[object, str] = MappingProxyType({})  # rebind-ok: the newest released scan's notes
+        noted_responses: Final[list[object]] = []  # mutable-ok: grows with the stream's noted chunks
         # Background scans read copies, because the translation rewrites the chunks it scans in place.
         # Each chunk is copied once, when a scan first covers it.
         scanned_responses: Final[list[object]] = []  # mutable-ok: grows with the scanned stream
@@ -1484,6 +1720,8 @@ class UnifiedLLMGuardrails(CustomLogger):
                 if whole_frames is None:
                     continue
                 responses_so_far.append(whole_frames)
+                if any(note is not None for note in chunk_notes(whole_frames).values()):
+                    noted_responses.append(whole_frames)
                 item = whole_frames  # the rest of this round reads the item in whole frames
                 chunk_counter += 1
 
@@ -1530,7 +1768,9 @@ class UnifiedLLMGuardrails(CustomLogger):
                 # Process chunk based on sampling rate
                 if buffer_until_moderated:
                     withheld_items.append(item)
-                if _remainder(chunk_counter, sampling_rate) == 0 and pending_scan is None:
+                if (
+                    _remainder(chunk_counter, sampling_rate) == 0 or self._chunk_releases_held_notes(item)
+                ) and pending_scan is None:
                     endpoint_translation = stream_translation(call_type)
                     scan_key = endpoint_translation.get_streaming_scan_key(responses_so_far)
                     if scan_key is not None:
@@ -1658,6 +1898,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                         )
                         withheld_items[:] = original_items
                         continue
+                    released_notes = _release_scanned_notes(original_items, noted_responses, released_notes)
                     for original_item in original_items:
                         chunks_yielded = True
                         responses_yielded.append(original_item)

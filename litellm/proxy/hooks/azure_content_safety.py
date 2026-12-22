@@ -8,6 +8,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails._content_utils import (
     is_text_content_call_type,
@@ -148,6 +149,8 @@ class _PROXY_AzureContentSafety(
             content = getattr(message, "content", None)
             if isinstance(content, str):
                 await self.test_violation(content=content, source="output")
+            if note := message_commentary(message):
+                await self.test_violation(content=note, source="output")
 
 
 PROXY_AzureContentSafety: Final = _PROXY_AzureContentSafety

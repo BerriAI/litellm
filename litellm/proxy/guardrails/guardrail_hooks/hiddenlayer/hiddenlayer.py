@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -182,6 +183,29 @@ def _scannable_text(content: object) -> str:
     return str(text_parts or "")
 
 
+async def _scan_each_response_text(
+    scan: Callable[[GenericGuardrailAPIInputs], Awaitable[GenericGuardrailAPIInputs]],
+    inputs: GenericGuardrailAPIInputs,
+    input_type: Literal["request", "response"],
+) -> GenericGuardrailAPIInputs:
+    texts: Final = inputs.get("texts") or []
+    if input_type != "response":
+        return await scan(inputs)
+    if len(texts) < 2:
+        return _without_null_texts(await scan(inputs))
+    scanned: Final = await asyncio.gather(*(scan(GenericGuardrailAPIInputs(texts=[text])) for text in texts))
+    return {**inputs, "texts": [_scanned_text(result) for result in scanned]}
+
+
+def _scanned_text(result: GenericGuardrailAPIInputs) -> str:
+    return "".join(text for text in result.get("texts") or () if isinstance(text, str))
+
+
+def _without_null_texts(result: GenericGuardrailAPIInputs) -> GenericGuardrailAPIInputs:
+    texts: Final = result.get("texts")
+    return result if texts is None else {**result, "texts": [text if isinstance(text, str) else "" for text in texts]}
+
+
 def is_saas(host: str) -> bool:
     """Checks whether the connection is to the SaaS platform"""
 
@@ -296,7 +320,19 @@ class HiddenlayerGuardrail(CustomGuardrail):
 
         hl_request_metadata["requester_id"] = headers.get("hl-requester-id") or "LiteLLM"
         project_id: Final = headers.get("hl-project-id")
+        scan: Final = partial(
+            self._evaluate, project_id=project_id, hl_request_metadata=hl_request_metadata, input_type=input_type
+        )
+        return await _scan_each_response_text(scan, inputs, input_type)
 
+    async def _evaluate(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        *,
+        project_id: str | None,
+        hl_request_metadata: Mapping[str, str],
+        input_type: Literal["request", "response"],
+    ) -> GenericGuardrailAPIInputs:
         if scan_params := inputs.get("structured_messages"):
             last_msg: Final = scan_params[-1]
             result: _HiddenlayerResponse = await self._call_hiddenlayer(
@@ -515,6 +551,16 @@ class HiddenlayerGuardrailV2(CustomGuardrail):
         if "hl-requester-id" not in hl_headers:
             hl_headers["hl-requester-id"] = "LiteLLM"
 
+        scan: Final = partial(self._evaluate, input_type=input_type, hl_headers=hl_headers)
+        return await _scan_each_response_text(scan, inputs, input_type)
+
+    async def _evaluate(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        *,
+        input_type: Literal["request", "response"],
+        hl_headers: Mapping[str, str],
+    ) -> GenericGuardrailAPIInputs:
         payload: _HiddenlayerV2Payload
         if input_type == "request":
             payload = {

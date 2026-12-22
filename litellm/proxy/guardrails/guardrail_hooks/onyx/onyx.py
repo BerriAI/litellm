@@ -18,12 +18,13 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
-from litellm.litellm_core_utils.core_helpers import decoded_json_object, joined
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object, joined
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
 )
+from litellm.proxy.guardrails._content_utils import project_response_commentary
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import GenericGuardrailAPIInputs, ModelResponse
 
@@ -122,7 +123,9 @@ class OnyxGuardrail(CustomGuardrail):
             try:
                 response: Final = ModelResponse(**request_data)
                 parsed: Final = response.json()
-                payload = _DECODED_JSON.validate_python(parsed.get("response", {}))
+                serialized: Final = _DECODED_JSON.validate_python(parsed.get("response", {}))
+                fields: Final = as_str_mapping(serialized)
+                payload = serialized if fields is None else project_response_commentary(fields)
             except Exception as e:
                 verbose_proxy_logger.error(
                     "Error in converting request_data to ModelResponse: %s",

@@ -46,6 +46,7 @@ from litellm.llms.anthropic.messages.utils import (
     thinking_off_switch,
     unset_reasoning_effort,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.llms.bedrock.common_utils import (
     bedrock_capability_model,
     get_bedrock_base_model,
@@ -1952,6 +1953,8 @@ class LiteLLMAnthropicMessagesAdapter:
                 )
 
             new_content.extend(dict(block) for block in _server_tool_blocks(choice.message))
+            if commentary := message_commentary(choice.message):
+                new_content.append(AnthropicResponseContentBlockText(type="text", text=commentary).model_dump())
             # Handle text content
             if choice.message.content is not None and (choice.message.content != "" or not compaction_blocks):
                 new_content.append(

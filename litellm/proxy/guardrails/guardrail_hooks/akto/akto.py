@@ -32,6 +32,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
+    message_commentary,
 )
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -39,6 +40,7 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.proxy._types import SpecialHeaders
+from litellm.proxy.guardrails._content_utils import project_message_commentary
 from litellm.proxy.litellm_pre_call_utils import get_chain_id_from_headers
 from litellm.proxy.mcp_server.utils import JSONLeafPath, json_string_leaves
 from litellm.types.guardrails import GuardrailEventHooks, LitellmParams, Mode
@@ -420,7 +422,7 @@ class AktoGuardrail(CustomGuardrail):
         )
 
     def build_request_body(
-        self, inputs: GenericGuardrailAPIInputs, request_data: Mapping[str, object]
+        self, inputs: GenericGuardrailAPIInputs, request_data: Mapping[str, object], *, include_commentary: bool = False
     ) -> Mapping[str, object]:
         texts: Final = inputs.get("texts") or ()
         scanned: Final = tuple(MappingProxyType({"role": "user", "content": text}) for text in texts)
@@ -445,7 +447,9 @@ class AktoGuardrail(CustomGuardrail):
         return MappingProxyType(
             {
                 "model": model,
-                "messages": without_attachment_content(messages),
+                "messages": without_attachment_content(
+                    project_message_commentary(messages) if include_commentary else messages
+                ),
                 **{key: value for key, value in optional if value},
             }
         )
@@ -461,10 +465,10 @@ class AktoGuardrail(CustomGuardrail):
     ) -> Mapping[str, object]:
         model_response: Final = AktoGuardrail.model_response(request_data)
         if isinstance(model_response, BaseModel):
-            return model_response.model_dump()
+            return AktoGuardrail._response_with_commentary(model_response.model_dump())
         response_mapping: Final = as_mapping(model_response)
         if response_mapping:
-            return response_mapping
+            return AktoGuardrail._response_with_commentary(response_mapping)
         tool_calls: Final = inputs.get("tool_calls")
         messages: Final = (
             *(MappingProxyType({"content": text, "role": "assistant"}) for text in inputs.get("texts") or ()),
@@ -472,6 +476,38 @@ class AktoGuardrail(CustomGuardrail):
         )
         choices: Final = tuple(MappingProxyType({"message": message}) for message in messages)
         return MappingProxyType({"choices": choices}) if choices else EMPTY
+
+    @staticmethod
+    def _response_with_commentary(response: Mapping[str, object]) -> Mapping[str, object]:
+        choices: Final = response.get("choices")
+        if not isinstance(choices, (list, tuple)):
+            return response
+        notes: Final = tuple(
+            {"message": {"role": "assistant", "content": note}}
+            for choice in choices
+            if (note := message_commentary(as_mapping(choice).get("message")))
+        )
+        if not notes:
+            return response
+        return {
+            **response,
+            "choices": [*(AktoGuardrail._without_commentary_metadata(choice) for choice in choices), *notes],
+        }
+
+    @staticmethod
+    def _without_commentary_metadata(choice: object) -> object:
+        fields: Final = as_mapping(choice)
+        message: Final = as_mapping(fields.get("message"))
+        if not message_commentary(message):
+            return choice
+        metadata: Final = as_mapping(message.get("provider_specific_fields"))
+        return {
+            **fields,
+            "message": {
+                **message,
+                "provider_specific_fields": {key: value for key, value in metadata.items() if key != "commentary"},
+            },
+        }
 
     @staticmethod
     def build_tag_metadata(request_data: Mapping[str, object]) -> Mapping[str, str]:
@@ -536,7 +572,9 @@ class AktoGuardrail(CustomGuardrail):
         """Bodies are sent as {"body": "<JSON string>"}."""
         # A response check's inputs are the response, so the request is taken from request_data alone
         request_inputs: Final = GenericGuardrailAPIInputs() if include_response else inputs
-        request_body: Final = to_json(self.build_request_body(request_inputs, request_data))
+        request_body: Final = to_json(
+            self.build_request_body(request_inputs, request_data, include_commentary=include_response)
+        )
         response_body: Final = to_json(self.build_response_body(inputs, request_data)) if include_response else None
         return self.build_envelope(
             request_data,
