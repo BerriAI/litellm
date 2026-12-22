@@ -37,6 +37,7 @@ from fastapi import HTTPException
 
 import litellm
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.chat_completion_agentic_loop import billed_responses_follow_up
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -59,8 +60,10 @@ from litellm.types.proxy.guardrails.guardrail_hooks.headroom import (
     HeadroomGatewayTurn,
     HeadroomRequestContext,
 )
+from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
 from litellm.types.utils import (
     CallTypes,
+    CallTypesLiteral,
     GenericGuardrailAPIInputs,
 )
 
@@ -4143,7 +4146,7 @@ def _chat_redrive_rows() -> list[dict[str, object]]:
 
 @pytest.fixture
 def openai_upstream(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> respx.Route:
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     return respx_mock.post("https://api.openai.com/v1/chat/completions")
 
@@ -4296,11 +4299,14 @@ async def test_redrive_turn_returns_the_first_answer_when_headroom_fails(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rows", [["not a row"], [{}], [{"role": "robot", "content": "hi"}]], ids=["not_a_row", "no_role", "unknown_role"]
+)
 async def test_malformed_redrive_returns_the_first_answer(
-    openai_upstream: respx.Route, monkeypatch: pytest.MonkeyPatch
+    openai_upstream: respx.Route, monkeypatch: pytest.MonkeyPatch, rows: list[object]
 ) -> None:
     openai_upstream.mock(return_value=httpx.Response(200, json=_openai_tool_call_payload()))
-    guardrail, _ = _redriving_headroom(_redrive(["not a row"], [_retrieve_tool_definition()]))
+    guardrail, _ = _redriving_headroom(_redrive(rows, [_retrieve_tool_definition()]))
 
     response: Final = await _ask_chat(guardrail, monkeypatch)
 
@@ -4385,6 +4391,102 @@ async def test_gateway_turn_offers_a_redrive_only_when_no_input_guardrail_runs_a
     assert (HEADROOM_REQUEST_CONTEXT_KEY in request_data) is can_redrive
 
 
+class _ModerationCheck(CustomLogger):
+    async def async_moderation_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, call_type: CallTypesLiteral
+    ) -> object:
+        return None
+
+
+async def _offers_redrive(
+    monkeypatch: pytest.MonkeyPatch, callbacks: list[object], metadata: dict[str, object]
+) -> bool:
+    rows: Final = [{"role": "user", "content": "A" * 5000}, {"role": "user", "content": "B?"}]
+    answer: Final = httpx.Response(
+        200, json={"body": {"messages": rows}, "turn_id": "turn-1", "obligations": ["redrive"], "headers": {}}
+    )
+    guardrail, received = _headroom(answer, gateway_turn_redrive=True)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail, *callbacks])
+    caller: Final = _caller()
+
+    await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(structured_messages=rows),
+        request_data={"messages": rows, **caller, "metadata": {**caller["metadata"], **metadata}},
+        input_type="request",
+    )
+
+    return received[0]["gateway"]["can_redrive"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("callback", "can_redrive"), [(_ModerationCheck(), False), (CustomLogger(), True)], ids=["moderation", "logger"]
+)
+async def test_gateway_turn_offers_no_redrive_while_a_moderation_callback_checks_the_input(
+    monkeypatch: pytest.MonkeyPatch, callback: CustomLogger, can_redrive: bool
+) -> None:
+    assert await _offers_redrive(monkeypatch, [callback], {}) is can_redrive
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("steps", "can_redrive"),
+    [(("headroom", "tool-policy"), False), (("headroom",), True)],
+    ids=["another_input_step", "headroom_only"],
+)
+async def test_gateway_turn_offers_no_redrive_while_its_policy_pipeline_runs_another_input_guardrail(
+    monkeypatch: pytest.MonkeyPatch, steps: tuple[str, ...], can_redrive: bool
+) -> None:
+    pipeline: Final = GuardrailPipeline(
+        mode="pre_call", steps=[PipelineStep(guardrail=name, on_pass="next") for name in steps]
+    )
+
+    offered: Final = await _offers_redrive(monkeypatch, [], {"_guardrail_pipelines": [("p", pipeline)]})
+
+    assert offered is can_redrive
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headroom_tools", "forwarded"),
+    [
+        ([{"name": HEADROOM_RETRIEVE_TOOL_NAME, "input_schema": {"type": "object"}}], True),
+        (
+            [
+                {"name": HEADROOM_RETRIEVE_TOOL_NAME, "input_schema": {"type": "object"}},
+                {"name": "fetch_url", "input_schema": {"type": "object"}},
+            ],
+            False,
+        ),
+    ],
+    ids=["retrieve_tool", "another_tool"],
+)
+async def test_a_turn_sent_without_tools_takes_only_the_retrieve_tool_headroom_adds(
+    headroom_tools: list[dict[str, object]], forwarded: bool
+) -> None:
+    rows: Final = [{"role": "user", "content": "A" * 5000}, {"role": "user", "content": "B?"}]
+    answer: Final = httpx.Response(
+        200,
+        json={
+            "body": {"messages": rows, "tools": headroom_tools},
+            "turn_id": "turn-1",
+            "obligations": ["redrive"],
+            "headers": {},
+        },
+    )
+    guardrail, _ = _headroom(answer, gateway_turn_redrive=True, compression_mode="ccr")
+    request_data: Final[dict[str, object]] = {"messages": rows, **_caller()}
+
+    await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(structured_messages=rows), request_data=request_data, input_type="request"
+    )
+
+    assert request_data.get("tools") == (headroom_tools if forwarded else None)
+    assert request_data[HEADROOM_REQUEST_CONTEXT_KEY].gateway_turn.tools == (
+        tuple(headroom_tools) if forwarded else ()
+    )
+
+
 @pytest.mark.asyncio
 async def test_redrive_rounds_stop_at_max_agentic_loops(
     openai_upstream: respx.Route, monkeypatch: pytest.MonkeyPatch
@@ -4460,7 +4562,7 @@ def anthropic_sse_upstream(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[li
 
     server: Final = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "<API_KEY>")
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
     monkeypatch.setenv("ANTHROPIC_API_BASE", f"http://127.0.0.1:{server.server_port}")
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)

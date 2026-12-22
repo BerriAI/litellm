@@ -22,6 +22,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.litellm_core_utils.core_helpers import has_attributes, require_attributes
 from litellm.litellm_core_utils.prompt_templates.factory import (
     get_attribute_or_key,
@@ -421,10 +422,12 @@ def _gateway_turn_of(params: Mapping[str, object], guardrail_name: str | None) -
 
 
 def _inspects_input_after(callback: object, headroom: CustomGuardrail, request_data: Mapping[str, object]) -> bool:
-    """Whether ``callback`` is another guardrail that still inspects this request's input after Headroom. A re-drive
-    round skips the input guardrails the request already ran, so what Headroom sends in it would go unchecked."""
-    if callback is headroom or not isinstance(callback, CustomGuardrail):
+    """Whether ``callback`` still inspects this request's input after Headroom. A re-drive round skips the input
+    checks the request already ran, so what Headroom sends in it would go unchecked."""
+    if callback is headroom:
         return False
+    if not isinstance(callback, CustomGuardrail):
+        return isinstance(callback, CustomLogger) and subclass_overrides_hook(type(callback), "async_moderation_hook")
     return callback.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
         request_data, GuardrailEventHooks.during_call
     ) or (
@@ -898,17 +901,12 @@ class HeadroomGuardrail(CustomGuardrail):
         configured_model: Final = self.headroom_model or request_data.get("model")
         model: Final = configured_model if isinstance(configured_model, str) else None
         affinity: Final = _session_affinity(request_data)
-        # The agentic loop re-drives chat and Anthropic Messages calls; a turn Headroom cannot reach again
-        # without a session pinned to its replica is not offered.
-        # A streamed Messages turn can only be re-driven while LiteLLM holds it back for `headroom_retrieve`,
-        # which Headroom adds only in 'ccr' mode.
-        can_redrive: Final = (
-            self.gateway_turn_redrive
-            and row_key == "messages"
-            and affinity is not None
-            and (not request_data.get("stream") or self.compression_mode == "ccr")
-            and not any(_inspects_input_after(callback, self, request_data) for callback in litellm.callbacks)
-        )
+        redrive_blocker: Final = self._redrive_blocker(request_data, row_key, affinity is not None)
+        can_redrive: Final = redrive_blocker is None
+        if self.compression_mode == "ccr" and redrive_blocker is not None:
+            verbose_proxy_logger.info(
+                "Headroom: compression_mode 'ccr' runs as 'lossless' for this request because %s", redrive_blocker
+            )
         mode: Final[HeadroomCompressionMode] = (
             "lossless" if self.compression_mode == "ccr" and not can_redrive else self.compression_mode
         )
@@ -967,14 +965,16 @@ class HeadroomGuardrail(CustomGuardrail):
                 return GenericGuardrailAPIInputs(structured_messages=inputs["structured_messages"])
             case Rewritten(body=body, anthropic_beta=anthropic_beta, stats=stats, redrive_turn_id=turn_id):
                 self._gateway_turn_retry_at = 0.0
-                rewrites, dropped = request_rewrites(payload, body)
+                rewrites, dropped = request_rewrites(
+                    payload, body, HEADROOM_RETRIEVE_TOOL_NAME if can_redrive else None
+                )
                 if can_redrive and turn_id is not None:
-                    turn = HeadroomGatewayTurn(
+                    turn: Final = HeadroomGatewayTurn(
                         turn_id,
                         tools=turn_tools(payload.get("tools"), rewrites.get("tools")),
                         guardrail_name=self.guardrail_name,
                     )
-                    context = HeadroomRequestContext(
+                    context: Final = HeadroomRequestContext(
                         frozenset(), affinity, time.monotonic() + _HASH_CACHE_TTL_SECONDS, turn
                     )
                     request_data[HEADROOM_REQUEST_CONTEXT_KEY] = context  # rebind-ok: the loop reads the turn here
@@ -984,6 +984,29 @@ class HeadroomGuardrail(CustomGuardrail):
                 request_data.update({**rewrites, **({"extra_headers": extra_headers} if extra_headers else {})})
                 self._record_outcome(request_data, "success", stats, start_time, end_time)
                 return GenericGuardrailAPIInputs(structured_messages=inputs["structured_messages"])
+
+    def _redrive_blocker(self, request_data: Mapping[str, object], row_key: str, has_session: bool) -> str | None:
+        """Why Headroom may not ask for another model call in this turn, or None when it may.
+
+        The agentic loop re-drives chat and Anthropic Messages calls, and Headroom reaches a turn again only
+        through a session pinned to its replica. A streamed Messages turn can only be re-driven while LiteLLM
+        holds it back for `headroom_retrieve`, which Headroom adds only in 'ccr' mode.
+        """
+        from litellm.proxy.utils import pipeline_managed_guardrail_names
+
+        if not self.gateway_turn_redrive:
+            return "gateway_turn_redrive is off"
+        if row_key != "messages":
+            return "only chat and Messages requests can be re-driven"
+        if not has_session:
+            return "the request carries no caller session id"
+        if request_data.get("stream") and self.compression_mode != "ccr":
+            return "a streamed request is re-driven only in 'ccr' mode"
+        if pipeline_managed_guardrail_names(request_data, "pre_call") - {self.guardrail_name}:
+            return "a policy pipeline runs other input guardrails"
+        if any(_inspects_input_after(callback, self, request_data) for callback in litellm.callbacks):
+            return "another input check runs after Headroom"
+        return None
 
     def _after_failed_gateway_turn(
         self,

@@ -10,6 +10,7 @@ from typing import Final, TypeAlias
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.prompt_templates.factory import has_tool_with_name
 from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
 from litellm.llms.anthropic.common_utils import merge_anthropic_beta_headers
 from litellm.proxy.guardrails.guardrail_hooks.content_text import (
@@ -209,6 +210,7 @@ class RedriveRequest:
 
 
 _ROWS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_MESSAGE_ROLES: Final = frozenset(("system", "developer", "user", "assistant", "tool", "function"))
 
 
 def _round(answer: Mapping[str, object]) -> int | None:
@@ -240,15 +242,32 @@ def redrive_request(answer: object, allowed_tools: Sequence[Mapping[str, object]
         return None
     if checked_tools is not None and any(tool not in allowed_tools for tool in checked_tools):
         return None
-    return RedriveRequest(messages, checked_tools, round_no) if messages else None
+    if not messages or any(message.get("role") not in _MESSAGE_ROLES for message in messages):
+        return None
+    return RedriveRequest(messages, checked_tools, round_no)
+
+
+def _only_tool_named(tools: object, name: str) -> bool:
+    listed: Final = as_object_list(tools)
+    return bool(listed) and all(has_tool_with_name([tool], name) for tool in listed or ())
 
 
 def request_rewrites(
-    payload: Mapping[str, object], body: Mapping[str, object]
+    payload: Mapping[str, object], body: Mapping[str, object], added_tool: str | None = None
 ) -> tuple[Mapping[str, object], tuple[str, ...]]:
-    """Headroom leaves out a tool_choice naming a tool it deferred. Any other key it leaves out stays as sent."""
+    """Headroom leaves out a tool_choice naming a tool it deferred. Any other key it leaves out stays as sent.
+
+    A request sent without tools takes Headroom's tools only when they are just ``added_tool``, the tool Headroom
+    offers the model to fetch content it cut.
+    """
     sent: Final = tuple(key for key in _REWRITABLE_KEYS if key in payload)
-    return {key: body[key] for key in sent if key in body}, tuple(
+    tools: Final = body.get("tools")
+    added: Final = (
+        {"tools": tools}
+        if added_tool is not None and "tools" not in payload and _only_tool_named(tools, added_tool)
+        else {}
+    )
+    return {**{key: body[key] for key in sent if key in body}, **added}, tuple(
         key for key in sent if key == "tool_choice" and key not in body
     )
 
