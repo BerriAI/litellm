@@ -12,7 +12,7 @@ use litellm_llms_types::formats::messages::EffortLevel;
 use litellm_llms_types::providers::bedrock::{
     bedrock_base_model, is_bedrock_region, strip_bedrock_routing_prefix,
 };
-use litellm_model_catalog::{Catalog, wire::Fields};
+use litellm_model_catalog::{Catalog, wire::Fields, with_row_configs};
 use litellm_python_compat::{json::from_json, truthy::truthy};
 use serde::Deserialize;
 use serde_json::Value;
@@ -27,8 +27,6 @@ const NATIVE_OUTPUT: &str = "supports_native_structured_output";
 const BEDROCK_NATIVE_OUTPUT: &str = "supports_bedrock_native_structured_output";
 const NATIVE_OUTPUT_BY_DEFAULT: &str = "supports_bedrock_native_structured_output_by_default";
 const NATIVE_OUTPUT_BY_DEFAULT_V2: &str = "bedrock_supports_native_structured_output_by_default_v2";
-const BEDROCK_PROVIDER_CONFIG: &str = "bedrock_provider_config";
-const CONFIG_NATIVE_OUTPUT_BY_DEFAULT: &str = "supports_native_structured_output_by_default";
 const OUTPUT_CONFIG: &str = "supports_output_config";
 const PER_TURN_CONTROL: &str = "supports_per_turn_control";
 const THINKING_TOKEN_COUNT: &str = "supports_thinking_token_count";
@@ -295,7 +293,7 @@ struct Probe<'a> {
     declared: &'a dyn Fn(&str) -> Option<bool>,
     fallbacks: Vec<String>,
     info: Option<Fields>,
-    bare: Option<&'a Fields>,
+    bare: Option<Fields>,
 }
 
 impl<'a> Probe<'a> {
@@ -316,7 +314,9 @@ impl<'a> Probe<'a> {
                     .map(String::as_str),
                 provider,
             ),
-            bare: catalog.lookup(name).map(|found| found.entry.fields()),
+            bare: catalog
+                .lookup(name)
+                .map(|found| with_row_configs(found.entry.fields(), Fields::new())),
         }
     }
 
@@ -341,7 +341,7 @@ impl<'a> Probe<'a> {
     }
 
     fn bare_supports(&self, capability: &str) -> bool {
-        self.info.is_some() && flag(self.bare, capability) == Some(true)
+        self.info.is_some() && flag(self.bare.as_ref(), capability) == Some(true)
     }
 }
 
@@ -356,13 +356,8 @@ fn model_info_flag(info: &Fields, capability: &str) -> Option<bool> {
 }
 
 fn native_output_by_default(info: &Fields) -> bool {
-    info.get(BEDROCK_PROVIDER_CONFIG)
-        .and_then(|config| config.get(CONFIG_NATIVE_OUTPUT_BY_DEFAULT))
+    info.get(NATIVE_OUTPUT_BY_DEFAULT)
         .filter(|value| value.is_boolean())
-        .or_else(|| {
-            info.get(NATIVE_OUTPUT_BY_DEFAULT)
-                .filter(|value| value.is_boolean())
-        })
         .or_else(|| {
             info.get(NATIVE_OUTPUT_BY_DEFAULT_V2)
                 .filter(|value| value.is_boolean())
