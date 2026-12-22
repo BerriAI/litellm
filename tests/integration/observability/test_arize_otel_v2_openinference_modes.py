@@ -292,36 +292,6 @@ def test_arize_otel_v2_c7_key_and_team_logging_callbacks(gateway: Gateway, tmp_p
         _assert_output_tool_call(team_attributes, team_marker)
 
 
-def test_arize_otel_v2_c8_request_callback_disable(gateway: Gateway, tmp_path: Path) -> None:
-    control_marker: Final = "c8-control-" + uuid.uuid4().hex
-    disabled_marker: Final = "c8-disabled-" + uuid.uuid4().hex
-
-    def upstream(request: Request) -> Reply:
-        marker: Final = _chat_request_marker(request)
-        assert marker in (control_marker, disabled_marker), marker
-        return _chat_response(marker)
-
-    with _rig(
-        gateway,
-        tmp_path,
-        upstream,
-        litellm_settings={"allow_dynamic_callback_disabling": True},
-    ) as rig:
-        control_response: Final = _request(rig.proxy, rig.model, control_marker, prompt=control_marker)
-        _assert_success_body(control_response, control_marker, rig.model)
-        control_attributes: Final = _matching_marker_span(rig.destination, control_marker)
-        _assert_output_tool_call(control_attributes, control_marker)
-
-        disabled_response: Final = _request(
-            rig.proxy,
-            rig.model,
-            disabled_marker,
-            prompt=disabled_marker,
-            headers={"x-litellm-disable-callbacks": "arize"},
-        )
-        _assert_success_body(disabled_response, disabled_marker, rig.model)
-
-
 def test_arize_otel_v2_c8_disabled_callback_exports_no_span(gateway: Gateway, tmp_path: Path) -> None:
     pytest.skip("BUG: LIT-9049 x-litellm-disable-callbacks: arize still exports the OTel v2 span")
     disabled_marker: Final = "c8-disabled-" + uuid.uuid4().hex

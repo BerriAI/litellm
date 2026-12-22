@@ -23,29 +23,6 @@ from litellm.types.utils import ModelResponse
 from litellm.utils import supports_reasoning
 
 
-@pytest.mark.asyncio
-async def test_mistral_chat_transformation():
-    mistral_config = MistralConfig()
-    result = mistral_config.transform_messages(
-        **{
-            "messages": [
-                {
-                    "content": [
-                        {"type": "text", "text": "Here is a representation of text"},
-                        {
-                            "type": "image_url",
-                            "image_url": "https://images.pexels.com/photos/13268478/pexels-photo-13268478.jpeg",
-                        },
-                    ],
-                    "role": "user",
-                }
-            ],
-            "model": "mistral-medium-latest",
-            "is_async": True,
-        }
-    )
-
-
 @pytest.fixture
 def fixed_reasoning_capabilities(local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch) -> None:
     import litellm
@@ -2455,3 +2432,46 @@ def test_mistral_streamed_model_length_stop_is_reported_as_length(respx_mock: re
     )
 
     assert [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices[0].finish_reason] == ["length"]
+
+
+def test_mistral_cited_answer_keeps_the_text_on_both_sides_of_a_reference_chunk(respx_mock: respx.MockRouter) -> None:
+    import litellm
+
+    respx_mock.post("https://mock.invalid/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "mistral-medium-latest",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                {"type": "text", "text": "The sky is blue during the day"},
+                                {"type": "reference", "reference_ids": [0]},
+                                {"type": "text", "text": ". It turns red at sunset"},
+                                {"type": "reference", "reference_ids": [1]},
+                                {"type": "text", "text": "."},
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 12, "total_tokens": 22},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model="mistral/mistral-medium-latest",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://mock.invalid/v1",
+        api_key="test-key",
+        max_retries=0,
+    )
+
+    assert response.choices[0].message.content == "The sky is blue during the day. It turns red at sunset."

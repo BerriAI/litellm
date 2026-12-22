@@ -21,7 +21,7 @@ from pydantic import BaseModel, JsonValue, PositiveFloat, TypeAdapter, Validatio
 from typing_extensions import TypeIs  # noqa: TID251  # narrows a message to its system member by the role literal
 
 from litellm._logging import verbose_logger
-from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX
+from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX, DEFAULT_MAX_RECURSE_DEPTH
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -208,15 +208,43 @@ def convert_tool_response_to_message(
 _convert_tool_response_to_message = convert_tool_response_to_message
 
 
+def _json_types(value: object) -> frozenset[str]:
+    match value:
+        case bool():
+            return frozenset({"boolean"})
+        case int():
+            return frozenset({"integer", "number"})
+        case float():
+            return frozenset({"integer", "number"}) if value.is_integer() else frozenset({"number"})
+        case str():
+            return frozenset({"string"})
+        case None:
+            return frozenset({"null"})
+        case list():
+            return frozenset({"array"})
+        case _:
+            return frozenset({"object"})
+
+
 @dataclass(frozen=True, slots=True)
 class ResponseFormatSchema:
     declared_names: frozenset[str]
+    document: Mapping[str, JsonValue]
     required_names: frozenset[str] = frozenset()
     allows_undeclared_keys: bool = False
 
     @property
     def accepts_a_lone_undeclared_key(self) -> bool:
         return self.allows_undeclared_keys and not self.required_names
+
+    def fits_as_the_whole_answer(self, value: Mapping[str, JsonValue]) -> bool:
+        return _fits_schema(self.document, self.document, value, _OWN_KEYS_AND_THEIR_VALUE_TYPES, itertools.count())
+
+    def properties_field_holds(self, value: Mapping[str, JsonValue]) -> bool:
+        properties: Final = _schema_object(self.document.get("properties")) or {}
+        return _fits_schema(
+            self.document, properties.get("properties"), value, _PROPERTIES_FIELD_LEVELS, itertools.count()
+        )
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -313,6 +341,110 @@ def response_format_schema(value: object) -> ResponseFormatSchema | None:
         declared_names=frozenset(properties) | required_names,
         required_names=required_names,
         allows_undeclared_keys=_allows_undeclared_keys(document),
+        document=document,
+    )
+
+
+def _schema_object(value: JsonValue) -> Mapping[str, JsonValue] | None:
+    return value if isinstance(value, Mapping) else None
+
+
+def _local_definition(document: Mapping[str, JsonValue], reference: str) -> Mapping[str, JsonValue] | None:
+    section, _, name = reference.removeprefix("#/").partition("/")
+    definitions: Final = _schema_object(document.get(section)) if section in {"$defs", "definitions"} else None
+    return None if definitions is None else _schema_object(definitions.get(name))
+
+
+def _schema_types(schema: Mapping[str, JsonValue]) -> frozenset[str]:
+    schema_type: Final = schema.get("type")
+    return _names([schema_type] if isinstance(schema_type, str) else schema_type)
+
+
+_OWN_KEYS_AND_THEIR_VALUE_TYPES: Final = 2
+_PROPERTIES_FIELD_LEVELS: Final = 32
+_SCHEMA_CHECK_STEPS: Final = 10_000
+_ANY_SCHEMA: Final[Mapping[str, JsonValue]] = MappingProxyType({})
+
+
+def _alternatives(schema: Mapping[str, JsonValue]) -> tuple[JsonValue, ...]:
+    alternatives: Final = schema.get("anyOf", schema.get("oneOf"))
+    return tuple(alternatives) if isinstance(alternatives, list) else ()
+
+
+def _undeclared_entry_schema(
+    schema: Mapping[str, JsonValue], declared: Mapping[str, JsonValue]
+) -> Mapping[str, JsonValue] | None:
+    additional_properties: Final = schema.get("additionalProperties")
+    open_by_default: Final = additional_properties is None and not declared
+    if additional_properties is True or open_by_default or _schema_object(schema.get("patternProperties")):
+        return _ANY_SCHEMA
+    return _schema_object(additional_properties)
+
+
+def _entry_fits(
+    document: Mapping[str, JsonValue],
+    declared: Mapping[str, JsonValue],
+    undeclared: Mapping[str, JsonValue] | None,
+    entry: tuple[str, JsonValue],
+    levels: int,
+    steps: Iterator[int],
+    depth: int,
+) -> bool:
+    key, value = entry
+    if key in declared:
+        return _fits_schema(document, declared[key], value, levels, steps, depth)
+    return undeclared is not None and _fits_schema(document, undeclared, value, levels, steps, depth)
+
+
+def _object_fits(
+    document: Mapping[str, JsonValue],
+    schema: Mapping[str, JsonValue],
+    value: Mapping[str, JsonValue],
+    levels: int,
+    steps: Iterator[int],
+    depth: int,
+) -> bool:
+    declared: Final = _schema_object(schema.get("properties")) or {}
+    undeclared: Final = _undeclared_entry_schema(schema, declared)
+    return _names(schema.get("required", ())).issubset(value) and all(
+        _entry_fits(document, declared, undeclared, entry, levels, steps, depth) for entry in value.items()
+    )
+
+
+def _fits_schema(
+    document: Mapping[str, JsonValue],
+    schema: JsonValue | Mapping[str, JsonValue],
+    value: JsonValue | Mapping[str, JsonValue],
+    levels: int,
+    steps: Iterator[int],
+    depth: int = 0,
+    seen_references: frozenset[str] = frozenset(),
+) -> bool:
+    if not isinstance(schema, Mapping) or depth >= DEFAULT_MAX_RECURSE_DEPTH or next(steps) >= _SCHEMA_CHECK_STEPS:
+        return True
+    reference: Final = schema.get("$ref")
+    if isinstance(reference, str):
+        return reference in seen_references or _fits_schema(
+            document,
+            _local_definition(document, reference),
+            value,
+            levels,
+            steps,
+            depth + 1,
+            seen_references | {reference},
+        )
+    alternatives: Final = _alternatives(schema)
+    if alternatives:
+        return any(
+            _fits_schema(document, branch, value, levels, steps, depth + 1, seen_references) for branch in alternatives
+        )
+    types: Final = _schema_types(schema)
+    if types and types.isdisjoint(_json_types(value)):
+        return False
+    return (
+        levels <= 1
+        or not isinstance(value, Mapping)
+        or _object_fits(document, schema, value, levels - 1, steps, depth + 1)
     )
 
 
@@ -325,7 +457,7 @@ class _EnvelopeLayer:
     names_the_tool: bool
 
 
-def _answer_object_or_encoded_object(value: AnswerValue) -> Mapping[str, AnswerValue] | None:
+def answer_object_or_encoded_object(value: AnswerValue) -> Mapping[str, AnswerValue] | None:
     return decoded_answer_object(value) if isinstance(value, str) else as_answer_object(value)
 
 
@@ -348,7 +480,7 @@ def _envelope_layer(
     if len(wrapper_keys) != 1 or wrapper_keys[0] in schema.declared_names:
         return None
     wrapped: Final = payload_object[wrapper_keys[0]]
-    inner: Final = _answer_object_or_encoded_object(wrapped) if name_keys else as_answer_object(wrapped)
+    inner: Final = answer_object_or_encoded_object(wrapped) if name_keys else as_answer_object(wrapped)
     return None if inner is None else _EnvelopeLayer(inner=inner, names_the_tool=bool(name_keys))
 
 

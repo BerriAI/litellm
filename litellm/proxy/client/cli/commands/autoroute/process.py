@@ -8,12 +8,15 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 import click
 import requests
+from dotenv.main import DotEnv
 from pydantic import TypeAdapter, ValidationError
 
 from ..up import UpError, secure_create
@@ -66,8 +69,184 @@ def is_port_available(port: int) -> bool:
         return True
 
 
+_PATH_SETTINGS: Final = frozenset(
+    (
+        "SSL_CERT_FILE",
+        "SSL_CERTIFICATE",
+        "SSL_CERTFILE_PATH",
+        "SSL_KEYFILE_PATH",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "AWS_CA_BUNDLE",
+        "REDIS_SSL_CA_CERTS",
+        "REDIS_SSL_CERTFILE",
+        "REDIS_SSL_KEYFILE",
+        "REDIS_GCP_SSL_CA_CERTS",
+        "DATABASE_SSLROOTCERT",
+        "OTEL_EXPORTER_OTLP_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_CLIENT_KEY",
+        "OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY",
+        "OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY",
+        "OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_API_CERTIFICATE_CONFIG",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CONFIG_FILE",
+        "AZURE_CERTIFICATE_PATH",
+        "AZURE_FEDERATED_TOKEN_FILE",
+        "AZURE_CLIENT_CERTIFICATE_PATH",
+        "CLOUDSDK_CONFIG",
+        "CLOUDSDK_CONTEXT_AWARE_CERTIFICATE_CONFIG_FILE_PATH",
+        "OCI_KEY_FILE",
+        "AICORE_CONFIG",
+        "AICORE_HOME",
+        "AICORE_CERT_FILE_PATH",
+        "AICORE_KEY_FILE_PATH",
+        "HCP_VAULT_CLIENT_CERT",
+        "HCP_VAULT_CLIENT_KEY",
+        "CYBERARK_CLIENT_CERT",
+        "CYBERARK_CLIENT_KEY",
+        "CHATGPT_TOKEN_DIR",
+        "GITHUB_COPILOT_TOKEN_DIR",
+        "XAI_OAUTH_TOKEN_DIR",
+        "CONFIG_FILE_PATH",
+        "LITELLM_UI_PATH",
+        "LITELLM_ASSETS_PATH",
+        "LITELLM_MIGRATION_DIR",
+        "PRISMA_CLI_PATH",
+        "PRISMA_SCHEMA_PATH",
+        "PROMETHEUS_MULTIPROC_DIR",
+        "CUSTOM_TIKTOKEN_CACHE_DIR",
+        "MCP_NPM_CACHE_DIR",
+        "NPM_CONFIG_CACHE",
+        "NETRC",
+        "SSLKEYLOGFILE",
+        "HF_HOME",
+    )
+)
+_PATH_LIST_SETTINGS: Final = frozenset(("SSL_CERT_DIR", "AWS_DATA_PATH"))
+_PATH_OR_VALUE_SETTINGS: Final = frozenset(
+    (
+        "SSL_VERIFY",
+        "VERTEX_CREDENTIALS",
+        "VERTEXAI_CREDENTIALS",
+        "DEFAULT_GOOGLE_APPLICATION_CREDENTIALS",
+        "GCS_PATH_SERVICE_ACCOUNT",
+        "FOCUS_GCS_PATH_SERVICE_ACCOUNT",
+        "UI_LOGO_PATH",
+        "UI_LOGO_PATH_DARK",
+    )
+)
+
+
+def _anchor(start_folder: Path, value: str) -> str:
+    return value if not value or value.startswith(("~", "$", "%")) else str(start_folder / value)
+
+
+def _anchor_relative_path(start_folder: Path, name: str, value: str) -> str:
+    if name in _PATH_LIST_SETTINGS:
+        return os.pathsep.join(_anchor(start_folder, entry) for entry in value.split(os.pathsep))
+    if name in _PATH_SETTINGS or (name in _PATH_OR_VALUE_SETTINGS and os.path.exists(_anchor(start_folder, value))):
+        return _anchor(start_folder, value)
+    return value
+
+
+def _start_folder() -> Path | None:
+    try:
+        return Path.cwd()
+    except FileNotFoundError:
+        return None
+
+
+def _holds_dotenv(folder: Path) -> bool:
+    dotenv_path: Final = folder / ".env"
+    return dotenv_path.is_file() or dotenv_path.is_fifo()
+
+
+def _search_reaches_home_dotenv(start_folder: Path) -> bool:
+    nearest: Final = next(
+        (folder / ".env" for folder in (start_folder, *start_folder.parents) if _holds_dotenv(folder)), None
+    )
+    return nearest is not None and nearest.resolve() == (Path.home() / ".env").resolve()
+
+
+_DOTENV_DISABLED_VALUES: Final = frozenset(("1", "true", "t", "yes", "y"))
+_PROCESS_START_PREFIXES: Final = ("PYTHON", "LC_", "LD_", "DYLD_", "MALLOC_")
+_PROCESS_START_SETTINGS: Final = frozenset(("LANG", "LANGUAGE", "GLIBC_TUNABLES"))
+_READ_AFTER_START_SETTINGS: Final = frozenset(("PYTHON_GC_THRESHOLD", "PYTHONASYNCIODEBUG", "PYTHONBREAKPOINT"))
+_SLOW_DOTENV_NOTICE_SECONDS: Final = 3.0
+
+
+def _read_home_dotenv() -> Mapping[str, str | None]:
+    home_dotenv: Final = Path.home() / ".env"
+    notice: Final = threading.Timer(
+        _SLOW_DOTENV_NOTICE_SECONDS,
+        click.echo,
+        args=(
+            f"Still reading {home_dotenv}. If it is a named pipe, start whatever serves it, or press Ctrl-C to stop.",
+        ),
+        kwargs={"err": True},
+    )
+    notice.start()
+    try:
+        return DotEnv(home_dotenv, override=False, encoding="utf-8").dict()
+    except (OSError, UnicodeDecodeError) as error:
+        raise click.ClickException(f"Could not read {home_dotenv}: {error}") from error
+    finally:
+        notice.cancel()
+
+
+def _shapes_process_start(name: str) -> bool:
+    return name not in _READ_AFTER_START_SETTINGS and (
+        name in _PROCESS_START_SETTINGS or name.startswith(_PROCESS_START_PREFIXES)
+    )
+
+
+def _home_dotenv_settings(start_folder: Path) -> Mapping[str, str]:
+    """The ``~/.env`` settings the proxy would have loaded from the caller's folder, minus the Python, locale, loader
+    and allocator ones, which it loaded only after it had started and so never changed how it started."""
+    if (
+        os.getenv("LITELLM_MODE", "DEV") != "DEV"
+        or os.getenv("PYTHON_DOTENV_DISABLED", "").casefold() in _DOTENV_DISABLED_VALUES
+        or not _search_reaches_home_dotenv(start_folder)
+    ):
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            name: value
+            for name, value in _read_home_dotenv().items()
+            if value is not None and not _shapes_process_start(name)
+        }
+    )
+
+
+def _proxy_environment(start_folder: Path | None) -> Mapping[str, str] | None:
+    if start_folder is None:
+        return None
+    settings: Final = {**_home_dotenv_settings(start_folder), **os.environ}
+    return MappingProxyType(
+        {name: _anchor_relative_path(start_folder, name, value) for name, value in settings.items()}
+    )
+
+
 def launch_proxy(config_path: Path, port: int, log_path: Path) -> "subprocess.Popen[bytes]":
-    log_path.parent.mkdir(parents=True, exist_ok=True)
+    """Starts the proxy in a folder lite owns, never the caller's, since ``python -m`` puts the working folder first on
+    ``sys.path`` and the proxy also puts the folder two levels above it there, so both stay inside the log's folder.
+    An empty ``.env`` there ends the proxy's upward ``.env`` search. When the search from the caller's folder would
+    have reached ``~/.env``, lite hands its settings to the proxy without applying them to itself, and relative paths
+    in the caller's settings still point into the caller's folder."""
+    working_dir: Final = log_path.parent / "proxy" / "workdir"
+    working_dir.mkdir(parents=True, exist_ok=True)
+    (working_dir / ".env").write_text("")
+    environment: Final = _proxy_environment(_start_folder())
     with open(log_path, "w") as log_file:
         return subprocess.Popen(
             [
@@ -81,6 +260,8 @@ def launch_proxy(config_path: Path, port: int, log_path: Path) -> "subprocess.Po
                 "--host",
                 "127.0.0.1",
             ],
+            cwd=working_dir,
+            env=environment,
             stdout=log_file,
             stderr=subprocess.STDOUT,
             start_new_session=os.name != "nt",

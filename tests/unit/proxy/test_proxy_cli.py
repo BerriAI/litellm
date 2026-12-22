@@ -3559,6 +3559,10 @@ def _failing_hook():
     raise RuntimeError("Hook failed on purpose")
 
 
+def _exiting_hook():
+    sys.exit(3)
+
+
 class TestWorkerStartupHooks:
     """Tests for the LITELLM_WORKER_STARTUP_HOOKS mechanism in proxy_startup_event."""
 
@@ -3610,6 +3614,26 @@ class TestWorkerStartupHooks:
         assert _dummy_async_hook_called is True, "Async startup hook was not called"
 
     @pytest.mark.asyncio
+    async def test_a_hook_that_calls_sys_exit_stops_granian_replacing_workers(self):
+        from litellm.proxy.granian_respawn import report_worker_started, respawn_after_startup
+        from litellm.proxy.proxy_server import proxy_startup_event
+
+        on, off = threading.Event(), threading.Event()
+        clean_env: Final = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL")}
+        hook_env: Final = {"LITELLM_WORKER_STARTUP_HOOKS": "tests.unit.proxy.test_proxy_cli:_exiting_hook"}
+
+        with (
+            patch.dict(os.environ, {**clean_env, **hook_env}, clear=True),
+            respawn_after_startup(lambda enabled: (on if enabled else off).set(), lambda: False, lambda: False),
+        ):
+            report_worker_started()
+            assert on.wait(timeout=10)
+            with pytest.raises(SystemExit):
+                async with proxy_startup_event(app=None) as _:
+                    pass
+            assert off.wait(timeout=10)
+
+    @pytest.mark.asyncio
     async def test_should_raise_on_failing_worker_startup_hook(self):
         """A failing worker startup hook propagates the error."""
         from litellm.proxy.proxy_server import proxy_startup_event
@@ -3624,18 +3648,6 @@ class TestWorkerStartupHooks:
             with pytest.raises(RuntimeError, match="Hook failed on purpose"):
                 async with proxy_startup_event(app=None) as _:
                     pass
-
-    def test_should_skip_when_no_hooks_set(self):
-        """When LITELLM_WORKER_STARTUP_HOOKS is not set, no hooks are executed."""
-        global _dummy_hook_called
-        _dummy_hook_called = False
-
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("LITELLM_WORKER_STARTUP_HOOKS", None)
-            # The hook block should be skipped entirely when env var is absent
-            assert "LITELLM_WORKER_STARTUP_HOOKS" not in os.environ
-            # Verify that an empty env var value also results in no hook execution
-            assert os.environ.get("LITELLM_WORKER_STARTUP_HOOKS", "") == ""
 
     @pytest.mark.asyncio
     async def test_should_run_multiple_hooks(self):
