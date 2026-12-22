@@ -1699,7 +1699,7 @@ async def get_global_spend_report(
                 start_date_obj, end_date_obj, team_id, customer_id, prisma_client
             )
         if group_by == "team":
-            return await get_spend_by_team(start_date_obj, end_date_obj, team_id, prisma_client)
+            return await get_spend_by_team(start_date_obj, end_date_obj, team_id, prisma_client, customer_id)
 
         elif group_by == "customer":
             sql_query = """
@@ -1717,6 +1717,8 @@ async def get_global_spend_report(
                 WHERE
                     sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
                     AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
+                    AND ($3::text IS NULL OR sl.team_id = $3)
+                    AND ($4::text IS NULL OR sl.end_user = $4)
                 GROUP BY
                     date_trunc('day', sl."startTime"),
                     customer,
@@ -1754,7 +1756,9 @@ async def get_global_spend_report(
                 group_by_day;
                 """
 
-            db_response = await _query_spend_logs(prisma_client, sql_query, start_date_obj, end_date_obj)
+            db_response = await _query_spend_logs(
+                prisma_client, sql_query, start_date_obj, end_date_obj, team_id, customer_id
+            )
             return db_response
         elif group_by == "api_key":
             sql_query = """
@@ -1770,6 +1774,8 @@ async def get_global_spend_report(
                     WHERE
                         sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
                         AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
+                        AND ($3::text IS NULL OR sl.team_id = $3)
+                        AND ($4::text IS NULL OR sl.end_user = $4)
                     GROUP BY
                         sl.api_key,
                         sl.model
@@ -1792,7 +1798,9 @@ async def get_global_spend_report(
                 ORDER BY
                     total_cost DESC;
             """
-            db_response = await _query_spend_logs(prisma_client, sql_query, start_date_obj, end_date_obj)
+            db_response = await _query_spend_logs(
+                prisma_client, sql_query, start_date_obj, end_date_obj, team_id, customer_id
+            )
             return db_response
 
     except HTTPException:

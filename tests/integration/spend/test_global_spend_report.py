@@ -1,11 +1,17 @@
+import json
 import uuid
+from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from typing import Final
 
 import pytest
 from integration._support.client import Gateway, eventually, object_value, string_value
-from integration._support.database import read_rows
+from integration._support.database import read_rows, write_rows
+from integration._support.prisma_clients import connected_proxy_prisma
 from pydantic import JsonValue
+
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_spend_by_team
 
 COST_PER_REQUEST: Final = 20 * 0.001 + 20 * 0.002
 
@@ -71,3 +77,44 @@ def test_default_report_groups_each_days_spend_by_team_with_per_key_breakdown(ga
         assert filtered.status_code == 200, filtered.text
         only: Final = filtered.json()
         assert len(only) == 1 and [object_value(team)["team_name"] for team in only[0]["teams"]] == [quiet_alias], only
+
+
+@pytest.fixture
+def unnamed_teams(gateway: Gateway) -> Iterator[tuple[str, datetime]]:
+    """Two teams without an alias, one serving customer ``-acme`` for 1 and the other ``-globex`` for 40, on one day."""
+    prefix: Final = f"report-{uuid.uuid4().hex}"
+    day: Final = datetime(1900, 1, 1, tzinfo=timezone.utc) + timedelta(days=int(prefix[7:19], 16) % 200000)
+    rows: Final = [
+        {"team": f"{prefix}-a", "customer": f"{prefix}-acme", "spend": 1},
+        {"team": f"{prefix}-b", "customer": f"{prefix}-globex", "spend": 40},
+    ]
+    write_rows(
+        'INSERT INTO "LiteLLM_TeamTable" (team_id) SELECT team FROM jsonb_to_recordset(%s::jsonb) AS seeded(team text)',
+        (json.dumps(rows),),
+    )
+    write_rows(
+        'INSERT INTO "LiteLLM_SpendLogs" (request_id, call_type, api_key, spend, "startTime", "endTime", team_id, '
+        "end_user, model) SELECT team, 'acompletion', 'k', spend, %s::timestamp, %s::timestamp, team, customer, 'm' "
+        "FROM jsonb_to_recordset(%s::jsonb) AS seeded(team text, customer text, spend double precision)",
+        (f"{day:%Y-%m-%d} 10:00:00", f"{day:%Y-%m-%d} 10:00:00", json.dumps(rows)),
+    )
+    try:
+        yield prefix, day
+    finally:
+        write_rows('DELETE FROM "LiteLLM_SpendLogs" WHERE request_id LIKE %s', (f"{prefix}%",))
+        write_rows('DELETE FROM "LiteLLM_TeamTable" WHERE team_id LIKE %s', (f"{prefix}%",))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("customer,expected", [(None, {"-a": 1, "-b": 40}), ("-acme", {"-a": 1}), ("-other", {})])
+async def test_team_report_keeps_unnamed_teams_apart_and_filters_by_customer(
+    unnamed_teams: tuple[str, datetime], customer: str | None, expected: dict[str, float]
+) -> None:
+    prefix, day = unnamed_teams
+    async with connected_proxy_prisma() as database:
+        report: Final = await get_spend_by_team(
+            day, day, None, database, customer_id=None if customer is None else prefix + customer
+        )
+    teams: Final = [object_value(team) for row in report for team in row["teams"]]
+    assert {string_value(team["team_id"]).removeprefix(prefix): team["total_spend"] for team in teams} == expected
+    assert {team["team_name"] for team in teams} <= {"Unassigned Team"}

@@ -512,6 +512,35 @@ async def test_global_spend_report_team_group_forwards_team_id(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("group_by", ["team", "customer", "api_key"])
+@pytest.mark.parametrize("team_id,customer_id", [("team_x", None), (None, "customer_x"), (None, None)])
+async def test_global_spend_report_applies_team_and_customer_filters_to_every_grouping(
+    monkeypatch, group_by, team_id, customer_id
+):
+    from litellm.proxy.spend_tracking.spend_management_endpoints import get_global_spend_report
+
+    mock_prisma = MagicMock()
+    statement_timeout_reads(mock_prisma, AsyncMock(return_value=[]))
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+
+    await get_global_spend_report(
+        start_date="2026-07-01",
+        end_date="2026-07-03",
+        group_by=group_by,
+        api_key=None,
+        internal_user_id=None,
+        team_id=team_id,
+        customer_id=customer_id,
+    )
+
+    sql, _, _, *filters = _spend_log_reads(mock_prisma).call_args[0]
+    assert filters == [team_id, customer_id]
+    assert "($3::text IS NULL OR sl.team_id = $3)" in sql
+    assert "($4::text IS NULL OR sl.end_user = $4)" in sql
+
+
+@pytest.mark.asyncio
 async def test_spend_logs_ui_group_by_session_paginates_sessions(monkeypatch):
     """With group_by_session=true, /spend/logs/ui pages and counts sessions, not calls, one representative row per
     session, so the footer's total matches the rows shown (issue #38060)."""

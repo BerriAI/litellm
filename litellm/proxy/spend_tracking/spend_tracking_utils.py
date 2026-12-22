@@ -792,11 +792,13 @@ async def get_spend_by_team(
     end_date: dt,
     team_id: str | None,
     prisma_client: PrismaClient,
+    customer_id: str | None = None,
 ) -> Sequence[Mapping[str, object]]:
     sql_query: Final = """
     WITH SpendByModelApiKey AS (
         SELECT
             date_trunc('day', sl."startTime") AS group_by_day,
+            NULLIF(sl.team_id, '') AS team_id,
             COALESCE(tt.team_alias, 'Unassigned Team') AS team_name,
             sl.model,
             sl.api_key,
@@ -812,8 +814,10 @@ async def get_spend_by_team(
             sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
             AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
             AND ($3::text IS NULL OR sl.team_id = $3)
+            AND ($4::text IS NULL OR sl.end_user = $4)
         GROUP BY
             date_trunc('day', sl."startTime"),
+            NULLIF(sl.team_id, ''),
             tt.team_alias,
             sl.model,
             sl.api_key
@@ -821,6 +825,7 @@ async def get_spend_by_team(
         SELECT
             group_by_day,
             jsonb_agg(jsonb_build_object(
+                'team_id', team_id,
                 'team_name', team_name,
                 'total_spend', total_spend,
                 'metadata', metadata
@@ -828,6 +833,7 @@ async def get_spend_by_team(
         FROM (
             SELECT
                 group_by_day,
+                team_id,
                 team_name,
                 SUM(model_api_spend) AS total_spend,
                 jsonb_agg(jsonb_build_object(
@@ -840,6 +846,7 @@ async def get_spend_by_team(
                 SpendByModelApiKey
             GROUP BY
                 group_by_day,
+                team_id,
                 team_name
         ) AS aggregated
         GROUP BY
@@ -848,7 +855,7 @@ async def get_spend_by_team(
             group_by_day;
     """
 
-    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, team_id)
+    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, team_id, customer_id)
     if db_response is None:
         return []
 
