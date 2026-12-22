@@ -39,6 +39,7 @@ from typing_extensions import (
 
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_STAGGER_WINDOW_SECONDS, KEY_EXPIRY_ALERT_MAX_DAYS, MCP_STDIO_ALLOWED_COMMANDS
+from litellm.exceptions import CONTEXT_LENGTH_EXCEEDED_CODE
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     OTEL_DESTINATION_VALIDATORS,
     validate_arize_otlp_protocol_value,
@@ -64,7 +65,8 @@ from litellm.types.integrations.compression_interception import (
 from litellm.types.integrations.otel_span_attributes import (
     SpanAttributes as SpanAttributes,  # noqa: PLC0414  # public re-export
 )
-from litellm.types.integrations.slack_alerting import AlertType
+from litellm.types.integrations.slack_alerting import AlertType as AlertType  # noqa: PLC0414  # re-exported
+from litellm.types.integrations.slack_alerting import ConfigurableAlertType
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -231,6 +233,8 @@ class LitellmTableNames(str, enum.Enum):
     UI_SETTINGS_TABLE_NAME = "LiteLLM_UISettings"
     AGENT_TABLE_NAME = "LiteLLM_AgentsTable"
     GUARDRAILS_TABLE_NAME = "LiteLLM_GuardrailsTable"
+    MCP_SERVER_TABLE_NAME = "LiteLLM_MCPServerTable"
+    MCP_TOOLSET_TABLE_NAME = "LiteLLM_MCPToolsetTable"
 
 
 from litellm.types.integrations.slack_alerting import (
@@ -637,6 +641,7 @@ class LiteLLMRoutes(enum.Enum):
         "/user/info",
         "/v2/user/info",
         "/management/v1/users/me",
+        "/management/v1/users/me/permissions",
         "/model/info",
         "/v1/model/info",
         "/v2/model/info",
@@ -3049,7 +3054,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         None,
         description="List of alerting integrations - e.g. `alerting: ['slack', 'webhook', 'email']`. 'slack' posts Slack-format messages to any Slack-compatible webhook (Slack, Rocket.Chat, Mattermost); 'webhook' posts structured JSON budget alerts to WEBHOOK_URL",
     )
-    alert_types: list[AlertType] | None = Field(
+    alert_types: list[ConfigurableAlertType] | None = Field(
         None,
         description="List of alerting types. By default it is all alerts",
     )
@@ -3357,6 +3362,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     mcp_require_explicit_server_scope: bool = Field(
         default=False,
         description="Require aggregate MCP requests to include x-mcp-servers unless a toolset or gateway OAuth session already scopes the server. Off by default.",
+    )
+    mcp_remove_single_server_prefix: bool = Field(
+        default=False,
+        description="When true, single-server MCP gateway endpoints (/mcp/{server} and /{server}/mcp) omit the LiteLLM server prefix from listed tool, prompt, resource, and resource-template names. Aggregate /mcp, x-mcp-servers header-scoped requests, multi-server selections, access-group endpoints, and /mcp/proxy keep prefixes. Off by default.",
     )
     require_key_mcp_access_defined: bool | None = Field(
         None,
@@ -3934,6 +3943,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     response_format: JsonValue = None
     web_search_options: JsonValue = None
     instructions: JsonValue = None
+    extra_body: JsonValue = None
     system_instruction: JsonValue = Field(
         default=None,
         validation_alias=AliasChoices("systemInstruction", "system_instruction"),
@@ -4330,6 +4340,10 @@ def proxy_exception_status_code(message: str, code: str) -> str:
     return code
 
 
+def openai_error_body_code(carried_code: object, status_code: str) -> str:
+    return CONTEXT_LENGTH_EXCEEDED_CODE if carried_code == CONTEXT_LENGTH_EXCEEDED_CODE else status_code
+
+
 class ProxyException(Exception):
     # NOTE: DO NOT MODIFY THIS
     # This is used to map exactly to OPENAI Exceptions
@@ -4367,7 +4381,7 @@ class ProxyException(Exception):
             "message": self.message,
             "type": self.type,
             "param": self.param,
-            "code": self.code,
+            "code": openai_error_body_code(self.openai_code, self.code),
         }
         if self.provider_specific_fields:
             error_dict["provider_specific_fields"] = self.provider_specific_fields
@@ -5763,6 +5777,12 @@ class DefaultInternalUserParams(LiteLLMPydanticObjectBase):
     max_parallel_requests: int | None = Field(
         default=None, ge=0, le=2_147_483_647, description="Default maximum parallel requests for new users"
     )
+    tpm_limit: int | None = Field(
+        default=None, ge=0, le=2**53 - 1, description="Default tokens per minute limit for new users"
+    )
+    rpm_limit: int | None = Field(
+        default=None, ge=0, le=2**53 - 1, description="Default requests per minute limit for new users"
+    )
     models: list[str] | None = Field(default=None, description="Default list of models that new users can access")
 
     teams: list[str] | list[NewUserRequestTeam] | None = Field(
@@ -5775,7 +5795,7 @@ class StoredDefaultInternalUserParams(DefaultInternalUserParams):
     __doc__ = DefaultInternalUserParams.__doc__
     model_config = ConfigDict(frozen=True)
 
-    _read_parallel_limit = field_validator("max_parallel_requests", mode="wrap")(_none_when_invalid)
+    _read_limits = field_validator("max_parallel_requests", "tpm_limit", "rpm_limit", mode="wrap")(_none_when_invalid)
 
 
 class BaseDailySpendTransaction(TypedDict):

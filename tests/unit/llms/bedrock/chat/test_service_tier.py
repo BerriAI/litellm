@@ -14,18 +14,6 @@ from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.types.llms.bedrock import ServiceTierBlock
 
 
-def test_service_tier_block_type():
-    """Test that ServiceTierBlock is properly defined."""
-    # Test valid service tier values
-    priority_tier: ServiceTierBlock = {"type": "priority"}
-    default_tier: ServiceTierBlock = {"type": "default"}
-    flex_tier: ServiceTierBlock = {"type": "flex"}
-
-    assert priority_tier["type"] == "priority"
-    assert default_tier["type"] == "default"
-    assert flex_tier["type"] == "flex"
-
-
 def test_service_tier_in_config_blocks():
     """Test that serviceTier is included in get_config_blocks()."""
     config_blocks = AmazonConverseConfig.get_config_blocks()

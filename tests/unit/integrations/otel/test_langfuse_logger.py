@@ -29,6 +29,7 @@ from litellm.integrations.otel.model.config import (  # noqa: E402
     is_otel_v2_enabled,
 )
 from litellm.integrations.otel.model.destination import OtelDestination  # noqa: E402
+from litellm.integrations.otel.model.request_io import request_input  # noqa: E402
 from litellm.integrations.otel.model.spans import LITELLM_PROXY_REQUEST_SPAN_NAME, SpanRole  # noqa: E402
 from litellm.integrations.otel.plumbing import context as otel_context  # noqa: E402
 from litellm.integrations.otel.plumbing import providers  # noqa: E402
@@ -984,3 +985,18 @@ def test_release_and_version_never_push_an_attribute_off_a_root_span_at_its_limi
     stamped: Final = dict(exporter.get_finished_spans()[0].attributes or {})
     assert stamped.items() >= {**server, TRACE_NAME_ATTR: "checkout"}.items()
     assert ("langfuse.release" in stamped, "langfuse.version" in stamped) == (room == 2, room == 2)
+
+
+@pytest.mark.parametrize(("strip", "expected_types"), [(True, ["text"]), (False, ["text", "image_url"])])
+def test_rendered_input_drops_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, expected_types: list[str]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+    messages: Final = [{"role": "user", "content": [{"type": "text", "text": "describe"}, image]}]
+
+    rendered: Final = request_input({"messages": messages})
+
+    assert rendered is not None
+    assert [part["type"] for part in json.loads(rendered)[0]["content"]] == expected_types
+    assert messages[0]["content"][1] is image

@@ -214,6 +214,7 @@ if MCP_AVAILABLE:
     from litellm.proxy.management_helpers.access_group_model_sync import RawExecutor
     from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
+    from litellm.proxy.mcp_server.audit import audit_mcp_server, audit_mcp_toolset_change
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
@@ -1675,6 +1676,7 @@ if MCP_AVAILABLE:
                 prisma_client,
                 payload,
                 touched_by=user_api_key_dict.user_id or user_api_key_dict.team_id,
+                audit=audit_mcp_server("created", user_api_key_dict),
             )
         except Exception as e:
             verbose_proxy_logger.exception("Error registering mcp server: %s", e)
@@ -1851,6 +1853,7 @@ if MCP_AVAILABLE:
             server_id,
             pinned_tools,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+            audit=audit_mcp_server("updated", user_api_key_dict),
         )
         if record is None:
             raise HTTPException(
@@ -1898,6 +1901,7 @@ if MCP_AVAILABLE:
             prisma_client,
             server_id,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+            audit=audit_mcp_server("updated", user_api_key_dict),
         )
         await global_mcp_server_manager.invalidate_byom_submitted_servers_cache(approved.submitted_by)
         await global_mcp_server_manager.reload_servers_from_database()
@@ -1945,6 +1949,7 @@ if MCP_AVAILABLE:
             server_id,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             review_notes=payload.review_notes,
+            audit=audit_mcp_server("updated", user_api_key_dict),
         )
         # Only evict from the runtime registry if the server was previously active
         if was_active:
@@ -2097,8 +2102,6 @@ if MCP_AVAILABLE:
                     detail={"error": f"MCP Server with id {payload.server_id} already exists. Cannot create another."},
                 )
 
-        # TODO: audit log for create
-
         # Admin-created servers are always active — clear any submission lifecycle
         # fields the caller may have provided to prevent fake entries appearing in
         # the submissions queue.
@@ -2116,6 +2119,7 @@ if MCP_AVAILABLE:
                 prisma_client,
                 payload,
                 touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+                audit=audit_mcp_server("created", user_api_key_dict, litellm_changed_by),
             )
         except Exception as e:
             verbose_proxy_logger.exception("Error creating mcp server: %s", e)
@@ -2212,6 +2216,7 @@ if MCP_AVAILABLE:
                     prisma_client,
                     conversion.request,
                     touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+                    audit=audit_mcp_server("created", user_api_key_dict),
                 )
             except Exception as e:  # noqa: BLE001  # any create failure must become a per-entry error, not a 500
                 verbose_proxy_logger.exception("Error importing mcp server %s: %s", conversion.name, e)
@@ -2705,6 +2710,7 @@ if MCP_AVAILABLE:
             prisma_client,
             server_id,
             drop_grants=drop_access_group_grants,  # pyright: ignore[reportArgumentType]  # untyped Prisma client behind the pin
+            audit=audit_mcp_server("deleted", user_api_key_dict, litellm_changed_by),
         )
         await invalidate_access_group_caches(touched_access_group_ids)
 
@@ -2717,10 +2723,6 @@ if MCP_AVAILABLE:
 
         # Ensure registry is up to date by reloading from database
         await global_mcp_server_manager.reload_servers_from_database()
-
-        # TODO: Enterprise: Finish audit log trail
-        if is_audit_logging_enabled():
-            pass
 
         # TODO: Delete from virtual keys
 
@@ -3428,6 +3430,7 @@ if MCP_AVAILABLE:
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             fields_set=payload_fields_set,
             stamp_oauth_urls=url_fields_updated or "mcp_info" in payload_fields_set,
+            audit=audit_mcp_server("updated", user_api_key_dict, litellm_changed_by),
         )
 
         if isinstance(mcp_server_record_updated, McpServerWriteFailure):
@@ -3467,10 +3470,6 @@ if MCP_AVAILABLE:
                     payload.server_id,
                     exc,
                 )
-
-        # TODO: Enterprise: Finish audit log trail
-        if is_audit_logging_enabled():
-            pass
 
         return _redact_mcp_credentials(mcp_server_record_updated)
 
@@ -3709,6 +3708,7 @@ if MCP_AVAILABLE:
         update_mcp_toolset,
     )
     from litellm.types.mcp_server.mcp_toolset import (
+        MCPToolset,
         NewMCPToolsetRequest,
         UpdateMCPToolsetRequest,
     )
@@ -3751,6 +3751,7 @@ if MCP_AVAILABLE:
         )
 
         global_mcp_server_manager.invalidate_toolset_cache()
+        audit_mcp_toolset_change("created", user_api_key_dict, after=result, changed_by=litellm_changed_by)
         return result
 
     @router.get(
@@ -3824,8 +3825,19 @@ if MCP_AVAILABLE:
             )
             or LITELLM_PROXY_ADMIN_NAME
         )
+        replaced: MCPToolset | None = None  # rebind-ok: captured under the toolset write lock
+
+        def remember_before(stored: MCPToolset) -> None:
+            nonlocal replaced
+            replaced = stored  # rebind-ok: see declaration
+
         try:
-            result: Final = await update_mcp_toolset(prisma_client, payload, touched_by)
+            result: Final = await update_mcp_toolset(
+                prisma_client,
+                payload,
+                touched_by,
+                snapshot_before=remember_before if is_audit_logging_enabled() else None,
+            )
         except UniqueViolationError:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -3847,6 +3859,9 @@ if MCP_AVAILABLE:
         )
 
         global_mcp_server_manager.invalidate_toolset_cache(getattr(payload, "toolset_id", None))
+        audit_mcp_toolset_change(
+            "updated", user_api_key_dict, before=replaced, after=result, changed_by=litellm_changed_by
+        )
         return result
 
     @router.delete(
@@ -3877,4 +3892,5 @@ if MCP_AVAILABLE:
         )
 
         global_mcp_server_manager.invalidate_toolset_cache(toolset_id)
+        audit_mcp_toolset_change("deleted", user_api_key_dict, before=deleted, changed_by=litellm_changed_by)
         return Response(status_code=status.HTTP_202_ACCEPTED)
