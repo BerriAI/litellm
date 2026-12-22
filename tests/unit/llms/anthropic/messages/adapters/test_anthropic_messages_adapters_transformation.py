@@ -1309,6 +1309,9 @@ _APPLICATION_INFERENCE_PROFILE_ARN: Final = (
         (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", None, True),
         (f"converse/{_APPLICATION_INFERENCE_PROFILE_ARN}", "bedrock", None, True),
         (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "bedrock/us.anthropic.claude-fable-5-2", True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "anthropic/claude-haiku-4-5", True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "claude-haiku-4-5", True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "gpt-4o", False),
         (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "us.amazon.nova-pro-v1:0", False),
         (_APPLICATION_INFERENCE_PROFILE_ARN, None, None, False),
     ],
@@ -1335,6 +1338,25 @@ def test_chat_translation_keeps_claude_code_billing_header_only_for_bedrock_clau
             *([{"type": "text", "text": billing}] if keeps_billing_header else []),
             {"type": "text", "text": "Be concise."},
         ],
+    }
+
+
+@pytest.mark.parametrize("model", [_APPLICATION_INFERENCE_PROFILE_ARN, "converse/us.anthropic.claude-fable-5-2"])
+def test_chat_translation_keeps_instructions_after_a_kept_billing_header_line(model: str) -> None:
+    billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
+    request: Final[AnthropicMessagesRequest] = {
+        "model": model,
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "system": f"{billing}\nBe concise.\nAnswer in French.",
+    }
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        request, custom_llm_provider="bedrock"
+    )
+
+    assert translated["messages"][0] == {
+        "role": "system",
+        "content": [{"type": "text", "text": billing}, {"type": "text", "text": "Be concise.\nAnswer in French."}],
     }
 
 
@@ -7608,9 +7630,7 @@ _APPLICATION_INFERENCE_PROFILE: Final = (
         pytest.param(None, True, {}, False, id="no_thinking_drop_params"),
         pytest.param({"type": "enabled", "budget_tokens": 1024}, False, {}, True, id="thinking"),
         pytest.param({"type": "enabled", "budget_tokens": 1024}, True, {}, True, id="thinking_drop_params"),
-        pytest.param(
-            None, True, {"base_model": _CONVERSE_EFFORT_MODEL}, True, id="no_thinking_drop_params_base_model"
-        ),
+        pytest.param(None, True, {"base_model": _CONVERSE_EFFORT_MODEL}, True, id="no_thinking_drop_params_base_model"),
         pytest.param(
             None,
             True,

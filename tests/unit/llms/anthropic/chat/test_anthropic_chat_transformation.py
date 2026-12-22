@@ -7095,7 +7095,7 @@ def test_translate_system_message_keeps_billing_header_first_for_bedrock_invoke(
         (
             "litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation",
             "VertexAIAnthropicConfig",
-            False,
+            True,
         ),
         (
             "litellm.llms.azure_ai.anthropic.transformation",
@@ -7116,7 +7116,7 @@ def test_translate_system_message_keeps_billing_header_first_for_bedrock_invoke(
         (
             "litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.messages.transformation",
             "VertexAIPartnerModelsAnthropicMessagesConfig",
-            False,
+            True,
         ),
     ],
 )
@@ -7125,6 +7125,80 @@ def test_should_strip_billing_metadata_by_provider(module_path, class_name, expe
 
     config_cls = getattr(importlib.import_module(module_path), class_name)
     assert config_cls().should_strip_billing_metadata() is expected_strip
+
+
+_BILLING_KEEPING_HOSTS: Final = (
+    ("litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation", "AmazonAnthropicClaudeConfig"),
+    (
+        "litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation",
+        "AmazonAnthropicClaudeMessagesConfig",
+    ),
+)
+_VERTEX_HOSTS: Final = (
+    ("litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation", "VertexAIAnthropicConfig"),
+    (
+        "litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.messages.transformation",
+        "VertexAIPartnerModelsAnthropicMessagesConfig",
+    ),
+)
+_BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS: Final = (
+    "x-anthropic-billing-header: private",
+    "x-anthropic-billing-header: team=qa",
+    "x-anthropic-billing-header: cc_version=2.1.350.a1b; cch=1a2b3;",
+    "x-anthropic-billing-header: cc_entrypoint=cli; cch=1a2b3;",
+)
+
+
+def _system_sent_upstream(module_path: str, class_name: str, billing_text: str) -> list[str]:
+    """The system texts a host config sends for a billing-prefixed block followed by a real prompt."""
+    import importlib
+
+    from litellm.types.router import GenericLiteLLMParams
+
+    config: Final = getattr(importlib.import_module(module_path), class_name)()
+    billing_block: Final = {"type": "text", "text": billing_text}
+    if hasattr(config, "translate_system_message"):
+        return [
+            block["text"]
+            for block in config.translate_system_message(
+                messages=[
+                    {"role": "system", "content": [billing_block, {"type": "text", "text": "real system prompt"}]}
+                ]
+            )
+        ]
+    request: Final = config.transform_anthropic_messages_request(
+        model="claude-sonnet-4-5",
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 16,
+            "system": [billing_block, {"type": "text", "text": "real system prompt"}],
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+    return [block["text"] for block in request["system"]]
+
+
+@pytest.mark.parametrize(("module_path", "class_name"), _BILLING_KEEPING_HOSTS)
+@pytest.mark.parametrize("billing_text", _BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS)
+def test_bedrock_invoke_drops_a_billing_prefixed_block_that_is_not_claude_codes(module_path, class_name, billing_text):
+    """Bedrock Invoke answers 400 to a system prompt leading with the billing prefix without Claude Code's fields."""
+    assert _system_sent_upstream(module_path, class_name, billing_text) == ["real system prompt"]
+
+
+@pytest.mark.parametrize(("module_path", "class_name"), _BILLING_KEEPING_HOSTS)
+def test_bedrock_invoke_keeps_claude_codes_billing_block(module_path, class_name):
+    assert _system_sent_upstream(module_path, class_name, BILLING_HEADER_BLOCK["text"]) == [
+        BILLING_HEADER_BLOCK["text"],
+        "real system prompt",
+    ]
+
+
+@pytest.mark.parametrize(("module_path", "class_name"), _VERTEX_HOSTS)
+@pytest.mark.parametrize("billing_text", (BILLING_HEADER_BLOCK["text"], *_BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS))
+def test_vertex_ai_keeps_billing_blocks_out_of_the_cached_system_prefix(module_path, class_name, billing_text):
+    """Vertex AI hashes the block into the prompt cache prefix, so each conversation would rewrite the cache."""
+    assert _system_sent_upstream(module_path, class_name, billing_text) == ["real system prompt"]
 
 
 def test_namespace_tool_flat_nested_tools_are_extracted():
@@ -11324,9 +11398,7 @@ def test_json_mode_preamble_preserves_refusal_provider_fields():
 
 def test_json_mode_text_without_tool_call_is_unchanged():
     body: Final = _json_mode_message_body("tool_use", None)
-    result: Final = _transform_json_mode_body(
-        {**body, "content": [{"type": "text", "text": "A plain response."}]}
-    )
+    result: Final = _transform_json_mode_body({**body, "content": [{"type": "text", "text": "A plain response."}]})
 
     message: Final = result.choices[0].message
     assert message.content == "A plain response."

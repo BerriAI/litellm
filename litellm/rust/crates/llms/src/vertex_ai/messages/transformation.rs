@@ -24,7 +24,10 @@ use crate::{
     anthropic::{
         beta_gated_fields::strip_beta_gated_request,
         beta_headers::BetaPolicy,
-        common_utils::{existing_betas, merge_beta_headers, supports_effort_param},
+        common_utils::{
+            existing_betas, merge_beta_headers, strip_billing_metadata_from_system,
+            supports_effort_param,
+        },
         messages::transformation::{
             ANTHROPIC_MESSAGES_CONFIG, drop_sampling_params_removed_by_version,
             provider_feature_betas,
@@ -208,6 +211,18 @@ impl MessagesDialect for VertexAiMessagesConfig {
             context.drops_unsupported_params,
             BetaProvider::VertexAi,
         );
+        // Vertex AI hashes Claude Code's billing block into the cached prompt prefix, so a new
+        // conversation would rewrite the cache instead of reading it.
+        let request = MessagesRequest {
+            params: MessagesOptionalParams {
+                system: request
+                    .params
+                    .system
+                    .and_then(strip_billing_metadata_from_system),
+                ..request.params
+            },
+            ..request
+        };
         Ok((strip_cache_control_scope(request), headers))
     }
 
@@ -1161,7 +1176,7 @@ mod tests {
     }
 
     #[rstest]
-    fn leading_system_roles_are_hoisted_billing_blocks_stay_and_scope_is_stripped() {
+    fn leading_system_roles_are_hoisted_billing_blocks_drop_and_scope_is_stripped() {
         let body = transformed(
             json!({
                 "model": "claude-sonnet-4-5",
@@ -1185,9 +1200,7 @@ mod tests {
         assert_eq!(
             body["system"],
             json!([
-                {"type": "text", "text": "x-anthropic-billing-header: cc_version=1"},
                 {"type": "text", "text": "be terse", "cache_control": {"type": "ephemeral"}},
-                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2"},
                 {"type": "text", "text": "leading system"}
             ])
         );
