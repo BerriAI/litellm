@@ -630,3 +630,32 @@ def test_huggingface_rerank_authenticates_with_hf_token_when_no_other_key_is_set
         )
 
     assert sent_authorization == ["Bearer token-from-hf-token"]
+
+
+@pytest.mark.parametrize("api_base_source", ["api_base", "HF_API_BASE", "HUGGINGFACE_API_BASE"])
+def test_huggingface_rerank_keeps_hf_token_away_from_a_configured_api_base(
+    monkeypatch: pytest.MonkeyPatch, api_base_source: str
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_KEY", raising=False)
+    monkeypatch.setattr(litellm, "huggingface_key", None)
+    monkeypatch.setenv("HF_TOKEN", "token-from-hf-token")
+    if api_base_source != "api_base":
+        monkeypatch.setenv(api_base_source, "http://my-tei.internal")
+    sent_authorization: Final[list[str | None]] = []  # mutable-ok: records what the transport saw
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent_authorization.append(request.headers.get("authorization"))
+        return httpx.Response(200, json=[{"index": 0, "score": 0.9}])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        litellm.rerank(
+            model="huggingface/cross-encoder/ms-marco-MiniLM-L6-v2",
+            query="hello",
+            documents=["hello"],
+            api_base="http://my-tei.internal" if api_base_source == "api_base" else None,
+            client=HTTPHandler(client=http_client),
+        )
+
+    assert sent_authorization == [None]

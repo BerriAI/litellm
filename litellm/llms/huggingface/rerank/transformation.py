@@ -179,7 +179,11 @@ class HuggingFaceRerankConfig(BaseRerankConfig):
         api_base: str | None = None,
     ) -> dict:
         # Get API credentials
-        api_key, api_base = self.get_api_credentials(api_key=api_key, api_base=api_base)
+        call_api_base: Final = (litellm_params or {}).get("api_base")
+        api_key, api_base = self.get_api_credentials(
+            api_key=api_key,
+            api_base=api_base or (call_api_base if isinstance(call_api_base, str) else None),
+        )
 
         default_headers: Final = {
             "accept": "application/json",
@@ -318,13 +322,12 @@ class HuggingFaceRerankConfig(BaseRerankConfig):
             api_base: API base provided directly to this function, takes precedence over all other sources
         """
         # Get API key from multiple sources
-        final_api_key: Final = (
-            api_key or litellm.huggingface_key or get_secret_str("HUGGINGFACE_API_KEY") or get_secret_str("HF_TOKEN")
-        )
-
-        # Get API base from multiple sources
         final_api_base: Final = (
             api_base or litellm.api_base or get_secret_str("HF_API_BASE") or get_secret_str("HUGGINGFACE_API_BASE")
+        )
+        configured_api_key: Final = api_key or litellm.huggingface_key or get_secret_str("HUGGINGFACE_API_KEY")
+        final_api_key: Final = (
+            configured_api_key if final_api_base else configured_api_key or get_secret_str("HF_TOKEN")
         )
 
         return final_api_key, final_api_base
