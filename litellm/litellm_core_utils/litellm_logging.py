@@ -1753,6 +1753,21 @@ class Logging(LiteLLMLoggingBaseClass):
         """Forget an earlier cache lookup's result, so a call that looks up again reports only its latest."""
         self.caching_details = None
 
+    def resolved_cache_hit(self, cache_hit: bool | None) -> bool | None:
+        """The cache outcome a success log reports.
+
+        A caller that knows the outcome passes it. Otherwise the lookup's own record
+        wins over the cost payload, which cannot tell a miss from a request that never
+        looked, and a stream wrapper that only learns about hits then reports neither.
+        """
+        if cache_hit is not None:
+            return cache_hit
+        caching_details: Final = self.caching_details
+        if caching_details is not None:
+            return caching_details.get("cache_hit")
+        prepared: Final = self.prepared_cost
+        return prepared.payload["cache_hit"] if prepared is not None else None
+
     def set_response_timing_metrics(self, timing_metrics: Mapping[str, float]) -> None:
         """Keep ``_response_ms`` / ``litellm_overhead_time_ms`` for a result that has no ``_hidden_params``."""
         self.response_timing_metrics = dict(timing_metrics)
@@ -4975,11 +4990,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
             self.model_call_details["log_event_type"] = "successful_api_call"
             self.model_call_details["end_time"] = end_time
-            self.model_call_details["cache_hit"] = (
-                self.prepared_cost.payload["cache_hit"]
-                if cache_hit is None and self.prepared_cost is not None
-                else cache_hit
-            )
+            self.model_call_details["cache_hit"] = self.resolved_cache_hit(cache_hit)
 
             result = self.normalize_endpoint_logging_result(result)
             if self.stream is not True:

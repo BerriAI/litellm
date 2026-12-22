@@ -2,6 +2,10 @@
 recorder that builds attributes, applies the shared cardinality filter, and
 records a request's metrics on both the success and the failure path.
 
+Successful requests also increment the LiteLLM response-cache counters, taken
+from the explicit ``cache_hit`` of the standard logging payload. A missing or
+unknown value contributes to neither counter.
+
 The instrument names/units/descriptions and the recording + timing math mirror
 the v1 :mod:`litellm.integrations.opentelemetry` integration so both engines emit
 identical metrics. The attribute cardinality filter is reused from v1 by import
@@ -15,6 +19,7 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import Final, Literal, Protocol, TypeAlias
 
+from opentelemetry.metrics import Counter as OTelCounter
 from opentelemetry.metrics import Histogram, Meter
 from typing_extensions import ReadOnly, TypedDict
 
@@ -72,6 +77,9 @@ class GenAIMetrics:
     time_to_first_token: Histogram
     time_per_output_token: Histogram
     response_duration: Histogram
+    cache_hits: OTelCounter
+    cache_misses: OTelCounter
+    cached_tokens: OTelCounter
 
 
 def create_genai_metrics(meter: Meter) -> GenAIMetrics:
@@ -105,6 +113,21 @@ def create_genai_metrics(meter: Meter) -> GenAIMetrics:
             name=Metric.RESPONSE_DURATION,
             unit="s",
             description="Total LLM API generation time (excludes LiteLLM overhead)",
+        ),
+        cache_hits=meter.create_counter(
+            name=Metric.CACHE_HITS,
+            unit="{request}",
+            description="Successful requests served from the LiteLLM response cache",
+        ),
+        cache_misses=meter.create_counter(
+            name=Metric.CACHE_MISSES,
+            unit="{request}",
+            description="Successful requests reported as LiteLLM response cache misses",
+        ),
+        cached_tokens=meter.create_counter(
+            name=Metric.CACHE_TOKENS,
+            unit="{token}",
+            description="Prompt and completion tokens served from the LiteLLM response cache",
         ),
     )
 
@@ -291,6 +314,7 @@ class GenAIMetricRecorder:
         self._metrics.operation_duration.record(duration_s, attributes=common_attrs)
         if not usage_is_replayed:
             self._record_token_usage(response_obj, common_attrs)
+            self._record_cache_metrics(kwargs.get("standard_logging_object"), common_attrs)
 
         cost: Final = kwargs.get("response_cost")
         cost_is_not_this_calls: Final = (
@@ -305,6 +329,26 @@ class GenAIMetricRecorder:
         if not usage_is_replayed:
             self._record_time_per_output_token(kwargs, response_obj, end_time, duration_s, common_attrs)
         self._record_response_duration(kwargs, end_time, common_attrs)
+
+    def _record_cache_metrics(self, std_log: object, attributes: MetricAttributes) -> None:
+        """Count one completed request as a response-cache hit or a miss.
+
+        Only an explicit ``True`` or ``False`` counts. A bypassed, unsupported, or
+        absent lookup leaves ``cache_hit`` unset, and a value of any other type is
+        not a cache outcome, so neither counter moves. The hit also adds the tokens
+        the cached response served, which is what makes ``litellm.cache.tokens``
+        measure saved work rather than hit count.
+        """
+        cache_hit: Final = require_attributes(std_log or _NO_FIELDS, _SupportsGet, "get").get("cache_hit")
+        if cache_hit is False:
+            self._metrics.cache_misses.add(1, attributes=attributes)
+            return
+        if cache_hit is not True:
+            return
+        self._metrics.cache_hits.add(1, attributes=attributes)
+        total_tokens: Final = require_attributes(std_log or _NO_FIELDS, _SupportsGet, "get").get("total_tokens")
+        if isinstance(total_tokens, int) and not isinstance(total_tokens, bool) and total_tokens > 0:
+            self._metrics.cached_tokens.add(total_tokens, attributes=attributes)
 
     def record_failure(
         self,

@@ -377,6 +377,14 @@ def _is_cache_miss(cached_result: object) -> bool:
     return cached_result is None or isinstance(cached_result, list)
 
 
+def _record_cache_miss(logging_obj: LiteLLMLoggingObj, *, cache_duration_ms: float | None) -> None:
+    """Record an answered lookup that found no usable response as an explicit miss."""
+    logging_obj.caching_details = CachingDetails(  # rebind-ok: shared request logging state
+        cache_hit=False,
+        cache_duration_ms=cache_duration_ms,
+    )
+
+
 def _set_cached_hidden_param(response: object, key: str, value: object) -> None:
     if isinstance(response, TextCompletionResponse):
         setattr(response.hidden_params, key, value)
@@ -665,6 +673,11 @@ class LLMCachingHandler:
         )
         cache_check_end_time: Final = time.perf_counter()
         if _is_cache_miss(stored):
+            if stored is None:
+                _record_cache_miss(
+                    logging_obj,
+                    cache_duration_ms=(cache_check_end_time - cache_check_start_time) * 1000,
+                )
             return CacheRead(kwargs=read_kwargs, checked=True, cached_result=stored)
         cached_result: Final = _without_stored_entry_fields(stored)
         verbose_logger.debug("Cache Hit!")
@@ -746,11 +759,14 @@ class LLMCachingHandler:
                 )
             if is_response_without_output(cached_result):
                 verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
+                _record_cache_miss(logging_obj, cache_duration_ms=None)
                 return CachingHandlerResponse(cached_result=None)
+            if cached_result is None:
+                _record_cache_miss(logging_obj, cache_duration_ms=None)
             if cached_result is not None:
                 if json_contains(cached_result, "detail"):
                     # implies an error occurred
-                    pass
+                    _record_cache_miss(logging_obj, cache_duration_ms=None)
                 else:
                     call_type = original_function.__name__
                     per_input_entry: Final = call_type == CallTypes.embedding.value and _is_per_input_embedding_entry(
@@ -765,6 +781,7 @@ class LLMCachingHandler:
                     )
                     if per_input_entry and expanded_entry is None:
                         verbose_logger.debug("LiteLLM Cache: unusable per-input embedding entry, treating it as a miss")
+                        _record_cache_miss(logging_obj, cache_duration_ms=None)
                         return CachingHandlerResponse(cached_result=None)
                     stored_response: Final = (
                         _without_stored_entry_fields(cached_result) if expanded_entry is None else expanded_entry

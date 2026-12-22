@@ -21,7 +21,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, NoReturn, ParamSpec, Protocol, TypeVar, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, ParamSpec, Protocol, TypeVar, cast, runtime_checkable
 
 import anyio
 import httpx
@@ -563,6 +563,10 @@ class _TokenTotalsLike(Protocol):
 
 class _ParamsLookupLike(Protocol):
     def get(self, key: str, default: object, /) -> object: ...
+
+
+class _CacheStatusLike(Protocol):
+    def get(self, key: Literal["cache_hit"], /) -> object: ...
 
 
 class _IdentifiedChunkLike(Protocol):
@@ -2548,21 +2552,36 @@ class CustomStreamWrapper:
 
         return chunk
 
-    def cache_streaming_response(self, processed_chunk, cache_hit: bool):
+    def cache_streaming_response(self, processed_chunk, cache_hit: bool | None):
         """
         Caches the streaming response
         """
         if not cache_hit and self.logging_obj.llm_caching_handler is not None:
             self.logging_obj.llm_caching_handler.sync_add_streaming_response_to_cache(processed_chunk)
 
-    async def async_cache_streaming_response(self, processed_chunk, cache_hit: bool):
+    def _cache_hit(self) -> bool | None:
+        """Whether this stream replays a cached response, and how the lookup that produced it ended.
+
+        ``cached_response`` is the only provider that replays a response, so a stream from
+        it is a hit. Any other stream reports the lookup's own outcome, which is ``False``
+        for an answered miss and ``None`` when no lookup ran or it found nothing.
+        """
+        if self.custom_llm_provider == "cached_response":
+            return True
+        caching_details: Final = attribute_or_none(self.logging_obj, "caching_details")
+        if caching_details is None:
+            return None
+        cache_hit: Final = require_attributes(caching_details, _CacheStatusLike, "get").get("cache_hit")
+        return cache_hit if isinstance(cache_hit, bool) else None
+
+    async def async_cache_streaming_response(self, processed_chunk, cache_hit: bool | None):
         """
         Caches the streaming response
         """
         if not cache_hit and self.logging_obj.llm_caching_handler is not None:
             await self.logging_obj.llm_caching_handler.add_streaming_response_to_cache(processed_chunk)
 
-    def run_success_logging_and_cache_storage(self, processed_chunk: object, cache_hit: bool):
+    def run_success_logging_and_cache_storage(self, processed_chunk: object, cache_hit: bool | None):
         """
         Runs success logging in a thread and adds the response to the cache
         """
@@ -2944,9 +2963,7 @@ class CustomStreamWrapper:
     def __next__(self) -> "ModelResponseStream":
         if self._closed:
             raise StopIteration
-        cache_hit = False
-        if self.custom_llm_provider is not None and self.custom_llm_provider == "cached_response":
-            cache_hit = True
+        cache_hit: Final = self._cache_hit()
         self._check_max_streaming_duration()
         try:
             if self.completion_stream is None:
@@ -3161,9 +3178,7 @@ class CustomStreamWrapper:
     async def __anext__(self) -> "ModelResponseStream":
         if self._closed:
             raise StopAsyncIteration
-        cache_hit = False
-        if self.custom_llm_provider is not None and self.custom_llm_provider == "cached_response":
-            cache_hit = True
+        cache_hit: Final = self._cache_hit()
         try:
             # Inside the try (not before it) so a raised litellm.Timeout flows
             # through the same except Exception -> _handle_stream_fallback_error
@@ -3274,7 +3289,7 @@ class CustomStreamWrapper:
             await self.aclose()
             await self._log_stream_failure_and_raise(e)
 
-    async def _finalize_completed_stream(self, cache_hit: bool) -> "ModelResponseStream":
+    async def _finalize_completed_stream(self, cache_hit: bool | None) -> "ModelResponseStream":
         from litellm.responses.streaming_iterator import spawn_logging_task
 
         if self.sent_last_chunk is True:

@@ -370,6 +370,10 @@ class Metric:
     ``RESPONSE_DURATION`` keeps its vendor spelling deliberately: the closest
     convention, ``gen_ai.server.request.duration``, would collide in meaning with
     ``OPERATION_DURATION``, which litellm already emits for the whole operation.
+
+    ``CACHE_HITS``, ``CACHE_MISSES`` and ``CACHE_TOKENS`` describe LiteLLM's own
+    response cache, which no convention covers and which is not a provider's prompt
+    caching, so they keep the ``litellm.`` prefix.
     """
 
     TOKEN_USAGE: Final = "gen_ai.client.token.usage"
@@ -378,6 +382,9 @@ class Metric:
     TIME_TO_FIRST_TOKEN: Final = "gen_ai.server.time_to_first_token"
     TIME_PER_OUTPUT_TOKEN: Final = "gen_ai.server.time_per_output_token"
     RESPONSE_DURATION: Final = "gen_ai.client.response.duration"
+    CACHE_HITS: Final = "litellm.cache.hits"
+    CACHE_MISSES: Final = "litellm.cache.misses"
+    CACHE_TOKENS: Final = "litellm.cache.tokens"
 
 
 # litellm ``custom_llm_provider`` -> ``gen_ai.provider.name`` value.

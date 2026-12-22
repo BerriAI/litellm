@@ -62,6 +62,9 @@ TOKEN_COST = "gen_ai.usage.cost"
 TIME_TO_FIRST_TOKEN = "gen_ai.server.time_to_first_token"
 TIME_PER_OUTPUT_TOKEN = "gen_ai.server.time_per_output_token"
 RESPONSE_DURATION = "gen_ai.client.response.duration"
+CACHE_HITS = "litellm.cache.hits"
+CACHE_MISSES = "litellm.cache.misses"
+CACHE_TOKENS = "litellm.cache.tokens"
 
 ALL_METRICS = frozenset(
     {
@@ -1260,3 +1263,98 @@ def test_include_list_naming_caller_metadata_points_to_metric_metadata_keys(
         and "list it in metric_metadata_keys" in record.message
         for record in caplog.records
     )
+
+
+def _drive_cache_call(reader: InMemoryMetricReader, cache_hit: object, total_tokens: object, **overrides: object):
+    logger: Final = _logger(reader, enable_metrics=True)
+    kwargs, response_obj, start, end = _build_call(**overrides)  # type: ignore[arg-type]
+    kwargs["standard_logging_object"].update({"cache_hit": cache_hit, "total_tokens": total_tokens})
+    asyncio.run(logger.async_log_success_event(kwargs, response_obj, start, end))
+    return _metrics_by_name(reader)
+
+
+@pytest.mark.parametrize("stream", (False, True))
+def test_response_cache_counters_aggregate_hits_misses_and_reused_tokens(stream: bool) -> None:
+    """Two hits and one miss on the same series give two hits, one miss, and the tokens the hits served."""
+    reader: Final = InMemoryMetricReader()
+    logger: Final = _logger(reader, enable_metrics=True)
+    for cache_hit, total_tokens in ((False, 226), (True, 226), (True, 300)):
+        kwargs, response_obj, start, end = _build_call(stream=stream)
+        kwargs["standard_logging_object"].update({"cache_hit": cache_hit, "total_tokens": total_tokens})
+        asyncio.run(logger.async_log_success_event(kwargs, response_obj, start, end))
+
+    metrics: Final = _metrics_by_name(reader)
+    assert metrics[CACHE_HITS][0].value == 2
+    assert metrics[CACHE_MISSES][0].value == 1
+    assert metrics[CACHE_TOKENS][0].value == 526
+    for name in (CACHE_HITS, CACHE_MISSES, CACHE_TOKENS):
+        assert len(metrics[name]) == 1
+        assert dict(metrics[name][0].attributes) == dict(metrics[OPERATION_DURATION][0].attributes)
+
+
+@pytest.mark.parametrize("cache_hit", (None, "true", 1, 0))
+def test_unknown_response_cache_status_does_not_emit_cache_counters(cache_hit: object) -> None:
+    """A bypassed or unsupported lookup leaves cache_hit unset, and only a real boolean outcome counts."""
+    metrics: Final = _drive_cache_call(InMemoryMetricReader(), cache_hit, 226)
+
+    assert set(metrics) == ALL_METRICS
+
+
+@pytest.mark.parametrize("total_tokens", (None, 0, -1, True, "226"))
+def test_cache_hit_without_valid_token_count_still_counts_the_request(total_tokens: object) -> None:
+    """The hit is real even when the payload's token count is unusable, so only the token counter skips."""
+    metrics: Final = _drive_cache_call(InMemoryMetricReader(), True, total_tokens)
+
+    assert metrics[CACHE_HITS][0].value == 1
+    assert CACHE_MISSES not in metrics
+    assert CACHE_TOKENS not in metrics
+
+
+def test_response_cache_counters_honor_attribute_filter_and_cardinality_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The counters carry the same filtered attribute set as the histograms, never the per-request cache key."""
+    reader: Final = InMemoryMetricReader()
+    logger: Final = _logger(reader, enable_metrics=True)
+    monkeypatch.setattr(
+        litellm,
+        "callback_settings",
+        {"otel": {"attributes": {"exclude_list": ["metadata.user_api_key_hash"]}}},
+    )
+    for cache_key in ("first", "second"):
+        kwargs, response_obj, start, end = _build_call()
+        kwargs["standard_logging_object"].update({"cache_hit": True, "total_tokens": 226})
+        kwargs["standard_logging_object"]["hidden_params"]["cache_key"] = cache_key
+        asyncio.run(logger.async_log_success_event(kwargs, response_obj, start, end))
+
+    metrics: Final = _metrics_by_name(reader)
+    for name in (CACHE_HITS, CACHE_TOKENS):
+        assert len(metrics[name]) == 1
+        attributes: Final = metrics[name][0].attributes
+        assert attributes["metadata.user_api_key_team_id"] == "team-1"
+        assert "metadata.user_api_key_hash" not in attributes
+        assert "metadata.requester_ip_address" not in attributes
+        assert json.loads(attributes["hidden_params"]) == {"model_id": "m-1"}
+
+
+def test_response_management_reads_do_not_count_replayed_cache_metadata() -> None:
+    """A management read replays the original call's metadata, so its cache status is not a new lookup."""
+    metrics: Final = _drive_cache_call(InMemoryMetricReader(), True, 226, call_type="aget_responses")
+
+    assert OPERATION_DURATION in metrics
+    assert not any(name.startswith("litellm.cache.") for name in metrics)
+
+
+@pytest.mark.parametrize("enable_metrics,failed", ((False, False), (True, True)))
+def test_cache_counters_skip_disabled_metrics_and_failed_calls(enable_metrics: bool, failed: bool) -> None:
+    """A failed request and a metrics-off deployment emit no cache counters, whatever the payload says."""
+    reader: Final = InMemoryMetricReader()
+    logger: Final = _logger(reader, enable_metrics=enable_metrics)
+    kwargs, response_obj, start, end = _build_call()
+    kwargs["standard_logging_object"].update({"cache_hit": False, "total_tokens": 226})
+    if failed:
+        asyncio.run(logger.async_log_failure_event(kwargs, None, start, end))
+    else:
+        asyncio.run(logger.async_log_success_event(kwargs, response_obj, start, end))
+
+    assert not any(name.startswith("litellm.cache.") for name in _metrics_by_name(reader))
