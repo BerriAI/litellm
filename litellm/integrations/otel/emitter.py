@@ -91,6 +91,7 @@ def error_attributes(error: SpanError) -> Mapping[str, AttrValue]:
         (LiteLLMError.CODE, error.code),
         (LiteLLMError.STACK_TRACE, error.stack_trace),
         (LiteLLMError.LLM_PROVIDER, error.llm_provider),
+        (LiteLLMError.PROVIDER_SPECIFIC_FIELDS, error.provider_specific_fields),
     )
     return MappingProxyType({key: value for key, value in pairs if value})
 

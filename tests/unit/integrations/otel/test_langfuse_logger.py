@@ -29,6 +29,7 @@ from litellm.integrations.otel.model.config import (  # noqa: E402
     is_otel_v2_enabled,
 )
 from litellm.integrations.otel.model.destination import OtelDestination  # noqa: E402
+from litellm.integrations.otel.model.request_io import request_input  # noqa: E402
 from litellm.integrations.otel.model.spans import LITELLM_PROXY_REQUEST_SPAN_NAME, SpanRole  # noqa: E402
 from litellm.integrations.otel.plumbing import context as otel_context  # noqa: E402
 from litellm.integrations.otel.plumbing import providers  # noqa: E402
@@ -174,6 +175,19 @@ def test_chat_request_stamps_root_observation_input_and_output():
     assert json.loads(attrs[INPUT_ATTR]) == [{"role": "user", "content": "ping"}]
     output = json.loads(attrs[OUTPUT_ATTR])
     assert [(turn["role"], turn["content"]) for turn in output] == [("assistant", "pong")]
+
+
+def test_root_observation_keeps_non_ascii_text_readable():
+    logger, exporter = _logger()
+    data: Final = {"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "Какая погода в Токио?"}]}
+    response: Final = ModelResponse(choices=[Choices(message=Message(role="assistant", content="half \ud83d 東京"))])
+
+    _run_request(logger, data, "acompletion", response)
+
+    attrs: Final = _root_attrs(exporter)
+    assert attrs[INPUT_ATTR] == '[{"role": "user", "content": "Какая погода в Токио?"}]'
+    assert '"content": "half \\ud83d 東京"' in attrs[OUTPUT_ATTR]
+    assert attrs[OUTPUT_ATTR].encode("utf-8")
 
 
 @pytest.mark.parametrize(
@@ -971,3 +985,18 @@ def test_release_and_version_never_push_an_attribute_off_a_root_span_at_its_limi
     stamped: Final = dict(exporter.get_finished_spans()[0].attributes or {})
     assert stamped.items() >= {**server, TRACE_NAME_ATTR: "checkout"}.items()
     assert ("langfuse.release" in stamped, "langfuse.version" in stamped) == (room == 2, room == 2)
+
+
+@pytest.mark.parametrize(("strip", "expected_types"), [(True, ["text"]), (False, ["text", "image_url"])])
+def test_rendered_input_drops_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, expected_types: list[str]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+    messages: Final = [{"role": "user", "content": [{"type": "text", "text": "describe"}, image]}]
+
+    rendered: Final = request_input({"messages": messages})
+
+    assert rendered is not None
+    assert [part["type"] for part in json.loads(rendered)[0]["content"]] == expected_types
+    assert messages[0]["content"][1] is image

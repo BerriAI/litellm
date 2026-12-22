@@ -8,7 +8,8 @@ import json
 import time
 import traceback
 import uuid
-from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
@@ -50,10 +51,12 @@ from litellm.exceptions import (
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
+    as_object_list,
     as_str_mapping,
     attribute_or_none,
     callable_of,
     error_status_code,
+    get_provider_response_headers_from_hidden_params,
     int_of,
     process_response_headers,
     provider_reported_usage_cost,
@@ -76,6 +79,7 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     update_response_metadata,
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import instruction_text
+from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_deadline_items
 from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
 from litellm.litellm_core_utils.socket_logging import (
     forget_turn_give_backs,
@@ -339,6 +343,7 @@ _ERROR_CODE_HTTP_STATUS: Final[Mapping[str, int]] = MappingProxyType(
         "failed_to_download_image": 400,
         "image_file_not_found": 400,
         "invalid_request_error": 400,
+        "InvalidParameter": 400,
         "invalid_api_key": 401,
         "context_length_exceeded": 400,
         "content_policy_violation": 400,
@@ -726,7 +731,7 @@ class BaseResponsesAPIStreamingIterator:
             else event.model_copy(update={"response": billed_response})
         )
         self.completed_response = terminal_chunk
-        stamp_responses_usage_cost(billed_response, self.logging_obj)
+        stamp_responses_usage_cost(billed_response, self.logging_obj, self._raw_response_headers)
 
         if chunk_type == ResponsesAPIStreamEvents.RESPONSE_FAILED:
             self._handle_logging_failed_response()
@@ -999,6 +1004,9 @@ class BaseResponsesAPIStreamingIterator:
 
         return None
 
+    def _response_for_cache(self, response_obj: ResponsesAPIResponse) -> ResponsesAPIResponse:
+        return response_obj
+
     def _persist_completed_response_to_cache(self, *, is_async: bool) -> None:
         if self._completed_response_cached:
             return
@@ -1051,7 +1059,7 @@ class BaseResponsesAPIStreamingIterator:
         if cache is None:
             return
 
-        cached_response: Final = _dump_json_safely(response_obj)
+        cached_response: Final = _dump_json_safely(self._response_for_cache(response_obj))
         if cached_response is None:
             return
         if is_async:
@@ -1378,7 +1386,7 @@ class BaseResponsesAPIStreamingIterator:
                 "output": _partial_output_items(self._generated_content),
             }
         )
-        stamp_responses_usage_cost(partial, self.logging_obj)
+        stamp_responses_usage_cost(partial, self.logging_obj, self._raw_response_headers)
         return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
 
     @property
@@ -1826,9 +1834,21 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             transformed=transformed,
             logging_obj=logging_obj,
             chunk_size=self.CHUNK_SIZE,
+            provider_headers=get_provider_response_headers_from_hidden_params(transformed),
         )
         self._idx = 0
         self.completed_response = self._events[-1]
+
+    def _response_for_cache(self, response_obj: ResponsesAPIResponse) -> ResponsesAPIResponse:
+        """The cache keeps the upstream's usage, so a replay that cannot read the served model from provider
+        headers does not show litellm's bill for the first request as a cost the upstream reported."""
+        hidden: Final = as_str_mapping(getattr(response_obj, "_hidden_params", None))
+        usage: Final = response_obj.usage
+        if hidden is None or UPSTREAM_USAGE_COST not in hidden or hidden[UPSTREAM_USAGE_COST] is not None:
+            return response_obj
+        if not isinstance(usage, ResponseAPIUsage):
+            return response_obj
+        return response_obj.model_copy(update={"usage": usage.model_copy(update={"cost": None})})
 
     def __aiter__(self):
         return self
@@ -2018,7 +2038,7 @@ def _build_content_part_done_event(
     elif part_type == "reasoning_text":
         part = openai_types.ContentPartDonePartReasoningText(
             type="reasoning_text",
-            reasoning=str(part_payload.get("reasoning") or ""),
+            text=str(part_payload.get("text") or ""),
         )
     else:
         return None
@@ -2388,7 +2408,9 @@ def _estimate_usage_safely(
 
 
 def stamp_responses_usage_cost(
-    response_obj: ResponsesAPIResponse | None, logging_obj: LiteLLMLoggingObj | None
+    response_obj: ResponsesAPIResponse | None,
+    logging_obj: LiteLLMLoggingObj | None,
+    provider_headers: Mapping[str, str] | None = None,
 ) -> None:
     """The terminal response's ``usage.cost`` is the bill litellm writes to the spend row. It is priced on a copy
     shaped the way the success handler shapes the spend row's result (the reported ``usage.cost`` in the
@@ -2409,7 +2431,7 @@ def stamp_responses_usage_cost(
     if custom_llm_provider == LlmProviders.EMPIRIOLABS.value and reported is not None:
         priced.hidden_params = {UPSTREAM_USAGE_COST: reported}
     else:
-        priced.hidden_params = {}
+        priced.hidden_params = {"headers": {**provider_headers}} if provider_headers else {}
         set_response_cost_in_hidden_params(priced, reported)
     try:
         bill: Final = logging_obj.response_cost_calculator(result=priced)
@@ -2454,9 +2476,10 @@ def build_synthetic_response_events(
     transformed: ResponsesAPIResponse,
     logging_obj: LiteLLMLoggingObj | None,
     chunk_size: int,
+    provider_headers: Mapping[str, str] | None = None,
 ) -> list[ResponsesAPIStreamingResponse]:
     openai_types: Final = get_openai_response_types()
-    stamp_responses_usage_cost(transformed, logging_obj)
+    stamp_responses_usage_cost(transformed, logging_obj, provider_headers)
 
     events: Final[list[ResponsesAPIStreamingResponse]] = [
         _build_response_status_event(openai_types.ResponsesAPIStreamEvents.RESPONSE_CREATED, transformed),
@@ -3271,6 +3294,7 @@ class ResponsesWebSocketStreaming:
         self.turn_usage_recorder: ResponsesWsTurnUsageRecorder | None = turn_usage_recorder
         self.token_limits: ResponsesWsTokenLimits | None = token_limits
         self._served_histories: Mapping[str, ResponsesWsTurnHistory] = MappingProxyType({})
+        self._connection_timing: tuple[Mapping[str, object], ...] = ()
 
     def _start_turn(
         self,
@@ -3375,6 +3399,10 @@ class ResponsesWebSocketStreaming:
             return
         if event_obj.get("type") in _HISTORY_TERMINAL_EVENT_TYPES:
             self._served_histories = _with_served_history(self._served_histories, event_obj)
+            served_response: Final = event_obj.get("response")
+            self._remember_connection_timing(
+                served_response.get("output") if _is_json_object(served_response) else None
+            )
             await self._record_turn_usage(turn)
         self._open_turns = self._open_turns[1:]
         self._log_turn(turn)
@@ -3527,9 +3555,18 @@ class ResponsesWebSocketStreaming:
         if self.request_defaults is None:
             return msg_obj
         nested: Final = msg_obj.get("response")
+        turn: Final = self.request_defaults.merged_into(
+            nested if _is_json_object(nested) else msg_obj, self._connection_timing
+        )
+        self._remember_connection_timing(turn.get("input"))
         if _is_json_object(nested):
-            return {**msg_obj, "response": self.request_defaults.merged_into(nested)}
-        return {**self.request_defaults.merged_into(msg_obj), "type": msg_obj["type"]}
+            return {**msg_obj, "response": turn}
+        return {**turn, "type": msg_obj["type"]}
+
+    def _remember_connection_timing(self, items: object) -> None:
+        if self.request_defaults is None or self._connection_timing:
+            return
+        self._connection_timing = reasoning_deadline_items(as_object_list(items) or ())
 
     async def _mask_response_create(self, message: str) -> str:
         """
@@ -3864,6 +3901,22 @@ _MANAGED_WS_SKIP_KWARGS: Final[frozenset[str]] = frozenset(
 )
 
 _WARMUP_RESPONSE_ID_PREFIX: Final = "resp_warmup_"
+# A warmup is answered without a provider call, so no quota or rate limit slows a client that keeps sending them.
+# Past either limit a connection forgets its oldest, and refuses a turn continuing from one it forgot.
+_MAX_RETAINED_WARMUP_INPUT_BYTES: Final = 8_000_000
+_MAX_RETAINED_WARMUPS: Final = 1_000
+
+
+@dataclass(frozen=True, slots=True)
+class _WarmupTurn:
+    """What a ``generate: false`` frame carried, which the turn continuing from its synthetic response inherits."""
+
+    input_json: bytes = b"null"
+    previous_response_id: str | None = None
+
+    @property
+    def retained_bytes(self) -> int:
+        return len(self.input_json) + len((self.previous_response_id or "").encode())
 
 
 class ManagedResponsesWebSocketHandler:
@@ -3945,6 +3998,11 @@ class ManagedResponsesWebSocketHandler:
         # been committed yet when the next response.create arrives.
         self._session_history: dict[str, list[dict[str, object]]] = {}
         self._cut_off_call_ids: Mapping[str, frozenset[str]] = MappingProxyType({})
+        self._warmup_turns: Final[OrderedDict[str, _WarmupTurn]] = (  # mutable-ok: oldest-first eviction queue
+            OrderedDict()
+        )
+        self._retained_warmup_input_bytes: int = 0
+        self._own_warmup_id_prefix: Final = f"{_WARMUP_RESPONSE_ID_PREFIX}{uuid.uuid4().hex}"
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -4105,12 +4163,67 @@ class ManagedResponsesWebSocketHandler:
             return nested
         return {k: v for k, v in msg_obj.items() if k != "type"}
 
+    def _warmup_chain(self, response_id: str | None) -> tuple[tuple[Mapping[str, object], ...], str | None]:
+        """Everything the warmups ending at *response_id* carried, oldest first, and the response the first of them
+        continued from."""
+        newest_first: Final = tuple(
+            self._warmup_turns.get(warmup_id, _WarmupTurn()) for warmup_id in self._warmup_ids_ending_at(response_id)
+        )
+        carried: Final = tuple(
+            chain.from_iterable(
+                self._input_to_messages(_load_json_value(warmup.input_json)) for warmup in reversed(newest_first)
+            )
+        )
+        return carried, newest_first[-1].previous_response_id if newest_first else response_id
+
+    def _warmup_ids_ending_at(self, response_id: str | None) -> Iterator[str]:
+        link: str | None = response_id  # rebind-ok: walks back one warmup per pass
+        while link is not None and self._is_warmup_response_id(link):
+            warmup_id = _original_response_id(link)
+            yield warmup_id
+            link = self._warmup_turns.get(warmup_id, _WarmupTurn()).previous_response_id
+
+    def _continues_a_forgotten_warmup(self, msg_obj: _MutableJsonObject) -> bool:
+        previous_response_id: Final = _optional_str(self._warmup_source_params(msg_obj).get("previous_response_id"))
+        return any(
+            warmup_id.startswith(self._own_warmup_id_prefix) and warmup_id not in self._warmup_turns
+            for warmup_id in self._warmup_ids_ending_at(previous_response_id)
+        )
+
+    def _without_warmup_link(self, msg_obj: _MutableJsonObject) -> _MutableJsonObject:
+        """Swap a ``previous_response_id`` naming a warmup for what that warmup carried: its input, ahead of this
+        frame's own, and the response it continued from when this connection served it. The frame then gets the same
+        quota, guardrail, and history handling as a turn that sent all of it itself."""
+        params: Final = self._warmup_source_params(msg_obj)
+        previous_response_id: Final = _optional_str(params.get("previous_response_id"))
+        if previous_response_id is None or not self._is_warmup_response_id(previous_response_id):
+            return msg_obj
+        warmup_input, continued_response_id = self._warmup_chain(previous_response_id)
+        served_here: Final = (
+            continued_response_id is not None
+            and ResponsesAPIRequestUtils.decode_responses_api_response_id(continued_response_id).get(
+                "response_id", continued_response_id
+            )
+            in self._session_history
+        )
+        turn: Final[Mapping[str, object]] = {
+            **{key: value for key, value in params.items() if key != "previous_response_id"},
+            **({"previous_response_id": continued_response_id} if served_here else {}),
+            **({"input": [*warmup_input, *self._input_to_messages(params.get("input"))]} if warmup_input else {}),
+        }
+        spliced: Final[dict[str, object]] = (  # mutable-ok: stands in for the parsed frame, which is a dict
+            {**dict(msg_obj.items()), "response": turn}
+            if msg_obj.get("response") is params
+            else {"type": "response.create", **turn}
+        )
+        return spliced
+
     def _build_warmup_response(self, msg_obj: _MutableJsonObject) -> dict[str, object]:
         """Build a minimal completed Responses API object for a warmup ack."""
         source: Final = self._warmup_source_params(msg_obj)
         wire_model: Final = source.get("model") or self.model_group or self.model
         return {
-            "id": f"{_WARMUP_RESPONSE_ID_PREFIX}{uuid.uuid4().hex}",
+            "id": f"{self._own_warmup_id_prefix}{uuid.uuid4().hex}",
             "object": "response",
             "created_at": int(time.time()),
             "status": "completed",
@@ -4129,9 +4242,23 @@ class ManagedResponsesWebSocketHandler:
 
         Codex blocks on the warmup turn until it receives response.created and
         response.completed over the WebSocket. Managed HTTP providers cannot
-        honor an empty-input warmup, so we synthesize the completion locally.
+        honor a warmup, so we synthesize the completion locally and keep what
+        the frame carried for the turn that continues from it.
         """
         response: Final = self._build_warmup_response(msg_obj)
+        source: Final = self._warmup_source_params(msg_obj)
+        warmup: Final = _WarmupTurn(
+            input_json=json.dumps(source.get("input"), ensure_ascii=False).encode(),
+            previous_response_id=_optional_str(source.get("previous_response_id")),
+        )
+        if warmup.retained_bytes <= _MAX_RETAINED_WARMUP_INPUT_BYTES:
+            self._warmup_turns[str(response["id"])] = warmup
+            self._retained_warmup_input_bytes += warmup.retained_bytes
+        while (
+            self._retained_warmup_input_bytes > _MAX_RETAINED_WARMUP_INPUT_BYTES
+            or len(self._warmup_turns) > _MAX_RETAINED_WARMUPS
+        ):
+            self._retained_warmup_input_bytes -= self._warmup_turns.popitem(last=False)[1].retained_bytes
         for event_type, status in (
             ("response.created", "in_progress"),
             ("response.completed", "completed"),
@@ -4171,12 +4298,6 @@ class ManagedResponsesWebSocketHandler:
     ) -> None:
         """Prepend in-memory turn history, or fall back to DB-based reconstruction."""
         if not previous_response_id:
-            return
-        if self._is_warmup_response_id(previous_response_id):
-            verbose_logger.debug(
-                "ManagedResponsesWS: ignoring synthetic warmup previous_response_id=%s",
-                previous_response_id,
-            )
             return
         if prior_history:
             call_kwargs["input"] = prior_history + current_messages
@@ -4383,29 +4504,42 @@ class ManagedResponsesWebSocketHandler:
         occurs when spend logs haven't been committed by the time the second
         ``response.create`` arrives over the same WebSocket connection.
         """
-        msg_obj: Final = await self._parse_message(raw_message)
-        if msg_obj is None:
+        parsed: Final = await self._parse_message(raw_message)
+        if parsed is None:
             return
 
         # generate=false is a prompt-cache warmup hint (sent by codex prewarm).
         # Native provider sockets handle it server-side, but there is no HTTP
-        # equivalent and the frame carries empty input. Managed providers must
-        # synthesize a completion so clients like Codex can proceed.
-        if self._is_warmup_frame(msg_obj):
+        # equivalent. Managed providers must synthesize a completion so clients
+        # like Codex can proceed.
+        if self._is_warmup_frame(parsed):
             try:
-                await self._send_warmup_ack(msg_obj)
+                await self._send_warmup_ack(parsed)
             except Exception as exc:
                 verbose_logger.debug("ManagedResponsesWS: error sending warmup ack: %s", exc)
             return
 
+        if self._continues_a_forgotten_warmup(parsed):
+            await self._send_frame(
+                responses_ws_error_frame(
+                    400,
+                    "invalid_request_error",
+                    "Previous response was not found on this connection. Send the full request again.",
+                    openai_fields={"code": "previous_response_not_found"},
+                )
+            )
+            return
+
+        msg_obj: Final = self._without_warmup_link(parsed)
+        turn_message: Final = raw_message if msg_obj is parsed else json.dumps(msg_obj)
         try:
             quota_refunds: Final = await _enforce_frame_project_quota(
-                self.quota_callbacks, self.user_api_key_dict, self.model_group or self.model, raw_message
+                self.quota_callbacks, self.user_api_key_dict, self.model_group or self.model, turn_message
             )
         except RateLimitError as e:
             await self._send_frame(turn_refusal_frame(e))
             return
-        guarded: Final = await self._guard_frame(raw_message)
+        guarded: Final = await self._guard_frame(turn_message)
         if guarded is None:
             return
         call_kwargs: Final = self._build_base_call_kwargs(_load_json_object(guarded.frame))
@@ -4438,7 +4572,7 @@ class ManagedResponsesWebSocketHandler:
         self._update_proxy_request(call_kwargs, requested_model or self.model_group or model)
         call_kwargs.update(self.extra_kwargs)
         verdict: Final = await _admit_frame_turn(
-            turn_admission, self.token_limits, self._served_histories, raw_message, self.deployment_request_params
+            turn_admission, self.token_limits, self._served_histories, turn_message, self.deployment_request_params
         )
         if isinstance(verdict, _RefusedTurn):
             if self._failure is None:
@@ -4473,13 +4607,25 @@ class ManagedResponsesWebSocketHandler:
     # Main entry point
     # ------------------------------------------------------------------
 
+    async def _reject_buffer_first_frame(self, raw_message: str) -> bool:
+        with contextlib.suppress(json.JSONDecodeError):
+            msg_type: Final = _load_json_object(raw_message).get("type")
+            if isinstance(msg_type, str) and msg_type.startswith("content_part_buffer."):
+                await self._send_error(
+                    400,
+                    f"{msg_type} is not supported for this model. It has no native Responses WebSocket.",
+                    "invalid_request_error",
+                )
+                return True
+        return False
+
     async def run(self) -> Exception | None:
         """
         Main loop: accept ``response.create`` events sequentially and handle
         each one before waiting for the next message.
         """
         try:
-            if self.first_message is not None:
+            if self.first_message is not None and not await self._reject_buffer_first_frame(self.first_message):
                 await self._process_response_create(self.first_message)
 
             while True:
