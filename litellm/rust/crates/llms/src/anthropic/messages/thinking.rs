@@ -850,7 +850,11 @@ pub fn translate_thinking(
 ) -> Result<MessagesRequest, Error> {
     let had_edit = has_clear_thinking_edit(&request);
     let effort_decided = request.params.reasoning_effort.is_some();
-    let request = translate_reasoning_effort(request, context)?;
+    let request = if context.keeps_reasoning_effort {
+        request
+    } else {
+        translate_reasoning_effort(request, context)?
+    };
     let client_disabled_thinking = disables_thinking(&request);
     let request = map_disabled_thinking(request, context);
     let request = translate_legacy_thinking_for_adaptive_model(request, context)?;

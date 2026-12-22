@@ -243,6 +243,7 @@ RULES: Final[Rules] = (
                 "azure_ai",
                 "bedrock",
                 "bedrock_mantle",
+                "bigmodel",
                 "deepseek",
                 "edenai",
                 "minimax",
