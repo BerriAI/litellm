@@ -214,6 +214,15 @@ def update_responses_input_with_model_file_ids(
 _TOOL_UPDATE_ENTRY_KEYS: Final = ("add", "replace")
 
 
+def _is_dict(item: object) -> bool:
+    return isinstance(item, dict)
+
+
+def _is_configuration_update(item: object) -> bool:
+    fields: Final = as_str_mapping(item)
+    return fields is not None and fields.get("type") == "configuration_update"
+
+
 def _tool_update_of(item: object) -> Mapping[str, object]:
     fields: Final = as_str_mapping(item) or {}
     return (as_str_mapping(fields.get("tools")) or {}) if fields.get("type") == "configuration_update" else {}
@@ -230,7 +239,8 @@ def _definition_of(entry: object) -> Mapping[str, object] | None:
 
 def configuration_update_tool_definitions(input: object) -> tuple[Mapping[str, object], ...]:
     """Tool definitions that Responses ``configuration_update`` input items add or replace."""
-    entries: Final = chain.from_iterable(map(_tool_update_entries, as_object_list(input) or ()))
+    updates: Final = filter(_is_configuration_update, filter(_is_dict, as_object_list(input) or ()))
+    entries: Final = chain.from_iterable(map(_tool_update_entries, updates))
     return tuple(definition for definition in map(_definition_of, entries) if definition is not None)
 
 
