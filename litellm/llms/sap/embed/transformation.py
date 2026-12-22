@@ -113,8 +113,8 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
     def _get_from_ai_core(self, client: httpx.Client, path: str) -> httpx.Response:
         first_try: Final = self._get_with_current_token(client, path)
         response: Final = self._get_with_current_token(client, path) if first_try.status_code == 401 else first_try
-        if response.status_code == 401:
-            raise GenAIHubOrchestrationError(status_code=401, message=response.text)
+        if response.is_error:
+            raise GenAIHubOrchestrationError(status_code=response.status_code, message=response.text)
         return response
 
     @cached_property

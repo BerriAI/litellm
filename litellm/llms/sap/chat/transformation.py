@@ -203,8 +203,8 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
     def _get_from_ai_core(self, path: str) -> httpx.Response:
         first_try: Final = self._get_with_current_token(path)
         response: Final = self._get_with_current_token(path) if first_try.status_code == 401 else first_try
-        if response.status_code == 401:
-            raise GenAIHubOrchestrationError(status_code=401, message=response.text)
+        if response.is_error:
+            raise GenAIHubOrchestrationError(status_code=response.status_code, message=response.text)
         return response
 
     def _is_orchestration_configuration(self, configuration_id: str) -> bool:
