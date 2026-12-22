@@ -71,62 +71,6 @@ class _HasResponseText(Protocol):
     def text(self) -> str: ...
 
 
-class AzureOpenAIAssistantsAPIConfig:
-    """
-    Reference: https://learn.microsoft.com/en-us/azure/ai-services/openai/assistants-reference-messages?tabs=python#create-message
-    """
-
-    def __init__(
-        self,
-    ) -> None:
-        pass
-
-    def get_supported_openai_create_message_params(self) -> list[str]:
-        return [
-            "role",
-            "content",
-            "attachments",
-            "metadata",
-        ]
-
-    def map_openai_params_create_message_params(
-        self, non_default_params: Mapping[str, object], optional_params: dict[str, object]
-    ):
-        for param, value in non_default_params.items():
-            if param == "role":
-                optional_params["role"] = value
-            if param == "metadata":
-                optional_params["metadata"] = value
-            elif param == "content":  # only string accepted
-                if isinstance(value, str):
-                    optional_params["content"] = value
-                else:
-                    raise litellm.utils.UnsupportedParamsError(
-                        message="Azure only accepts content as a string.",
-                        status_code=400,
-                    )
-            elif param == "attachments":  # this is a v2 param. Azure currently supports the old 'file_id's param
-                file_ids: list[str] = []
-                if isinstance(value, list):
-                    for item in value:
-                        if "file_id" in item:
-                            file_ids.append(item["file_id"])
-                        else:
-                            if litellm.drop_params is True:
-                                pass
-                            else:
-                                raise litellm.utils.UnsupportedParamsError(
-                                    message=f"Azure doesn't support {value}. To drop it from the call, set `litellm.drop_params = True.",
-                                    status_code=400,
-                                )
-                else:
-                    raise litellm.utils.UnsupportedParamsError(
-                        message=f"Invalid param. attachments should always be a list. Got={type(value)}, Expected=List. Raw value={value}",
-                        status_code=400,
-                    )
-        return optional_params
-
-
 def check_dynamic_azure_params(
     azure_client_params: Mapping[str, object],
     azure_client: AzureOpenAI | AsyncAzureOpenAI | None,
@@ -1123,7 +1067,10 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             if not isinstance(max_retries, int):
                 raise AzureOpenAIError(status_code=422, message="max retries must be an int")
 
-            auth_params: Final[dict[str, object]] = {**(litellm_params or {})}  # mutable-ok: SDK init takes a dict
+            auth_params: Final[dict[str, object]] = {  # mutable-ok: SDK init takes a dict
+                **(litellm_params or {}),
+                "max_retries": None,
+            }
             if azure_ad_token is not None:
                 auth_params["azure_ad_token"] = azure_ad_token
             if azure_ad_token_provider is not None:
@@ -1211,7 +1158,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             raise e
         except Exception as e:
             error_code: Final[object] = getattr(e, "status_code", None)
-            if error_code is not None:
+            if isinstance(error_code, int):
                 raise AzureOpenAIError(status_code=error_code, message=str(e), response=upstream_error_response(e))
             else:
                 raise AzureOpenAIError(status_code=500, message=str(e))

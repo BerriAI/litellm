@@ -148,7 +148,7 @@ class KeywordTierRule(LiteLLMBaseModel):
         return self
 
 
-MAX_TIER_DEFINITIONS: Final[int] = 8
+MAX_TIER_DEFINITIONS: Final[int] = 32
 MAX_TIER_NAME_CHARS: Final[int] = 64
 MAX_TIER_DESCRIPTION_CHARS: Final[int] = 500
 MAX_CLASSIFICATION_PROMPT_CHARS: Final[int] = 2000

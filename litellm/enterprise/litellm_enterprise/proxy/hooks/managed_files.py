@@ -30,6 +30,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 from fastapi import HTTPException
+from litellm_enterprise.proxy.common_utils.check_batch_cost import UNPOLLED_BATCH_STATUSES
 from litellm_enterprise.proxy.common_utils.managed_object_attribution import creator_billing_context
 from openai import APIConnectionError, AsyncOpenAI
 from openai.types.file_deleted import FileDeleted
@@ -48,6 +49,7 @@ from litellm.constants import (
     MANAGED_OBJECT_STALENESS_CUTOFF_DAYS,
     MAX_FILE_LIST_LIMIT,
     PENDING_RESPONSE_STATUSES,
+    UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
 )
 from litellm.files.types import FileRetrieveCallOptions, FileRetrieveProvider
 from litellm.integrations.custom_logger import CustomLogger
@@ -59,6 +61,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     extract_file_metadata,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import gemini_media_source
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
 from litellm.llms.base_llm.files.transformation import BaseFileEndpoints, FileListModelScope
 from litellm.llms.base_llm.managed_resources.isolation import (
@@ -157,6 +160,15 @@ else:
     Span = Any
     InternalUsageCache = Any
     PrismaClient = Any
+
+
+def _status_would_hide_batch_from_cost_poller(request_metadata: object, batch: LiteLLMBatch) -> bool:
+    metadata: Final = as_str_mapping(request_metadata)
+    if metadata is None or batch.status not in UNPOLLED_BATCH_STATUSES:
+        return False
+    if metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is True:
+        return True
+    return bool(_is_base64_encoded_unified_file_id(batch.id)) and metadata.get("batch_ignore_default_logging") is True
 
 
 def _sanitized_parse_error(e: Exception) -> str:
@@ -882,6 +894,11 @@ def _storable_text(text: str) -> str:
     return text.replace(_POSTGRES_UNSTORABLE_CHARACTER, "")
 
 
+def _storable_end_user_id(end_user_id: str | None) -> str | None:
+    """An id Postgres cannot store names no customer row, and stripping it could name someone else's."""
+    return None if end_user_id is None or _POSTGRES_UNSTORABLE_CHARACTER in end_user_id else end_user_id
+
+
 def _storable_json_value(value: JsonValue) -> JsonValue:
     if isinstance(value, str):
         return _storable_text(value)
@@ -1111,6 +1128,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         create_if_missing: bool = True,
         batch_processed: bool = False,
         creating_model_id: str | None = None,
+        keep_stored_status: bool = False,
     ) -> None:
         """Persist a managed object row, caching it and upserting it in the DB.
 
@@ -1122,8 +1140,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         than overwriting it with whichever deployment served the retrieve.
 
         persist_attribution is set only by the batch and background response creates,
-        the callers that can speak for the creator; it gates the api_key, request_tags, and,
-        for a response, end_user_id columns that the cost poll jobs bill against, so a later poll or
+        the callers that can speak for the creator; it gates the api_key, request_tags, and
+        end_user_id columns that the cost poll jobs bill against, so a later poll or
         retrieve of the same object cannot record itself as the paying key. Like created_by and team_id,
         they are written only in the upsert create branch, never on update.
 
@@ -1139,6 +1157,10 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         batch_processed is set by callers that have already billed the batch
         themselves, so CheckBatchCost skips the row instead of billing it twice.
         It is written only in the upsert create branch.
+
+        keep_stored_status leaves the status column alone on update while file_object
+        still takes the new status, for an ended batch the cost poller has yet to bill,
+        since the poll query skips rows whose status column says the batch ended.
         """
         verbose_logger.info(f"Storing LiteLLM Managed {file_purpose} object with id={unified_object_id} in cache")
         managed_database: Final = _managed_database(self.prisma_client)
@@ -1166,7 +1188,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         from prisma import Json
 
         api_key = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict) or None
-        end_user_id: Final = user_api_key_dict.end_user_id if file_purpose == "response" else None
+        end_user_id: Final = _storable_end_user_id(user_api_key_dict.end_user_id)
         billing_context: Final = creator_billing_context(user_api_key_dict) if persist_attribution else None
         attribution_columns = (
             {
@@ -1181,7 +1203,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         # FIX: Update status and file_object on every operation to keep state in sync
         update_columns: Final = {
             "file_object": postgres_storable_json(stored_object),
-            "status": file_object.status,
+            **({} if keep_stored_status else {"status": file_object.status}),
             "updated_by": user_api_key_dict.user_id,
         }
         if not create_if_missing:
@@ -2137,11 +2159,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 )
                 data["model_file_id_mapping"] = model_file_id_mapping
 
-            # Check access for file_search vector_store_ids
-            if tools:
-                unified_vs_ids = self.get_vector_store_ids_from_file_search_tools(tools)
-                if unified_vs_ids:
-                    await self.check_vector_store_ids_access(unified_vs_ids, user_api_key_dict)
+            await self.check_responses_vector_store_access(data, user_api_key_dict)
             create_request: Final = _REQUEST_FIELDS.validate_python(data)
             if _is_streamed_background_create(create_request):
                 return _with_managed_background_marker(create_request)
@@ -2170,6 +2188,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             input_file_id = cast(Optional[str], data.get("input_file_id"))
             if input_file_id:
                 await self.check_file_ids_access((input_file_id,), user_api_key_dict)
+                if not _is_base64_encoded_unified_file_id(input_file_id):
+                    await self.enforce_provider_file_access(input_file_id, user_api_key_dict)
                 model_file_id_mapping = await self.get_model_file_id_mapping(
                     [input_file_id], user_api_key_dict.parent_otel_span
                 )
@@ -2323,7 +2343,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         - A string (no files)
         - A list of input items, where each item can have:
           - type: "input_file" with file_id
-          - content: a list that can contain items with type: "input_file" and file_id
+          - content: a list whose parts of any type (input_file, input_image, input_video_reference) can have a file_id
         """
         file_ids: List[str] = []
 
@@ -2343,11 +2363,10 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 if isinstance(file_id, str) and file_id:
                     file_ids.append(file_id)
 
-            # Check for input_file in content array
             content = item.get("content")
             if isinstance(content, list):
                 for content_item in content:
-                    if isinstance(content_item, dict) and content_item.get("type") == "input_file":
+                    if isinstance(content_item, dict):
                         file_id = content_item.get("file_id")
                         if isinstance(file_id, str) and file_id:
                             file_ids.append(file_id)
@@ -2413,6 +2432,19 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                     vs_ids.append(vs_id)
 
         return vs_ids
+
+    async def check_responses_vector_store_access(
+        self, data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+    ) -> None:
+        tools: Final = data.get("tools")
+        unified_vs_ids: Final = self.get_vector_store_ids_from_file_search_tools(
+            [
+                *(tools if isinstance(tools, list) else []),
+                *map(dict, configuration_update_tool_definitions(data.get("input"))),
+            ]
+        )
+        if unified_vs_ids:
+            await self.check_vector_store_ids_access(unified_vs_ids, user_api_key_dict)
 
     async def check_vector_store_ids_access(
         self,
@@ -2729,7 +2761,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                             owner=user_api_key_dict,
                             litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
                         )
-            request_metadata: Final = data.get("litellm_metadata")
+            request_metadata: Final = cast(object, data.get("litellm_metadata"))
+            keep_stored_status: Final = _status_would_hide_batch_from_cost_poller(request_metadata, response)
             await self.store_unified_object_id(
                 unified_object_id=response.id,
                 file_object=response,
@@ -2737,10 +2770,13 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 model_object_id=original_response_id,
                 file_purpose="batch",
                 user_api_key_dict=user_api_key_dict,
-                request_tags=request_tags_from_metadata(request_metadata if isinstance(request_metadata, dict) else {}),
+                request_tags=request_tags_from_metadata(
+                    request_metadata if isinstance(request_metadata, dict) else {}
+                ),
                 persist_attribution=is_batch_create,
                 create_if_missing=is_batch_create,
                 creating_model_id=model_id if is_batch_create else None,
+                keep_stored_status=keep_stored_status,
             )
             if not is_batch_create:
                 await self.store_batch_output_file_ownership(

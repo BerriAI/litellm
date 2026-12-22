@@ -12,11 +12,17 @@ const SETTINGS = "mcp_tool_search_settings";
 const UPDATE_PATH = `/update/${SETTINGS}`;
 const KEYWORD_DEFAULTS: ToolSearchSettings = {
   embedding_model: null,
+  rerank_model: null,
   top_k: 5,
   similarity_threshold: 0,
   core_tools: [],
 };
-const SEEDED: ToolSearchSettings = { ...KEYWORD_DEFAULTS, top_k: 3, core_tools: ["seeded_tool"] };
+const SEEDED: ToolSearchSettings = {
+  ...KEYWORD_DEFAULTS,
+  rerank_model: "seeded-reranker",
+  top_k: 3,
+  core_tools: ["seeded_tool"],
+};
 
 async function openToolSearch(page: PlaywrightPage): Promise<Locator> {
   await page.goto(`${rootPath()}/ui/mcp-servers/`);
@@ -57,6 +63,7 @@ test.describe("MCP tool search settings", () => {
     await save.click();
     expect((await saved).postDataJSON()).toEqual({
       embedding_model: null,
+      rerank_model: "seeded-reranker",
       top_k: 12,
       similarity_threshold: 0,
       core_tools: ["alpha", "beta"],

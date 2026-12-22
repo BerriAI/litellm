@@ -7,7 +7,7 @@ import pytest
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.cost_calculator import default_image_cost_calculator
+from litellm.cost.shared.image_pricing import default_image_cost_calculator
 from litellm.types.utils import ModelInfo
 
 REPO_ROOT: Final = Path(__file__).parents[2]

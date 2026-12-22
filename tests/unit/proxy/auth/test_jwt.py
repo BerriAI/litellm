@@ -266,6 +266,19 @@ def test_jwt_user_takes_its_role_and_limits_from_its_user_row(
     )
 
 
+@pytest.mark.parametrize(("is_proxy_admin", "expected"), [(False, 2), (True, None)])
+def test_jwt_user_carries_its_parallel_request_cap_unless_it_is_a_proxy_admin(
+    jwt_identity: Callable[..., RustIdentity.Jwt], is_proxy_admin: bool, expected: int | None
+) -> None:
+    user: Final = LiteLLM_UserTable(user_id="u", user_role="internal_user", max_parallel_requests=2)
+
+    token: Final = proxy_jwt.auth_from_result(
+        proxy_jwt.jwt_result(jwt_identity(user=user, is_proxy_admin=is_proxy_admin), "jwt")
+    )
+
+    assert token.user_max_parallel_requests == expected
+
+
 def test_jwt_result_carries_every_row_the_identity_names(
     jwt_identity: Callable[..., RustIdentity.Jwt],
 ) -> None:
@@ -297,6 +310,15 @@ def test_jwt_result_carries_every_row_the_identity_names(
         result["end_user_object"],
     ) == ("jwt", team, membership, org, end_user)
     assert proxy_jwt.auth_from_result(result).team_tpm_limit == 9
+
+
+def test_only_direct_jwt_admission_proves_the_calling_agent(jwt_identity: Callable[..., RustIdentity.Jwt]) -> None:
+    from litellm.proxy.memory.scoped import has_identity
+
+    token: Final = proxy_jwt.auth_from_result(proxy_jwt.jwt_result(jwt_identity(agent_id="a"), "jwt"))
+    assert has_identity(token)
+    assert not has_identity(type(token).model_validate({**token.model_dump(), "jwt_agent_id": "a"}))
+    assert not has_identity(token.model_copy(update={"agent_id": "b"}))
 
 
 def test_delegated_managed_agent_carries_its_one_shot_proof(

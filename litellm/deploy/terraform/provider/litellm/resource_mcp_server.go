@@ -135,11 +135,76 @@ func resourceLiteLLMMCPServer() *schema.Resource {
 				RequiredWith: []string{"client_secret_wo"},
 				Description:  "Version of client_secret_wo. Change it whenever client_secret_wo changes to trigger an update.",
 			},
+			"aws_access_key_id": {
+				Type:        schema.TypeString,
+				Optional:    true,
+				Sensitive:   true,
+				Description: "AWS access key ID for aws_sigv4 authentication",
+			},
+			"aws_secret_access_key_wo": {
+				Type:         schema.TypeString,
+				Optional:     true,
+				WriteOnly:    true,
+				Sensitive:    true,
+				RequiredWith: []string{"aws_secret_access_key_wo_version"},
+				Description: "Write-only AWS secret access key for aws_sigv4 authentication. Sent on creation, when switching " +
+					"to aws_sigv4, or when aws_secret_access_key_wo_version changes. Never written to plan or state. " +
+					"Requires Terraform 1.11 or later.",
+			},
+			"aws_secret_access_key_wo_version": {
+				Type:         schema.TypeInt,
+				Optional:     true,
+				RequiredWith: []string{"aws_secret_access_key_wo"},
+				Description:  "Version of aws_secret_access_key_wo. Change it whenever aws_secret_access_key_wo changes to trigger an update.",
+			},
+			"aws_session_token_wo": {
+				Type:         schema.TypeString,
+				Optional:     true,
+				WriteOnly:    true,
+				Sensitive:    true,
+				RequiredWith: []string{"aws_session_token_wo_version"},
+				Description: "Write-only AWS session token for temporary aws_sigv4 credentials. Sent on creation, when switching " +
+					"to aws_sigv4, or when aws_session_token_wo_version changes. Never written to plan or state. " +
+					"Requires Terraform 1.11 or later.",
+			},
+			"aws_session_token_wo_version": {
+				Type:         schema.TypeInt,
+				Optional:     true,
+				RequiredWith: []string{"aws_session_token_wo"},
+				Description:  "Version of aws_session_token_wo. Change it whenever aws_session_token_wo changes to trigger an update.",
+			},
+			"aws_region_name": {
+				Type:        schema.TypeString,
+				Optional:    true,
+				Description: "AWS region name used for aws_sigv4 request signing",
+			},
+			"aws_service_name": {
+				Type:        schema.TypeString,
+				Optional:    true,
+				Description: "AWS service name used for aws_sigv4 request signing",
+			},
+			"aws_role_name": {
+				Type:        schema.TypeString,
+				Optional:    true,
+				Description: "AWS IAM role ARN to assume via STS for aws_sigv4 authentication",
+			},
+			"aws_session_name": {
+				Type:        schema.TypeString,
+				Optional:    true,
+				Description: "Session name passed to STS AssumeRole when aws_role_name is set",
+			},
 			"mcp_access_groups": {
 				Type:        schema.TypeList,
 				Optional:    true,
 				Elem:        &schema.Schema{Type: schema.TypeString},
 				Description: "List of access groups for the MCP server",
+			},
+			"allowed_tools": {
+				Type:        schema.TypeList,
+				Optional:    true,
+				Computed:    true,
+				Elem:        &schema.Schema{Type: schema.TypeString},
+				Description: "List of tool names allowed to be called on this MCP server",
 			},
 			"command": {
 				Type:        schema.TypeString,
