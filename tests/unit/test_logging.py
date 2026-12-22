@@ -3,9 +3,11 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import importlib
 import json
 import logging
 import re
+import secrets
 import sys
 import threading
 import time
@@ -51,6 +53,7 @@ from litellm._logging import (
     verbose_logger,
     verbose_proxy_logger,
     verbose_router_logger,
+    verbose_stdout_text,
 )
 from litellm.constants import LITELLM_TRUNCATED_PAYLOAD_FIELD
 from litellm.proxy.common_utils.banner import LITELLM_BANNER
@@ -2593,3 +2596,88 @@ def test_json_logs_leave_the_active_request_trace_id_off_garbage_collection_reco
 
     assert ["trace_id" in record for record in _stderr_records(capfd)] == [False]
 
+
+_FORGING_TEXT: Final = "ok\r\nFORGED-LOG-LINE\u2028FORGED-LOG-LINE\x85FORGED-LOG-LINE\x1b]0;title\x07\x9b2J"
+_RAW_CONTROL_CHARACTER: Final = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")
+_VERBOSE_STDOUT_SINKS: Final = (
+    ("litellm._logging", "print_verbose"),
+    ("litellm.utils", "print_verbose"),
+    ("litellm.main", "print_verbose"),
+    ("litellm.caching.caching", "print_verbose"),
+    ("litellm.litellm_core_utils.streaming_handler", "print_verbose"),
+    ("litellm.proxy.utils", "print_verbose"),
+    ("litellm.proxy.hooks.batch_redis_get", "_PROXY_BatchRedisRequests"),
+    ("litellm.proxy.hooks.prompt_injection_detection", "_OPTIONAL_PromptInjectionDetection"),
+    ("litellm.proxy.hooks.parallel_request_limiter", "_PROXY_MaxParallelRequestsHandler"),
+    ("litellm.enterprise.enterprise_hooks.banned_keywords", "ENTERPRISE_BannedKeywords"),
+    ("litellm.enterprise.enterprise_hooks.blocked_user_list", "ENTERPRISE_BlockedUserList"),
+    ("litellm.enterprise.enterprise_hooks.google_text_moderation", "ENTERPRISE_GoogleTextModeration"),
+    ("litellm_enterprise.enterprise_callbacks.llama_guard", "_ENTERPRISE_LlamaGuard"),
+    ("litellm_enterprise.enterprise_callbacks.llm_guard", "_ENTERPRISE_LLMGuard"),
+)
+
+
+def _secret_shaped_key() -> str:
+    return "-".join(("sk", "proj", secrets.token_hex(24)))
+
+
+def _verbose_stdout_sink(module_name: str, attribute: str) -> Callable[[object], None]:
+    target: Final = getattr(importlib.import_module(module_name), attribute)
+    return object.__new__(target).print_verbose if isinstance(target, type) else target
+
+
+@pytest.mark.parametrize(("module_name", "attribute"), _VERBOSE_STDOUT_SINKS)
+def test_verbose_stdout_hides_the_api_key_and_keeps_each_print_on_one_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], module_name: str, attribute: str
+) -> None:
+    monkeypatch.setattr(litellm, "set_verbose", True)
+    monkeypatch.setattr("litellm._logging.set_verbose", True)
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+    api_key: Final = _secret_shaped_key()
+
+    _verbose_stdout_sink(module_name, attribute)(f"model call details: {{'api_key': '{api_key}'}} {_FORGING_TEXT}")
+
+    out: Final = capsys.readouterr().out
+    assert api_key not in out
+    assert "FORGED-LOG-LINE" in out
+    assert [line for line in out.splitlines() if line.startswith("FORGED-LOG-LINE")] == []
+    assert _RAW_CONTROL_CHARACTER.search(out) is None
+
+
+@pytest.mark.parametrize(
+    ("printed", "expected"),
+    [
+        ("\033[92mRequest to litellm:\033[0m", "Request to litellm:"),
+        ("a\tb", "a\tb"),
+        ("a\r\nb\vc\fd\x1ce\x85f\u2028g\u2029h", "a\\r\\nb\\x0bc\\x0cd\\x1ce\\x85f\\u2028g\\u2029h"),
+        ("a\x00b\x1b]0;t\x07c\x7fd\x9be", "a?b?]0;t?c?d?e"),
+    ],
+)
+def test_verbose_stdout_text_escapes_line_breaks_and_replaces_other_control_characters(
+    monkeypatch: pytest.MonkeyPatch, printed: str, expected: str
+) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+
+    assert verbose_stdout_text(printed) == expected
+
+
+def test_verbose_stdout_text_keeps_one_line_when_secret_redaction_is_turned_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", False)
+    api_key: Final = _secret_shaped_key()
+
+    assert verbose_stdout_text(f"{api_key}\r\nFORGED-LOG-LINE") == f"{api_key}\\r\\nFORGED-LOG-LINE"
+
+
+def test_plain_formatter_keeps_a_logged_value_on_one_line_and_the_traceback_below_it() -> None:
+    try:
+        raise ValueError("boom")
+    except ValueError:
+        record: Final = _make_record(logging.ERROR, "model=%s", args=(_FORGING_TEXT,), exc_info=sys.exc_info())
+
+    lines: Final = CorrelationPlainFormatter(_PLAIN_LOG_FORMAT).format(record).splitlines()
+
+    assert lines[0].endswith("model=ok\\r\\nFORGED-LOG-LINE\\u2028FORGED-LOG-LINE\\x85FORGED-LOG-LINE?]0;title??2J")
+    assert [line for line in lines if line.startswith("FORGED-LOG-LINE")] == []
+    assert (lines[1], lines[-1]) == ("Traceback (most recent call last):", "ValueError: boom")

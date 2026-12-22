@@ -164,7 +164,7 @@ from litellm import (
     Router,
 )
 from litellm._internal_context import service_target
-from litellm._logging import redact_string, verbose_proxy_logger
+from litellm._logging import redact_string, verbose_proxy_logger, verbose_stdout_text
 from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm._uuid import uuid
 from litellm.caching.caching import DualCache, RedisCache
@@ -550,7 +550,7 @@ def print_verbose(print_statement: object):
 
     verbose_proxy_logger.debug("%s\n%s", print_statement, traceback.format_exc())
     if litellm.set_verbose:
-        print(f"LiteLLM Proxy: {redact_string(str(print_statement))}")  # noqa: T201
+        print(f"LiteLLM Proxy: {verbose_stdout_text(print_statement)}")  # noqa: T201
 
 
 def _get_email_logger_class():

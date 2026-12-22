@@ -34,6 +34,7 @@ from typing_extensions import NotRequired, TypedDict
 import litellm
 from litellm import verbose_logger
 from litellm._internal_context import is_resent_failure
+from litellm._logging import verbose_stdout_text
 from litellm._uuid import uuid
 from litellm.constants import (
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
@@ -459,7 +460,7 @@ def is_async_iterable(obj: object) -> bool:
 def print_verbose(print_statement: object):
     try:
         if litellm.set_verbose:
-            print(print_statement)  # noqa: T201
+            print(verbose_stdout_text(print_statement))  # noqa: T201
     except Exception:
         pass
 

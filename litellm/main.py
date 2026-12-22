@@ -41,7 +41,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, Union, cast, get_args
 
 from litellm._internal_context import is_resent_failure
-from litellm._logging import redact_string
+from litellm._logging import redact_string, verbose_stdout_text
 from litellm._uuid import uuid
 
 if TYPE_CHECKING:
@@ -8864,7 +8864,7 @@ def print_verbose(print_statement: object):
     try:
         verbose_logger.debug(print_statement)
         if litellm.set_verbose:
-            print(print_statement)  # noqa: T201
+            print(verbose_stdout_text(print_statement))  # noqa: T201
     except Exception:
         pass
 

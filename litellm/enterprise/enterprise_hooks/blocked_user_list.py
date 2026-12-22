@@ -14,7 +14,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._internal_context import with_service_target
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_proxy_logger, verbose_stdout_text
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import LiteLLM_EndUserTable, UserAPIKeyAuth
@@ -60,7 +60,7 @@ class ENTERPRISE_BlockedUserList(CustomLogger):
             verbose_proxy_logger.debug(print_statement)
 
         if litellm.set_verbose is True:
-            print(print_statement)  # noqa
+            print(verbose_stdout_text(print_statement))  # noqa
 
     @with_service_target(AUTH_OBJECTS_TARGET)
     async def async_pre_call_hook(

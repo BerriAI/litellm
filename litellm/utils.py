@@ -63,7 +63,7 @@ from litellm._lazy_imports import (
     get_openai_tokenizer_encoding,
     get_token_counter_new,
 )
-from litellm._logging import redact_secrets
+from litellm._logging import redact_secrets, verbose_stdout_text
 from litellm._uuid import uuid
 from litellm.constants import (
     DEFAULT_CHAT_COMPLETION_PARAM_VALUES,
@@ -672,7 +672,7 @@ def print_verbose(
         elif log_level == "ERROR":
             verbose_logger.error(print_statement)
         if litellm.set_verbose is True and logger_only is False:
-            print(print_statement)  # noqa: T201
+            print(verbose_stdout_text(print_statement))  # noqa: T201
     except Exception:
         pass
 

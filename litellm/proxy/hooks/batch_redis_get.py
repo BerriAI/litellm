@@ -9,7 +9,7 @@ from typing import Final, Literal
 from fastapi import HTTPException
 
 import litellm
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_proxy_logger, verbose_stdout_text
 from litellm.caching.caching import DualCache, InMemoryCache, RedisCache, response_cache_phase
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -31,7 +31,7 @@ class _PROXY_BatchRedisRequests(CustomLogger):
         if debug_level == "DEBUG" or debug_level == "INFO":
             verbose_proxy_logger.debug(print_statement)
         if litellm.set_verbose is True:
-            print(print_statement)  # noqa: T201
+            print(verbose_stdout_text(print_statement))  # noqa: T201
 
     async def async_pre_call_hook(
         self,

@@ -726,6 +726,27 @@ def terminal_text(message: str) -> str:
     return message if _terminal_colors(sys.stdout, sys.stderr) else _ANSI_ESCAPE.sub("", message)
 
 
+_COLOR_OR_CONTROL_CHARACTER: Final = re.compile(r"(\x1b\[[0-9;]*m)|[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]")
+_LINE_BREAK_ESCAPES: Final = MappingProxyType(
+    {
+        line_break: line_break.encode("unicode_escape").decode("ascii")
+        for line_break in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+    }
+)
+
+
+def _escaped_control_character(match: "re.Match[str]") -> str:
+    return match.group(1) or _LINE_BREAK_ESCAPES.get(match.group(), "?")
+
+
+def _single_line_text(text: str) -> str:
+    return _COLOR_OR_CONTROL_CHARACTER.sub(_escaped_control_character, text)
+
+
+def verbose_stdout_text(value: object) -> str:
+    return _single_line_text(terminal_text(redact_secrets(str(value))))
+
+
 def _plain_log_format(stdout: TextIO | None, stderr: TextIO | None) -> str:
     """The plain-text log format, colorized only when both streams are an interactive terminal."""
     return _COLOR_LOG_FORMAT if _terminal_colors(stdout, stderr) else _PLAIN_LOG_FORMAT
@@ -964,7 +985,13 @@ class CorrelationPlainFormatter(logging.Formatter):
     Mirrors JsonFormatter's handling of these two fields so request_correlation_in_logs
     behaves the same whether or not json_logs is enabled. Unless it was built with the color format,
     it also drops the ANSI color codes a message carries, which a piped log would store as text.
+    It keeps each message on one line, so a logged value cannot start a forged log line.
     """
+
+    def formatMessage(self, record: logging.LogRecord) -> str:
+        message: Final = record.message if _is_redacted(record) else redact_string(record.message)
+        record.message = _single_line_text(message)  # rebind-ok: Formatter.format sets it right before this call
+        return super().formatMessage(record)
 
     def format(self, record: logging.LogRecord) -> str:
         rendered: Final = super().format(record)
@@ -1402,7 +1429,7 @@ def print_verbose(print_statement: object, *args: object) -> None:
         if not set_verbose:
             return
         message: Final = str(print_statement) % args if args else str(print_statement)
-        print(redact_secrets(message))  # noqa: T201
+        print(verbose_stdout_text(message))  # noqa: T201
     except Exception:
         pass
 

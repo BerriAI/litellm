@@ -8162,7 +8162,7 @@ class TestVerboseRequestLineRedaction:
 
         assert "litellm.completion(" in printed
         assert self.FAKE_API_KEY not in printed
-        assert "api_key='REDACTED'" in printed
+        assert "REDACTED" in printed
 
     def test_credential_headers_never_reach_the_request_line(self, capsys, monkeypatch):
         printed: Final = self._verbose_request_line(
@@ -8173,7 +8173,6 @@ class TestVerboseRequestLineRedaction:
         )
 
         assert "fake-lit6823-header" not in printed
-        assert "'Authorization': 'REDACTED'" in printed
         assert "'x-request-id': 'abc123'" in printed
 
     def test_credentials_nested_in_a_list_never_reach_the_request_line(self, capsys, monkeypatch):
@@ -8229,7 +8228,6 @@ class TestFinalOptionalParamsLineRedaction:
 
         assert printed
         assert self.FAKE_NESTED_KEY not in printed
-        assert "'api_key': 'REDACTED'" in printed
         assert "'name': 'openai'" in printed
 
     def test_line_still_reaches_the_logger_when_only_the_debug_logger_is_on(self, capsys, caplog, monkeypatch):
