@@ -32,6 +32,7 @@ pub(crate) fn request(model: &str, body: DecisionsBody) -> DecisionsRequest {
         drop_params: false,
         deployment: DeploymentCapabilities::default(),
         catalog: CatalogFacts::default(),
+        vertex: Default::default(),
         pricing: None,
     }
 }

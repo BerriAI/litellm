@@ -2,6 +2,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use litellm_auth::{AuthServices, VertexParams};
+use litellm_auth_gcp::{google::OnGce, vertex::VertexLoginService};
 use litellm_cost::candidates::{TokenCall, TokenPricing, price_token_call};
 use litellm_cost::receipt::Receipt;
 use litellm_host::interceptors::{
@@ -29,11 +31,16 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 const UNREACHABLE_BASE: &str = "http://127.0.0.1:1";
 
 fn route(secrets: RecordingSecrets) -> DecisionsRoute {
+    route_with_auth(secrets, AuthServices::default())
+}
+
+fn route_with_auth(secrets: RecordingSecrets, auth: AuthServices) -> DecisionsRoute {
     let resources = resources();
     let http = provider_http(&resources, &http_config());
     DecisionsRoute::new(
         http.clone(),
         MediaFetcher::for_test(http),
+        Arc::new(auth),
         Arc::new(secrets),
     )
 }
@@ -78,6 +85,7 @@ fn call() -> DecisionsRequest {
         drop_params: false,
         deployment: DeploymentCapabilities::default(),
         catalog: CatalogFacts::default(),
+        vertex: VertexParams::default(),
         pricing: None,
     }
 }
@@ -484,7 +492,9 @@ impl TokenPricing for CatalogPricing {
         let context = litellm_model_catalog::PricingContext {
             rules: self.0.capability_rules().clone(),
             names: litellm_model_catalog::KnownNames {
-                providers: ["hosted_vllm".to_owned(), "parallel_ai".to_owned()].into(),
+                providers: ["hosted_vllm", "parallel_ai", "vertex_ai"]
+                    .map(str::to_owned)
+                    .into(),
                 renamed_models: Default::default(),
             },
             config: Default::default(),
@@ -769,6 +779,144 @@ async fn headers_forwarded_for_another_provider_are_not_sent() {
     );
 }
 
+fn on_gce() -> AuthServices {
+    AuthServices {
+        vertex_login: VertexLoginService::new(Arc::new(OnGce {
+            project: "login-project",
+            token: "google-token",
+        })),
+        ..AuthServices::default()
+    }
+}
+
+fn vertex_regions() -> Vec<String> {
+    ["global", "us", "eu"].map(str::to_owned).into()
+}
+
+#[rstest]
+#[case::in_a_single_region(Some("us-central1"), "us", 1.1e-4)]
+#[case::in_a_region_the_model_is_not_served_in(Some("asia-east1"), "global", 1e-4)]
+#[case::with_no_location(None, "global", 1e-4)]
+#[tokio::test]
+async fn a_keyless_vertex_call_signs_in_to_google_and_is_priced_where_it_is_served(
+    mut call: DecisionsRequest,
+    #[case] location: Option<&str>,
+    #[case] served: &str,
+    #[case] expected: f64,
+) {
+    let server = upstream(ResponseTemplate::new(200).set_body_json(json!({
+        "answers": {"urgent": {"type": "noul", "noul": 0.9}},
+        "usage": {"total_input_tokens": 1000, "total_output_tokens": 20},
+    })))
+    .await;
+    call.model = "vertex_ai/gemini-decision-2".to_owned();
+    call.api_base = Some(server.uri());
+    call.api_key = None;
+    call.catalog.supported_regions = vertex_regions();
+    call.vertex.vertex_location = location.map(str::to_owned);
+    call.pricing = Some(PricingIdentity::default());
+    let pricing = CatalogPricing(
+        litellm_model_catalog::Catalog::parse(
+            json!({"vertex_ai/gemini-decision-2": {
+                "litellm_provider": "vertex_ai",
+                "mode": "decisions",
+                "input_cost_per_token": 1e-7,
+                "output_cost_per_token": 0.0,
+                "regional_endpoint_uplift_multiplier": 1.1,
+            }})
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap()
+        .value,
+    );
+    let settled = Settled::default();
+
+    route_with_auth(RecordingSecrets::empty(), on_gce())
+        .with_pricing(Arc::new(pricing))
+        .execute(call, &settled, None)
+        .await
+        .unwrap();
+
+    let [request] = <[Request; 1]>::try_from(sent(&server).await).unwrap();
+    assert_eq!(
+        request.url.path(),
+        format!("/v1/projects/login-project/locations/{served}/decisions")
+    );
+    assert_eq!(request.headers["authorization"], "Bearer google-token");
+    assert_eq!(request.headers["x-goog-user-project"], "login-project");
+    let [cost] = <[Cost; 1]>::try_from(settled.0.into_inner().unwrap()).unwrap();
+    let total = priced_total(&cost).expect("the call is priced");
+    assert!((total - expected).abs() < 1e-12, "{total} vs {expected}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_vertex_call_with_its_own_token_takes_the_project_of_the_default_credentials(
+    mut call: DecisionsRequest,
+) {
+    let server = upstream(ResponseTemplate::new(200).set_body_json(json!({
+        "answers": {"urgent": {"type": "noul", "noul": 0.9}},
+    })))
+    .await;
+    call.model = "vertex_ai/gemini-decision-2".to_owned();
+    call.api_base = Some(server.uri());
+    call.api_key = Some(SecretValue::new("own-token"));
+
+    route_with_auth(RecordingSecrets::empty(), on_gce())
+        .execute(call, &(), None)
+        .await
+        .unwrap();
+
+    let [request] = <[Request; 1]>::try_from(sent(&server).await).unwrap();
+    assert_eq!(
+        request.url.path(),
+        "/v1/projects/login-project/locations/global/decisions"
+    );
+    assert_eq!(request.headers["authorization"], "Bearer own-token");
+    assert_eq!(request.headers["x-goog-user-project"], "login-project");
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_vertex_call_with_its_own_token_and_credentials_that_name_no_project_is_refused(
+    mut call: DecisionsRequest,
+) {
+    call.model = "vertex_ai/gemini-decision-2".to_owned();
+    call.api_key = Some(SecretValue::new("own-token"));
+    call.vertex.vertex_credentials = Some(r#"{"type": "service_account"}"#.into());
+
+    let error = route_with_auth(RecordingSecrets::empty(), on_gce())
+        .execute(call, &(), None)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        refusal(error),
+        DecisionsRefusal::Connection { reason } if reason.contains("needs a project")
+    ));
+}
+
+#[rstest]
+#[case::listed_with_another_mode("vertex_ai/gemini-2.5-pro", Some(false))]
+#[case::unlisted("vertex_ai/other", None)]
+#[tokio::test]
+async fn a_vertex_model_that_does_not_decide_is_declined(
+    mut call: DecisionsRequest,
+    #[case] model: &str,
+    #[case] decisions_mode: Option<bool>,
+) {
+    call.model = model.to_owned();
+    call.catalog.decisions_mode = decisions_mode;
+
+    assert!(matches!(decide(call).await, Err(Error::Declined(_))));
+    assert!(!litellm_inference_decisions::serves(
+        model,
+        None,
+        decisions_mode
+    ));
+}
+
 /// A call Python made to a provider, with what it sent and answered, from
 /// `fixtures/python_calls.json`
 fn python_call(name: &str) -> Value {
@@ -810,8 +958,10 @@ fn request_from_kwargs(route: &str, kwargs: &Value, base: &str) -> DecisionsRequ
         catalog: CatalogFacts {
             supports_box_questions: true,
             supports_audio_input: true,
+            supported_regions: vertex_regions(),
             ..CatalogFacts::default()
         },
+        vertex: serde_json::from_value(kwargs.clone()).unwrap(),
         ..call()
     }
 }
@@ -870,6 +1020,9 @@ fn without_nulls(value: Value) -> Value {
 #[case::azure_ai_models_base("azure_ai_models_base")]
 #[case::bivia_shapes_and_abstained_answers("bivia_systemone")]
 #[case::bivia_openai("bivia_openai")]
+#[case::vertex_ai_systemone("vertex_ai_systemone")]
+#[case::vertex_ai_openai_in_us("vertex_ai_openai_in_us")]
+#[case::vertex_ai_blocked("vertex_ai_blocked")]
 #[case::provider_options_stay_from_a_provider_without_them("bivia_options_ignored_by_typesafe")]
 #[case::provider_options_through_a_system_one_hop("bivia_options_through_a_proxy_systemone")]
 #[case::provider_options_through_an_openai_hop("bivia_options_through_a_proxy_openai")]

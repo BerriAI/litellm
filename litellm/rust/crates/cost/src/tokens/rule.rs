@@ -108,7 +108,7 @@ impl Rule {
             }),
             Provider::BedrockMantle => Ok(Self::Bedrock { geo: false }),
             Provider::VertexAi
-                if !VERTEX_TOKEN_PRICED.iter().any(|name| model.contains(name))
+                if !(decisions || VERTEX_TOKEN_PRICED.iter().any(|name| model.contains(name)))
                     || prices_above_128k(row)
                     || (web_search && !model.to_lowercase().contains("claude")) =>
             {
