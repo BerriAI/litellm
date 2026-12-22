@@ -45,6 +45,7 @@ from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.speech.calculator import speech_cost
 from litellm.cost.transcription.calculator import calculate_transcription_cost, deployment_row_transcription_cost
 from litellm.cost.vector_store_search.calculator import vector_store_search_cost
+from litellm.litellm_core_utils.core_helpers import claude_subscription_covers_cost, claude_subscription_usage
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
@@ -94,6 +95,9 @@ def cost_per_token(
     api_base: str | None = None,
     api_key: str | None = None,
     deployment_row: ModelInfo | None = None,
+    *,
+    anthropic_auth_type: str | None = None,
+    completion_window: str | None = None,  # for OpenAI background completion window discounts ("2h", "8h")
 ) -> tuple[float, float]:
     """
     Calculates the cost per token for a given model, prompt tokens, and completion tokens.
@@ -136,6 +140,14 @@ def cost_per_token(
     caller_priced: Final = _caller_priced_cost(
         model=model,
         custom_llm_provider=custom_llm_provider,
+        subscription_chat_usage=(
+            custom_cost_per_token is not None
+            and custom_llm_provider in (None, "anthropic")
+            and (
+                anthropic_auth_type == "claude_subscription"
+                or claude_subscription_usage({"custom_llm_provider": "anthropic"}, response) is not None
+            )
+        ),
         usage_object=usage_object,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
@@ -165,7 +177,20 @@ def cost_per_token(
             response=response,
             deployment_row=deployment_row,
             completion_characters=completion_characters,
+            completion_window=completion_window,
         )
+
+    if (
+        anthropic_auth_type == "claude_subscription"
+        and custom_llm_provider in (None, "anthropic")
+        and claude_subscription_covers_cost(
+            claude_subscription_usage(
+                {"custom_llm_provider": "anthropic", "litellm_params": {"anthropic_auth_type": anthropic_auth_type}},
+                response,
+            )
+        )
+    ):
+        return 0.0, 0.0
 
     key: Final = _cost_map_key(model, custom_llm_provider, region_name)
     call: Final = _PricedCall(
@@ -189,6 +214,7 @@ def cost_per_token(
         bedrock_model_info=bedrock_model_info,
         api_base=api_base,
         api_key=api_key,
+        completion_window=completion_window,
     )
 
     call_type_priced: Final = _call_type_cost(call)
@@ -238,12 +264,14 @@ class _PricedCall:
     bedrock_model_info: ModelInfo | None
     api_base: str | None
     api_key: str | None
+    completion_window: str | None
 
 
 def _caller_priced_cost(
     *,
     model: object,
     custom_llm_provider: str | None,
+    subscription_chat_usage: bool,
     usage_object: Usage | None,
     prompt_tokens: int,
     completion_tokens: int,
@@ -275,12 +303,15 @@ def _caller_priced_cost(
         or (not usage_read and bool(cache_read_input_tokens))
         or (not usage_creation and bool(cache_creation_input_tokens))
     )
-    copilot_chat_usage: Final = usage_object is not None and (
-        custom_llm_provider == "github_copilot"
+    # Both clients include cache reads and writes in prompt_tokens even when they also
+    # expose Anthropic's top-level counters. Raw counters without a Usage object stay additive.
+    prompt_includes_cache: Final = usage_object is not None and (
+        subscription_chat_usage
+        or custom_llm_provider == "github_copilot"
         or (custom_llm_provider is None and isinstance(model, str) and model.startswith("github_copilot/"))
     )
     cache_tokens_outside_prompt: Final = (
-        cache_read_tokens + cache_creation_tokens if anthropic_style and not copilot_chat_usage else 0
+        cache_read_tokens + cache_creation_tokens if anthropic_style and not prompt_includes_cache else 0
     )
 
     priced: Final = _cost_per_token_custom_pricing_helper(
@@ -312,6 +343,7 @@ def _override_row_cost(
     response: object | None,
     deployment_row: ModelInfo | None,
     completion_characters: int | None,
+    completion_window: str | None,
 ) -> tuple[float, float]:
     """Price the call from the row the caller passed as `requested_model_info_override`, skipping the cost map."""
     if call_type in _RERANK_CALL_TYPES:
@@ -379,6 +411,7 @@ def _override_row_cost(
         data_residency=data_residency,
         vertex_location=vertex_location,
         model_info=row,
+        completion_window=completion_window,
     )
     if custom_llm_provider == "gemini":
         return prompt_cost, completion_cost + gemini_pricing.cost_per_generated_song(response, row)
@@ -574,7 +607,11 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
             return _bedrock_cost(call)
         case "openai":
             return openai_pricing.cost_per_token(
-                model=model, usage=usage, service_tier=service_tier, data_residency=call.data_residency
+                model=model,
+                usage=usage,
+                service_tier=service_tier,
+                data_residency=call.data_residency,
+                completion_window=call.completion_window,
             )
         case "databricks":
             return databricks_pricing.cost_per_token(model=model, usage=usage, service_tier=service_tier)

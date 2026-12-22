@@ -21,6 +21,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._internal_context import in_unsent_transform
 from litellm.constants import (
+    ANTHROPIC_BILLING_METADATA_PREFIX,
     ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH,
     ANTHROPIC_MAX_USER_ID_LENGTH,
     DEFAULT_MODEL_CREATED_AT_TIME,
@@ -165,6 +166,63 @@ _INFERENCE_PROFILE_MINOR_RE: Final = re.compile(r":\d+$")
 _DATED_RELEASE_SUFFIX_RE: Final = re.compile(r"-\d{8}$")
 _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
+_CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
+_CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"\d{1,6}")
+_CLAUDE_CODE_ENTRYPOINTS: Final = (
+    "unknown",
+    "local_projects",
+    "cli",
+    "mcp",
+    "sdk-cli",
+    "sdk-ts",
+    "sdk-py",
+    "bench",
+    "claude-vscode",
+    "claude-code-github-action",
+    "local-agent",
+    "local_agent",
+    "claude-desktop",
+    "claude-desktop-3p",
+    "remote",
+    "remote_baku",
+    "remote_cowork",
+    "remote_trigger",
+    "remote_cowork_trigger",
+    "remote_desktop",
+    "remote_mobile",
+    "remote_projects",
+    "claude_in_slack",
+    "claude-in-slack",
+    "claude-in-teams",
+    "claude-security",
+    "ssh-remote",
+    "claude-coworker",
+    "claude-coworker-terminal",
+)
+_CLAUDE_CODE_TURN_ORIGINS: Final = (
+    "human",
+    "sdk",
+    "scheduled",
+    "task_notification",
+    "auto_continuation",
+    "peer",
+    "host_synthetic",
+    "system",
+    "unknown",
+)
+_CLAUDE_CODE_BILLING_FIELD_VALUES: Final = MappingProxyType(
+    {
+        "cc_version": re.compile(r"\d+\.\d+\.\d+(?:\.[0-9a-f]{3})?"),
+        "cc_entrypoint": re.compile("|".join(map(re.escape, _CLAUDE_CODE_ENTRYPOINTS))),
+        "cch": re.compile(r"[0-9a-f]{5}"),
+        "cc_is_subagent": re.compile(r"true"),
+        "cc_prompt_id": re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
+        "cc_turn_origin": re.compile("|".join(map(re.escape, _CLAUDE_CODE_TURN_ORIGINS))),
+        "cc_prompt_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_turn_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_gateway": re.compile(r"1|env"),
+    }
+)
 OBJECT_MAPPING_ADAPTER: Final = TypeAdapter(dict[object, object])
 OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _SERVER_TOOL_CALLS_ADAPTER: Final = TypeAdapter(tuple[ChatCompletionAssistantToolCall, ...])
@@ -530,30 +588,67 @@ def _claude_code_billing_fields(text: str) -> tuple[tuple[str, str], ...] | None
     return parsed_fields
 
 
-def is_claude_code_billing_header(text: object) -> bool:
+def _is_claude_code_billing_field(key: str, value: str) -> bool:
+    value_pattern: Final = _CLAUDE_CODE_BILLING_FIELD_VALUES.get(key)
+    return value_pattern is not None and value_pattern.fullmatch(value) is not None
+
+
+def is_claude_code_billing_header(text: object, *, only_claude_code_fields: bool = False) -> bool:
     if not isinstance(text, str):
         return False
     fields: Final = _claude_code_billing_fields(text)
-    return fields is not None and {"cc_version", "cc_entrypoint"} <= {key for key, _ in fields}
+    if fields is None:
+        return False
+    keys: Final = frozenset(key for key, _ in fields)
+    return _CLAUDE_CODE_BILLING_REQUIRED_KEYS <= keys and (
+        not only_claude_code_fields
+        or (len(keys) == len(fields) and all(_is_claude_code_billing_field(key, value) for key, value in fields))
+    )
+
+
+def is_billing_header(text: str) -> bool:
+    return text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+
+
+def is_malformed_billing_header(text: str) -> bool:
+    """Text with the billing prefix that is not Claude Code's attribution. Vertex AI and Bedrock
+    answer 400 to a system prompt that leads with it."""
+    return is_billing_header(text) and not is_claude_code_billing_header(text.partition("\n")[0])
+
+
+def claude_code_billing_header_text(system: object, *, only_claude_code_fields: bool = False) -> str | None:
+    if isinstance(system, str):
+        first_line: Final = system.partition("\n")[0]
+        return (
+            first_line
+            if is_claude_code_billing_header(first_line, only_claude_code_fields=only_claude_code_fields)
+            else None
+        )
+    blocks: Final = as_object_list(system)
+    first_block: Final = as_str_mapping(blocks[0]) if blocks else None
+    if first_block is None or first_block.get("type") != "text":
+        return None
+    first_text: Final = first_block.get("text")
+    return (
+        first_text
+        if isinstance(first_text, str)
+        and is_claude_code_billing_header(first_text, only_claude_code_fields=only_claude_code_fields)
+        else None
+    )
 
 
 def system_without_claude_code_billing_header(
-    system: object,
+    system: object, *, only_claude_code_fields: bool = False
 ) -> str | list[object] | None:  # mutable-ok: translated API system blocks
+    has_billing_header: Final = (
+        claude_code_billing_header_text(system, only_claude_code_fields=only_claude_code_fields) is not None
+    )
     if isinstance(system, str):
-        first_line, _, remainder = system.partition("\n")
-        return remainder if is_claude_code_billing_header(first_line) else system
+        return system.partition("\n")[2] if has_billing_header else system
     blocks: Final = as_object_list(system)
     if blocks is None:
         return None
-    first_block: Final = as_str_mapping(blocks[0]) if blocks else None
-    if (
-        first_block is not None
-        and first_block.get("type") == "text"
-        and is_claude_code_billing_header(first_block.get("text"))
-    ):
-        return list(blocks[1:])
-    return list(blocks)
+    return list(blocks[1:] if has_billing_header else blocks)
 
 
 def _claude_code_billing_texts(system: object) -> tuple[str, ...] | None:
@@ -2390,13 +2485,11 @@ def is_anthropic_thinking_binding_mismatch_error(error_text: str) -> bool:
     return "bound to a different conversation" in error_text.lower()
 
 
-def anthropic_request_errors_on_thinking_binding_mismatch(request_body: object) -> bool:
-    """``thinking.block_binding.prefix_mismatch_behavior: error`` is the caller asking
-    for the 400, so a retry that strips thinking must not override it."""
-    body: Final = validated_object_mapping(request_body)
-    thinking: Final = validated_object_mapping(body.get("thinking")) if body is not None else None
-    binding: Final = validated_object_mapping(thinking.get("block_binding")) if thinking is not None else None
-    return binding is not None and binding.get("prefix_mismatch_behavior") == "error"
+def is_anthropic_thinking_strip_error(error_text: str) -> bool:
+    """A binding mismatch goes back to the caller, since a strip mints thinking against a history it never sends."""
+    return is_anthropic_invalid_thinking_block_error(error_text) and not is_anthropic_thinking_binding_mismatch_error(
+        error_text
+    )
 
 
 _CLAUDE_STRICT_TOOLS_REJECTION: Final = re.compile(

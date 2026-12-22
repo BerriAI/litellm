@@ -604,6 +604,7 @@ mod tests {
 
     static POST: http::Method = http::Method::POST;
     const CHAT: &str = "/chat/completions";
+    const FINE_TUNING_JOB_BY_PROVIDER_ID: &str = "/v1/fine_tuning/jobs/ftjob-abc123";
     const TOKEN: &str = "opaque";
 
     fn config() -> JwtAuthSettings {
@@ -2063,6 +2064,13 @@ mod tests {
             route: "/key/generate".to_owned(),
         }).into())
     )]
+    #[case::fine_tuning_job_read_by_provider_id(
+        json!({"sub": "u1", "groups": ["t1"]}),
+        None,
+        "t2",
+        FINE_TUNING_JOB_BY_PROVIDER_ID,
+        Ok(Some("t2"))
+    )]
     #[case::default_team_is_not_a_claimed_team(
         json!({"sub": "u1"}),
         Some("t9"),
@@ -2104,6 +2112,28 @@ mod tests {
                 format!("resolve_user u1 team={header}"),
             ]
         );
+    }
+
+    #[rstest]
+    #[case::chat(CHAT)]
+    #[case::fine_tuning_job_read_by_provider_id(FINE_TUNING_JOB_BY_PROVIDER_ID)]
+    #[tokio::test]
+    async fn a_token_with_several_teams_acts_as_the_first_one_a_team_route_allows(
+        #[case] route: &'static str,
+    ) {
+        let host = ScriptedHost {
+            teams: HashMap::from([("t1", team("t1")), ("t2", team("t2"))]),
+            users: HashMap::from([("u1", user("u1", "internal_user", &[]))]),
+            ..host(json!({"sub": "u1", "groups": ["t1", "t2"]}))
+        };
+        let settings = settings(JwtAuthSettings {
+            team_ids_jwt_field: Some("groups".into()),
+            ..config()
+        });
+
+        let identity = authorize_with(&host, request(route), &settings, None).await;
+
+        assert_eq!(team_id_of(&identity), Ok(Some("t1")));
     }
 
     #[rstest]
@@ -2160,6 +2190,13 @@ mod tests {
         CHAT,
         Some("t3"),
         &["managed_agent", "alias eng", "resolve_user u1 team=t3"]
+    )]
+    #[case::fine_tuning_job_read_by_provider_id_picks_the_member_team(
+        config(),
+        json!({"sub": "u1"}),
+        FINE_TUNING_JOB_BY_PROVIDER_ID,
+        Some("t1"),
+        &["managed_agent", "resolve_user u1 team=-", "team t1", "membership u1 t1"]
     )]
     #[case::route_outside_team_allowed_routes_picks_no_team(
         JwtAuthSettings { team_allowed_routes: Box::new(["openai_routes".to_owned()]), ..config() },

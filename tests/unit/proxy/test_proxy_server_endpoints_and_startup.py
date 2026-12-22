@@ -12058,6 +12058,29 @@ def test_model_info_sort_preserves_input_order_for_default_and_tied_names(field:
     assert proxy_server_module._sort_models(models, field) == models
 
 
+@pytest.mark.parametrize(
+    ("direction", "expected_names"),
+    [
+        ("asc", ("cheap-chat", "pricey-chat", "cheap-stt", "pricey-video", "unpriced")),
+        ("desc", ("pricey-chat", "cheap-chat", "pricey-video", "cheap-stt", "unpriced")),
+    ],
+)
+def test_model_info_cost_sort_keeps_per_second_priced_models_apart_from_unpriced_ones(
+    direction: str, expected_names: tuple[str, ...]
+) -> None:
+    models: Final[list[dict[str, object]]] = [
+        {"model_name": "pricey-video", "model_info": {"output_cost_per_second": 0.4}},
+        {"model_name": "unpriced", "model_info": {"input_cost_per_token": None, "input_cost_per_second": None}},
+        {"model_name": "pricey-chat", "model_info": {"input_cost_per_token": 3e-06, "output_cost_per_token": 1e-05}},
+        {"model_name": "cheap-stt", "model_info": {"input_cost_per_second": 7.5e-05, "output_cost_per_second": 0.0}},
+        {"model_name": "cheap-chat", "model_info": {"input_cost_per_token": 1e-06}},
+    ]
+
+    sorted_models: Final = proxy_server_module._sort_models(models, "costs", direction)
+
+    assert tuple(model["model_name"] for model in sorted_models) == expected_names
+
+
 class TestSortModelsByDisplayName:
     """Regression: team BYOK rows persist an internal `model_name` like
     `model_name_{team_id}_{uuid}` and expose the user-facing name via
@@ -17504,6 +17527,7 @@ def test_initialize_jwt_auth_refuses_a_global_audience_or_jwks_url_naming_an_uns
 
 
 def test_spend_capture_rate_check_job_validates_the_boot_settings_and_reads_them_again_on_every_run(monkeypatch):
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", "true")
     from pydantic import ValidationError
 
     from litellm.constants import SPEND_CAPTURE_RATE_CHECK_JOB_ID
@@ -17548,6 +17572,7 @@ def test_spend_capture_rate_check_job_validates_the_boot_settings_and_reads_them
 
 @pytest.mark.asyncio
 async def test_spend_capture_rate_check_job_publishes_to_prometheus_and_alerts(monkeypatch):
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", "true")
     from litellm.integrations.prometheus import PrometheusLogger
     from litellm.proxy.proxy_server import ProxyStartupEvent
 
@@ -17587,6 +17612,7 @@ async def test_spend_capture_rate_check_job_publishes_to_prometheus_and_alerts(m
 
 @pytest.mark.asyncio
 async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is_removed(monkeypatch):
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", "true")
     from litellm.integrations.prometheus import PrometheusLogger
     from litellm.proxy.proxy_server import ProxyStartupEvent
 
@@ -17614,6 +17640,51 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is
 
     await check()
     del general_settings["spend_capture_rate_check"]
+    await check()
+
+    assert len(scheduled_checks) == 1
+    assert prometheus.set_spend_capture_rate.call_args_list == [
+        call(api_provider="openai", capture_rate=0.97),
+        call(api_provider="openai", capture_rate=None),
+        call(api_provider="bedrock", capture_rate=None),
+        call(api_provider="azure", capture_rate=None),
+        call(api_provider="vertex_ai", capture_rate=None),
+        call(api_provider="anthropic", capture_rate=None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_spend_reconciliation_flag_is_turned_off(
+    monkeypatch,
+):
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", "true")
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+
+    scheduler = MagicMock()
+    general_settings: dict[str, object] = {"spend_capture_rate_check": {}}
+    prometheus = MagicMock(spec=PrometheusLogger)
+    monkeypatch.setattr(
+        litellm.logging_callback_manager, "get_custom_loggers_for_type", lambda callback_type: [prometheus]
+    )
+    scheduled_checks = []
+
+    async def fake_scheduled_check(prisma_client, settings, *, pod_lock_manager, alert, publish):
+        scheduled_checks.append(settings)
+        publish("openai", 0.97)
+        return ()
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.run_scheduled_spend_capture_rate_check", fake_scheduled_check)
+    ProxyStartupEvent._initialize_spend_capture_rate_check_job(
+        scheduler=scheduler,
+        proxy_logging_obj=MagicMock(),
+        prisma_client=MagicMock(),
+        read_general_settings=lambda: general_settings,
+    )
+    check = scheduler.add_job.call_args.args[0]
+
+    await check()
+    monkeypatch.delenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION")
     await check()
 
     assert len(scheduled_checks) == 1
