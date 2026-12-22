@@ -188,9 +188,9 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
         if body["model"] == DOWN_MODEL or fails_once.is_set():
             fails_once.clear()
             return Reply(status=500, body=b'{"error":{"message":"scripted outage","type":"server_error"}}')
-        sent: Final = json.dumps(body["messages"])
+        sent: Final = json.dumps(body.get("messages") or body.get("input"))
         placeholders: Final = list(dict.fromkeys(_PLACEHOLDERS.findall(sent)))
-        identity: Final = "chatcmpl-" + _MARKERS.findall(sent)[0]
+        identity: Final = "chatcmpl-" + next(iter(_MARKERS.findall(sent)), "unmarked")
         text: Final = (
             json.dumps({"recipients": placeholders})
             if "response_format" in body
