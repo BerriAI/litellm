@@ -224,7 +224,7 @@ def test_assemblyai_eu_uses_the_only_configured_key(api_base: str | None) -> Non
     )
 
 
-def test_assemblyai_eu_prefers_env_key_over_us_deployment(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_assemblyai_eu_keeps_using_the_only_deployment_over_the_env_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ASSEMBLYAI_API_KEY", "env-key")
     llm_router: Final = litellm.Router(
         model_list=[
@@ -234,7 +234,7 @@ def test_assemblyai_eu_prefers_env_key_over_us_deployment(monkeypatch: pytest.Mo
 
     assert (
         _passthrough_router(llm_router).get_credentials(custom_llm_provider="assemblyai", region_name="eu")
-        == "env-key"
+        == "us-key"
     )
 
 
