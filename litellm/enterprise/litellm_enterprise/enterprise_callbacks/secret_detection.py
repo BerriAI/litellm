@@ -60,12 +60,23 @@ _masked_entity_count: ContextVar[Optional[dict[str, int]]] = ContextVar(
     "hide_secrets_masked_entity_count", default=None
 )
 
-# Scans run off the event loop. Long texts are scanned one at a time, as they were on the event loop, because
-# overlapping them only makes each one slower. The threads that wait for that turn are idle, so there are enough
-# of them for short scans to keep finishing beside a queue of long ones.
-_scan_executor: Final = ThreadPoolExecutor(max_workers=32, thread_name_prefix="hide-secrets-scan")
+# Scans run off the event loop. Requests with a lot of text are scanned one at a time in arrival order, as they were
+# on the event loop, because overlapping them only makes each one slower. Short requests have their own threads, so
+# they finish beside a queue of long ones.
+_short_scans: Final = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hide-secrets-short-scan")
+_long_scans: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hide-secrets-long-scan")
 _LONG_SCAN_CHARS: Final = 50_000
-_long_scan_turn: Final = threading.Lock()
+_REQUEST_TEXT_FIELDS: Final = ("messages", "input", "prompt", "system", "instructions")
+
+
+def _text_chars(value: object) -> int:
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, Mapping):
+        return sum(map(_text_chars, value.values()))
+    if isinstance(value, (list, tuple)):
+        return sum(map(_text_chars, value))
+    return 0
 
 
 class _SharedScanSettings:
@@ -106,9 +117,11 @@ _scan_settings: Final = _SharedScanSettings()
 _T = TypeVar("_T")
 
 
-async def _run_scan(scan: Callable[[], _T]) -> _T:
+async def _run_scan(scan: Callable[[], _T], *, text_chars: int) -> _T:
     context: Final = contextvars.copy_context()
-    scanning: Final = asyncio.get_running_loop().run_in_executor(_scan_executor, context.run, scan)
+    scanning: Final = asyncio.get_running_loop().run_in_executor(
+        _long_scans if text_chars > _LONG_SCAN_CHARS else _short_scans, context.run, scan
+    )
     try:
         return await asyncio.shield(scanning)
     except asyncio.CancelledError:
@@ -692,10 +705,7 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
             if digest in self._clean_scans:
                 self._clean_scans.move_to_end(digest)
                 return []
-        with (
-            _long_scan_turn if len(message_content) > _LONG_SCAN_CHARS else contextlib.nullcontext(),
-            _scan_settings(self.user_defined_detect_secrets_config or _default_detect_secrets_config),
-        ):
+        with _scan_settings(self.user_defined_detect_secrets_config or _default_detect_secrets_config):
             found: Final = _scan_lines(
                 (*message_content.splitlines(), *_quoted_assignments(message_content))
             )
@@ -793,7 +803,10 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         if not texts or not any(texts):
             return inputs
         _masked_entity_count.set({})
-        return {**inputs, "texts": await _run_scan(lambda: [self.redact_text(text) for text in texts])}
+        return {
+            **inputs,
+            "texts": await _run_scan(lambda: [self.redact_text(text) for text in texts], text_chars=_text_chars(texts)),
+        }
 
     def _redact_request(self, data: dict[str, object], *, skip_tool_message: bool) -> int:
         return walk_user_text(
@@ -844,7 +857,11 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
             self._redact_request, data, skip_tool_message=effective_skip_tool_message_for_guardrail(self)
         )
         # Guardrails running in parallel read the request as soon as this hook yields, so it is redacted first.
-        inspected: Final = redact() if self.run_in_parallel else await _run_scan(redact)
+        inspected: Final = (
+            redact()
+            if self.run_in_parallel
+            else await _run_scan(redact, text_chars=sum(_text_chars(data.get(field)) for field in _REQUEST_TEXT_FIELDS))
+        )
 
         if inspected == 0:
             # Image-only, empty-text, and unsupported payloads inspected

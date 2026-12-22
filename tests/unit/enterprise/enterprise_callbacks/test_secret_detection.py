@@ -1372,8 +1372,13 @@ async def test_a_short_scan_finishes_while_a_long_scan_is_still_running(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_long_scans_take_turns_and_a_short_scan_finishes_beside_a_queue_of_them(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "long_texts",
+    (("long\n" + "line\n" * 100_000,), ("long\n" + "line\n" * 6_000,) * 3),
+    ids=("one-long-text", "several-mid-sized-texts"),
+)
+async def test_long_requests_take_turns_and_a_short_request_finishes_beside_a_queue_of_them(
+    monkeypatch: pytest.MonkeyPatch, long_texts: tuple[str, ...]
 ):
     first_long_scan_started: Final = threading.Event()
     release_long_scans: Final = threading.Event()
@@ -1396,17 +1401,17 @@ async def test_long_scans_take_turns_and_a_short_scan_finishes_beside_a_queue_of
     monkeypatch.setattr(secret_detection, "_scan_lines", scan)
     guardrail: Final = _guardrail()
 
-    def request(text: str) -> asyncio.Task[None]:
+    def request(*texts: str) -> asyncio.Task[None]:
         return asyncio.create_task(
             guardrail.async_pre_call_hook(
                 user_api_key_dict=UserAPIKeyAuth(),
                 cache=DualCache(),
-                data={"messages": [{"role": "user", "content": text}], "metadata": {}},
+                data={"messages": [{"role": "user", "content": text} for text in texts], "metadata": {}},
                 call_type="completion",
             )
         )
 
-    long_requests: Final = [request("long\n" + f"line {number}\n" * 100_000) for number in range(8)]
+    long_requests: Final = [request(*(f"{text}{number}" for text in long_texts)) for number in range(8)]
     await asyncio.to_thread(first_long_scan_started.wait, 5)
     await asyncio.wait_for(request("short"), timeout=5)
     short_finished_before_long_scans: Final = not any(long.done() for long in long_requests)
