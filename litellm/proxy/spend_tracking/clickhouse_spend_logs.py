@@ -39,6 +39,7 @@ _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON: Final = TypeAdapter(object)
 _NAMES: Final = TypeAdapter(tuple[str, ...])
 _QUOTED: Final = re.compile(r"'([^']*)'")
+_DECIMAL: Final = re.compile(r"-?[0-9]+")
 _STORAGE_ERRORS: Final = (ValueError, RuntimeError, OSError, asyncio.TimeoutError)
 _STATEMENT_SECONDS: Final = 15.0
 _SLICING_SECONDS: Final = 1.0
@@ -268,7 +269,7 @@ def _integer(value: object) -> int | None:
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, str) and value.lstrip("-").isdigit():
+    if isinstance(value, str) and _DECIMAL.fullmatch(value):
         return int(value)
     return None
 
