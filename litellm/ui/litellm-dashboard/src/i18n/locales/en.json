@@ -591,6 +591,21 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "changes": {
+      "differences": "What would change",
+      "previous": "Before",
+      "notSet": "Not set",
+      "proposedValue": "Proposed",
+      "destination": "Destination",
+      "headers": "Header names",
+      "protected": "Protected values",
+      "unchanged": "No protected values changed.",
+      "protection": {
+        "added": "Added",
+        "removed": "Removed",
+        "modified": "Changed"
+      }
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "None",
