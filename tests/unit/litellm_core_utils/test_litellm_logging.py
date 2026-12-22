@@ -18580,7 +18580,7 @@ def _locally_counted_cost() -> float:
 def _price_reply_with_usage(
     usage: litellm.Usage, messages: Sequence[Mapping[str, object]] = _BUDGET_MESSAGES
 ) -> float | None:
-    from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
+    from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
 
     rates: Final = {"input_cost_per_token": _INPUT_RATE, "output_cost_per_token": _OUTPUT_RATE}
     logging_obj: Final = LitellmLogging(
@@ -18595,7 +18595,9 @@ def _price_reply_with_usage(
     logging_obj.update_environment_variables(
         model="gpt-5.4-nano", user="", optional_params={}, litellm_params=rates, custom_llm_provider="openai"
     )
-    logging_obj.set_per_call_pricing(per_call_model_info("gpt-5.4-nano", "openai", rates, "chat"))
+    logging_obj.set_per_call_pricing(
+        per_call_model_info("gpt-5.4-nano", "openai", rates, "chat"), request_set_prices(rates)
+    )
     response: Final = ModelResponse(
         model="gpt-5.4-nano",
         choices=[litellm.Choices(message=litellm.Message(role="assistant", content=_BUDGET_REPLY))],
