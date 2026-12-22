@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
-from typing import Final, TypeAlias
+from typing import Final, Literal, TypeAlias
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import LITELLM_ASYNCIO_QUEUE_MAXSIZE
@@ -15,6 +15,50 @@ from litellm.proxy.db.db_transaction_queue.base_update_queue import (
     service_logger_obj,
 )
 from litellm.types.services import ServiceTypes
+
+SpendTableName = Literal[
+    "app_group_list_transactions",
+    "app_group_customer_org_list_transactions",
+    "app_list_transactions",
+    "app_customer_org_list_transactions",
+    "app_customer_member_list_transactions",
+    "user_list_transactions",
+    "end_user_list_transactions",
+    "key_list_transactions",
+    "team_list_transactions",
+    "team_member_list_transactions",
+    "org_list_transactions",
+    "org_member_list_transactions",
+    "project_list_transactions",
+    "tag_list_transactions",
+    "model_access_group_list_transactions",
+    "agent_list_transactions",
+    "customer_org_list_transactions",
+    "customer_team_list_transactions",
+    "customer_member_list_transactions",
+]
+
+_DICT_KEY_BY_ENTITY_TYPE: Final[Mapping[Litellm_EntityType, SpendTableName]] = {
+    Litellm_EntityType.USER: "user_list_transactions",
+    Litellm_EntityType.END_USER: "end_user_list_transactions",
+    Litellm_EntityType.KEY: "key_list_transactions",
+    Litellm_EntityType.TEAM: "team_list_transactions",
+    Litellm_EntityType.TEAM_MEMBER: "team_member_list_transactions",
+    Litellm_EntityType.ORGANIZATION: "org_list_transactions",
+    Litellm_EntityType.ORGANIZATION_MEMBER: "org_member_list_transactions",
+    Litellm_EntityType.PROJECT: "project_list_transactions",
+    Litellm_EntityType.TAG: "tag_list_transactions",
+    Litellm_EntityType.AGENT: "agent_list_transactions",
+    Litellm_EntityType.MODEL_ACCESS_GROUP: "model_access_group_list_transactions",
+    Litellm_EntityType.CUSTOMER_ORG: "customer_org_list_transactions",
+    Litellm_EntityType.CUSTOMER_TEAM: "customer_team_list_transactions",
+    Litellm_EntityType.CUSTOMER_MEMBER: "customer_member_list_transactions",
+    Litellm_EntityType.APP: "app_list_transactions",
+    Litellm_EntityType.APP_GROUP: "app_group_list_transactions",
+    Litellm_EntityType.APP_GROUP_CUSTOMER_ORG: "app_group_customer_org_list_transactions",
+    Litellm_EntityType.APP_CUSTOMER_ORG: "app_customer_org_list_transactions",
+    Litellm_EntityType.APP_CUSTOMER_MEMBER: "app_customer_member_list_transactions",
+}
 
 ReadTagCreationTimes: TypeAlias = Callable[[Sequence[str]], Awaitable[Mapping[str, datetime]]]
 
@@ -116,6 +160,17 @@ class SpendUpdateQueue(BaseUpdateQueue):
             )
             await self.aggregate_queue_updates()
         await self._emit_new_item_added_to_queue_event(queue_size=self.update_queue.qsize())
+
+    async def requeue_transactions(self, transactions: DBSpendUpdateTransactions) -> None:
+        """Put spend that was not saved back on the queue"""
+        for entity_type, dict_key in _DICT_KEY_BY_ENTITY_TYPE.items():
+            rows = transactions.get(dict_key)
+            if rows is None:
+                continue
+            for entity_id, response_cost in rows.items():
+                await self.add_update(
+                    SpendUpdateQueueItem(entity_type=entity_type, entity_id=entity_id, response_cost=response_cost)
+                )
 
     async def aggregate_queue_updates(self):
         """Concatenate all updates in the queue to reduce the size of in-memory queue"""
@@ -243,29 +298,6 @@ class SpendUpdateQueue(BaseUpdateQueue):
             ),
         )
 
-        # Map entity types to their corresponding transaction dictionary keys
-        entity_type_to_dict_key: Final = {
-            Litellm_EntityType.USER: "user_list_transactions",
-            Litellm_EntityType.END_USER: "end_user_list_transactions",
-            Litellm_EntityType.KEY: "key_list_transactions",
-            Litellm_EntityType.TEAM: "team_list_transactions",
-            Litellm_EntityType.TEAM_MEMBER: "team_member_list_transactions",
-            Litellm_EntityType.ORGANIZATION: "org_list_transactions",
-            Litellm_EntityType.ORGANIZATION_MEMBER: "org_member_list_transactions",
-            Litellm_EntityType.PROJECT: "project_list_transactions",
-            Litellm_EntityType.TAG: "tag_list_transactions",
-            Litellm_EntityType.AGENT: "agent_list_transactions",
-            Litellm_EntityType.MODEL_ACCESS_GROUP: "model_access_group_list_transactions",
-            Litellm_EntityType.CUSTOMER_ORG: "customer_org_list_transactions",
-            Litellm_EntityType.CUSTOMER_TEAM: "customer_team_list_transactions",
-            Litellm_EntityType.CUSTOMER_MEMBER: "customer_member_list_transactions",
-            Litellm_EntityType.APP: "app_list_transactions",
-            Litellm_EntityType.APP_GROUP: "app_group_list_transactions",
-            Litellm_EntityType.APP_GROUP_CUSTOMER_ORG: "app_group_customer_org_list_transactions",
-            Litellm_EntityType.APP_CUSTOMER_ORG: "app_customer_org_list_transactions",
-            Litellm_EntityType.APP_CUSTOMER_MEMBER: "app_customer_member_list_transactions",
-        }
-
         for update in updates:
             entity_type = update.get("entity_type")
             entity_id = update.get("entity_id") or ""
@@ -278,10 +310,10 @@ class SpendUpdateQueue(BaseUpdateQueue):
                 )
                 continue
 
-            dict_key = entity_type_to_dict_key.get(entity_type)
+            dict_key = _DICT_KEY_BY_ENTITY_TYPE.get(entity_type)
             if dict_key is None:
                 verbose_proxy_logger.debug(
-                    "Skipping update spend for update: %s, because entity_type is not in entity_type_to_dict_key",
+                    "Skipping update spend for update: %s, because entity_type is not in _DICT_KEY_BY_ENTITY_TYPE",
                     update,
                 )
                 continue  # Skip unknown entity types
