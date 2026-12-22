@@ -790,7 +790,7 @@ async def test_flag_changes_do_not_reclassify_or_reapply_buffered_rows(
 
 @pytest.mark.parametrize("entity_type", ["key", "team"])
 @pytest.mark.asyncio
-async def test_window_seed_excludes_pending_and_parked_but_preserves_legacy_cutoff(
+async def test_window_seed_skips_only_unapplied_deliveries_that_will_add_to_the_window_themselves(
     parity_database: str,
     monkeypatch: pytest.MonkeyPatch,
     entity_type: str,
@@ -808,6 +808,8 @@ async def test_window_seed_excludes_pending_and_parked_but_preserves_legacy_cuto
             ("applied", 3.0, 1),
             ("pending", 7.0, 0),
             ("parked", 11.0, 0),
+            ("pending-before-window", 13.0, 0),
+            ("pending-other-window", 17.0, 0),
         ):
             await client.writer_db.execute_raw(
                 'INSERT INTO "LiteLLM_SpendLogs" '
@@ -817,18 +819,30 @@ async def test_window_seed_excludes_pending_and_parked_but_preserves_legacy_cuto
                 cost,
                 _NOW + timedelta(seconds=offset),
             )
-        for request_id, state in (("applied", "applied"), ("pending", "pending"), ("parked", "parked")):
+        this_window = {"entity_type": entity_type, "entity_id": entity_type, "window_duration": "1d"}
+        for request_id, state, payload in (
+            ("applied", "applied", {"metadata": {"accounting_windows": [this_window]}}),
+            ("pending", "pending", {"metadata": {"accounting_windows": [this_window]}}),
+            ("parked", "parked", {}),
+            ("pending-before-window", "pending", {"metadata": {"accounting_windows": []}}),
+            (
+                "pending-other-window",
+                "pending",
+                {"metadata": {"accounting_windows": [{**this_window, "window_duration": "30d"}]}},
+            ),
+        ):
             await client.writer_db.execute_raw(
                 'INSERT INTO "LiteLLM_SpendLogDelivery" (delivery_id,request_id,state,accounting_payload,is_batch) '
-                'VALUES ($1,$1,$2::"AccountingDeliveryState",$$ {} $$::jsonb,false)',
+                'VALUES ($1,$1,$2::"AccountingDeliveryState",$3::jsonb,false)',
                 request_id,
                 state,
+                json.dumps(payload),
             )
         start = _NOW - timedelta(hours=1)
-        totals = await spend_logs_seed_totals(client, entity_type, entity_type, start, _NOW)
-        assert totals is not None and totals.total == 10.0 and totals.before_batch == 5.0
-        unbounded = await spend_logs_seed_totals(client, entity_type, entity_type, start, None)
-        assert unbounded is not None and unbounded.total == unbounded.before_batch == 10.0
+        totals = await spend_logs_seed_totals(client, entity_type, entity_type, start, _NOW, "1d")
+        assert totals is not None and (totals.total, totals.before_batch) == (40.0, 35.0)
+        unbounded = await spend_logs_seed_totals(client, entity_type, entity_type, start, None, "1d")
+        assert unbounded is not None and unbounded.total == unbounded.before_batch == 40.0
         await commit_window_spend_updates(
             client,
             (
@@ -843,7 +857,7 @@ async def test_window_seed_excludes_pending_and_parked_but_preserves_legacy_cuto
             ),
         )
         rows = await client.writer_db.query_raw('SELECT spend FROM "LiteLLM_BudgetWindowSpend"')
-        assert rows[0]["spend"] == 10.0
+        assert rows[0]["spend"] == 40.0
     finally:
         await client.db.disconnect()
 

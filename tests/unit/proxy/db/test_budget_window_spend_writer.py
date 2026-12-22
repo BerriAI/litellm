@@ -103,6 +103,7 @@ class _RecordingAggregate:
         entity_id: str,
         window_start: datetime,
         batch_started_at: datetime | None,
+        window_duration: str,
     ) -> WindowSeedTotals | None:
         self.calls.append(
             {
@@ -110,6 +111,7 @@ class _RecordingAggregate:
                 "entity_id": entity_id,
                 "window_start": window_start,
                 "batch_started_at": batch_started_at,
+                "window_duration": window_duration,
             }
         )
         return self.totals
@@ -130,6 +132,7 @@ class _SpendLogsFake:
         entity_id: str,
         window_start: datetime,
         batch_started_at: datetime | None,
+        window_duration: str,
     ) -> WindowSeedTotals | None:
         return WindowSeedTotals(
             total=math.fsum(spend for _request_id, spend, _started_at in self.rows),
@@ -419,7 +422,7 @@ async def test_unknown_entity_type_contributes_no_seed():
     anything else starts from its increment alone."""
     db = _FakeDB(existing_rows=[])
 
-    async def no_such_column(prisma_client, entity_type, entity_id, window_start, batch_started_at):
+    async def no_such_column(prisma_client, entity_type, entity_id, window_start, batch_started_at, window_duration):
         return None
 
     await commit_window_spend_updates(
@@ -436,7 +439,7 @@ async def test_unknown_entity_type_contributes_no_seed():
 async def test_unavailable_spend_logs_aggregate_seeds_zero_rather_than_failing():
     db = _FakeDB(existing_rows=[])
 
-    async def unavailable(prisma_client, entity_type, entity_id, window_start, batch_started_at):
+    async def unavailable(prisma_client, entity_type, entity_id, window_start, batch_started_at, window_duration):
         return None
 
     await commit_window_spend_updates(
@@ -639,6 +642,7 @@ async def test_seed_aggregate_sql_splits_the_window_at_the_batch_start(entity_ty
         entity_id="e1",
         window_start=WINDOW_A,
         batch_started_at=BATCH_STARTED_AT,
+        window_duration="30d",
     )
 
     assert totals == WindowSeedTotals(total=1.25, before_batch=0.75)
@@ -653,7 +657,7 @@ async def test_seed_aggregate_sql_splits_the_window_at_the_batch_start(entity_ty
     assert 'FROM "LiteLLM_SpendLogs"' in normalized
     # startTime is TIMESTAMP(3): the bound is floored to the second so the
     # batch's own earliest row cannot round under it.
-    assert params == ("e1", WINDOW_A, datetime(2026, 8, 10, 12, 0, 0))
+    assert params == ("e1", WINDOW_A, datetime(2026, 8, 10, 12, 0, 0), entity_type, "30d")
     # Nothing the caller supplied reaches the statement text.
     assert "e1" not in query
 
@@ -672,12 +676,13 @@ async def test_seed_aggregate_sums_the_whole_window_without_a_start_bound():
         entity_id="e1",
         window_start=WINDOW_A,
         batch_started_at=None,
+        window_duration="30d",
     )
 
     assert totals == WindowSeedTotals(total=1.25, before_batch=1.25)
     ((query, params),) = db.query_raw_calls
     assert '"startTime" <' not in query
-    assert params == ("e1", WINDOW_A)
+    assert params == ("e1", WINDOW_A, "key", "30d")
 
 
 @pytest.mark.asyncio
@@ -690,6 +695,7 @@ async def test_seed_aggregate_returns_none_for_an_entity_type_with_no_spend_logs
         entity_id="u1",
         window_start=WINDOW_A,
         batch_started_at=None,
+        window_duration="30d",
     )
 
     assert totals is None
@@ -706,6 +712,7 @@ async def test_seed_aggregate_treats_an_entity_with_no_rows_as_zero():
         entity_id="k-unknown",
         window_start=WINDOW_A,
         batch_started_at=None,
+        window_duration="30d",
     )
 
     assert totals == WindowSeedTotals(total=0.0, before_batch=0.0)

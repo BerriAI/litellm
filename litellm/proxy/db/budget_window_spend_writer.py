@@ -91,11 +91,25 @@ _OPEN_WINDOW_SPEND_SQL: Final = (
 
 _HAS_DELIVERY: Final = 'EXISTS (SELECT 1 FROM "LiteLLM_SpendLogDelivery" delivery WHERE delivery.request_id = "LiteLLM_SpendLogs".request_id)'
 
-_SETTLED_SPEND_LOG_FILTER: Final = (
-    ' AND NOT EXISTS (SELECT 1 FROM "LiteLLM_SpendLogDelivery" delivery '
-    'WHERE delivery.request_id = "LiteLLM_SpendLogs".request_id '
-    "AND delivery.state IN ('pending', 'parked'))"
-)
+
+def _settled_spend_log_filter(entity_type: LiteralString, window_duration: LiteralString) -> LiteralString:
+    """Leaves out spend an unapplied delivery will add to this window itself. An unapplied delivery recorded before
+    the window existed carries no increment for it, so the seed is the only place that spend can be counted."""
+    return (
+        ' AND NOT EXISTS (SELECT 1 FROM "LiteLLM_SpendLogDelivery" delivery '
+        'WHERE delivery.request_id = "LiteLLM_SpendLogs".request_id '
+        "AND delivery.state IN ('pending', 'parked') "
+        "AND COALESCE(delivery.accounting_payload #> '{metadata,accounting_windows}' @> jsonb_build_array("
+        "jsonb_build_object('entity_type', "
+        + entity_type
+        + "::text, 'entity_id', $1::text, 'window_duration', "
+        + window_duration
+        + "::text)), TRUE))"
+    )
+
+
+_BOUNDED_SETTLED_FILTER: Final = _settled_spend_log_filter("$4", "$5")
+_UNBOUNDED_SETTLED_FILTER: Final = _settled_spend_log_filter("$3", "$4")
 
 _SEED_FROM_SPEND_LOGS_KEY_SQL: Final = (
     "SELECT COALESCE(SUM(spend), 0.0) AS total, "
@@ -104,7 +118,7 @@ _SEED_FROM_SPEND_LOGS_KEY_SQL: Final = (
     + " OR \"startTime\" < ($3::timestamptz AT TIME ZONE 'UTC')), 0.0) "
     "AS before_batch "
     'FROM "LiteLLM_SpendLogs" '
-    "WHERE api_key = $1 AND \"startTime\" >= ($2::timestamptz AT TIME ZONE 'UTC')" + _SETTLED_SPEND_LOG_FILTER
+    "WHERE api_key = $1 AND \"startTime\" >= ($2::timestamptz AT TIME ZONE 'UTC')" + _BOUNDED_SETTLED_FILTER
 )
 
 _SEED_FROM_SPEND_LOGS_TEAM_SQL: Final = (
@@ -114,19 +128,19 @@ _SEED_FROM_SPEND_LOGS_TEAM_SQL: Final = (
     + " OR \"startTime\" < ($3::timestamptz AT TIME ZONE 'UTC')), 0.0) "
     "AS before_batch "
     'FROM "LiteLLM_SpendLogs" '
-    "WHERE team_id = $1 AND \"startTime\" >= ($2::timestamptz AT TIME ZONE 'UTC')" + _SETTLED_SPEND_LOG_FILTER
+    "WHERE team_id = $1 AND \"startTime\" >= ($2::timestamptz AT TIME ZONE 'UTC')" + _BOUNDED_SETTLED_FILTER
 )
 
 _SEED_FROM_SPEND_LOGS_KEY_UNBOUNDED_SQL: Final = (
     "SELECT COALESCE(SUM(spend), 0.0) AS total, COALESCE(SUM(spend), 0.0) AS before_batch "
     'FROM "LiteLLM_SpendLogs" '
-    "WHERE api_key = $1 AND \"startTime\" >= ($2::timestamptz AT TIME ZONE 'UTC')" + _SETTLED_SPEND_LOG_FILTER
+    "WHERE api_key = $1 AND \"startTime\" >= ($2::timestamptz AT TIME ZONE 'UTC')" + _UNBOUNDED_SETTLED_FILTER
 )
 
 _SEED_FROM_SPEND_LOGS_TEAM_UNBOUNDED_SQL: Final = (
     "SELECT COALESCE(SUM(spend), 0.0) AS total, COALESCE(SUM(spend), 0.0) AS before_batch "
     'FROM "LiteLLM_SpendLogs" '
-    "WHERE team_id = $1 AND \"startTime\" >= ($2::timestamptz AT TIME ZONE 'UTC')" + _SETTLED_SPEND_LOG_FILTER
+    "WHERE team_id = $1 AND \"startTime\" >= ($2::timestamptz AT TIME ZONE 'UTC')" + _UNBOUNDED_SETTLED_FILTER
 )
 
 _SEED_FROM_SPEND_LOGS_USER_SQL: Final = _SEED_FROM_SPEND_LOGS_TEAM_SQL.replace("team_id =", '"user" =')
@@ -275,6 +289,7 @@ class WindowSpendLogsAggregate(Protocol):
         entity_id: str,
         window_start: datetime,
         batch_started_at: datetime | None,
+        window_duration: str,
         query: _SeedTotalsQuery | None = None,
     ) -> WindowSeedTotals | None: ...
 
@@ -285,6 +300,7 @@ async def spend_logs_seed_totals(
     entity_id: str,
     window_start: datetime,
     batch_started_at: datetime | None,
+    window_duration: str,
     query: _SeedTotalsQuery | None = None,
 ) -> WindowSeedTotals | None:
     """LiteLLM_SpendLogs spend for one entity since window_start, both in full
@@ -317,13 +333,15 @@ async def spend_logs_seed_totals(
     read: Final = query or _seed_totals_query(prisma_client)
     async with db_span("seed_window_spend", "LiteLLM_SpendLogs"):
         rows: Final = (
-            await read(queries[1], entity_id, window_start)
+            await read(queries[1], entity_id, window_start, entity_type, window_duration)
             if batch_started_at is None
             else await read(
                 queries[0],
                 entity_id,
                 window_start,
                 _exclusion_upper_bound(batch_started_at),
+                entity_type,
+                window_duration,
             )
         )
     if not rows:
@@ -387,6 +405,7 @@ async def _seed_base_for_missing_row(
             entity_id=transaction["entity_id"],
             window_start=window_start,
             batch_started_at=_transaction_started_at(transaction),
+            window_duration=transaction["window_duration"],
         )
         if query is None
         else await spend_logs_aggregate(
@@ -395,6 +414,7 @@ async def _seed_base_for_missing_row(
             entity_id=transaction["entity_id"],
             window_start=window_start,
             batch_started_at=_transaction_started_at(transaction),
+            window_duration=transaction["window_duration"],
             query=query,
         )
     )
