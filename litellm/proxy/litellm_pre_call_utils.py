@@ -72,6 +72,7 @@ from litellm.integrations.custom_logger_v2.dispatcher import RequestScope
 from litellm.integrations.custom_logger_v2.host import enter_request_scope
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
+from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.litellm_core_utils.core_helpers import (
     apply_best_effort_alias,
     as_str_mapping,
@@ -4919,7 +4920,8 @@ def _apply_credential_overrides_from_model_config(
         return
 
     # Respect clientside credentials — highest precedence
-    if data.get("api_base") is not None or data.get("api_key") is not None:
+    fields: Final = _REQUEST_FIELDS.validate_python(data)
+    if not is_blank_credential(fields.get("api_base")) or not is_blank_credential(fields.get("api_key")):
         return
 
     model_name: Final = data.get("model")
@@ -4971,7 +4973,7 @@ def _apply_credential_overrides_from_model_config(
 
     # Apply credential overrides only for keys not already in the request
     for key in ("api_base", "api_key", "api_version"):
-        if key in credential_values and key not in data:
+        if key in credential_values and is_blank_credential(fields.get(key)):
             data[key] = credential_values[key]
 
     _safe_model: Final = str(model_name).replace("\n", "").replace("\r", "")

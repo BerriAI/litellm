@@ -12,6 +12,7 @@ Ensures cooldowns are applied correctly.
 """
 
 from collections.abc import Mapping, MutableMapping
+from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped request dict for mutation
 
 from litellm.exceptions import BadRequestError
@@ -90,6 +91,34 @@ def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:
     Check if the credential is a clientside credential.
     """
     return any(key in request_kwargs for key in clientside_credential_keys)
+
+
+def is_blank_credential(value: object) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _named_credential_values(
+    request: Mapping[str, object], configured: tuple[Mapping[str, object], ...]
+) -> Mapping[str, object]:
+    names: Final = (
+        request.get("litellm_credential_name"),
+        *(params.get("litellm_credential_name") for params in configured),
+    )
+    name: Final = next((name for name in names if isinstance(name, str) and name), None)
+    credential: Final = CredentialAccessor.find_credential(name) if name is not None else None
+    return credential.credential_values if credential is not None else MappingProxyType({})
+
+
+def blank_request_credentials_over_configured(
+    request: Mapping[str, object], *configured: Mapping[str, object]
+) -> frozenset[str]:
+    blank: Final = tuple(
+        key for key in clientside_credential_keys if key in request and is_blank_credential(request[key])
+    )
+    if not blank:
+        return frozenset()
+    sources: Final = (*configured, _named_credential_values(request, configured))
+    return frozenset(key for key in blank if any(source.get(key) is not None for source in sources))
 
 
 def uses_claude_subscription(params: Mapping[str, object]) -> bool:

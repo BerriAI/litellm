@@ -31,7 +31,10 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
 )
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
-from litellm.litellm_core_utils.clientside_credential_handler import UPSTREAM_BOUND_PARAMS
+from litellm.litellm_core_utils.clientside_credential_handler import (
+    UPSTREAM_BOUND_PARAMS,
+    blank_request_credentials_over_configured,
+)
 from litellm.litellm_core_utils.core_helpers import (
     independent_snapshot,  # pyright: ignore[reportUnknownVariableType]  # the shared helper uses untyped dicts
     without,
@@ -47,7 +50,6 @@ from litellm.router_rust.invoke.shaping import (
     STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS,
     Shaping,
     as_dict,
-    blank_request_credentials_over_configured,
     deployment_params_with_request_reasoning_override,
     drop_unsupported_classifier_reasoning_effort,
     metadata_bucket,
@@ -2802,7 +2804,7 @@ class RustEndpoints:
         async def try_list(deployment: Mapping[str, object]) -> object:
             params: Final = as_dict(deployment.get("litellm_params"))
             blank: Final = blank_request_credentials_over_configured(
-                params, self._core.shaping.default_litellm_params, kwargs
+                kwargs, params, self._core.shaping.default_litellm_params
             )
             try:
                 return await self._direct("alist_batches", {**params, **without(kwargs, *blank)})

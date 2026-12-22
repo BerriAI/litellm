@@ -28,6 +28,7 @@ from litellm.integrations.SlackAlerting.ms_teams import (
 )
 from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list, shared with the router path
+    blank_request_credentials_over_configured,
     clientside_credential_keys,
 )
 from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
@@ -2743,16 +2744,21 @@ async def test_model_connection(
             )
         )
         # Merge: config params (from proxy config) as base, request params override
-        litellm_params = {
-            **_config_base_for_health_check(
-                config_litellm_params,
-                request_litellm_params,
-                allow_client_side_credentials=general_settings.get("allow_client_side_credentials") is True,
-                selected_by_id=selected_by_id,
-            ),
-            **CustomPricingLiteLLMParams.strip_custom_pricing_fields(
+        config_base: Final = _config_base_for_health_check(
+            config_litellm_params,
+            request_litellm_params,
+            allow_client_side_credentials=general_settings.get("allow_client_side_credentials") is True,
+            selected_by_id=selected_by_id,
+        )
+        request_params: Final = _OBJECT_MAPPING.validate_python(
+            CustomPricingLiteLLMParams.strip_custom_pricing_fields(
                 dict(_OBJECT_MAPPING.validate_python(request_litellm_params))
-            ),
+            )
+        )
+        blank_credentials: Final = blank_request_credentials_over_configured(request_params, config_base)
+        litellm_params = {
+            **config_base,
+            **{key: value for key, value in request_params.items() if key not in blank_credentials},
         }
 
         resolved_model_info: Final = loaded_model_info if loaded_model_info is not None else model_info

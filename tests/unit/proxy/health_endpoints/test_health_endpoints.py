@@ -5912,6 +5912,25 @@ class TestTestConnectionUsesTheNamedCredential:
         assert probe.headers["authorization"] == f"Bearer {self.OTHER_DEPLOYMENT_KEY}"
         assert probe.url.host == "other-deployment.example"
 
+    @pytest.mark.parametrize("blank", [None, ""])
+    def test_blank_request_api_key_probes_with_the_deployments_own_key(self, monkeypatch, blank):
+        from litellm.types.router import Deployment, LiteLLM_Params
+
+        monkeypatch.setenv("XAI_API_KEY", "sk-proxy-env-key")
+        probe = self._probe(
+            monkeypatch,
+            self._wildcard_deployment(api_key=self.OTHER_DEPLOYMENT_KEY),
+            {"model": "xai/grok-4", "custom_llm_provider": "xai", "api_key": blank},
+            deployment_by_id=Deployment(
+                model_name="grok-4",
+                litellm_params=LiteLLM_Params(model="xai/grok-4", api_key=self.CREDENTIAL_KEY),
+                model_info={"id": "configured-deployment"},
+            ),
+            request_model_info={"id": "configured-deployment", "mode": "chat"},
+        )
+
+        assert probe.headers["authorization"] == f"Bearer {self.CREDENTIAL_KEY}"
+
     def test_deployment_probed_by_id_keeps_the_endpoint_it_is_configured_with(self, monkeypatch):
         """The model detail page always echoes back the credential the deployment already uses."""
         from litellm.types.router import Deployment, LiteLLM_Params

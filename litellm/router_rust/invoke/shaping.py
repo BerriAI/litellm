@@ -28,6 +28,7 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
 from litellm.litellm_core_utils.clientside_credential_handler import (
+    blank_request_credentials_over_configured,
     clientside_credential_keys,
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     is_clientside_credential,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
@@ -35,7 +36,6 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
-from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_litellm_params import SUPPLEMENTAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider, inferred_provider
 from litellm.litellm_core_utils.per_call_pricing import model_info_with_request_prices
@@ -178,28 +178,6 @@ def _malformed_request_params_the_deployment_sets(
         malformed: Final = (str(detail["loc"][0]) for detail in error.errors() if detail["loc"])
         return frozenset(key for key in malformed if policy.drops(key))
     return frozenset()
-
-
-def _is_blank(value: object) -> bool:
-    return value is None or (isinstance(value, str) and not value.strip())
-
-
-def _stored_credential_values(
-    deployment_params: Mapping[str, object], request: Mapping[str, object]
-) -> Mapping[str, object]:
-    name: Final = request.get("litellm_credential_name") or deployment_params.get("litellm_credential_name")
-    credential: Final = CredentialAccessor.find_credential(name) if isinstance(name, str) else None
-    return credential.credential_values if credential is not None else MappingProxyType({})
-
-
-def blank_request_credentials_over_configured(
-    deployment_params: Mapping[str, object], defaults: Mapping[str, object], request: Mapping[str, object]
-) -> frozenset[str]:
-    blank: Final = tuple(key for key in clientside_credential_keys if key in request and _is_blank(request[key]))
-    if not blank:
-        return frozenset()
-    configured: Final = (deployment_params, defaults, _stored_credential_values(deployment_params, request))
-    return frozenset(key for key in blank if any(source.get(key) is not None for source in configured))
 
 
 def _merged_tools(
@@ -823,7 +801,7 @@ def update_kwargs_with_deployment(
     deployment_model_name: Final = deployment.get("model_name")
     for key in _malformed_request_params_the_deployment_sets(deployment_params, defaults, kwargs):
         kwargs.pop(key)
-    for key in blank_request_credentials_over_configured(deployment_params, defaults, kwargs):
+    for key in blank_request_credentials_over_configured(kwargs, deployment_params, defaults):
         kwargs.pop(key)
     forwarded_authorization: Final = forwarded_caller_authorization(kwargs, deployment_params)
     if is_clientside_credential(request_kwargs=dict(kwargs)) or forwarded_authorization is not None:
@@ -1044,7 +1022,6 @@ __all__ = [
     "STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS",
     "Shaping",
     "as_dict",
-    "blank_request_credentials_over_configured",
     "call_timeout",
     "deployment_params_with_request_reasoning_override",
     "drop_unsupported_classifier_reasoning_effort",

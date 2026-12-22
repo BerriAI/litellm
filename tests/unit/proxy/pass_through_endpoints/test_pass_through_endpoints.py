@@ -116,6 +116,7 @@ from tests._master_key import MASTER_KEY
 from tests._support.rust_parallel_request_limiter import RustParallelRequestLimiter
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
+from tests.unit.test_router.core.scripted_host import ScriptedHost, completion_response, rust_core
 
 MESSAGE_START_SSE_FRAME = b'event: message_start\ndata: {"type": "message_start"}\n\n'
 PROTOCOL_CONSTRAINED_PASS_THROUGH_ROUTES: Final = MappingProxyType(
@@ -13157,6 +13158,67 @@ async def test_chat_completion_pass_through_endpoint_answers_an_openai_typed_err
         )
 
     assert (raised.value.type, raised.value.param, raised.value.code) == ("invalid_request_error", None, "400")
+
+
+class _AdapterHost(ScriptedHost):
+    def __init__(self) -> None:
+        super().__init__()
+        self.adapted: Final[list[Mapping[str, object]]] = []  # mutable-ok: records each adapter call
+
+    def invoke(self, op: str) -> Callable[..., object]:
+        if op != "aadapter_completion":
+            return super().invoke(op)
+
+        async def adapt(**kwargs: object) -> object:  # kwargs-ok: the adapter call's request
+            self.adapted.append(kwargs)
+            return completion_response(model="pinned-openai-chat")
+
+        return adapt
+
+
+@pytest.mark.parametrize("blank", [None, ""])
+@pytest.mark.asyncio
+async def test_chat_completion_pass_through_endpoint_sends_a_blank_api_key_call_on_the_deployments_own_key(
+    monkeypatch: pytest.MonkeyPatch, blank: str | None
+) -> None:
+    host: Final = _AdapterHost()
+    router: Final = rust_core(
+        host,
+        model_list=[
+            {
+                "model_name": "pinned-openai-chat",
+                "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "sk-pinned"},
+                "model_info": {"id": "pinned"},
+            }
+        ],
+        num_retries=0,
+    )
+    proxy_logging = MagicMock()
+    proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+    proxy_logging.update_request_status = AsyncMock()
+
+    async def fake_add_litellm_data_to_request(**kwargs: object) -> object:
+        return kwargs["data"]
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", fake_add_litellm_data_to_request)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+
+    await chat_completion_pass_through_endpoint(
+        fastapi_response=Response(),
+        request=_adapter_request(
+            json.dumps(
+                {"model": "pinned-openai-chat", "messages": [{"role": "user", "content": "hi"}], "api_key": blank}
+            ).encode()
+        ),
+        adapter_id="anthropic",
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+    )
+
+    (adapted,) = host.adapted
+    assert adapted["api_key"] == "sk-pinned"
 
 
 _BUSY_GUARDRAIL: Final = HTTPException(
