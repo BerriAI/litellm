@@ -49,7 +49,7 @@ def _serialize(value: object) -> str:
         if isinstance(value, BaseModel):
             return value.model_dump_json(warnings=False)
         return json.dumps(value, default=_json_default, ensure_ascii=False)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return repr(value)
 
 
@@ -59,7 +59,7 @@ class InMemoryCache(BaseCache):
         max_size_in_memory: int | None = DEFAULT_MAX_SIZE_IN_MEMORY,
         default_ttl: int
         | None = 600,  # default ttl is 10 minutes. At maximum litellm rate limiting logic requires objects to be in memory for 1 minute
-        max_size_per_item: int | None = None,
+        max_size_per_item: int | None = 1024,  # 1MB = 1024KB
         clock: Callable[[], float] | None = None,
     ):
         """
@@ -85,20 +85,33 @@ class InMemoryCache(BaseCache):
         Returns True if value size is acceptable, False otherwise
         """
         try:
-            if isinstance(value, str):
-                return len(value.encode("utf-8", errors="replace")) / 1024 <= self.max_size_per_item
-
-            if isinstance(value, (bool, int, float)) and len(str(value)) < self.max_size_per_item * 1024:
+            # Fast path for common primitive types that are typically small
+            if (
+                isinstance(value, (bool, int, float, str))
+                and len(str(value)) < self.max_size_per_item * MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB
+            ):  # Conservative estimate
                 return True
 
             # Direct size check for bytes objects
             if isinstance(value, bytes):
                 return sys.getsizeof(value) / 1024 <= self.max_size_per_item
 
-            if hasattr(value, "isoformat"):  # datetime objects
+            # Handle special types without full conversion when possible
+            if hasattr(value, "__sizeof__"):  # Use __sizeof__ if available
+                size: Final = value.__sizeof__() / 1024
+                return size <= self.max_size_per_item
+
+            # Fallback for complex types
+            if isinstance(value, BaseModel) and hasattr(value, "model_dump"):  # Pydantic v2
+                value = value.model_dump()
+            elif hasattr(value, "isoformat"):  # datetime objects
                 return True  # datetime strings are always small
 
-            return len(_serialize(value).encode("utf-8", errors="replace")) / 1024 <= self.max_size_per_item
+            # Only convert to JSON if absolutely necessary
+            if not isinstance(value, (str, bytes)):
+                value = json.dumps(value, default=str)
+
+            return sys.getsizeof(value) / 1024 <= self.max_size_per_item
 
         except Exception:
             return False
@@ -350,3 +363,29 @@ class InMemoryCache(BaseCache):
         # sorted ttl dict by ttl
         sorted_ttl_dict: Final = sorted(self.ttl_dict.items(), key=lambda x: x[1])
         return [key for key, _ in sorted_ttl_dict[:n]]
+
+
+class ResponseInMemoryCache(InMemoryCache):
+    """
+    The in-memory cache for LLM responses. Its per-item limit counts what a value holds,
+    where InMemoryCache measures only the outer container.
+    """
+
+    def __init__(
+        self,
+        max_size_in_memory: int | None = DEFAULT_MAX_SIZE_IN_MEMORY,
+        max_size_per_item: int | None = None,
+    ) -> None:
+        super().__init__(
+            max_size_in_memory=max_size_in_memory,
+            max_size_per_item=max_size_per_item or MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB,
+        )
+
+    def check_value_size(self, value: object) -> bool:
+        if isinstance(value, str):
+            return len(value.encode("utf-8", errors="replace")) / 1024 <= self.max_size_per_item
+        if isinstance(value, (bool, int, float)) or hasattr(value, "isoformat"):
+            return True
+        if isinstance(value, bytes):
+            return len(value) / 1024 <= self.max_size_per_item
+        return len(_serialize(value).encode("utf-8", errors="replace")) / 1024 <= self.max_size_per_item

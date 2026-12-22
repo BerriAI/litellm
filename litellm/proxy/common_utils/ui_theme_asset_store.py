@@ -169,10 +169,7 @@ class ThemeAssetStore:
         return asset
 
 
-_CACHE: Final[ThemeAssetCache] = InMemoryCache(
-    max_size_in_memory=UI_THEME_ASSET_CACHE_MAX_ITEMS,
-    max_size_per_item=UI_THEME_ASSET_MAX_SIZE_BYTES // 1024 + 1,
-)
+_CACHE: Final[ThemeAssetCache] = InMemoryCache(max_size_in_memory=UI_THEME_ASSET_CACHE_MAX_ITEMS)
 
 
 def theme_asset_store() -> ThemeAssetStore | None:

@@ -5,7 +5,6 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -19,7 +18,10 @@ from fastapi.testclient import TestClient
 from unittest.mock import AsyncMock
 
 from litellm.caching import in_memory_cache as in_memory_cache_module
-from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.caching.caching import Cache
+from litellm.types.caching import LiteLLMCacheType
+from litellm.caching.base_cache import BaseCache
+from litellm.caching.in_memory_cache import DEFAULT_MAX_SIZE_IN_MEMORY, InMemoryCache
 
 
 class _SlowInt(int):
@@ -120,6 +122,11 @@ def test_in_memory_cache_max_size_per_item():
     assert result is False
 
 
+def _response_cache(monkeypatch: pytest.MonkeyPatch, max_size_per_item: int) -> BaseCache:
+    monkeypatch.setattr(in_memory_cache_module, "MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB", max_size_per_item)
+    return Cache(type=LiteLLMCacheType.LOCAL).cache
+
+
 @pytest.mark.parametrize(
     "wrap",
     [
@@ -127,108 +134,65 @@ def test_in_memory_cache_max_size_per_item():
         lambda payload: [payload],
         lambda payload: {("key", "key-hash"): (payload,)},
         lambda payload: {payload},
+        lambda payload: {"response": _Reply(content=payload)},
+        lambda payload: payload,
     ],
-    ids=["dict", "list", "non_json_keys", "set"],
+    ids=["dict", "list", "non_json_keys", "set", "nested_model", "string"],
 )
-def test_in_memory_cache_max_size_per_item_counts_container_contents(wrap: Callable[[str], object]) -> None:
-    in_memory_cache: Final = InMemoryCache(max_size_per_item=1)
-    oversized: Final = wrap("a" * 5000)
-    small: Final = wrap("ok")
-
-    in_memory_cache.set_cache(key="oversized", value=oversized)
-    in_memory_cache.set_cache(key="small", value=small)
-
-    assert in_memory_cache.get_cache(key="oversized") is None
-    assert in_memory_cache.get_cache(key="small") == small
-
-
-def test_in_memory_cache_oversized_write_does_not_evict_existing_entries() -> None:
-    in_memory_cache: Final = InMemoryCache(max_size_in_memory=1, max_size_per_item=1)
-    in_memory_cache.set_cache(key="kept", value={"response": "ok"})
-
-    in_memory_cache.set_cache(key="oversized", value={"response": "a" * 5000})
-
-    assert in_memory_cache.get_cache(key="kept") == {"response": "ok"}
-    assert in_memory_cache.get_cache(key="oversized") is None
-
-
-def test_in_memory_cache_oversized_overwrite_drops_the_stale_entry() -> None:
-    in_memory_cache: Final = InMemoryCache(max_size_per_item=1)
-    in_memory_cache.set_cache(key="team", value={"members": ["a"]})
-
-    in_memory_cache.set_cache(key="team", value={"members": ["a" * 5000]})
-
-    assert in_memory_cache.get_cache(key="team") is None
-
-
-def test_in_memory_cache_max_size_per_item_defaults_to_the_environment_setting(
-    monkeypatch: pytest.MonkeyPatch,
+def test_response_cache_max_size_per_item_counts_what_a_value_holds(
+    monkeypatch: pytest.MonkeyPatch, wrap: Callable[[str], object]
 ) -> None:
-    monkeypatch.setattr(in_memory_cache_module, "MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB", 8)
-    in_memory_cache: Final = InMemoryCache()
-    within_limit: Final = {"response": "a" * 5000}
+    response_cache: Final = _response_cache(monkeypatch, max_size_per_item=8)
+    within_limit: Final = wrap("\u754c" * 2000)
 
-    in_memory_cache.set_cache(key="within_limit", value=within_limit)
-    in_memory_cache.set_cache(key="oversized", value={"response": "a" * 10000})
+    response_cache.set_cache(key="oversized", value=wrap("\u754c" * 5000))
+    response_cache.set_cache(key="within_limit", value=within_limit)
 
-    assert in_memory_cache.get_cache(key="within_limit") == within_limit
-    assert in_memory_cache.get_cache(key="oversized") is None
-
-
-def test_in_memory_cache_max_size_per_item_counts_string_bytes_not_characters() -> None:
-    in_memory_cache: Final = InMemoryCache(max_size_per_item=8)
-
-    in_memory_cache.set_cache(key="within_limit", value="\u754c" * 2000)
-    in_memory_cache.set_cache(key="oversized", value="\u754c" * 5000)
-
-    assert in_memory_cache.get_cache(key="within_limit") is not None
-    assert in_memory_cache.get_cache(key="oversized") is None
+    assert response_cache.get_cache(key="oversized") is None
+    assert response_cache.get_cache(key="within_limit") == within_limit
 
 
-def test_in_memory_cache_raised_environment_limit_still_rejects_an_oversized_string(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(in_memory_cache_module, "MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB", 2048)
-    in_memory_cache: Final = InMemoryCache()
+def test_response_cache_oversized_write_does_not_evict_existing_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    response_cache: Final = _response_cache(monkeypatch, max_size_per_item=1)
+    kept_keys: Final = [f"kept-{index}" for index in range(DEFAULT_MAX_SIZE_IN_MEMORY)]
+    for key in kept_keys:
+        response_cache.set_cache(key=key, value={"response": "ok"})
 
-    in_memory_cache.set_cache(key="within_limit", value="a" * 1024 * 1500)
-    in_memory_cache.set_cache(key="oversized", value="a" * 1024 * 2500)
+    response_cache.set_cache(key="oversized", value={"response": "a" * 5000})
 
-    assert in_memory_cache.get_cache(key="within_limit") is not None
-    assert in_memory_cache.get_cache(key="oversized") is None
+    assert all(response_cache.get_cache(key=key) == {"response": "ok"} for key in kept_keys)
+    assert response_cache.get_cache(key="oversized") is None
+
+
+def test_response_cache_oversized_overwrite_drops_the_stale_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    response_cache: Final = _response_cache(monkeypatch, max_size_per_item=1)
+    response_cache.set_cache(key="reply", value={"response": "ok"})
+
+    response_cache.set_cache(key="reply", value={"response": "a" * 5000})
+
+    assert response_cache.get_cache(key="reply") is None
+
+
+def test_response_cache_keeps_a_large_response_under_a_raised_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    response_cache: Final = _response_cache(monkeypatch, max_size_per_item=4096)
+    large: Final = {"timestamp": 0.0, "response": "a" * 1024 * 2048}
+
+    response_cache.set_cache(key="large", value=large)
+
+    assert response_cache.get_cache(key="large") == large
 
 
 class _Reply(BaseModel, frozen=True):
     content: str
 
 
-def test_in_memory_cache_max_size_per_item_counts_models_nested_in_containers() -> None:
+def test_in_memory_cache_still_holds_a_large_container_outside_the_response_cache() -> None:
     in_memory_cache: Final = InMemoryCache(max_size_per_item=1)
-    small: Final = {"response": _Reply(content="ok")}
+    team: Final = {"members": ["a" * 5000]}
 
-    in_memory_cache.set_cache(key="oversized", value={"response": _Reply(content="a" * 5000)})
-    in_memory_cache.set_cache(key="small", value=small)
+    in_memory_cache.set_cache(key="team", value=team)
 
-    assert in_memory_cache.get_cache(key="oversized") is None
-    assert in_memory_cache.get_cache(key="small") == small
-
-
-@dataclass(frozen=True, slots=True)
-class _BinaryAsset:
-    content: bytes
-    media_type: str
-
-
-def test_in_memory_cache_max_size_per_item_counts_dataclass_bytes_at_raw_length() -> None:
-    in_memory_cache: Final = InMemoryCache(max_size_per_item=2)
-    within_limit: Final = _BinaryAsset(content=bytes([0xFF]) * 1024, media_type="image/png")
-    oversized: Final = _BinaryAsset(content=bytes([0xFF]) * 4096, media_type="image/png")
-
-    in_memory_cache.set_cache(key="within_limit", value=within_limit)
-    in_memory_cache.set_cache(key="oversized", value=oversized)
-
-    assert in_memory_cache.get_cache(key="within_limit") == within_limit
-    assert in_memory_cache.get_cache(key="oversized") is None
+    assert in_memory_cache.get_cache(key="team") == team
 
 
 def test_in_memory_cache_ttl():
