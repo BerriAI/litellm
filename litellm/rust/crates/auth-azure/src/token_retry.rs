@@ -98,24 +98,18 @@ impl RetryBudget {
     }
 }
 
-/// The token endpoint's final answer, which a host replays through its own credential to raise
-/// what Python raises for it.
+/// The token endpoint's final answer.
 #[derive(Debug)]
 pub struct TokenResponse {
     pub status: u16,
-    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
 impl TokenResponse {
     async fn read(response: AsyncRawResponse) -> azure_core::Result<Self> {
-        let (status, headers, body) = response.deconstruct();
+        let (status, _, body) = response.deconstruct();
         Ok(Self {
             status: status.into(),
-            headers: headers
-                .iter()
-                .map(|(name, value)| (name.as_str().to_string(), value.as_str().to_string()))
-                .collect(),
             body: body.collect().await?.to_vec(),
         })
     }
@@ -124,7 +118,8 @@ impl TokenResponse {
         serde_json::from_slice::<serde_json::Value>(&self.body)
             .ok()
             .and_then(|body| {
-                body.get("error_description")?
+                body.get("error_description")
+                    .or_else(|| body.get("error"))?
                     .as_str()
                     .map(|text| format!(": {text}"))
             })
