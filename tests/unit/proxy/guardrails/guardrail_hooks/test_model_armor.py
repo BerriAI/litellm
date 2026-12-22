@@ -6768,3 +6768,103 @@ async def test_streaming_masks_a_responses_body_with_several_parts():
     assert b"4111-1111-1111-1111" not in _delivered_bytes(delivered)
     assert [delivered[0].delta, delivered[1].delta] == ["my card is [REDACTED]", ""]
     assert [part["text"] for part in delivered[-1].response.output[0]["content"]] == ["my card is [REDACTED]", ""]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook_name", ["async_pre_call_hook", "async_moderation_hook"])
+@pytest.mark.parametrize(
+    "responses_input",
+    [
+        "blocked marker phrase",
+        [{"role": "user", "content": "blocked marker phrase"}],
+        [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "blocked marker phrase"}]}],
+    ],
+)
+async def test_responses_api_input_is_blocked_by_model_armor(hook_name: str, responses_input: object):
+    """Regression test for #49909: /v1/responses requests use ``input`` rather than ``messages``
+    and must not bypass Model Armor pre-call or moderation scans."""
+    guardrail = _make_guardrail()
+    request_data = {
+        "model": "gpt-4o-mini",
+        "input": responses_input,
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+
+    with patch.object(
+        guardrail.async_handler,
+        "post",
+        AsyncMock(return_value=_armor_response(blocked=True)),
+    ) as mock_post:
+        with pytest.raises(HTTPException) as exc_info:
+            if hook_name == "async_pre_call_hook":
+                await guardrail.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    cache=MagicMock(spec=DualCache),
+                    data=request_data,
+                    call_type="aresponses",
+                )
+            else:
+                await guardrail.async_moderation_hook(
+                    data=request_data,
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    call_type="aresponses",
+                )
+
+    assert exc_info.value.status_code == 400
+    assert mock_post.call_count == 1
+    assert request_data["metadata"]["_model_armor_status"] == "blocked"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("responses_input", "expected_input"),
+    [
+        ("my card is 4111-1111-1111-1111", "my card is [REDACTED]"),
+        (
+            [{"role": "user", "content": "my card is 4111-1111-1111-1111"}],
+            [{"role": "user", "content": "my card is [REDACTED]"}],
+        ),
+        (
+            [
+                {"role": "assistant", "content": "earlier"},
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "my card is 4111-1111-1111-1111"}],
+                },
+            ],
+            [
+                {"role": "assistant", "content": "earlier"},
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "my card is [REDACTED]"}],
+                },
+            ],
+        ),
+    ],
+)
+async def test_responses_api_input_is_masked_when_mask_request_content_enabled(
+    responses_input: object, expected_input: object
+):
+    guardrail = _make_guardrail(mask_request_content=True)
+    request_data = {
+        "model": "gpt-4o-mini",
+        "input": responses_input,
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+
+    with patch.object(
+        guardrail.async_handler,
+        "post",
+        _armor_post_mock(_MODEL_ARMOR_DEIDENTIFIED),
+    ):
+        result = await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            cache=MagicMock(spec=DualCache),
+            data=request_data,
+            call_type="aresponses",
+        )
+
+    assert isinstance(result, dict)
+    assert result["input"] == expected_input
