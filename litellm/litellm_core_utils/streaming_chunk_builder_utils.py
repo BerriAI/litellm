@@ -3,6 +3,7 @@ import builtins
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import reduce
 from itertools import chain, groupby, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, TypedDict, TypeVar, Union, cast
@@ -36,6 +37,7 @@ from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response,  # pyright: ignore[reportUnknownVariableType]  # response param accepts an untyped dict
 )
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.redact_messages import drop_token_ids
 from litellm.litellm_core_utils.token_counter import usage_tokenizer_model
 from litellm.types.llms.openai import (
@@ -1750,6 +1752,35 @@ def _streamed_vllm_choice_fields(choices: Iterable[object]) -> Mapping[str, obje
     return MappingProxyType({field: streamed_values[field] for field in VLLM_CHOICE_FIELDS if field in present_fields})
 
 
+def invocation_with_half(joined: Mapping[str, object], half: Mapping[str, object]) -> Mapping[str, object]:
+    return {**joined, **{key: value for key, value in half.items() if value is not None or key not in joined}}
+
+
+def _joined_gemini_replay_fields(provider_field_dicts: Iterable[object]) -> Mapping[str, object]:
+    """Gemini streams a server-side tool call, its response and each thought signature in separate chunks,
+    and the next turn is rejected unless all of them are replayed, so join them instead of keeping the last."""
+    fields: Final = tuple(filter(None, map(object_mapping, provider_field_dicts)))
+    signatures: Final = list(
+        chain.from_iterable(object_items(chunk_fields.get("thought_signatures")) for chunk_fields in fields)
+    )
+    invocations: Final = tuple(
+        invocation
+        for item in chain.from_iterable(
+            object_items(chunk_fields.get("server_side_tool_invocations")) for chunk_fields in fields
+        )
+        if (invocation := object_mapping(item))
+    )
+    invocation_ids: Final = tuple(dict.fromkeys(invocation.get("id") for invocation in invocations))
+    joined_invocations: Final = [
+        reduce(invocation_with_half, (half for half in invocations if half.get("id") == invocation_id), {})
+        for invocation_id in invocation_ids
+    ]
+    return {
+        **({"thought_signatures": signatures} if signatures else {}),
+        **({"server_side_tool_invocations": joined_invocations} if joined_invocations else {}),
+    }
+
+
 def _last_provider_specific_fields(choices: Iterable[object]) -> Mapping[str, object] | None:
     carried: Final = tuple(
         fields
@@ -1778,6 +1809,34 @@ def _chunk_reasoning_items(chunk: object) -> Sequence[object]:
 def _chunk_refusal(chunk: object) -> str:
     refusal: Final = _field_of(_chunk_first_delta(chunk), "refusal")
     return refusal if isinstance(refusal, str) else ""
+
+
+def _without_thought_signature(
+    call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall,
+) -> ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall:
+    call_id: Final = _field_of(call, "id")
+    if not isinstance(call_id, str) or THOUGHT_SIGNATURE_SEPARATOR not in call_id:
+        return call
+    return call.model_copy(update={"id": call_id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0]})
+
+
+def _locally_counted_output(response: ModelResponse) -> str:
+    from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls  # noqa: PLC0415  # import cycle
+
+    return "".join(
+        (choice.message.content or "")
+        + (choice.message.function_call.model_dump_json() if choice.message.function_call else "")
+        + "".join(
+            _without_thought_signature(call).model_dump_json(
+                exclude={
+                    "provider_specific_fields": {"thought_signature"},
+                    "function": {"provider_specific_fields": {"thought_signature"}},
+                }
+            )
+            for call in tool_calls_with_server_tool_calls(choice.message)
+        )
+        for choice in response.choices
+    )
 
 
 def _message_refusal(choice: object) -> str:
@@ -2020,7 +2079,14 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
     provider_annotation_fields: Final = {"annotations": list(provider_annotations)} if provider_annotations else {}
     combined_provider_fields: Final = {
         key: value
-        for fields in (provider_annotation_fields, citation_fields, *provider_field_dicts)
+        for fields in (
+            provider_annotation_fields,
+            citation_fields,
+            *provider_field_dicts,
+            _joined_gemini_replay_fields(
+                provider_field_dicts  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped Sequence
+            ),
+        )
         for key, value in fields.items()
         if key != "citation"
     }
@@ -2135,7 +2201,7 @@ def _assembled_stream_response(
             for field, value in _assembled_message_fields(processor, choice_chunks):
                 choice.message[field] = value
 
-        completion_output = get_content_from_model_response(response) + "".join(map(_message_refusal, response.choices))
+        completion_output = _locally_counted_output(response) + "".join(map(_message_refusal, response.choices))
 
         reasoning_tokens: Final = processor.count_reasoning_tokens(response)
 

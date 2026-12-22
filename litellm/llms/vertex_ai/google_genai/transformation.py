@@ -93,7 +93,7 @@ class VertexAIGoogleGenAIConfig(GoogleGenAIConfig):
         Since Vertex AI natively supports Google GenAI format, we can pass most fields directly.
         """
         if generate_content_config_dict:
-            self._normalize_response_schema(generate_content_config_dict, model)
+            self._normalize_response_schema(generate_content_config_dict, model, self.custom_llm_provider)
 
         # Build the request in Google GenAI format that Vertex AI expects
         result: Final = {
