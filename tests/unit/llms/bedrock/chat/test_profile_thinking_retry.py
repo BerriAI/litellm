@@ -52,6 +52,7 @@ NO_STATIC_KEYS: Final = {"aws_access_key_id": None, "aws_secret_access_key": Non
 INVOCATION_ROLE: Final = f"arn:aws:iam::{ACCOUNT}:role/invocation"
 RUNTIME_HOST: Final = f"bedrock-runtime.{REGION}.amazonaws.com"
 CONTROL_PLANE_HOST: Final = f"bedrock.{REGION}.amazonaws.com"
+CONTROL_PLANE_ENDPOINT_HOST: Final = f"vpce-0a1b2c3d4e5f67890-abcdefgh.bedrock.{REGION}.vpce.amazonaws.com"
 BUDGET_THINKING_REJECTION: Final = (
     r'{"message":"The model returned the following errors: \"thinking.type.enabled\" is not supported for this '
     r'model. Use \"thinking.type.adaptive\" and \"output_config.effort\" to control thinking behavior."}'
@@ -157,14 +158,20 @@ def _raw_path(request: httpx.Request) -> str:
     return request.url.raw_path.decode().partition("?")[0]
 
 
-def _control_plane(request: httpx.Request) -> httpx.Response:
-    model_id: Final = next(
-        (model for arn, model in PROFILE_MODELS.items() if _raw_path(request) == _profile_path(arn)), None
-    )
-    if request.url.host != CONTROL_PLANE_HOST or model_id is None:
-        return httpx.Response(404, json={"message": f"no inference profile at {request.url}"})
-    model_arn: Final = f"arn:aws:bedrock:{REGION}::foundation-model/{model_id}"
-    return httpx.Response(200, json={"models": [{"modelArn": model_arn}]})
+def _control_plane_at(host: str) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        model_id: Final = next(
+            (model for arn, model in PROFILE_MODELS.items() if _raw_path(request) == _profile_path(arn)), None
+        )
+        if request.url.host != host or model_id is None:
+            return httpx.Response(404, json={"message": f"no inference profile at {request.url}"})
+        model_arn: Final = f"arn:aws:bedrock:{REGION}::foundation-model/{model_id}"
+        return httpx.Response(200, json={"models": [{"modelArn": model_arn}]})
+
+    return answer
+
+
+_control_plane: Final = _control_plane_at(CONTROL_PLANE_HOST)
 
 
 def _control_plane_denying(access_key: str) -> Callable[[httpx.Request], httpx.Response]:
@@ -585,6 +592,33 @@ def test_bedrock_api_key_deployment_looks_up_the_profile_with_its_bearer_token(r
     (lookup,) = bedrock.lookups.calls
     assert lookup.request.url.host == CONTROL_PLANE_HOST
     assert lookup.request.headers["authorization"] == f"Bearer {BEARER_TOKEN}"
+
+
+@pytest.mark.parametrize(
+    "runtime",
+    [
+        pytest.param({}, id="regional_runtime"),
+        pytest.param({"aws_bedrock_runtime_endpoint": f"https://{RUNTIME_HOST}"}, id="runtime_endpoint"),
+    ],
+)
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_deployment_with_a_control_plane_endpoint_looks_up_the_profile_through_that_endpoint(
+    router: respx.MockRouter, runtime: Mapping[str, object], asynchronous: bool
+) -> None:
+    bedrock: Final = _bedrock(router)
+    endpoint_lookups: Final = router.get(host=CONTROL_PLANE_ENDPOINT_HOST).mock(
+        side_effect=_control_plane_at(CONTROL_PLANE_ENDPOINT_HOST)
+    )
+    deployment: Final = {"aws_bedrock_control_plane_endpoint": f"https://{CONTROL_PLANE_ENDPOINT_HOST}", **runtime}
+
+    answer: Final = _complete(
+        f"bedrock/converse/{HAIKU_PROFILE_ARN}", {"reasoning_effort": "high", **deployment}, asynchronous=asynchronous
+    )
+    _complete(f"bedrock/converse/{HAIKU_5_5}", {"reasoning_effort": "high"})
+
+    _, retry, named = bedrock.bodies()
+    assert (answer, retry) == ("hi", named)
+    assert (endpoint_lookups.call_count, bedrock.lookups.call_count) == (1, 0)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])

@@ -69,12 +69,17 @@ def _converse_profile_without_base_model(ctx: CompletionDispatchContext) -> str 
 def _lookup_params(ctx: CompletionDispatchContext) -> Mapping[str, object]:
     return MappingProxyType(
         {
-            **{key: value for key, value in ctx.optional_params.items() if key in AWS_CREDENTIAL_KWARGS_KEYS},
+            **_aws_params(ctx.litellm_params),
+            **_aws_params(ctx.optional_params),
             **{key: value for key, value in ctx.litellm_params.items() if key in _REQUEST_IDENTITY_KEYS},
             "api_key": ctx.api_key,
             "api_base": ctx.api_base,
         }
     )
+
+
+def _aws_params(params: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in params.items() if key in AWS_CREDENTIAL_KWARGS_KEYS and value is not None}
 
 
 def _sends_budget_thinking(params: Mapping[str, object]) -> bool:
