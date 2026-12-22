@@ -12168,8 +12168,8 @@ def test_disabled_thinking_becomes_between_tools_or_is_omitted_converse(
     ],
 )
 def test_reasoning_effort_none_never_sends_between_tools_to_regional_sonnet_5_6_converse(
-    local_model_cost_map, model, monkeypatch
-):
+    local_model_cost_map: None, model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     config: Final = AmazonConverseConfig()
 
