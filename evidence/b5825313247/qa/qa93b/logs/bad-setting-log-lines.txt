@@ -1,0 +1,16 @@
+06:41:21 - LiteLLM:ERROR: baggage.py:167 - server_span_metadata_keys 5 ignored: use a list of spend_logs_metadata.<key> entries
+06:41:21 - LiteLLM:ERROR: baggage.py:167 - server_span_metadata_keys 5 ignored: use a list of spend_logs_metadata.<key> entries
+06:41:21 - LiteLLM:ERROR: baggage.py:167 - server_span_metadata_keys 5 ignored: use a list of spend_logs_metadata.<key> entries
+06:41:21 - LiteLLM:ERROR: baggage.py:167 - server_span_metadata_keys 5 ignored: use a list of spend_logs_metadata.<key> entries
+06:41:22 - LiteLLM:ERROR: baggage.py:167 - server_span_metadata_keys 5 ignored: use a list of spend_logs_metadata.<key> entries
+06:41:22 - LiteLLM:ERROR: baggage.py:167 - server_span_metadata_keys 5 ignored: use a list of spend_logs_metadata.<key> entries
+06:41:22 - LiteLLM:ERROR: baggage.py:167 - server_span_metadata_keys 5 ignored: use a list of spend_logs_metadata.<key> entries
+06:41:22 - LiteLLM:ERROR: baggage.py:167 - server_span_metadata_keys 5 ignored: use a list of spend_logs_metadata.<key> entries
+06:42:25 - LiteLLM:ERROR: baggage.py:167 - server_span_metadata_keys {'spend_logs_metadata.cost_center': True} ignored: use a list of spend_logs_metadata.<key> entries
+06:42:25 - LiteLLM:ERROR: baggage.py:167 - server_span_metadata_keys {'spend_logs_metadata.cost_center': True} ignored: use a list of spend_logs_metadata.<key> entries
+06:42:25 - LiteLLM:ERROR: baggage.py:167 - server_span_metadata_keys {'spend_logs_metadata.cost_center': True} ignored: use a list of spend_logs_metadata.<key> entries
+06:42:25 - LiteLLM:ERROR: baggage.py:167 - server_span_metadata_keys {'spend_logs_metadata.cost_center': True} ignored: use a list of spend_logs_metadata.<key> entries
+06:42:25 - LiteLLM:ERROR: baggage.py:167 - server_span_metadata_keys {'spend_logs_metadata.cost_center': True} ignored: use a list of spend_logs_metadata.<key> entries
+06:42:25 - LiteLLM:ERROR: baggage.py:167 - server_span_metadata_keys {'spend_logs_metadata.cost_center': True} ignored: use a list of spend_logs_metadata.<key> entries
+06:42:25 - LiteLLM:ERROR: baggage.py:167 - server_span_metadata_keys {'spend_logs_metadata.cost_center': True} ignored: use a list of spend_logs_metadata.<key> entries
+06:42:25 - LiteLLM:ERROR: baggage.py:167 - server_span_metadata_keys {'spend_logs_metadata.cost_center': True} ignored: use a list of spend_logs_metadata.<key> entries

@@ -1,0 +1,29 @@
+{
+  "leg": "head",
+  "mode": "spike",
+  "chaos": false,
+  "ports": [
+    24640
+  ],
+  "sent": 80,
+  "ok_200": 72,
+  "errors": {
+    "(None, True)": 8
+  },
+  "p50_s": 37.426,
+  "p95_s": 70.233,
+  "p99_s": 72.18,
+  "max_s": 72.18,
+  "server_span_found": 80,
+  "duplicate_server_spans": 0,
+  "ok_with_own_values": 72,
+  "ok_without_values": 0,
+  "values_from_another_request": 0,
+  "other_spans_with_values": 0,
+  "events": [
+    {
+      "t": 2.0,
+      "event": "burst of 80"
+    }
+  ]
+}

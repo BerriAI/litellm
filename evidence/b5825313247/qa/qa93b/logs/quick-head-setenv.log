@@ -1,0 +1,16 @@
+== setup: a virtual key whose stored metadata carries spend_logs_metadata.key_tag
+
+== C1 chat non-stream, docs example body (cost_center listed, note unlisted, count number, escaped dot, literal dotted key) [head setenv] trace=5ffa6912bbf20f68a495cf489f9e52f7
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-5ffa6912bbf20f68a495cf489f9e52f7-76ea07fb6b068802-01' -D /home/yucheng_berri_ai/rig-qa93b/out-head-setenv/c01_docs_chat.h -o /home/yucheng_berri_ai/rig-qa93b/out-head-setenv/c01_docs_chat.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "hi, reply ok"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"cost_center": "cc-77e4f5-1", "note": "not listed", "count": 3, "dotted.key": "lit", "guardrail.rule": "forged-literal"}}}'
+HTTP 200
+x-litellm-applied-guardrails: qa-decision
+{"id":"chatcmpl-Exnpkqsr3u02eRGh3fFv6s9KEvhcp","content":"Ok!"}
+$ curl -s http://127.0.0.1:24621/api/traces/5ffa6912bbf20f68a495cf489f9e52f7 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":{"cost_center":"cc-77e4f5-1","count":"3","dotted\\.key":"lit","guardrail.rule":"pii","guardrail_decision":"allow","guardrail_echo":"seen:cc-77e4f5-1","key_tag":"from-key","post_decision":"post:cc-77e4f5-1"}}],"other_spans_with_values":0,"span_count":9}
+
+== C4 chat blocked by the pre-call guardrail [head setenv] trace=9423347ff9552f70f11ddbd9940ad7cd
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-9423347ff9552f70f11ddbd9940ad7cd-038fdaeb2bcb6ac1-01' -w '\nHTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "BLOCKME please"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"cost_center": "cc-77e4f5-4", "guardrail_decision": "forged-allow"}}}'
+{"error":{"message":"blocked by qa-decision","type":"invalid_request_error","param":null,"code":"400","provider_specific_fields":{"error":"blocked by qa-decision","guardrail_name":"qa-decision","guardrail_mode":"pre_call"}}}
+HTTP 400
+$ curl -s http://127.0.0.1:24621/api/traces/9423347ff9552f70f11ddbd9940ad7cd | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":{"cost_center":"cc-77e4f5-4","guardrail.rule":"pii","guardrail_decision":"block","guardrail_echo":"seen:cc-77e4f5-4","key_tag":"from-key"}}],"other_spans_with_values":0,"span_count":6}

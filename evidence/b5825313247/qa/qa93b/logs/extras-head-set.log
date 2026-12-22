@@ -1,0 +1,88 @@
+
+== E1 OpenAI Python SDK, sync client, extra_body metadata [head set] trace=00e73c67a26d8323cb1f61f51644035d
+$ /tmp/qa93b-venv/bin/python /home/yucheng_berri_ai/rig-qa93b/sdk_call.py sync http://127.0.0.1:24640/v1 "$VK" 00-00e73c67a26d8323cb1f61f51644035d-1c42d6889bfeb7bf-01 sdk-8f6701-1
+{"id": "chatcmpl-ExnYEqXFA1efiOhbFWNuvGHamQzYn", "content": "Ok!"}
+$ curl -s http://127.0.0.1:24621/api/traces/00e73c67a26d8323cb1f61f51644035d | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":{"cost_center":"sdk-8f6701-1","guardrail.rule":"pii","guardrail_decision":"allow","guardrail_echo":"seen:sdk-8f6701-1","key_tag":"from-key","post_decision":"post:sdk-8f6701-1"}}],"other_spans_with_values":0,"span_count":8}
+
+== E2 OpenAI Python SDK, async client, stream [head set] trace=d14586e04528a67f282abb01b6796c0d
+$ /tmp/qa93b-venv/bin/python /home/yucheng_berri_ai/rig-qa93b/sdk_call.py async http://127.0.0.1:24640/v1 "$VK" 00-d14586e04528a67f282abb01b6796c0d-632fabef47949e0f-01 sdk-8f6701-2
+{"streamed_text": "Ok!"}
+$ curl -s http://127.0.0.1:24621/api/traces/d14586e04528a67f282abb01b6796c0d | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":{"cost_center":"sdk-8f6701-2","guardrail.rule":"pii","guardrail_decision":"allow","guardrail_echo":"seen:sdk-8f6701-2","key_tag":"from-key"}}],"other_spans_with_values":0,"span_count":5}
+
+== E3 /v1/responses with litellm_metadata in the body [head set] trace=506f5673c2e2f3ab0f16b2f3d72acfd4
+$ curl -sS http://127.0.0.1:24640/v1/responses -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-506f5673c2e2f3ab0f16b2f3d72acfd4-0a4660e3235c9936-01' -o /home/yucheng_berri_ai/rig-qa93b/out-head-set/e03_responses_litellm_metadata.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "input": "say ok", "max_output_tokens": 16, "litellm_metadata": {"spend_logs_metadata": {"cost_center": "cc-8f6701-e3"}}}'
+HTTP 200
+{"object":"response","status":"completed"}
+$ curl -s http://127.0.0.1:24621/api/traces/506f5673c2e2f3ab0f16b2f3d72acfd4 | jq -c "$F"
+{"server":[{"name":"POST /v1/responses","values":{"cost_center":"cc-8f6701-e3","guardrail.rule":"pii","guardrail_decision":"allow","guardrail_echo":"seen:cc-8f6701-e3","key_tag":"from-key","post_decision":"post:cc-8f6701-e3"}}],"other_spans_with_values":0,"span_count":5}
+
+== E4 /v1/realtime WebSocket to real gpt-realtime-mini, values in the handshake header [head set] trace=768d11a9c83aa723912396ee975feb4d
+$ /tmp/qa93b-venv/bin/python /home/yucheng_berri_ai/rig-qa93b/ws_call.py realtime ws://127.0.0.1:24640/v1/realtime?model=rt-real "$VK" 00-768d11a9c83aa723912396ee975feb4d-cf331f861cd68ed6-01 '{"cost_center": "cc-8f6701-e4"}'
+{"events": ["session.created"]}
+$ curl -s http://127.0.0.1:24621/api/traces/768d11a9c83aa723912396ee975feb4d | jq -c "$F"
+{"server":[{"name":"HTTP /v1/realtime","values":{"cost_center":"cc-8f6701-e4","guardrail.rule":"pii","guardrail_decision":"allow","guardrail_echo":"seen:cc-8f6701-e4","key_tag":"from-key"}}],"other_spans_with_values":0,"span_count":5}
+
+== E5 Responses API WebSocket mode, values in the handshake header [head set] trace=62941bc7a591de0950ba69aa586c77ba
+$ /tmp/qa93b-venv/bin/python /home/yucheng_berri_ai/rig-qa93b/ws_call.py responses ws://127.0.0.1:24640/v1/responses?model=gpt-real "$VK" 00-62941bc7a591de0950ba69aa586c77ba-58b5ad4ce10a0bcb-01 '{"cost_center": "cc-8f6701-e5"}'
+{"events": ["response.created", "response.in_progress", "response.output_item.added", "response.content_part.added", "response.output_text.delta", "response.output_text.delta", "response.output_text.done", "response.content_part.done", "response.output_item.done", "response.completed"]}
+$ curl -s http://127.0.0.1:24621/api/traces/62941bc7a591de0950ba69aa586c77ba | jq -c "$F"
+{"server":[{"name":"HTTP /v1/responses","values":{"cost_center":"cc-8f6701-e5","key_tag":"from-key"}}],"other_spans_with_values":0,"span_count":5}
+
+== E6 hostile: x-litellm-spend-logs-metadata is not JSON [head set] trace=b6d6d4ca06b35067309e8c672eb28471
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-b6d6d4ca06b35067309e8c672eb28471-7cb84f42333aad14-01' -H 'x-litellm-spend-logs-metadata: {not json' -o /dev/null -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "max_tokens": 3, "messages": [{"role": "user", "content": "ok"}]}'
+HTTP 200
+$ curl -s http://127.0.0.1:24621/api/traces/b6d6d4ca06b35067309e8c672eb28471 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":{"guardrail.rule":"pii","guardrail_decision":"allow","guardrail_echo":"seen:","key_tag":"from-key","post_decision":"post:"}}],"other_spans_with_values":0,"span_count":7}
+
+== E7 hostile: header is a JSON list [head set] trace=c63ea297a92f79d4a41423cc0a913942
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-c63ea297a92f79d4a41423cc0a913942-f8a4508326230bab-01' -H 'x-litellm-spend-logs-metadata: [1, 2]' -o /dev/null -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "max_tokens": 3, "messages": [{"role": "user", "content": "ok"}]}'
+HTTP 200
+$ curl -s http://127.0.0.1:24621/api/traces/c63ea297a92f79d4a41423cc0a913942 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":{"guardrail.rule":"pii","guardrail_decision":"allow","guardrail_echo":"seen:","key_tag":"from-key","post_decision":"post:"}}],"other_spans_with_values":0,"span_count":5}
+
+== E8 hostile: body spend_logs_metadata is a string [head set] trace=ccd70b631c1dc74b0c2243724e6565aa
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-ccd70b631c1dc74b0c2243724e6565aa-e607eeeb0b706242-01' -o /dev/null -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "max_tokens": 3, "messages": [{"role": "user", "content": "ok"}], "metadata": {"spend_logs_metadata": "abc"}}'
+HTTP 200
+$ curl -s http://127.0.0.1:24621/api/traces/ccd70b631c1dc74b0c2243724e6565aa | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":{"guardrail.rule":"pii","guardrail_decision":"allow","guardrail_echo":"seen:","key_tag":"from-key","post_decision":"post:"}}],"other_spans_with_values":0,"span_count":5}
+
+== E9 listed values that are a boolean, an object, a list, an empty string [head set] trace=78b47ec0366cffd4090fe8e401659521
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-78b47ec0366cffd4090fe8e401659521-d11d3b55b9e3482c-01' -o /dev/null -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "max_tokens": 3, "messages": [{"role": "user", "content": "ok"}], "metadata": {"spend_logs_metadata": {"cost_center": true, "count": [1, 2], "post_decision": {"a": 1}, "stream_decision": ""}}}'
+HTTP 200
+$ curl -s http://127.0.0.1:24621/api/traces/78b47ec0366cffd4090fe8e401659521 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":{"cost_center":"True","guardrail.rule":"pii","guardrail_decision":"allow","guardrail_echo":"seen:True","key_tag":"from-key","post_decision":"post:True"}}],"other_spans_with_values":0,"span_count":5}
+
+== E10 hostile: a 5000-digit integer under a listed key, in the body [head set] trace=3100d8195d5121348f63fcacb0723de1
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-3100d8195d5121348f63fcacb0723de1-b1778b6ff2415a1f-01' -o /home/yucheng_berri_ai/rig-qa93b/out-head-set/e10_big_int_body.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "max_tokens": 3, "messages": [{"role": "user", "content": "ok"}], "metadata": {"spend_logs_metadata": {"cost_center": "cc-8f6701-e10", "count": '$BIG'}}}'
+HTTP 400
+{"error":{"message":"/chat/completions: Missing required parameter: 'messages'.","type":"invalid_request_error","param":"messages","code":"400"}}
+$ curl -s http://127.0.0.1:24621/api/traces/3100d8195d5121348f63fcacb0723de1 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":{"guardrail.rule":"pii","guardrail_decision":"allow","guardrail_echo":"seen:","key_tag":"from-key"}}],"other_spans_with_values":0,"span_count":2}
+
+== E11 hostile: a 5000-digit integer under a listed key, in the header [head set] trace=b737824c6d0aba3d86f2309c4e088c9d
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-b737824c6d0aba3d86f2309c4e088c9d-12db7aeb645e6f4b-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-8f6701-e11", "count": '$BIG'}' -o /home/yucheng_berri_ai/rig-qa93b/out-head-set/e11_big_int_header.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "max_tokens": 3, "messages": [{"role": "user", "content": "ok"}]}'
+HTTP 200
+{"id":"chatcmpl-ExnZJ2ZVhnDfEceZeHhKWGaJmsZHu","created":1797920601,"model":"gpt-real","object":"chat.completion","system_fingerprint":"fp_aa4fe1576a","choices":[{"finish_reason":"length","index":0,"message":{"content":"Hello! How","role":"assistant","annotations":[],"refusal":null},"provider_specif
+$ curl -s http://127.0.0.1:24621/api/traces/b737824c6d0aba3d86f2309c4e088c9d | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":{"guardrail.rule":"pii","guardrail_decision":"allow","guardrail_echo":"seen:","key_tag":"from-key","post_decision":"post:"}}],"other_spans_with_values":0,"span_count":8}
+
+== E12 hostile: a 5000-digit integer in the header on /openai pass-through [head set] trace=f6ce72c2e9f96022c88b63834d95579f
+$ curl -sS http://127.0.0.1:24640/openai/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-f6ce72c2e9f96022c88b63834d95579f-1f28662f1833016f-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-8f6701-e12", "count": '$BIG'}' -o /home/yucheng_berri_ai/rig-qa93b/out-head-set/e12_big_int_passthrough.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-4o-mini", "max_tokens": 3, "messages": [{"role": "user", "content": "ok"}]}'
+HTTP 200
+{
+  "id": "chatcmpl-ExnZQLg6I13LNefYGAGfltfI5edCi",
+  "object": "chat.completion",
+  "created": 1797920608,
+  "model": "gpt-4o-mini-2024-07-18",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Hello! How",
+        "refusal": null,
+        "a
+$ curl -s http://127.0.0.1:24621/api/traces/f6ce72c2e9f96022c88b63834d95579f | jq -c "$F"
+{"server":[{"name":"POST /openai/v1/chat/completions","values":{"guardrail.rule":"pii","guardrail_decision":"allow","guardrail_echo":"seen:","key_tag":"from-key"}}],"other_spans_with_values":0,"span_count":3}

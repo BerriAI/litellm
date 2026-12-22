@@ -1,0 +1,127 @@
+== setup: a virtual key whose stored metadata carries spend_logs_metadata.key_tag
+
+== C1 chat non-stream, docs example body (cost_center listed, note unlisted, count number, escaped dot, literal dotted key) [base unset] trace=0bfb251f964f48bc1f87a0b36457eda3
+$ curl -sS http://127.0.0.1:24630/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-0bfb251f964f48bc1f87a0b36457eda3-6a59563131e0a113-01' -D /home/yucheng_berri_ai/rig-qa93b/out-base-unset/c01_docs_chat.h -o /home/yucheng_berri_ai/rig-qa93b/out-base-unset/c01_docs_chat.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "hi, reply ok"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"cost_center": "cc-af4e0b-1", "note": "not listed", "count": 3, "dotted.key": "lit", "guardrail.rule": "forged-literal"}}}'
+HTTP 200
+x-litellm-applied-guardrails: qa-decision
+{"id":"chatcmpl-ExnjcXmzmg0xTlDqv3Cy9ZQklW2ND","content":"Ok!"}
+$ curl -s http://127.0.0.1:24611/api/traces/0bfb251f964f48bc1f87a0b36457eda3 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":null}],"other_spans_with_values":0,"span_count":9}
+
+== C2 chat stream, default guardrails (post-call runs after the stream is sent) [base unset] trace=c48319a60f47fc574f2a050f62cfcb28
+$ curl -sS -N http://127.0.0.1:24630/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-c48319a60f47fc574f2a050f62cfcb28-b72f11aa34d86c99-01' -o /home/yucheng_berri_ai/rig-qa93b/out-base-unset/c02_stream_default.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "stream": true, "messages": [{"role": "user", "content": "say ok"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"cost_center": "cc-af4e0b-2", "post_decision": "forged-af4e0b-2"}}}'
+HTTP 200
+sse data lines: 5
+rvice_tier":"default","obfuscation":"bpmfZ"}
+
+data: [DONE]
+
+
+$ curl -s http://127.0.0.1:24611/api/traces/c48319a60f47fc574f2a050f62cfcb28 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":null}],"other_spans_with_values":0,"span_count":5}
+
+== C3 chat stream with the stream-end guardrail requested [base unset] trace=72d098443cce147492ba6daa576b074f
+$ curl -sS -N http://127.0.0.1:24630/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-72d098443cce147492ba6daa576b074f-0397f7ce0d0c6311-01' -o /home/yucheng_berri_ai/rig-qa93b/out-base-unset/c03_stream_end_guardrail.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "stream": true, "guardrails": ["qa-stream-end"], "messages": [{"role": "user", "content": "say ok"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"cost_center": "cc-af4e0b-3"}}}'
+HTTP 200
+sse data lines: 5
+$ curl -s http://127.0.0.1:24611/api/traces/72d098443cce147492ba6daa576b074f | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":null}],"other_spans_with_values":0,"span_count":9}
+
+== C4 chat blocked by the pre-call guardrail [base unset] trace=782262a94256d4e48e7024893b5367e9
+$ curl -sS http://127.0.0.1:24630/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-782262a94256d4e48e7024893b5367e9-c1df1070fb0f6c4c-01' -w '\nHTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "BLOCKME please"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"cost_center": "cc-af4e0b-4", "guardrail_decision": "forged-allow"}}}'
+{"error":{"message":"blocked by qa-decision","type":"invalid_request_error","param":null,"code":"400","provider_specific_fields":{"error":"blocked by qa-decision","guardrail_name":"qa-decision","guardrail_mode":"pre_call"}}}
+HTTP 400
+$ curl -s http://127.0.0.1:24611/api/traces/782262a94256d4e48e7024893b5367e9 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":null}],"other_spans_with_values":0,"span_count":2}
+
+== C5 invalid key, values in body and header [base unset] trace=8ece84fdeb410e0fc249145f4a61a2ad
+$ curl -sS http://127.0.0.1:24630/v1/chat/completions -H 'Authorization: Bearer sk-not-a-real-key' -H 'content-type: application/json' -H 'traceparent: 00-8ece84fdeb410e0fc249145f4a61a2ad-4f039b6741ebe46d-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-af4e0b-5h"}' -w '\nHTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "hi"}], "metadata": {"spend_logs_metadata": {"cost_center": "cc-af4e0b-5"}}}'
+{"error":{"message":"Authentication Error, Invalid API key provided.","type":"token_not_found_in_db","param":"key","code":"401"}}
+HTTP 401
+$ curl -s http://127.0.0.1:24611/api/traces/8ece84fdeb410e0fc249145f4a61a2ad | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":null}],"other_spans_with_values":0,"span_count":3}
+
+== C6 /v1/messages (Anthropic format) to real Claude, values in the header [base unset] trace=b27c1b1ca7bef99ffd783ec5d22d3803
+$ curl -sS http://127.0.0.1:24630/v1/messages -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' -H 'traceparent: 00-b27c1b1ca7bef99ffd783ec5d22d3803-5449f92ae31514f3-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-af4e0b-6", "guardrail_decision": "forged-6"}' -o /home/yucheng_berri_ai/rig-qa93b/out-base-unset/c06_messages.body -w 'HTTP %{http_code}\n' -d '{"model": "claude-real", "max_tokens": 10, "messages": [{"role": "user", "content": "say ok"}]}'
+HTTP 200
+{"type":"message","model":"claude-real","text":"ok"}
+$ curl -s http://127.0.0.1:24611/api/traces/b27c1b1ca7bef99ffd783ec5d22d3803 | jq -c "$F"
+{"server":[{"name":"POST","values":null}],"other_spans_with_values":0,"span_count":5}
+
+== C7 /v1/responses non-stream, values in the body [base unset] trace=423587840980a90a8be4fcc42367a42d
+$ curl -sS http://127.0.0.1:24630/v1/responses -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-423587840980a90a8be4fcc42367a42d-18f236557e8c11a1-01' -o /home/yucheng_berri_ai/rig-qa93b/out-base-unset/c07_responses.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "input": "say ok", "max_output_tokens": 16, "metadata": {"spend_logs_metadata": {"cost_center": "cc-af4e0b-7"}}}'
+HTTP 200
+{"object":"response","status":"completed"}
+$ curl -s http://127.0.0.1:24611/api/traces/423587840980a90a8be4fcc42367a42d | jq -c "$F"
+{"server":[{"name":"POST /v1/responses","values":null}],"other_spans_with_values":0,"span_count":5}
+
+== C8 /v1/responses stream with the stream-end guardrail, values in the header [base unset] trace=e0d03f3f463730a4e57f506d7b18469a
+$ curl -sS -N http://127.0.0.1:24630/v1/responses -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-e0d03f3f463730a4e57f506d7b18469a-5fa37d2aeb7bbe30-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-af4e0b-8"}' -o /home/yucheng_berri_ai/rig-qa93b/out-base-unset/c08_responses_stream.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "stream": true, "guardrails": ["qa-stream-end"], "input": "say ok", "max_output_tokens": 16}'
+HTTP 200
+sse events: 10
+$ curl -s http://127.0.0.1:24611/api/traces/e0d03f3f463730a4e57f506d7b18469a | jq -c "$F"
+{"server":[{"name":"POST /v1/responses","values":null}],"other_spans_with_values":0,"span_count":5}
+
+== C9 /v1/embeddings [base unset] trace=a73f058979c9e95c2ec1c4256c07f340
+$ curl -sS http://127.0.0.1:24630/v1/embeddings -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-a73f058979c9e95c2ec1c4256c07f340-9dbe1a8ce6c8b639-01' -o /home/yucheng_berri_ai/rig-qa93b/out-base-unset/c09_embeddings.body -w 'HTTP %{http_code}\n' -d '{"model": "emb-real", "input": "hello", "metadata": {"spend_logs_metadata": {"cost_center": "cc-af4e0b-9"}}}'
+HTTP 200
+{"object":"list","n":1,"dims":1536}
+$ curl -s http://127.0.0.1:24611/api/traces/a73f058979c9e95c2ec1c4256c07f340 | jq -c "$F"
+{"server":[{"name":"POST /v1/embeddings","values":null}],"other_spans_with_values":0,"span_count":5}
+
+== C10 /v1/moderations [base unset] trace=1812555d72a2251b305e227b67b2c421
+$ curl -sS http://127.0.0.1:24630/v1/moderations -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-1812555d72a2251b305e227b67b2c421-94deff3a0eafe897-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-af4e0b-10"}' -o /home/yucheng_berri_ai/rig-qa93b/out-base-unset/c10_moderations.body -w 'HTTP %{http_code}\n' -d '{"model": "mod-real", "input": "hello there"}'
+HTTP 200
+{"model":"omni-moderation-latest","flagged":false}
+$ curl -s http://127.0.0.1:24611/api/traces/1812555d72a2251b305e227b67b2c421 | jq -c "$F"
+{"server":[{"name":"POST /v1/moderations","values":null}],"other_spans_with_values":0,"span_count":5}
+
+== C11 generic pass-through route, caller header forges guardrail_decision [base unset] trace=ddd7837b78ab0cd0da9f2f6f18805ae6
+$ curl -sS http://127.0.0.1:24630/qa-pt/chat -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-ddd7837b78ab0cd0da9f2f6f18805ae6-ab48028f73fdfbd2-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-af4e0b-11", "guardrail_decision": "forged-11"}' -o /home/yucheng_berri_ai/rig-qa93b/out-base-unset/c11_generic_passthrough.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "say ok"}], "max_tokens": 5}'
+HTTP 200
+{"object":"chat.completion","content":"Ok!","error":null}
+$ curl -s http://127.0.0.1:24611/api/traces/ddd7837b78ab0cd0da9f2f6f18805ae6 | jq -c "$F"
+{"server":[{"name":"POST /qa-pt/chat","values":null}],"other_spans_with_values":0,"span_count":3}
+
+== C12 /openai provider pass-through, caller header forges guardrail_decision [base unset] trace=09285f5373f567b1da2e030ecaddfaca
+$ curl -sS http://127.0.0.1:24630/openai/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-09285f5373f567b1da2e030ecaddfaca-3d478e70ecfae10f-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-af4e0b-12", "guardrail_decision": "forged-12"}' -o /home/yucheng_berri_ai/rig-qa93b/out-base-unset/c12_openai_passthrough.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "say ok"}], "max_tokens": 5}'
+HTTP 200
+{"object":"chat.completion","content":"Ok!","error":null}
+$ curl -s http://127.0.0.1:24611/api/traces/09285f5373f567b1da2e030ecaddfaca | jq -c "$F"
+{"server":[{"name":"POST /openai/v1/chat/completions","values":null}],"other_spans_with_values":0,"span_count":3}
+
+== C13 generic pass-through blocked by its pre-call guardrail, caller value in the header [base unset] trace=bbf36f4372ef599582c4b9bbdb3551b6
+$ curl -sS http://127.0.0.1:24630/qa-pt/chat -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-bbf36f4372ef599582c4b9bbdb3551b6-4e87bc7df93a169b-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-af4e0b-13"}' -w '\nHTTP %{http_code}\n' -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "BLOCKME"}], "max_tokens": 5}'
+{"error":{"message":"{'error': 'blocked by qa-decision', 'guardrail_name': 'qa-decision', 'guardrail_mode': 'pre_call'}","type":"invalid_request_error","param":null,"code":"400"}}
+HTTP 400
+$ curl -s http://127.0.0.1:24611/api/traces/bbf36f4372ef599582c4b9bbdb3551b6 | jq -c "$F"
+{"server":[{"name":"POST /qa-pt/chat","values":null}],"other_spans_with_values":0,"span_count":5}
+
+== C14 realtime client secret (real gpt-realtime-mini) [base unset] trace=d4a453de3f8ec66adc0a38f6bf2430ca
+$ curl -sS http://127.0.0.1:24630/v1/realtime/client_secrets -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-d4a453de3f8ec66adc0a38f6bf2430ca-21fc14c834ed540e-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-af4e0b-14"}' -o /home/yucheng_berri_ai/rig-qa93b/out-base-unset/c14_realtime_secret.body -w 'HTTP %{http_code}\n' -d '{"session": {"type": "realtime", "model": "rt-real"}}'
+HTTP 200
+{"has_value":true,"expires_at":true,"error":null}
+$ curl -s http://127.0.0.1:24611/api/traces/d4a453de3f8ec66adc0a38f6bf2430ca | jq -c "$F"
+{"server":[{"name":"POST","values":null}],"other_spans_with_values":0,"span_count":7}
+
+== c15_mcp_allowed MCP tools/call over Streamable HTTP via the MCP SDK client, caller header forges guardrail_decision [base unset] trace=ff422a15285a7c080f2bf54a6220dea3
+$ /tmp/qa93b-venv/bin/python /home/yucheng_berri_ai/rig-qa93b/mcp_call.py http://127.0.0.1:24630/mcp/ "$VK" 00-ff422a15285a7c080f2bf54a6220dea3-abf6fc5458a12ced-01 '{"cost_center": "cc-af4e0b-c15_mcp_allowed", "guardrail_decision": "forged-mcp"}' qa_echo-echo 'hello-af4e0b'
+{"isError": false, "content": ["echo: hello-af4e0b"]}
+$ curl -s http://127.0.0.1:24611/api/traces/ff422a15285a7c080f2bf54a6220dea3 | jq -c "$F"
+{"server":[{"name":"tools/call qa_echo-echo","values":null},{"name":"initialize","values":null},{"name":"POST","values":null},{"name":"POST /mcp","values":null},{"name":"POST /mcp","values":null},{"name":"DELETE /mcp","values":null},{"name":"tools/list","values":null},{"name":"POST","values":null},{"name":"GET /mcp","values":null}],"other_spans_with_values":0,"span_count":59}
+
+== c16_mcp_blocked MCP tools/call over Streamable HTTP via the MCP SDK client, caller header forges guardrail_decision [base unset] trace=06e8c994ecfe5d9b45eec6bea99dea00
+$ /tmp/qa93b-venv/bin/python /home/yucheng_berri_ai/rig-qa93b/mcp_call.py http://127.0.0.1:24630/mcp/ "$VK" 00-06e8c994ecfe5d9b45eec6bea99dea00-27ddc5d9a42f216b-01 '{"cost_center": "cc-af4e0b-c16_mcp_blocked", "guardrail_decision": "forged-mcp"}' qa_echo-echo 'BLOCKME-af4e0b'
+{"isError": true, "content": ["Error: blocked by qa-mcp"]}
+$ curl -s http://127.0.0.1:24611/api/traces/06e8c994ecfe5d9b45eec6bea99dea00 | jq -c "$F"
+{"server":[{"name":"POST /mcp","values":null},{"name":"initialize","values":null},{"name":"DELETE /mcp","values":null},{"name":"tools/call qa_echo-echo","values":null},{"name":"POST /mcp","values":null},{"name":"GET /mcp","values":null},{"name":"POST /mcp","values":null}],"other_spans_with_values":0,"span_count":36}
+
+== c17_mcp_tool_error MCP tools/call over Streamable HTTP via the MCP SDK client, caller header forges guardrail_decision [base unset] trace=0627674b4cbc07a7b30cc3ca37eb748a
+$ /tmp/qa93b-venv/bin/python /home/yucheng_berri_ai/rig-qa93b/mcp_call.py http://127.0.0.1:24630/mcp/ "$VK" 00-0627674b4cbc07a7b30cc3ca37eb748a-b60d79a34d299e54-01 '{"cost_center": "cc-af4e0b-c17_mcp_tool_error", "guardrail_decision": "forged-mcp"}' qa_echo-explode 'boom-af4e0b'
+{"isError": true, "content": ["Error executing tool explode: tool failed on purpose: boom-af4e0b"]}
+$ curl -s http://127.0.0.1:24611/api/traces/0627674b4cbc07a7b30cc3ca37eb748a | jq -c "$F"
+{"server":[{"name":"POST /mcp","values":null},{"name":"DELETE /mcp","values":null},{"name":"initialize","values":null},{"name":"POST /mcp","values":null},{"name":"tools/call qa_echo-explode","values":null},{"name":"POST /mcp","values":null},{"name":"GET /mcp","values":null}],"other_spans_with_values":0,"span_count":37}
+
+== spend logs for C1 (what the operator's spend log shows)
+$ curl -s 'http://127.0.0.1:24630/spend/logs?request_id=chatcmpl-ExnjcXmzmg0xTlDqv3Cy9ZQklW2ND' -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c '.[] | {request_id, status, spend_logs_metadata: .metadata.spend_logs_metadata}'
+{"request_id":"chatcmpl-ExnjcXmzmg0xTlDqv3Cy9ZQklW2ND","status":"success","spend_logs_metadata":{"note":"not listed","count":3,"key_tag":"from-key","guardrail":{"rule":"pii"},"dotted.key":"lit","cost_center":"cc-af4e0b-1","post_decision":"post:cc-af4e0b-1","guardrail.rule":"forged-literal","guardrail_echo":"seen:cc-af4e0b-1","guardrail_decision":"allow"}}

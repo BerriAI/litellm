@@ -1,0 +1,41 @@
+{
+  "leg": "base",
+  "mode": "load",
+  "chaos": true,
+  "ports": [
+    24630
+  ],
+  "sent": 298,
+  "ok_200": 294,
+  "errors": {
+    "(None, True)": 4
+  },
+  "p50_s": 0.79,
+  "p95_s": 1.306,
+  "p99_s": 8.135,
+  "max_s": 13.999,
+  "server_span_found": 258,
+  "duplicate_server_spans": 0,
+  "ok_with_own_values": 0,
+  "ok_without_values": 294,
+  "values_from_another_request": 0,
+  "other_spans_with_values": 0,
+  "events": [
+    {
+      "t": 20.0,
+      "event": "stop collector qa93b-col-base"
+    },
+    {
+      "t": 30.4,
+      "event": "start collector qa93b-col-base"
+    },
+    {
+      "t": 45.4,
+      "event": "kill -9 worker 1788488 of 2"
+    },
+    {
+      "t": 60.5,
+      "event": "workers now ['1788489', '1821044']"
+    }
+  ]
+}

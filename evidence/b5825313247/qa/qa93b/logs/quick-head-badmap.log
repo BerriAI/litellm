@@ -1,0 +1,16 @@
+== setup: a virtual key whose stored metadata carries spend_logs_metadata.key_tag
+
+== C1 chat non-stream, docs example body (cost_center listed, note unlisted, count number, escaped dot, literal dotted key) [head badmap] trace=cdd6f7828ca3587cba66c05f2feda951
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-cdd6f7828ca3587cba66c05f2feda951-ea3949c1756d86d9-01' -D /home/yucheng_berri_ai/rig-qa93b/out-head-badmap/c01_docs_chat.h -o /home/yucheng_berri_ai/rig-qa93b/out-head-badmap/c01_docs_chat.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "hi, reply ok"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"cost_center": "cc-8401e6-1", "note": "not listed", "count": 3, "dotted.key": "lit", "guardrail.rule": "forged-literal"}}}'
+HTTP 200
+x-litellm-applied-guardrails: qa-decision
+{"id":"chatcmpl-ExnrnNKMY1vAM5Ba9AwKEA23VtXP5","content":"Ok!"}
+$ curl -s http://127.0.0.1:24621/api/traces/cdd6f7828ca3587cba66c05f2feda951 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":null}],"other_spans_with_values":0,"span_count":9}
+
+== C4 chat blocked by the pre-call guardrail [head badmap] trace=476355dcb5bad1acb0269db0619f09fb
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-476355dcb5bad1acb0269db0619f09fb-08e84cb7cac0ada0-01' -w '\nHTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "BLOCKME please"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"cost_center": "cc-8401e6-4", "guardrail_decision": "forged-allow"}}}'
+{"error":{"message":"blocked by qa-decision","type":"invalid_request_error","param":null,"code":"400","provider_specific_fields":{"error":"blocked by qa-decision","guardrail_name":"qa-decision","guardrail_mode":"pre_call"}}}
+HTTP 400
+$ curl -s http://127.0.0.1:24621/api/traces/476355dcb5bad1acb0269db0619f09fb | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":null}],"other_spans_with_values":0,"span_count":6}

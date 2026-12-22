@@ -1,0 +1,29 @@
+c01_docs_chat: same (9 spans, 21 server span keys, no listed values)
+c02_stream_default: span names base-only=[] head-only=['postgres.select LiteLLM_Config', 'postgres.select LiteLLM_ModelAccessGroupBudgetTable', 'postgres.select LiteLLM_ObjectPermissionTable', 'postgres.select LiteLLM_VerificationToken']
+c03_stream_end_guardrail: span names base-only=['postgres.select LiteLLM_Config', 'postgres.select LiteLLM_ModelAccessGroupBudgetTable', 'postgres.select LiteLLM_ObjectPermissionTable', 'postgres.select LiteLLM_VerificationToken'] head-only=[]
+c04_blocked: same (2 spans, 28 server span keys, no listed values)
+c05_bad_key: same (3 spans, 25 server span keys, no listed values)
+c06_messages: same (5 spans, 20 server span keys, no listed values)
+c07_responses: same (5 spans, 21 server span keys, no listed values)
+c08_responses_stream: same (5 spans, 21 server span keys, no listed values)
+c09_embeddings: same (5 spans, 21 server span keys, no listed values)
+c10_moderations: same (5 spans, 21 server span keys, no listed values)
+c11_generic_passthrough: same (3 spans, 21 server span keys, no listed values)
+c12_openai_passthrough: same (3 spans, 21 server span keys, no listed values)
+c13_passthrough_blocked: same (5 spans, 28 server span keys, no listed values)
+c14_realtime_secret: same (7 spans, 19 server span keys, no listed values)
+c15_mcp_allowed: span names base-only=['postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_VerificationToken', 'postgres.select LiteLLM_VerificationToken', 'postgres.select LiteLLM_VerificationToken', 'postgres.select LiteLLM_VerificationToken', 'postgres.select LiteLLM_VerificationToken'] head-only=['notifications/initialized']
+c16_mcp_blocked: span names base-only=['MCP send tools/list'] head-only=[]
+c17_mcp_tool_error: span names base-only=['MCP send initialize', 'MCP send initialize', 'MCP send initialize', 'auth /mcp/', 'auth /mcp/', 'auth /mcp/', 'auth /mcp/', 'auth /mcp/', 'auth /mcp/', 'auth /mcp/', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config', 'postgres.select LiteLLM_Config'] head-only=['notifications/initialized']
+e01_sdk_sync: span names base-only=['postgres.select LiteLLM_ModelAccessGroupBudgetTable'] head-only=[]
+e02_sdk_async_stream: span names base-only=[] head-only=['postgres.select LiteLLM_ModelAccessGroupBudgetTable', 'postgres.select LiteLLM_VerificationToken']
+e03_responses_litellm_metadata: span names base-only=['postgres.select LiteLLM_Config', 'postgres.select LiteLLM_VerificationToken'] head-only=[]
+e04_realtime_ws: same (5 spans, 18 server span keys, no listed values)
+e05_responses_ws: span names base-only=['postgres.select LiteLLM_ModelAccessGroupBudgetTable'] head-only=['postgres.select LiteLLM_Config']
+e06_header_not_json: same (5 spans, 20 server span keys, no listed values)
+e07_header_list: same (5 spans, 20 server span keys, no listed values)
+e08_body_slm_string: same (5 spans, 20 server span keys, no listed values)
+e09_values_types: span names base-only=[] head-only=['postgres.select LiteLLM_Config', 'postgres.select LiteLLM_ModelAccessGroupBudgetTable']
+e10_big_int_body: same (2 spans, 25 server span keys, no listed values)
+e11_big_int_header: same (5 spans, 20 server span keys, no listed values)
+e12_big_int_passthrough: same (3 spans, 20 server span keys, no listed values)

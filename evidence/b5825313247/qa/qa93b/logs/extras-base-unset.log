@@ -1,0 +1,88 @@
+
+== E1 OpenAI Python SDK, sync client, extra_body metadata [base unset] trace=15aae74b35e8e5d58d443dc3fcc82622
+$ /tmp/qa93b-venv/bin/python /home/yucheng_berri_ai/rig-qa93b/sdk_call.py sync http://127.0.0.1:24630/v1 "$VK" 00-15aae74b35e8e5d58d443dc3fcc82622-321e6500c7a3e8ac-01 sdk-e424b0-1
+{"id": "chatcmpl-ExnlNc0orZu51vnQSRTQqnS2Mg3bf", "content": "Ok!"}
+$ curl -s http://127.0.0.1:24611/api/traces/15aae74b35e8e5d58d443dc3fcc82622 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":null}],"other_spans_with_values":0,"span_count":7}
+
+== E2 OpenAI Python SDK, async client, stream [base unset] trace=3f1e433d73eabce976383deb468a490f
+$ /tmp/qa93b-venv/bin/python /home/yucheng_berri_ai/rig-qa93b/sdk_call.py async http://127.0.0.1:24630/v1 "$VK" 00-3f1e433d73eabce976383deb468a490f-49eb6fa49afd2191-01 sdk-e424b0-2
+{"streamed_text": "Ok!"}
+$ curl -s http://127.0.0.1:24611/api/traces/3f1e433d73eabce976383deb468a490f | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":null}],"other_spans_with_values":0,"span_count":5}
+
+== E3 /v1/responses with litellm_metadata in the body [base unset] trace=a8d5bd802606b5b0f6ba096fd68855f2
+$ curl -sS http://127.0.0.1:24630/v1/responses -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-a8d5bd802606b5b0f6ba096fd68855f2-bf0aa57f56a3e931-01' -o /home/yucheng_berri_ai/rig-qa93b/out-base-unset/e03_responses_litellm_metadata.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "input": "say ok", "max_output_tokens": 16, "litellm_metadata": {"spend_logs_metadata": {"cost_center": "cc-e424b0-e3"}}}'
+HTTP 200
+{"object":"response","status":"completed"}
+$ curl -s http://127.0.0.1:24611/api/traces/a8d5bd802606b5b0f6ba096fd68855f2 | jq -c "$F"
+{"server":[{"name":"POST /v1/responses","values":null}],"other_spans_with_values":0,"span_count":7}
+
+== E4 /v1/realtime WebSocket to real gpt-realtime-mini, values in the handshake header [base unset] trace=f36895ce1e77e036a228c76be7b72ae0
+$ /tmp/qa93b-venv/bin/python /home/yucheng_berri_ai/rig-qa93b/ws_call.py realtime ws://127.0.0.1:24630/v1/realtime?model=rt-real "$VK" 00-f36895ce1e77e036a228c76be7b72ae0-93b6cf8197a6e8b3-01 '{"cost_center": "cc-e424b0-e4"}'
+{"events": ["session.created"]}
+$ curl -s http://127.0.0.1:24611/api/traces/f36895ce1e77e036a228c76be7b72ae0 | jq -c "$F"
+{"server":[{"name":"HTTP /v1/realtime","values":null}],"other_spans_with_values":0,"span_count":5}
+
+== E5 Responses API WebSocket mode, values in the handshake header [base unset] trace=e055953e6b764e0ef00c030a8aee50c9
+$ /tmp/qa93b-venv/bin/python /home/yucheng_berri_ai/rig-qa93b/ws_call.py responses ws://127.0.0.1:24630/v1/responses?model=gpt-real "$VK" 00-e055953e6b764e0ef00c030a8aee50c9-0cae64ebe4c93385-01 '{"cost_center": "cc-e424b0-e5"}'
+{"events": ["response.created", "response.in_progress", "response.output_item.added", "response.content_part.added", "response.output_text.delta", "response.output_text.delta", "response.output_text.done", "response.content_part.done", "response.output_item.done", "response.completed"]}
+$ curl -s http://127.0.0.1:24611/api/traces/e055953e6b764e0ef00c030a8aee50c9 | jq -c "$F"
+{"server":[{"name":"HTTP /v1/responses","values":null}],"other_spans_with_values":0,"span_count":6}
+
+== E6 hostile: x-litellm-spend-logs-metadata is not JSON [base unset] trace=22233b72f31d1a52b4692c73f0c1b90e
+$ curl -sS http://127.0.0.1:24630/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-22233b72f31d1a52b4692c73f0c1b90e-23a921fc092d66be-01' -H 'x-litellm-spend-logs-metadata: {not json' -o /dev/null -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "max_tokens": 3, "messages": [{"role": "user", "content": "ok"}]}'
+HTTP 200
+$ curl -s http://127.0.0.1:24611/api/traces/22233b72f31d1a52b4692c73f0c1b90e | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":null}],"other_spans_with_values":0,"span_count":5}
+
+== E7 hostile: header is a JSON list [base unset] trace=86f121a02b0cedbac4f49ab01e0e73b1
+$ curl -sS http://127.0.0.1:24630/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-86f121a02b0cedbac4f49ab01e0e73b1-8146e857ef508a7a-01' -H 'x-litellm-spend-logs-metadata: [1, 2]' -o /dev/null -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "max_tokens": 3, "messages": [{"role": "user", "content": "ok"}]}'
+HTTP 200
+$ curl -s http://127.0.0.1:24611/api/traces/86f121a02b0cedbac4f49ab01e0e73b1 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":null}],"other_spans_with_values":0,"span_count":5}
+
+== E8 hostile: body spend_logs_metadata is a string [base unset] trace=3a975fbfdeb775024a89a77a3c678fda
+$ curl -sS http://127.0.0.1:24630/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-3a975fbfdeb775024a89a77a3c678fda-e8a47135ee76bc91-01' -o /dev/null -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "max_tokens": 3, "messages": [{"role": "user", "content": "ok"}], "metadata": {"spend_logs_metadata": "abc"}}'
+HTTP 200
+$ curl -s http://127.0.0.1:24611/api/traces/3a975fbfdeb775024a89a77a3c678fda | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":null}],"other_spans_with_values":0,"span_count":5}
+
+== E9 listed values that are a boolean, an object, a list, an empty string [base unset] trace=59897082bb4921c0e41e56d89dce6f4c
+$ curl -sS http://127.0.0.1:24630/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-59897082bb4921c0e41e56d89dce6f4c-c7447e99db17e07b-01' -o /dev/null -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "max_tokens": 3, "messages": [{"role": "user", "content": "ok"}], "metadata": {"spend_logs_metadata": {"cost_center": true, "count": [1, 2], "post_decision": {"a": 1}, "stream_decision": ""}}}'
+HTTP 200
+$ curl -s http://127.0.0.1:24611/api/traces/59897082bb4921c0e41e56d89dce6f4c | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":null}],"other_spans_with_values":0,"span_count":5}
+
+== E10 hostile: a 5000-digit integer under a listed key, in the body [base unset] trace=e447d0fbd7ff0386c84ff785b5634e3a
+$ curl -sS http://127.0.0.1:24630/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-e447d0fbd7ff0386c84ff785b5634e3a-fb53357f12cc88df-01' -o /home/yucheng_berri_ai/rig-qa93b/out-base-unset/e10_big_int_body.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "max_tokens": 3, "messages": [{"role": "user", "content": "ok"}], "metadata": {"spend_logs_metadata": {"cost_center": "cc-e424b0-e10", "count": '$BIG'}}}'
+HTTP 400
+{"error":{"message":"/chat/completions: Missing required parameter: 'messages'.","type":"invalid_request_error","param":"messages","code":"400"}}
+$ curl -s http://127.0.0.1:24611/api/traces/e447d0fbd7ff0386c84ff785b5634e3a | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":null}],"other_spans_with_values":0,"span_count":2}
+
+== E11 hostile: a 5000-digit integer under a listed key, in the header [base unset] trace=2c51513f9fa04ff713ee9667e704bf2d
+$ curl -sS http://127.0.0.1:24630/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-2c51513f9fa04ff713ee9667e704bf2d-552cd39062e6b042-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-e424b0-e11", "count": '$BIG'}' -o /home/yucheng_berri_ai/rig-qa93b/out-base-unset/e11_big_int_header.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "max_tokens": 3, "messages": [{"role": "user", "content": "ok"}]}'
+HTTP 200
+{"id":"chatcmpl-ExnmJmqV06eYeOdcRuFNswK9BaDI1","created":1797921407,"model":"gpt-real","object":"chat.completion","system_fingerprint":"fp_aa4fe1576a","choices":[{"finish_reason":"length","index":0,"message":{"content":"Hello! How","role":"assistant","annotations":[],"refusal":null},"provider_specif
+$ curl -s http://127.0.0.1:24611/api/traces/2c51513f9fa04ff713ee9667e704bf2d | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":null}],"other_spans_with_values":0,"span_count":5}
+
+== E12 hostile: a 5000-digit integer in the header on /openai pass-through [base unset] trace=3c30c1f5895acdb17239f4e963fbf5f8
+$ curl -sS http://127.0.0.1:24630/openai/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-3c30c1f5895acdb17239f4e963fbf5f8-d4a366d9e94e4f7e-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-e424b0-e12", "count": '$BIG'}' -o /home/yucheng_berri_ai/rig-qa93b/out-base-unset/e12_big_int_passthrough.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-4o-mini", "max_tokens": 3, "messages": [{"role": "user", "content": "ok"}]}'
+HTTP 200
+{
+  "id": "chatcmpl-ExnmN7S6UP73F4GLcxPm992ik5Z4k",
+  "object": "chat.completion",
+  "created": 1797921411,
+  "model": "gpt-4o-mini-2024-07-18",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Hello! How",
+        "refusal": null,
+        "a
+$ curl -s http://127.0.0.1:24611/api/traces/3c30c1f5895acdb17239f4e963fbf5f8 | jq -c "$F"
+{"server":[{"name":"POST /openai/v1/chat/completions","values":null}],"other_spans_with_values":0,"span_count":3}

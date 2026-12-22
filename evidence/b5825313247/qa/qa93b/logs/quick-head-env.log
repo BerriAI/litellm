@@ -1,0 +1,16 @@
+== setup: a virtual key whose stored metadata carries spend_logs_metadata.key_tag
+
+== C1 chat non-stream, docs example body (cost_center listed, note unlisted, count number, escaped dot, literal dotted key) [head env] trace=d534402f36ea17130e54a52f16d86baa
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-d534402f36ea17130e54a52f16d86baa-7aa2275b4880e816-01' -D /home/yucheng_berri_ai/rig-qa93b/out-head-env/c01_docs_chat.h -o /home/yucheng_berri_ai/rig-qa93b/out-head-env/c01_docs_chat.body -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "hi, reply ok"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"cost_center": "cc-ca4a3f-1", "note": "not listed", "count": 3, "dotted.key": "lit", "guardrail.rule": "forged-literal"}}}'
+HTTP 200
+x-litellm-applied-guardrails: qa-decision
+{"id":"chatcmpl-ExnofopdigvARESbV1alwLNKdgLyu","content":"Ok!"}
+$ curl -s http://127.0.0.1:24621/api/traces/d534402f36ea17130e54a52f16d86baa | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":{"cost_center":"cc-ca4a3f-1","guardrail_decision":"allow"}}],"other_spans_with_values":0,"span_count":9}
+
+== C4 chat blocked by the pre-call guardrail [head env] trace=7d4744cd6172efe37b3db50995320a20
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-7d4744cd6172efe37b3db50995320a20-f3e335fa33bf4f1e-01' -w '\nHTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "BLOCKME please"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"cost_center": "cc-ca4a3f-4", "guardrail_decision": "forged-allow"}}}'
+{"error":{"message":"blocked by qa-decision","type":"invalid_request_error","param":null,"code":"400","provider_specific_fields":{"error":"blocked by qa-decision","guardrail_name":"qa-decision","guardrail_mode":"pre_call"}}}
+HTTP 400
+$ curl -s http://127.0.0.1:24621/api/traces/7d4744cd6172efe37b3db50995320a20 | jq -c "$F"
+{"server":[{"name":"POST /v1/chat/completions","values":{"cost_center":"cc-ca4a3f-4","guardrail_decision":"block"}}],"other_spans_with_values":0,"span_count":2}

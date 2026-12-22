@@ -1,0 +1,4 @@
+== cases set: base vs head
+identical: 21 outcomes
+== extras set: base vs head
+identical: 13 outcomes

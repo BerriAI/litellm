@@ -1,0 +1,19 @@
+== setup: a virtual key whose stored metadata carries spend_logs_metadata.key_tag
+
+== c15_mcp_allowed MCP tools/call over Streamable HTTP via the MCP SDK client, caller header forges guardrail_decision [base unset-mcp2] trace=a60f98f7a1e2be5d45ecd6fdc37dfb44
+$ /tmp/qa93b-venv/bin/python /home/yucheng_berri_ai/rig-qa93b/mcp_call.py http://127.0.0.1:24630/mcp/ "$VK" 00-a60f98f7a1e2be5d45ecd6fdc37dfb44-5d5279edec6456a3-01 '{"cost_center": "cc-7c1362-c15_mcp_allowed", "guardrail_decision": "forged-mcp"}' qa_echo-echo 'hello-7c1362'
+{"isError": false, "content": ["echo: hello-7c1362"]}
+$ curl -s http://127.0.0.1:24611/api/traces/a60f98f7a1e2be5d45ecd6fdc37dfb44 | jq -c "$F"
+{"server":[{"name":"POST /mcp","values":null},{"name":"notifications/initialized","values":null},{"name":"GET /mcp","values":null},{"name":"initialize","values":null},{"name":"tools/list","values":null},{"name":"POST /mcp","values":null},{"name":"tools/call qa_echo-echo","values":null},{"name":"POST /mcp","values":null},{"name":"DELETE /mcp","values":null},{"name":"POST /mcp","values":null}],"other_spans_with_values":0,"span_count":61}
+
+== c16_mcp_blocked MCP tools/call over Streamable HTTP via the MCP SDK client, caller header forges guardrail_decision [base unset-mcp2] trace=ba06721e85b1587b0f166bb91367979f
+$ /tmp/qa93b-venv/bin/python /home/yucheng_berri_ai/rig-qa93b/mcp_call.py http://127.0.0.1:24630/mcp/ "$VK" 00-ba06721e85b1587b0f166bb91367979f-65764e1cda24f204-01 '{"cost_center": "cc-7c1362-c16_mcp_blocked", "guardrail_decision": "forged-mcp"}' qa_echo-echo 'BLOCKME-7c1362'
+{"isError": true, "content": ["Error: blocked by qa-mcp"]}
+$ curl -s http://127.0.0.1:24611/api/traces/ba06721e85b1587b0f166bb91367979f | jq -c "$F"
+{"server":[{"name":"DELETE /mcp","values":null},{"name":"initialize","values":null},{"name":"POST /mcp","values":null},{"name":"POST /mcp","values":null},{"name":"POST /mcp","values":null},{"name":"tools/call qa_echo-echo","values":null},{"name":"GET /mcp","values":null}],"other_spans_with_values":0,"span_count":36}
+
+== c17_mcp_tool_error MCP tools/call over Streamable HTTP via the MCP SDK client, caller header forges guardrail_decision [base unset-mcp2] trace=bdb97c1c21ab3f48edb20a5a1e64cbd0
+$ /tmp/qa93b-venv/bin/python /home/yucheng_berri_ai/rig-qa93b/mcp_call.py http://127.0.0.1:24630/mcp/ "$VK" 00-bdb97c1c21ab3f48edb20a5a1e64cbd0-48c7a81be0198f1a-01 '{"cost_center": "cc-7c1362-c17_mcp_tool_error", "guardrail_decision": "forged-mcp"}' qa_echo-explode 'boom-7c1362'
+{"isError": true, "content": ["Error executing tool explode: tool failed on purpose: boom-7c1362"]}
+$ curl -s http://127.0.0.1:24611/api/traces/bdb97c1c21ab3f48edb20a5a1e64cbd0 | jq -c "$F"
+{"server":[{"name":"DELETE /mcp","values":null},{"name":"GET /mcp","values":null},{"name":"POST /mcp","values":null},{"name":"tools/call qa_echo-explode","values":null},{"name":"initialize","values":null},{"name":"POST /mcp","values":null},{"name":"POST /mcp","values":null}],"other_spans_with_values":0,"span_count":38}

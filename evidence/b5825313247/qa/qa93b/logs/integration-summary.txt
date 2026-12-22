@@ -1,0 +1,5 @@
+tests/integration/observability/test_otel_server_span_metadata_keys.py::test_failed_provider_call_keeps_the_values_on_the_server_span[stream]@integration_fixture_4e38df8abb2b06e2d1e31b08720b15cdd1e845843eb4e29c38e493f5c13cad25 
+[gw4] [ 27%] PASSED tests/integration/observability/test_otel_server_span_metadata_keys.py::test_failed_provider_call_keeps_the_values_on_the_server_span[stream] 
+5.45s call     tests/integration/observability/test_otel_server_span_metadata_keys.py::test_failed_provider_call_keeps_the_values_on_the_server_span[sync]
+======================= 100 passed in 525.34s (0:08:45) ========================
+exit=0 end 2026-12-22T06:06:05Z

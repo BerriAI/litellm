@@ -1,0 +1,22 @@
+{
+  "leg": "head",
+  "mode": "load",
+  "chaos": false,
+  "ports": [
+    24640
+  ],
+  "sent": 479,
+  "ok_200": 479,
+  "errors": {},
+  "p50_s": 0.792,
+  "p95_s": 1.14,
+  "p99_s": 1.696,
+  "max_s": 2.713,
+  "server_span_found": 479,
+  "duplicate_server_spans": 0,
+  "ok_with_own_values": 479,
+  "ok_without_values": 0,
+  "values_from_another_request": 0,
+  "other_spans_with_values": 0,
+  "events": []
+}

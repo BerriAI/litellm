@@ -1,0 +1,23 @@
+$ /tmp/qa93b-venv/bin/python /home/yucheng_berri_ai/rig-qa93b/stress.py load base 24630,24631 24611 /home/yucheng_berri_ai/rig-qa93b/scale-base-load.json --seconds 60 --rps 4
+{"leg": "base", "mode": "load", "chaos": false, "ports": [24630, 24631], "sent": 240, "ok_200": 240, "errors": {}, "p50_s": 0.781, "p95_s": 2.878, "p99_s": 8.102, "max_s": 20.65, "server_span_found": 240, "duplicate_server_spans": 0, "ok_with_own_values": 0, "ok_without_values": 240, "values_from_another_request": 0, "other_spans_with_values": 0, "events": []}
+== calls through A (24630) and B (24631) with key_tag v1
+$ curl -s http://127.0.0.1:24630/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-7037e6950bca95cf37b2db0401635c40-b54b9caa2f3312d6-01' -d '{"model": "gpt-real", "max_tokens": 3, "messages": [{"role": "user", "content": "ok sc-base-a1"}], "metadata": {"spend_logs_metadata": {"cost_center": "sc-base-a1"}}}' | jq -r .id | tee /tmp/qa93b-rid
+chatcmpl-ExngJn5irErvpYNHt74KPyRtZnVy9
+$ curl -s http://127.0.0.1:24631/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-54373413501da7c36f17651e36d20414-e0844bf9b36ebcfb-01' -d '{"model": "gpt-real", "max_tokens": 3, "messages": [{"role": "user", "content": "ok sc-base-b1"}], "metadata": {"spend_logs_metadata": {"cost_center": "sc-base-b1"}}}' | jq -r .id | tee /tmp/qa93b-rid
+chatcmpl-ExngKlFlpcm8axgOuQeTouoi0bt1j
+== key_tag changed to v2 through A
+$ curl -s http://127.0.0.1:24630/key/update -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'content-type: application/json' -d '{"key": "'$VK'", "metadata": {"spend_logs_metadata": {"key_tag": "v2"}}}' | jq -c '{key_alias, metadata}'
+{"key_alias":null,"metadata":{"spend_logs_metadata":{"key_tag":"v2"}}}
+$ curl -s http://127.0.0.1:24631/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-a6b9ad1043f2bb082beac32c7b2c32e6-7f47bd0668426d2a-01' -d '{"model": "gpt-real", "max_tokens": 3, "messages": [{"role": "user", "content": "ok sc-base-b2"}], "metadata": {"spend_logs_metadata": {"cost_center": "sc-base-b2"}}}' | jq -r .id | tee /tmp/qa93b-rid
+chatcmpl-ExngOgsSsyb3S315qQabB9f8YN1tX
+$ curl -s http://127.0.0.1:24630/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-e533795ccc5027c3f889e365ff823a7e-76ef57bcc9a465a7-01' -d '{"model": "gpt-real", "max_tokens": 3, "messages": [{"role": "user", "content": "ok sc-base-a2"}], "metadata": {"spend_logs_metadata": {"cost_center": "sc-base-a2"}}}' | jq -r .id | tee /tmp/qa93b-rid
+chatcmpl-ExngPo615dzBS44MN7tW4N6iGmOYX
+== after the key cache TTL
+$ curl -s http://127.0.0.1:24631/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-f72f73358c7ef37837a6334658ee3bca-1753cc67739a906e-01' -d '{"model": "gpt-real", "max_tokens": 3, "messages": [{"role": "user", "content": "ok sc-base-b3"}], "metadata": {"spend_logs_metadata": {"cost_center": "sc-base-b3"}}}' | jq -r .id | tee /tmp/qa93b-rid
+chatcmpl-ExnhYB2VFdV9V6MifMGLqBtvcgvKt
+== each call: span key_tag vs the spend log's key_tag (via /spend/logs)
+sc-base-a1 span=[{"name":"POST /v1/chat/completions","key_tag":null,"cost_center":null}] spend_log=[{"key_tag":"v1","cost_center":"sc-base-a1"}]
+sc-base-b1 span=[{"name":"POST /v1/chat/completions","key_tag":null,"cost_center":null}] spend_log=[{"key_tag":"v1","cost_center":"sc-base-b1"}]
+sc-base-b2 span=[{"name":"POST /v1/chat/completions","key_tag":null,"cost_center":null}] spend_log=[{"key_tag":"v2","cost_center":"sc-base-b2"}]
+sc-base-a2 span=[{"name":"POST /v1/chat/completions","key_tag":null,"cost_center":null}] spend_log=[{"key_tag":"v2","cost_center":"sc-base-a2"}]
+sc-base-b3 span=[{"name":"POST /v1/chat/completions","key_tag":null,"cost_center":null}] spend_log=[{"key_tag":"v2","cost_center":"sc-base-b3"}]

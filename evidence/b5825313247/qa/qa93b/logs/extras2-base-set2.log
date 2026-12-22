@@ -1,0 +1,55 @@
+
+== X1 POST /v1/files (upload to OpenAI) [base set2] trace=eee62e329dc57e0a9266cdfd5e25de9b
+$ curl -sS http://127.0.0.1:24630/v1/files -H "Authorization: Bearer $VK" -H 'traceparent: 00-eee62e329dc57e0a9266cdfd5e25de9b-11859024792cfb73-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-55a0b1-x1"}' -F purpose=batch -F custom_llm_provider=openai -F file=@/home/yucheng_berri_ai/rig-qa93b/out-base-set2/batch.jsonl -o /home/yucheng_berri_ai/rig-qa93b/out-base-set2/x01_file_upload.body -w 'HTTP %{http_code}\n'
+HTTP 200
+{"object":"file","purpose":"batch","status":"processed","error":null}
+$ curl -s http://127.0.0.1:24611/api/traces/eee62e329dc57e0a9266cdfd5e25de9b | jq -c "$F"
+{"server":[{"name":"POST /v1/files","values":null}],"other_spans_with_values":0,"span_count":5}
+
+== X2 GET /v1/files/{id} [base set2] trace=0a5606e13f5777a88fb740459140990b
+$ curl -sS 'http://127.0.0.1:24630/v1/files/file-M11YvXfL7i9L2Ws3iFJR8v?provider=openai' -H "Authorization: Bearer $VK" -H 'traceparent: 00-0a5606e13f5777a88fb740459140990b-70b068173a42a8c0-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-55a0b1-x2"}' -o /home/yucheng_berri_ai/rig-qa93b/out-base-set2/x02_file_get.body -w 'HTTP %{http_code}\n'
+HTTP 200
+{"object":"file","purpose":"batch","error":null}
+$ curl -s http://127.0.0.1:24611/api/traces/0a5606e13f5777a88fb740459140990b | jq -c "$F"
+{"server":[{"name":"GET /v1/files/{file_id:path}","values":null}],"other_spans_with_values":0,"span_count":4}
+
+== X3 GET /v1/files/{id}/content [base set2] trace=779fac02b7419e13566ca6e31513bf3a
+$ curl -sS 'http://127.0.0.1:24630/v1/files/file-M11YvXfL7i9L2Ws3iFJR8v/content?provider=openai' -H "Authorization: Bearer $VK" -H 'traceparent: 00-779fac02b7419e13566ca6e31513bf3a-7a70a2bf1f1426ab-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-55a0b1-x3"}' -o /home/yucheng_berri_ai/rig-qa93b/out-base-set2/x03_file_content.body -w 'HTTP %{http_code}\n'
+HTTP 200
+{"custom_id": "r1", "method": "POST", "url": "/v1/chat/completions", "body": {"m
+$ curl -s http://127.0.0.1:24611/api/traces/779fac02b7419e13566ca6e31513bf3a | jq -c "$F"
+{"server":[{"name":"GET /v1/files/{file_id:path}/content","values":null}],"other_spans_with_values":0,"span_count":4}
+
+== X4 DELETE /v1/files/{id} [base set2] trace=344743eea8a29f65218b8514b4e54603
+$ curl -sS -X DELETE 'http://127.0.0.1:24630/v1/files/file-M11YvXfL7i9L2Ws3iFJR8v?provider=openai' -H "Authorization: Bearer $VK" -H 'traceparent: 00-344743eea8a29f65218b8514b4e54603-fcd4d961aa926d12-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-55a0b1-x4"}' -o /home/yucheng_berri_ai/rig-qa93b/out-base-set2/x04_file_delete.body -w 'HTTP %{http_code}\n'
+HTTP 200
+{"deleted":true,"error":null}
+$ curl -s http://127.0.0.1:24611/api/traces/344743eea8a29f65218b8514b4e54603 | jq -c "$F"
+{"server":[{"name":"DELETE /v1/files/{file_id:path}","values":null}],"other_spans_with_values":0,"span_count":8}
+
+== X5 POST /v1/audio/speech (real gpt-4o-mini-tts) [base set2] trace=eea97361d64893d7520effdbe0ed38bd
+$ curl -sS http://127.0.0.1:24630/v1/audio/speech -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-eea97361d64893d7520effdbe0ed38bd-0bfc9842b150ee13-01' -o /home/yucheng_berri_ai/rig-qa93b/out-base-set2/x05_speech.mp3 -w 'HTTP %{http_code} %{size_download} bytes\n' -d '{"model": "tts-real", "input": "ok", "voice": "alloy", "metadata": {"spend_logs_metadata": {"cost_center": "cc-55a0b1-x5"}}}'
+HTTP 200 19200 bytes
+$ curl -s http://127.0.0.1:24611/api/traces/eea97361d64893d7520effdbe0ed38bd | jq -c "$F"
+{"server":[{"name":"POST /v1/audio/speech","values":null}],"other_spans_with_values":0,"span_count":7}
+
+== X6 POST /v1/images/generations (real gpt-image-1) [base set2] trace=2d824e2ae9d49b8d363f02d63e32397c
+$ curl -sS http://127.0.0.1:24630/v1/images/generations -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-2d824e2ae9d49b8d363f02d63e32397c-9e61f53bf2caf9c2-01' -o /home/yucheng_berri_ai/rig-qa93b/out-base-set2/x06_image.body -w 'HTTP %{http_code}\n' -d '{"model": "img-real", "prompt": "a small red square", "size": "1024x1024", "quality": "low", "metadata": {"spend_logs_metadata": {"cost_center": "cc-55a0b1-x6"}}}'
+HTTP 400
+{"n":0,"error":"litellm.BadRequestError: OpenAIException - The model 'gpt-image-1' does not exist.\n\nLiteLLM: model group 'img-real' failed with the error above. No fallback was attempted."}
+$ curl -s http://127.0.0.1:24611/api/traces/2d824e2ae9d49b8d363f02d63e32397c | jq -c "$F"
+{"server":[{"name":"POST /v1/images/generations","values":null}],"other_spans_with_values":0,"span_count":6}
+
+== X7 POST /v1/realtime/calls with a client secret and an SDP offer OpenAI refuses [base set2] trace=38860826039e0b494de735ccb7f81297
+$ curl -sS 'http://127.0.0.1:24630/v1/realtime/calls' -H "Authorization: Bearer $SECRET" -H 'content-type: application/sdp' -H 'traceparent: 00-38860826039e0b494de735ccb7f81297-7247d345b0130c8d-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-55a0b1-x7"}' --data-binary 'v=0' -o /home/yucheng_berri_ai/rig-qa93b/out-base-set2/x07_realtime_call_fail.body -w 'HTTP %{http_code}\n'
+HTTP 400
+{"error":{"message":"{\n    \"error\": {\n        \"message\": \"Failed to parse offer: failed to unmarshal SDP: EOF\",\n        \"type\": \"invalid_request_error\",\n        \"code\": \"invalid_offer
+$ curl -s http://127.0.0.1:24611/api/traces/38860826039e0b494de735ccb7f81297 | jq -c "$F"
+{"server":[{"name":"POST","values":null}],"other_spans_with_values":0,"span_count":5}
+
+== X8 GET /v1/fine_tuning/jobs [base set2] trace=bf596227810cd40caea981bf675860bd
+$ curl -sS 'http://127.0.0.1:24630/v1/fine_tuning/jobs?custom_llm_provider=openai' -H "Authorization: Bearer $VK" -H 'traceparent: 00-bf596227810cd40caea981bf675860bd-30fcbab3992f93d1-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-55a0b1-x8"}' -o /home/yucheng_berri_ai/rig-qa93b/out-base-set2/x08_ft_list.body -w 'HTTP %{http_code}\n'
+HTTP 410
+{"error":{"message":"Error code: 410 - {'error': {'type': 'invalid_request_error', 'code': 'fine_tuning_retired', 'param': None, 'message': 'The self-serve fine-tuning API has shut down. See https://d
+$ curl -s http://127.0.0.1:24611/api/traces/bf596227810cd40caea981bf675860bd | jq -c "$F"
+{"server":[{"name":"GET /v1/fine_tuning/jobs","values":null}],"other_spans_with_values":0,"span_count":2}
