@@ -642,30 +642,70 @@ pub fn is_encrypted_reasoning_block(block: &ContentBlock) -> bool {
 
 const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
 
+/// The `key=value` fields of Claude Code's attribution line, `None` for text that is not one.
+fn billing_fields(text: &str) -> Option<Vec<(&str, &str)>> {
+    let line = text.trim();
+    if line.contains(['\n', '\r']) {
+        return None;
+    }
+    line.strip_prefix(BILLING_HEADER_PREFIX)?
+        .split(';')
+        .map(str::trim)
+        .filter(|field| !field.is_empty())
+        .map(|field| {
+            field
+                .split_once('=')
+                .map(|(key, value)| (key.trim(), value.trim()))
+                .filter(|(key, value)| !key.is_empty() && !value.is_empty())
+        })
+        .collect()
+}
+
 /// Whether a Claude host reads `text` as Claude Code's attribution: its first line holds only
 /// `key=value` fields, `cc_version` and `cc_entrypoint` among them. Vertex AI and Bedrock answer
 /// 400 to a system prompt that leads with the prefix and lacks them.
 fn is_claude_code_billing_header(text: &str) -> bool {
-    let fields: Option<Vec<(&str, &str)>> = text
-        .lines()
+    text.lines()
         .next()
-        .and_then(|line| line.trim().strip_prefix(BILLING_HEADER_PREFIX))
-        .map(|fields| fields.split(';').map(str::trim))
-        .and_then(|fields| {
-            fields
-                .filter(|field| !field.is_empty())
-                .map(|field| {
-                    field
-                        .split_once('=')
-                        .map(|(key, value)| (key.trim(), value.trim()))
-                        .filter(|(key, value)| !key.is_empty() && !value.is_empty())
-                })
-                .collect()
-        });
-    fields.is_some_and(|fields| {
-        ["cc_version", "cc_entrypoint"]
+        .and_then(billing_fields)
+        .is_some_and(|fields| {
+            ["cc_version", "cc_entrypoint"]
+                .iter()
+                .all(|required| fields.iter().any(|(key, _)| key == required))
+        })
+}
+
+/// Whether `system` is only the attribution Claude Code sends for a subagent, which names
+/// `cc_is_subagent=true` once. Blank text blocks beside it are passed over, and a block of
+/// another type makes it a real system prompt.
+pub fn is_claude_code_subagent_attribution(system: &Value) -> bool {
+    let texts: Option<Vec<&str>> = match system {
+        Value::String(text) => Some(vec![text]),
+        Value::Array(blocks) => blocks
             .iter()
-            .all(|required| fields.iter().any(|(key, _)| key == required))
+            .map(|block| match raw_block_type(block) {
+                Some("text") => block.get("text").and_then(Value::as_str),
+                _ => None,
+            })
+            .collect::<Option<Vec<&str>>>()
+            .map(|texts| {
+                texts
+                    .into_iter()
+                    .filter(|text| !text.trim().is_empty())
+                    .collect()
+            }),
+        _ => None,
+    };
+    let fields: Option<Vec<Vec<(&str, &str)>>> =
+        texts.and_then(|texts| texts.into_iter().map(billing_fields).collect());
+    fields.is_some_and(|fields| {
+        fields.iter().all(|fields| !fields.is_empty())
+            && fields
+                .iter()
+                .flatten()
+                .filter(|(key, _)| *key == "cc_is_subagent")
+                .map(|(_, value)| *value)
+                .eq(["true"])
     })
 }
 
@@ -2785,6 +2825,35 @@ mod tests {
             strip_billing_metadata_from_system(system(sent)),
             expected.map(system)
         );
+    }
+
+    #[rstest]
+    #[case::text(json!("x-anthropic-billing-header: cc_version=2.1.350; cc_entrypoint=cli; cc_is_subagent=true;"), true)]
+    #[case::block(json!([{"type": "text", "text": "x-anthropic-billing-header: cc_is_subagent=true"}]), true)]
+    #[case::beside_a_blank_block(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: cc_is_subagent=true"}, {"type": "text", "text": " "}]),
+        true
+    )]
+    #[case::beside_a_prompt(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: cc_is_subagent=true"}, {"type": "text", "text": "be terse"}]),
+        false
+    )]
+    #[case::text_that_goes_on(json!("x-anthropic-billing-header: cc_is_subagent=true\nbe terse"), false)]
+    #[case::beside_another_type(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: cc_is_subagent=true"}, {"type": "image"}]),
+        false
+    )]
+    #[case::the_main_agent(json!("x-anthropic-billing-header: cc_version=2.1.350; cc_entrypoint=cli"), false)]
+    #[case::not_a_subagent(json!("x-anthropic-billing-header: cc_is_subagent=false"), false)]
+    #[case::named_twice(json!("x-anthropic-billing-header: cc_is_subagent=true; cc_is_subagent=true"), false)]
+    #[case::a_field_without_a_value(json!("x-anthropic-billing-header: cc_is_subagent=true; team"), false)]
+    #[case::no_blocks(json!([]), false)]
+    #[case::nothing(Value::Null, false)]
+    fn a_subagents_attribution_is_the_whole_system_prompt(
+        #[case] system: Value,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(is_claude_code_subagent_attribution(&system), expected);
     }
 
     #[rstest]
