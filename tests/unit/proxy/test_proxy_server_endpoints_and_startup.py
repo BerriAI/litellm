@@ -946,50 +946,6 @@ def test_ui_slash_redirects_stay_on_the_public_host(
     assert response.headers["location"] == expected_location
 
 
-def test_restructure_always_happens(monkeypatch):
-    """
-    Test that restructuring logic always executes regardless of LITELLM_NON_ROOT setting.
-    In development (is_non_root=False), restructuring happens directly in _experimental/out.
-    In non-root Docker (is_non_root=True), restructuring happens in /var/lib/litellm/ui.
-    """
-    # Test Case 1: is_non_root is True - restructuring happens in /var/lib/litellm/ui
-    monkeypatch.setenv("LITELLM_NON_ROOT", "true")
-
-    runtime_ui_path = "/var/lib/litellm/ui"
-    packaged_ui_path = "/some/packaged/ui/path"
-
-    # Simulate the logic from proxy_server.py
-    is_non_root = os.getenv("LITELLM_NON_ROOT", "").lower() == "true"
-    if is_non_root:
-        ui_path = runtime_ui_path
-    else:
-        ui_path = packaged_ui_path
-
-    # Restructuring always happens now, regardless of ui_path vs packaged_ui_path
-    should_restructure = True
-
-    assert is_non_root is True
-    assert should_restructure is True
-    assert ui_path == runtime_ui_path
-
-    # Test Case 2: is_non_root is False - restructuring happens directly in packaged_ui_path
-    monkeypatch.delenv("LITELLM_NON_ROOT", raising=False)
-
-    # Simulate the logic from proxy_server.py
-    is_non_root = os.getenv("LITELLM_NON_ROOT", "").lower() == "true"
-    if is_non_root:
-        ui_path = runtime_ui_path
-    else:
-        ui_path = packaged_ui_path
-
-    # Restructuring always happens now, even when ui_path == packaged_ui_path
-    should_restructure = True
-
-    assert is_non_root is False
-    assert should_restructure is True
-    assert ui_path == packaged_ui_path
-
-
 def _mock_scheduled_proxy_config() -> MagicMock:
     config: Final = proxy_server_module.ProxyConfig()
     return MagicMock(
@@ -6033,34 +5989,6 @@ class TestPriceDataReloadIntegration:
                     "interval_hours must be preserved when manual reload sets force_reload; "
                     "dropping it destroys any existing schedule"
                 )
-
-    def test_config_file_parsing(self):
-        """Test parsing of config file with reload settings"""
-        config_content = f"""
-general_settings:
-  master_key: {MASTER_KEY}
-  model_cost_map_reload_interval: 21600
-
-model_list:
-  - model_name: gpt-3.5-turbo
-    litellm_params:
-      model: gpt-3.5-turbo
-  - model_name: gpt-4
-    litellm_params:
-      model: gpt-4
-"""
-
-        # Parse the config
-        config = yaml.safe_load(config_content)
-
-        # Verify the reload setting is present
-        assert "general_settings" in config
-        assert "model_cost_map_reload_interval" in config["general_settings"]
-        assert config["general_settings"]["model_cost_map_reload_interval"] == 21600
-
-        # Verify models are present
-        assert "model_list" in config
-        assert len(config["model_list"]) == 2
 
 
 @pytest.mark.asyncio
@@ -12058,6 +11986,29 @@ def test_model_info_sort_preserves_input_order_for_default_and_tied_names(field:
     assert proxy_server_module._sort_models(models, field) == models
 
 
+@pytest.mark.parametrize(
+    ("direction", "expected_names"),
+    [
+        ("asc", ("cheap-chat", "pricey-chat", "cheap-stt", "pricey-video", "unpriced")),
+        ("desc", ("pricey-chat", "cheap-chat", "pricey-video", "cheap-stt", "unpriced")),
+    ],
+)
+def test_model_info_cost_sort_keeps_per_second_priced_models_apart_from_unpriced_ones(
+    direction: str, expected_names: tuple[str, ...]
+) -> None:
+    models: Final[list[dict[str, object]]] = [
+        {"model_name": "pricey-video", "model_info": {"output_cost_per_second": 0.4}},
+        {"model_name": "unpriced", "model_info": {"input_cost_per_token": None, "input_cost_per_second": None}},
+        {"model_name": "pricey-chat", "model_info": {"input_cost_per_token": 3e-06, "output_cost_per_token": 1e-05}},
+        {"model_name": "cheap-stt", "model_info": {"input_cost_per_second": 7.5e-05, "output_cost_per_second": 0.0}},
+        {"model_name": "cheap-chat", "model_info": {"input_cost_per_token": 1e-06}},
+    ]
+
+    sorted_models: Final = proxy_server_module._sort_models(models, "costs", direction)
+
+    assert tuple(model["model_name"] for model in sorted_models) == expected_names
+
+
 class TestSortModelsByDisplayName:
     """Regression: team BYOK rows persist an internal `model_name` like
     `model_name_{team_id}_{uuid}` and expose the user-facing name via
@@ -12708,6 +12659,23 @@ def test_log_auth_failure_key_identity_follows_db_config_reload(monkeypatch, wor
     )
 
     assert litellm.log_auth_failure_key_identity is db_value
+
+
+@pytest.mark.parametrize("worker_value, db_value", [(True, False), (False, True)])
+def test_strip_base64_files_from_logs_follows_db_config_reload(monkeypatch, worker_value, db_value):
+    """A dashboard edit of `strip_base64_files_from_logs` lands on the DB row; every worker must
+    take that value on its next config reload."""
+    import litellm.proxy.proxy_server as ps
+
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", worker_value)
+
+    pc = ps.ProxyConfig()
+    pc._apply_litellm_settings_db_values(
+        pc._prepared_db_settings_values("litellm_settings", {"strip_base64_files_from_logs": db_value})
+    )
+
+    assert litellm.strip_base64_files_from_logs is db_value
+    assert ps._GENERAL_SETTINGS_UI_LITELLM_FIELDS["strip_base64_files_from_logs"]["type"] == "Boolean"
 
 
 @pytest.mark.asyncio
@@ -17624,8 +17592,6 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is
         call(api_provider="openai", capture_rate=0.97),
         call(api_provider="openai", capture_rate=None),
         call(api_provider="bedrock", capture_rate=None),
-        call(api_provider="azure", capture_rate=None),
-        call(api_provider="vertex_ai", capture_rate=None),
         call(api_provider="anthropic", capture_rate=None),
     ]
 
@@ -17669,8 +17635,6 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_spend_reco
         call(api_provider="openai", capture_rate=0.97),
         call(api_provider="openai", capture_rate=None),
         call(api_provider="bedrock", capture_rate=None),
-        call(api_provider="azure", capture_rate=None),
-        call(api_provider="vertex_ai", capture_rate=None),
         call(api_provider="anthropic", capture_rate=None),
     ]
 

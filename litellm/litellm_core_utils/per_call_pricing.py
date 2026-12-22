@@ -12,6 +12,17 @@ from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO: Final = TypeAdapter(ModelInfo)
 _REQUEST_SET_PRICES: Final = "_request_set_prices"
+# Custom pricing fields that adjust or describe a price without being one: sent alone they price nothing.
+_NOT_A_RATE: Final = frozenset(
+    {
+        "output_vector_size",
+        "regional_processing_uplift_multiplier_eu",
+        "regional_processing_uplift_multiplier_us",
+        "fedramp_uplift_multiplier",
+        "regional_endpoint_uplift_multiplier",
+    }
+)
+_RATE_FIELDS: Final = tuple(field for field in CustomPricingLiteLLMParams.model_fields if field not in _NOT_A_RATE)
 
 
 def model_info_with_request_prices(
@@ -19,7 +30,7 @@ def model_info_with_request_prices(
 ) -> Mapping[str, object]:
     """Remember that the caller set rates before the Router merges deployment defaults into the same kwargs. Only the
     request decides the mark, so one stored in the deployment's own ``model_info`` never counts."""
-    sets_prices: Final = any(request.get(field) is not None for field in CustomPricingLiteLLMParams.model_fields)
+    sets_prices: Final = any(request.get(field) is not None for field in _RATE_FIELDS)
     deployment_model_info: Final = _without_mark(model_info)
     return {**deployment_model_info, _REQUEST_SET_PRICES: True} if sets_prices else deployment_model_info
 

@@ -301,6 +301,27 @@ def _json_checked_start(messages: Sequence[AllMessageValues], model: str) -> int
     return max(len(messages) - len(trailing) - last_sent_offset, 0)
 
 
+def _message_mapping(message: AllMessageValues) -> AllMessageValues:
+    return (
+        cast(AllMessageValues, message.model_dump(exclude_none=True))  # cast-ok: SDK history holds message objects
+        if isinstance(message, BaseModel)
+        else message
+    )
+
+
+def _is_reasoning_only_assistant_turn(message: Mapping[str, object]) -> bool:
+    sanitized: Final = {**message}
+    _sanitize_empty_content(sanitized)
+    return _is_bare_assistant_message(sanitized)
+
+
+def _without_trailing_reasoning_only_turns(messages: Sequence[AllMessageValues]) -> Sequence[AllMessageValues]:
+    """Databricks reads the json_object "json" check off the last message, and a replayed reasoning block has no
+    text to carry it, so a reasoning-only assistant turn may not end a json_object request."""
+    trailing: Final = sum(1 for _ in takewhile(_is_reasoning_only_assistant_turn, reversed(messages)))
+    return messages[: len(messages) - trailing]
+
+
 def _json_object_ready_messages(
     model: str,
     messages: list[AllMessageValues],  # mutable-ok: inherited transform_request contract
@@ -309,10 +330,11 @@ def _json_object_ready_messages(
 ) -> list[AllMessageValues]:  # mutable-ok: inherited transform_request contract
     match response_format:
         case {"type": "json_object"} if "claude" not in model and model.startswith(DATABRICKS_HOSTED_MODEL_PREFIXES):
-            checked_start: Final = _json_checked_start(messages, model)
+            sendable: Final = _without_trailing_reasoning_only_turns(tuple(map(_message_mapping, messages)))
+            checked_start: Final = _json_checked_start(sendable, model)
             return [
-                *messages[:checked_start],
-                *(_json_mode_message(message, drop_params) for message in messages[checked_start:]),
+                *sendable[:checked_start],
+                *(_json_mode_message(message, drop_params) for message in sendable[checked_start:]),
             ]
         case _:
             return messages

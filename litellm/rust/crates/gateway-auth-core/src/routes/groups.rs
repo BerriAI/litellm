@@ -46,6 +46,12 @@ impl<'a> RouteAllowlist<'a> {
         self.groups.is_route_allowed(route, self.entries)
     }
 
+    /// Whether a team may act for the route. This picks the team a request is limited and billed
+    /// as and grants no route, so a group still lists a fine-tuning job read by the provider's id.
+    pub fn lists_for_team(&self, route: &str) -> bool {
+        self.groups.lists_route(route, self.entries)
+    }
+
     pub fn entries(&self) -> &'a [String] {
         self.entries
     }
@@ -124,12 +130,21 @@ impl RouteGroups {
     /// an exact route, or a prefix ending in `*`. A group never grants a fine-tuning job read by
     /// the provider's own id, which the proxy would fetch with its own credentials.
     pub fn is_route_allowed<S: AsRef<str>>(&self, route: &str, allowed_routes: &[S]) -> bool {
+        let group_grants = !is_raw_provider_fine_tuning_job_route(route);
         allowed_routes
             .iter()
             .any(|allowed| match self.0.get(allowed.as_ref()) {
-                Some(entries) => {
-                    entries.matches_compiled(route) && !is_raw_provider_fine_tuning_job_route(route)
-                }
+                Some(entries) => group_grants && entries.matches_compiled(route),
+                None => matches_wildcard(route, allowed.as_ref()),
+            })
+    }
+
+    /// [`Self::is_route_allowed`] with every route a group lists, read by provider id or not.
+    fn lists_route<S: AsRef<str>>(&self, route: &str, allowed_routes: &[S]) -> bool {
+        allowed_routes
+            .iter()
+            .any(|allowed| match self.0.get(allowed.as_ref()) {
+                Some(entries) => entries.matches_compiled(route),
                 None => matches_wildcard(route, allowed.as_ref()),
             })
     }
@@ -250,6 +265,27 @@ mod tests {
         #[case] expected: bool,
     ) {
         assert_eq!(route_groups().is_route_allowed(route, &[allowed]), expected);
+    }
+
+    #[rstest]
+    #[case::raw_id("openai_routes", "/v1/fine_tuning/jobs/ftjob-abc123", true)]
+    #[case::managed_id(
+        "openai_routes",
+        "/v1/fine_tuning/jobs/bGl0ZWxsbV9wcm94eTtqb2I7MQ",
+        true
+    )]
+    #[case::route_outside_the_group("openai_routes", "/key/generate", false)]
+    #[case::raw_id_under_a_wildcard("/v1/fine_tuning/*", "/v1/fine_tuning/jobs/ftjob-abc123", true)]
+    fn a_group_lists_a_fine_tuning_job_by_provider_id_for_team_selection(
+        #[case] allowed: &str,
+        #[case] route: &str,
+        #[case] expected: bool,
+    ) {
+        let entries = [allowed.to_owned()];
+        assert_eq!(
+            route_groups().allowlist(&entries).lists_for_team(route),
+            expected
+        );
     }
 
     #[test]

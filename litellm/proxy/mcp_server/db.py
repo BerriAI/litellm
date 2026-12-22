@@ -636,9 +636,11 @@ def _credentials_blob(value: object) -> str | Mapping[str, object]:
 
 
 def _mcp_server_table_actions(
-    prisma_client: PrismaClient,
+    prisma_client: PrismaClient, *, use_writer: bool = False
 ) -> "TableActions[prisma_db_models.LiteLLM_MCPServerTable]":
-    table: Final[TableActions[prisma_db_models.LiteLLM_MCPServerTable]] = MCPServerRepository(prisma_client).table
+    table: Final[TableActions[prisma_db_models.LiteLLM_MCPServerTable]] = MCPServerRepository(
+        prisma_client, use_writer=use_writer
+    ).table
     return table
 
 
@@ -659,16 +661,28 @@ def _team_table_actions(
 
 
 def _oauth_client_table_actions(
-    prisma_client: PrismaClient,
+    prisma_client: PrismaClient, *, use_writer: bool = False
 ) -> "TableActions[prisma_db_models.LiteLLM_MCPServerOAuthClient]":
     table: Final[TableActions[prisma_db_models.LiteLLM_MCPServerOAuthClient]] = MCPServerOAuthClientRepository(
-        prisma_client
+        prisma_client, use_writer=use_writer
     ).table
     return table
 
 
 def _db_transaction_manager(prisma_client: PrismaClient) -> _UserEnvVarsTransaction:
     manager: Final[_UserEnvVarsTransaction] = prisma_client.db.tx()
+    return manager
+
+
+_CONDITIONAL_WRITE_TX_LIMIT: Final = timedelta(seconds=60)
+
+
+def _conditional_write_transaction(prisma_client: PrismaClient) -> _UserEnvVarsTransaction:
+    """A transaction for a write that otherwise needs none, so it waits on a busy row or pool instead of
+    failing at the client's default limits."""
+    manager: Final[_UserEnvVarsTransaction] = prisma_client.db.tx(
+        max_wait=_CONDITIONAL_WRITE_TX_LIMIT, timeout=_CONDITIONAL_WRITE_TX_LIMIT
+    )
     return manager
 
 
@@ -808,9 +822,10 @@ async def _db_find_mcp_server_rows(
 
 
 async def _db_find_mcp_server_row(
-    prisma_client: PrismaClient, server_id: str
+    prisma_client: PrismaClient, server_id: str, *, use_writer: bool = False
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
-    return await _mcp_server_table_actions(prisma_client).find_unique(where={"server_id": server_id})
+    table: Final = _mcp_server_table_actions(prisma_client, use_writer=use_writer)
+    return await table.find_unique(where={"server_id": server_id})
 
 
 MCP_CATALOG_REVISION_PARAM_NAME: Final = "mcp_catalog"
@@ -1387,6 +1402,25 @@ def _validate_mcp_protocol_write(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+async def _update_matching_revision(
+    table: "TableActions[prisma_db_models.LiteLLM_MCPServerTable]",
+    server_id: str,
+    expected_updated_at: datetime,
+    data: Mapping[str, object],
+) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
+    """Write only if the row is still at ``expected_updated_at``. ``table`` must belong to a transaction,
+    so the saved row is read back from the primary."""
+    changed: Final = await table.update_many(
+        where={"server_id": server_id, "updated_at": expected_updated_at}, data=data
+    )
+    if not changed:
+        return None
+    saved: Final = await table.find_unique(where={"server_id": server_id})
+    if saved is None:
+        raise RuntimeError("Could not read back the updated MCP server inside its write transaction")
+    return saved
+
+
 async def _update_mcp_server_row(
     prisma_client: PrismaClient,
     *,
@@ -1422,10 +1456,7 @@ async def _update_mcp_server_row(
         if stored is not None:
             _validate_mcp_protocol_write(stored, update_data)
         if expected_updated_at is not None:
-            changed: Final = await table.update_many(
-                where={"server_id": server_id, "updated_at": expected_updated_at}, data=update_data
-            )
-            return await table.find_unique(where={"server_id": server_id}) if changed else None
+            return await _update_matching_revision(table, server_id, expected_updated_at, update_data)
         return await table.update(
             where={"server_id": server_id},
             data=update_data,
@@ -1434,11 +1465,16 @@ async def _update_mcp_server_row(
     binding_write: Final = not _BINDING_FLOW_FIELDS.isdisjoint(data_dict)
 
     if not identifier_write and not protocol_write and not binding_write:
-        return await _update(_mcp_server_table_actions(prisma_client))
+        if expected_updated_at is None:
+            return await _update(_mcp_server_table_actions(prisma_client))
+        async with _conditional_write_transaction(prisma_client) as tx:
+            return await _update(tx.litellm_mcpservertable)
     if "alias" in data_dict and not data_dict["alias"] and "server_name" not in data_dict:
         # Clearing the alias drops the prefix to the stored server_name, which
         # may already belong to another row, so that name needs the check too.
-        existing: Final = await _db_find_mcp_server_row(prisma_client, server_id)
+        existing: Final = await _db_find_mcp_server_row(
+            prisma_client, server_id, use_writer=expected_updated_at is not None
+        )
         if existing is None:
             return None
         return await _mcp_server_write_if_identifier_free(
@@ -1493,7 +1529,9 @@ async def update_mcp_server(
     url_provided: Final = "url" in prepared_data and prepared_data["url"] is not None
     issuer_provided: Final = "issuer" in prepared_data
     if data.auth_type or has_credentials or explicit_te_write or url_provided or issuer_provided:
-        existing = await _db_find_mcp_server_row(prisma_client, data.server_id)
+        existing = await _db_find_mcp_server_row(
+            prisma_client, data.server_id, use_writer=expected_updated_at is not None
+        )
 
     auth_type_changed: Final = bool(
         data.auth_type
@@ -1642,14 +1680,16 @@ async def update_mcp_server(
     return LiteLLM_MCPServerTable.model_validate(updated_mcp_server.model_dump()) if updated_mcp_server else None
 
 
-async def get_mcp_server_oauth_client_credentials(prisma_client: PrismaClient, server_id: str) -> object | None:
+async def get_mcp_server_oauth_client_credentials(
+    prisma_client: PrismaClient, server_id: str, *, use_writer: bool = False
+) -> object | None:
     """Read the persisted (encrypted) DCR OAuth client blob for a server from the
     server-scoped store, or None. Config.yaml-declared servers have no
     LiteLLM_MCPServerTable row, so their dynamically registered client lives here keyed
     by server_id. The returned value is the raw credentials blob for
     ``_get_persisted_dcr_credentials`` to parse."""
     row: Final[prisma_db_models.LiteLLM_MCPServerOAuthClient | None] = await _oauth_client_table_actions(
-        prisma_client
+        prisma_client, use_writer=use_writer
     ).find_unique(where={"server_id": server_id})
     if row is None:
         return None

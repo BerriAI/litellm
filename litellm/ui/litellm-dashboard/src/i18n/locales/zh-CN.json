@@ -373,6 +373,21 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "changes": {
+      "differences": "变更内容",
+      "previous": "变更前",
+      "notSet": "未设置",
+      "proposedValue": "提案值",
+      "destination": "目标地址",
+      "headers": "请求头名称",
+      "protected": "受保护的值",
+      "unchanged": "受保护的值没有变化。",
+      "protection": {
+        "added": "已添加",
+        "removed": "已移除",
+        "modified": "已更改"
+      }
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "无",
@@ -4848,7 +4863,7 @@
         "unattributed": "各路由器记录与已记录的节省额相差 {{amount}}（例如启用按路由器跟踪之前的历史数据），因此无法进行基线比较",
         "actualSpend": {
           "label": "自动路由实际费用",
-          "tooltip": "所选时间范围内复杂度路由的自动路由费用（包含分类费用），不含自适应和质量路由。基准费用为此费用加上记录的节省金额。"
+          "tooltip": "所选时间范围内复杂度路由和 Switchyard 路由的自动路由费用（包含分类费用），不含自适应和质量路由。基准费用为此费用加上记录的节省金额。"
         },
         "llmSpend": "LLM 费用",
         "classificationCost": "分类成本",
@@ -4878,7 +4893,7 @@
         "loading": "正在加载自动路由用量…",
         "forbidden": "仅代理管理员可查看自动路由用量",
         "unavailable": "暂时无法获取自动路由用量",
-        "savingsNote": "节省费用与实际费用按所选 UTC 日期统计。实际费用包含复杂度路由的每次请求及 LLM 分类费用。基准费用为实际费用加上已记录的节省费用，因此节省费用可能为零或负数。",
+        "savingsNote": "节省费用与实际费用按所选 UTC 日期统计。实际费用包含复杂度路由和 Switchyard 路由的每次请求及 LLM 分类费用。基准费用为实际费用加上已记录的节省费用，因此节省费用可能为零或负数。",
         "sessionNote": "会话指标包含与所选范围重叠的全部会话，也包含这些会话在范围之外的轮次。"
       },
       "metrics": {
@@ -11639,6 +11654,7 @@
         "percentYes": "{{percentage}}% 为“是”",
         "yes": "是",
         "selectedChoice": "已选选项",
+        "selectedChoices": "已选多个选项",
         "confidence": "置信度 {{percentage}}%",
         "score": "得分",
         "refused": "模型拒绝回答",
@@ -13435,7 +13451,7 @@
         "blockedCount": "已拦截 {{value}}",
         "avgLatency": "平均增加的延迟",
         "latencyValue": "{{value}}ms",
-        "perRequest": "平均每次请求",
+        "perRequest": "平均每次运行",
         "noData": "暂无数据"
       }
     },
@@ -21729,6 +21745,8 @@
         "maxBudgetDescription": "新用户的默认预算上限",
         "resetBudget": "重置预算",
         "resetBudgetDescription": "默认预算重置的频率",
+        "tpmLimitDescription": "新用户默认的每分钟 Token 上限",
+        "rpmLimitDescription": "新用户默认的每分钟请求上限",
         "maxParallelRequestsDescription": "新用户默认的最大并发请求数",
         "models": "默认模型",
         "modelsDescription": "新用户可访问的模型",

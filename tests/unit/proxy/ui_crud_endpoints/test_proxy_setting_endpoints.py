@@ -1863,6 +1863,41 @@ class TestProxySettingEndpoints:
             where={"id": "ui_settings"}
         )
 
+    def test_get_ui_settings_leaves_change_requests_out_while_they_are_off(
+        self, mock_proxy_config: dict[str, object], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+        monkeypatch.setattr("litellm.proxy.proxy_server.database_url_configured", False)
+
+        def answer() -> bytes:
+            response: Final = client.get("/get/ui_settings")
+            assert response.status_code == 200
+            return response.content
+
+        variable: Final = "LITELLM_ENABLE_AGENT_CHANGE_REQUESTS"
+        monkeypatch.delenv(variable, raising=False)
+        monkeypatch.setitem(proxy_server.general_settings, "enable_change_requests", True)
+        unset: Final = answer()
+        monkeypatch.setenv(variable, "false")
+        off: Final = answer()
+        monkeypatch.setenv(variable, "true")
+        on: Final = answer()
+
+        assert off == unset
+        assert json.loads(off).keys() == {
+            "values",
+            "field_schema",
+            "source",
+            "supports_similarity_threshold",
+            "ui_theme_image_uploads_available",
+        }
+        assert json.loads(on) == {**json.loads(off), "enable_change_requests": True}
+        assert off == on.replace(b'"enable_change_requests":true,', b"")
+        model: Final = proxy_server.app.openapi()["components"]["schemas"]["UISettingsResponse"]
+        assert "enable_change_requests" not in model["properties"]
+
     @pytest.mark.parametrize("stored_opt_out", [None, False, True])
     def test_get_ui_settings_reports_sources(self, monkeypatch: pytest.MonkeyPatch, stored_opt_out: bool | None) -> None:
         from unittest.mock import AsyncMock, MagicMock
@@ -3646,38 +3681,67 @@ def test_update_internal_user_settings_without_teams_skips_team_lookup(mock_prox
     assert mock_proxy_config["save_call_count"]() == 1
 
 
-def test_update_internal_user_settings_keeps_max_parallel_requests(mock_proxy_config, mock_auth, monkeypatch):
+def test_update_internal_user_settings_keeps_rate_limits(mock_proxy_config, mock_auth, monkeypatch):
     import litellm
 
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
     monkeypatch.setattr(litellm, "default_internal_user_params", {})
+    limits: Final = {"max_parallel_requests": 5, "tpm_limit": 2**53 - 1, "rpm_limit": 3_000_000_000}
 
-    saved = client.patch("/update/internal_user_settings", json={"max_parallel_requests": 5})
+    saved = client.patch("/update/internal_user_settings", json=limits)
 
     assert saved.status_code == 200, saved.text
-    assert saved.json()["settings"]["max_parallel_requests"] == 5
-    assert litellm.default_internal_user_params["max_parallel_requests"] == 5
-    assert client.get("/get/internal_user_settings").json()["values"]["max_parallel_requests"] == 5
+    read_back: Final = client.get("/get/internal_user_settings").json()["values"]
+    assert {
+        "response": {field: saved.json()["settings"][field] for field in limits},
+        "runtime": {field: litellm.default_internal_user_params[field] for field in limits},
+        "settings": {field: read_back[field] for field in limits},
+    } == dict.fromkeys(("response", "runtime", "settings"), limits)
 
 
-@pytest.mark.parametrize("limit", [-1, 2_147_483_648, 1.5, "unlimited"])
-def test_get_internal_user_settings_with_invalid_stored_parallel_limit(
-    mock_proxy_config, mock_auth, limit: float | str
+@pytest.mark.parametrize(
+    ("field", "limit"),
+    [
+        ("max_parallel_requests", -1),
+        ("max_parallel_requests", 2_147_483_648),
+        ("max_parallel_requests", 1.5),
+        ("max_parallel_requests", "unlimited"),
+        ("tpm_limit", -1),
+        ("tpm_limit", 2**53),
+        ("tpm_limit", 1.5),
+        ("rpm_limit", -1),
+        ("rpm_limit", "unlimited"),
+    ],
+)
+def test_get_internal_user_settings_with_invalid_stored_rate_limit(
+    mock_proxy_config, mock_auth, field: str, limit: float | str
 ) -> None:
     params: Final = mock_proxy_config["config"]["litellm_settings"]["default_internal_user_params"]
-    params["max_parallel_requests"] = limit
+    params[field] = limit
 
     response: Final = client.get("/get/internal_user_settings")
 
     assert response.status_code == 200, response.text
     values: Final = response.json()["values"]
-    assert values["max_parallel_requests"] is None
+    assert values[field] is None
     assert values["max_budget"] == params["max_budget"]
 
 
-@pytest.mark.parametrize("limit", [-1, 2_147_483_648])
-def test_update_internal_user_settings_rejects_out_of_range_parallel_limit(mock_proxy_config, mock_auth, limit: int):
-    resp = client.patch("/update/internal_user_settings", json={"max_parallel_requests": limit})
+@pytest.mark.parametrize(
+    ("field", "limit"),
+    [
+        ("max_parallel_requests", -1),
+        ("max_parallel_requests", 2_147_483_648),
+        ("tpm_limit", -1),
+        ("tpm_limit", 2**53),
+        ("rpm_limit", -1),
+        ("rpm_limit", 2**53),
+    ],
+)
+def test_update_internal_user_settings_rejects_out_of_range_rate_limit(
+    mock_proxy_config, mock_auth, field: str, limit: int
+):
+    resp = client.patch("/update/internal_user_settings", json={field: limit})
 
     assert resp.status_code == 422, resp.text
     assert mock_proxy_config["save_call_count"]() == 0
