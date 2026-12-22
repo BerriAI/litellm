@@ -6,7 +6,9 @@
 //! secret pointer. `model_name`, `model_info` and anything nested stay as stored, since a team
 //! admin can write `os.environ/` text there and the proxy must never read its own environment for
 //! it. So a row is merged only as a [`ResolvedModel`], which [`DbModel::resolve`] makes with exactly
-//! that scope, and stored credential values stay literal, as `decrypt_credentials` leaves them.
+//! that scope. A stored credential's values are read the same way by [`DbCredential::resolve`], but
+//! a reference that has no value stays as written (`resolved_credential` in
+//! `credential_hydration.py`).
 //!
 //! It is what `ProxyConfig.add_deployment` leaves in Python's router after a reconcile. The file's
 //! models are set first, then each `LiteLLM_ProxyModelTable` row is upserted by its `model_id`
@@ -28,7 +30,7 @@ use serde::Deserialize;
 use serde_yaml_ng::Mapping;
 use veil::Redact;
 
-use crate::{Error, Object, Value};
+use crate::{Config, Error, Object, UnfilledCredential, Value};
 
 mod upstream;
 
@@ -91,6 +93,37 @@ pub struct DbCredential {
     pub credential_values: Object,
 }
 
+impl DbCredential {
+    /// The credential with each top-level value that starts with `os.environ/` replaced by what
+    /// `read` returns for it, except under a key that holds a secret pointer. A reference `read`
+    /// has no text for stays as written, so the provider refuses the call as it does in Python.
+    pub async fn resolve<F, Fut>(self, mut read: F) -> Self
+    where
+        F: FnMut(String) -> Fut,
+        Fut: Future<Output = Option<String>>,
+    {
+        let mut credential_values = BTreeMap::new();
+        for (key, value) in self.credential_values.iter() {
+            let secret = match value {
+                Value::String(text)
+                    if text.starts_with(ENVIRON_PREFIX) && !holds_secret_pointer(key) =>
+                {
+                    read(text.clone()).await.filter(|secret| !secret.is_empty())
+                }
+                _ => None,
+            };
+            credential_values.insert(
+                key.clone(),
+                secret.map_or_else(|| value.clone(), Value::String),
+            );
+        }
+        Self {
+            credential_values: Object::from_fields(credential_values),
+            ..self
+        }
+    }
+}
+
 /// A model naming a `litellm_credential_name` that neither source holds. Python warns and calls
 /// the provider without it, and the model here keeps its params as written.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,7 +134,7 @@ pub struct MissingCredential {
 
 /// A model naming a credential whose `oidc/` api_key is bound to other origins than the model
 /// calls. Python refuses each such call, so the api_key is left out and the model must not be
-/// served natively: admit sends every model naming a credential to Python.
+/// served natively: admit sends a model with an [`UnfilledCredential`] to Python.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WithheldSecret {
     pub model_name: String,
@@ -115,6 +148,43 @@ pub struct Merged {
     pub document: Value,
     pub missing_credentials: Box<[MissingCredential]>,
     pub withheld_secrets: Box<[WithheldSecret]>,
+    /// The params of each model a credential was filled into, before it was, by the model's place
+    /// in the document's `model_list`.
+    before_credentials: Box<[(usize, Value)]>,
+}
+
+impl Merged {
+    /// The document as the typed config, which names each model left without its credential.
+    pub fn into_config(self) -> Result<Config, Error> {
+        let missing = self.missing_credentials.into_iter().map(
+            |MissingCredential {
+                 model_name,
+                 credential_name,
+             }| UnfilledCredential {
+                model_name,
+                credential_name,
+            },
+        );
+        let withheld = self.withheld_secrets.into_iter().map(
+            |WithheldSecret {
+                 model_name,
+                 credential_name,
+             }| UnfilledCredential {
+                model_name,
+                credential_name,
+            },
+        );
+        let mut config = Config::from_value(self.document)?;
+        for (place, params) in self.before_credentials {
+            if let Some(model) = config.model_list.get_mut(place) {
+                model.params_before_credential = Some(params);
+            }
+        }
+        Ok(Config {
+            unfilled_credentials: missing.chain(withheld).collect(),
+            ..config
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -147,17 +217,26 @@ pub fn merge(
     let db_ids: HashSet<String> = models.iter().map(|model| model.model_id.clone()).collect();
     let mut missing_credentials = Vec::new();
     let mut withheld_secrets = Vec::new();
+    let mut before_credentials = Vec::new();
     let model_list = written
         .into_iter()
         .filter(|entry| declared_id(entry).is_none_or(|id| !db_ids.contains(&id)))
         .chain(models.into_iter().map(db_entry))
-        .map(|entry| {
-            with_credential(
+        .enumerate()
+        .map(|(place, entry)| {
+            let written = entry.get("litellm_params").cloned();
+            let filled = with_credential(
                 entry,
                 &credentials,
                 &mut missing_credentials,
                 &mut withheld_secrets,
-            )
+            );
+            before_credentials.extend(
+                written
+                    .filter(|written| filled.get("litellm_params") != Some(written))
+                    .map(|written| (place, written)),
+            );
+            filled
         })
         .collect();
     document.insert(MODEL_LIST.into(), Value::Sequence(model_list));
@@ -165,6 +244,7 @@ pub fn merge(
         document: Value::Mapping(document),
         missing_credentials: missing_credentials.into(),
         withheld_secrets: withheld_secrets.into(),
+        before_credentials: before_credentials.into(),
     })
 }
 
@@ -222,6 +302,11 @@ fn db_entry(model: DbModel) -> Value {
     ]))
 }
 
+/// `is_blank_credential`: a param written like this takes its credential's value.
+fn is_blank(value: &Value) -> bool {
+    value.is_null() || value.as_str() == Some("")
+}
+
 /// `entry` with the values of the credential it names added under the params it leaves unset.
 fn with_credential(
     mut entry: Value,
@@ -253,8 +338,8 @@ fn with_credential(
         return entry;
     };
     let api_key = Value::from(API_KEY);
-    let withholds_api_key = params.get(&api_key).is_none_or(Value::is_null)
-        && upstream::withholds_api_key(params, values);
+    let withholds_api_key =
+        params.get(&api_key).is_none_or(is_blank) && upstream::withholds_api_key(params, values);
     if withholds_api_key {
         withheld.push(WithheldSecret {
             model_name,
@@ -266,7 +351,7 @@ fn with_credential(
             continue;
         }
         let key = Value::from(key.as_str());
-        if params.get(&key).is_none_or(Value::is_null) {
+        if params.get(&key).is_none_or(is_blank) {
             params.insert(key, value.clone());
         }
     }
@@ -483,6 +568,10 @@ mod tests {
     )]
     #[case::null(
         "{model: openai/a, litellm_credential_name: shared, api_key: null}",
+        "{model: openai/a, litellm_credential_name: shared, api_key: db-key, api_base: https://db.test}"
+    )]
+    #[case::blank(
+        "{model: openai/a, litellm_credential_name: shared, api_key: ''}",
         "{model: openai/a, litellm_credential_name: shared, api_key: db-key, api_base: https://db.test}"
     )]
     #[case::empty_name(
