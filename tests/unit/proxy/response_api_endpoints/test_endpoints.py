@@ -3296,6 +3296,27 @@ class TestResponsesWSFirstFrameModelAuth:
         assert turn_endings == ("response.completed", "response.completed")
         assert [json.loads(call.request.content)["model"] for call in backup.calls] == ["claude-haiku-5-5"] * 3
 
+    def test_managed_websocket_turn_naming_another_model_is_not_answered_by_the_sockets_model(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(api_key="hashed-fixture-key"),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses") as websocket:
+                first_turn: Final = _turn_ending(websocket, "managed-group", "one")
+                _turn_ending(websocket, "anthropic/claude-haiku-5-5", "two")
+            sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
+
+        assert first_turn == "response.completed"
+        assert sent_models.count("claude-sonnet-5-6") == 1
+
     @pytest.mark.asyncio
     async def test_endpoint_enforces_auth_after_model_from_first_frame(self):
         from litellm.proxy.response_api_endpoints.endpoints import (

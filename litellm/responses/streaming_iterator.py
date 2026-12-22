@@ -4550,7 +4550,7 @@ class ManagedResponsesWebSocketHandler:
         call_kwargs["stream"] = True
 
         # A frame naming the socket's own model, by the client's opening name or the group the router served it
-        # from, runs the deployment the socket opened on, the same model an HTTP request naming it gets.
+        # from, runs on the deployment the socket opened on.
         requested_model: Final[str | None] = _optional_str(call_kwargs.pop("model", None))
         model: Final[str] = (
             self.model if requested_model is None or requested_model in self._connection_aliases else requested_model
