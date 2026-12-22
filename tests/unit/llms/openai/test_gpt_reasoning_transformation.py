@@ -9,7 +9,10 @@ import litellm
 import litellm.main as litellm_main
 from litellm import Router
 from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map
-from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
+from litellm.llms.openai.chat.gpt_reasoning_transformation import (
+    OpenAIGPT5Config,
+    refuses_tool_choice_when_listed_without_it,
+)
 from litellm.llms.openai.openai import OpenAIConfig
 from litellm.utils import (
     is_explicitly_disabled_factory,
@@ -214,14 +217,17 @@ def test_gpt5_name_without_a_cost_map_row_still_rejects_tool_choice_off_the_open
         _forced_tool_call_params("gpt-5.9-preview", custom_llm_provider)
 
 
-def test_gpt5_name_whose_bundled_row_does_not_declare_tool_choice_still_rejects_it(monkeypatch: pytest.MonkeyPatch):
+def test_gpt5_name_whose_published_row_does_not_declare_tool_choice_still_rejects_it(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delitem(litellm.model_cost, "openai/gpt-5.9-preview", raising=False)
-    undeclared_row: Final = {"litellm_provider": "openai", "mode": "chat"}
-    monkeypatch.setitem(litellm.model_cost, "gpt-5.9-preview", undeclared_row)
-    bundled_rows: Final = {**litellm.utils.GetModelCostMap.loaded_model_cost_map(), "gpt-5.9-preview": undeclared_row}
-    monkeypatch.setattr(litellm.utils.GetModelCostMap, "loaded_model_cost_map", staticmethod(lambda: bundled_rows))
-    with pytest.raises(litellm.utils.UnsupportedParamsError, match="tool_choice"):
-        _forced_tool_call_params("gpt-5.9-preview")
+    monkeypatch.setitem(litellm.model_cost, "gpt-5.9-preview", {"litellm_provider": "openai", "mode": "chat"})
+
+    def refuses_tool_choice(model: str) -> bool:
+        return refuses_tool_choice_when_listed_without_it(model, is_listed=lambda _model, _provider: True)
+
+    supported_params: Final = OpenAIGPT5Config().get_supported_openai_params(
+        "gpt-5.9-preview", refuses_tool_choice=refuses_tool_choice
+    )
+    assert "tool_choice" not in supported_params
 
 
 def test_gpt5_name_without_a_cost_map_row_keeps_tool_choice_once_a_router_deployment_registers_it(

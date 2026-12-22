@@ -82,7 +82,11 @@ from litellm.utils import (
 
 from ...types.llms.openai import *
 from ..base import BaseLLM
-from .chat.gpt_reasoning_transformation import OpenAICompatibleGPT5Config, OpenAIGPT5Config, is_chat_latest_name
+from .chat.gpt_reasoning_transformation import (
+    OpenAIGPT5Config,
+    is_chat_latest_name,
+    refuses_tool_choice_without_the_flag,
+)
 from .chat.gpt_transformation import (
     OpenAIGPTConfig,
     OpenAIUnknownModelConfig,
@@ -112,7 +116,6 @@ from .workload_identity import (
 
 openaiOSeriesConfig: Final = OpenAIOSeriesConfig()
 openAIGPT5Config: Final = OpenAIGPT5Config()
-openAICompatibleGPT5Config: Final = OpenAICompatibleGPT5Config()
 
 
 _MISTRAL_EMBEDDING_PARAM_NAMES: Final[Mapping[str, str]] = types.MappingProxyType(
@@ -257,8 +260,11 @@ class OpenAIConfig(BaseConfig):
         if openaiOSeriesConfig.is_model_o_series_model(model=model):
             return openaiOSeriesConfig.get_supported_openai_params(model=model)
         elif self._routes_to_gpt_5_config(model):
-            gpt_5_config: Final = openAIGPT5Config if type(self) is OpenAIConfig else openAICompatibleGPT5Config
-            return gpt_5_config.get_supported_openai_params(model=model)
+            if type(self) is OpenAIConfig:
+                return openAIGPT5Config.get_supported_openai_params(model=model)
+            return openAIGPT5Config.get_supported_openai_params(
+                model=model, refuses_tool_choice=refuses_tool_choice_without_the_flag
+            )
         elif litellm.openAIGPTAudioConfig.is_model_gpt_audio_model(model=model):
             return litellm.openAIGPTAudioConfig.get_supported_openai_params(model=model)
         else:
