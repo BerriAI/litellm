@@ -29,6 +29,7 @@ from litellm.litellm_core_utils.core_helpers import SupportsGet, require_get
 from litellm.litellm_core_utils.redact_messages import redact_user_api_key_info
 from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
+    default_cached_client_timeout,
     get_async_httpx_client,
     get_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # its params argument is a bare dict
     httpxSpecialProvider,
@@ -580,7 +581,12 @@ class LangsmithLogger(CustomBatchLogger):
 
     def _flush_at_exit(self) -> None:
         if self.log_queue:
-            exit_client: Final = get_httpx_client({"timeout": EXIT_FLUSH_TIMEOUT_SECONDS})
+            configured: Final = default_cached_client_timeout()
+            exit_timeout: Final = httpx.Timeout(
+                min(configured.read or EXIT_FLUSH_TIMEOUT_SECONDS, EXIT_FLUSH_TIMEOUT_SECONDS),
+                connect=configured.connect,
+            )
+            exit_client: Final = get_httpx_client({"timeout": exit_timeout})
             asyncio.run(self._send_queue_objects(self._take_queue_objects(), exit_client))
 
     def _send_batch(self):

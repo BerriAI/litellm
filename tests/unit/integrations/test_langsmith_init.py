@@ -13,6 +13,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.integrations.langsmith import LangsmithLogger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.integrations.langsmith import LangsmithQueueObject
@@ -765,9 +766,13 @@ def _sync_event(name: str) -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize(("configured", "at_exit"), [(None, 10.0), (3.0, 3.0), (60.0, 10.0)])
 def test_sync_logging_sends_the_last_partial_batch_at_exit(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, configured: float | None, at_exit: float
 ) -> None:
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    if configured is not None:
+        monkeypatch.setattr(litellm, "request_timeout", configured)
     sent: Final[list[str]] = []
     timeouts: Final[list[float]] = []
 
@@ -789,7 +794,7 @@ def test_sync_logging_sends_the_last_partial_batch_at_exit(
     exit_hooks[0]()
 
     assert sent == ["a", "b", "c"]
-    assert timeouts[1] <= 10 < timeouts[0], "an unresponsive host must not keep a finished script open for minutes"
+    assert timeouts[1] == at_exit, "an unresponsive host must not keep a finished script open for minutes"
     assert logger.log_queue == []
 
 
