@@ -596,7 +596,7 @@ async def aresponses_api_with_mcp(
                         model, custom_llm_provider, {**kwargs, "previous_response_id": previous_response_id}
                     )
                     conversation_holds_the_turn: Final = LiteLLM_Proxy_MCP_Handler.conversation_holds_the_turn(
-                        call_params, provider_stores_the_turn
+                        call_params, response
                     )
                     chains_on_first_round: Final = (
                         provider_stores_the_turn

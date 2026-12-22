@@ -1428,12 +1428,10 @@ class LiteLLM_Proxy_MCP_Handler:
     _is_persistence_disabled = is_persistence_disabled
 
     @staticmethod
-    def conversation_holds_the_turn(call_params: Mapping[str, object], provider_stores_the_turn: bool) -> bool:
-        """A provider conversation already holds the input and the tool calls, so only tool outputs go back."""
-        return (
-            provider_stores_the_turn
-            and call_params.get("conversation") is not None
-            and not LiteLLM_Proxy_MCP_Handler.is_persistence_disabled(call_params)
+    def conversation_holds_the_turn(call_params: Mapping[str, object], response: object) -> bool:
+        """A conversation the provider reports on its response already holds the input and the tool calls."""
+        return getattr(response, "conversation", None) is not None and not (
+            LiteLLM_Proxy_MCP_Handler.is_persistence_disabled(call_params)
         )
 
     @staticmethod

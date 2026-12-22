@@ -1020,17 +1020,6 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             self.tool_results = []
             self._tool_results_for_response = self.collected_response
 
-    def _conversation_holds_the_turn(self) -> bool:
-        from litellm.responses.main import provider_stores_the_conversation
-        from litellm.responses.mcp.litellm_proxy_mcp_handler import (
-            LiteLLM_Proxy_MCP_Handler,
-        )
-
-        return LiteLLM_Proxy_MCP_Handler.conversation_holds_the_turn(
-            self.original_request_params,
-            provider_stores_the_conversation(self.model, self.custom_llm_provider, self.original_request_params),
-        )
-
     async def _create_follow_up_iterator(self) -> None:
         """Create the follow-up response iterator with tool results"""
         if self.collected_response is None or self.collected_response is not self._tool_results_for_response:
@@ -1055,7 +1044,9 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
 
                 follow_up_input: Final = (
                     list(LiteLLM_Proxy_MCP_Handler.tool_outputs_as_input(self.tool_results))
-                    if self._conversation_holds_the_turn()
+                    if LiteLLM_Proxy_MCP_Handler.conversation_holds_the_turn(
+                        self.original_request_params, self.collected_response
+                    )
                     else LiteLLM_Proxy_MCP_Handler.create_follow_up_input(
                         response=self.collected_response,
                         tool_results=self.tool_results,
