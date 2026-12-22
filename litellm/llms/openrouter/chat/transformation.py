@@ -84,13 +84,15 @@ def _lower_max_for_fallback_lists(params: Mapping[str, object]) -> Mapping[str, 
     return params
 
 
-_WORD: Final = re.compile(r"\w+")
+_EFFORT_PARAMETER: Final = re.compile(r"reasoning[\s_.]effort|effort level", re.IGNORECASE)
+_MAX: Final = re.compile(r"\bmax\b", re.IGNORECASE)
 
 
 def _rejects_max_effort(e: httpx.HTTPStatusError) -> bool:
     return (
         e.response.status_code in (400, 422)
-        and {"effort", "max"} <= frozenset(_WORD.findall(e.response.text.lower()))
+        and _EFFORT_PARAMETER.search(e.response.text) is not None
+        and _MAX.search(e.response.text) is not None
         and _JSON_OBJECT.validate_json(e.request.content or b"{}").get("reasoning_effort") == "max"
     )
 

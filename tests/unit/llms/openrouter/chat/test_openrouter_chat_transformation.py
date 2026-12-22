@@ -684,6 +684,19 @@ async def test_openrouter_retries_once_with_xhigh_when_the_model_rejects_max(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message",
+    [
+        "reasoning_effort: 'max' is not supported",
+        "Invalid value 'max' for reasoning.effort",
+        "This model does not support effort level 'max'",
+    ],
+)
+async def test_openrouter_retries_however_the_provider_names_the_effort_parameter(message: str):
+    assert await _efforts_sent_to_openrouter("max", rejected=("max",), message=message) == ["max", "xhigh"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize(
     ("requested", "rejected", "message", "sent"),
@@ -692,6 +705,8 @@ async def test_openrouter_retries_once_with_xhigh_when_the_model_rejects_max(
         ("high", ("high",), _EFFORT_REJECTION, ["high", "raised"]),
         ("max", ("max",), "max_tokens is too large", ["max", "raised"]),
         ("max", ("max",), "Tool name 'effort level' is invalid", ["max", "raised"]),
+        ("max", ("max",), "Invalid function name: 'max effort!!'", ["max", "raised"]),
+        ("max", ("max",), "qa/max-effort-model is not a valid model ID", ["max", "raised"]),
     ],
 )
 async def test_openrouter_raises_a_rejection_that_lowering_max_cannot_fix(
