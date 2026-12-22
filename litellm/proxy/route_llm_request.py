@@ -15,8 +15,10 @@ from fastapi import HTTPException, status
 from pydantic import BeforeValidator, TypeAdapter, ValidationError
 
 import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT, ROUTE_CALL_TYPE_METADATA_KEY
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     attribute_or_none,
     callable_of,
@@ -25,7 +27,8 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.fallback_utils import without_global_fallbacks_around
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request
+from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request, provider_for_generic_call
+from litellm.litellm_core_utils.routing_metrics import invalid_routing_metrics
 from litellm.litellm_core_utils.total_deadline import enforce_total_timeout_scope
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
@@ -34,7 +37,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     carries_explicit_credentials,
     team_deployment_the_caller_may_use,
 )
-from litellm.router import router_arguments
+from litellm.router import model_info_is_active_for_environment, router_arguments
 from litellm.router_api import router_init_args
 from litellm.router_attempt import metadata_field
 from litellm.router_config import build_router_config
@@ -127,21 +130,97 @@ class UserConfigRouters:
 user_config_routers: Final = UserConfigRouters(max_size=32)
 
 
-async def _route_user_config_request(data: dict, route_type: str) -> object:
+async def _route_user_config_request(
+    data: dict, route_type: str, checked_config: Mapping[str, object] | None = None
+) -> object:
     """Route a request using the user-provided router config."""
-    router_config: Final = data.pop("user_config")
-
-    # Filter router_config to only include valid Router.__init__ arguments
-    # This prevents TypeError when invalid parameters are stored in the database
-    valid_args: Final = router_init_args()
-    filtered_config: Final = {k: v for k, v in router_config.items() if k in valid_args}
-
+    sent_config: Final = data.pop("user_config")
+    filtered_config: Final = _keeping_unbalanceable_deployments(
+        _router_init_config(sent_config if checked_config is None else checked_config)
+    )
     logging_obj: Final = _request_logging_obj(JSON_OBJECT_ADAPTER.validate_python(data), route_type)
     cached_router: Final = user_config_routers.get(
         filtered_config, lambda: litellm.Router.from_config(build_router_config(router_arguments(**filtered_config)))
     )
     cached_router.observe(logging_obj)
     return await _named_endpoint(cached_router, route_type)(**{**data, "litellm_logging_obj": logging_obj})
+
+
+def _keeping_unbalanceable_deployments(router_config: Mapping[str, object]) -> Mapping[str, object]:
+    """``router_config`` without the negative, infinite or NaN ``weight``, ``rpm`` or ``tpm`` values the
+    router refuses, so the request is served instead of failing. A deployment holding one is dropped when
+    its model group has a deployment without one that loads in this environment, and otherwise loses only
+    that value. A config that sets ``ignore_invalid_deployments`` itself is built as sent."""
+    if router_config.get("ignore_invalid_deployments") is not None:
+        return router_config
+    deployments: Final = as_object_list(router_config.get("model_list")) or ()
+    if not any(map(_has_unbalanceable_metric, deployments)):
+        return router_config
+    balanceable_groups: Final = frozenset(
+        _model_group(deployment)
+        for deployment in deployments
+        if not _has_unbalanceable_metric(deployment) and _loads_in_this_environment(deployment)
+    )
+    verbose_proxy_logger.warning(
+        "user_config model groups %s hold a deployment with a negative, infinite or NaN weight, rpm or tpm. "
+        "It gets no traffic next to a deployment without one, and is served without that value otherwise. "
+        "Set it to 0 or more, or remove it.",
+        sorted({str(_model_group(deployment)) for deployment in deployments if _has_unbalanceable_metric(deployment)}),
+    )
+    return {
+        **router_config,
+        "model_list": [
+            _without_unbalanceable_metrics(deployment)
+            for deployment in deployments
+            if not _has_unbalanceable_metric(deployment) or _model_group(deployment) not in balanceable_groups
+        ],
+    }
+
+
+def _unbalanceable_metrics(params: Mapping[str, object]) -> tuple[str, ...]:
+    return invalid_routing_metrics(params)
+
+
+def _has_unbalanceable_metric(deployment: object) -> bool:
+    stored: Final = as_str_mapping(deployment) or {}
+    litellm_params: Final = as_str_mapping(stored.get("litellm_params")) or {}
+    return bool(_unbalanceable_metrics(stored) or _unbalanceable_metrics(litellm_params))
+
+
+def _loads_in_this_environment(deployment: object) -> bool:
+    """Whether the router loads ``deployment`` here. One whose ``supported_environments`` the router
+    refuses counts as loading, since the router build then fails on it either way."""
+    model_info: Final = as_str_mapping((as_str_mapping(deployment) or {}).get("model_info"))
+    try:
+        return model_info_is_active_for_environment(model_info=model_info)
+    except ValueError:
+        return True
+
+
+def _model_group(deployment: object) -> object:
+    return (as_str_mapping(deployment) or {}).get("model_name")
+
+
+def _without_unbalanceable_metrics(deployment: object) -> object:
+    stored: Final = as_str_mapping(deployment)
+    if stored is None or not _has_unbalanceable_metric(stored):
+        return deployment
+    litellm_params: Final = as_str_mapping(stored.get("litellm_params")) or {}
+    return {
+        **_without_keys(stored, _unbalanceable_metrics(stored)),
+        "litellm_params": _without_keys(litellm_params, _unbalanceable_metrics(litellm_params)),
+    }
+
+
+def _without_keys(params: Mapping[str, object], keys: tuple[str, ...]) -> Mapping[str, object]:
+    return {key: value for key, value in params.items() if key not in keys}
+
+
+def _router_init_config(router_config: Mapping[str, object]) -> Mapping[str, object]:
+    # Filter router_config to only include valid Router.__init__ arguments
+    # This prevents TypeError when invalid parameters are stored in the database
+    valid_args: Final = router_init_args()
+    return {k: v for k, v in router_config.items() if k in valid_args}
 
 
 def _request_logging_obj(data: Mapping[str, object], route_type: str) -> LiteLLMLoggingObj:
@@ -1116,6 +1195,11 @@ async def _route_request_single_attempt(
         )
 
     def direct_litellm_endpoint() -> Callable[..., Awaitable[object]]:
+        if route_type in ("adecisions", "asystemone"):
+            from litellm.decisions.call import validate_router_connection
+
+            request: Final = direct_litellm_kwargs()
+            validate_router_connection(str(request.get("model")), provider_for_generic_call(request), request)
         return without_global_fallbacks_around(_named_endpoint(litellm, route_type))
 
     team_id: Final = get_team_id_from_data(data)
@@ -1154,6 +1238,13 @@ async def _route_request_single_attempt(
         return batch_router.abatch_completion(models=models, **data)
 
     elif "user_config" in data:
+        if route_type in ("adecisions", "asystemone"):
+            from litellm.decisions.call import user_config_for_decisions
+
+            request: Final = direct_litellm_kwargs()
+            return _route_user_config_request(
+                data, route_type, user_config_for_decisions(request.get("user_config"), request.get("model"))
+            )
         return _route_user_config_request(data, route_type)
 
     elif llm_router is not None:

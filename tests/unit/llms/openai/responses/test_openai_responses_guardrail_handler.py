@@ -562,7 +562,13 @@ class TestOpenAIResponsesHandlerInputProcessing:
             ({"role": "developer", "content": "persimmon orchard"}, True),
             ({"content": "persimmon orchard"}, True),
         ],
-        ids=["gemini_search", "with_cache_control", "with_provider_specific_fields", "with_role_and_content", "with_content"],
+        ids=[
+            "gemini_search",
+            "with_cache_control",
+            "with_provider_specific_fields",
+            "with_role_and_content",
+            "with_content",
+        ],
     )
     @pytest.mark.parametrize(
         ("config", "model"),
@@ -4975,7 +4981,11 @@ class TestOpenAIResponsesHandlerNamespaceTools:
     @pytest.mark.parametrize("top_level", [False, True], ids=["sibling_member", "top_level_function"])
     async def test_scanning_tools_whose_chat_names_collide_leaves_them_for_the_route_to_judge(self, top_level: bool):
         namespace: Final = "mcp__codex_apps__codex_document_control"
-        long_member: Final = {"type": "function", "name": "_get_document_tool_schemas", "parameters": {"type": "object"}}
+        long_member: Final = {
+            "type": "function",
+            "name": "_get_document_tool_schemas",
+            "parameters": {"type": "object"},
+        }
         shortened: Final = chat_member_name(namespace, long_member["name"])
         colliding: Final = {
             "type": "function",
@@ -6690,7 +6700,7 @@ class TestReasoningOutputReachesOutputGuardrails:
         done: Final = GenericEvent(type="response.reasoning_text.done", text="a persimmon", **position)
         part_done: Final = ContentPartDoneEvent(
             type=ResponsesAPIStreamEvents.CONTENT_PART_DONE,
-            part=ContentPartDonePartReasoningText(type="reasoning_text", reasoning="a persimmon"),
+            part=ContentPartDonePartReasoningText(type="reasoning_text", text="a persimmon"),
             **position,
         )
         sdk_part_done: Final = GenericEvent(
@@ -6710,9 +6720,33 @@ class TestReasoningOutputReachesOutputGuardrails:
 
         assert [event.delta for event in deltas] == ["a [MASKED]", ""]
         assert done.text == "a [MASKED]"
-        assert part_done.part.reasoning == "a [MASKED]"
+        assert part_done.part.text == "a [MASKED]"
         assert sdk_part_done.part["text"] == "a [MASKED]"
         assert item_done["item"]["content"][0]["text"] == "a [MASKED]"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("event_type", ["response.content_part.added", "response.content_part.done"])
+    @pytest.mark.parametrize(
+        "part",
+        [
+            {"type": "reasoning_text", "reasoning": "a persimmon"},
+            {"type": "reasoning_text", "reasoning": "a persimmon", "text": "a persimmon"},
+        ],
+    )
+    async def test_a_reasoning_part_that_carries_its_text_under_reasoning_is_masked(
+        self, event_type: str, part: dict[str, str]
+    ) -> None:
+        event: Final = {"type": event_type, "output_index": 0, "content_index": 0, "part": dict(part)}
+        item: Final = {
+            "id": "rs_1",
+            "type": "reasoning",
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": "a persimmon"}],
+        }
+
+        await _deliver([event, _completed_event(item)])
+
+        assert event["part"] == {key: ("a [MASKED]" if key != "type" else value) for key, value in part.items()}
 
     @pytest.mark.asyncio
     async def test_a_reasoning_part_done_event_with_no_part_does_not_stop_the_mask(self) -> None:
@@ -6737,7 +6771,7 @@ class TestReasoningOutputReachesOutputGuardrails:
             item_id="rs_1",
             output_index=0,
             content_index=0,
-            part=ContentPartDonePartReasoningText(type="reasoning_text", reasoning="a persimmon"),
+            part=ContentPartDonePartReasoningText(type="reasoning_text", text="a persimmon"),
         )
         announced_empty: Final = {
             "type": "response.content_part.added",
@@ -6758,7 +6792,7 @@ class TestReasoningOutputReachesOutputGuardrails:
 
         await _deliver([announced, announced_empty, _completed_event(item)])
 
-        assert announced.part.reasoning == "a [MASKED]"
+        assert announced.part.text == "a [MASKED]"
         assert announced_empty["part"]["text"] == ""
 
     @pytest.mark.asyncio
@@ -8022,7 +8056,6 @@ class TestRefusalPartsReachTextGuardrails:
         )
 
         assert (events[0].delta, events[1].refusal) == (_MASKED_REFUSAL, _MASKED_REFUSAL)
-
 
 
 def test_a_refusal_done_event_alone_supplies_the_text_to_scan() -> None:

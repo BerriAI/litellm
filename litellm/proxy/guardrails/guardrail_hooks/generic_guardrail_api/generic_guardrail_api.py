@@ -526,6 +526,10 @@ class GenericGuardrailAPI(CustomGuardrail):
         client: Final = handler.client
         extensions, sni_rewritten = sni_hop_options(client, self.api_base, url, None)
         pinned_headers: Final = hop_headers_for_request(headers, host_header, close_connection=sni_rewritten)
+        if extensions is None:
+            return await self.async_handler.post(
+                url=url, json=body, headers=pinned_headers, timeout=self.timeout, follow_redirects=False
+            )
         return await client.post(
             url,
             json=body,

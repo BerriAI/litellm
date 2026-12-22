@@ -921,11 +921,9 @@ async def test_concurrent_regenerates_with_grace_period_keep_the_old_key_usable(
     assert outcomes == [([200, 404], True, True, 1, 200)] * 5
 
 
-async def test_regenerate_with_invalid_grace_period_format(
+async def test_regenerate_with_invalid_grace_period_is_rejected_and_keeps_the_old_key(
     gateway_client, db, resources, actors
 ):
-    """Invalid grace_period format falls through silently (line 4170–4175);
-    regenerate still succeeds but no deprecated row is inserted."""
     cleartext = await _seed_token(
         db,
         resources.prefix,
@@ -939,11 +937,12 @@ async def test_regenerate_with_invalid_grace_period_format(
         headers={"Authorization": f"Bearer {seeder}"},
         json={"grace_period": "totally-not-a-duration"},
     )
-    assert resp.status_code == 200, resp.text
-    deprecated_row = await db.db.litellm_deprecatedverificationtoken.find_unique(
-        where={"token": old_hash}
-    )
-    assert deprecated_row is None, "deprecated row created despite invalid grace_period"
+    assert resp.status_code == 400, resp.text
+    assert "Invalid grace_period" in resp.text
+    old_key_row: Final = await db.db.litellm_verificationtoken.find_unique(where={"token": old_hash})
+    assert old_key_row is not None, "the old key was rotated away despite the rejected grace_period"
+    old_key_call: Final = await gateway_client.get("/key/info", headers={"Authorization": f"Bearer {cleartext}"})
+    assert old_key_call.status_code == 200, old_key_call.text
 
 
 async def test_key_list_key_hash_filter_unauthorized(

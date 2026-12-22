@@ -963,6 +963,8 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         extra_kwargs = extra_kwargs if extra_kwargs is not None else {}
         if "output_config" in extra_kwargs:
             request_data["output_config"] = extra_kwargs["output_config"]
+        if extra_kwargs.get("service_tier") is not None:
+            request_data["service_tier"] = extra_kwargs["service_tier"]
 
         deployment_model_info: Final = model_info_with_request_base_model(provider_kwargs)
         deployment_effort: Final = reasoning_effort_level(extra_kwargs.get("reasoning_effort"))
