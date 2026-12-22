@@ -6568,6 +6568,12 @@ def _warns_on_dropped_reasoning(value: object, model: str, custom_llm_provider: 
     return not (_turns_reasoning_off(value) and is_known_non_reasoning_model(model, custom_llm_provider))
 
 
+def _params_supported_at_api_base(
+    supported_params: Iterable[str], unsupported_at_api_base: Collection[str], allowed_openai_params: Iterable[str]
+) -> list[str]:  # mutable-ok: _check_valid_arg takes a list
+    return [param for param in supported_params if param not in unsupported_at_api_base] + list(allowed_openai_params)
+
+
 def get_optional_params(
     # use the openai defaults
     # https://platform.openai.com/docs/api-reference/chat/create
@@ -6616,11 +6622,13 @@ def get_optional_params(
     _litellm_reasoning_drop_logger: WarningLogger = verbose_logger,
     *,
     best_effort: object = None,
+    api_base: str | None = None,
     **kwargs: object,
 ):
     drop_params = normalize_drop_params(drop_params, best_effort=best_effort)  # rebind-ok: normalize before locals()
     passed_params: Final = locals().copy()
     passed_params.pop("best_effort")
+    passed_params.pop("api_base")
     passed_params.pop("kwargs")
     special_params: Final = kwargs
     # Remove base_model from passed_params so it doesn't interfere with
@@ -6713,12 +6721,12 @@ def get_optional_params(
         fallback_config: Final = litellm.OpenAIConfig().config_for_openai_compatible_provider(model=model)
         supported_params = fallback_config.get_supported_openai_params(model=model)
 
-    supported_params = supported_params or []
-    supported_params.extend(allowed_openai_param_names(allowed_openai_params))
-
-    _check_valid_arg(
-        supported_params=supported_params or [],
+    supported_params = _params_supported_at_api_base(
+        supported_params or [],
+        provider_config.openai_params_unsupported_at_api_base(api_base) if provider_config is not None else (),
+        allowed_openai_param_names(allowed_openai_params),
     )
+    _check_valid_arg(supported_params=supported_params)
     ## raise exception if provider doesn't support passed in param
     if custom_llm_provider == "anthropic":
         ## check if unsupported param passed in

@@ -1,11 +1,9 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
 from typing import Final, Literal
 
 import litellm
-from litellm.exceptions import UnsupportedParamsError
-from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, drops_unsupported_params
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import ChatCallTarget
 from litellm.secret_managers.main import get_secret_str
@@ -26,27 +24,6 @@ def _agent_endpoint(api_base: object) -> str | None:
         if endpoint and endpoint != GRADIENT_AI_SERVERLESS_ENDPOINT:
             return endpoint
     return None
-
-
-def _params_for_endpoint(
-    model: str, api_base: str | None, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
-) -> Mapping[str, object]:
-    allowed: Final = allowed_openai_param_names(litellm_params.get("allowed_openai_params"))
-    unsupported: Final = [
-        param for param in SERVERLESS_ONLY_PARAMS if param in optional_params and param not in allowed
-    ]
-    if not unsupported or _agent_endpoint(api_base) is None:
-        return optional_params
-    if not drops_unsupported_params(litellm_params.get("drop_params")):
-        raise UnsupportedParamsError(
-            status_code=500,
-            message=(
-                f"gradient_ai agent endpoints do not support parameters: {unsupported}, for model={model}. "
-                "To drop these, set `litellm.drop_params=True` or for proxy:\n\n"
-                "`litellm_settings:\n drop_params: true`\n"
-            ),
-        )
-    return {param: value for param, value in optional_params.items() if param not in unsupported}
 
 
 class GradientAIConfig(OpenAILikeChatConfig):
@@ -185,11 +162,7 @@ class GradientAIConfig(OpenAILikeChatConfig):
         return optional_params
 
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
-        api_base: Final = litellm.api_base or target.api_base
-        return replace(
-            target,
-            api_base=api_base,
-            optional_params=dict(
-                _params_for_endpoint(target.model, api_base, target.optional_params, target.litellm_params)
-            ),
-        )
+        return replace(target, api_base=litellm.api_base or target.api_base)
+
+    def openai_params_unsupported_at_api_base(self, api_base: str | None) -> Collection[str]:
+        return SERVERLESS_ONLY_PARAMS if _agent_endpoint(litellm.api_base or api_base) is not None else ()

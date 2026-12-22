@@ -1,4 +1,5 @@
 import json
+import logging
 from collections.abc import Sequence
 from typing import Final
 
@@ -7,6 +8,7 @@ import pytest
 import respx
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.llms.gradient_ai.chat.transformation import (
     GradientAIConfig,
     GRADIENT_AI_SERVERLESS_ENDPOINT,
@@ -275,9 +277,10 @@ def test_completion_to_an_agent_endpoint_drops_tools_and_seed_when_drop_params_i
 
 
 @pytest.mark.parametrize("endpoint_source", ["api_base", "global"])
+@pytest.mark.parametrize("mock_response", [None, "Sunny"])
 @respx.mock
 def test_completion_to_an_agent_endpoint_rejects_tools_and_seed_without_drop_params(
-    monkeypatch: pytest.MonkeyPatch, endpoint_source: str
+    monkeypatch: pytest.MonkeyPatch, endpoint_source: str, mock_response: str | None
 ) -> None:
     monkeypatch.delenv("GRADIENT_AI_AGENT_ENDPOINT", raising=False)
     if endpoint_source == "global":
@@ -290,10 +293,35 @@ def test_completion_to_an_agent_endpoint_rejects_tools_and_seed_without_drop_par
             messages=AGENT_MESSAGES,
             api_key="test-key",
             api_base=AGENT_ENDPOINT if endpoint_source == "api_base" else None,
+            mock_response=mock_response,
             **AGENT_UNSUPPORTED_PARAMS,
         )
 
     assert not route.called
+
+
+def test_completion_to_an_agent_endpoint_logs_the_params_it_drops(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("GRADIENT_AI_AGENT_ENDPOINT", raising=False)
+    monkeypatch.setattr(verbose_logger, "propagate", True)
+
+    with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+        litellm.completion(
+            model="gradient_ai/agent-that-logs-dropped-params",
+            messages=AGENT_MESSAGES,
+            api_key="test-key",
+            api_base=AGENT_ENDPOINT,
+            drop_params=True,
+            mock_response="Sunny",
+            **AGENT_UNSUPPORTED_PARAMS,
+        )
+
+    dropped_params_warnings: Final = [
+        record.getMessage() for record in caplog.records if "Dropping unsupported params" in record.getMessage()
+    ]
+    assert len(dropped_params_warnings) == 1
+    assert all(param in dropped_params_warnings[0] for param in AGENT_UNSUPPORTED_PARAMS)
 
 
 @pytest.mark.parametrize("allowed_openai_params", [["seed"], ("seed",)])
