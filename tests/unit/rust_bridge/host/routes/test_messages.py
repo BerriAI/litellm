@@ -4492,3 +4492,50 @@ def test_settings_leave_pricing_to_python_for_an_invoked_bedrock_model_id() -> N
     )
 
     assert settings["pricing"] is None
+
+
+@pytest.mark.parametrize("enable_prompt_caching", [False, True])
+@pytest.mark.parametrize(
+    ("advisor_model", "sent_model"),
+    [
+        ("code/claude-opus-4-8", "claude-opus-4-8"),
+        ("opus-alias", "claude-opus-4-8"),
+        ("wild/claude-opus-4-8", "claude-opus-4-8"),
+        ("bedrock-opus", "bedrock-opus"),
+        ("claude-opus-4-8", "claude-opus-4-8"),
+        ("claude-not-in-the-router", "claude-not-in-the-router"),
+    ],
+)
+def test_body_params_send_an_advisor_tool_with_the_model_its_proxy_model_group_serves(
+    monkeypatch: pytest.MonkeyPatch, advisor_model: str, sent_model: str, enable_prompt_caching: bool
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {"model_name": "code/claude-opus-4-8", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+                {"model_name": "wild/*", "litellm_params": {"model": "anthropic/*"}},
+                {"model_name": "bedrock-opus", "litellm_params": {"model": "bedrock/us.anthropic.claude-opus-4-8"}},
+            ],
+            model_group_alias={"opus-alias": "code/claude-opus-4-8"},
+        ),
+    )
+    lookup_tool: Final = {"name": "lookup_record", "input_schema": {"type": "object", "properties": {}}}
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model, "max_uses": 2}
+    request: Final[dict[str, object]] = {
+        "model": "claude-sonnet-5",
+        "custom_llm_provider": "anthropic",
+        "messages": [{"role": "user", "content": "is 91 prime"}],
+        "max_tokens": 8,
+        "tools": [lookup_tool, advisor_tool],
+        "enable_prompt_caching": enable_prompt_caching,
+    }
+
+    body: Final = messages_host.body_params(request, asynchronous=True)
+
+    assert body["tools"] == [lookup_tool, {**advisor_tool, "model": sent_model}]
+    assert advisor_tool["model"] == advisor_model, "the caller's tool must not be rewritten in place"

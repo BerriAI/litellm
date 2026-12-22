@@ -18,7 +18,7 @@ from typing import Final, Literal, Protocol, TypeAlias, get_args, runtime_checka
 import pytest
 
 import litellm
-from litellm.exceptions import MidStreamFallbackError
+from litellm.exceptions import GuardrailRaisedException, MidStreamFallbackError, ModifyResponseException
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.router_core import RouterCore
@@ -607,6 +607,28 @@ async def test_once_the_stream_retries_are_spent_the_fallback_answers(make_core:
     assert called.count("a") == 2
     assert hidden(stream)["model_id"] == "b-stream"
     assert all(event._hidden_params["model_id"] == "b-stream" for event in events)
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        GuardrailRaisedException(guardrail_name="banned-word", message="banned word"),
+        ModifyResponseException(
+            message="blocked by banned-word guardrail", model="a", request_data={}, guardrail_name="banned-word"
+        ),
+    ],
+    ids=["with_a_status", "without_a_status"],
+)
+async def test_a_guardrail_block_on_a_stream_retry_reaches_the_caller_instead_of_a_fallback(
+    make_core: MakeCore, host: ScriptedHost, block: Exception
+) -> None:
+    host.answer("openai/a", responses_stream(Event(CREATED), error=cut()), block)
+    host.answer("openai/b", fallback_ok())
+    core = build(make_core, num_retries=2)
+    stream = await open_stream(core)
+    with pytest.raises(type(block), match="banned"):
+        await drain_into(stream, [])
+    assert host.deployments_called() == ["a", "a"]
 
 
 async def test_after_text_the_stream_is_not_retried_in_the_group(make_core: MakeCore, host: ScriptedHost) -> None:

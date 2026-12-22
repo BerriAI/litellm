@@ -2568,7 +2568,7 @@ async def test_mcp_server_manager_with_access_groups_integration(config_only_mcp
         allowed_servers = await test_manager.get_allowed_mcp_servers(user_auth)
 
         # Should only get servers user has access to
-        assert len(allowed_servers) >= 0  # At least verify no errors
+        assert set(allowed_servers) == {"staff-server-id", "ops-server-id"}
         mock_get_allowed.assert_called_once_with(user_auth)
 
 

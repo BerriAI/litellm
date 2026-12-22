@@ -1134,6 +1134,8 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "regional_processing_uplift_multiplier_eu": {"type": "number"},
             "regional_processing_uplift_multiplier_us": {"type": "number"},
             "fedramp_uplift_multiplier": {"type": "number"},
+            "background_completion_window_discount_multiplier_2h": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+            "background_completion_window_discount_multiplier_8h": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
             "input_cost_per_pixel": {"type": "number"},
             "input_cost_per_query": {"type": "number"},
             "input_cost_per_request": {"type": "number"},
@@ -1331,6 +1333,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_none_reasoning_effort": {"type": "boolean"},
             "supports_xhigh_reasoning_effort": {"type": "boolean"},
             "supports_max_reasoning_effort": {"type": "boolean"},
+            "supports_persistent_reasoning": {"type": "boolean"},
             "reasoning_effort_levels": {
                 "type": "array",
                 "items": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
@@ -1374,6 +1377,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             },
             "bedrock_converse_supports_strict_tools": {"type": "boolean"},
             "bedrock_invoke_takes_openai_chat_body": {"type": "boolean"},
+            "bedrock_supports_tool_call_streaming": {"type": "boolean"},
             "supports_regex_lookaround": {"type": "boolean"},
             "supports_all_json_schema_keywords": {"type": "boolean"},
             "tpm": {"type": "number"},
@@ -2231,26 +2235,12 @@ class TestProxyFunctionCalling:
         except Exception as e:
             pytest.fail(f"Failed to access litellm.supports_function_calling: {e}")
 
-    def test_edge_cases_and_malformed_proxy_models(self):
-        """Test edge cases and malformed proxy model names."""
-        test_cases = [
-            ("litellm_proxy/", False),  # Empty model name after proxy prefix
-            ("litellm_proxy", False),  # Just the proxy prefix without slash
-            ("litellm_proxy//gpt-3.5-turbo", False),  # Double slash
-            ("litellm_proxy/nonexistent-model", False),  # Non-existent model
-        ]
-
-        for model_name, expected_result in test_cases:
-            try:
-                result = supports_function_calling(model=model_name)
-                # For malformed models, we expect False or the function to handle gracefully
-                assert result == expected_result, (
-                    f"Edge case {model_name} returned {result}, expected {expected_result}"
-                )
-            except Exception:
-                # It's acceptable for malformed model names to raise exceptions
-                # rather than returning False, as long as they're handled gracefully
-                pass
+    @pytest.mark.parametrize(
+        "model_name",
+        ["litellm_proxy/", "litellm_proxy", "litellm_proxy//gpt-3.5-turbo", "litellm_proxy/nonexistent-model"],
+    )
+    def test_edge_cases_and_malformed_proxy_models(self, model_name: str) -> None:
+        assert supports_function_calling(model=model_name) is False
 
     def test_proxy_model_resolution_demonstration(self):
         """
@@ -2873,46 +2863,6 @@ def test_is_valid_api_key():
     # Invalid: wrong length for hash
     assert not is_valid_api_key("a" * 63)
     assert not is_valid_api_key("a" * 65)
-
-
-def test_block_key_hashing_logic():
-    """
-    Test that block_key() function only hashes keys that start with "sk-"
-    """
-
-    from litellm.proxy.utils import hash_token
-
-    # Test cases: (input_key, should_be_hashed, expected_output)
-    test_cases = [
-        ("sk-9876567890abcdef", True, hash_token("sk-9876567890abcdef")),
-        ("sk-test-key", True, hash_token("sk-test-key")),
-        ("abc123", False, "abc123"),  # Should not be hashed
-        ("hashed_key_123", False, "hashed_key_123"),  # Should not be hashed
-        ("", False, ""),  # Empty string should not be hashed
-        ("sk-", True, hash_token("sk-")),  # Edge case: just "sk-"
-    ]
-
-    for input_key, should_be_hashed, expected_output in test_cases:
-        # Simulate the logic from block_key() function
-        if input_key.startswith("sk-"):
-            hashed_token = hash_token(token=input_key)
-        else:
-            hashed_token = input_key
-
-        assert hashed_token == expected_output, f"Failed for input: {input_key}"
-
-        # Additional verification: if it should be hashed, verify it's actually a hash
-        if should_be_hashed:
-            # SHA-256 hashes are 64 characters long and contain only hex digits
-            assert len(hashed_token) == 64, f"Hash length should be 64, got {len(hashed_token)} for {input_key}"
-            assert all(c in "0123456789abcdef" for c in hashed_token), (
-                f"Hash should contain only hex digits for {input_key}"
-            )
-        else:
-            # If not hashed, it should be the original string
-            assert hashed_token == input_key, f"Non-hashed key should remain unchanged: {input_key}"
-
-    print("✅ All block_key hashing logic tests passed!")
 
 
 def test_generate_gcp_iam_access_token():
@@ -4899,66 +4849,6 @@ def test_function_setup_does_not_re_add_a_callback_another_thread_drops_while_it
     dynamic_callbacks.drop_thread.join()
 
     assert not any(dropped in getattr(litellm, list_name) for list_name in ("callbacks", *callback_list_names))
-
-
-class TestMetadataNoneHandling:
-    """
-    Test that metadata=None in kwargs doesn't cause TypeError.
-
-    When metadata key exists with value None (e.g., from Azure OpenAI streaming),
-    dict.get("metadata", {}) returns None (key exists, so default is ignored).
-    The fix uses (kwargs.get("metadata") or {}) which handles both missing key
-    and explicit None value.
-
-    Related: #20871
-    """
-
-    def test_metadata_none_get_previous_models(self):
-        """kwargs.get("metadata") or {} should return {} when metadata is None."""
-        kwargs = {"metadata": None}
-        previous_models = (kwargs.get("metadata") or {}).get("previous_models", None)
-        assert previous_models is None
-
-    def test_metadata_none_model_group_check(self):
-        """'model_group' in (kwargs.get("metadata") or {}) should not raise TypeError."""
-        kwargs = {"metadata": None}
-        _is_litellm_router_call = "model_group" in (kwargs.get("metadata") or {})
-        assert _is_litellm_router_call is False
-
-    def test_metadata_missing_key(self):
-        """Should work when metadata key is completely absent."""
-        kwargs = {}
-        previous_models = (kwargs.get("metadata") or {}).get("previous_models", None)
-        assert previous_models is None
-
-    def test_metadata_present_with_values(self):
-        """Should work when metadata has actual values."""
-        kwargs = {"metadata": {"previous_models": ["model1"], "model_group": "test"}}
-        previous_models = (kwargs.get("metadata") or {}).get("previous_models", None)
-        assert previous_models == ["model1"]
-        _is_litellm_router_call = "model_group" in (kwargs.get("metadata") or {})
-        assert _is_litellm_router_call is True
-
-    def test_metadata_none_causes_error_with_old_pattern(self):
-        """Demonstrate the bug: dict.get('metadata', {}) returns None when key exists with None value."""
-        kwargs = {"metadata": None}
-        # Old pattern: kwargs.get("metadata", {}) returns None because key exists
-        result = kwargs.get("metadata", {})
-        assert result is None  # This is the root cause of the bug
-
-        # Attempting to use .get() on None raises AttributeError or TypeError
-        with pytest.raises((TypeError, AttributeError)):
-            kwargs.get("metadata", {}).get("previous_models", None)
-
-        # Attempting 'in' on None raises TypeError
-        with pytest.raises(TypeError):
-            _ = "model_group" in kwargs.get("metadata", {})
-
-    def test_litellm_params_metadata_none(self):
-        """litellm_params.get("metadata") or {} should handle None value."""
-        litellm_params = {"metadata": None}
-        metadata = litellm_params.get("metadata") or {}
-        assert metadata == {}
 
 
 _RETRY_CAP_CASES: Final = (

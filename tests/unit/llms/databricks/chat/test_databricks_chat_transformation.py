@@ -737,6 +737,37 @@ def test_transform_request_accepts_an_openai_message_object_in_history() -> None
     assert [message.get("content") for message in outgoing] == ["Earlier question", "Earlier answer", "Next question"]
 
 
+@pytest.mark.parametrize(
+    "trailing_turns",
+    [
+        pytest.param([], id="message-object-is-the-last-message"),
+        pytest.param(
+            [{"role": "assistant", "content": "", "reasoning_content": "Plan."}],
+            id="message-object-is-exposed-by-a-dropped-reasoning-turn",
+        ),
+    ],
+)
+def test_transform_request_json_object_accepts_an_openai_message_object_in_history(
+    trailing_turns: list[AllMessageValues],
+) -> None:
+    earlier_answer: Final = ChatCompletionMessage(role="assistant", content="Earlier answer in JSON")
+
+    outgoing: Final = _outgoing_messages(
+        "databricks-gpt-oss-120b",
+        [
+            {"role": "user", "content": "Earlier question"},
+            cast(AllMessageValues, earlier_answer),  # cast-ok: SDK callers pass response messages back as history
+            *trailing_turns,
+        ],
+        _JSON_OBJECT,
+    )
+
+    assert outgoing == [
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": "Earlier answer in JSON"},
+    ]
+
+
 def test_transform_request_json_object_keeps_earlier_turns_as_sent() -> None:
     earlier_turn: Final[AllMessageValues] = {
         "role": "user",
@@ -826,20 +857,14 @@ def _reasoning_summary_block(text: str) -> dict[str, object]:
         pytest.param(
             "databricks-gpt-oss-120b",
             {"role": "assistant", "content": "", "thinking_blocks": [_THINKING_BLOCK]},
-            [
-                {"role": "user", "content": _TWO_TEXT_BLOCKS},
-                {"role": "assistant", "content": [_reasoning_summary_block("Plan the reply.")]},
-            ],
-            id="hosted-thinking-only-turn-is-replayed-not-dropped",
+            [{"role": "user", "content": "Reply in JSON"}],
+            id="hosted-trailing-thinking-only-turn-is-dropped-not-replayed",
         ),
         pytest.param(
             "databricks-gpt-oss-120b",
             {"role": "assistant", "content": None, "reasoning_content": "Plan."},
-            [
-                {"role": "user", "content": _TWO_TEXT_BLOCKS},
-                {"role": "assistant", "content": [_reasoning_summary_block("Plan.")]},
-            ],
-            id="hosted-reasoning-only-turn-is-replayed-not-dropped",
+            [{"role": "user", "content": "Reply in JSON"}],
+            id="hosted-trailing-reasoning-only-turn-is-dropped-not-replayed",
         ),
     ],
 )
@@ -848,8 +873,8 @@ def test_transform_request_json_object_joins_the_message_before_a_dropped_assist
     dropped_turn: AllMessageValues,
     expected: list[dict[str, object]],
 ) -> None:
-    """json_object mode may only rewrite messages up to the last one that will actually be sent, so its
-    drop prediction must match `_transform_messages`: hosted models replay reasoning instead of dropping."""
+    """Databricks reads the json_object "json" check off the last message sent, so a trailing assistant turn
+    with nothing but reasoning is dropped for every model and the turn before it carries the instruction."""
     assert (
         _outgoing_messages(
             model,

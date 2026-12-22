@@ -5864,6 +5864,28 @@ def test_advisor_tool_map_tool_helper():
     assert mcp_server is None
 
 
+def test_advisor_tool_on_chat_completions_reaches_anthropic_with_the_model_its_proxy_model_group_serves(monkeypatch):
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {"model_name": "code/claude-opus-4-8", "litellm_params": {"model": "anthropic/claude-opus-4-8"}}
+            ]
+        ),
+    )
+
+    returned_tool, mcp_server = AnthropicConfig().map_tool_helper(
+        {"type": "advisor_20260301", "name": "advisor", "model": "code/claude-opus-4-8", "max_uses": 2}
+    )
+
+    assert returned_tool == {"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-4-8", "max_uses": 2}
+    assert mcp_server is None
+
+
 def test_advisor_tool_map_tool_helper_with_optional_fields():
     """advisor_20260301 tool with max_uses and caching should be mapped correctly."""
     config = AnthropicConfig()
@@ -12364,6 +12386,212 @@ def test_routes_with_the_mcp_connector_send_a_hosted_mcp_tool_as_an_mcp_server(m
     assert [tool["name"] for tool in mapped["tools"]] == ["get_weather"]
 
 
+_MCP_CONNECTOR_CHAT_ROUTES: Final = (
+    pytest.param(
+        "anthropic/claude-haiku-4-5",
+        "https://api.anthropic.com",
+        "https://api.anthropic.com/v1/messages",
+        id="anthropic",
+    ),
+    pytest.param(
+        "azure_ai/claude-haiku-4-5",
+        "https://example.services.ai.azure.com/anthropic",
+        "https://example.services.ai.azure.com/anthropic/v1/messages",
+        id="azure_ai",
+    ),
+)
+
+
+def _sent_mcp_request(
+    respx_mock: respx.MockRouter,
+    model: str,
+    api_base: str,
+    url: str,
+    headers: dict[str, str],
+    allowed_tools: object = ("read_wiki_structure",),
+    **params: object,
+) -> tuple[list[str], dict[str, object]]:
+    route: Final = respx_mock.post(url).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_mcp",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Overview"}],
+                "model": "claude-haiku-4-5",
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 12, "output_tokens": 2},
+            },
+        )
+    )
+    litellm.completion(
+        model=model,
+        api_base=api_base,
+        api_key="mock_api_key",
+        headers=headers,
+        messages=[{"role": "user", "content": "List the wiki topics"}],
+        tools=[
+            _WEATHER_FUNCTION_TOOL,
+            {
+                **_HOSTED_MCP_TOOL,
+                "allowed_tools": list(allowed_tools) if isinstance(allowed_tools, tuple) else allowed_tools,
+            },
+        ],
+        **params,
+    )
+    request: Final = route.calls.last.request
+    return request.headers["anthropic-beta"].split(","), json.loads(request.content)
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize("mcp_beta", ["mcp-client-2026-11-21", "mcp-client-2026-09-15"])
+@pytest.mark.parametrize(("model", "api_base", "url"), _MCP_CONNECTOR_CHAT_ROUTES)
+def test_completion_sends_the_caller_mcp_client_beta_alone_with_a_toolset_per_server(
+    respx_mock: respx.MockRouter, model: str, api_base: str, url: str, mcp_beta: str
+):
+    betas, body = _sent_mcp_request(respx_mock, model, api_base, url, {"anthropic-beta": mcp_beta})
+
+    assert betas == [mcp_beta]
+    assert body["mcp_servers"] == [{"type": "url", "url": _HOSTED_MCP_TOOL["server_url"], "name": "deepwiki"}]
+    assert body["tools"][1:] == [
+        {
+            "type": "mcp_toolset",
+            "mcp_server_name": "deepwiki",
+            "default_config": {"enabled": False},
+            "configs": {"read_wiki_structure": {"enabled": True}},
+        }
+    ]
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+def test_completion_keeps_the_legacy_mcp_beta_and_shape_when_the_caller_mcp_client_beta_is_not_forwarded(
+    respx_mock: respx.MockRouter,
+):
+    betas, body = _sent_mcp_request(
+        respx_mock,
+        "anthropic/claude-haiku-4-5",
+        "https://api.anthropic.com",
+        "https://api.anthropic.com/v1/messages",
+        {"anthropic-beta": "mcp-client-not-in-the-allowlist"},
+    )
+
+    assert betas == ["mcp-client-2025-04-04"]
+    assert body["mcp_servers"] == [
+        {
+            "type": "url",
+            "url": _HOSTED_MCP_TOOL["server_url"],
+            "name": "deepwiki",
+            "tool_configuration": {"allowed_tools": ["read_wiki_structure"]},
+        }
+    ]
+    assert [tool["name"] for tool in body["tools"]] == ["get_weather"]
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize(("model", "api_base", "url"), _MCP_CONNECTOR_CHAT_ROUTES)
+def test_completion_without_a_caller_mcp_client_beta_keeps_the_tool_configuration_shape(
+    respx_mock: respx.MockRouter, model: str, api_base: str, url: str
+):
+    betas, body = _sent_mcp_request(respx_mock, model, api_base, url, {})
+
+    assert betas == ["mcp-client-2025-04-04"]
+    assert body["mcp_servers"] == [
+        {
+            "type": "url",
+            "url": _HOSTED_MCP_TOOL["server_url"],
+            "name": "deepwiki",
+            "tool_configuration": {"allowed_tools": ["read_wiki_structure"]},
+        }
+    ]
+    assert [tool["name"] for tool in body["tools"]] == ["get_weather"]
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize(
+    "allowed_tools",
+    [{"tool_names": ["read_wiki_structure"], "read_only": True}, "read_wiki_structure", [1]],
+)
+def test_completion_never_widens_an_mcp_allowlist_it_cannot_translate_into_a_toolset(
+    respx_mock: respx.MockRouter, allowed_tools: object
+):
+    _, body = _sent_mcp_request(
+        respx_mock,
+        "anthropic/claude-haiku-4-5",
+        "https://api.anthropic.com",
+        "https://api.anthropic.com/v1/messages",
+        {"anthropic-beta": "mcp-client-2026-11-21"},
+        allowed_tools,
+    )
+
+    assert body["mcp_servers"][0]["tool_configuration"] == {"allowed_tools": allowed_tools}
+    assert [tool.get("type") for tool in body["tools"]].count("mcp_toolset") == 0
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize("enabled", ["no", 0])
+def test_completion_never_enables_an_mcp_server_whose_enabled_flag_it_cannot_translate_into_a_toolset(
+    respx_mock: respx.MockRouter, enabled: object
+):
+    server: Final = {
+        "type": "url",
+        "url": "https://mcp.example.com/mcp",
+        "name": "switched_off",
+        "tool_configuration": {"enabled": enabled},
+    }
+    _, body = _sent_mcp_request(
+        respx_mock,
+        "anthropic/claude-haiku-4-5",
+        "https://api.anthropic.com",
+        "https://api.anthropic.com/v1/messages",
+        {"anthropic-beta": "mcp-client-2026-11-21"},
+        mcp_servers=[server],
+    )
+
+    assert server in body["mcp_servers"]
+    assert [tool.get("type") for tool in body["tools"]].count("mcp_toolset") == 0
+
+
+@pytest.mark.usefixtures("local_beta_headers_config")
+@pytest.mark.parametrize("headers", [{}, {"anthropic-beta": "mcp-client-2026-11-21"}])
+def test_completion_forwards_mcp_servers_it_cannot_read_for_the_provider_to_reject(
+    respx_mock: respx.MockRouter, headers: dict[str, str]
+):
+    _, body = _sent_mcp_request(
+        respx_mock,
+        "anthropic/claude-haiku-4-5",
+        "https://api.anthropic.com",
+        "https://api.anthropic.com/v1/messages",
+        headers,
+        mcp_servers=["oops"],
+    )
+
+    assert "oops" in body["mcp_servers"]
+
+
+@pytest.mark.parametrize(("config_class", "route"), _ROUTES_WITHOUT_THE_MCP_CONNECTOR)
+def test_claude_routes_without_the_mcp_connector_send_mcp_servers_as_given_under_a_newer_mcp_client_beta(
+    config_class, route
+):
+    server: Final = {
+        "type": "url",
+        "url": "https://mcp.example.com/mcp",
+        "name": "wiki",
+        "tool_configuration": {"allowed_tools": ["read_wiki_structure"]},
+    }
+    body: Final = config_class().transform_request(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "List the wiki topics"}],
+        optional_params={"mcp_servers": [dict(server)], "max_tokens": 10},
+        litellm_params={},
+        headers={"anthropic-beta": "mcp-client-2026-11-21"},
+    )
+
+    assert body["mcp_servers"] == [server], route
+    assert body.get("tools") is None, route
+
+
 @pytest.mark.parametrize(("config_class", "route"), _ROUTES_WITHOUT_THE_MCP_CONNECTOR)
 def test_a_hosted_mcp_tool_answers_400_on_claude_routes_without_the_mcp_connector(monkeypatch, config_class, route):
     monkeypatch.setattr(litellm, "drop_params", False)
@@ -13773,3 +14001,284 @@ def test_advisor_iteration_is_billed_for_its_own_counts_whatever_else_the_entry_
         )
 
     assert cost({**advisor, "iterations": [nested]}) == cost(advisor) > 0
+
+
+_STRICT_TOOL_PARAMETERS: Final = {
+    "type": "object",
+    "properties": {"risk_level": {"type": "string", "enum": ["low", "medium", "high"]}, "score": {"type": "integer"}},
+    "required": ["risk_level", "score"],
+    "additionalProperties": False,
+}
+
+
+def _strict_openai_tool(name: str = "RiskAssessment", parameters: Mapping[str, object] | None = None) -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "strict": True,
+            "parameters": copy.deepcopy(dict(_STRICT_TOOL_PARAMETERS if parameters is None else parameters)),
+        },
+    }
+
+
+def _object_with_optional_properties(count: int) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {f"field_{index}": {"type": "string"} for index in range(count)},
+        "required": [],
+        "additionalProperties": False,
+    }
+
+
+def _mapped_tools(config: AnthropicConfig, model: str, request: Mapping[str, object]) -> list[dict]:
+    return config.map_openai_params(
+        non_default_params=dict(request), optional_params={}, model=model, drop_params=False
+    )["tools"]
+
+
+def _strict_drop_warnings(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
+    return tuple(record.getMessage() for record in caplog.records if "without `strict`" in record.getMessage())
+
+
+def test_strict_on_an_openai_function_tool_reaches_anthropic_as_tool_level_strict(caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        tools: Final = _mapped_tools(AnthropicConfig(), "claude-opus-5", {"tools": [_strict_openai_tool()]})
+
+    assert tools == [
+        {"name": "RiskAssessment", "type": "custom", "strict": True, "input_schema": _STRICT_TOOL_PARAMETERS}
+    ]
+    assert _strict_drop_warnings(caplog) == ()
+
+
+def test_strict_on_a_tool_inside_a_namespace_reaches_anthropic():
+    namespace: Final = {
+        "type": "namespace",
+        "name": "risk",
+        "tools": [
+            _strict_openai_tool("Wrapped"),
+            {"type": "function", "name": "Flat", "strict": True, "parameters": _STRICT_TOOL_PARAMETERS},
+        ],
+    }
+
+    tools: Final = _mapped_tools(AnthropicConfig(), "claude-opus-5", {"tools": [namespace]})
+
+    assert [(tool["name"], tool.get("strict")) for tool in tools] == [("Wrapped", True), ("Flat", True)]
+
+
+def test_strict_tool_keywords_claude_cannot_compile_move_into_the_description():
+    parameters: Final = copy.deepcopy(
+        {key: value for key, value in _STRICT_TOOL_PARAMETERS.items() if key != "additionalProperties"}
+    )
+    parameters["properties"]["score"] = {"type": "integer", "minimum": 0, "maximum": 10}
+
+    (tool,) = _mapped_tools(AnthropicConfig(), "claude-opus-5", {"tools": [_strict_openai_tool(parameters=parameters)]})
+
+    score: Final = tool["input_schema"]["properties"]["score"]
+    assert tool["strict"] is True
+    assert tool["input_schema"]["additionalProperties"] is False
+    assert score.keys() == {"type", "description"}
+    assert "0" in score["description"] and "10" in score["description"]
+
+
+def test_a_strict_tool_keeps_the_required_fields_written_beside_a_ref():
+    parameters: Final = {
+        "type": "object",
+        "properties": {"address": {"$ref": "#/$defs/Address", "required": ["country"]}},
+        "required": ["address"],
+        "additionalProperties": False,
+        "$defs": {
+            "Address": {
+                "type": "object",
+                "properties": {"country": {"type": "string"}, "zip": {"type": "string"}},
+                "additionalProperties": False,
+            }
+        },
+    }
+
+    (tool,) = _mapped_tools(AnthropicConfig(), "claude-opus-5", {"tools": [_strict_openai_tool(parameters=parameters)]})
+
+    assert tool["strict"] is True
+    assert tool["input_schema"] == {
+        "type": "object",
+        "properties": {
+            "address": {
+                "type": "object",
+                "properties": {"country": {"type": "string"}, "zip": {"type": "string"}},
+                "required": ["country"],
+                "additionalProperties": False,
+            }
+        },
+        "required": ["address"],
+        "additionalProperties": False,
+    }
+
+
+@pytest.mark.parametrize("strict", [False, None])
+def test_a_tool_that_does_not_ask_for_strict_is_sent_without_it(strict: bool | None, caplog: pytest.LogCaptureFixture):
+    tool: Final = _strict_openai_tool()
+    tool["function"]["strict"] = strict
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        tools: Final = _mapped_tools(AnthropicConfig(), "claude-opus-5", {"tools": [tool]})
+
+    assert tools == [{"name": "RiskAssessment", "type": "custom", "input_schema": _STRICT_TOOL_PARAMETERS}]
+    assert _strict_drop_warnings(caplog) == ()
+
+
+@pytest.mark.parametrize(
+    ("config", "model", "parameters"),
+    [
+        pytest.param(
+            AnthropicConfig,
+            "claude-opus-5",
+            {**_STRICT_TOOL_PARAMETERS, "additionalProperties": True},
+            id="open_object_schema",
+        ),
+        pytest.param(VertexAIAnthropicConfig, "claude-opus-5", _STRICT_TOOL_PARAMETERS, id="vertex_ai_not_opted_in"),
+        pytest.param(AzureAnthropicConfig, "claude-opus-5", _STRICT_TOOL_PARAMETERS, id="azure_ai"),
+        pytest.param(
+            AmazonAnthropicClaudeConfig,
+            "anthropic.claude-opus-4-5-20251101-v1:0",
+            _STRICT_TOOL_PARAMETERS,
+            id="bedrock_invoke",
+        ),
+    ],
+)
+def test_strict_that_cannot_be_enforced_is_dropped_with_a_warning_naming_the_tool(
+    config: type[AnthropicConfig],
+    model: str,
+    parameters: Mapping[str, object],
+    caplog: pytest.LogCaptureFixture,
+):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        tools: Final = _mapped_tools(config(), model, {"tools": [_strict_openai_tool(parameters=parameters)]})
+
+    warnings: Final = _strict_drop_warnings(caplog)
+    assert tools == [{"name": "RiskAssessment", "type": "custom", "input_schema": parameters}]
+    assert len(warnings) == 1
+    assert "RiskAssessment" in warnings[0]
+
+
+def test_strict_is_dropped_with_a_warning_for_an_anthropic_model_declared_without_native_structured_output(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "claude-opus-5",
+        {**litellm.model_cost["claude-opus-5"], "supports_native_structured_output": False},
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        tools: Final = _mapped_tools(AnthropicConfig(), "claude-opus-5", {"tools": [_strict_openai_tool()]})
+
+    assert tools == [{"name": "RiskAssessment", "type": "custom", "input_schema": _STRICT_TOOL_PARAMETERS}]
+    assert len(_strict_drop_warnings(caplog)) == 1
+
+
+def test_vertex_ai_forwards_strict_once_the_model_is_declared_to_take_native_structured_output(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "vertex_ai/claude-opus-5",
+        {**litellm.model_cost["vertex_ai/claude-opus-5"], "supports_native_structured_output": True},
+    )
+
+    tools: Final = _mapped_tools(VertexAIAnthropicConfig(), "claude-opus-5", {"tools": [_strict_openai_tool()]})
+
+    assert tools == [
+        {"name": "RiskAssessment", "type": "custom", "strict": True, "input_schema": _STRICT_TOOL_PARAMETERS}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("request_params", "strict_expected"),
+    [
+        pytest.param({"tools": [_strict_openai_tool(f"tool_{index}") for index in range(20)]}, True, id="20_tools"),
+        pytest.param({"tools": [_strict_openai_tool(f"tool_{index}") for index in range(21)]}, False, id="21_tools"),
+        pytest.param(
+            {
+                "tools": [
+                    _strict_openai_tool(f"tool_{index}", _object_with_optional_properties(4)) for index in range(6)
+                ]
+            },
+            True,
+            id="24_optional_parameters_across_tools",
+        ),
+        pytest.param(
+            {
+                "tools": [
+                    _strict_openai_tool(f"tool_{index}", _object_with_optional_properties(4)) for index in range(7)
+                ]
+            },
+            False,
+            id="28_optional_parameters_across_tools",
+        ),
+        pytest.param(
+            {
+                "tools": [
+                    _strict_openai_tool(f"tool_{index}", _object_with_optional_properties(4)) for index in range(5)
+                ],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "answer", "schema": _object_with_optional_properties(5)},
+                },
+            },
+            False,
+            id="25_optional_parameters_across_the_tools_and_the_output_schema",
+        ),
+    ],
+)
+def test_strict_is_forwarded_only_while_the_whole_request_stays_inside_the_strict_limits(
+    request_params: Mapping[str, object], strict_expected: bool, caplog: pytest.LogCaptureFixture
+):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        tools: Final = _mapped_tools(AnthropicConfig(), "claude-opus-5", request_params)
+
+    assert [tool.get("strict") for tool in tools] == [True if strict_expected else None] * len(tools)
+    assert len(_strict_drop_warnings(caplog)) == (0 if strict_expected else 1)
+
+
+def test_a_tool_already_in_anthropic_format_keeps_the_strict_the_caller_set():
+    native_tool: Final = {"name": "Native", "strict": True, "input_schema": {"type": "object", "properties": {}}}
+    oversized: Final = _strict_openai_tool("Translated", _object_with_optional_properties(25))
+
+    tools: Final = _mapped_tools(AnthropicConfig(), "claude-opus-5", {"tools": [native_tool, oversized]})
+
+    assert tools[0] is native_tool
+    assert "strict" not in tools[1]
+
+
+def test_a_strict_tool_whose_parameters_are_a_root_ref_keeps_the_referenced_fields():
+    parameters: Final = {
+        "$ref": "#/$defs/Risk",
+        "$defs": {
+            "Risk": {
+                "type": "object",
+                "properties": {"why": {"type": "string"}},
+                "required": ["why"],
+                "additionalProperties": False,
+            }
+        },
+    }
+
+    (tool,) = _mapped_tools(AnthropicConfig(), "claude-opus-5", {"tools": [_strict_openai_tool(parameters=parameters)]})
+
+    assert tool["strict"] is True
+    assert tool["input_schema"] == {
+        "type": "object",
+        "properties": {"why": {"type": "string"}},
+        "required": ["why"],
+        "additionalProperties": False,
+    }
+
+
+def test_strict_is_not_forwarded_when_the_caller_forbids_tool_calls(caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        (tool,) = _mapped_tools(
+            AnthropicConfig(), "claude-opus-5", {"tools": [_strict_openai_tool()], "tool_choice": "none"}
+        )
+
+    assert "strict" not in tool
+    assert _strict_drop_warnings(caplog) == ()

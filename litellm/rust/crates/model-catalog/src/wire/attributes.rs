@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-use litellm_cost::money::{Multiplier, UnitPrice};
+use litellm_cost::money::{DiscountMultiplier, Multiplier, UnitPrice};
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -65,6 +65,7 @@ attributes! {
     bedrock_output_config_effort_ceiling: EffortLevel,
     /// What depends on Amazon Bedrock serving the model.
     bedrock_provider_config: BedrockProviderCostMapConfig,
+    bedrock_supports_tool_call_streaming: bool,
     comment: String,
     computer_use_tool_type: ComputerUseToolType,
     /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.
@@ -369,6 +370,7 @@ provider_config! {
         supports_stop_sequences: bool,
         supports_thinking_cache_preservation: bool,
         supports_tool_cache_point: bool,
+        supports_tool_call_streaming: bool,
         supports_tool_schema_defs: bool,
         token_count_model: TokenCountModel,
         token_count_tokenizer: TokenCountTokenizer,
@@ -417,6 +419,8 @@ chat_model_config! {
 provider_config! {
     /// A row's `openai_provider_config`. An absent key leaves that behavior to the row's flat field.
     OpenaiProviderCostMapConfig {
+        background_completion_window_discount_multiplier_2h: DiscountMultiplier,
+        background_completion_window_discount_multiplier_8h: DiscountMultiplier,
         cache_creation_input_token_cost_above_272k_tokens_batches: UnitPrice,
         cache_creation_input_token_cost_above_272k_tokens_decisions: UnitPrice,
         cache_creation_input_token_cost_decisions: UnitPrice,
@@ -690,6 +694,9 @@ mod tests {
     #[case::gemini_chat_model_config_prices("gemini_chat_model_config", json!({"input_cost_per_token_above_200k_tokens_priority": 4e-6, "output_cost_per_image": 0.04}), true)]
     #[case::gemini_chat_model_config_provider_price("gemini_chat_model_config", json!({"cache_read_input_token_cost_above_200k_tokens_flex": 1e-7}), false)]
     #[case::openai_provider_config_prices("openai_provider_config", json!({"fedramp_uplift_multiplier": 1.1, "input_cost_per_token_decisions": 1e-6}), true)]
+    #[case::openai_provider_config_completion_window_discounts("openai_provider_config", json!({"background_completion_window_discount_multiplier_2h": 0.7, "background_completion_window_discount_multiplier_8h": 0.6}), true)]
+    #[case::openai_provider_config_completion_window_uplift("openai_provider_config", json!({"background_completion_window_discount_multiplier_2h": 1.1}), false)]
+    #[case::openai_provider_config_completion_window_free("openai_provider_config", json!({"background_completion_window_discount_multiplier_8h": 0}), false)]
     #[case::openai_provider_config_multiplier_below_one("openai_provider_config", json!({"fedramp_uplift_multiplier": 0.9}), false)]
     #[case::openai_provider_config_model_price("openai_provider_config", json!({"input_cost_per_token": 1e-6}), false)]
     #[case::vertex_ai_provider_config_prices("vertex_ai_provider_config", json!({"regional_endpoint_uplift_multiplier": 1.1}), true)]

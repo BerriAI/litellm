@@ -56,6 +56,7 @@ from typing_extensions import ReadOnly, TypedDict, Unpack, assert_never
 from litellm._logging import verbose_logger
 from litellm.constants import (
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
+    MCP_SPEND_LOG_MODEL_PREFIX,
     MCP_TOOL_LISTING_TIMEOUT,
 )
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
@@ -2335,7 +2336,10 @@ async def execute_mcp_tool(
         request_state=request_state,
         flatten_url_elicitation=flatten_url_elicitation,
     )
-    return await GatewayOperations().execute(operation, context)
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    async with proxy_logging_obj.alert_if_hanging(f"{MCP_SPEND_LOG_MODEL_PREFIX}{name}", user_api_key_auth):
+        return await GatewayOperations().execute(operation, context)
 
 
 async def _execute_mcp_tool(
@@ -3239,6 +3243,7 @@ async def call_gateway_native_tool(
         name=name,
         arguments=dict(logged_arguments),
         mcp_server_name=server_name,
+        mcp_server_id=rate_limit_server.server_id if rate_limit_server is not None else None,
         namespaced_tool_name=f"{server_name}/{name}",
         mcp_session_id=_mcp_session_id_from_headers(dict(raw_headers) if raw_headers is not None else None),
     )
@@ -3738,6 +3743,7 @@ def _get_standard_logging_mcp_tool_call(
             name=name,
             arguments=arguments,
             mcp_server_name=mcp_info.get("server_name"),
+            mcp_server_id=mcp_server.server_id,
             mcp_server_logo_url=mcp_info.get("logo_url"),
             namespaced_tool_name=namespaced_tool_name,
             mcp_session_id=session_id,
