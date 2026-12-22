@@ -901,6 +901,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                     }
                 )
 
+        hooked_spend_logs_metadata: Final = as_str_mapping(_metadata.get("spend_logs_metadata")) or {}
         spend_logs_metadata: Final = LiteLLMProxyRequestSetup.get_spend_logs_metadata_from_request_headers(
             request.headers
         )
@@ -1004,7 +1005,10 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
 
         logging_obj.model_call_details["passthrough_logging_payload"] = passthrough_logging_payload
         if stamp_server_span:
-            stamp_server_span_metadata(kwargs["litellm_params"])
+            logged_spend_logs_metadata: Final = as_str_mapping(_metadata.get("spend_logs_metadata")) or {}
+            stamp_server_span_metadata(
+                {"metadata": {"spend_logs_metadata": {**logged_spend_logs_metadata, **hooked_spend_logs_metadata}}}
+            )
 
         return kwargs
 

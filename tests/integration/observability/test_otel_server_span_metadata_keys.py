@@ -353,7 +353,7 @@ class Route:
     model: Callable[[str], dict[str, JsonValue]] | None
     body: Callable[[str, str], dict[str, JsonValue]]
     files: Callable[[str], dict[str, tuple[str, bytes, str]]] | None = None
-    caller_values: bool = True
+    guardrail_sees_caller_values: bool = True
     key_fields: Mapping[str, JsonValue] | None = None
 
     def send(self, proxy: Gateway, headers: Mapping[str, str], model: str, text: str) -> httpx.Response:
@@ -363,8 +363,7 @@ class Route:
         return proxy.client.post(path, data=self.body(model, text), files=self.files(text), headers=dict(headers))
 
     def expected(self, tag: str) -> dict[str, JsonValue]:
-        caller: Final[dict[str, JsonValue]] = {CALLER_TAG: tag} if self.caller_values else {}
-        return {**caller, DECISION: "allow:" + (tag if self.caller_values else ""), RULE: "pii"}
+        return {CALLER_TAG: tag, DECISION: "allow:" + (tag if self.guardrail_sees_caller_values else ""), RULE: "pii"}
 
 
 def _chat_body(model: str, text: str) -> dict[str, JsonValue]:
@@ -458,14 +457,14 @@ ROUTES: Final = (
         "/openai/v1/chat/completions",
         None,
         lambda m, t: _chat_body("gpt-4o-mini", t),
-        caller_values=False,
+        guardrail_sees_caller_values=False,
     ),
     Route(
         "pass-through",
         PASS_THROUGH_ROUTE,
         None,
         lambda m, t: _chat_body("gpt-4o-mini", t),
-        caller_values=False,
+        guardrail_sees_caller_values=False,
         key_fields={"allowed_passthrough_routes": [PASS_THROUGH_ROUTE]},
     ),
     BEDROCK_CONVERSE,
@@ -533,12 +532,17 @@ class Rig:
         )
         return Sent(response, trace_id)
 
-    def send_route(self, route: Route, key: str, model: str, caller_tag: str, text: str) -> Sent:
+    def send_route(
+        self, route: Route, key: str, model: str, caller_tag: str, text: str, forged_decision: str | None = None
+    ) -> Sent:
         trace_id: Final = uuid.uuid4().hex
+        forged: Final[dict[str, JsonValue]] = {} if forged_decision is None else {"gr_decision": forged_decision}
         headers: Final = {
             "Authorization": f"Bearer {key}",
             "traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01",
-            "x-litellm-spend-logs-metadata": json.dumps({"caller_tag": caller_tag, "caller_private": "unlisted"}),
+            "x-litellm-spend-logs-metadata": json.dumps(
+                {"caller_tag": caller_tag, "caller_private": "unlisted", **forged}
+            ),
         }
         sent: Final = route.send(self.proxy, headers, model, text)
         return Sent(sent, trace_id)
@@ -822,7 +826,9 @@ def test_every_route_stamps_the_values_its_guardrails_left(rig: Rig, route: Rout
         key: Final = scenario.key(**(route.key_fields or {}))
         tag: Final = "tag-" + uuid.uuid4().hex
         since: Final = recorded_spans(rig.sink)[0]
-        sent: Final = rig.send_route(route, key, model, tag, (FAIL_UPSTREAM if fails else "hi ") + tag)
+        sent: Final = rig.send_route(
+            route, key, model, tag, (FAIL_UPSTREAM if fails else "hi ") + tag, forged_decision="forged:" + tag
+        )
         assert (sent.response.status_code >= 400) == fails, (sent.response.status_code, sent.response.text)
         spans: Final = rig.spans(since, sent.trace_id, with_model_call=False)
 

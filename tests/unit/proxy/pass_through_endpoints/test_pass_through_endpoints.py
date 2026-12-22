@@ -15910,3 +15910,52 @@ def test_init_kwargs_for_pass_through_endpoint_reads_spend_logs_metadata_header(
 
     assert kwargs["litellm_params"]["metadata"].get("spend_logs_metadata") == expected
 
+
+@pytest.mark.parametrize(
+    "headers, stamped",
+    [
+        (
+            [(b"x-litellm-spend-logs-metadata", b'{"caller_tag": "t1", "gr_decision": "forged"}')],
+            {"caller_tag": "t1", "gr_decision": "allow", "gr_detail": {"rule": "pii"}},
+        ),
+        (
+            [(b"x-litellm-spend-logs-metadata", b'"not-an-object"')],
+            {"gr_decision": "allow", "gr_detail": {"rule": "pii"}},
+        ),
+        ([], {"gr_decision": "allow", "gr_detail": {"rule": "pii"}}),
+    ],
+)
+def test_init_kwargs_for_pass_through_endpoint_stamps_guardrail_values_over_the_spend_logs_metadata_header(
+    monkeypatch: pytest.MonkeyPatch, headers: list[tuple[bytes, bytes]], stamped: dict[str, object]
+) -> None:
+    calls: Final[list[object]] = []
+    monkeypatch.setattr(
+        "litellm.proxy.pass_through_endpoints.pass_through_endpoints.stamp_server_span_metadata", calls.append
+    )
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/custom-route", "query_string": b"", "headers": headers}
+    )
+    hooked_body: Final[dict[str, object]] = {
+        "metadata": {"spend_logs_metadata": {"gr_decision": "allow", "gr_detail": {"rule": "pii"}}}
+    }
+
+    HttpPassThroughEndpointHelpers.init_kwargs_for_pass_through_endpoint(
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(api_key="test-key-hash"),
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(
+            url="https://upstream.example/v1/chat/completions", request_body={}, request_method="POST"
+        ),
+        logging_obj=LiteLLMLoggingObj(
+            model="unknown",
+            messages=[],
+            stream=False,
+            call_type="pass_through_endpoint",
+            start_time=datetime(2026, 1, 1),
+            litellm_call_id="call-id",
+            function_id="fn-id",
+        ),
+        _parsed_body=hooked_body,
+        stamp_server_span=True,
+    )
+
+    assert calls == [{"metadata": {"spend_logs_metadata": stamped}}]
