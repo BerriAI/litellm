@@ -7864,6 +7864,38 @@ def test_a_target_without_a_failure_field_gets_the_failure_in_the_text(model: st
     ]
 
 
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "tool_message"),
+    [
+        pytest.param(
+            "gpt-5.6",
+            "openai",
+            {"role": "tool", "tool_call_id": "toolu_deploy", "content": f"[tool error] {_FAILED_DEPLOY}"},
+            id="openai",
+        ),
+        pytest.param(
+            "gemini-3.8-flash",
+            "gemini",
+            {"role": "tool", "tool_call_id": "toolu_deploy", "content": _FAILED_DEPLOY, "is_error": True},
+            id="gemini",
+        ),
+    ],
+)
+def test_the_adapter_called_directly_keeps_the_failure_for_its_target(
+    model: str, custom_llm_provider: str, tool_message: Mapping[str, object]
+) -> None:
+    request, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        AnthropicMessagesRequest(
+            model=model,
+            max_tokens=64,
+            messages=_deploy_turns({"content": _FAILED_DEPLOY, "is_error": True}),  # pyright: ignore[reportArgumentType]  # plain dict turns are the wire shape
+        ),
+        custom_llm_provider=custom_llm_provider,
+    )
+
+    assert [message for message in request["messages"] if message["role"] == "tool"] == [tool_message]
+
+
 _GROQ_URL: Final = r"https://api\.groq\.com/openai/v1/chat/completions"
 _GEMINI_OVERLOADED: Final = {"error": {"code": 503, "message": "overloaded", "status": "UNAVAILABLE"}}
 

@@ -643,7 +643,7 @@ class LiteLLMAnthropicMessagesAdapter:
         self,
         *,
         keep_cache_control: bool = False,
-        tool_errors: ToolErrorCarry = "drop",
+        tool_errors: ToolErrorCarry = "for_target",
         only_claude_code_billing_fields: bool = False,
     ) -> None:
         self.keep_cache_control: Final = keep_cache_control
