@@ -581,8 +581,8 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         context_window_fallbacks,
         content_policy_fallbacks,
         default_fallbacks,
-        cache,
-        cache_params,
+        cache: _,
+        cache_params: _,
         callbacks: _,
         success_callback: _,
         failure_callback: _,
@@ -629,7 +629,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             }
         ]
     )
-    .chain(response_cache(*cache, cache_params.as_ref()))
+    .chain(response_cache(&config.litellm_settings))
     .chain(other(
         "litellm_settings.",
         additional_fields
@@ -641,26 +641,23 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     .map(|key| to_origin_name(config, key))
 }
 
-/// Whether a response cache may be on. Python keys a cached answer by the `max_tokens` the client
-/// sent, before `modify_params` lowers it, and the Rust app by the one it sends.
+/// Python keys a cached answer by the `max_tokens` the client sent, before `modify_params` lowers
+/// it, and the Rust app by the one it sends.
 fn response_cache_is_set(settings: &LiteLlmSettings) -> bool {
-    settings.cache == Some(true) || settings.cache_params.is_some()
+    settings.response_cache().is_some()
 }
 
-/// A `type: redis` `cache_params` is served from its Redis (see `redis::response_caching`), with
-/// `cache: true` or alone, unless a value in it is not read as `litellm.Cache` reads it. Any other
-/// cache type, and `cache: true` with no `cache_params`, which Python points at `REDIS_*`, is
-/// Python's.
-fn response_cache(cache: Option<bool>, params: Option<&CacheSettings>) -> Option<Box<str>> {
-    match (cache, params) {
-        (_, Some(CacheSettings::Redis(redis))) => redis
-            .response_cache()
-            .err()
-            .map(|Unread(key)| format!("litellm_settings.cache_params.{key}").into()),
-        (_, Some(CacheSettings::Other(_))) => Some("litellm_settings.cache_params".into()),
-        (Some(true), None) => Some("litellm_settings.cache".into()),
-        (_, None) => None,
-    }
+/// A `type: redis` cache, which `cache: true` alone is too, and a `type: local` one are served by
+/// `redis::response_caching`, unless a value in `cache_params` is not read as `litellm.Cache`
+/// reads it. Any other cache type is Python's.
+fn response_cache(settings: &LiteLlmSettings) -> Option<Box<str>> {
+    let read = match &*settings.response_cache()? {
+        CacheSettings::Redis(redis) => redis.response_cache(),
+        CacheSettings::Local(local) => local.response_cache(),
+        CacheSettings::Other(_) => return Some("litellm_settings.cache_params".into()),
+    };
+    read.err()
+        .map(|Unread(key)| format!("litellm_settings.cache_params.{key}").into())
 }
 
 fn sections(config: &Config, companion: Companion) -> impl Iterator<Item = Box<str>> + '_ {
@@ -975,7 +972,7 @@ mod tests {
         "litellm_settings.modify_params"
     )]
     #[case::modify_params_beside_a_response_cache(
-        "litellm_settings:\n  modify_params: true\n  cache_params: {type: redis, host: localhost, port: 6379}\n",
+        "litellm_settings:\n  modify_params: true\n  cache: true\n  cache_params: {type: redis, host: localhost, port: 6379}\n",
         "litellm_settings.modify_params"
     )]
     #[case::a_key_the_config_types_do_not_name(
