@@ -2216,6 +2216,31 @@ def test_max_tokens_floor_follows_the_cost_map_row_over_the_model_name(
     assert optional_params["maxTokens"] == expected_max_tokens
 
 
+@pytest.mark.parametrize("route", ["", "converse/", "bedrock/converse/"])
+@pytest.mark.parametrize(("regional_floor", "expected_max_tokens"), [(32, 32), (0, 1)])
+def test_max_tokens_floor_reads_the_deployment_region_row_before_its_bare_and_global_rows(
+    route: str, regional_floor: int, expected_max_tokens: int, local_model_cost_map: None
+) -> None:
+    litellm.register_model(
+        {
+            key: {"litellm_provider": "bedrock_converse", "mode": "chat", "bedrock_converse_min_max_tokens": floor}
+            for key, floor in (
+                ("openai.gpt-example-v1", 16),
+                ("global.openai.gpt-example-v1", 16),
+                ("us.openai.gpt-example-v1", regional_floor),
+            )
+        }
+    )
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"max_tokens": 1},
+        optional_params={},
+        model=f"{route}us.openai.gpt-example-v1",
+        drop_params=False,
+    )
+
+    assert optional_params["maxTokens"] == expected_max_tokens
+
+
 @pytest.mark.parametrize(
     ("model", "expected_max_tokens"),
     [
