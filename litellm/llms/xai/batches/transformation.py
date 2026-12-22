@@ -211,7 +211,9 @@ def to_litellm_batch(batch: XAIBatch, endpoint: str = DEFAULT_BATCH_ENDPOINT) ->
         expires_at=_to_unix_timestamp(batch.expire_time),
         failed_at=cancelled_at if status == "failed" else None,
         cancelled_at=cancelled_at if status == "cancelled" else None,
-        output_file_id=batch.batch_id if status == "completed" else None,
+        output_file_id=(
+            batch.batch_id if status == "completed" or (status == "cancelled" and batch.state.num_success > 0) else None
+        ),
         errors=errors,
         request_counts=BatchRequestCounts(
             total=batch.state.num_requests,

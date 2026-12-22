@@ -147,6 +147,42 @@ async def test_cancel_batch_uses_colon_cancel_route(sync_mode: bool) -> None:
     assert (batch.status, batch.endpoint) == ("cancelled", "/v1/chat/completions")
 
 
+@respx.mock
+async def test_results_finished_before_a_cancel_stay_downloadable() -> None:
+    respx.get(f"{API_BASE}/v1/batches/batch_1").respond(
+        200,
+        json={
+            **_XAI_BATCH,
+            "cancel_time": "2026-09-23",
+            "state": {"num_requests": 3, "num_pending": 0, "num_success": 1, "num_error": 0, "num_cancelled": 2},
+        },
+    )
+    credentials: Final = {"custom_llm_provider": "xai", "api_key": KEY, "api_base": API_BASE}
+
+    batch: Final = await litellm.aretrieve_batch(batch_id="batch_1", **credentials)
+    results_file: Final = await litellm.afile_retrieve(file_id="batch_1", **credentials)
+
+    assert (batch.status, batch.output_file_id, results_file.id) == ("cancelled", "batch_1", "batch_1")
+
+
+@respx.mock
+async def test_a_batch_cancelled_before_any_result_has_no_output_file() -> None:
+    respx.get(f"{API_BASE}/v1/batches/batch_1").respond(
+        200,
+        json={
+            **_XAI_BATCH,
+            "cancel_time": "2026-09-23",
+            "state": {"num_requests": 2, "num_pending": 0, "num_success": 0, "num_error": 0, "num_cancelled": 2},
+        },
+    )
+
+    batch: Final = await litellm.aretrieve_batch(
+        batch_id="batch_1", custom_llm_provider="xai", api_key=KEY, api_base=API_BASE
+    )
+
+    assert (batch.status, batch.output_file_id) == ("cancelled", None)
+
+
 @pytest.mark.parametrize("sync_mode", [True, False])
 @respx.mock
 async def test_list_batches_forwards_cursor_and_returns_openai_list(sync_mode: bool) -> None:
