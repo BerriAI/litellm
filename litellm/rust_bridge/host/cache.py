@@ -52,11 +52,15 @@ def _lookup_cache_key(kwargs: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _forget_replaced_entries(cache: Cache, kwargs: Mapping[str, object]) -> None:
-    from litellm.caching.caching_handler import LLMCachingHandler
+    from litellm.caching.caching_handler import LLMCachingHandler, forget_pre_sort_entry_of_refresh
 
     handler: Final = getattr(kwargs.get("litellm_logging_obj"), "llm_caching_handler", None)
     if isinstance(handler, LLMCachingHandler):
         handler.forget_replaced_entries_in_background(cache)
+        return
+    forget_pre_sort_entry_of_refresh(
+        cache, kwargs, lambda: cache.get_cache_key(**{**kwargs, **_lookup_cache_key(kwargs)})
+    )
 
 
 def store_response(
@@ -203,7 +207,6 @@ async def _read(
     model: Final = kwargs.get("model")
     model_name: Final = model if isinstance(model, str) else ""
     if not handler.reads_cache(model=model_name, kwargs=kwargs):
-        handler.remember_skipped_read_cache_key(original_function=original_function, kwargs=kwargs, args=())
         return None
     read: Final = await handler.async_read_cache(
         model=model_name,
