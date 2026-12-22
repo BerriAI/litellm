@@ -21,6 +21,7 @@ litellm-framer.workspace = true
 litellm-token-counter = { path = "../token-counter", default-features = false, features = ["fast", "tiktoken"] }
 litellm-python-compat.workspace = true
 litellm-standard-logging.workspace = true
+litellm-redaction.workspace = true
 litellm-auth.workspace = true
 litellm-error.workspace = true
 litellm-config.workspace = true

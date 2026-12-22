@@ -396,6 +396,25 @@ impl Error {
         }
     }
 
+    /// The status a media host answered a download with, when it was not a success.
+    pub fn download_status(&self) -> Option<u16> {
+        match &*self.0 {
+            Repr::DownloadStatus(status) => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// The media host did not resolve, or the URL policy rejected it or one it redirects to.
+    pub fn is_rejected_media(&self) -> bool {
+        matches!(
+            &*self.0,
+            Repr::BlockedUrl
+                | Repr::Resolve(_)
+                | Repr::TooManyRedirects
+                | Repr::MissingRedirectLocation
+        )
+    }
+
     pub fn is_unreachable_media(&self) -> bool {
         match &*self.0 {
             Repr::Resolve(_)

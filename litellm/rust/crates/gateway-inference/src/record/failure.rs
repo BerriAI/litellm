@@ -287,7 +287,7 @@ fn provider_failure(
 }
 
 /// The litellm class a provider failure maps to.
-fn exception_class(error: PublicError) -> ExceptionClass {
+pub(crate) fn exception_class(error: PublicError) -> ExceptionClass {
     match error {
         PublicError::BadRequest => ExceptionClass::BadRequest,
         PublicError::ContextWindowExceeded => ExceptionClass::ContextWindowExceeded,

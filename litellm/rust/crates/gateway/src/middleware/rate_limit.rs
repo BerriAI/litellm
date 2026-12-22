@@ -8,7 +8,7 @@ use axum::{
 };
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::Credential;
-use litellm_gateway_inference::{Refusal, refused_before_body};
+use litellm_gateway_inference::{Refusal, RefusedBeforeHandler, refused_before_body};
 use litellm_python_compat::repr::float_repr;
 
 use crate::{
@@ -28,6 +28,13 @@ fn with_key_headers(
     caller: &Caller,
     identity: &Authenticated<RustRows>,
 ) -> Response {
+    if response
+        .extensions()
+        .get::<RefusedBeforeHandler>()
+        .is_some()
+    {
+        return response;
+    }
     let max_budget = match &identity.credential {
         Credential::Key { key, .. } => key.budget().max,
         Credential::MasterKey | Credential::DatabaseUnavailable | Credential::Jwt { .. } => None,
@@ -135,5 +142,16 @@ mod tests {
                 .map(|value| value.to_str().unwrap()),
             expected
         );
+    }
+
+    #[rstest]
+    fn an_answer_from_before_the_handler_does_not_name_the_keys_max_budget() {
+        let identity = holding(Some(10.0));
+        let mut refused = Response::default();
+        refused.extensions_mut().insert(RefusedBeforeHandler);
+
+        let response = with_key_headers(refused, &Caller::of(&identity), &identity);
+
+        assert!(response.headers().is_empty());
     }
 }

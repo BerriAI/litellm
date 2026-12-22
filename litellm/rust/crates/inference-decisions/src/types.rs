@@ -73,10 +73,13 @@ pub enum DecisionsResponseBody {
 }
 
 /// The response for the caller and what the call cost and used
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq, veil::Redact)]
 pub struct DecisionsReply {
     pub body: DecisionsResponseBody,
     pub custom_llm_provider: &'static str,
+    /// The base the call was sent to, the provider's own when the request named none
+    #[redact(with = "[REDACTED]")]
+    pub api_base: String,
     /// The model the call was sent to, after the provider's own naming
     pub model: String,
     /// The model the provider says served the call
