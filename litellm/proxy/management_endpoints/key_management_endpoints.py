@@ -76,7 +76,6 @@ from litellm.litellm_core_utils.duration_parser import (
     normalize_budget_window_start,
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.models.credentials import CredentialItem
 from litellm.models.project import LiteLLM_ProjectTable
 from litellm.proxy._types import *
 from litellm.proxy._types import Litellm_EntityType, LiteLLM_VerificationToken, hash_token
@@ -251,9 +250,9 @@ from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import ConfigParam, ConfigRepository
 from litellm.repositories.credentials_repository import CredentialsRepository
-from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.proxy_model_repository import ProxyModelRepository
 from litellm.repositories.table_repositories import (
     DeletedVerificationTokenRepository,
 )
@@ -461,12 +460,6 @@ def _deleted_verification_token_table(
 
 def _user_table(prisma_client: PrismaClient) -> TableActions[_UserRowLike]:
     return UserRepository(prisma_client).table
-
-
-def _credentials_table(prisma_client: PrismaClient) -> TableActions[CredentialItem]:
-    return cast(  # cast-ok: the rotation loop reads and rewrites these rows through CredentialItem names only
-        "TableActions[CredentialItem]", CredentialsRepository(prisma_client).table
-    )
 
 
 def _model_reencrypt_transaction(prisma_client: PrismaClient) -> _ModelReencryptTransaction:
@@ -2474,9 +2467,7 @@ async def _check_team_key_limits(
     # calculate allocated tpm/rpm limit
     # check if specified tpm/rpm limit is greater than allocated tpm/rpm limit
 
-    keys = await _prisma_table(VerificationTokenRepository(prisma_client)).find_many(
-        where={"team_id": team_table.team_id},
-    )
+    keys = await VerificationTokenRepository(prisma_client).limits_of_team(team_table.team_id)
     # Exclude the key being updated to avoid double-counting its limits.
     # data.key may be a raw key (sk-...) or a pre-hashed token_id.
     if isinstance(data, UpdateKeyRequest) and data.key is not None:
@@ -6994,11 +6985,7 @@ async def reencrypt_credentials_for_aes_migration(
     encryption_key: Final = os.environ.get(SALT_KEY_ENV_VAR, new_master_key)
     stored_key: Final = os.environ.get(SALT_KEY_ENV_VAR, current_master_key)
     try:
-        models: list[object] | None = (
-            cast(  # cast-ok: find_many returns a real list, which TableActions widens to Sequence
-                "list[object]", await _prisma_table(ModelRepository(prisma_client)).find_many()
-            )
-        )
+        models = await ProxyModelRepository().find_all()
     except Exception:
         models = None
     # 2. process model table
@@ -7120,7 +7107,7 @@ async def reencrypt_credentials_for_aes_migration(
 
     # 5. process credentials table
     try:
-        credentials = await _credentials_table(prisma_client).find_many()
+        credentials = await CredentialsRepository().find_all()
     except Exception:
         credentials = None
     if credentials:
@@ -7134,17 +7121,8 @@ async def reencrypt_credentials_for_aes_migration(
                     updated_patch=decrypted_cred,
                     new_encryption_key=encryption_key,
                 )
-                _cred_data = dict[str, object](_as_object_dict(encrypted_cred.model_dump(exclude_none=True)))
-                if "credential_values" in _cred_data:
-                    _cred_data["credential_values"] = prisma.Json(_cred_data["credential_values"])
-                if "credential_info" in _cred_data:
-                    _cred_data["credential_info"] = prisma.Json(_cred_data["credential_info"])
-                await _credentials_table(prisma_client).update(
-                    where={"credential_name": cred.credential_name},
-                    data={
-                        **_cred_data,
-                        "updated_by": user_api_key_dict.user_id,
-                    },
+                await CredentialsRepository().update_by_name(
+                    encrypted_cred, written_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME
                 )
             except Exception as e:
                 verbose_proxy_logger.error("Failed to re-encrypt credential %s: %s", cred.credential_name, e)
@@ -9645,20 +9623,17 @@ async def _enforce_unique_key_alias(
     Raises:
         ProxyException: If key alias already exists on a different key
     """
-    if key_alias is not None and prisma_client is not None:
-        where_clause: Final[dict[str, object]] = {"key_alias": key_alias}
-        if existing_key_token:
-            # Exclude the current key from the uniqueness check
-            where_clause["NOT"] = {"token": existing_key_token}
-
-        existing_key = await _prisma_table(VerificationTokenRepository(prisma_client)).find_first(where=where_clause)
-        if existing_key is not None:
-            raise KeyAliasConflictError(
-                message=f"Key with alias '{key_alias}' already exists. Unique key aliases across all keys are required.",
-                type=ProxyErrorTypes.bad_request_error,
-                param="key_alias",
-                code=status.HTTP_400_BAD_REQUEST,
-            )
+    if key_alias is None or prisma_client is None:
+        return
+    if await VerificationTokenRepository(prisma_client).alias_in_use(
+        key_alias, except_token=existing_key_token or None
+    ):
+        raise KeyAliasConflictError(
+            message=f"Key with alias '{key_alias}' already exists. Unique key aliases across all keys are required.",
+            type=ProxyErrorTypes.bad_request_error,
+            param="key_alias",
+            code=status.HTTP_400_BAD_REQUEST,
+        )
 
 
 def require_model_max_budget_license(model_max_budget: object) -> None:

@@ -25,6 +25,7 @@ mod gateway_request;
 mod inserted;
 mod jwt_key_mapping;
 mod key;
+mod key_lookup;
 mod key_owners;
 mod mcp_server;
 mod model_access_group;
@@ -49,27 +50,28 @@ pub use agent_identity::AgentIdentityRepository;
 pub use audit_log::{AuditLogRepository, NewAuditLog};
 pub use budget::{Budget, BudgetRepository};
 pub use config::{ConfigParam, ConfigRepository};
-pub use credential::{Credential, CredentialRepository};
+pub use credential::{Credential, CredentialRepository, StoredCredential};
 pub use database::{Database, Side};
 pub use end_user::{EndUserRecord, EndUserRepository};
 pub use gateway_request::{GatewayRequestCount, GatewayRequestRepository};
 pub use inserted::Inserted;
 pub use jwt_key_mapping::{JwtKeyMappingRepository, MappedClaim, NewKeyMapping};
 pub use key::{FetchedKey, KeyRepository, KeyView};
+pub use key_lookup::{KeyLimits, KeyLookupRepository};
 pub use key_owners::{KeyOwnerIds, KeyOwners, KeyOwnersRepository};
 pub use mcp_server::McpServerRepository;
 pub use model_access_group::{ModelAccessGroupBudget, ModelAccessGroupRepository};
 pub use object_permission::{ObjectPermission, ObjectPermissionRepository};
 pub use organization::{Organization, OrganizationRepository};
 pub use project::{Project, ProjectRepository};
-pub use proxy_model::{ProxyModel, ProxyModelRepository};
+pub use proxy_model::{NewProxyModel, ProxyModel, ProxyModelRepository};
 pub use raw_json::RawJson;
 pub use spend_log::{
     JsonText, SpendLogDelivery, SpendLogOwner, SpendLogRecord, SpendLogRepository, SpendLogWrite,
 };
 pub use stored_objects::{StoredObjects, StoredObjectsRepository};
 pub use tag::{Tag, TagRepository};
-pub use team::{InsertedTeam, NewTeam, Team, TeamRepository};
+pub use team::{InsertedTeam, NewTeam, Team, TeamRepository, TeamRoster};
 pub use team_membership::{
     AddedMember, JoinBudget, MemberAdd, MemberBudget, MemberRemove, NewCappedMemberBudget,
     NewMemberBudget, RefusedRoster, RemovedMember, RosterRole, TeamMembership,
@@ -77,5 +79,6 @@ pub use team_membership::{
 };
 pub use ui_settings::UiSettingsRepository;
 pub use user::{
-    NewUserDefaults, OrganizationMembership, Resolution, SignIn, SsoLink, User, UserRepository,
+    LensPrivacy, NewUserDefaults, OrganizationMembership, Resolution, SignIn, SsoLink, User,
+    UserRepository,
 };

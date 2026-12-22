@@ -1,0 +1,266 @@
+//! Lookups of `LiteLLM_VerificationToken` rows by alias, user, team and project, each answering only what its caller
+//! checks.
+
+use serde::Serialize;
+use sqlx::PgExecutor;
+
+use litellm_db::Error;
+
+use crate::RawJson;
+
+/// The throughput a key of a team takes from the team's own limits. `metadata` holds its limits per model.
+#[macro_rules_attribute::apply(crate::db_row)]
+#[derive(Serialize)]
+pub struct KeyLimits {
+    pub token: String,
+    pub tpm_limit: Option<i64>,
+    pub rpm_limit: Option<i64>,
+    pub metadata: RawJson,
+}
+
+/// Whether a key other than `except_token` has the alias `key_alias`.
+pub(super) async fn key_alias_in_use(
+    executor: impl PgExecutor<'_>,
+    key_alias: &str,
+    except_token: Option<&str>,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/key_alias_in_use.sql",
+        key_alias,
+        except_token
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+/// The hash of every key `user_id` owns, in no particular order.
+pub(super) async fn find_user_tokens(
+    executor: impl PgExecutor<'_>,
+    user_id: &str,
+) -> Result<Vec<String>, Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/find_user_tokens.sql", user_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn count_project_keys(
+    executor: impl PgExecutor<'_>,
+    project_id: &str,
+) -> Result<i64, Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/count_project_keys.sql", project_id)
+            .fetch_one(executor)
+            .await?,
+    )
+}
+
+/// The limits of every key of `team_id`, in no particular order.
+pub(super) async fn find_team_key_limits(
+    executor: impl PgExecutor<'_>,
+    team_id: &str,
+) -> Result<Vec<KeyLimits>, Error> {
+    Ok(sqlx::query_file_as!(
+        KeyLimits,
+        "src/key_lookup/queries/find_team_key_limits.sql",
+        team_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+/// The hash of the newest key `user_id` owns in `team_id` that never expires, is not blocked, is not a UI session
+/// of `ui_session_team_id`, and was not registered by JWT auth itself.
+pub(super) async fn find_newest_reusable_token(
+    executor: impl PgExecutor<'_>,
+    user_id: &str,
+    team_id: Option<&str>,
+    ui_session_team_id: &str,
+) -> Result<Option<String>, Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/find_newest_reusable_token.sql",
+        user_id,
+        team_id,
+        ui_session_team_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as StdError;
+
+    use rstest::rstest;
+    use sqlx::{PgPool, Postgres, Transaction};
+
+    use super::{
+        count_project_keys, find_newest_reusable_token, find_team_key_limits, find_user_tokens,
+        key_alias_in_use,
+    };
+    use crate::test_support::database_pool;
+
+    async fn insert_keys(tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture inserts are outside the compile-checked query set"
+        )]
+        let result = sqlx::query(
+            r#"
+            INSERT INTO "LiteLLM_ProjectTable" (project_id, created_by, updated_by)
+            VALUES ('lookup-project', 'admin', 'admin')
+            "#,
+        )
+        .execute(&mut **tx)
+        .await;
+        result?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture inserts are outside the compile-checked query set"
+        )]
+        let result = sqlx::query(
+            r#"
+            INSERT INTO "LiteLLM_VerificationToken" (
+                token, key_alias, user_id, team_id, project_id, tpm_limit, rpm_limit, metadata, blocked, expires,
+                created_at
+            )
+            VALUES
+                ('oldest', 'ключ', 'lookup-user', NULL, 'lookup-project', NULL, NULL, '{}', NULL, NULL, '2026-11-01'),
+                ('newer', 'shared', 'lookup-user', NULL, NULL, NULL, NULL, '{}', false, NULL, '2026-11-02'),
+                ('auto', 'shared', 'lookup-user', NULL, NULL, NULL, NULL, '{"auto_registered": true}', NULL, NULL, '2026-11-03'),
+                ('auto-text', NULL, 'lookup-user', NULL, NULL, NULL, NULL, '"{\"auto_registered\": true}"', NULL, NULL, '2026-11-04'),
+                ('blocked', NULL, 'lookup-user', NULL, NULL, NULL, NULL, '{}', true, NULL, '2026-11-05'),
+                ('expiring', NULL, 'lookup-user', NULL, NULL, NULL, NULL, '{}', NULL, '2999-01-01', '2026-11-06'),
+                ('in-team', NULL, 'lookup-user', 'lookup-team', 'lookup-project', 9007199254740993, 5, '{"model_rpm_limit": {"gpt": 1}}', NULL, NULL, '2026-11-07'),
+                ('session', NULL, 'lookup-user', 'ui-session', NULL, NULL, NULL, '{}', NULL, NULL, '2026-11-08'),
+                ('unowned', NULL, NULL, 'lookup-team', NULL, NULL, NULL, '{}', NULL, NULL, NULL),
+                ('text-metadata', NULL, NULL, 'text-team', NULL, NULL, NULL, '"{\"model_rpm_limit\": {\"gpt\": 2}}"', NULL, NULL, NULL),
+                ('list-metadata', NULL, NULL, 'list-team', NULL, NULL, NULL, '[1]', NULL, NULL, NULL)
+            "#,
+        )
+        .execute(&mut **tx)
+        .await;
+        result.map(|_| ())
+    }
+
+    #[rstest]
+    #[case::taken("shared", None, true)]
+    #[case::taken_by_another("shared", Some("newer"), true)]
+    #[case::unicode("ключ", None, true)]
+    #[case::only_the_excepted_key_has_it("ключ", Some("oldest"), false)]
+    #[case::free("free", None, false)]
+    #[case::other_case("Shared", None, false)]
+    #[case::empty("", None, false)]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn alias_is_in_use_when_another_key_has_it(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+        #[case] key_alias: &str,
+        #[case] except_token: Option<&str>,
+        #[case] expected: bool,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_keys(&mut tx).await?;
+
+        assert_eq!(
+            key_alias_in_use(&mut *tx, key_alias, except_token).await?,
+            expected
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::no_team("lookup-user", None, Some("newer"))]
+    #[case::in_team("lookup-user", Some("lookup-team"), Some("in-team"))]
+    #[case::ui_session("lookup-user", Some("ui-session"), None)]
+    #[case::team_without_a_key("lookup-user", Some("other-team"), None)]
+    #[case::unknown_user("nobody", None, None)]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn newest_reusable_token_skips_keys_jwt_auth_must_not_hand_out(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+        #[case] user_id: &str,
+        #[case] team_id: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_keys(&mut tx).await?;
+
+        let found = find_newest_reusable_token(&mut *tx, user_id, team_id, "ui-session").await?;
+
+        assert_eq!(found.as_deref(), expected);
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn lookups_by_owner_answer_only_that_owners_keys(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_keys(&mut tx).await?;
+
+        let mut limits = find_team_key_limits(&mut *tx, "lookup-team").await?;
+        limits.sort_by(|left, right| left.token.cmp(&right.token));
+
+        assert_eq!(find_user_tokens(&mut *tx, "lookup-user").await?.len(), 8);
+        assert_eq!(
+            find_user_tokens(&mut *tx, "nobody").await?,
+            Vec::<String>::new()
+        );
+        assert_eq!(count_project_keys(&mut *tx, "lookup-project").await?, 2);
+        assert_eq!(count_project_keys(&mut *tx, "no-project").await?, 0);
+        assert_eq!(
+            limits
+                .iter()
+                .map(|key| (
+                    key.token.as_str(),
+                    key.tpm_limit,
+                    key.rpm_limit,
+                    key.metadata.get()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "in-team",
+                    Some(9_007_199_254_740_993),
+                    Some(5),
+                    r#"{"model_rpm_limit": {"gpt": 1}}"#
+                ),
+                ("unowned", None, None, "{}"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::metadata_stored_as_json_text("text-team", r#"{"model_rpm_limit": {"gpt": 2}}"#)]
+    #[case::metadata_that_is_no_object("list-team", "{}")]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_team_keys_limits_are_read_however_its_metadata_was_stored(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+        #[case] team_id: &str,
+        #[case] metadata: &str,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_keys(&mut tx).await?;
+
+        let limits = find_team_key_limits(&mut *tx, team_id).await?;
+
+        assert_eq!(
+            limits
+                .iter()
+                .map(|key| key.metadata.get())
+                .collect::<Vec<_>>(),
+            [metadata]
+        );
+        Ok(())
+    }
+}

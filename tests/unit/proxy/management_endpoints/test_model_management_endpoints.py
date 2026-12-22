@@ -52,6 +52,7 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (
 )
 from litellm.proxy.management_helpers.model_quota_policy import REQUIRE_BOTH_LIMITS, ModelQuotaPolicy
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories import rust_database
 from litellm.router import Router
 from litellm.router_api import ApplyResult, ChangeSet
 from litellm.types.proxy.control_plane.fleet_models import ModelComparison, ModelComparisonRequest
@@ -65,6 +66,10 @@ from litellm.types.router import (
     updateDeployment,
     updateLiteLLMParams,
 )
+from litellm.rust_bridge._rust import RustProxyModelRepository
+from tests.unit.proxy.rust_auth_stores import RustAuthStores, proxy_model_row
+
+pytestmark = pytest.mark.usefixtures("rust_auth_stores")
 
 
 async def _passthrough_row(update_data):
@@ -6305,7 +6310,7 @@ class TestPatchModelCredentialName:
 
         assert exc_info.value.code == "400"
         assert "not found" in exc_info.value.message.lower()
-        credentials_repository.find_by_name.assert_awaited_once_with("ghost-credential")
+        credentials_repository.find_by_name.assert_awaited_once_with("ghost-credential", prefer_writer=True)
 
     @pytest.mark.asyncio
     async def test_patch_model_resending_unchanged_dangling_credential_name_is_not_validated(self, monkeypatch):
@@ -7727,8 +7732,7 @@ class TestStrategyRouterWriteValidation:
             async with _auto_router_capability_slot(fake, effective_params=effective_params, model_id=model_id) as tables:
                 handle = tables
         if expected == "plain":
-            await handle.create(data={})
-            fake.litellm_proxymodeltable.create.assert_awaited_once_with(data={})
+            assert handle is None
             assert fake.tx_obj.raw_calls == []
             return
         assert handle is fake.tx_obj.litellm_proxymodeltable
@@ -7887,7 +7891,7 @@ class TestStrategyRouterWriteValidation:
                 assert "'auto_router' feature lifts the limit" in str(exc_info.value.detail)
                 return
             async with _auto_router_capability_slot(fake, effective_params=effective_params, model_id=candidate_id) as table:
-                assert hasattr(table, "create")
+                assert table is None or hasattr(table, "create")
 
     @pytest.mark.asyncio
     async def test_slot_counts_tuned_routers_whose_stored_params_are_json_strings(
@@ -8006,7 +8010,7 @@ class TestStrategyRouterWriteValidation:
                 effective_params={"model": "auto_router/complexity_router", "complexity_router_config": self._TUNED_B},
                 model_id="c",
             ) as table:
-                assert hasattr(table, "create")
+                assert table is None
 
     @pytest.mark.asyncio
     async def test_team_model_bookkeeping_runs_after_the_slot_is_released(self) -> None:
@@ -9298,7 +9302,7 @@ class TestBlockModelResponseSerialization:
     @pytest.mark.parametrize(
         ("route", "blocked"), [("/model/block", True), ("/model/unblock", False)]
     )
-    def test_block_routes_serialize_prisma_row_to_200(self, route, blocked):
+    def test_block_routes_serialize_prisma_row_to_200(self, route, blocked, rust_auth_stores: RustAuthStores):
         from datetime import datetime, timezone
 
         from prisma import models as prisma_models
@@ -9318,11 +9322,17 @@ class TestBlockModelResponseSerialization:
             "updated_by": "admin",
         }
         existing_row = prisma_models.LiteLLM_ProxyModelTable(blocked=not blocked, **row_fields)
-        updated_row = prisma_models.LiteLLM_ProxyModelTable(blocked=blocked, **row_fields)
+        rust_auth_stores.proxy_model.rows.append(
+            {
+                **row_fields,
+                "litellm_params": json.loads(row_fields["litellm_params"]),
+                "model_info": json.loads(row_fields["model_info"]),
+                "blocked": not blocked,
+            }
+        )
 
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
-        mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
 
         admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
         app.dependency_overrides[ps.user_api_key_auth] = lambda: admin
@@ -10556,7 +10566,7 @@ class TestTeamMemberAutoRouterWrites:
         ],
     )
     async def test_team_admin_cannot_remove_admin_owned_model_params(
-        self, stored_params: Mapping[str, object], removed: str, denied_param: str
+        self, rust_auth_stores: RustAuthStores, stored_params: Mapping[str, object], removed: str, denied_param: str
     ) -> None:
         from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
 
@@ -10565,7 +10575,6 @@ class TestTeamMemberAutoRouterWrites:
         )
         team: Final = self._team().model_copy(update={"members_with_roles": [Member(user_id="owner", role="admin")]})
         database: Final = self._database(team, row)
-        database.db.litellm_credentialstable.find_unique = AsyncMock(return_value=None)
         actor: Final = UserAPIKeyAuth(user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER)
 
         with self._environment(database, row), pytest.raises(ProxyException) as denied:
@@ -11740,66 +11749,55 @@ class TestAddModelToDbBlocked:
         )
 
     @pytest.mark.asyncio
-    async def test_add_model_to_db_writes_blocked_true(self):
+    async def test_add_model_to_db_writes_blocked_true(self, rust_auth_stores: RustAuthStores):
         from litellm.proxy.management_endpoints.model_management_endpoints import (
             add_model_to_db,
         )
 
-        mock_prisma = MagicMock()
-        mock_prisma.db.litellm_proxymodeltable.create = AsyncMock(return_value=MagicMock())
         admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
 
         with patch(  # test-quality-ok: the proxy wiring under test is what this patches
             "litellm.proxy.proxy_server.master_key", "sk-test-master"
         ):  # test-quality-ok: the proxy wiring under test is what this patches
             await add_model_to_db(
-                model_params=self._deployment(True), user_api_key_dict=admin, prisma_client=mock_prisma
+                model_params=self._deployment(True), user_api_key_dict=admin, prisma_client=MagicMock()
             )
 
-        _, kwargs = mock_prisma.db.litellm_proxymodeltable.create.call_args
-        assert kwargs["data"]["blocked"] is True
+        assert [row["blocked"] for row in rust_auth_stores.proxy_model.rows] == [True]
 
     @pytest.mark.asyncio
-    async def test_add_model_to_db_writes_blocked_false(self):
+    async def test_add_model_to_db_writes_blocked_false(self, rust_auth_stores: RustAuthStores):
         from litellm.proxy.management_endpoints.model_management_endpoints import (
             add_model_to_db,
         )
 
-        mock_prisma = MagicMock()
-        mock_prisma.db.litellm_proxymodeltable.create = AsyncMock(return_value=MagicMock())
         admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
 
         with patch(  # test-quality-ok: the proxy wiring under test is what this patches
             "litellm.proxy.proxy_server.master_key", "sk-test-master"
         ):  # test-quality-ok: the proxy wiring under test is what this patches
             await add_model_to_db(
-                model_params=self._deployment(False), user_api_key_dict=admin, prisma_client=mock_prisma
+                model_params=self._deployment(False), user_api_key_dict=admin, prisma_client=MagicMock()
             )
 
-        _, kwargs = mock_prisma.db.litellm_proxymodeltable.create.call_args
-        assert kwargs["data"]["blocked"] is False
+        assert [row["blocked"] for row in rust_auth_stores.proxy_model.rows] == [False]
 
     @pytest.mark.asyncio
-    async def test_add_model_to_db_omits_blocked_when_not_set(self):
-        """None means "don't set it" -- the Prisma column defaults to False -- not "explicitly
-        unblocked", so the key must be absent from the write entirely."""
+    async def test_add_model_to_db_stores_an_unset_blocked_as_not_blocked(self, rust_auth_stores: RustAuthStores):
         from litellm.proxy.management_endpoints.model_management_endpoints import (
             add_model_to_db,
         )
 
-        mock_prisma = MagicMock()
-        mock_prisma.db.litellm_proxymodeltable.create = AsyncMock(return_value=MagicMock())
         admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
 
         with patch(  # test-quality-ok: the proxy wiring under test is what this patches
             "litellm.proxy.proxy_server.master_key", "sk-test-master"
         ):  # test-quality-ok: the proxy wiring under test is what this patches
             await add_model_to_db(
-                model_params=self._deployment(None), user_api_key_dict=admin, prisma_client=mock_prisma
+                model_params=self._deployment(None), user_api_key_dict=admin, prisma_client=MagicMock()
             )
 
-        _, kwargs = mock_prisma.db.litellm_proxymodeltable.create.call_args
-        assert "blocked" not in kwargs["data"]
+        assert [row["blocked"] for row in rust_auth_stores.proxy_model.rows] == [False]
 
 
 class TestAddNewModelBlockedAuthGate:
@@ -11899,7 +11897,7 @@ class TestAddNewModelBlockedAuthGate:
                 ),
                 user_api_key_dict=non_admin,
             )
-            assert result is created_row
+            assert result.model_id == "blocked-gate-create-2"
             _, kwargs = mock_prisma.db.litellm_proxymodeltable.create.call_args
             assert kwargs["data"].get("blocked") is not True
 
@@ -11951,7 +11949,7 @@ class TestAddNewModelBlockedAuthGate:
                 ),
                 user_api_key_dict=admin,
             )
-            assert result is created_row
+            assert result.model_id == "blocked-gate-create-1"
             _, kwargs = mock_prisma.db.litellm_proxymodeltable.create.call_args
             assert kwargs["data"]["blocked"] is True
 
@@ -12414,7 +12412,7 @@ class TestNonAdminCannotPersistWifFieldsOnModel:
             ),
             patch(  # test-quality-ok: the proxy wiring under test is what this patches
                 "litellm.proxy.proxy_server.llm_router",
-                MagicMock(**{"registry.return_value.names.return_value": ["wif-gate-create-1"]}),
+                MagicMock(**{"registry.return_value.names.return_value": ["oauth-exchange-create-1"]}),
             ),
             patch(  # test-quality-ok: the proxy wiring under test is what this patches
                 "litellm.proxy.proxy_server.proxy_config",
@@ -12434,7 +12432,7 @@ class TestNonAdminCannotPersistWifFieldsOnModel:
                 ),
                 user_api_key_dict=admin,
             )
-            assert result is created_row
+            assert result.model_id == "oauth-exchange-create-1"
 
     @pytest.mark.asyncio
     async def test_update_model_non_admin_cannot_set_wif_field(self):
@@ -12564,15 +12562,13 @@ class TestOneCredentialFeedsManyModelsNoWifCopy:
     `litellm_credential_name`, the same shape the wizard's per-row /model/new call produces."""
 
     @pytest.mark.asyncio
-    async def test_two_discovered_models_share_the_credential_reference_only(self):
+    async def test_two_discovered_models_share_the_credential_reference_only(self, rust_auth_stores: RustAuthStores):
         from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
         from litellm.proxy.management_endpoints.model_management_endpoints import (
             add_model_to_db,
         )
         from litellm.types.router import ModelInfo
 
-        mock_prisma = MagicMock()
-        mock_prisma.db.litellm_proxymodeltable.create = AsyncMock(return_value=MagicMock())
         admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
 
         with (
@@ -12592,18 +12588,18 @@ class TestOneCredentialFeedsManyModelsNoWifCopy:
                     model_info=ModelInfo(id=f"dep-shared-{i}"),
                     blocked=False,
                 )
-                await add_model_to_db(model_params=model_params, user_api_key_dict=admin, prisma_client=mock_prisma)
+                await add_model_to_db(model_params=model_params, user_api_key_dict=admin, prisma_client=MagicMock())
 
-            assert mock_prisma.db.litellm_proxymodeltable.create.await_count == 2
-            for call in mock_prisma.db.litellm_proxymodeltable.create.await_args_list:
-                written_litellm_params = json.loads(call.kwargs["data"]["litellm_params"])
+            assert len(rust_auth_stores.proxy_model.rows) == 2
+            for row in rust_auth_stores.proxy_model.rows:
+                written_litellm_params = row["litellm_params"]
                 decrypted_credential_name = decrypt_value_helper(
                     value=written_litellm_params["litellm_credential_name"], key="litellm_credential_name"
                 )
                 assert decrypted_credential_name == "anthropic-wif"
                 assert "anthropic_federation_rule_id" not in written_litellm_params
                 assert "anthropic_identity_token" not in written_litellm_params
-                assert call.kwargs["data"]["blocked"] is False
+                assert row["blocked"] is False
 
 
 class TestWifBoundaryReadsTheResultingDeployment:
@@ -12660,7 +12656,7 @@ class TestWifBoundaryReadsTheResultingDeployment:
                 )
 
     @pytest.mark.asyncio
-    async def test_non_admin_cannot_detach_a_federated_credential_to_escape_the_gate(self):
+    async def test_non_admin_cannot_detach_a_federated_credential_to_escape_the_gate(self, rust_auth_stores: RustAuthStores):
         """Clearing the credential name must not be the way out. A deployment federated through a
         named credential carries no federation field of its own, so a patch that sends
         litellm_credential_name: null alongside an api_base of the caller's choosing would leave
@@ -12690,7 +12686,7 @@ class TestWifBoundaryReadsTheResultingDeployment:
 
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=federated_row)
-        mock_prisma.db.litellm_credentialstable.find_unique = AsyncMock(return_value=admin_credential_row)
+        rust_auth_stores.credential.rows.append(admin_credential_row)
 
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: proxy wiring under test
@@ -12718,7 +12714,7 @@ class TestWifBoundaryReadsTheResultingDeployment:
                 )
 
     @pytest.mark.asyncio
-    async def test_non_admin_cannot_attach_a_federated_credential_by_name(self):
+    async def test_non_admin_cannot_attach_a_federated_credential_by_name(self, rust_auth_stores: RustAuthStores):
         """litellm_credential_name names no federation field itself, but request-time hydration
         imports whatever the credential holds, so the resulting deployment federates."""
         from litellm.proxy.management_endpoints.model_management_endpoints import patch_model
@@ -12747,7 +12743,7 @@ class TestWifBoundaryReadsTheResultingDeployment:
 
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=plain_row)
-        mock_prisma.db.litellm_credentialstable.find_unique = AsyncMock(return_value=admin_credential_row)
+        rust_auth_stores.credential.rows.append(admin_credential_row)
         mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(
             return_value=LiteLLM_TeamTable(
                 team_id="oauth-exchange-team",
@@ -12838,7 +12834,9 @@ class TestWifBoundaryReadsTheResultingDeployment:
         assert saved_params["litellm_credential_name"] == "admin-oauth-exchange"
 
     @pytest.mark.asyncio
-    async def test_non_admin_cannot_modify_a_deployment_whose_stored_credential_name_is_encrypted(self, monkeypatch):
+    async def test_non_admin_cannot_modify_a_deployment_whose_stored_credential_name_is_encrypted(
+        self, monkeypatch, rust_auth_stores: RustAuthStores
+    ):
         """Rows written through /model/new hold every litellm_params value encrypted, so a gate that
         looks the stored credential name up as written asks about a ciphertext, finds no such
         credential, and lets the write through."""
@@ -12866,12 +12864,9 @@ class TestWifBoundaryReadsTheResultingDeployment:
             "credential_info": {"custom_llm_provider": "anthropic"},
         }
 
-        def credential_by_exact_name(**kwargs):
-            return admin_credential_row if kwargs["where"].get("credential_name") == "admin-wif" else None
-
         mock_prisma = MagicMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=federated_row)
-        mock_prisma.db.litellm_credentialstable.find_unique = AsyncMock(side_effect=credential_by_exact_name)
+        rust_auth_stores.credential.rows.append(admin_credential_row)
 
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: proxy wiring under test
@@ -13146,10 +13141,10 @@ class TestNonAdminCannotSetPerUserOauthOnModel:
                 ),
                 user_api_key_dict=admin,
             )
-            assert result is created_row
+            assert result.model_id == "wif-gate-copilot-2"
 
     @pytest.mark.asyncio
-    async def test_add_new_model_non_admin_cannot_attach_a_per_user_oauth_credential(self):
+    async def test_add_new_model_non_admin_cannot_attach_a_per_user_oauth_credential(self, rust_auth_stores: RustAuthStores):
         from litellm.proxy._types import ProxyException
         from litellm.proxy.management_endpoints.model_management_endpoints import (
             add_new_model,
@@ -13158,10 +13153,12 @@ class TestNonAdminCannotSetPerUserOauthOnModel:
         non_admin = UserAPIKeyAuth(user_id="team_admin", user_role=LitellmUserRoles.INTERNAL_USER)
         mock_prisma = MagicMock()
         mock_prisma.writer_db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
-        per_user_credential_row = MagicMock()
-        per_user_credential_row.credential_values = {"github_copilot_auth_type": "per_user_oauth"}
-        mock_prisma.db.litellm_credentialstable.find_unique = AsyncMock(
-            return_value=per_user_credential_row
+        rust_auth_stores.credential.rows.append(
+            {
+                "credential_name": "admin-copilot-cred",
+                "credential_values": {"github_copilot_auth_type": "per_user_oauth"},
+                "credential_info": {"custom_llm_provider": "github_copilot"},
+            }
         )
 
         with (
@@ -13190,7 +13187,7 @@ class TestNonAdminCannotSetPerUserOauthOnModel:
             mock_prisma.db.litellm_proxymodeltable.create.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_add_new_model_admin_can_attach_a_per_user_oauth_credential(self):
+    async def test_add_new_model_admin_can_attach_a_per_user_oauth_credential(self, rust_auth_stores: RustAuthStores):
         from litellm.proxy.management_endpoints.model_management_endpoints import (
             add_new_model,
         )
@@ -13201,10 +13198,12 @@ class TestNonAdminCannotSetPerUserOauthOnModel:
         created_row.model_id = "wif-gate-copilot-4"
         created_row.model_dump_json.return_value = "{}"
         mock_prisma.db.litellm_proxymodeltable.create = AsyncMock(return_value=created_row)
-        per_user_credential_row = MagicMock()
-        per_user_credential_row.credential_values = {"github_copilot_auth_type": "per_user_oauth"}
-        mock_prisma.db.litellm_credentialstable.find_unique = AsyncMock(
-            return_value=per_user_credential_row
+        rust_auth_stores.credential.rows.append(
+            {
+                "credential_name": "admin-copilot-cred",
+                "credential_values": {"github_copilot_auth_type": "per_user_oauth"},
+                "credential_info": {"custom_llm_provider": "github_copilot"},
+            }
         )
 
         with (
@@ -13240,7 +13239,7 @@ class TestNonAdminCannotSetPerUserOauthOnModel:
                 ),
                 user_api_key_dict=admin,
             )
-            assert result is created_row
+            assert result.model_id == "wif-gate-copilot-4"
 
 
 @pytest.mark.asyncio
@@ -13762,7 +13761,8 @@ async def test_strategy_router_slot_refuses_a_router_the_registry_would_hide(
     )
     with _slot_environment():
         if not refused:
-            async with slot as table:
+            async with slot as slot_table:
+                table: Final = slot_table or database.litellm_proxymodeltable
                 if stored_name is None:
                     await table.create(data=written_row)
                 else:
@@ -13930,6 +13930,14 @@ async def _use_stored_row_with(monkeypatch: pytest.MonkeyPatch, param: str, valu
     )
     assert row.litellm_params[param] != value
     table: Final = {row.model_id: row}  # mutable-ok: the fake database's model table
+    rust_store: Final = rust_database.required_repository(RustProxyModelRepository)
+
+    def share_with_rust() -> None:
+        rust_store.rows[:] = [
+            {**proxy_model_row(model_id), **stored.model_dump(exclude_none=True)} for model_id, stored in table.items()
+        ]
+
+    share_with_rust()
 
     async def find_unique(where: Mapping[str, str]) -> LiteLLM_ProxyModelTable | None:
         stored = table.get(where["model_id"])
@@ -13940,16 +13948,18 @@ async def _use_stored_row_with(monkeypatch: pytest.MonkeyPatch, param: str, valu
 
     async def update(where: Mapping[str, str], data: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
         table[where["model_id"]] = LiteLLM_ProxyModelTable(**{**table[where["model_id"]].model_dump(), **data})
+        share_with_rust()
         return table[where["model_id"]].model_copy(deep=True)
 
     async def delete(where: Mapping[str, str]) -> LiteLLM_ProxyModelTable:
-        return table.pop(where["model_id"])
+        deleted: Final = table.pop(where["model_id"])
+        share_with_rust()
+        return deleted
 
     prisma: Final = _join_transaction(MagicMock())
     prisma.db.query_raw = AsyncMock(return_value=[])
     prisma.db.litellm_config.find_many = AsyncMock(return_value=[])
     prisma.db.litellm_config.find_first = AsyncMock(return_value=None)
-    prisma.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
     prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(side_effect=find_unique)
     prisma.db.litellm_proxymodeltable.find_many = AsyncMock(side_effect=find_many)
     prisma.db.litellm_proxymodeltable.update = AsyncMock(side_effect=update)

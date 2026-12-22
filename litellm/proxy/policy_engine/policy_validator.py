@@ -97,10 +97,7 @@ class PolicyValidator:
             return True  # Can't validate without DB, assume valid
 
         try:
-            team: Final = await TeamRepository(self.prisma_client).table.find_first(
-                where={"team_alias": team_alias},
-            )
-            return team is not None
+            return bool(await TeamRepository(self.prisma_client).find_up_to_two_by_alias(team_alias))
         except Exception as e:
             verbose_proxy_logger.warning("Could not check team alias '%s': %s", team_alias, e)
             return True  # Assume valid on error
@@ -119,10 +116,7 @@ class PolicyValidator:
             return True  # Can't validate without DB, assume valid
 
         try:
-            key: Final = await VerificationTokenRepository(self.prisma_client).table.find_first(
-                where={"key_alias": key_alias},
-            )
-            return key is not None
+            return await VerificationTokenRepository(self.prisma_client).alias_in_use(key_alias)
         except Exception as e:
             verbose_proxy_logger.warning("Could not check key alias '%s': %s", key_alias, e)
             return True  # Assume valid on error

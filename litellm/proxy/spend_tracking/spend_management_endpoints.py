@@ -2017,7 +2017,7 @@ async def _resolve_org_spend_report_scope(
         user_api_key_dict=user_api_key_dict,
         prisma_client=prisma_client,
     )
-    teams = await TeamRepository(prisma_client).find_by_organization_id(organization_id=target_org)
+    teams = await TeamRepository(prisma_client).rosters_of_organization(target_org)
     return target_org, tuple(team.team_id for team in teams)
 
 

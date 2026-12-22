@@ -22,6 +22,7 @@ from litellm.constants import (
     GITHUB_COPILOT_AUTH_TYPE_KEY,
     GITHUB_COPILOT_HOST_KEY,
     GITHUB_COPILOT_PER_USER_AUTH_TYPE,
+    LITELLM_PROXY_ADMIN_NAME,
 )
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.litellm_logging import get_masked_values, has_sensitive_keyword
@@ -60,10 +61,8 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
 )
-from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.proxy.route_metadata import RouteCategory, route_category
-from litellm.proxy.utils import handle_exception_on_proxy, jsonify_object
-from litellm.repositories.base_repository import is_unique_violation
+from litellm.proxy.utils import handle_exception_on_proxy
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.types.router import server_owned_wif_fields_named, server_owned_wif_fields_written
 from litellm.types.utils import CreateCredentialItem, CredentialItem
@@ -148,6 +147,20 @@ def _reject_non_admin_wif_fields(
         type=ProxyErrorTypes.auth_error.value,
         code=status.HTTP_403_FORBIDDEN,
         param=wif_fields[0],
+    )
+
+
+def _credential_author(user_api_key_dict: UserAPIKeyAuth) -> str:
+    """Who a credential write is recorded under. A key with no user is only ever the proxy admin when it has that role."""
+    if user_api_key_dict.user_id is not None:
+        return user_api_key_dict.user_id
+    if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return LITELLM_PROXY_ADMIN_NAME
+    raise ProxyException(
+        message="This key has no user_id to record the credential under. Use a key that belongs to a user.",
+        type=ProxyErrorTypes.auth_error.value,
+        code=status.HTTP_403_FORBIDDEN,
+        param="user_id",
     )
 
 
@@ -403,22 +416,11 @@ async def create_credential(
             credential_info=credential_info,
         )
         encrypted_credential: Final = CredentialHelperUtils.encrypt_credential_values(processed_credential)
-        credentials_dict: Final = encrypted_credential.model_dump(exclude_none=True)
-        credentials_dict_jsonified: Final = cast(  # cast-ok: deep-copies a model_dump, so keys are str
-            "dict[str, object]", jsonify_object(credentials_dict)
-        )
         async with DB_RECONCILE_LOCK:
-            try:
-                await CredentialsRepository(prisma_client).create(
-                    data={
-                        **credentials_dict_jsonified,
-                        "created_by": user_api_key_dict.user_id,
-                        "updated_by": user_api_key_dict.user_id,
-                    }
-                )
-            except Exception as e:
-                if not is_unique_violation(e):
-                    raise
+            created: Final = await CredentialsRepository().create(
+                encrypted_credential, written_by=_credential_author(user_api_key_dict)
+            )
+            if not created:
                 raise HTTPException(status_code=409, detail=_credential_exists_detail(credential_name))
 
             ## ADD TO LITELLM ##
@@ -924,8 +926,8 @@ async def delete_credential(
             await named_credential_wif_fields(credential_name, prisma_client), user_api_key_dict
         )
         async with DB_RECONCILE_LOCK:
-            deleted: Final = await CredentialsRepository(prisma_client).delete_by_name(credential_name)
-            if deleted is None:
+            deleted: Final = await CredentialsRepository().delete_by_name(credential_name)
+            if not deleted:
                 raise _not_found_unless_config_defined(
                     credential_name, "Credential not found. Got credential name: " + credential_name
                 )
@@ -1057,9 +1059,9 @@ async def update_credential(
                 status_code=500,
                 detail={"error": CommonProxyErrors.db_not_connected_error.value},
             )
-        credentials_repository: Final = CredentialsRepository(WriterPinnedClient(prisma_client.db))
+        credentials_repository: Final = CredentialsRepository()
         async with DB_RECONCILE_LOCK:
-            db_credential: Final = await credentials_repository.find_by_name(credential_name)
+            db_credential: Final = await credentials_repository.find_by_name(credential_name, prefer_writer=True)
             if db_credential is None:
                 raise _not_found_unless_config_defined(credential_name, "Credential not found in DB.")
             _reject_non_admin_wif_fields(_stored_wif_fields(db_credential), user_api_key_dict)
@@ -1099,16 +1101,8 @@ async def update_credential(
             _validate_github_app_values(
                 _CREDENTIAL_DICT_ADAPTER.validate_python(decrypted_credential(merged_credential).credential_values)
             )
-            credential_object_jsonified: Final = cast(  # cast-ok: deep-copies a model_dump, so keys are str
-                "dict[str, object]", jsonify_object(merged_credential.model_dump(exclude_none=True))
-            )
             await credentials_repository.update_by_name(
-                credential_name,
-                data={
-                    **credential_object_jsonified,
-                    "display_name": merged_credential.display_name,
-                    "updated_by": user_api_key_dict.user_id,
-                },
+                merged_credential, written_by=_credential_author(user_api_key_dict)
             )
             # Sync in-memory credential_list (skip if not in memory - e.g., proxy restarted)
             _sync_in_memory_credential(normalized_patch, credential_name)

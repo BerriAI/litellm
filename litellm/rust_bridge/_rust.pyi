@@ -2359,6 +2359,17 @@ class RustKeyRepository:
     def find(self, token: str, *, use_writer: bool = False) -> Future[object]: ...
 
 @final
+class RustKeyLookupRepository:
+    def __new__(cls, database: RustDatabase) -> RustKeyLookupRepository: ...
+    def alias_in_use(self, key_alias: str, *, except_token: str | None = None) -> Future[bool]: ...
+    def tokens_of_user(self, user_id: str) -> Future[list[str]]: ...
+    def count_of_project(self, project_id: str) -> Future[int]: ...
+    def limits_of_team(self, team_id: str) -> Future[list[str]]: ...
+    def newest_reusable_token(
+        self, user_id: str, team_id: str | None, *, ui_session_team_id: str
+    ) -> Future[str | None]: ...
+
+@final
 class RustKeyOwnersRepository:
     def __new__(cls, database: RustDatabase) -> RustKeyOwnersRepository: ...
     def find(
@@ -2397,6 +2408,31 @@ class RustBudgetRepository:
     def find_team_member_default_budget(self, budget_id: str, *, use_writer: bool = False) -> Future[str | None]: ...
 
 @final
+class RustCredentialRepository:
+    def __new__(cls, database: RustDatabase) -> RustCredentialRepository: ...
+    def find_all(self) -> Future[list[str]]: ...
+    def find_by_name(self, credential_name: str, *, prefer_writer: bool = False) -> Future[str | None]: ...
+    def insert(
+        self,
+        *,
+        credential_name: str,
+        display_name: str | None,
+        credential_values: str,
+        credential_info: str,
+        written_by: str,
+    ) -> Future[bool]: ...
+    def update(
+        self,
+        *,
+        credential_name: str,
+        display_name: str | None,
+        credential_values: str,
+        credential_info: str,
+        written_by: str,
+    ) -> Future[bool]: ...
+    def delete(self, credential_name: str) -> Future[bool]: ...
+
+@final
 class RustEndUserRepository:
     def __new__(cls, database: RustDatabase) -> RustEndUserRepository: ...
     def find_with_budget_and_object_permission(self, end_user_id: str) -> Future[str | None]: ...
@@ -2419,6 +2455,12 @@ class RustUserRepository:
     def email_belongs_to_another_user(self, user_email: str, user_id: str) -> Future[bool]: ...
     def backfill_email(self, user_id: str, user_email: str, *, links_any_user: bool) -> Future[str | None]: ...
     def set_role(self, user_id: str, user_role: str) -> Future[str | None]: ...
+    def lens_privacy(self, user_id: str) -> Future[str | None]: ...
+    def set_lens_privacy(
+        self, user_id: str, *, opted_out: bool | None = None, excluded: bool | None = None
+    ) -> Future[str | None]: ...
+    def lens_exclusions(self, cursor: str | None, limit: int) -> Future[list[str]]: ...
+    def blocked_lens_owners(self, user_ids: Sequence[str]) -> Future[list[str]]: ...
     def insert(
         self,
         user_id: str,
@@ -2451,6 +2493,7 @@ class RustTeamRepository:
     def __new__(cls, database: RustDatabase) -> RustTeamRepository: ...
     def find_with_model_aliases(self, team_id: str, *, use_writer: bool = False) -> Future[str | None]: ...
     def find_up_to_two_by_alias(self, alias: str) -> Future[list[str]]: ...
+    def rosters_of_organization(self, organization_id: str, *, use_writer: bool = False) -> Future[list[str]]: ...
 
 @final
 class RustTeamMembershipRepository:
@@ -2477,6 +2520,23 @@ class RustOrganizationRepository:
 class RustProjectRepository:
     def __new__(cls, database: RustDatabase) -> RustProjectRepository: ...
     def find_with_budget(self, project_id: str) -> Future[str | None]: ...
+
+@final
+class RustProxyModelRepository:
+    def __new__(cls, database: RustDatabase) -> RustProxyModelRepository: ...
+    def find_all(self, *, prefer_writer: bool = False) -> Future[list[str]]: ...
+    def insert(
+        self,
+        *,
+        model_id: str,
+        model_name: str,
+        litellm_params: str,
+        model_info: str,
+        blocked: bool,
+        written_by: str,
+    ) -> Future[str | None]: ...
+    def set_blocked(self, model_id: str, *, blocked: bool, written_by: str) -> Future[str | None]: ...
+    def set_model_info(self, model_id: str, model_info: str) -> Future[bool]: ...
 
 @final
 class RustSpendLogRepository:
@@ -2873,6 +2933,7 @@ __all__ = [
     "RustCallContext",
     "RustClaimIdentity",
     "RustClickHouseSpendStorage",
+    "RustCredentialRepository",
     "RustDatabase",
     "RustDatabaseFailure",
     "RustDenial",
@@ -2885,6 +2946,7 @@ __all__ = [
     "RustJwtKeyMappingRepository",
     "RustJwtMapping",
     "RustKeyContext",
+    "RustKeyLookupRepository",
     "RustKeyOwnersRepository",
     "RustKeyRepository",
     "RustMappedClaims",
@@ -2897,6 +2959,7 @@ __all__ = [
     "RustPrices",
     "RustProjectRepository",
     "RustProvenance",
+    "RustProxyModelRepository",
     "RustQuote",
     "RustReceipt",
     "RustRegistered",

@@ -1,5 +1,4 @@
 import asyncio
-import inspect
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
@@ -11,12 +10,12 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from prisma.actions import LiteLLM_VerificationTokenActions
 
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_VerificationToken, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.proxy_server import app
 from litellm.proxy.utils import PrismaClient
 from litellm.types.tag_management import TagNewRequest
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
 client = TestClient(app)
@@ -143,26 +142,6 @@ class _RollbackDb:
         finally:
             for lock in transaction._held_locks:
                 lock.release()
-
-
-class FakeVerificationTokenTable:
-    """Stand-in for ``prisma_client.db.litellm_verificationtoken``.
-
-    ``AsyncMock`` swallows any keyword argument, so a plain mock cannot catch a
-    call that the generated prisma client would reject at runtime. This double
-    binds every call against the real ``find_many`` signature, so passing an
-    unsupported kwarg (e.g. ``select``) raises the same ``TypeError`` the proxy
-    surfaces as an HTTP 500.
-    """
-
-    def __init__(self, records: Sequence[Mock]):
-        self._records = tuple(records)
-        self.calls: list[dict[str, object]] = []
-
-    async def find_many(self, **kwargs: object) -> tuple[Mock, ...]:
-        inspect.signature(LiteLLM_VerificationTokenActions.find_many).bind(self, **kwargs)
-        self.calls.append(kwargs)
-        return self._records
 
 
 @pytest.mark.asyncio
@@ -1260,7 +1239,7 @@ async def test_list_tags_no_dynamic_tags():
 
 
 @pytest.mark.asyncio
-async def test_internal_user_list_tags_only_returns_tags_used_by_their_keys():
+async def test_internal_user_list_tags_only_returns_tags_used_by_their_keys(rust_auth_stores: RustAuthStores):
     """
     Internal users can view tag usage, but the tag list must be scoped to tags
     produced by API keys owned by the caller.
@@ -1282,10 +1261,9 @@ async def test_internal_user_list_tags_only_returns_tags_used_by_their_keys():
             mock_db = Mock()
             mock_prisma.db = mock_db
 
-            owned_key_record = Mock()
-            owned_key_record.token = "owned-key"
-            fake_token_table = FakeVerificationTokenTable([owned_key_record])
-            mock_db.litellm_verificationtoken = fake_token_table
+            rust_auth_stores.key_lookup.keys.append(
+                LiteLLM_VerificationToken(token="owned-key", user_id=mock_user_auth.user_id)
+            )
 
             mock_db.litellm_dailytagspend.group_by = AsyncMock(
                 return_value=[
@@ -1325,7 +1303,6 @@ async def test_internal_user_list_tags_only_returns_tags_used_by_their_keys():
                 "stored-owned-tag",
                 "dynamic-owned-tag",
             ]
-            assert fake_token_table.calls == [{"where": {"user_id": "internal-user-123"}}]
             mock_db.litellm_dailytagspend.group_by.assert_awaited_once_with(
                 by=["tag"],
                 where={
@@ -1345,7 +1322,7 @@ async def test_internal_user_list_tags_only_returns_tags_used_by_their_keys():
 
 
 @pytest.mark.asyncio
-async def test_internal_user_list_tags_does_not_500_on_unsupported_prisma_kwarg():
+async def test_internal_user_list_tags_does_not_500_on_unsupported_prisma_kwarg(rust_auth_stores: RustAuthStores):
     """
     Regression: /tag/list returned 500 for every internal user because the
     non-admin branch looked up the caller's keys with
@@ -1371,10 +1348,9 @@ async def test_internal_user_list_tags_does_not_500_on_unsupported_prisma_kwarg(
             mock_db = Mock()
             mock_prisma.db = mock_db
 
-            key_record = Mock()
-            key_record.token = "new-user-key"
-            fake_token_table = FakeVerificationTokenTable([key_record])
-            mock_db.litellm_verificationtoken = fake_token_table
+            rust_auth_stores.key_lookup.keys.append(
+                LiteLLM_VerificationToken(token="new-user-key", user_id=mock_user_auth.user_id)
+            )
 
             mock_db.litellm_dailytagspend.group_by = AsyncMock(return_value=[])
             mock_db.litellm_tagtable.find_many = AsyncMock(return_value=[])
@@ -1383,7 +1359,6 @@ async def test_internal_user_list_tags_does_not_500_on_unsupported_prisma_kwarg(
 
             assert response.status_code == 200, response.text
             assert response.json() == []
-            assert fake_token_table.calls == [{"where": {"user_id": "brand-new-internal-user"}}]
     finally:
         app.dependency_overrides.clear()
 
@@ -1429,7 +1404,7 @@ async def test_list_tags_with_date_range_filters_dynamic_tags():
 
 
 @pytest.mark.asyncio
-async def test_internal_user_tag_daily_activity_is_scoped_to_their_keys():
+async def test_internal_user_tag_daily_activity_is_scoped_to_their_keys(rust_auth_stores: RustAuthStores):
     """
     Internal users must not receive proxy-wide tag spend rows when viewing tag
     usage daily activity.
@@ -1455,10 +1430,9 @@ async def test_internal_user_tag_daily_activity_is_scoped_to_their_keys():
         mock_db = Mock()
         mock_prisma.db = mock_db
 
-        owned_key_record = Mock()
-        owned_key_record.token = "owned-key"
-        fake_token_table = FakeVerificationTokenTable([owned_key_record])
-        mock_db.litellm_verificationtoken = fake_token_table
+        rust_auth_stores.key_lookup.keys.append(
+            LiteLLM_VerificationToken(token="owned-key", user_id=mock_user_auth.user_id)
+        )
         mock_get_daily_activity.return_value = "daily-activity-response"
 
         result = await get_tag_daily_activity(
@@ -1468,14 +1442,15 @@ async def test_internal_user_tag_daily_activity_is_scoped_to_their_keys():
         )
 
         assert result == "daily-activity-response"
-        assert fake_token_table.calls == [{"where": {"user_id": "internal-user-123"}}]
         mock_get_daily_activity.assert_awaited_once()
         assert mock_get_daily_activity.await_args.kwargs["api_key"] == ["owned-key"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api_key", ["unowned-key", "unattributed", "raw:unattributed", "raw:raw:unattributed"])
-async def test_internal_user_tag_daily_activity_rejects_unowned_api_key_filter(api_key: str):
+async def test_internal_user_tag_daily_activity_rejects_unowned_api_key_filter(
+    api_key: str, rust_auth_stores: RustAuthStores
+):
     """
     If an internal user filters tag usage by an API key they do not own, the
     endpoint should return an empty scoped filter instead of exposing that key's
@@ -1502,10 +1477,9 @@ async def test_internal_user_tag_daily_activity_rejects_unowned_api_key_filter(a
         mock_db = Mock()
         mock_prisma.db = mock_db
 
-        owned_key_record = Mock()
-        owned_key_record.token = "owned-key"
-        fake_token_table = FakeVerificationTokenTable([owned_key_record])
-        mock_db.litellm_verificationtoken = fake_token_table
+        rust_auth_stores.key_lookup.keys.append(
+            LiteLLM_VerificationToken(token="owned-key", user_id=mock_user_auth.user_id)
+        )
         result = await get_tag_daily_activity(
             start_date="2025-01-01",
             end_date="2025-01-31",
@@ -1513,7 +1487,6 @@ async def test_internal_user_tag_daily_activity_rejects_unowned_api_key_filter(a
             user_api_key_dict=mock_user_auth,
         )
 
-        assert fake_token_table.calls == [{"where": {"user_id": "internal-user-123"}}]
         assert result.results == []
         assert result.metadata.total_spend == 0
         assert result.metadata.total_api_requests == 0
@@ -1547,8 +1520,6 @@ async def test_internal_user_tag_daily_activity_scopes_to_current_key_without_us
     ):
         mock_db = Mock()
         mock_prisma.db = mock_db
-        fake_token_table = FakeVerificationTokenTable([])
-        mock_db.litellm_verificationtoken = fake_token_table
         mock_get_daily_activity.return_value = "daily-activity-response"
 
         result = await get_tag_daily_activity(
@@ -1558,7 +1529,6 @@ async def test_internal_user_tag_daily_activity_scopes_to_current_key_without_us
         )
 
         assert result == "daily-activity-response"
-        assert fake_token_table.calls == []
         mock_get_daily_activity.assert_awaited_once()
         assert mock_get_daily_activity.await_args.kwargs["api_key"] == ["current-owned-key"]
 
@@ -1589,8 +1559,6 @@ async def test_internal_user_tag_daily_activity_without_any_scoped_keys_returns_
     ):
         mock_db = Mock()
         mock_prisma.db = mock_db
-        fake_token_table = FakeVerificationTokenTable([])
-        mock_db.litellm_verificationtoken = fake_token_table
 
         result = await get_tag_daily_activity(
             start_date="2025-01-01",
@@ -1601,7 +1569,6 @@ async def test_internal_user_tag_daily_activity_without_any_scoped_keys_returns_
         assert result.results == []
         assert result.metadata.total_spend == 0
         assert result.metadata.total_api_requests == 0
-        assert fake_token_table.calls == []
         mock_get_daily_activity.assert_not_awaited()
 
 
@@ -2099,16 +2066,17 @@ def test_tag_endpoints_answer_a_missing_or_duplicate_tag_with_its_own_status_not
 
 
 @pytest.mark.asyncio
-async def test_impersonated_internal_user_tag_activity_filter_excludes_actor_key() -> None:
+async def test_impersonated_internal_user_tag_activity_filter_excludes_actor_key(
+    rust_auth_stores: RustAuthStores,
+) -> None:
     from litellm.proxy.management_endpoints.tag_management_endpoints import get_tag_daily_activity_api_key_filter
 
     actor_token = "service-key-hash"
     subject_token = "subject-key-hash"
+    rust_auth_stores.key_lookup.keys.append(LiteLLM_VerificationToken(token=subject_token, user_id="internal-user"))
     prisma = cast(
         PrismaClient,
-        SimpleNamespace(
-            db=SimpleNamespace(litellm_verificationtoken=FakeVerificationTokenTable((Mock(token=subject_token),)))
-        ),
+        SimpleNamespace(db=SimpleNamespace()),
     )
     auth = UserAPIKeyAuth(
         api_key=actor_token,

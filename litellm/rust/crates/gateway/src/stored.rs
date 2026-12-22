@@ -146,7 +146,7 @@ impl StoredRows for Database {
     }
 
     async fn find_models(&self) -> Result<Vec<ProxyModel>, litellm_db::Error> {
-        ProxyModelRepository::new(self.clone()).find_all().await
+        ProxyModelRepository::new(self.clone()).find_all(true).await
     }
 
     async fn find_credentials(&self) -> Result<Vec<Credential>, litellm_db::Error> {

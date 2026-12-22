@@ -15,7 +15,7 @@ import datetime
 import itertools
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from functools import partial
@@ -158,6 +158,7 @@ from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.project_repository import ProjectRepository
+from litellm.repositories.proxy_model_repository import ProxyModelRepository
 from litellm.repositories.table_repositories import ModelTableRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.router import Router
@@ -677,9 +678,7 @@ async def _raise_on_invalid_credential_name(
         return
     if CredentialAccessor.find_credential(credential_name) is not None:
         return
-    stored_credential: Final = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_by_name(
-        credential_name
-    )
+    stored_credential: Final = await CredentialsRepository().find_by_name(credential_name, prefer_writer=True)
     if stored_credential is not None:
         return
     raise ProxyException(
@@ -977,8 +976,9 @@ async def _auto_router_capability_slot(
     member_write: MemberAutoRouterWrite | None = None,
     lock_model_row: bool = False,
     router_identity: _StrategyRouterIdentity | None = None,
-) -> AsyncGenerator[_ProxyModelTable, None]:
-    """Hand out the model table to write through while the row's claim on a licensed capability is settled.
+) -> AsyncGenerator[_ProxyModelTable | None, None]:
+    """Hand out the transaction's model table to write through while the row's claim on a licensed capability is
+    settled, or None when the write needs no transaction, which ``lock_model_row`` always opens.
 
     A write that leaves the row claiming a licensed capability under a limited license runs
     inside one transaction that takes an advisory lock in its own statement before counting
@@ -1014,7 +1014,7 @@ async def _auto_router_capability_slot(
     judges_tuning: Final = baselines is not None and is_mutable_tuned_candidate(tuning_candidate, baselines)
     checks_license: Final = member_write is not None or (limit is not None and (bool(capabilities) or judges_tuning))
     if not checks_license and not lock_model_row and router_identity is None:
-        yield _proxy_model_table(prisma_client)
+        yield None
         return
     transaction_client: Final = _ModelTransactionClient.model_validate(prisma_client.db)
     transaction: Final = (
@@ -2118,6 +2118,8 @@ async def _patch_model_once(
                 ),
                 lock_model_row=True,
             ) as table:
+                if table is None:
+                    raise RuntimeError("a locked model row is written inside a transaction")
                 locked_row: Final = await table.find_unique(where={"model_id": model_id})
                 if locked_row is not None and _dump_model_row(locked_row, exclude_none=True).deployment != db_model:
                     return _ModelRowChangedBeforeLock()
@@ -2266,13 +2268,8 @@ async def _set_model_blocked_status(
                 param=None,
             )
 
-        updated_model: Final = await ModelRepository(prisma_client).table.update(
-            where={"model_id": data.model_id},
-            data={
-                "blocked": blocked,
-                "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
-                "updated_at": cast(str, get_utc_datetime()),
-            },
+        updated_model: Final = await ProxyModelRepository().set_blocked(
+            data.model_id, blocked=blocked, written_by=user_api_key_dict.user_id or litellm_proxy_admin_name
         )
 
         live_before_reload: Final = live_model_ids_snapshot()
@@ -2301,7 +2298,7 @@ async def _set_model_blocked_status(
             live_after=reload_outcome.live_after,
         )
 
-        return updated_model  # pyright: ignore[reportReturnType]  # prisma row, coerced by this route's response_model
+        return updated_model  # pyright: ignore[reportReturnType]  # stored row, coerced by this route's response_model
 
     except Exception as e:
         verbose_proxy_logger.exception("Error in model %s: %s", action, e)
@@ -2387,7 +2384,7 @@ async def add_model_to_db(
     prisma_client: PrismaClient,
     new_encryption_key: str | None = None,
     should_create_model_in_db: bool = True,
-    slot: AbstractAsyncContextManager[_ProxyModelTable] | None = None,
+    slot: AbstractAsyncContextManager[_ProxyModelTable | None] | None = None,
 ) -> "_ProxyModelRow | LiteLLM_ProxyModelTable":
     # encrypt litellm params #
     _litellm_params_dict: Final = _STR_OBJECT_DICT.validate_python(
@@ -2403,13 +2400,16 @@ async def add_model_to_db(
             encrypt_value_helper(value=v, new_encryption_key=new_encryption_key) if isinstance(v, str) else v
         )
         model_params.litellm_params[k] = encrypted_value
+    litellm_params_json: Final = model_params.litellm_params.model_dump_json(exclude_none=True)
+    model_info_json: Final = model_params.model_info.model_dump_json(exclude_none=True)
+    written_by: Final = user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME
     _data: Final[dict] = {
         "model_id": model_params.model_info.id,
         "model_name": model_params.model_name,
-        "litellm_params": model_params.litellm_params.model_dump_json(exclude_none=True),
-        "model_info": model_params.model_info.model_dump_json(exclude_none=True),
-        "created_by": user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
-        "updated_by": user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+        "litellm_params": litellm_params_json,
+        "model_info": model_info_json,
+        "created_by": written_by,
+        "updated_by": written_by,
     }
     if model_params.model_info.id is not None:
         _data["model_id"] = model_params.model_info.id
@@ -2418,10 +2418,17 @@ async def add_model_to_db(
     _create_data: Final = cast("Mapping[str, object]", _data)  # cast-ok: str-keyed json payload built just above
     if not should_create_model_in_db:
         return LiteLLM_ProxyModelTable(**_data)
-    if slot is None:
-        return await _proxy_model_table(prisma_client).create(data=_create_data)
-    async with slot as table:
-        return await table.create(data=_create_data)
+    async with slot if slot is not None else nullcontext() as table:
+        if table is not None:
+            return await table.create(data=_create_data)
+        return await ProxyModelRepository().create(
+            model_id=model_params.model_info.id or str(uuid.uuid4()),
+            model_name=model_params.model_name,
+            litellm_params=litellm_params_json,
+            model_info=model_info_json,
+            blocked=bool(model_params.blocked),
+            written_by=written_by,
+        )
 
 
 _add_model_to_db: Final = add_model_to_db
@@ -2431,7 +2438,7 @@ async def add_team_model_to_db(
     model_params: Deployment,
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient,
-    slot: AbstractAsyncContextManager[_ProxyModelTable] | None = None,
+    slot: AbstractAsyncContextManager[_ProxyModelTable | None] | None = None,
 ) -> "_ProxyModelRow | LiteLLM_ProxyModelTable | None":
     """
     If 'team_id' is provided,

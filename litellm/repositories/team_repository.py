@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import require_attributes
-from litellm.models.team import LiteLLM_TeamTable, LiteLLM_TeamTableCachedObj, Member
+from litellm.models.team import LiteLLM_TeamTable, LiteLLM_TeamTableCachedObj, Member, TeamRoster
 from litellm.repositories import rust_database
 from litellm.repositories.base_repository import (
     BaseRepository,
@@ -180,10 +180,12 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
             return self._to_model(records[0])
         return None
 
-    async def find_by_organization_id(self, organization_id: str) -> list[LiteLLM_TeamTable]:
-        """Find all teams belonging to an organization."""
-        records: Final = await self.table.find_many(where={"organization_id": organization_id})
-        return self._to_model_list(records)
+    async def rosters_of_organization(self, organization_id: str) -> tuple[TeamRoster, ...]:
+        """The id and members of every team of the organization, from the writer when the repository was built for it."""
+        found: Final = await rust_database.required_repository(RustTeamRepository).rosters_of_organization(
+            organization_id, use_writer=self._use_writer
+        )
+        return tuple(TeamRoster.model_validate_json(team) for team in found)
 
     async def find_by_member(self, user_id: str) -> list[LiteLLM_TeamTable]:
         """Find all teams where user is a member."""

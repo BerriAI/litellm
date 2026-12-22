@@ -1,7 +1,6 @@
 """Tests for the credential management endpoints."""
 
 import asyncio
-import json
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from functools import reduce
@@ -15,9 +14,9 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
-from pydantic import TypeAdapter
 
 import litellm
+from litellm.constants import LITELLM_PROXY_ADMIN_NAME
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.litellm_logging import get_masked_values
 from litellm.llms.github_copilot.per_user_auth import _SESSION_CACHE, _session_cache_key
@@ -40,6 +39,8 @@ from litellm.proxy.credential_endpoints.endpoints import (
 from litellm.proxy.proxy_server import app
 from litellm.types.utils import CredentialItem
 
+pytestmark = pytest.mark.usefixtures("rust_auth_stores")
+
 client = TestClient(app)
 
 
@@ -48,7 +49,7 @@ def _as_admin():
 
 
 def _as_non_admin():
-    return UserAPIKeyAuth(api_key="test-key", user_role="internal_user")
+    return UserAPIKeyAuth(api_key="test-key", user_role="internal_user", user_id="internal-user")
 
 
 def _call_as(method: str, path: str, json_body: dict | None = None, auth=_as_admin):
@@ -80,12 +81,6 @@ def _list_credentials():
     return _call_as("GET", "/credentials")
 
 
-def _prisma_without_credential_rows() -> MagicMock:
-    prisma_client = MagicMock()
-    prisma_client.db.litellm_credentialstable.find_unique = AsyncMock(return_value=None)
-    return prisma_client
-
-
 @pytest.fixture
 def credential_store():
     """Stands the credential store up for one test: whether the database is reachable, what
@@ -99,9 +94,7 @@ def credential_store():
         llm_router: object | None = None,
         **repository_calls: AsyncMock,
     ) -> None:
-        patch(
-            "litellm.proxy.proxy_server.prisma_client", _prisma_without_credential_rows() if connected else None
-        ).start()
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock() if connected else None).start()
         patch("litellm.proxy.proxy_server.master_key", "sk-test-master").start()
         patch.object(litellm, "credential_list", list(in_memory)).start()
         app.dependency_overrides[get_llm_router] = lambda: llm_router
@@ -136,29 +129,10 @@ def _repository_holding(stored: CredentialItem | None):
         ),
     ):
         repository.return_value.find_by_name = AsyncMock(return_value=stored)
-        repository.return_value.create = AsyncMock(return_value=None)
+        repository.return_value.create = AsyncMock(return_value=True)
         repository.return_value.update_by_name = AsyncMock(return_value=None)
         repository.return_value.delete_by_name = AsyncMock(return_value=stored)
         yield repository.return_value
-
-
-def test_create_credential_write_omits_the_patch_only_deletion_field(restore_credential_list):
-    """Regression: CredentialItem.credential_values_to_delete is a PATCH-only field that
-    defaults to None on every other construction path. A bare .model_dump() (without
-    exclude_none) on the create path put a `credential_values_to_delete: null` key into the
-    Prisma write, which litellm_credentialstable has no column for."""
-    with _repository_holding(None) as repository:
-        response = _post_credential(
-            {
-                "credential_name": "new-cred",
-                "credential_values": {"api_key": "sk-new"},
-                "credential_info": {"custom_llm_provider": "openai"},
-            }
-        )
-
-    assert response.status_code == 200, response.text
-    written_data = repository.create.await_args.kwargs["data"]
-    assert "credential_values_to_delete" not in written_data
 
 
 def test_update_credential_answers_404_when_the_credential_does_not_exist(credential_store):
@@ -208,6 +182,32 @@ def test_update_credential_still_answers_200_on_a_successful_write(credential_st
     assert response.json()["success"] is True
 
 
+@pytest.mark.parametrize(
+    ("caller", "status", "author"),
+    [
+        (UserAPIKeyAuth(api_key="k", user_role="internal_user"), 403, None),
+        (UserAPIKeyAuth(api_key="k"), 403, None),
+        (UserAPIKeyAuth(api_key="k", user_role="internal_user", user_id="alice"), 200, "alice"),
+        (UserAPIKeyAuth(api_key="k", user_role="proxy_admin"), 200, LITELLM_PROXY_ADMIN_NAME),
+    ],
+    ids=["user_without_id", "role_less_key", "user", "admin_without_id"],
+)
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+def test_a_credential_write_is_never_recorded_under_an_admin_who_did_not_make_it(
+    method: str, caller: UserAPIKeyAuth, status: int, author: str | None
+):
+    body = {"credential_name": "shared", "credential_values": {"region": "us"}, "credential_info": {}}
+    stored = CredentialItem(credential_name="shared", credential_values={}, credential_info={})
+    with _repository_holding(stored if method == "PATCH" else None) as repository:
+        response = _call_as(
+            method, "/credentials" if method == "POST" else "/credentials/shared", body, auth=lambda: caller
+        )
+        write = repository.create if method == "POST" else repository.update_by_name
+
+    assert response.status_code == status, response.text
+    assert [call.kwargs["written_by"] for call in write.await_args_list] == ([] if author is None else [author])
+
+
 def _credential_row(display_name: str, api_key: str, name: str = "replicated") -> dict:
     return {
         "credential_name": name,
@@ -217,34 +217,15 @@ def _credential_row(display_name: str, api_key: str, name: str = "replicated") -
     }
 
 
-def _credentials_table(row: dict | None) -> SimpleNamespace:
-    return SimpleNamespace(
-        find_many=AsyncMock(),
-        create=AsyncMock(),
-        find_unique=AsyncMock(return_value=row),
-        update=AsyncMock(return_value=None),
-    )
-
-
-def test_update_credential_merges_onto_the_writer_row_not_a_lagging_replica(restore_credential_list):
+def test_update_credential_merges_onto_the_writer_row_not_a_lagging_replica(restore_credential_list, rust_auth_stores):
     """Regression: PATCH read the row through the read replica and wrote the merged row to the
     writer, so an edit inside the replica lag window wrote back the replica's older label and
     secrets, undoing a relabel or key rotation that had already committed."""
-    from litellm.proxy.db.prisma_client import PrismaWrapper
-    from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
-
-    writer_table = _credentials_table(_credential_row("Relabeled", "sk-B"))
-    reader_table = _credentials_table(_credential_row("Original", "sk-A"))
-    writer_inner = SimpleNamespace(litellm_credentialstable=writer_table)
-    reader_inner = SimpleNamespace(litellm_credentialstable=reader_table)
-    prisma_client = MagicMock()
-    prisma_client.db = RoutingPrismaWrapper(
-        writer=PrismaWrapper(original_prisma=writer_inner, iam_token_db_auth=False),
-        reader=PrismaWrapper(original_prisma=reader_inner, iam_token_db_auth=False),
-    )
+    rust_auth_stores.credential.writer = [_credential_row("Relabeled", "sk-B")]
+    rust_auth_stores.credential.rows = [_credential_row("Original", "sk-A")]
 
     with (
-        patch("litellm.proxy.proxy_server.prisma_client", prisma_client),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
         patch("litellm.proxy.proxy_server.master_key", "sk-test-master"),
     ):
         response = _patch_credential(
@@ -252,10 +233,9 @@ def test_update_credential_merges_onto_the_writer_row_not_a_lagging_replica(rest
         )
 
     assert response.status_code == 200, response.text
-    written = writer_table.update.await_args.kwargs["data"]
+    [written] = rust_auth_stores.credential.writer
     assert written["display_name"] == "Relabeled"
-    assert json.loads(written["credential_values"])["api_key"] == "sk-B"
-    reader_table.find_unique.assert_not_awaited()
+    assert written["credential_values"]["api_key"] == "sk-B"
 
 
 def _get_jwks(name: str):
@@ -315,7 +295,7 @@ def test_update_credential_deletion_removes_the_key_from_the_db_write(restore_cr
         )
 
     assert response.status_code == 200, response.text
-    written_values = json.loads(update_mock.await_args.kwargs["data"]["credential_values"])
+    written_values = update_mock.await_args.args[0].credential_values
     assert "anthropic_keycloak_client_id" not in written_values
     assert written_values["anthropic_identity_source"] == "keycloak"
 
@@ -399,7 +379,7 @@ def test_update_credential_leaves_untouched_fields_alone():
         )
 
     assert response.status_code == 200, response.text
-    written_values = json.loads(update_mock.await_args.kwargs["data"]["credential_values"])
+    written_values = update_mock.await_args.args[0].credential_values
     assert written_values["api_base"] == "https://api.anthropic.com"
 
 
@@ -417,7 +397,7 @@ def test_create_credential_never_stores_a_null_credential_value(restore_credenti
         )
 
     assert response.status_code == 200, response.text
-    written_values = json.loads(repository.create.await_args.kwargs["data"]["credential_values"])
+    written_values = repository.create.await_args.args[0].credential_values
     assert "anthropic_issuer_url" not in written_values
     assert "api_key" in written_values
 
@@ -441,7 +421,7 @@ def test_update_credential_never_stores_a_null_credential_value(restore_credenti
         )
 
     assert response.status_code == 200, response.text
-    written_values = json.loads(repository.update_by_name.await_args.kwargs["data"]["credential_values"])
+    written_values = repository.update_by_name.await_args.args[0].credential_values
     assert written_values["anthropic_keycloak_client_id"] == "old-client"
 
 
@@ -476,7 +456,6 @@ def test_update_credential_never_syncs_a_null_into_the_in_memory_credential(rest
     assert synced.credential_values["api_key"] == "sk-rotated"
 
 
-_WRITTEN_JSON: Final = TypeAdapter(dict[str, object])
 
 
 class _InstallCredentialStore(Protocol):
@@ -499,14 +478,14 @@ def _encrypted_row(served: CredentialItem) -> CredentialItem:
 
 
 def _written_values(update_by_name: AsyncMock) -> dict[str, object]:
-    written: Final = _WRITTEN_JSON.validate_json(update_by_name.await_args.kwargs["data"]["credential_values"])
+    written: Final = update_by_name.await_args.args[0].credential_values
     return {
         key: decrypt_value_helper(value, key) if isinstance(value, str) else value for key, value in written.items()
     }
 
 
 def _written_info(update_by_name: AsyncMock) -> dict[str, object]:
-    return _WRITTEN_JSON.validate_json(update_by_name.await_args.kwargs["data"]["credential_info"])
+    return update_by_name.await_args.args[0].credential_info
 
 
 def _serve_credential(
@@ -517,7 +496,7 @@ def _serve_credential(
     update_by_name = AsyncMock(return_value=None)
     credential_store(
         in_memory=(served,) if in_memory is None else in_memory,
-        find_by_name=AsyncMock(side_effect=lambda _name: _encrypted_row(served)),
+        find_by_name=AsyncMock(side_effect=lambda _name, **_: _encrypted_row(served)),
         update_by_name=update_by_name,
     )
     return update_by_name
@@ -1121,7 +1100,7 @@ class TestNonAdminCannotPersistWifFieldsOnCredential:
         )
 
         assert response.status_code == 200, response.text
-        written = json.loads(update_by_name.await_args.kwargs["data"]["credential_values"])
+        written = update_by_name.await_args.args[0].credential_values
         assert "anthropic_keycloak_token_url" in written, "the deployment's WIF field reaches the stored credential"
 
     def test_proxy_admin_can_update_a_credential_to_add_a_wif_destination(self):
@@ -1261,7 +1240,7 @@ class TestNonAdminCannotTouchAStoredWifCredential:
             )
 
         assert response.status_code == 200, response.text
-        written_values = json.loads(repository.update_by_name.await_args.kwargs["data"]["credential_values"])
+        written_values = repository.update_by_name.await_args.args[0].credential_values
         assert "anthropic_keycloak_token_url" not in written_values
 
     def test_proxy_admin_can_patch_a_stored_wif_credential(self, restore_credential_list):
@@ -1277,7 +1256,7 @@ class TestNonAdminCannotTouchAStoredWifCredential:
             )
 
         assert response.status_code == 200, response.text
-        written_values = json.loads(repository.update_by_name.await_args.kwargs["data"]["credential_values"])
+        written_values = repository.update_by_name.await_args.args[0].credential_values
         assert written_values["anthropic_keycloak_token_url"] is not None
 
     def test_non_admin_can_still_patch_a_credential_with_no_wif_fields_anywhere(self, restore_credential_list):
@@ -1514,7 +1493,7 @@ class TestManagementReadsTheStoredCredential:
     pod whose in-memory copy predates another pod's update it would act on superseded values."""
 
     @pytest.mark.asyncio
-    async def test_authoritative_hydrate_prefers_the_row_over_a_stale_memory_copy(self):
+    async def test_authoritative_hydrate_prefers_the_row_over_a_stale_memory_copy(self, rust_auth_stores):
         import litellm
         from litellm.proxy.common_utils.credential_hydration import (
             hydrate_named_credential,
@@ -1534,7 +1513,7 @@ class TestManagementReadsTheStoredCredential:
         }
 
         prisma = MagicMock()
-        prisma.db.litellm_credentialstable.find_unique = AsyncMock(return_value=row)
+        rust_auth_stores.credential.rows.append(row)
 
         with patch.object(litellm, "credential_list", [stale]):  # test-quality-ok: the stale copy under test
             served = await hydrate_named_credential("anthropic-wif", prisma)
@@ -1555,7 +1534,6 @@ class TestManagementReadsTheStoredCredential:
             credential_info={"custom_llm_provider": "anthropic"},
         )
         prisma = MagicMock()
-        prisma.db.litellm_credentialstable.find_unique = AsyncMock(return_value=None)
 
         with patch.object(
             litellm, "credential_list", [only_in_memory]
@@ -1571,7 +1549,7 @@ def test_delete_credential_answers_404_when_the_credential_does_not_exist(creden
     instead of raising, and the handler never looked. Deleting a name that was never stored
     answered 200 "Credential deleted successfully", so an operator scripting cleanup could not
     tell a real deletion from a typo."""
-    credential_store(delete_by_name=AsyncMock(return_value=None))
+    credential_store(delete_by_name=AsyncMock(return_value=False))
 
     response = _delete_credential("definitely-not-there")
 
@@ -1613,7 +1591,7 @@ def test_delete_credential_leaves_a_credential_that_only_exists_in_memory_in_pla
         credential_info={},
         source="config",
     )
-    credential_store(in_memory=(config_only,), delete_by_name=AsyncMock(return_value=None))
+    credential_store(in_memory=(config_only,), delete_by_name=AsyncMock(return_value=False))
 
     response = _delete_credential("from-config-yaml")
 
@@ -1659,15 +1637,9 @@ def _create_credential(body: dict):
     return _call_as("POST", "/credentials", body)
 
 
-class _UniqueViolation(Exception):
-    code = "P2002"
-
-
 def test_create_credential_answers_409_when_the_name_is_already_taken(credential_store):
     """Regression: the unique index used to surface as a Prisma 500 that callers string-matched."""
-    credential_store(
-        create=AsyncMock(side_effect=_UniqueViolation("Unique constraint failed on the fields: (`credential_name`)")),
-    )
+    credential_store(create=AsyncMock(return_value=False))
 
     response = _create_credential(
         {"credential_name": "aws_bedrock", "credential_values": {"aws_access_key_id": "new"}, "credential_info": {}},
@@ -1678,7 +1650,7 @@ def test_create_credential_answers_409_when_the_name_is_already_taken(credential
     assert message == (
         "Credential 'aws_bedrock' already exists. Update it with PATCH /credentials/aws_bedrock, or delete it first."
     ), f"the operator reads this message verbatim: {message}"
-    assert "Unique constraint" not in response.text, f"the Prisma internals must not leak: {response.text}"
+    assert litellm.credential_list == []
 
 
 def test_create_credential_still_answers_500_when_the_write_fails_for_another_reason(credential_store):
@@ -1693,7 +1665,7 @@ def test_create_credential_still_answers_500_when_the_write_fails_for_another_re
 
 def test_create_credential_still_answers_200_for_a_name_that_is_free(credential_store):
     find_by_name = AsyncMock()
-    credential_store(find_by_name=find_by_name, create=AsyncMock(return_value=None))
+    credential_store(find_by_name=find_by_name, create=AsyncMock(return_value=True))
 
     response = _create_credential(
         {"credential_name": "brand_new", "credential_values": {"aws_access_key_id": "new"}, "credential_info": {}},
@@ -1707,7 +1679,7 @@ def test_create_credential_still_answers_200_for_a_name_that_is_free(credential_
 def test_create_credential_stores_the_name_without_surrounding_whitespace(credential_store):
     """Regression for #46598: a padded name was stored verbatim, so the trimmed name a browser
     sends on delete and update never matched it."""
-    create: Final = AsyncMock(return_value=None)
+    create: Final = AsyncMock(return_value=True)
     credential_store(create=create)
 
     response: Final = _create_credential(
@@ -1719,14 +1691,14 @@ def test_create_credential_stores_the_name_without_surrounding_whitespace(creden
     )
 
     assert response.status_code == 200, response.text
-    assert create.await_args.kwargs["data"]["credential_name"] == "Openrouter 11/08"
+    assert create.await_args.args[0].credential_name == "Openrouter 11/08"
     served_names: Final = [credential.credential_name for credential in litellm.credential_list]
     assert served_names == ["Openrouter 11/08"], f"memory must serve the stored name: {served_names}"
 
 
 @pytest.mark.parametrize("blank_name", ("", "   ", "\t\n"))
 def test_create_credential_rejects_a_blank_name(credential_store, blank_name):
-    create: Final = AsyncMock(return_value=None)
+    create: Final = AsyncMock(return_value=True)
     credential_store(create=create)
 
     response: Final = _create_credential(
@@ -2056,7 +2028,7 @@ def test_update_credential_resolves_credential_values_from_model_id_like_create(
 
     assert response.status_code == 200, response.text
     router.registry.return_value.credentials.assert_called_once_with("deployment-1")
-    written = json.loads(update_by_name.await_args.kwargs["data"]["credential_values"])
+    written = update_by_name.await_args.args[0].credential_values
     assert set(written) == {"api_key"}
     assert written["api_key"] != "sk-old", "the deployment's values must replace the stored ones"
     assert written["api_key"] != "sk-from-deployment", "values are encrypted before they reach the table"
@@ -2108,9 +2080,9 @@ def test_update_credential_still_accepts_a_body_without_credential_values(creden
     )
 
     assert response.status_code == 200, response.text
-    written = update_by_name.await_args.kwargs["data"]
-    assert json.loads(written["credential_info"]) == {"custom_llm_provider": "openai"}
-    assert set(json.loads(written["credential_values"])) == {"api_key"}, "stored values survive an info-only patch"
+    written = update_by_name.await_args.args[0]
+    assert written.credential_info == {"custom_llm_provider": "openai"}
+    assert set(written.credential_values) == {"api_key"}, "stored values survive an info-only patch"
 
 
 from contextlib import contextmanager as _ctx
@@ -2476,7 +2448,6 @@ def test_deleting_the_credential_purges_user_connections(monkeypatch, credential
     table.delete_many = AsyncMock(return_value=None)
     prisma_client.db.litellm_userprovidercredentials = table
     prisma_client.writer_db = prisma_client.db
-    prisma_client.db.litellm_credentialstable.find_unique = AsyncMock(return_value=None)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
     monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
 
@@ -3064,7 +3035,7 @@ class TestCredentialDisplayName:
             )
 
         assert response.status_code == 200, response.text
-        assert repository.create.await_args.kwargs["data"]["display_name"] == "Prod OpenAI"
+        assert repository.create.await_args.args[0].display_name == "Prod OpenAI"
         assert [(c.credential_name, c.display_name) for c in litellm.credential_list] == [
             ("openai-prod", "Prod OpenAI")
         ]
@@ -3098,7 +3069,7 @@ class TestCredentialDisplayName:
             )
 
         assert response.status_code == 200, response.text
-        assert repository.create.await_args.kwargs["data"]["display_name"] == "x" * 255
+        assert repository.create.await_args.args[0].display_name == "x" * 255
 
     def test_patch_relabels_without_touching_the_name_or_the_values(self, restore_credential_list, monkeypatch):
         monkeypatch.setattr(litellm, "credential_list", [_labeled_credential()])
@@ -3107,11 +3078,10 @@ class TestCredentialDisplayName:
 
         assert response.status_code == 200, response.text
         repository.update_by_name.assert_awaited_once()
-        assert repository.update_by_name.await_args.args[0] == "openai-prod"
-        written = repository.update_by_name.await_args.kwargs["data"]
-        assert written["credential_name"] == "openai-prod"
-        assert written["display_name"] == "Staging OpenAI"
-        assert json.loads(written["credential_values"]) == {"api_key": "sk-old"}
+        written = repository.update_by_name.await_args.args[0]
+        assert written.credential_name == "openai-prod"
+        assert written.display_name == "Staging OpenAI"
+        assert written.credential_values == {"api_key": "sk-old"}
         assert [(c.credential_name, c.display_name, c.credential_values) for c in litellm.credential_list] == [
             ("openai-prod", "Staging OpenAI", {"api_key": "sk-old"})
         ]
@@ -3122,7 +3092,7 @@ class TestCredentialDisplayName:
             response = _patch_credential("openai-prod", {"credential_info": {"description": "rotated"}})
 
         assert response.status_code == 200, response.text
-        assert repository.update_by_name.await_args.kwargs["data"]["display_name"] == "Prod OpenAI"
+        assert repository.update_by_name.await_args.args[0].display_name == "Prod OpenAI"
         assert litellm.credential_list[0].display_name == "Prod OpenAI"
 
     def test_patch_with_null_display_name_clears_it(self, restore_credential_list, monkeypatch):
@@ -3131,9 +3101,7 @@ class TestCredentialDisplayName:
             response = _patch_credential("openai-prod", {"display_name": None, "credential_info": {}})
 
         assert response.status_code == 200, response.text
-        written = repository.update_by_name.await_args.kwargs["data"]
-        assert "display_name" in written
-        assert written["display_name"] is None
+        assert repository.update_by_name.await_args.args[0].display_name is None
         assert litellm.credential_list[0].display_name is None
 
     @pytest.mark.parametrize("display_name", ["", "   ", "x" * 256])
@@ -3164,21 +3132,20 @@ class TestCredentialDisplayName:
 
     @pytest.mark.parametrize("display_name", ["\U0001f600" * 255, "Prod\u00a0OpenAI", "Équipe 東京"])
     def test_patch_accepts_visible_unicode_up_to_the_limit_in_code_points(
-        self, restore_credential_list, monkeypatch, display_name
+        self, restore_credential_list, monkeypatch, rust_auth_stores, display_name
     ):
         monkeypatch.setattr(litellm, "credential_list", [_labeled_credential()])
-        table = _credentials_table(_credential_row("Prod OpenAI", "sk-old", name="openai-prod"))
-        prisma_client = MagicMock()
-        prisma_client.db = SimpleNamespace(litellm_credentialstable=table)
+        rust_auth_stores.credential.rows.append(_credential_row("Prod OpenAI", "sk-old", name="openai-prod"))
         with (
-            patch("litellm.proxy.proxy_server.prisma_client", prisma_client),
+            patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
             patch("litellm.proxy.proxy_server.master_key", "sk-test-master"),
         ):
             response = _patch_credential("openai-prod", {"display_name": display_name, "credential_info": {}})
 
         assert response.status_code == 200, response.text
-        assert table.update.await_args.kwargs["where"] == {"credential_name": "openai-prod"}
-        assert table.update.await_args.kwargs["data"]["display_name"] == display_name
+        assert [(row["credential_name"], row["display_name"]) for row in rust_auth_stores.credential.rows] == [
+            ("openai-prod", display_name)
+        ]
 
     def test_create_rejects_a_control_character_in_display_name(self, restore_credential_list):
         with _repository_holding(None) as repository:
@@ -3201,7 +3168,7 @@ class TestCredentialDisplayName:
             response = _patch_credential("openai-prod", {"display_name": "  Staging OpenAI  ", "credential_info": {}})
 
         assert response.status_code == 200, response.text
-        assert repository.update_by_name.await_args.kwargs["data"]["display_name"] == "Staging OpenAI"
+        assert repository.update_by_name.await_args.args[0].display_name == "Staging OpenAI"
         assert litellm.credential_list[0].display_name == "Staging OpenAI"
 
     def test_patch_treats_an_empty_credential_name_as_omitted(self, restore_credential_list, monkeypatch):
@@ -3212,8 +3179,7 @@ class TestCredentialDisplayName:
             )
 
         assert response.status_code == 200, response.text
-        assert repository.update_by_name.await_args.args[0] == "openai-prod"
-        assert repository.update_by_name.await_args.kwargs["data"]["credential_name"] == "openai-prod"
+        assert repository.update_by_name.await_args.args[0].credential_name == "openai-prod"
 
     def test_patch_rejects_a_different_credential_name_and_changes_nothing(self, restore_credential_list, monkeypatch):
         monkeypatch.setattr(litellm, "credential_list", [_labeled_credential()])
@@ -3259,7 +3225,7 @@ class TestCredentialDisplayName:
         assert [(c.credential_name, c.credential_values) for c in litellm.credential_list] == [
             ("openai-prod", {"api_key": "sk-new"})
         ]
-        assert json.loads(repository.update_by_name.await_args.kwargs["data"]["credential_info"]) == expected_info
+        assert repository.update_by_name.await_args.args[0].credential_info == expected_info
         assert litellm.credential_list[0].credential_info == expected_info
 
     def test_patch_on_a_config_credential_is_rejected_as_config_owned(self, restore_credential_list, monkeypatch):
@@ -3338,7 +3304,7 @@ class TestCredentialDisplayName:
             response = _patch_credential("openai-prod", {"display_name": "Prod", "credential_info": {}})
 
         assert response.status_code == 200, response.text
-        assert repository.update_by_name.await_args.kwargs["data"]["display_name"] == "Prod"
+        assert repository.update_by_name.await_args.args[0].display_name == "Prod"
 
     def test_reads_return_display_name_and_source(self, restore_credential_list, monkeypatch):
         config_credential = CredentialItem(
@@ -3432,7 +3398,7 @@ class TestCredentialWritesHoldTheReconcileLock:
     async def test_create_credential_waits_for_an_in_flight_reload(
         self, monkeypatch: pytest.MonkeyPatch, credential_store: Callable[..., None]
     ) -> None:
-        credential_store(create=AsyncMock(return_value=None))
+        credential_store(create=AsyncMock(return_value=True))
 
         async def call_endpoint() -> dict[str, object]:
             return await create_credential(
@@ -3638,7 +3604,7 @@ def test_uploaded_app_key_is_encrypted_at_rest_and_masked_on_read(
         }
     )
     assert response.status_code == 200, response.text
-    encrypted: Final = json.loads(create.call_args.kwargs["data"]["credential_values"])[
+    encrypted: Final = create.call_args.args[0].credential_values[
         "github_copilot_app_private_key"
     ]
     assert app_pem not in encrypted
@@ -3677,7 +3643,7 @@ def test_uploaded_app_key_replaces_reference_with_explicit_deletion(
         "github_copilot_app_installation_id": "123",
         "github_copilot_app_private_key": app_pem,
     }
-    assert app_pem not in update.await_args.kwargs["data"]["credential_values"]
+    assert app_pem not in update.await_args.args[0].credential_values.values()
 
 
 @pytest.mark.parametrize("blank", ["", "   "])

@@ -6,6 +6,7 @@ logs every lookup, and raises a row that is an exception. Threads porting more a
 another field of ``RustAuthStores``.
 """
 
+import inspect
 import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
@@ -20,6 +21,7 @@ from litellm.proxy._types import (
     LiteLLM_OrganizationTable,
     LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
+    LiteLLM_VerificationToken,
     LiteLLM_VerificationTokenView,
     UserAPIKeyAuth,
 )
@@ -29,15 +31,18 @@ from litellm.rust_bridge._rust import (
     RustAgentIdentityRepository,
     RustAuditLogRepository,
     RustBudgetRepository,
+    RustCredentialRepository,
     RustDatabaseFailure,
     RustEndUserRepository,
     RustJwtKeyMappingRepository,
+    RustKeyLookupRepository,
     RustKeyOwnersRepository,
     RustKeyRepository,
     RustModelAccessGroupRepository,
     RustObjectPermissionRepository,
     RustOrganizationRepository,
     RustProjectRepository,
+    RustProxyModelRepository,
     RustSpendLogRepository,
     RustTagRepository,
     RustTeamMembershipRepository,
@@ -277,12 +282,160 @@ class FakeBudgetStore:
         return await self.find_end_user_default_budget(budget_id)
 
 
+@dataclass
+class FakeCredentialStore:
+    """``LiteLLM_CredentialsTable`` rows. A read that prefers the writer sees ``writer`` when it is set, and logs
+    its name with True."""
+
+    rows: list[Mapping[str, object]] = field(default_factory=list)
+    writer: list[Mapping[str, object]] | None = None
+    lookups: list[tuple[str, bool]] = field(default_factory=list)
+
+    def _side(self, prefer_writer: bool) -> list[Mapping[str, object]]:
+        return self.writer if prefer_writer and self.writer is not None else self.rows
+
+    async def find_all(self) -> list[str]:
+        return [to_json(row).decode() for row in self._side(True)]
+
+    async def find_by_name(self, credential_name: str, *, prefer_writer: bool = False) -> str | None:
+        self.lookups.append((credential_name, prefer_writer))
+        return _json(
+            next((row for row in self._side(prefer_writer) if row["credential_name"] == credential_name), None)
+        )
+
+    async def insert(
+        self,
+        *,
+        credential_name: str,
+        display_name: str | None,
+        credential_values: str,
+        credential_info: str,
+        written_by: str,
+    ) -> bool:
+        stored: Final = self._side(True)
+        if any(row["credential_name"] == credential_name for row in stored):
+            return False
+        stored.append(
+            {
+                "credential_name": credential_name,
+                "display_name": display_name,
+                "credential_values": json.loads(credential_values),
+                "credential_info": json.loads(credential_info),
+                "written_by": written_by,
+            }
+        )
+        return True
+
+    async def update(
+        self,
+        *,
+        credential_name: str,
+        display_name: str | None,
+        credential_values: str,
+        credential_info: str,
+        written_by: str,
+    ) -> bool:
+        if not await self.delete(credential_name):
+            return False
+        return await self.insert(
+            credential_name=credential_name,
+            display_name=display_name,
+            credential_values=credential_values,
+            credential_info=credential_info,
+            written_by=written_by,
+        )
+
+    async def delete(self, credential_name: str) -> bool:
+        stored: Final = self._side(True)
+        kept: Final = [row for row in stored if row["credential_name"] != credential_name]
+        removed: Final = len(kept) < len(stored)
+        stored[:] = kept
+        return removed
+
+
 _END_USER_RESTRICTIONS: Sequence[str] = (
     "budget_id",
     "allowed_model_region",
     "default_model",
     "object_permission_id",
 )
+
+
+@dataclass
+class FakeProxyModelStore:
+    """``LiteLLM_ProxyModelTable`` rows. A read that does not prefer the writer sees ``replica`` when it is set.
+    ``error`` is raised by the next read.
+
+    A test that hands the proxy a Prisma double with a model table also sees each write there, as a ``create`` or an
+    ``update`` with the same columns, so that double's side effects still decide how the write ends."""
+
+    rows: list[Mapping[str, object]] = field(default_factory=list)
+    replica: list[Mapping[str, object]] | None = None
+    error: Exception | None = None
+
+    async def find_all(self, *, prefer_writer: bool = False) -> list[str]:
+        error, self.error = self.error, None
+        if error is not None:
+            raise error
+        return [
+            to_json(row).decode()
+            for row in (self.replica if self.replica is not None and not prefer_writer else self.rows)
+        ]
+
+    @staticmethod
+    async def _write_to_prisma_double(action: str, **arguments: object) -> None:
+        from litellm.proxy import proxy_server
+
+        table: Final = getattr(getattr(proxy_server.prisma_client, "db", None), "litellm_proxymodeltable", None)
+        outcome: Final = getattr(table, action, lambda **_: None)(**arguments)
+        if inspect.isawaitable(outcome):
+            await outcome
+
+    async def insert(
+        self,
+        *,
+        model_id: str,
+        model_name: str,
+        litellm_params: str,
+        model_info: str,
+        blocked: bool,
+        written_by: str,
+    ) -> str | None:
+        columns: Final = {"model_id": model_id, "model_name": model_name, "blocked": blocked}
+        await self._write_to_prisma_double(
+            "create",
+            data={
+                **columns,
+                "litellm_params": litellm_params,
+                "model_info": model_info,
+                "created_by": written_by,
+                "updated_by": written_by,
+            },
+        )
+        if any(row["model_id"] == model_id for row in self.rows):
+            return None
+        row: Final = {
+            **proxy_model_row(model_id, created_by=written_by),
+            **columns,
+            "litellm_params": json.loads(litellm_params),
+            "model_info": json.loads(model_info),
+        }
+        self.rows.append(row)
+        return to_json(row).decode()
+
+    async def _update(self, model_id: str, data: Mapping[str, object]) -> str | None:
+        await self._write_to_prisma_double("update", where={"model_id": model_id}, data=data)
+        stored: Final = next((index for index, row in enumerate(self.rows) if row["model_id"] == model_id), None)
+        if stored is None:
+            return None
+        self.rows[stored] = {**self.rows[stored], **data}
+        return to_json(self.rows[stored]).decode()
+
+    async def set_blocked(self, model_id: str, *, blocked: bool, written_by: str) -> str | None:
+        return await self._update(model_id, {"blocked": blocked, "updated_by": written_by})
+
+    async def set_model_info(self, model_id: str, model_info: str) -> bool:
+        return await self._update(model_id, {"model_info": json.loads(model_info)}) is not None
 
 
 @dataclass
@@ -321,7 +474,8 @@ class FakeUserStore:
     A sign-in resolves to the row of its own id only: the SSO id and email fallbacks and their linking are the Rust
     repository's, tested against Postgres there. A writer read sees ``writer`` when it is set, else ``rows``; a row
     that is an exception is raised. ``sign_ins`` logs each resolve as its arguments and whether it read the writer,
-    and ``inserts`` each insert as its arguments.
+    and ``inserts`` each insert as its arguments. ``lens`` holds the ``opted_out`` and ``excluded`` settings of the
+    users that have a row, and ``blocked_lens_owners_answer`` stands in for the lookup of blocked owners when set.
     """
 
     rows: MutableMapping[str, Mapping[str, object] | Exception] = field(default_factory=dict)
@@ -330,6 +484,8 @@ class FakeUserStore:
     sign_ins: list[tuple[Mapping[str, object], bool]] = field(default_factory=list)
     email_checks: list[tuple[str, str]] = field(default_factory=list)
     inserts: list[Mapping[str, object]] = field(default_factory=list)
+    lens: dict[str, Mapping[str, bool]] = field(default_factory=dict)
+    blocked_lens_owners_answer: Callable[[frozenset[str]], Awaitable[Sequence[str]]] | None = None
 
     def _source(self, writer: bool) -> MutableMapping[str, Mapping[str, object] | Exception]:
         return self.writer if writer and self.writer is not None else self.rows
@@ -364,6 +520,29 @@ class FakeUserStore:
         if isinstance(row, Exception):
             raise row
         return None if row is None else to_json({"organization_memberships": [], **row}).decode()
+
+    async def lens_privacy(self, user_id: str) -> str | None:
+        return None if user_id not in self.lens else json.dumps(self.lens[user_id])
+
+    async def set_lens_privacy(
+        self, user_id: str, *, opted_out: bool | None = None, excluded: bool | None = None
+    ) -> str | None:
+        if user_id in self.lens:
+            changes: Final = {"opted_out": opted_out, "excluded": excluded}
+            self.lens[user_id] = {
+                **self.lens[user_id],
+                **{setting: value for setting, value in changes.items() if value is not None},
+            }
+        return await self.lens_privacy(user_id)
+
+    async def lens_exclusions(self, cursor: str | None, limit: int) -> list[str]:
+        excluded: Final = sorted(user for user, privacy in self.lens.items() if privacy["excluded"])
+        return [user for user in excluded if cursor is None or user > cursor][:limit]
+
+    async def blocked_lens_owners(self, user_ids: Sequence[str]) -> Sequence[str]:
+        if self.blocked_lens_owners_answer is not None:
+            return await self.blocked_lens_owners_answer(frozenset(user_ids))
+        return [user for user in user_ids if user in self.lens and any(self.lens[user].values())]
 
     async def email_belongs_to_another_user(self, user_email: str, user_id: str) -> bool:
         self.email_checks.append((user_email, user_id))
@@ -532,6 +711,15 @@ class FakeTeamStore:
 
     async def find_up_to_two_by_alias(self, alias: str) -> list[str]:
         return _answers_by_alias(self.rows, "team_alias", alias, LiteLLM_TeamTable)
+
+    async def rosters_of_organization(self, organization_id: str, *, use_writer: bool = False) -> list[str]:
+        source: Final = self.writer if use_writer and self.writer is not None else self.rows
+        teams: Final = [LiteLLM_TeamTable.model_validate(team) for team in source.values()]
+        return [
+            team.model_dump_json(include={"team_id", "members_with_roles"})
+            for team in teams
+            if team.organization_id == organization_id
+        ]
 
 
 @dataclass
@@ -733,6 +921,46 @@ class FakeSpendLogStore:
 
 
 @dataclass
+class FakeKeyLookupStore:
+    """The virtual keys the lookups by alias, user, team and project see, newest first."""
+
+    keys: list[LiteLLM_VerificationToken] = field(default_factory=list)
+    error: Exception | None = None
+
+    def _matching(self, **columns: object) -> list[LiteLLM_VerificationToken]:
+        if self.error is not None:
+            raise self.error
+        return [key for key in self.keys if all(getattr(key, name) == value for name, value in columns.items())]
+
+    async def alias_in_use(self, key_alias: str, *, except_token: str | None = None) -> bool:
+        return any(key.token != except_token for key in self._matching(key_alias=key_alias))
+
+    async def tokens_of_user(self, user_id: str) -> list[str]:
+        return [key.token for key in self._matching(user_id=user_id) if key.token is not None]
+
+    async def count_of_project(self, project_id: str) -> int:
+        return len(self._matching(project_id=project_id))
+
+    async def limits_of_team(self, team_id: str) -> list[str]:
+        return [
+            key.model_dump_json(include={"token", "tpm_limit", "rpm_limit", "metadata"})
+            for key in self._matching(team_id=team_id)
+        ]
+
+    async def newest_reusable_token(self, user_id: str, team_id: str | None, *, ui_session_team_id: str) -> str | None:
+        return next(
+            (
+                key.token
+                for key in self._matching(user_id=user_id, team_id=team_id, expires=None)
+                if key.team_id != ui_session_team_id
+                and key.blocked is not True
+                and key.metadata.get("auto_registered") is not True
+            ),
+            None,
+        )
+
+
+@dataclass
 class FakeKeyOwnersStore:
     """The auth prefetch's one-statement read: answers ``rows`` (a missing key reads as no row) and logs the ids
     each call asked for, in ``(user, team, membership user, organization, project)`` order."""
@@ -758,21 +986,44 @@ class FakeKeyOwnersStore:
         )
 
 
+def proxy_model_row(
+    model_id: str,
+    model_name: str = "gpt-4o",
+    litellm_params: object = None,
+    model_info: object = None,
+    created_by: str = "admin",
+) -> Mapping[str, object]:
+    return {
+        "model_id": model_id,
+        "model_name": model_name,
+        "litellm_params": litellm_params if litellm_params is not None else {"model": "openai/gpt-4o"},
+        "model_info": model_info,
+        "blocked": False,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "created_by": created_by,
+        "updated_at": "2026-01-01T00:00:00+00:00",
+        "updated_by": created_by,
+    }
+
+
 @dataclass
 class RustAuthStores:
     key: FakeKeyStore = field(default_factory=FakeKeyStore)
+    key_lookup: FakeKeyLookupStore = field(default_factory=FakeKeyLookupStore)
     key_owners: FakeKeyOwnersStore = field(default_factory=FakeKeyOwnersStore)
     jwt_key_mapping: FakeJwtKeyMappingStore = field(default_factory=FakeJwtKeyMappingStore)
     agent_identity: FakeAgentIdentityStore = field(default_factory=FakeAgentIdentityStore)
     audit_log: FakeAuditLogStore = field(default_factory=FakeAuditLogStore)
     model_access_group: FakeModelAccessGroupStore = field(default_factory=FakeModelAccessGroupStore)
     budget: FakeBudgetStore = field(default_factory=FakeBudgetStore)
+    credential: FakeCredentialStore = field(default_factory=FakeCredentialStore)
     end_user: FakeEndUserStore = field(default_factory=FakeEndUserStore)
     user: FakeUserStore = field(default_factory=FakeUserStore)
     team: FakeTeamStore = field(default_factory=FakeTeamStore)
     team_membership: FakeTeamMembershipStore = field(default_factory=FakeTeamMembershipStore)
     organization: FakeOrganizationStore = field(default_factory=FakeOrganizationStore)
     project: RustStoreRows = field(default_factory=RustStoreRows)
+    proxy_model: FakeProxyModelStore = field(default_factory=FakeProxyModelStore)
     tag: TagRows = field(default_factory=TagRows)
     access_group: RustStoreRows = field(default_factory=RustStoreRows)
     object_permission: RustStoreRows = field(default_factory=RustStoreRows)
@@ -781,18 +1032,21 @@ class RustAuthStores:
     def by_kind(self) -> Mapping[Callable[..., object], object]:
         return {
             RustKeyRepository: FakeKeyReader(self.key),
+            RustKeyLookupRepository: self.key_lookup,
             RustKeyOwnersRepository: self.key_owners,
             RustJwtKeyMappingRepository: self.jwt_key_mapping,
             RustAgentIdentityRepository: self.agent_identity,
             RustAuditLogRepository: self.audit_log,
             RustModelAccessGroupRepository: self.model_access_group,
             RustBudgetRepository: self.budget,
+            RustCredentialRepository: self.credential,
             RustEndUserRepository: self.end_user,
             RustUserRepository: self.user,
             RustTeamRepository: self.team,
             RustTeamMembershipRepository: self.team_membership,
             RustOrganizationRepository: self.organization,
             RustProjectRepository: FakeProjectStore(self.project),
+            RustProxyModelRepository: self.proxy_model,
             RustTagRepository: FakeTagStore(self.tag),
             RustAccessGroupRepository: FakeAccessGroupStore(self.access_group),
             RustObjectPermissionRepository: FakeObjectPermissionStore(self.object_permission),

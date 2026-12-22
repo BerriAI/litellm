@@ -45,6 +45,7 @@ from litellm.repositories.subscription_account_repository import (
 )
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
+from litellm.rust_bridge._rust import RustTeamRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
@@ -849,16 +850,30 @@ class TestTeamRepository:
         assert team.team_id == "team-1"
 
     @pytest.mark.asyncio
-    async def test_find_by_organization_id(self, repo):
-        repo._prisma_client.db.litellm_teamtable._records["team-1"] = {
-            "team_id": "team-1",
-            "organization_id": "org-1",
-            "admins": [],
-            "members": [],
-            "models": [],
-        }
-        teams = await repo.find_by_organization_id("org-1")
-        assert len(teams) == 1
+    @pytest.mark.parametrize(
+        ("stored", "members"),
+        (
+            ([{"role": "admin", "user_id": "ü"}], ("ü",)),
+            ('[{"role": "user", "user_id": "u"}]', ("u",)),
+            ({}, ()),
+            (None, ()),
+        ),
+        ids=("list", "json text", "column default", "null"),
+    )
+    async def test_rosters_of_organization_reads_every_stored_shape_of_the_members(
+        self, monkeypatch: pytest.MonkeyPatch, stored: object, members: tuple[str, ...]
+    ) -> None:
+        store = MagicMock()
+        store.rosters_of_organization = AsyncMock(
+            return_value=[json.dumps({"team_id": "team-1", "members_with_roles": stored})]
+        )
+        monkeypatch.setattr(rust_database, "repository", {RustTeamRepository: store}.get)
+
+        (roster,) = await TeamRepository(MagicMock(), use_writer=True).rosters_of_organization("org-1")
+
+        store.rosters_of_organization.assert_awaited_once_with("org-1", use_writer=True)
+        assert roster.team_id == "team-1"
+        assert tuple(member.user_id for member in roster.members_with_roles) == members
 
     @pytest.mark.asyncio
     async def test_find_by_member(self, repo):
@@ -1468,99 +1483,87 @@ class TestObjectPermissionRepository:
 class TestCredentialsRepository:
     @pytest.fixture
     def repo(self):
-        client = MockPrismaClient()
-        return CredentialsRepository(client)
+        return CredentialsRepository()
 
-    def test_table_is_wrapped_for_config_sync(self, repo):
-        from litellm.proxy.common_utils.config_sync_pubsub import (
-            _PublishOnWriteActions,
-        )
+    @pytest.fixture
+    def published(self, monkeypatch):
+        messages = []
 
-        table = repo.table
-        assert isinstance(table, _PublishOnWriteActions)
-        assert table._actions is repo.prisma_client.db.litellm_credentialstable
+        async def publish(redis_cache, object_type, model_ids=()):
+            messages.append(object_type)
+
+        monkeypatch.setattr("litellm.proxy.common_utils.config_sync_pubsub.publish_config_change", publish)
+        return messages
 
     @pytest.mark.asyncio
-    async def test_create(self, repo):
-        record = await repo.create(
-            data={
-                "credential_name": "my-api-key",
+    async def test_find_by_name_returns_stored_values_without_decryption(self, repo, rust_auth_stores):
+        rust_auth_stores.credential.rows.append(
+            {
+                "credential_name": "my-key",
+                "display_name": "My Key",
                 "credential_values": {"api_key": "encrypted_secret"},
                 "credential_info": {"provider": "openai"},
-                "created_by": "admin",
-                "updated_by": "admin",
             }
         )
-        assert record.credential_name == "my-api-key"
-        cred = repo._to_model(record)
-        assert cred.credential_name == "my-api-key"
-        assert cred.credential_info == {"provider": "openai"}
-        assert cred.credential_values == {"api_key": "encrypted_secret"}
 
-    @pytest.mark.asyncio
-    async def test_find_by_name_returns_stored_values_without_decryption(self, repo):
-        repo._prisma_client.db.litellm_credentialstable._records["my-key"] = {
-            "credential_id": "cred-1",
-            "credential_name": "my-key",
-            "display_name": "My Key",
-            "credential_values": {"api_key": "encrypted_secret"},
-            "credential_info": {"provider": "openai"},
-        }
         cred = await repo.find_by_name("my-key")
+
         assert isinstance(cred, CredentialItem)
         assert cred.display_name == "My Key"
         assert cred.credential_values == {"api_key": "encrypted_secret"}
         assert cred.credential_info == {"provider": "openai"}
 
     @pytest.mark.asyncio
-    async def test_find_by_name_missing(self, repo):
+    async def test_find_by_name_missing(self, repo, rust_auth_stores):
         assert await repo.find_by_name("nonexistent") is None
 
     @pytest.mark.asyncio
-    async def test_update_by_name(self, repo):
-        repo._prisma_client.db.litellm_credentialstable._records["my-key"] = {
-            "credential_id": "cred-1",
-            "credential_name": "my-key",
-            "credential_values": {"api_key": "old"},
-            "credential_info": {},
-        }
-        await repo.update_by_name(
-            "my-key",
-            data={"credential_values": {"api_key": "new"}, "updated_by": "admin"},
+    async def test_reads_answer_empty_objects_for_null_json_columns(self, repo, rust_auth_stores):
+        rust_auth_stores.credential.rows.append(
+            {"credential_name": "k1", "display_name": None, "credential_values": None, "credential_info": None}
         )
-        cred = await repo.find_by_name("my-key")
-        assert cred.credential_values == {"api_key": "new"}
+
+        found = [await repo.find_by_name("k1"), *await repo.find_all()]
+
+        assert [(cred.credential_values, cred.credential_info) for cred in found] == [({}, {}), ({}, {})]
 
     @pytest.mark.asyncio
-    async def test_delete_by_name(self, repo):
-        repo._prisma_client.db.litellm_credentialstable._records["my-key"] = {
-            "credential_id": "cred-1",
-            "credential_name": "my-key",
-            "credential_values": {"api_key": "secret"},
-            "credential_info": {},
-        }
-        await repo.delete_by_name("my-key")
-        assert await repo.find_by_name("my-key") is None
+    async def test_find_by_name_reads_a_replica_unless_the_writer_is_preferred(self, repo, rust_auth_stores):
+        row = {"credential_name": "k1", "credential_info": {}}
+        rust_auth_stores.credential.rows = [{**row, "credential_values": {"api_key": "replica"}}]
+        rust_auth_stores.credential.writer = [{**row, "credential_values": {"api_key": "writer"}}]
+
+        replica = await repo.find_by_name("k1")
+        writer = await repo.find_by_name("k1", prefer_writer=True)
+
+        assert replica.credential_values == {"api_key": "replica"}
+        assert writer.credential_values == {"api_key": "writer"}
 
     @pytest.mark.asyncio
-    async def test_find_all(self, repo):
-        repo._prisma_client.db.litellm_credentialstable._records["k1"] = {
-            "credential_name": "k1",
-            "credential_values": {"api_key": "a"},
-            "credential_info": {},
-        }
-        repo._prisma_client.db.litellm_credentialstable._records["k2"] = {
-            "credential_name": "k2",
-            "credential_values": {"api_key": "b"},
-            "credential_info": {},
-        }
-        records = await repo.find_all()
-        assert len(records) == 2
+    async def test_a_write_stores_the_credential_and_tells_other_pods_only_when_it_changed_a_row(
+        self, repo, rust_auth_stores, published
+    ):
+        credential = CredentialItem(
+            credential_name="my-key", credential_values={"api_key": "old", "n": None}, credential_info={}
+        )
+        relabeled = credential.model_copy(update={"display_name": "Équipe 東京", "credential_values": {"api_key": "new"}})
 
-    def test_prisma_client_none_raises(self):
-        repo = CredentialsRepository(None)
-        with pytest.raises(RuntimeError, match="No DB Connected"):
-            _ = repo.table
+        outcomes = [
+            await repo.update_by_name(credential, written_by="admin"),
+            await repo.create(credential, written_by="admin"),
+            await repo.create(relabeled, written_by="admin"),
+        ]
+        created = await repo.find_by_name("my-key")
+        outcomes.append(await repo.update_by_name(relabeled, written_by="editor"))
+        updated = await repo.find_by_name("my-key")
+        outcomes.append(await repo.delete_by_name("my-key"))
+        outcomes.append(await repo.delete_by_name("my-key"))
+
+        assert outcomes == [False, True, False, True, True, False]
+        assert created == credential
+        assert updated == relabeled
+        assert rust_auth_stores.credential.rows == []
+        assert published == ["litellm_credentialstable"] * 3
 
 
 class TestConfigRepository:

@@ -2177,8 +2177,7 @@ async def merge_placeholder(
         resolved: Final = tuple(
             other for other in await _users_named_by_member_value(user_id, prisma_client, take=None) if other != user_id
         )
-        owned_keys: Final[_UserIdWhere] = {"user_id": user_id}
-        keys: Final = await _table(VerificationTokenRepository(prisma_client)).find_many(where=owned_keys)
+        keys: Final = await VerificationTokenRepository(prisma_client).tokens_of_user(user_id)
         rejection: Final = _placeholder_rejection(placeholder, resolved, len(keys))
         if rejection is not None:
             detail: Final[ScimErrorDetail] = {"error": rejection}
