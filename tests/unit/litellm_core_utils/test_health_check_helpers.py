@@ -1053,19 +1053,35 @@ async def test_ahealth_check_anthropic_messages_mode_keeps_caller_supplied_messa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("model_info", "expected_cap"),
+    ("model_info", "expected_fields"),
     (
         ({"mode": "responses"}, {"max_output_tokens": 16}),
         ({"mode": "responses", "health_check_max_tokens": 64}, {"max_output_tokens": 64}),
         ({"mode": "responses", "health_check_max_tokens": 4}, {"max_output_tokens": 16}),
         ({"mode": "responses", "health_check_params": {"max_output_tokens": 128}}, {"max_output_tokens": 128}),
         ({"mode": "responses", "health_check_supports_max_tokens": False}, {}),
+        (
+            {"mode": "responses", "health_check_reasoning_effort": "low"},
+            {"max_output_tokens": 16, "reasoning": {"effort": "low"}},
+        ),
+        (
+            {"mode": "responses", "health_check_reasoning_effort": {"effort": "none", "summary": "auto"}},
+            {"max_output_tokens": 16, "reasoning": {"effort": "none", "summary": "auto"}},
+        ),
     ),
-    ids=["default", "operator_override", "below_provider_minimum", "explicit_max_output_tokens", "cap_disabled"],
+    ids=[
+        "default",
+        "operator_override",
+        "below_provider_minimum",
+        "explicit_max_output_tokens",
+        "cap_disabled",
+        "reasoning_effort",
+        "reasoning_effort_object",
+    ],
 )
-async def test_responses_health_check_sends_the_probe_cap_as_max_output_tokens(
+async def test_responses_health_check_sends_the_probe_knobs_in_the_responses_shape(
     model_info: dict[str, object],
-    expected_cap: dict[str, int],
+    expected_fields: dict[str, object],
 ) -> None:
     with recording_service() as server:
         server.default_response = ResponseSpec(
@@ -1092,7 +1108,7 @@ async def test_responses_health_check_sends_the_probe_cap_as_max_output_tokens(
 
         assert "error" not in result, result
         assert [(sent.path, sent.body) for sent in server.requests] == [
-            ("/v1/responses", {"model": "my-responses-model", "input": "test", **expected_cap})
+            ("/v1/responses", {"model": "my-responses-model", "input": "test", **expected_fields})
         ]
 
 

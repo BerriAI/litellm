@@ -1006,10 +1006,14 @@ def update_litellm_params_for_health_check(
             litellm_params["max_tokens"] = _resolved_max_tokens
 
     # Per-model reasoning effort for health checks only (e.g. reasoning_effort=none).
-    if mode in _HEALTH_CHECK_MODES_SUPPORTING_REASONING_EFFORT:
+    if mode == "responses" or mode in _HEALTH_CHECK_MODES_SUPPORTING_REASONING_EFFORT:
         _hc_reasoning_effort: Final = model_info.get("health_check_reasoning_effort", None)
         if _hc_reasoning_effort is not None:
-            litellm_params["reasoning_effort"] = _hc_reasoning_effort
+            litellm_params["reasoning" if mode == "responses" else "reasoning_effort"] = (
+                {"effort": _hc_reasoning_effort}
+                if mode == "responses" and isinstance(_hc_reasoning_effort, str)
+                else _hc_reasoning_effort
+            )
 
     _health_check_model: Final = model_info.get("health_check_model", None)
     if _health_check_model is not None:
