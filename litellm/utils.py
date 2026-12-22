@@ -329,6 +329,9 @@ from litellm.types.utils import (
 )
 
 _CALL_TYPE_ENUM_MAP: Final[Mapping[str, CallTypes]] = {ct.value: ct for ct in CallTypes}
+_POST_CALL_DEPLOYMENT_HOOK_CALL_TYPES: Final[Mapping[str, CallTypes]] = {
+    value: ct for value, ct in _CALL_TYPE_ENUM_MAP.items() if ct is not CallTypes.alist_batches
+}
 _BACKFILL_MODES: Final[frozenset[str]] = frozenset({"chat", "responses"})
 
 # +-----------------------------------------------+
@@ -3134,8 +3137,7 @@ def client(original_function):
                 original_function=original_function,
                 rules_obj=rules_obj,
             )
-            # Only run if call_type is a valid value in CallTypes
-            _call_type_enum: Final = _CALL_TYPE_ENUM_MAP.get(call_type)
+            _call_type_enum: Final = _POST_CALL_DEPLOYMENT_HOOK_CALL_TYPES.get(call_type)
             if _call_type_enum is not None:
                 result = await async_post_call_success_deployment_hook(
                     request_data=_guardrail_view_of_requested_stream(call_kwargs)

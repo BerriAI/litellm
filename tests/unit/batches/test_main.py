@@ -518,22 +518,22 @@ class _RecordingSuccessDeploymentHook(CustomLogger):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("call", "handler_method", "expected_call_type"),
+    ("call", "handler_method", "expected_call_types"),
     [
         (
             lambda: bm.aretrieve_batch(batch_id="batch-1", custom_llm_provider="openai"),
             "retrieve_batch",
-            "aretrieve_batch",
+            ("aretrieve_batch",),
         ),
-        (lambda: bm.alist_batches(limit=1, custom_llm_provider="openai"), "list_batches", "alist_batches"),
+        (lambda: bm.alist_batches(limit=1, custom_llm_provider="openai"), "list_batches", ()),
     ],
 )
-async def test_async_batch_reads_run_the_post_call_success_deployment_hook(
+async def test_post_call_success_deployment_hook_runs_on_batch_retrieve_and_not_on_batch_list(
     seams: Seams,
     monkeypatch: pytest.MonkeyPatch,
     call: Callable[[], Awaitable[object]],
     handler_method: str,
-    expected_call_type: str,
+    expected_call_types: tuple[str, ...],
 ) -> None:
     hook: Final = _RecordingSuccessDeploymentHook()
     monkeypatch.setattr(litellm, "callbacks", [hook])
@@ -542,7 +542,7 @@ async def test_async_batch_reads_run_the_post_call_success_deployment_hook(
 
     provider_response: Final = getattr(seams.openai, handler_method).return_value
     assert result is provider_response
-    assert hook.seen == ((provider_response, expected_call_type),)
+    assert hook.seen == tuple((provider_response, call_type) for call_type in expected_call_types)
 
 
 @pytest.mark.asyncio
