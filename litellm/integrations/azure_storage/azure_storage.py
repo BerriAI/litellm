@@ -3,6 +3,7 @@ import json
 import os
 import time
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import cache
@@ -381,10 +382,15 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 len(self.log_queue),
             )
 
-            for item in tuple(self.log_queue):
-                await self.async_upload_payload_to_azure_blob_storage(
-                    payload=item.payload, file_name=item.file_name, cold_storage_path=item.cold_storage_path
-                )
+            batch: Final = tuple(self.log_queue)
+            if not self.azure_storage_account_key:
+                await self.set_valid_azure_ad_token()
+
+            for item in batch:
+                with suppress(Exception):
+                    await self.async_upload_payload_to_azure_blob_storage(
+                        payload=item.payload, file_name=item.file_name, cold_storage_path=item.cold_storage_path
+                    )
 
         except Exception as e:
             verbose_logger.exception("AzureBlobStorageLogger Error sending batch API - %s", e)
