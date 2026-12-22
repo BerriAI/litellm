@@ -2407,7 +2407,7 @@ async def _sync_admitted_cli_sso_user(
     email_taken: Final = await _sso_email_taken(prisma_client, user_email, user_id, stored_email)
     update_data: Final = _build_sso_user_update_data(
         result=result,
-        user_email=stored_email if email_taken else user_email,
+        user_email=stored_email if email_taken or user_email is None else user_email,
         user_id=user_id,
         existing_user_alias=user_info.user_alias,
     )
@@ -4199,16 +4199,18 @@ class SSOAuthenticationHandler:
         try:
             if user_info is not None:
                 user_id: Final = user_info.user_id
-                update_data: Final = _build_sso_user_update_data(
+                sso_values: Final = _build_sso_user_update_data(
                     result=result,
                     user_email=user_email,
                     user_id=user_id,
                     existing_user_alias=user_info.user_alias if isinstance(user_info, LiteLLM_UserTable) else None,
                 )
+                update_data: Final = {column: value for column, value in sso_values.items() if value is not None}
 
-                await _user_meta_db(UserRepository(prisma_client)).update_many(
-                    where={"user_id": user_id}, data=update_data
-                )
+                if update_data:
+                    await _user_meta_db(UserRepository(prisma_client)).update_many(
+                        where={"user_id": user_id}, data=update_data
+                    )
             else:
                 verbose_proxy_logger.info("user not in DB, inserting user into LiteLLM DB")
                 # user not in DB, insert User into LiteLLM DB

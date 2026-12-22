@@ -11894,27 +11894,67 @@ def test_generic_response_convertor_carries_email_verified(value: object, expect
     assert generic_response_convertor(response=response, jwt_handler=jwt_handler).email_verified is expected
 
 
-async def _sso_sign_in(table: UserTable, sso_id: str, email_verified: bool | None = None) -> object:
+async def _sso_sign_in(
+    table: UserTable, sso_id: str, email_verified: bool | None = None, email: str | None = "owner@example.com"
+) -> object:
     from litellm.proxy.auth import auth_checks
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.management_endpoints.ui_sso import get_user_info_from_db
 
     auth_checks.last_db_access_time.clear()
     return await get_user_info_from_db(
-        result=CustomOpenID(id=sso_id, email="owner@example.com", team_ids=[], email_verified=email_verified),
+        result=CustomOpenID(id=sso_id, email=email, team_ids=[], email_verified=email_verified),
         prisma_client=prisma_over(table),
         user_api_key_cache=UserApiKeyCache(),
         proxy_logging_obj=MagicMock(),
-        user_email="owner@example.com",
+        user_email=email,
         user_defined_values={
             "models": [],
             "user_id": sso_id,
-            "user_email": "owner@example.com",
+            "user_email": email,
             "max_budget": None,
             "user_role": None,
             "budget_duration": None,
         },
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_email", ["owner@example.com", None])
+async def test_repeat_sso_sign_in_without_an_email_keeps_the_stored_one(
+    rust_auth_stores: RustAuthStores, stored_email: str | None
+) -> None:
+    table: Final = UserTable(user_row("idp-owner", stored_email, sso_user_id="idp-owner"))
+    rust_auth_stores.user = user_store_over(table)
+
+    user: Final = await _sso_sign_in(table, "idp-owner", email=None)
+
+    assert getattr(user, "user_id", None) == "idp-owner"
+    assert table.row("idp-owner").user_email == stored_email
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("linked", [True, False])
+async def test_admitted_cli_sign_in_without_an_email_keeps_the_stored_one(
+    rust_auth_stores: RustAuthStores, linked: bool
+) -> None:
+    from litellm.proxy.management_endpoints.ui_sso import _sync_admitted_cli_sso_user
+
+    table: Final = UserTable(
+        user_row("idp-owner", "owner@example.com", sso_user_id="idp-owner" if linked else None)
+    )
+    rust_auth_stores.user = user_store_over(table)
+
+    user: Final = await _sync_admitted_cli_sso_user(
+        prisma_client=prisma_over(table),
+        result=CustomOpenID(id="idp-owner", team_ids=[]),
+        user_info=table.row("idp-owner"),
+        sso_user_id="idp-owner",
+        user_email=None,
+        team_id="default-team",
+    )
+
+    assert (user.user_id, user.user_email, user.sso_user_id) == ("idp-owner", "owner@example.com", "idp-owner")
 
 
 @pytest.mark.asyncio
