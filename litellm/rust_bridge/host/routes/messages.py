@@ -1790,22 +1790,23 @@ def profile_lookup(request: Mapping[str, object]) -> Coroutine[object, object, s
 
 
 def _profile_lookup(request: Mapping[str, object]) -> Coroutine[object, object, str | None] | None:
+    resolved: Final = _with_named_credential(request)
     if (
-        request.get("mock_response") is not None
-        or _priced_another_way(request)
-        or _configured_base_model(request) is not None
+        resolved.get("mock_response") is not None
+        or _priced_another_way(resolved)
+        or _configured_base_model(resolved) is not None
     ):
         return None
-    pricing: Final = _profile_pricing(request)
+    pricing: Final = _profile_pricing(resolved)
     return None if pricing is None else pricing.amodel_id()
 
 
-def _profile_pricing(request: Mapping[str, object]) -> ApplicationProfilePricing | None:
-    return request_profile_pricing(str(request["model"]), _resolved_provider(request), _with_named_credential(request))
+def _profile_pricing(resolved: Mapping[str, object]) -> ApplicationProfilePricing | None:
+    return request_profile_pricing(str(resolved["model"]), _resolved_provider(resolved), resolved)
 
 
 def _profile_model(request: Mapping[str, object], logger: LiteLLMLoggingObj) -> str | None:
-    pricing: Final = _profile_pricing(request)
+    pricing: Final = _profile_pricing(_with_named_credential(request))
     model_id: Final = None if pricing is None else pricing.settled_model_id()
     if model_id is not None:
         logger.price_as_base_model(model_id)

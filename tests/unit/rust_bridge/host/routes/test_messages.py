@@ -4571,6 +4571,47 @@ def test_a_profile_looked_up_with_a_named_credential_prices_the_messages_call(mo
     assert len(lookups) == 1
 
 
+@pytest.mark.parametrize(
+    "prices_the_call",
+    [
+        {"model_id": "us.anthropic.claude-haiku-5-5"},
+        {"base_model": "anthropic.claude-haiku-5-5"},
+        {"input_cost_per_token": 3e-06, "output_cost_per_token": 1.5e-05},
+    ],
+    ids=["model_id", "base_model", "custom_pricing"],
+)
+def test_a_named_credential_that_prices_the_call_skips_the_profile_lookup(
+    prices_the_call: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arn: Final = f"arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/{uuid.uuid4().hex[:12]}"
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="bedrock-priced",
+                credential_values={
+                    "aws_access_key_id": "named-key-id",
+                    "aws_secret_access_key": "test-secret",
+                    **prices_the_call,
+                },
+                credential_info={},
+            )
+        ],
+    )
+    transport, lookups = _profile_readable_only_with("named-key-id")
+    request: Final = {
+        **_CALL,
+        "model": f"bedrock/invoke/anthropic/{arn}",
+        "aws_region_name": "us-east-1",
+        "litellm_credential_name": "bedrock-priced",
+        "client": HTTPHandler(client=httpx.Client(transport=transport)),
+    }
+
+    assert messages_host.profile_lookup(request) is None
+    assert lookups == []
+
+
 def test_settings_leave_pricing_to_python_for_an_invoked_bedrock_model_id() -> None:
     logger: Final = _priced_logger(_ROUTED)
 
