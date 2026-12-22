@@ -1,0 +1,8 @@
+$ curl -s 'http://127.0.0.1:24660/api/3.0/mlflow/traces/tr-59897966d6e2a0e7c1a3098e3979c3b1' | jq -c '.trace.trace_info | {trace_id, state, experiment: .trace_location.mlflow_experiment.experiment_id}'
+{"trace_id":"tr-59897966d6e2a0e7c1a3098e3979c3b1","state":"OK","experiment":"0"}
+$ curl -s 'http://127.0.0.1:24660/ajax-api/3.0/mlflow/get-trace-artifact?request_id=tr-59897966d6e2a0e7c1a3098e3979c3b1' | jq -c '.spans[] | select(.kind=="SPAN_KIND_SERVER") | {name, status: .status.code, attributes: (.attributes | with_entries(select(.key|startswith("litellm.metadata.spend_logs_metadata."))))}'
+{"name":"POST /v1/chat/completions","status":"STATUS_CODE_UNSET","attributes":{}}
+$ curl -s 'http://127.0.0.1:24660/api/3.0/mlflow/traces/tr-9d05b6b6f27185f77370c240555ee219' | jq -c '.trace.trace_info | {trace_id, state, experiment: .trace_location.mlflow_experiment.experiment_id}'
+{"trace_id":"tr-9d05b6b6f27185f77370c240555ee219","state":"ERROR","experiment":"0"}
+$ curl -s 'http://127.0.0.1:24660/ajax-api/3.0/mlflow/get-trace-artifact?request_id=tr-9d05b6b6f27185f77370c240555ee219' | jq -c '.spans[] | select(.kind=="SPAN_KIND_SERVER") | {name, status: .status.code, attributes: (.attributes | with_entries(select(.key|startswith("litellm.metadata.spend_logs_metadata."))))}'
+{"name":"POST /v1/chat/completions","status":"STATUS_CODE_ERROR","attributes":{}}

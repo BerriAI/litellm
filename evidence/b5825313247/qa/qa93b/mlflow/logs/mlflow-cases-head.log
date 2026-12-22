@@ -1,0 +1,34 @@
+
+== K1 chat, allowed (caller sends cost_center; the pre-call guardrail writes guardrail_decision) [head]
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -o /dev/null -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "say ok"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"cost_center": "col-ae5770-1", "note": "not listed"}}}'
+HTTP 200
+$ ~/rig-qa93b/mlflow-venv/bin/python ~/rig-qa93b/mlflow_find.py http://127.0.0.1:24670 1797924074695 /v1/chat/completions
+~/rig-qa93b/mlflow_find.py:26: FutureWarning: Parameter 'experiment_ids' is deprecated. Please use 'locations' instead.
+  for info in client.search_traces(experiment_ids=["0"], filter_string=f"trace.timestamp_ms > {since_ms}", max_results=50):
+{"trace_id": "tr-a7e47ed1269a4a6c658b513b6b2671b0", "server_span": "POST /v1/chat/completions", "http.status_code": 200, "listed": {"cost_center": "col-ae5770-1", "guardrail_decision": "allow"}, "other_spans_with_listed": 0, "span_count": 8}
+
+== K2 chat, blocked by the pre-call guardrail, caller forges guardrail_decision [head]
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -w '\nHTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "BLOCKME"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"cost_center": "col-ae5770-2", "guardrail_decision": "forged-allow"}}}'
+{"error":{"message":"blocked by qa-decision","type":"invalid_request_error","param":null,"code":"400","provider_specific_fields":{"error":"blocked by qa-decision","guardrail_name":"qa-decision","guardrail_mode":"pre_call"}}}
+HTTP 400
+$ ~/rig-qa93b/mlflow-venv/bin/python ~/rig-qa93b/mlflow_find.py http://127.0.0.1:24670 1797924081410 /v1/chat/completions
+~/rig-qa93b/mlflow_find.py:26: FutureWarning: Parameter 'experiment_ids' is deprecated. Please use 'locations' instead.
+  for info in client.search_traces(experiment_ids=["0"], filter_string=f"trace.timestamp_ms > {since_ms}", max_results=50):
+{"trace_id": "tr-68b81658b1665410d0668b812e9a86dd", "server_span": "POST /v1/chat/completions", "http.status_code": 400, "listed": {"cost_center": "col-ae5770-2", "guardrail_decision": "block"}, "other_spans_with_listed": 0, "span_count": 2}
+
+== K3 chat stream, allowed, values in the x-litellm-spend-logs-metadata header [head]
+$ curl -sS -N http://127.0.0.1:24640/v1/chat/completions -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'x-litellm-spend-logs-metadata: {"cost_center": "col-ae5770-3"}' -o /dev/null -w 'HTTP %{http_code}\n' -d '{"model": "gpt-real", "stream": true, "messages": [{"role": "user", "content": "say ok"}], "max_tokens": 5}'
+HTTP 200
+$ ~/rig-qa93b/mlflow-venv/bin/python ~/rig-qa93b/mlflow_find.py http://127.0.0.1:24670 1797924084875 /v1/chat/completions
+~/rig-qa93b/mlflow_find.py:26: FutureWarning: Parameter 'experiment_ids' is deprecated. Please use 'locations' instead.
+  for info in client.search_traces(experiment_ids=["0"], filter_string=f"trace.timestamp_ms > {since_ms}", max_results=50):
+{"trace_id": "tr-bc43323c689c49d614a3c7fe82da4d8d", "server_span": "POST /v1/chat/completions", "http.status_code": 200, "listed": {"cost_center": "col-ae5770-3", "guardrail_decision": "allow"}, "other_spans_with_listed": 0, "span_count": 8}
+
+== K4 invalid key, caller values in the body [head]
+$ curl -sS http://127.0.0.1:24640/v1/chat/completions -H 'Authorization: Bearer sk-not-a-real-key' -H 'content-type: application/json' -w '\nHTTP %{http_code}\n' -d '{"model": "gpt-real", "messages": [{"role": "user", "content": "hi"}], "metadata": {"spend_logs_metadata": {"cost_center": "col-ae5770-4"}}}'
+{"error":{"message":"Authentication Error, Invalid API key provided.","type":"token_not_found_in_db","param":"key","code":"401"}}
+HTTP 401
+$ ~/rig-qa93b/mlflow-venv/bin/python ~/rig-qa93b/mlflow_find.py http://127.0.0.1:24670 1797924091398 /v1/chat/completions
+~/rig-qa93b/mlflow_find.py:26: FutureWarning: Parameter 'experiment_ids' is deprecated. Please use 'locations' instead.
+  for info in client.search_traces(experiment_ids=["0"], filter_string=f"trace.timestamp_ms > {since_ms}", max_results=50):
+{"trace_id": "tr-3fb8d02bfab266d7a774f0d79cda960a", "server_span": "POST /v1/chat/completions", "http.status_code": 401, "listed": null, "other_spans_with_listed": 0, "span_count": 3}

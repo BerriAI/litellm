@@ -1,0 +1,8 @@
+$ curl -s 'http://127.0.0.1:24670/api/3.0/mlflow/traces/tr-a7e47ed1269a4a6c658b513b6b2671b0' | jq -c '.trace.trace_info | {trace_id, state, experiment: .trace_location.mlflow_experiment.experiment_id}'
+{"trace_id":"tr-a7e47ed1269a4a6c658b513b6b2671b0","state":"OK","experiment":"0"}
+$ curl -s 'http://127.0.0.1:24670/ajax-api/3.0/mlflow/get-trace-artifact?request_id=tr-a7e47ed1269a4a6c658b513b6b2671b0' | jq -c '.spans[] | select(.kind=="SPAN_KIND_SERVER") | {name, status: .status.code, attributes: (.attributes | with_entries(select(.key|startswith("litellm.metadata.spend_logs_metadata."))))}'
+{"name":"POST /v1/chat/completions","status":"STATUS_CODE_UNSET","attributes":{"litellm.metadata.spend_logs_metadata.cost_center":"\"col-ae5770-1\"","litellm.metadata.spend_logs_metadata.guardrail_decision":"\"allow\""}}
+$ curl -s 'http://127.0.0.1:24670/api/3.0/mlflow/traces/tr-68b81658b1665410d0668b812e9a86dd' | jq -c '.trace.trace_info | {trace_id, state, experiment: .trace_location.mlflow_experiment.experiment_id}'
+{"trace_id":"tr-68b81658b1665410d0668b812e9a86dd","state":"ERROR","experiment":"0"}
+$ curl -s 'http://127.0.0.1:24670/ajax-api/3.0/mlflow/get-trace-artifact?request_id=tr-68b81658b1665410d0668b812e9a86dd' | jq -c '.spans[] | select(.kind=="SPAN_KIND_SERVER") | {name, status: .status.code, attributes: (.attributes | with_entries(select(.key|startswith("litellm.metadata.spend_logs_metadata."))))}'
+{"name":"POST /v1/chat/completions","status":"STATUS_CODE_ERROR","attributes":{"litellm.metadata.spend_logs_metadata.cost_center":"\"col-ae5770-2\"","litellm.metadata.spend_logs_metadata.guardrail_decision":"\"block\""}}

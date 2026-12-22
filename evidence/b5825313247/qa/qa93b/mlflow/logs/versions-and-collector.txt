@@ -1,0 +1,3 @@
+mlflow 3.18.2
+collector base: 38 debug-exporter trace batches, export errors: 0
+collector head: 47 debug-exporter trace batches, export errors: 0

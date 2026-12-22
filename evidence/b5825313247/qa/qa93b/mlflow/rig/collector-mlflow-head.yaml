@@ -1,0 +1,23 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:24671
+processors:
+  batch:
+    timeout: 1s
+exporters:
+  otlphttp/mlflow:
+    endpoint: http://127.0.0.1:24670
+    headers:
+      x-mlflow-experiment-id: "0"
+    tls:
+      insecure: true
+  debug:
+    verbosity: basic
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp/mlflow, debug]
