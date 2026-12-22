@@ -131,7 +131,7 @@ jobs:
         working-directory: .
         run: uv run litellm/scripts/generate_trace_types.py --check
 
-      - run: cargo nextest run --workspace --locked
+      - run: cargo nextest run --workspace --locked --no-fail-fast
 
       - run: cargo test --workspace --doc --locked
 
