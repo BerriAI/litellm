@@ -1176,22 +1176,7 @@ class AmazonConverseConfig(BaseConfig):
             >>> config._is_nova_2_model("amazon.nova-pro-v1:0")
             False
         """
-        # Remove provider routing prefix if present (bedrock/converse/, bedrock/, converse/)
-        model_without_region = model
-        for routing_prefix in ["bedrock/converse/", "bedrock/", "converse/"]:
-            if model_without_region.startswith(routing_prefix):
-                model_without_region = model_without_region[len(routing_prefix) :]
-                break
-
-        # Remove regional prefix if present (us., eu., apac.)
-        for prefix in ["us.", "eu.", "apac."]:
-            if model_without_region.startswith(prefix):
-                model_without_region = model_without_region[len(prefix) :]
-                break
-
-        # Check if the model is a Nova 2 model (matches nova-2-lite, nova-2-pro, etc.)
-        # Also check for nova-2/ spec prefix for imported models
-        return model_without_region.startswith("amazon.nova-2-") or model_without_region.startswith("nova-2/")
+        return BedrockModelInfo.get_base_model(model).startswith("amazon.nova-2-")
 
     def _map_web_search_options(self, web_search_options: Mapping[str, object], model: str) -> BedrockToolBlock | None:
         """
@@ -1242,7 +1227,7 @@ class AmazonConverseConfig(BaseConfig):
                 }
 
         Raises:
-            BadRequestError: If reasoning_effort is not "low", "medium" or "high"
+            BadRequestError: If reasoning_effort is not "none", "low", "medium" or "high"
 
         Examples:
             >>> config = AmazonConverseConfig()
@@ -1251,6 +1236,9 @@ class AmazonConverseConfig(BaseConfig):
             >>> config._transform_reasoning_effort_to_reasoning_config("low")
             {'reasoningConfig': {'type': 'enabled', 'maxReasoningEffort': 'low'}}
         """
+        if reasoning_effort == "none":
+            return {}
+
         valid_values: Final = ["low", "medium", "high"]
         if reasoning_effort not in valid_values:
             raise litellm.exceptions.BadRequestError(
