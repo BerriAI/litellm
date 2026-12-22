@@ -1629,3 +1629,98 @@ async def test_delete_users_survives_mcp_broadcast_failure_after_commit(
     assert prisma.db.litellm_mcpusercredentials.rows == []
     assert get_cached_byok_credential("u1", "srv-1") is None
     assert invalidated_oauth_store == [("u1", "srv-1")]
+
+
+@pytest.mark.asyncio
+async def test_delete_users_invalidates_mcp_oauth_caches_concurrently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_helpers import bulk_user_deletion
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    creds: Final = [
+        {"user_id": "u1", "server_id": f"srv-{i}", "credential_b64": f"enc-{i}"}
+        for i in range(6)
+    ]
+    prisma: Final = _FakePrisma(users=[_user("u1")], mcp_credentials=creds)
+
+    both_running: Final = asyncio.Event()
+    in_flight = 0
+    max_in_flight = 0
+    invalidated: list[tuple[str, str]] = []
+
+    async def fake_broadcast(keys: Sequence[str]) -> None:
+        return None
+
+    async def concurrent_oauth_invalidate(user_id: str, server_id: str) -> None:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        if in_flight >= 2:
+            both_running.set()
+        await asyncio.wait_for(both_running.wait(), timeout=1.0)
+        invalidated.append((user_id, server_id))
+        in_flight -= 1
+
+    monkeypatch.setattr(bulk_user_deletion, "broadcast_evictions", fake_broadcast)
+    monkeypatch.setattr(
+        global_mcp_server_manager, "invalidate_user_oauth_token_cache", concurrent_oauth_invalidate
+    )
+
+    deleted: Final = await delete_users_from_current_teams(
+        prisma_client=prisma,  # pyright: ignore[reportArgumentType]  # fake stands in for PrismaClient
+        user_ids=("u1",),
+        user_api_key_dict=ADMIN,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=None,
+        litellm_changed_by=None,
+        user_keys="delete",
+    )
+
+    assert deleted == 1
+    assert max_in_flight >= 2
+    assert sorted(invalidated) == [("u1", f"srv-{i}") for i in range(6)]
+
+
+@pytest.mark.asyncio
+async def test_delete_users_bounds_hung_mcp_oauth_cache_invalidation_after_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_helpers import bulk_user_deletion
+    from litellm.proxy.mcp_server.byok_credential_cache import (
+        cache_byok_credential,
+        get_cached_byok_credential,
+    )
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    prisma: Final = _FakePrisma(
+        users=[_user("u1")],
+        mcp_credentials=[{"user_id": "u1", "server_id": "srv-1", "credential_b64": "enc1"}],
+    )
+    cache_byok_credential("u1", "srv-1", "secret-1")
+
+    never_set: Final = asyncio.Event()
+
+    async def fake_broadcast(keys: Sequence[str]) -> None:
+        return None
+
+    async def hung_oauth_invalidate(user_id: str, server_id: str) -> None:
+        await never_set.wait()
+
+    monkeypatch.setattr(bulk_user_deletion, "_MCP_OAUTH_INVALIDATION_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(bulk_user_deletion, "broadcast_evictions", fake_broadcast)
+    monkeypatch.setattr(global_mcp_server_manager, "invalidate_user_oauth_token_cache", hung_oauth_invalidate)
+
+    deleted: Final = await delete_users_from_current_teams(
+        prisma_client=prisma,  # pyright: ignore[reportArgumentType]  # fake stands in for PrismaClient
+        user_ids=("u1",),
+        user_api_key_dict=ADMIN,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=None,
+        litellm_changed_by=None,
+        user_keys="delete",
+    )
+
+    assert deleted == 1
+    assert prisma.db.litellm_mcpusercredentials.rows == []
+    assert get_cached_byok_credential("u1", "srv-1") is None

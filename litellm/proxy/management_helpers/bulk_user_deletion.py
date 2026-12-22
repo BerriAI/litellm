@@ -624,6 +624,10 @@ async def _delete_users_on_current_teams(
     )
 
 
+_MCP_OAUTH_INVALIDATION_CONCURRENCY: Final = 32
+_MCP_OAUTH_INVALIDATION_WAIT_SECONDS: Final = 2.0
+
+
 async def _evict_deleted_mcp_credentials(credentials: Sequence[_DeletedMCPCredential]) -> None:
     if not credentials:
         return
@@ -636,8 +640,25 @@ async def _evict_deleted_mcp_credentials(credentials: Sequence[_DeletedMCPCreden
         global_mcp_server_manager,
     )
 
-    for cred in credentials:
-        await global_mcp_server_manager.invalidate_user_oauth_token_cache(cred.user_id, cred.server_id)
+    pending: Final = iter(credentials)
+
+    async def _worker() -> None:
+        for cred in pending:
+            await global_mcp_server_manager.invalidate_user_oauth_token_cache(cred.user_id, cred.server_id)
+
+    worker_count: Final = min(_MCP_OAUTH_INVALIDATION_CONCURRENCY, len(credentials))
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*(_worker() for _ in range(worker_count))),
+            timeout=_MCP_OAUTH_INVALIDATION_WAIT_SECONDS,
+        )
+    except Exception as exc:  # noqa: BLE001  # best-effort: DB rows are gone; TTL is the backstop
+        verbose_proxy_logger.warning(
+            "Failed to invalidate %d MCP OAuth token caches within %.1fs; stale entries expire at TTL: %s",
+            len(credentials),
+            _MCP_OAUTH_INVALIDATION_WAIT_SECONDS,
+            exc,
+        )
 
 
 async def _after_users_deleted(
