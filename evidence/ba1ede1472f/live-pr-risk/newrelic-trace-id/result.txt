@@ -1,0 +1,14 @@
+What New Relic's AIM events would carry as trace_id, with LITELLM_OTEL_V2=true and OTEL_IGNORE_CONTEXT_PROPAGATION=true,
+base e7a5ed113ae (a) vs head ba1ede1472f (b), 1-worker proxies on the dev VM, real OpenAI, 3 chats per side, each with a
+fresh caller `traceparent: 00-<caller trace>-00f067aa0ba902b7-01`. lpr_nr_logger.py is a CustomLogger loaded through
+`litellm_settings.callbacks`: on each success callback it runs NewRelicLogger._get_trace_context on the real callback
+kwargs (no New Relic account, so nothing was exported). Commit 7d1a7e14ad7 changes only README.md, so newrelic.py and this
+result are the same there.
+
+base: slo trace_id = caller trace = New Relic trace_id (3 of 3)
+head: slo trace_id = the proxy's trace (= traceresponse), New Relic trace_id = the caller's trace (3 of 3), e.g.
+      sent 68fc901ba50de8fc83837ed835e7465b, traceresponse/slo 895154eab4de0aee6df0cf228836f6ba, New Relic 68fc901ba50de8fc83837ed835e7465b
+
+New Relic resolves trace_id from litellm_params.metadata.headers.traceparent first (newrelic.py, _get_trace_context), and the
+logged request headers keep the caller's traceparent with the flag on. So New Relic events keep the caller's trace ID, like
+the ClickHouse spend log, while README.md at 7d1a7e14ad7 lists them among the readers that take the proxy's new trace ID.

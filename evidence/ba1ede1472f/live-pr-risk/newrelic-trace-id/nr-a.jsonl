@@ -1,0 +1,3 @@
+{"call_id": "2bed1cf4-9708-49aa-aeeb-a46388d2dd0e", "slo_trace_id": "daebf1513a7d23c5954eab3fa760b391", "metadata_traceparent": "00-daebf1513a7d23c5954eab3fa760b391-00f067aa0ba902b7-01", "newrelic_trace_id": "daebf1513a7d23c5954eab3fa760b391"}
+{"call_id": "e6bdf3db-cd36-4bfd-9bea-ae03425d0afa", "slo_trace_id": "1af1853ac8bf4fb54c06cf2dee507f8f", "metadata_traceparent": "00-1af1853ac8bf4fb54c06cf2dee507f8f-00f067aa0ba902b7-01", "newrelic_trace_id": "1af1853ac8bf4fb54c06cf2dee507f8f"}
+{"call_id": "5ae653ee-a84e-4fe7-9b4c-3765d6947b3a", "slo_trace_id": "5978a579232e2cb874b011bdbc53f9c4", "metadata_traceparent": "00-5978a579232e2cb874b011bdbc53f9c4-00f067aa0ba902b7-01", "newrelic_trace_id": "5978a579232e2cb874b011bdbc53f9c4"}
