@@ -14,6 +14,7 @@ from litellm.proxy.common_utils.ldap_directory import (
     read_directory,
     read_disabled_identities,
     read_shared_identities,
+    SharedIdentities,
 )
 from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 
@@ -508,6 +509,9 @@ def test_disabled_entries_without_one_user_identity_are_not_reported(caplog: pyt
     ]
 
 
+NOBODY_SHARED: Final = SharedIdentities(shared=frozenset(), unanswered=frozenset())
+
+
 def test_identity_also_carried_by_an_enabled_account_is_shared():
     rehired: Final = entry("uid=alice2,ou=people,dc=example,dc=org", mail=["Alice@Example.org"], objectClass=["person"])
     connection: Final = Connection(
@@ -518,7 +522,7 @@ def test_identity_also_carried_by_an_enabled_account_is_shared():
     shared: Final = read_shared_identities(
         DEPROVISIONING, connection, identities=("alice@example.org", "bob@example.org")
     )
-    assert shared == frozenset({"alice@example.org"})
+    assert shared == SharedIdentities(shared=frozenset({"alice@example.org"}), unanswered=frozenset())
     assert connection.paged_searches == [
         (SETTINGS.user_search_base, "(mail=alice@example.org)"),
         (SETTINGS.user_search_base, f"(&(mail=alice@example.org){DISABLED_FILTER})"),
@@ -536,21 +540,21 @@ def test_user_id_differing_only_in_case_from_an_enabled_account_is_not_shared():
         disabled=[entry(ALICE, uid=["Alice"], objectClass=["person"])],
         enabled=[entry("uid=alice2,ou=people,dc=example,dc=org", uid=["alice"], objectClass=["person"])],
     )
-    assert read_shared_identities(by_user_id, connection, identities=("Alice",)) == frozenset()
+    assert read_shared_identities(by_user_id, connection, identities=("Alice",)) == NOBODY_SHARED
 
 
 def test_identity_carried_only_by_a_non_user_entry_is_not_shared():
     device: Final = entry("cn=printer,ou=people,dc=example,dc=org", mail=["alice@example.org"], objectClass=["device"])
     connection: Final = Connection([], disabled=[user("alice@example.org")], enabled=[device])
-    assert read_shared_identities(DEPROVISIONING, connection, identities=("alice@example.org",)) == frozenset()
+    assert read_shared_identities(DEPROVISIONING, connection, identities=("alice@example.org",)) == NOBODY_SHARED
 
 
 @pytest.mark.parametrize("code", [4, 10, 50])
-def test_partial_shared_identity_results_are_rejected(code: int):
+def test_identity_with_a_partial_shared_lookup_is_reported_unanswered(code: int):
     connection: Final = Connection([], disabled=[user("alice@example.org")], shared_result_code=code)
-    assert read_shared_identities(DEPROVISIONING, connection, identities=("alice@example.org",)) == DirectoryError(
-        "LDAP shared identity search did not complete successfully"
-    )
+    assert read_shared_identities(
+        DEPROVISIONING, connection, identities=("alice@example.org",)
+    ) == SharedIdentities(shared=frozenset(), unanswered=frozenset({"alice@example.org"}))
 
 
 def test_no_disabled_filter_reports_nobody_without_searching():

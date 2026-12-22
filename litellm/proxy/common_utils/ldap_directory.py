@@ -34,6 +34,14 @@ class DirectoryError:
     group_dn: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class SharedIdentities:
+    """``shared`` are also carried by an account that is not disabled. ``unanswered`` could not be looked up."""
+
+    shared: frozenset[str]
+    unanswered: frozenset[str]
+
+
 DirectoryResult: TypeAlias = tuple[DirectoryGroup | DirectoryError, ...] | DirectoryError
 
 
@@ -376,14 +384,15 @@ def _is_shared(
 
 def _read_shared_identities(
     identities: Sequence[str], client: LDAPConnection, settings: LDAPSyncSettings, cancellation: Event
-) -> frozenset[str] | DirectoryError:
+) -> SharedIdentities:
     if settings.disabled_user_filter is None:
-        return frozenset()
+        return SharedIdentities(shared=frozenset(), unanswered=frozenset())
     outcomes: Final = tuple((identity, _is_shared(client, settings, cancellation, identity)) for identity in identities)
-    error: Final = next((outcome for _, outcome in outcomes if isinstance(outcome, DirectoryError)), None)
-    if error is not None:
-        return error
-    return frozenset(identity for identity, outcome in outcomes if outcome is True)
+    # One identity the directory cannot answer for must not keep the others from being deactivated.
+    return SharedIdentities(
+        shared=frozenset(identity for identity, outcome in outcomes if outcome is True),
+        unanswered=frozenset(identity for identity, outcome in outcomes if isinstance(outcome, DirectoryError)),
+    )
 
 
 def _read(
@@ -431,7 +440,7 @@ def read_shared_identities(
     stop: Event | None = None,
     *,
     identities: Sequence[str],
-) -> frozenset[str] | DirectoryError:
+) -> SharedIdentities | DirectoryError:
     """Which of ``identities`` a user entry ``disabled_user_filter`` does not select also carries.
 
     A rehired person's old disabled entry can keep the email of their new account, which must stay active."""

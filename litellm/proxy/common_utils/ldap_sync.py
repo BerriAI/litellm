@@ -154,7 +154,8 @@ class LDAPSync:
         self.proxy_logging_obj = proxy_logging_obj
         self.teams = TeamRepository(prisma_client, use_writer=True)
         self.users = UserRepository(prisma_client, use_writer=True)
-        # The run in which each still-active user last shared its identity with an enabled directory account.
+        # The run in which each still-active user was last skipped: its identity is shared with an enabled directory
+        # account, or the directory could not answer for it.
         self.shared_last_seen: Mapping[str, int] = {}
         self.deprovision_runs = 0
 
@@ -271,7 +272,7 @@ class LDAPSync:
                 len(unambiguous),
                 DEACTIVATIONS_PER_RUN,
             )
-        # Users skipped for a shared identity go to the back, so they cannot keep later users out of every run.
+        # Skipped users go to the back, so they cannot keep later users out of every run.
         candidates: Final = sorted(unambiguous, key=lambda pair: self.shared_last_seen.get(pair[1].user_id, 0))[
             :DEACTIVATIONS_PER_RUN
         ]
@@ -289,19 +290,28 @@ class LDAPSync:
         self, batch: Sequence[tuple[str, LiteLLM_UserTable]], settings: LDAPSyncSettings, deadline: float
     ) -> bool:
         """Deactivate the users of ``batch`` whose identity no enabled account shares. False stops the run."""
-        shared: Final = await self._read(
+        checked: Final = await self._read(
             partial(read_shared_identities, identities=tuple(identity for identity, _ in batch)),
             settings,
             deadline,
         )
-        if shared is None:
+        if checked is None:
             return False
+        skipped: Final = checked.shared | checked.unanswered
         self.shared_last_seen = {
             **self.shared_last_seen,
-            **{user.user_id: self.deprovision_runs for identity, user in batch if identity in shared},
+            **{user.user_id: self.deprovision_runs for identity, user in batch if identity in skipped},
         }
         for identity, user in batch:
-            if identity in shared:
+            if identity in checked.unanswered:
+                verbose_proxy_logger.warning(
+                    "LDAP sync left user_id=%s active: the directory did not answer whether another account "
+                    "has the same %s; retrying on a later run",
+                    user.user_id,
+                    self.settings.user_match_attribute,
+                )
+                continue
+            if identity in checked.shared:
                 verbose_proxy_logger.warning(
                     "LDAP sync left user_id=%s active: "
                     "an account the disabled_user_filter does not select has the same %s",
