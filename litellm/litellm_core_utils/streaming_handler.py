@@ -203,6 +203,16 @@ def _apply_provider_fields(response: ModelResponseStream, fields: Mapping[str, o
         setattr(response, key, value)
 
 
+def _provider_attributes(original_chunk: BaseModel) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            key: value
+            for key, value in upstream_non_openai_attributes(ModelResponseStream, original_chunk)
+            if value is not None and not key.startswith("_") and not hasattr(ModelResponseStream, key)
+        }
+    )
+
+
 def _entry_len(entries: Mapping[str, object], key: str) -> int:
     value: Final = entries[key]
     if isinstance(value, Sized):
@@ -706,6 +716,7 @@ class CustomStreamWrapper:
         self._choice_indexes_given_role: frozenset[int] = frozenset()
         self.sent_last_chunk = False
         self._attributes_before_first_choice: tuple[tuple[str, object], ...] = ()
+        self._usage_chunk_attributes: Mapping[str, object] = MappingProxyType({})
         self._openai_handler_receives_chunk_objects = False
         self._failure_logging: asyncio.Task[None] | None = None
         self._closed = False
@@ -2355,8 +2366,11 @@ class CustomStreamWrapper:
                         model_response.choices[0].delta = plain_delta if plain_delta is not None else Delta()
                         plain_delta_created = plain_delta is not None  # rebind-ok: the first chunk builds its delta
                 else:
-                    if not self.sent_first_chunk and isinstance(original_chunk, BaseModel):
-                        self._hold_attributes_before_first_choice(original_chunk)
+                    if isinstance(original_chunk, BaseModel):
+                        if not self.sent_first_chunk:
+                            self._hold_attributes_before_first_choice(original_chunk)
+                        elif self.send_stream_usage is True:
+                            self._usage_chunk_attributes = _provider_attributes(original_chunk)
                     if (upstream_metrics := stored_attribute(original_chunk, STREAM_USAGE_METRICS_FIELD)) is not None:
                         set_extra_attribute(model_response, STREAM_USAGE_METRICS_FIELD, upstream_metrics)
                     if self.send_stream_usage is True:
@@ -3093,6 +3107,7 @@ class CustomStreamWrapper:
 
                 if self.sent_stream_usage is False and self.send_stream_usage is True:
                     self.sent_stream_usage = True
+                    _apply_provider_fields(response, self._usage_chunk_attributes)
                     return response
                 self.close()
                 raise  # Re-raise StopIteration
@@ -3317,6 +3332,7 @@ class CustomStreamWrapper:
 
             if self.sent_stream_usage is False and self.send_stream_usage is True:
                 self.sent_stream_usage = True
+                _apply_provider_fields(response, self._usage_chunk_attributes)
                 return response
 
             _deferred_cb: Final = getattr(

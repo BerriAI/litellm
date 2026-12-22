@@ -9674,6 +9674,48 @@ async def test_azure_stream_passes_on_prompt_filter_results_and_finish_content_f
     assert finish_frame["choices"][0]["content_filter_results"] == _AZURE_FINISH_FILTER_RESULTS
 
 
+_GREENPT_IMPACT: Final = {"version": "20250922", "energy": {"total": 7234, "unit": "Wms"}}
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_stream_keeps_provider_fields_of_the_upstream_usage_chunk_on_the_final_usage_chunk(
+    sync_mode: bool,
+) -> None:
+    def chunk(choices: list[dict[str, object]], **extras: object) -> ChatCompletionChunk:
+        return ChatCompletionChunk.model_validate(
+            {"id": "c1", "created": 1, "model": "gpt-4o", "object": "chat.completion.chunk", "choices": choices, **extras}
+        )
+
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=iter(
+            (
+                chunk([{"index": 0, "delta": {"role": "assistant", "content": "Red"}}]),
+                chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+                chunk(
+                    [],
+                    usage={"prompt_tokens": 31, "completion_tokens": 5, "total_tokens": 36},
+                    impact=_GREENPT_IMPACT,
+                    model_dump="shadows a method",
+                    _hidden_params={"response_cost": 0},
+                ),
+            )
+        ),
+        model="gpt-4o",
+        custom_llm_provider="openai",
+        logging_obj=_usage_test_logging({"include_usage": True}, False, False),
+        stream_options={"include_usage": True},
+    )
+
+    chunks: Final = list(wrapper) if sync_mode else [chunk async for chunk in wrapper]
+    usage_frames: Final = [frame for frame in map(_wire_dump, chunks) if "usage" in frame]
+
+    assert [
+        {key: value for key, value in frame.items() if key not in {"usage", "created", "model"}} for frame in usage_frames
+    ] == [{"id": "c1", "object": "chat.completion.chunk", "choices": [], "impact": _GREENPT_IMPACT}], usage_frames
+    assert chunks[-1].hidden_params.get("response_cost") != 0
+
+
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.asyncio
 async def test_azure_ai_stream_keeps_finish_content_filter_results(sync_mode: bool, logging_obj: Logging) -> None:
