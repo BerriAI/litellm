@@ -1,0 +1,102 @@
+from collections.abc import Mapping
+from typing import Final
+
+import pytest
+
+from litellm.router_python_host import Endpoint
+from tests.unit.test_router.core.fallbacks_helpers import complete, metadata_of
+from tests.unit.test_router.core.scripted_host import ScriptedHost, rust_core
+
+_CONFIGURED: Final = "configured-value"
+
+
+def _deployment(**litellm_params: object) -> Mapping[str, object]:  # kwargs-ok: litellm_params
+    return {
+        "model_name": "a",
+        "litellm_params": {"model": "openai/a", **litellm_params},
+        "model_info": {"id": "a"},
+    }
+
+
+@pytest.mark.parametrize("blank", [None, "", "   "])
+@pytest.mark.parametrize("key", ["api_key", "api_base", "base_url"])
+@pytest.mark.asyncio
+async def test_a_blank_request_credential_keeps_the_deployments_own(key: str, blank: str | None) -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(host, model_list=[_deployment(**{key: _CONFIGURED})], num_retries=0)
+
+    await complete(core, **{key: blank})
+
+    (call,) = host.calls_to("acompletion")
+    assert call.kwargs[key] == _CONFIGURED
+    assert metadata_of(call.kwargs)["model_info"]["id"] == "a"
+
+
+@pytest.mark.asyncio
+async def test_a_null_request_api_key_keeps_the_deployments_own_on_embeddings() -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(host, model_list=[_deployment(api_key=_CONFIGURED)], num_retries=0)
+
+    await core.aembedding(model="a", input=["hi"], api_key=None)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+
+    (call,) = host.calls_to("aembedding")
+    assert call.kwargs["api_key"] == _CONFIGURED
+
+
+@pytest.mark.asyncio
+async def test_a_null_request_api_key_keeps_the_router_default() -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(
+        host, model_list=[_deployment()], default_litellm_params={"api_key": _CONFIGURED}, num_retries=0
+    )
+
+    await complete(core, api_key=None)
+
+    (call,) = host.calls_to("acompletion")
+    assert call.kwargs["api_key"] == _CONFIGURED
+
+
+@pytest.mark.parametrize(
+    ("configured", "sent"),
+    [
+        pytest.param({"api_key": _CONFIGURED}, "sk-caller", id="a real caller key replaces the deployment's"),
+        pytest.param({}, "", id="a blank key reaches a deployment that sets none"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_request_api_key_goes_through_when_it_overrides_nothing_blank(
+    configured: dict[str, object], sent: str
+) -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(host, model_list=[_deployment(**configured)], num_retries=0)
+
+    await complete(core, api_key=sent)
+
+    (call,) = host.calls_to("acompletion")
+    assert call.kwargs["api_key"] == sent
+
+
+class _BatchListHost(ScriptedHost):
+    def __init__(self) -> None:
+        super().__init__()
+        self.listed: Final[list[Mapping[str, object]]] = []  # mutable-ok: records each list call
+
+    def invoke(self, op: str) -> Endpoint:
+        if op != "alist_batches":
+            return super().invoke(op)
+
+        async def list_batches(**kwargs: object) -> None:  # kwargs-ok: the endpoint's request
+            self.listed.append(kwargs)
+
+        return list_batches
+
+
+@pytest.mark.asyncio
+async def test_a_null_request_api_key_keeps_the_deployments_own_when_listing_batches() -> None:
+    host: Final = _BatchListHost()
+    core: Final = rust_core(host, model_list=[_deployment(api_key=_CONFIGURED)], num_retries=0)
+
+    await core.alist_batches(model="a", api_key=None)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+
+    (listed,) = host.listed
+    assert listed["api_key"] == _CONFIGURED

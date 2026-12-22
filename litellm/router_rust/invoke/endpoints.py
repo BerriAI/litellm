@@ -47,6 +47,7 @@ from litellm.router_rust.invoke.shaping import (
     STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS,
     Shaping,
     as_dict,
+    blank_request_credentials_over_configured,
     deployment_params_with_request_reasoning_override,
     drop_unsupported_classifier_reasoning_effort,
     metadata_bucket,
@@ -2799,8 +2800,12 @@ class RustEndpoints:
         deployments: Final = self._group(model)
 
         async def try_list(deployment: Mapping[str, object]) -> object:
+            params: Final = as_dict(deployment.get("litellm_params"))
+            blank: Final = blank_request_credentials_over_configured(
+                params, self._core.shaping.default_litellm_params, kwargs
+            )
             try:
-                return await self._direct("alist_batches", {**as_dict(deployment.get("litellm_params")), **kwargs})
+                return await self._direct("alist_batches", {**params, **without(kwargs, *blank)})
             except Exception:  # noqa: BLE001  # a failing deployment is left out, as the Python router does
                 return None
 

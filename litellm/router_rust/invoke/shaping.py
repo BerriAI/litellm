@@ -179,6 +179,22 @@ def _malformed_request_params_the_deployment_sets(
     return frozenset()
 
 
+def _is_blank(value: object) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def blank_request_credentials_over_configured(
+    deployment_params: Mapping[str, object], defaults: Mapping[str, object], request: Mapping[str, object]
+) -> frozenset[str]:
+    return frozenset(
+        key
+        for key in clientside_credential_keys
+        if key in request
+        and _is_blank(request[key])
+        and (deployment_params.get(key) is not None or defaults.get(key) is not None)
+    )
+
+
 def _merged_tools(
     deployment_tools: Sequence[object], request_tools: object
 ) -> list[object] | None:  # mutable-ok: sent as the request's tools
@@ -800,6 +816,8 @@ def update_kwargs_with_deployment(
     deployment_model_name: Final = deployment.get("model_name")
     for key in _malformed_request_params_the_deployment_sets(deployment_params, defaults, kwargs):
         kwargs.pop(key)
+    for key in blank_request_credentials_over_configured(deployment_params, defaults, kwargs):
+        kwargs.pop(key)
     forwarded_authorization: Final = forwarded_caller_authorization(kwargs, deployment_params)
     if is_clientside_credential(request_kwargs=dict(kwargs)) or forwarded_authorization is not None:
         model_info, deployment_model, deployment_api_base = (  # rebind-ok: rebound as the Python router rebinds it
@@ -1019,6 +1037,7 @@ __all__ = [
     "STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS",
     "Shaping",
     "as_dict",
+    "blank_request_credentials_over_configured",
     "call_timeout",
     "deployment_params_with_request_reasoning_override",
     "drop_unsupported_classifier_reasoning_effort",
