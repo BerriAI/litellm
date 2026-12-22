@@ -297,11 +297,11 @@ class AssemblyAIPassthroughLoggingHandler:
     @staticmethod
     def get_assembly_region_from_url(url: str | None) -> Literal["eu"] | None:
         """
-        Get the region from the upstream AssemblyAI URL
+        Get the region from the host of an AssemblyAI URL
         """
         if url is None:
             return None
-        if urlparse(url).hostname == "api.eu.assemblyai.com":
+        if urlparse(url).hostname in ("api.eu.assemblyai.com", "eu.assemblyai.com"):
             return "eu"
         return None
 

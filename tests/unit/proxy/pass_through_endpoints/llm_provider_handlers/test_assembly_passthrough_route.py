@@ -46,7 +46,7 @@ class _SuccessRecorder(CustomLogger):
             self.loop.call_soon_threadsafe(self.logged.set)
 
 
-def _request(method: str, path: str, body: bytes = b"", root_path: str = "") -> Request:
+def _request(method: str, path: str, body: bytes = b"", root_path: str = "", host: str = "testserver") -> Request:
     scope: Final = {
         "type": "http",
         "http_version": "1.1",
@@ -56,7 +56,7 @@ def _request(method: str, path: str, body: bytes = b"", root_path: str = "") -> 
         "raw_path": path.encode(),
         "root_path": root_path,
         "query_string": b"",
-        "headers": [(b"content-type", b"application/json")],
+        "headers": [(b"content-type", b"application/json"), (b"host", host.encode())],
         "client": ("127.0.0.1", 51234),
         "server": ("proxy.local", 4000),
         "state": {},
@@ -223,10 +223,11 @@ def _regional_deployment(region: str, api_base: str) -> DeploymentTypedDict:
 
 
 @pytest.mark.parametrize(
-    ("prefix", "endpoint", "upstream_host", "expected_key"),
+    ("host", "prefix", "endpoint", "upstream_host", "expected_key"),
     [
-        ("/assemblyai/", "v2/transcript/eu.assemblyai", "https://api.assemblyai.com", "us-key"),
-        ("/eu.assemblyai/", "v2/transcript/tr_1", "https://api.eu.assemblyai.com", "eu-key"),
+        ("testserver", "/assemblyai/", "v2/transcript/eu.assemblyai", "https://api.assemblyai.com", "us-key"),
+        ("testserver", "/eu.assemblyai/", "v2/transcript/tr_1", "https://api.eu.assemblyai.com", "eu-key"),
+        ("eu.assemblyai.com", "/assemblyai/", "v2/transcript/tr_1", "https://api.eu.assemblyai.com", "eu-key"),
     ],
 )
 @pytest.mark.asyncio
@@ -234,6 +235,7 @@ async def test_assemblyai_route_sends_each_region_its_own_credentials(
     respx_mock: respx.MockRouter,
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
+    host: str,
     prefix: str,
     endpoint: str,
     upstream_host: str,
@@ -252,7 +254,7 @@ async def test_assemblyai_route_sends_each_region_its_own_credentials(
 
     response: Final = await assemblyai_proxy_route(
         endpoint=endpoint,
-        request=_request("GET", f"{prefix}{endpoint}"),
+        request=_request("GET", f"{prefix}{endpoint}", host=host),
         fastapi_response=Response(),
         user_api_key_dict=UserAPIKeyAuth(api_key="sk-master", user_role=LitellmUserRoles.PROXY_ADMIN),
     )

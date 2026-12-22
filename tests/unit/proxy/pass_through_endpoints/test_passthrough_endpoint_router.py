@@ -212,6 +212,32 @@ def test_assemblyai_region_matching():
     assert passthrough_router.get_credentials(custom_llm_provider="assemblyai", region_name=None) == "sk-us"
 
 
+@pytest.mark.parametrize("api_base", ["https://api.assemblyai.com", None])
+def test_assemblyai_eu_uses_the_only_configured_key(api_base: str | None):
+    llm_router = litellm.Router(
+        model_list=[_flagged_deployment("assemblyai/best", api_key="only-key", api_base=api_base)]
+    )
+
+    assert (
+        _passthrough_router(llm_router).get_credentials(custom_llm_provider="assemblyai", region_name="eu")
+        == "only-key"
+    )
+
+
+def test_assemblyai_eu_prefers_env_key_over_us_deployment(monkeypatch):
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", "env-key")
+    llm_router = litellm.Router(
+        model_list=[
+            _flagged_deployment("assemblyai/best", api_key="us-key", api_base="https://api.assemblyai.com")
+        ]
+    )
+
+    assert (
+        _passthrough_router(llm_router).get_credentials(custom_llm_provider="assemblyai", region_name="eu")
+        == "env-key"
+    )
+
+
 def test_azure_speech_dashboard_credential_resolves_through_flagged_deployment(monkeypatch):
     monkeypatch.delenv("AZURE_SPEECH_API_KEY", raising=False)
     CredentialAccessor.upsert_credentials([_credential("azure-speech-prod", "azure-subscription-key")])
