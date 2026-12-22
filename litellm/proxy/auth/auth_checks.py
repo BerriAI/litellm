@@ -3121,6 +3121,10 @@ def forget_missing_user(user_id: str) -> None:
     _forget_db_access(key=_user_db_access_key(user_id), last_db_access_time=last_db_access_time)
 
 
+def forget_missing_team(team_id: str) -> None:
+    _forget_db_access(key=AuthObject.team(team_id).key, last_db_access_time=last_db_access_time)
+
+
 def _forget_db_access(key: str, last_db_access_time: LimitedSizeOrderedDict) -> None:
     last_db_access_time.pop(key, None)
 
@@ -3831,29 +3835,30 @@ async def _get_team_object_from_user_api_key_cache(
     use_writer: bool = False,
 ) -> LiteLLM_TeamTableCachedObj:
     db_access_time_key: Final = key
-    should_check_db: Final = _should_check_db(
-        key=db_access_time_key,
-        last_db_access_time=last_db_access_time,
-        db_cache_expiry=db_cache_expiry,
-    )
-    if should_check_db:
-        response = await _get_team_db_check(
-            team_id=team_id,
-            prisma_client=prisma_client,
-            team_id_upsert=team_id_upsert,
-            use_writer=use_writer or strict_cache_refill(),
+    reads_writer: Final = use_writer or strict_cache_refill()
+    should_check_db: Final = (
+        reads_writer
+        or bool(team_id_upsert)
+        or _should_check_db(
+            key=db_access_time_key,
+            last_db_access_time=last_db_access_time,
+            db_cache_expiry=db_cache_expiry,
         )
-        # The database answered and the row is not there. Distinct from every
-        # other failure here, which leaves the team's grant unknown.
-        if response is None:
-            raise TeamNotFoundError(team_id=team_id)
-    else:
-        response = None
+    )
+    if not should_check_db:
+        raise TeamNotFoundError(team_id=team_id)
 
-    if response is None:
-        raise Exception
-
-    _response: Final = response
+    _response: Final = await _get_team_db_check(
+        team_id=team_id,
+        prisma_client=prisma_client,
+        team_id_upsert=team_id_upsert,
+        use_writer=reads_writer,
+    )
+    # The database answered and the row is not there. Distinct from every
+    # other failure here, which leaves the team's grant unknown.
+    if _response is None:
+        _update_last_db_access_time(key=db_access_time_key, value=None, last_db_access_time=last_db_access_time)
+        raise TeamNotFoundError(team_id=team_id)
 
     # Load object_permission if object_permission_id exists but object_permission is not loaded
     if _response.object_permission_id and not _response.object_permission:

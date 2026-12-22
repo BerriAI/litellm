@@ -32,6 +32,7 @@ class _Team:
 class _Rig:
     proxy: Gateway
     signing_key: RSAPrivateKey
+    model: str
     first: _Team
     second: _Team
     blocked: _Team
@@ -109,6 +110,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
         yield _Rig(
             proxy=proxy,
             signing_key=signing_key,
+            model=model,
             first=first,
             second=second,
             blocked=blocked,
@@ -172,3 +174,16 @@ def test_a_blocked_or_unknown_team_in_the_token_adds_no_names(rig: _Rig) -> None
 
     assert {rig.first.alias, rig.second.alias} <= listed, sorted(listed)
     assert rig.blocked.alias not in listed, sorted(listed)
+
+
+def test_a_team_created_after_a_token_already_named_it_is_listed_at_once(rig: _Rig) -> None:
+    team_id: Final = f"{rig.unknown_team_id}-created-later"
+    token: Final = rig.token(rig.member_of_both, [rig.first.team_id, team_id])
+    before: Final = rig.listed(token)
+
+    with rig.proxy.scenario() as scenario:
+        created: Final = _team_with_alias(scenario, team_id, rig.model)
+        after: Final = rig.listed(token)
+
+    assert rig.first.alias in before and created.alias not in before, sorted(before)
+    assert {rig.first.alias, created.alias} <= after, sorted(after)

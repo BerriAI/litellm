@@ -16848,6 +16848,37 @@ def _wire_new_team_prisma(mock_db_client):
     return mock_db_client.db.litellm_teamtable.create
 
 
+@pytest.mark.asyncio
+async def test_new_team_is_readable_at_once_after_its_id_was_looked_up_and_missing(
+    mock_db_client: MagicMock,
+    mock_admin_auth: UserAPIKeyAuth,
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    from litellm.proxy.auth import auth_checks
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    team_id: Final = "team-defaults"
+    monkeypatch.setattr(auth_checks, "db_cache_expiry", 3600)
+    _wire_new_team_prisma(mock_db_client)
+    cache: Final = UserApiKeyCache()
+    auth_checks.forget_missing_team(team_id)
+    try:
+        with pytest.raises(auth_checks.TeamNotFoundError):
+            await auth_checks.get_team_object(team_id, mock_db_client, cache)
+
+        await new_team(
+            data=NewTeamRequest(team_id=team_id),
+            http_request=MagicMock(spec=Request),
+            user_api_key_dict=mock_admin_auth,
+        )
+        rust_auth_stores.team.rows[team_id] = LiteLLM_TeamTable(team_id=team_id)
+
+        assert (await auth_checks.get_team_object(team_id, mock_db_client, cache)).team_id == team_id
+    finally:
+        auth_checks.forget_missing_team(team_id)
+
+
 @pytest.mark.parametrize("operation", ["create", "update"])
 @pytest.mark.asyncio
 @pytest.mark.parametrize("required", ["X-Tenant-ID", ["Bad Header"], [123]])

@@ -25,6 +25,7 @@ import litellm
 import litellm.proxy.auth.user_api_key_auth
 import litellm.proxy.proxy_server
 from litellm._logging import verbose_proxy_logger
+from litellm.proxy.auth.auth_checks import last_db_access_time
 from litellm.proxy.common_utils.fips import enforce_fips_mode
 from litellm.rust_bridge import _rust
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
@@ -85,6 +86,7 @@ def setup_and_teardown():
       - Any module-level object instance that exposes flush_cache() (the
         DualCache and LLMClientCache family), which handles cache state
         that can't round-trip through deepcopy because of internal locks.
+      - The record of users and teams the database recently had no row for.
 
     What is NOT reset:
       - Class instances without flush_cache() (e.g. ProxyLogging,
@@ -97,6 +99,7 @@ def setup_and_teardown():
     restore_mutable_state(litellm, _LITELLM_STATE)
     restore_mutable_state(litellm.proxy.proxy_server, _PROXY_SERVER_STATE)
     flush_caches(_FLUSHABLE_CACHES)
+    last_db_access_time.clear()
 
     loop = asyncio.get_event_loop_policy().new_event_loop()
     asyncio.set_event_loop(loop)

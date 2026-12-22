@@ -118,6 +118,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     delete_cache_key_objects,
     delete_cache_team_object,
     evict_budget_windows_absent_marker,
+    forget_missing_team,
     get_jwt_key_mapping_cache_keys_for_tokens,
     get_org_object,
     get_team_membership,
@@ -2291,6 +2292,7 @@ async def new_team(
             )
             affected_access_groups: Final = await reconcile_team_access_group_membership(tx, team_row.team_id)
 
+        forget_missing_team(data.team_id)
         await invalidate_access_group_caches(affected_access_groups)
         created_member_budget_id: Final = (
             _team_metadata_value(data_json.get("metadata"), "team_member_budget_id") if created_member_budget else None
