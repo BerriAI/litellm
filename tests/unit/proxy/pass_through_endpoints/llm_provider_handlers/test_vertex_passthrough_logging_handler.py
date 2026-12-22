@@ -161,18 +161,22 @@ def _logged_decisions_call(
         custom_llm_provider="vertex_ai",
     )
     logged_response: Final = logged["standard_logging_response_object"]
+    logging_obj.model_call_details["litellm_params"] = {"api_base": f"https://aiplatform.googleapis.com{route}"}
     return (
         logged_response,
         {
             **logged["kwargs"],
             "standard_logging_object": logged_response
-            and get_standard_logging_object_payload(
-                kwargs=logging_obj.model_call_details,
-                init_response_obj=logged_response,
-                start_time=datetime(2026, 1, 1),
-                end_time=datetime(2026, 1, 1),
-                logging_obj=logging_obj,
-                status="success",
+            and (
+                logged["kwargs"].get("standard_logging_object")
+                or get_standard_logging_object_payload(
+                    kwargs=logging_obj.model_call_details,
+                    init_response_obj=logged_response,
+                    start_time=datetime(2026, 1, 1),
+                    end_time=datetime(2026, 1, 1),
+                    logging_obj=logging_obj,
+                    status="success",
+                )
             ),
         },
     )
@@ -197,6 +201,7 @@ def test_vertex_decisions_passthrough_logs_the_tokens_google_reported_and_their_
     logged: Final = kwargs["standard_logging_object"]
     assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (85, 3, 88)
     assert "answers" in json.loads(logged["response"]["response"]), route
+    assert logged["api_base"].startswith("https://aiplatform.googleapis.com/"), route
     assert logged["response_cost"] == pytest.approx(kwargs["response_cost"])
     assert kwargs["model"] == _DECISIONS_MODEL
     assert kwargs["custom_llm_provider"] == "vertex_ai"
