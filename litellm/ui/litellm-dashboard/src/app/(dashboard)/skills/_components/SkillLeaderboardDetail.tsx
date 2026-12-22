@@ -16,10 +16,11 @@ import { getProxyBaseUrl, getSkillHubSkill, getSkillHubSkillContent } from "@/co
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { displayDate } from "@/i18n/displayDate";
+import { codeSamples } from "@/i18n/untranslated/codeSamples";
 import { cn } from "@/lib/cva.config";
 import { uiHref } from "@/utils/uiHref";
 
-import { InstallBox, SectionLabel } from "./skillsHubParts";
+import { InstallBox, SectionLabel } from "./SkillsHubParts";
 import { skillSourceLabel, stripFrontmatter } from "./skillLeaderboard";
 
 const MARKDOWN_ELEMENTS = [
@@ -139,8 +140,69 @@ function SkillMarkdown({ skill, accessToken }: { skill: SkillHubSkill; accessTok
   );
 }
 
-export default function SkillLeaderboardDetail({ name, accessToken, manageLabel, onBack }: SkillLeaderboardDetailProps) {
+function SkillFacts({
+  skill,
+  source,
+  manageLabel,
+}: {
+  skill: SkillHubSkill;
+  source: string | null;
+  manageLabel: string | null;
+}) {
   const { t, i18n } = useTranslation();
+  const repositoryUrl = skill.import_source?.url
+    ? getSourceLink({ source: "url", url: skill.import_source.url })
+    : getSourceLink(skill.source);
+  return (
+    <aside className="flex flex-col gap-10 lg:pt-12">
+      <div className="flex flex-col gap-2">
+        <SectionLabel>{t("skills.leaderboard.columns.downloads")}</SectionLabel>
+        <p className="font-mono text-4xl font-semibold text-foreground">
+          {t("format.compactNumber", { val: skill.download_count ?? 0 })}
+        </p>
+      </div>
+      {source && (
+        <Fact label={t("skills.hubDetail.repository")}>
+          {repositoryUrl ? (
+            <a href={repositoryUrl} target="_blank" rel="noopener noreferrer" className="break-all hover:underline">
+              {source}
+            </a>
+          ) : (
+            <span className="break-all">{source}</span>
+          )}
+        </Fact>
+      )}
+      {skill.created_at && (
+        <Fact label={t("skills.hubDetail.firstSeen")}>{displayDate(new Date(skill.created_at), i18n.language)}</Fact>
+      )}
+      {skill.version && <Fact label={t("claudeCodePlugins.skillDetail.properties.version")}>{skill.version}</Fact>}
+      <Fact label={t("skills.hubDetail.visibility")}>
+        {t(skill.visibility === "public" ? "skills.hubDetail.public" : "skills.leaderboard.private")}
+      </Fact>
+      <Fact label={t("skills.table.columns.securityScan")}>
+        <span className={skill.security_scan_passed ? "text-success" : "text-muted-foreground"}>
+          {t(skill.security_scan_passed ? "skills.hubDetail.scanPassed" : "skills.hubDetail.scanMissing")}
+        </span>
+      </Fact>
+      {manageLabel && (
+        <a
+          href={uiHref("skills/manage")}
+          className={cn(buttonVariants({ variant: "outline", size: "sm" }), "self-start")}
+        >
+          {manageLabel}
+        </a>
+      )}
+    </aside>
+  );
+}
+
+export default function SkillLeaderboardDetail({
+  name,
+  accessToken,
+  manageLabel,
+  onBack,
+}: SkillLeaderboardDetailProps) {
+  const { t } = useTranslation();
   const detail = useQuery({
     queryKey: ["skill-hub", accessToken, "detail", name],
     queryFn: () => getSkillHubSkill(accessToken!, name),
@@ -148,13 +210,13 @@ export default function SkillLeaderboardDetail({ name, accessToken, manageLabel,
   });
   const skill = detail.data;
   const source = skill ? skillSourceLabel(skill) : null;
-  const repositoryUrl = skill?.import_source?.url
-    ? getSourceLink({ source: "url", url: skill.import_source.url })
-    : skill && getSourceLink(skill.source);
 
   return (
     <div className="mx-auto flex w-full max-w-5xl flex-col gap-10 py-6">
-      <nav aria-label={t("skills.hubDetail.breadcrumb")} className="flex items-center gap-2 text-sm text-muted-foreground">
+      <nav
+        aria-label={t("skills.hubDetail.breadcrumb")}
+        className="flex items-center gap-2 text-sm text-muted-foreground"
+      >
         <button type="button" onClick={onBack} className="hover:text-foreground">
           {t("skills.leaderboard.title")}
         </button>
@@ -185,7 +247,10 @@ export default function SkillLeaderboardDetail({ name, accessToken, manageLabel,
             {skill.keywords && skill.keywords.length > 0 && (
               <ul aria-label={t("claudeCodePlugins.skillDetail.overview.tags")} className="flex flex-wrap gap-1.5">
                 {skill.keywords.map((tag) => (
-                  <li key={tag} className="rounded-full border border-border px-2.5 py-0.5 text-xs text-muted-foreground">
+                  <li
+                    key={tag}
+                    className="rounded-full border border-border px-2.5 py-0.5 text-xs text-muted-foreground"
+                  >
                     {tag}
                   </li>
                 ))}
@@ -206,48 +271,13 @@ export default function SkillLeaderboardDetail({ name, accessToken, manageLabel,
                 </Section>
               )}
               {skill.content_url && accessToken && (
-                <Section label="SKILL.md">
+                <Section label={codeSamples.skills.manifestFile}>
                   <SkillMarkdown skill={skill} accessToken={accessToken} />
                 </Section>
               )}
             </div>
 
-            <aside className="flex flex-col gap-10 lg:pt-12">
-              <div className="flex flex-col gap-2">
-                <SectionLabel>{t("skills.leaderboard.columns.downloads")}</SectionLabel>
-                <p className="font-mono text-4xl font-semibold text-foreground">
-                  {t("format.compactNumber", { val: skill.download_count ?? 0 })}
-                </p>
-              </div>
-              {source && (
-                <Fact label={t("skills.hubDetail.repository")}>
-                  {repositoryUrl ? (
-                    <a href={repositoryUrl} target="_blank" rel="noopener noreferrer" className="break-all hover:underline">
-                      {source}
-                    </a>
-                  ) : (
-                    <span className="break-all">{source}</span>
-                  )}
-                </Fact>
-              )}
-              {skill.created_at && (
-                <Fact label={t("skills.hubDetail.firstSeen")}>{displayDate(new Date(skill.created_at), i18n.language)}</Fact>
-              )}
-              {skill.version && <Fact label={t("claudeCodePlugins.skillDetail.properties.version")}>{skill.version}</Fact>}
-              <Fact label={t("skills.hubDetail.visibility")}>
-                {t(skill.visibility === "public" ? "skills.hubDetail.public" : "skills.leaderboard.private")}
-              </Fact>
-              <Fact label={t("skills.table.columns.securityScan")}>
-                <span className={skill.security_scan_passed ? "text-success" : "text-muted-foreground"}>
-                  {t(skill.security_scan_passed ? "skills.hubDetail.scanPassed" : "skills.hubDetail.scanMissing")}
-                </span>
-              </Fact>
-              {manageLabel && (
-                <a href={uiHref("skills/manage")} className={cn(buttonVariants({ variant: "outline", size: "sm" }), "self-start")}>
-                  {manageLabel}
-                </a>
-              )}
-            </aside>
+            <SkillFacts skill={skill} source={source} manageLabel={manageLabel} />
           </div>
         </>
       )}

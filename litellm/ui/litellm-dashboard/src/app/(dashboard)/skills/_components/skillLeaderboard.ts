@@ -65,4 +65,4 @@ export function leaderboardRows<T extends RankedSkill>(
 }
 
 export const stripFrontmatter = (markdown: string): string =>
-  markdown.replace(/^﻿?---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, "");
+  markdown.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, "");

@@ -7,7 +7,7 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { useSkillFilters } from "@/components/claude_code_plugins/skillCatalog";
-import { buildPublicHubInstallCommand } from "@/components/claude_code_plugins/skillInstall";
+import { buildPublicHubInstallCommand, publicSkillCount } from "@/components/claude_code_plugins/skillInstall";
 import type { SkillHubSkill } from "@/components/claude_code_plugins/types";
 import { usePublicSkillIndex } from "@/components/claude_code_plugins/usePublicSkillIndex";
 import { getProxyBaseUrl, listSkillHubSkills } from "@/components/networking";
@@ -21,7 +21,7 @@ import { uiHref } from "@/utils/uiHref";
 
 import { skillPermissions } from "./ClaudeCodePluginsPanel";
 import SkillLeaderboardDetail from "./SkillLeaderboardDetail";
-import { InstallBox, SectionLabel } from "./skillsHubParts";
+import { InstallBox, SectionLabel } from "./SkillsHubParts";
 import {
   LEADERBOARD_SORT,
   LEADERBOARD_TABS,
@@ -40,13 +40,15 @@ interface SkillsLeaderboardProps {
 const ROW = "grid h-14 grid-cols-[3rem_minmax(0,1fr)_7rem] items-center gap-4 border-b border-border";
 
 const isTypingTarget = (target: EventTarget | null) =>
-  target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
+  target instanceof HTMLElement &&
+  (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
 
 function useSlashToFocus() {
   const ref = useRef<HTMLInputElement>(null);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey || isTypingTarget(event.target)) return;
+      const modified = event.metaKey || event.ctrlKey || event.altKey;
+      if (event.key !== "/" || modified || isTypingTarget(event.target)) return;
       event.preventDefault();
       ref.current?.focus();
     };
@@ -60,11 +62,7 @@ function Hero({ manageLabel }: { manageLabel: string | null }) {
   const { t } = useTranslation();
   const gatewayUrl = getProxyBaseUrl().replace(/\/+$/, "");
   const index = usePublicSkillIndex(gatewayUrl, true);
-  const hasPublicSkills =
-    typeof index === "object" && index !== null && "skills" in index && Array.isArray(index.skills)
-      ? index.skills.length > 0
-      : false;
-  const command = hasPublicSkills ? buildPublicHubInstallCommand(gatewayUrl) : null;
+  const command = publicSkillCount(index) > 0 ? buildPublicHubInstallCommand(gatewayUrl) : null;
   return (
     <section className="grid gap-x-16 gap-y-8 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
       <div>
@@ -82,7 +80,7 @@ function Hero({ manageLabel }: { manageLabel: string | null }) {
         )}
       </div>
       {command && (
-        <div className="flex flex-col gap-3 md:col-span-1">
+        <div className="flex max-w-2xl flex-col gap-3 md:col-span-2">
           <SectionLabel>{t("skills.leaderboard.tryIt")}</SectionLabel>
           <InstallBox command={command} label={t("skills.leaderboard.hubCommand")} />
         </div>
@@ -119,7 +117,13 @@ function LeaderboardSkillRow({ rank, skill, onOpen }: { rank: number; skill: Ski
   );
 }
 
-function MoreFromSourceRow({ row, onExpand }: { row: Extract<LeaderboardRow<SkillHubSkill>, { kind: "more" }>; onExpand: () => void }) {
+function MoreFromSourceRow({
+  row,
+  onExpand,
+}: {
+  row: Extract<LeaderboardRow<SkillHubSkill>, { kind: "more" }>;
+  onExpand: () => void;
+}) {
   const { t } = useTranslation();
   return (
     <li>

@@ -72,6 +72,9 @@ export const codeSamples = {
     noAliasesYamlComment: "  # No aliases configured yet",
     noModelGroupAliasesYamlComment: "    # No aliases configured yet",
   },
+  skills: {
+    manifestFile: "SKILL.md",
+  },
   teams: {
     vaultConfigJson: '{"namespace": "admin", "mount": "secret", "path_prefix": "litellm"}',
     memberEmail: "user@example.com",

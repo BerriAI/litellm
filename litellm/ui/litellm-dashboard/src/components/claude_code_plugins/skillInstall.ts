@@ -87,3 +87,5 @@ export function buildPublicHubInstallCommand(gatewayUrl: string, skillName?: str
   const skill = skillName ? ` --skill ${shellQuote(skillName)}` : "";
   return `DISABLE_TELEMETRY=1 npx ${skillsPackage} add ${shellQuote(gateway.href.replace(/\/+$/, ""))}${skill}`;
 }
+
+export const publicSkillCount = (index: unknown): number => publicIndexSchema.safeParse(index).data?.skills.length ?? 0;

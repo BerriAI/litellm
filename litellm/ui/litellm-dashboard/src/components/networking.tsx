@@ -7000,10 +7000,8 @@ export const getSkillHubSkill = (accessToken: string, name: string) =>
     accessToken,
   });
 
-export const getSkillHubSkillContent = async (accessToken: string, name: string): Promise<string> => {
-  const blob = await apiClient.getBlob(`/skill-hub/skills/${encodeURIComponent(name)}/content`, { accessToken });
-  return blob.text();
-};
+export const getSkillHubSkillContent = (accessToken: string, name: string) =>
+  apiClient.getText(`/skill-hub/skills/${encodeURIComponent(name)}/content`, { accessToken });
 
 export const importSkillHubSkill = (accessToken: string, body: SkillImport | SkillHubRegisterRequest) =>
   apiClient.post<SkillMutationResponse>("/skill-hub/skills/import", { accessToken, body });
