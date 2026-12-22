@@ -88,3 +88,7 @@ class Refused:
             "message": self.message,
             **{name: value for name, value in optional.items() if value is not None},
         }
+
+
+# Also the answer for what the caller may not see, so it has to be one value.
+NOT_FOUND: Final = Refused("not_found", "Not Found")

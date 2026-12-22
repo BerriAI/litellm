@@ -1130,3 +1130,286 @@ func TestMCPServerAWSSigV4AndAllowedToolsUpdateSemantics(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPServerExtraHeadersAndAllowAllKeysCreateAndReadBack(t *testing.T) {
+	cases := []struct {
+		name              string
+		config            map[string]interface{}
+		rawConfig         map[string]cty.Value
+		wantExtraHeaders  interface{}
+		wantHasHeaders    bool
+		wantAllowAllKeys  interface{}
+		wantHasAllowAll   bool
+		respExtraHeaders  []string
+		respAllowAllKeys  bool
+		wantStateHeaders  []interface{}
+		wantStateAllowAll bool
+	}{
+		{
+			name:              "omitted_defaults",
+			config:            map[string]interface{}{"server_name": "tools", "url": "https://mcp.example.com/mcp", "transport": "http"},
+			rawConfig:         map[string]cty.Value{"server_name": cty.StringVal("tools"), "url": cty.StringVal("https://mcp.example.com/mcp"), "transport": cty.StringVal("http")},
+			wantHasHeaders:    false,
+			wantHasAllowAll:   false,
+			respExtraHeaders:  []string{},
+			respAllowAllKeys:  false,
+			wantStateHeaders:  []interface{}{},
+			wantStateAllowAll: false,
+		},
+		{
+			name: "explicit_false_and_empty_headers",
+			config: map[string]interface{}{
+				"server_name":    "tools",
+				"url":            "https://mcp.example.com/mcp",
+				"transport":      "http",
+				"allow_all_keys": false,
+				"extra_headers":  []interface{}{},
+			},
+			rawConfig: map[string]cty.Value{
+				"server_name":    cty.StringVal("tools"),
+				"url":            cty.StringVal("https://mcp.example.com/mcp"),
+				"transport":      cty.StringVal("http"),
+				"allow_all_keys": cty.BoolVal(false),
+				"extra_headers":  cty.ListValEmpty(cty.String),
+			},
+			wantHasHeaders:    false,
+			wantHasAllowAll:   true,
+			wantAllowAllKeys:  false,
+			respExtraHeaders:  []string{},
+			respAllowAllKeys:  false,
+			wantStateHeaders:  []interface{}{},
+			wantStateAllowAll: false,
+		},
+		{
+			name: "explicit_true_and_headers",
+			config: map[string]interface{}{
+				"server_name":    "tools",
+				"url":            "https://mcp.example.com/mcp",
+				"transport":      "http",
+				"allow_all_keys": true,
+				"extra_headers":  []interface{}{"x-tenant-id", "x-request-id"},
+			},
+			rawConfig: map[string]cty.Value{
+				"server_name":    cty.StringVal("tools"),
+				"url":            cty.StringVal("https://mcp.example.com/mcp"),
+				"transport":      cty.StringVal("http"),
+				"allow_all_keys": cty.BoolVal(true),
+				"extra_headers":  cty.ListVal([]cty.Value{cty.StringVal("x-tenant-id"), cty.StringVal("x-request-id")}),
+			},
+			wantHasHeaders:    true,
+			wantExtraHeaders:  []interface{}{"x-tenant-id", "x-request-id"},
+			wantHasAllowAll:   true,
+			wantAllowAllKeys:  true,
+			respExtraHeaders:  []string{"x-tenant-id", "x-request-id"},
+			respAllowAllKeys:  true,
+			wantStateHeaders:  []interface{}{"x-tenant-id", "x-request-id"},
+			wantStateAllowAll: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := resourceLiteLLMMCPServer()
+			diff, err := res.Diff(context.Background(), nil, terraform.NewResourceConfigRaw(tc.config), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			diff.RawConfig = cty.ObjectVal(tc.rawConfig)
+			d, err := schema.InternalMap(res.Schema).Data(nil, diff)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var posted map[string]interface{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					if err := json.NewDecoder(r.Body).Decode(&posted); err != nil {
+						t.Error(err)
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"server_id":      "srv-eh-1",
+					"server_name":    "tools",
+					"url":            "https://mcp.example.com/mcp",
+					"transport":      "http",
+					"auth_type":      "none",
+					"extra_headers":  tc.respExtraHeaders,
+					"allow_all_keys": tc.respAllowAllKeys,
+				})
+			}))
+			defer srv.Close()
+
+			client := NewClient(srv.URL, "test-key", true)
+			if err := resourceLiteLLMMCPServerCreate(d, client); err != nil {
+				t.Fatalf("create failed: %v", err)
+			}
+
+			gotHeaders, hasHeaders := posted["extra_headers"]
+			if hasHeaders != tc.wantHasHeaders {
+				t.Fatalf("POST extra_headers present = %v (%v), want %v", hasHeaders, gotHeaders, tc.wantHasHeaders)
+			}
+			if tc.wantHasHeaders && !reflect.DeepEqual(gotHeaders, tc.wantExtraHeaders) {
+				t.Fatalf("POST extra_headers = %v, want %v", gotHeaders, tc.wantExtraHeaders)
+			}
+
+			gotAllowAll, hasAllowAll := posted["allow_all_keys"]
+			if hasAllowAll != tc.wantHasAllowAll {
+				t.Fatalf("POST allow_all_keys present = %v (%v), want %v", hasAllowAll, gotAllowAll, tc.wantHasAllowAll)
+			}
+			if tc.wantHasAllowAll && gotAllowAll != tc.wantAllowAllKeys {
+				t.Fatalf("POST allow_all_keys = %v, want %v", gotAllowAll, tc.wantAllowAllKeys)
+			}
+
+			if !reflect.DeepEqual(d.Get("extra_headers"), tc.wantStateHeaders) {
+				t.Fatalf("state extra_headers = %v, want %v", d.Get("extra_headers"), tc.wantStateHeaders)
+			}
+			if d.Get("allow_all_keys") != tc.wantStateAllowAll {
+				t.Fatalf("state allow_all_keys = %v, want %v", d.Get("allow_all_keys"), tc.wantStateAllowAll)
+			}
+
+			if err := resourceLiteLLMMCPServerRead(d, client); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+			if !reflect.DeepEqual(d.Get("extra_headers"), tc.wantStateHeaders) {
+				t.Fatalf("read state extra_headers = %v, want %v", d.Get("extra_headers"), tc.wantStateHeaders)
+			}
+			if d.Get("allow_all_keys") != tc.wantStateAllowAll {
+				t.Fatalf("read state allow_all_keys = %v, want %v", d.Get("allow_all_keys"), tc.wantStateAllowAll)
+			}
+		})
+	}
+}
+
+func TestMCPServerExtraHeadersAndAllowAllKeysUpdateSemantics(t *testing.T) {
+	cases := []string{
+		"unrelated_description",
+		"omit_both_preserves_remote",
+		"toggle_allow_all_keys_false",
+		"toggle_allow_all_keys_true",
+		"update_extra_headers",
+		"clear_extra_headers",
+	}
+
+	for _, tc := range cases {
+		t.Run(tc, func(t *testing.T) {
+			res := resourceLiteLLMMCPServer()
+			priorConfig := map[string]interface{}{
+				"server_name":    "tools",
+				"url":            "https://mcp.example.com/mcp",
+				"transport":      "http",
+				"description":    "initial",
+				"extra_headers":  []interface{}{"x-tenant-id"},
+				"allow_all_keys": true,
+			}
+			if tc == "toggle_allow_all_keys_true" {
+				priorConfig["allow_all_keys"] = false
+			}
+			prior := schema.TestResourceDataRaw(t, res.Schema, priorConfig)
+			prior.SetId("srv-eh-1")
+
+			nextConfig := map[string]interface{}{
+				"server_name":    "tools",
+				"url":            "https://mcp.example.com/mcp",
+				"transport":      "http",
+				"description":    "initial",
+				"extra_headers":  []interface{}{"x-tenant-id"},
+				"allow_all_keys": priorConfig["allow_all_keys"],
+			}
+			switch tc {
+			case "unrelated_description":
+				nextConfig["description"] = "updated"
+			case "omit_both_preserves_remote":
+				delete(nextConfig, "extra_headers")
+				delete(nextConfig, "allow_all_keys")
+				nextConfig["description"] = "upgrade-safe update"
+			case "toggle_allow_all_keys_false":
+				nextConfig["allow_all_keys"] = false
+			case "toggle_allow_all_keys_true":
+				nextConfig["allow_all_keys"] = true
+			case "update_extra_headers":
+				nextConfig["extra_headers"] = []interface{}{"x-tenant-id", "x-user-id"}
+			case "clear_extra_headers":
+				nextConfig["extra_headers"] = []interface{}{}
+			}
+
+			diff, err := res.Diff(context.Background(), prior.State(), terraform.NewResourceConfigRaw(nextConfig), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, err := schema.InternalMap(res.Schema).Data(prior.State(), diff)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var updated map[string]interface{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := json.NewDecoder(r.Body).Decode(&updated); err != nil {
+					t.Error(err)
+				}
+				resp := map[string]interface{}{
+					"server_id":      "srv-eh-1",
+					"server_name":    "tools",
+					"url":            "https://mcp.example.com/mcp",
+					"transport":      "http",
+					"auth_type":      "none",
+					"extra_headers":  priorConfig["extra_headers"],
+					"allow_all_keys": priorConfig["allow_all_keys"],
+				}
+				if h, ok := updated["extra_headers"]; ok {
+					resp["extra_headers"] = h
+				}
+				if a, ok := updated["allow_all_keys"]; ok {
+					resp["allow_all_keys"] = a
+				}
+				_ = json.NewEncoder(w).Encode(resp)
+			}))
+			defer srv.Close()
+
+			if err := resourceLiteLLMMCPServerUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("update failed: %v", err)
+			}
+
+			switch tc {
+			case "unrelated_description", "omit_both_preserves_remote":
+				if _, present := updated["extra_headers"]; present {
+					t.Errorf("%s must omit extra_headers, got %v", tc, updated["extra_headers"])
+				}
+				if _, present := updated["allow_all_keys"]; present {
+					t.Errorf("%s must omit allow_all_keys, got %v", tc, updated["allow_all_keys"])
+				}
+				if d.Get("allow_all_keys") != true {
+					t.Errorf("%s must preserve remote allow_all_keys=true in state", tc)
+				}
+			case "toggle_allow_all_keys_false":
+				val, present := updated["allow_all_keys"]
+				if !present || val != false {
+					t.Errorf("allow_all_keys toggle to false must send explicit false, got present=%v val=%v", present, val)
+				}
+				if _, present := updated["extra_headers"]; present {
+					t.Errorf("allow_all_keys-only update must omit extra_headers, got %v", updated["extra_headers"])
+				}
+			case "toggle_allow_all_keys_true":
+				val, present := updated["allow_all_keys"]
+				if !present || val != true {
+					t.Errorf("allow_all_keys toggle to true must send explicit true, got present=%v val=%v", present, val)
+				}
+			case "update_extra_headers":
+				want := []interface{}{"x-tenant-id", "x-user-id"}
+				if !reflect.DeepEqual(updated["extra_headers"], want) {
+					t.Errorf("extra_headers = %v, want %v", updated["extra_headers"], want)
+				}
+				if _, present := updated["allow_all_keys"]; present {
+					t.Errorf("extra_headers-only update must omit allow_all_keys, got %v", updated["allow_all_keys"])
+				}
+			case "clear_extra_headers":
+				got, present := updated["extra_headers"]
+				if !present {
+					t.Fatal("clearing extra_headers with [] must send explicit empty list, not omit")
+				}
+				if list, ok := got.([]interface{}); !ok || len(list) != 0 {
+					t.Errorf("clearing extra_headers sent %v (%T), want []", got, got)
+				}
+			}
+		})
+	}
+}

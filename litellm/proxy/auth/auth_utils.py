@@ -7,7 +7,7 @@ from collections.abc import Callable, Collection, Generator, Iterator, Mapping, 
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache, lru_cache, partial
-from ipaddress import IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
 from itertools import accumulate, chain, repeat
 from logging import Logger
 from types import MappingProxyType
@@ -232,6 +232,29 @@ def parse_key_ip_network(entry: str) -> IPv4Network | IPv6Network:
     return network
 
 
+def _parse_client_address(client_ip: str | None) -> IPv4Address | IPv6Address:
+    address: Final = ip_address(client_ip or "")
+    mapped: Final = address.ipv4_mapped if isinstance(address, IPv6Address) else None
+    return mapped if mapped is not None else address
+
+
+@lru_cache(maxsize=4096)
+def _parse_general_allowed_entry(entry: str) -> IPv4Network | IPv6Network | None:
+    """The range a `general_settings.allowed_ips` entry names; None for a zoned, netmask or malformed entry."""
+    _, slash, prefix = entry.partition("/")
+    if "%" in entry or (slash and not (prefix.isascii() and prefix.isdigit())):
+        return None
+    try:
+        return parse_key_ip_network(entry)
+    except ValueError:
+        return None
+
+
+def _is_address_in_entry(client_address: IPv4Address | IPv6Address, entry: object) -> bool:
+    network: Final = _parse_general_allowed_entry(entry) if isinstance(entry, str) else None
+    return network is not None and client_address in network
+
+
 def enforce_key_ip_allowlist(
     allowed_ips: Sequence[str] | None,
     request: Request,
@@ -242,9 +265,7 @@ def enforce_key_ip_allowlist(
 
     client_ip: Final = get_request_ip_address(request, use_x_forwarded_for)
     try:
-        address: Final = ip_address(client_ip or "")
-        mapped: Final = address.ipv4_mapped if isinstance(address, IPv6Address) else None
-        client_address: Final = mapped if mapped is not None else address
+        client_address: Final = _parse_client_address(client_ip)
         networks: Final = tuple(parse_key_ip_network(entry) for entry in allowed_ips)
         if any(client_address in network for network in networks):
             return
@@ -276,11 +297,15 @@ def _check_valid_ip(
     # if general_settings.get("use_x_forwarded_for") is True then use x-forwarded-for
     client_ip: Final = get_request_ip_address(request=request, use_x_forwarded_for=use_x_forwarded_for)
 
-    # Check if IP address is allowed
-    if client_ip not in allowed_ips:
+    if client_ip in allowed_ips:
+        return True, client_ip
+    if client_ip is None or "%" in client_ip:
         return False, client_ip
-
-    return True, client_ip
+    try:
+        client_address: Final = _parse_client_address(client_ip)
+    except ValueError:
+        return False, client_ip
+    return any(_is_address_in_entry(client_address, entry) for entry in allowed_ips), client_ip
 
 
 def check_complete_credentials(request_body: dict) -> bool:

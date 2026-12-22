@@ -68,6 +68,24 @@ func buildMCPServerRequest(d *schema.ResourceData) *MCPServerRequest {
 		}
 	}
 
+	if extraHeaders, ok := d.GetOk("extra_headers"); ok {
+		extraHeadersList := extraHeaders.([]interface{})
+		req.ExtraHeaders = make([]string, len(extraHeadersList))
+		for i, header := range extraHeadersList {
+			req.ExtraHeaders[i] = header.(string)
+		}
+	}
+
+	if configured, hasRaw := attrConfigured(d, "allow_all_keys"); hasRaw {
+		if configured {
+			allowAllKeys := d.Get("allow_all_keys").(bool)
+			req.AllowAllKeys = &allowAllKeys
+		}
+	} else if allowAllKeys, ok := d.GetOk("allow_all_keys"); ok {
+		val := allowAllKeys.(bool)
+		req.AllowAllKeys = &val
+	}
+
 	// Handle args
 	if args, ok := d.GetOk("args"); ok {
 		argsList := args.([]interface{})
@@ -215,6 +233,8 @@ func updateSchemaFromResponse(d *schema.ResourceData, resp *MCPServerResponse) e
 	}
 
 	d.Set("allowed_tools", resp.AllowedTools)
+	d.Set("extra_headers", resp.ExtraHeaders)
+	d.Set("allow_all_keys", resp.AllowAllKeys)
 
 	// Set args
 	if resp.Args != nil {
@@ -370,6 +390,21 @@ func resourceLiteLLMMCPServerUpdate(d *schema.ResourceData, m interface{}) error
 			tools[i] = tool.(string)
 		}
 		body["allowed_tools"] = tools
+	}
+
+	delete(body, "extra_headers")
+	if d.HasChange("extra_headers") {
+		extraHeaders := d.Get("extra_headers").([]interface{})
+		headers := make([]string, len(extraHeaders))
+		for i, header := range extraHeaders {
+			headers[i] = header.(string)
+		}
+		body["extra_headers"] = headers
+	}
+
+	delete(body, "allow_all_keys")
+	if d.HasChange("allow_all_keys") {
+		body["allow_all_keys"] = d.Get("allow_all_keys").(bool)
 	}
 
 	credentials, ok := body["credentials"].(map[string]interface{})
