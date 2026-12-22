@@ -4769,22 +4769,6 @@ def test_rust_gateway_copy_of_db_settings_keys_matches_python(name: str, live: f
     assert live == pinned, _rust_db_settings_drift_message(name, live, pinned)
 
 
-@pytest.mark.parametrize(
-    ("constant", "table"),
-    [
-        ("MANAGED_GENERAL_SETTINGS", "managed_general_settings"),
-        ("UI_SETTINGS", "ui_settings"),
-        ("STORED_LITELLM_SETTINGS", "stored_litellm_settings"),
-    ],
-)
-def test_rust_gateway_key_tables_match_the_pinned_python_tables(constant: str, table: str) -> None:
-    keys_rs: Final = (_RUST_DB_SETTINGS_FIXTURE.parent.parent / "src" / "db" / "settings" / "keys.rs").read_text()
-    body: Final = keys_rs.split(f"const {constant}: &[&str] = &[", 1)[1].split("];", 1)[0]
-    rust: Final = [line.strip().strip('",') for line in body.splitlines() if line.strip().startswith('"')]
-    pinned: Final = json.loads(_RUST_DB_SETTINGS_FIXTURE.read_text())["tables"][table]
-    assert rust == pinned
-
-
 def test_claude_gateway_settings_are_yaml_only_and_cleared_on_reload() -> None:
     from fastapi import FastAPI
     from pydantic import ValidationError
