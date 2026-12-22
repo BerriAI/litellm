@@ -1,5 +1,6 @@
 import json
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
 
@@ -166,9 +167,7 @@ async def test_plugin_decisions_config_serves_systemone(
     state: Final = "Customer asked for a refund"
 
     result: Final = (
-        await litellm.asystemone(
-            model="deciderplugin/decider-1", state=state, questions=questions, api_key="<API_KEY>"
-        )
+        await litellm.asystemone(model="deciderplugin/decider-1", state=state, questions=questions, api_key="<API_KEY>")
         if use_async
         else litellm.systemone(model="deciderplugin/decider-1", state=state, questions=questions, api_key="<API_KEY>")
     )
@@ -233,3 +232,50 @@ def test_plugin_decisions_config_gets_the_model_without_its_provider_prefix(monk
             "deciderplugin/decider-1", "deciderplugin", {"api_base": "https://decider.example/v1"}
         )
     assert get_decisions_provider_config("deciderplugin/native", "deciderplugin").__class__ is Config
+
+
+async def test_a_plugins_own_health_question_and_input_limits_are_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig, DecisionsInputLimits
+    from litellm.router_strategy.complexity_router.config import JevClassifierConfig
+    from litellm.router_strategy.complexity_router.jev_classifier import jev_input_targets
+
+    score: Final = {"type": "score", "instructions": "How well?", "criteria": ["bad", "good"]}
+
+    class Config(BaseDecisionsConfig):
+        health_check_questions = {"quality": score}
+
+        def get_input_limits(
+            self, model: str, custom_llm_provider: str, headers: Mapping[str, str]
+        ) -> DecisionsInputLimits:
+            return DecisionsInputLimits(max_request_tokens=900, max_question_tokens=700)
+
+    class Decider(litellm.CustomLLM):
+        def decisions_config(self, model: str) -> BaseDecisionsConfig | None:
+            return Config()
+
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "deciderplugin", "custom_handler": Decider(), "is_plugin": True}]
+    )
+    monkeypatch.setattr(litellm, "_custom_providers", ["deciderplugin"])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    params: Final = {
+        "model": "deciderplugin/decider-1",
+        "api_base": "https://decider.example",
+        "api_key": "<API_KEY>",
+    }
+    router: Final = litellm.Router(model_list=[{"model_name": "classifier", "litellm_params": params}])
+
+    (target,) = jev_input_targets(
+        router._core_ctx, JevClassifierConfig.model_validate({"deployment_name": "classifier"})
+    )
+    assert target.max_tokens == 700
+
+    with respx.mock() as upstream:
+        sent: Final = upstream.post("https://decider.example/v1/systemone").respond(
+            json={
+                "model": "decider-1",
+                "answers": {"quality": {"type": "score", "score": 1.0, "legend": {}, "probabilities": {}}},
+            }
+        )
+        _ = await litellm.ahealth_check(params, mode="decisions")
+    assert json.loads(sent.calls.last.request.content)["questions"] == {"quality": score}

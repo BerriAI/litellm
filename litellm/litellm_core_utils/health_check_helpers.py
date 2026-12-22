@@ -39,6 +39,9 @@ BEDROCK_ANY_MODEL_ROUTES: Final = frozenset({"converse", "invoke"})
 EXTRACTION_HEALTH_CHECK_FIELDS: Final[Mapping[str, Mapping[str, str]]] = MappingProxyType(
     {"reachable": MappingProxyType({"type": "text", "instructions": "Any word from the text"})}
 )
+_CHOICE_HEALTH_CHECK_QUESTION: Final[Mapping[str, object]] = MappingProxyType(
+    {"type": "choice", "instructions": "Is the service reachable?", "criteria": {"yes": None, "no": None}}
+)
 
 
 def responses_health_check_params(model_params: Mapping[str, object]) -> Mapping[str, object]:
@@ -97,13 +100,14 @@ def _decisions_health_check_questions(model: str, custom_llm_provider: str) -> M
     from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
     from litellm.utils import ProviderConfigManager
 
-    provider: Final = next((member for member in litellm.LlmProviders if member.value == custom_llm_provider), None)
-    config: Final = (
-        ProviderConfigManager.get_custom_provider_decisions_config(model, custom_llm_provider)
-        if provider is None
-        else ProviderConfigManager.get_provider_decisions_config(model=model, provider=provider)
+    if custom_llm_provider == "hosted_vllm":
+        return {"reachable": dict(_CHOICE_HEALTH_CHECK_QUESTION)}
+    plugin: Final = (
+        None
+        if any(member.value == custom_llm_provider for member in litellm.LlmProviders)
+        else ProviderConfigManager.get_custom_provider_decisions_config(model, custom_llm_provider)
     )
-    questions: Final = BaseDecisionsConfig.health_check_questions if config is None else config.health_check_questions
+    questions: Final = BaseDecisionsConfig.health_check_questions if plugin is None else plugin.health_check_questions
     return {name: dict(question) for name, question in questions.items()}
 
 

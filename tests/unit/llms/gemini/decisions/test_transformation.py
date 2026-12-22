@@ -632,7 +632,8 @@ def test_non_pdf_provider_rejects_input_file_and_documents_and_drops_when_drop_p
 
 
 def test_router_media_filter_recognizes_input_file_and_documents() -> None:
-    from litellm.decisions.call import deployment_refuses_media, routed_decision_input
+    from litellm.decisions.call import deployment_refuses_media
+    from litellm.router_rust.steps.precall import routed_decision_input
     from litellm.router_rust.steps.precall import request_carries_file_input
 
     file_only_input: Final = [
@@ -680,8 +681,8 @@ def test_router_media_filter_recognizes_input_file_and_documents() -> None:
 
 
 def test_drop_params_keeps_request_when_supported_pdf_documents_survive() -> None:
-    from litellm.decisions.call import deployment_refuses_media, prepare_call, routed_decision_input
-    from litellm.decisions.call import OpenAIDecisionRequestFields
+    from litellm.decisions.call import OpenAIDecisionRequestFields, deployment_refuses_media, prepare_call
+    from litellm.router_rust.steps.precall import routed_decision_input
 
     json_only_input: Final = [{"role": "user", "content": [{"type": "input_json", "data": {"amount": 42}}]}]
     parsed_input: Final = routed_decision_input(json_only_input)

@@ -41,7 +41,6 @@ from litellm.types.decisions import (
     OpenAIChoiceProbability,
     OpenAIChoiceQuestion,
     OpenAIDecisionAnswer,
-    OpenAIDecisionInput,
     OpenAIDecisionInputImage,
     OpenAIDecisionInputMessage,
     OpenAIDecisionInputText,
@@ -59,6 +58,7 @@ from litellm.types.decisions import (
     OpenAIScoreProbability,
     OpenAIScoreQuestion,
     UnsupportedDecisionsRequest,
+    openai_input_to_ir,
     systemone_choice_key,
 )
 
@@ -66,12 +66,6 @@ _OPENAI_RESPONSE_ADAPTER: Final[TypeAdapter[OpenAIDecisionResponse]] = TypeAdapt
 _SINGLE_OPTION: Final = UnsupportedDecisionsRequest(
     reason="OpenAI needs at least 2 choices or levels on every choice or score question"
 )
-
-
-def openai_input_to_ir(decision_input: OpenAIDecisionInput) -> DecisionsIRState | DecisionsIRMessages:
-    if isinstance(decision_input, str):
-        return DecisionsIRState(state=decision_input)
-    return DecisionsIRMessages(messages=tuple(decision_input))
 
 
 def _ir_question(question: OpenAIDecisionQuestion) -> DecisionsIRQuestion:

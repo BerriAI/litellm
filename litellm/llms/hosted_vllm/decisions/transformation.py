@@ -1,4 +1,3 @@
-from types import MappingProxyType
 from typing import Final
 
 from litellm.constants import PLACEHOLDER_API_KEY
@@ -11,17 +10,6 @@ class HostedVLLMDecisionsConfig(BaseDecisionsConfig):
     api_key_required = False
     supports_images = True
     inlines_remote_images = True
-    health_check_questions = MappingProxyType(
-        {
-            "reachable": MappingProxyType(
-                {
-                    "type": "choice",
-                    "instructions": "Is the service reachable?",
-                    "criteria": {"yes": None, "no": None},
-                }
-            )
-        }
-    )
 
     def resolve_api_key(self, api_key: str | None) -> str | None:
         resolved: Final = super().resolve_api_key(api_key)
