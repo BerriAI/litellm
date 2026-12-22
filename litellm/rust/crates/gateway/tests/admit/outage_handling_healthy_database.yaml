@@ -73,3 +73,15 @@ requests:
     expect: python
     reason: credential
     over: budget
+
+  - name: a sealed sign-in token, which only Python opens
+    headers: {authorization: Bearer litellm_login_sealed-by-the-proxy}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: needs_python
+
+  - name: a bearer that is no kind of credential
+    headers: {authorization: Bearer no-credential}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust

@@ -61,6 +61,9 @@ pub(crate) use sign_in::caller_owed_sign_in;
 pub use store::AuthStore;
 use store::Found;
 
+/// `LITELLM_SESSION_TOKEN_PREFIX`, which starts every sign-in token Python seals.
+const SESSION_TOKEN_PREFIX: &str = "litellm_login_";
+
 /// The rows the Rust host hands the core: a key's, and a core record for each thing a caller
 /// belongs to. The host reads a key's team, owner, membership, organization and project, and a JWT's
 /// team, user and membership. The model can choose the JWT's team. A JWT's team or user can be
@@ -246,7 +249,8 @@ fn links_any_user(environment: &dyn Lookup) -> bool {
 /// asks for a key. `premium` is whether the proxy's license grants enterprise features such as
 /// JWT authentication, and `environment` reads the process and config environment variables that
 /// JWT settings consult (such as `JWT_PUBLIC_KEY_URL` and `OIDC_ISSUER`). The gateway guards its
-/// inference routes alone, so it names no route group, and it serves no UI login.
+/// inference routes alone, so it names no route group. `ui_login` is on so that the core asks this
+/// host for a sealed sign-in token instead of refusing it (see [`RustAuthHost::ui_key`]).
 fn settings(config: &Config, database: bool, premium: bool, environment: &dyn Lookup) -> Settings {
     Settings::new(
         &config.general_settings,
@@ -255,7 +259,7 @@ fn settings(config: &Config, database: bool, premium: bool, environment: &dyn Lo
             premium,
             has_db: database,
             db_configured: database,
-            ui_login: false,
+            ui_login: true,
             proxy_budget: false,
             metrics_require_auth: true,
             route_groups: RouteGroups::default(),
@@ -386,8 +390,13 @@ impl AuthHost for RustAuthHost {
         decline("reusable_key_hash")
     }
 
-    async fn ui_key(&self, _: &Token) -> Result<Option<Keyed<Key>>, Error> {
-        decline("ui_key")
+    /// Only Python opens a token it sealed for a dashboard, CLI or Claude Code sign-in. Any other
+    /// text is no key.
+    async fn ui_key(&self, token: &Token) -> Result<Option<Keyed<Key>>, Error> {
+        match token.expose().starts_with(SESSION_TOKEN_PREFIX) {
+            true => decline("ui_key"),
+            false => Ok(None),
+        }
     }
 
     /// The gateway keeps no key in memory, so it holds none to evict.
