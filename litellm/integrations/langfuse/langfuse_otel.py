@@ -36,6 +36,7 @@ from litellm.integrations.opentelemetry import (
     OpenTelemetryConfig,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
@@ -467,7 +468,11 @@ class LangfuseOtelLogger(OpenTelemetry):
         joins_existing_trace: Final = metadata.get("existing_trace_id") is not None or not _starts_its_own_trace(
             span, kwargs
         )
-        input_json: Final = safe_dumps(kwargs.get("messages"), ensure_ascii=False) if kwargs.get("messages") else None
+        input_json: Final = (
+            safe_dumps(logged_request_messages(kwargs.get("messages")), ensure_ascii=False)
+            if kwargs.get("messages")
+            else None
+        )
         if input_json is not None:
             safe_set_attribute(span, LangfuseSpanAttributes.OBSERVATION_INPUT.value, input_json)
 
@@ -853,6 +858,12 @@ def _extract_output_items(response_obj: _Gettable) -> str | None:
     return safe_dumps(list(rendered), ensure_ascii=False) if rendered else None
 
 
+def _joined_part_text(parts: tuple[object, ...], part_type: str, field: str) -> str | None:
+    typed_parts: Final = (part for part in parts if _attr(part, "type") == part_type)
+    texts: Final = tuple(text for part in typed_parts if isinstance(text := _attr(part, field), str))
+    return "".join(texts) if texts else None
+
+
 def _output_items(item: object) -> tuple[dict[str, object], ...]:
     item_type: Final = _attr(item, "type")
     if item_type == "reasoning":
@@ -865,16 +876,18 @@ def _output_items(item: object) -> tuple[dict[str, object], ...]:
             if hasattr(summary, "text")
         )
     if item_type == "message":
-        content_items: Final = _attr(item, "content", [{}])
-        first_content: Final = (
-            content_items[0]
-            if isinstance(content_items, Sequence) and not isinstance(content_items, (str, bytes)) and content_items
-            else {}
+        content_items: Final = _attr(item, "content")
+        parts: Final[tuple[object, ...]] = (
+            (*content_items,)
+            if isinstance(content_items, Sequence) and not isinstance(content_items, (str, bytes))
+            else ()
         )
+        refusal: Final = _joined_part_text(parts, "refusal", "refusal")
         return (
             {
                 "role": _attr(item, "role", "assistant"),
-                "content": _attr(first_content, "text", ""),
+                "content": _joined_part_text(parts, "output_text", "text") or "",
+                **({} if refusal is None else {"refusal": refusal}),
             },
         )
     if item_type == "function_call":

@@ -154,6 +154,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     get_form_data,
     get_request_body,
     is_json_content_type,
+    parse_json_route_body,
     read_request_body,
     safe_get_request_headers,
     safe_set_request_parsed_body,
@@ -464,7 +465,8 @@ def _spend_logs_metadata_with_key_and_team_defaults(
         **_json_object(_json_object(team_metadata).get("spend_logs_metadata")),
         **_json_object(_json_object(key_metadata).get("spend_logs_metadata")),
     }
-    return {**defaults, **_json_object(request_values)} or request_values
+    merged: Final = {**defaults, **_json_object(request_values)}
+    return merged if merged and isinstance(request_values, dict | None) else request_values
 
 
 def get_passthrough_router_request_metadata(
@@ -2875,7 +2877,7 @@ async def assemblyai_proxy_route(
     is_streaming_request = False
     # assemblyai is streaming when 'stream' = True is in the body
     if request.method == "POST":
-        _request_body: Final = await _json_request_body(request)
+        _request_body: Final = require_get(_DECODED_JSON.validate_python(await parse_json_route_body(request)))
         if _request_body.get("stream"):
             is_streaming_request = True
 

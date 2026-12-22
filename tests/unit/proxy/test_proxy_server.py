@@ -3291,90 +3291,6 @@ def test_add_litellm_data_for_backend_llm_call_ignores_forged_client_side_timeou
     assert "client_side_timeout" not in data
 
 
-@pytest.mark.parametrize(
-    "ui_exists, ui_has_content",
-    [
-        (True, True),  # UI path exists and has content
-        (True, False),  # UI path exists but is empty
-        (False, False),  # UI path doesn't exist
-    ],
-)
-def test_non_root_ui_path_logic(monkeypatch, tmp_path, ui_exists, ui_has_content):
-    """
-    Test the non-root Docker UI path detection logic.
-
-    Tests that when LITELLM_NON_ROOT is set to "true":
-    - If UI path exists and has content, it should be used
-    - If UI path doesn't exist or is empty, proper error logging occurs
-    """
-    import tempfile
-    import shutil
-    from unittest.mock import MagicMock
-
-    # Create a temporary directory to act as /tmp/litellm_ui
-    test_ui_path = tmp_path / "litellm_ui"
-
-    if ui_exists:
-        test_ui_path.mkdir(parents=True, exist_ok=True)
-        if ui_has_content:
-            # Create some dummy files to simulate built UI
-            (test_ui_path / "index.html").write_text("<html></html>")
-            (test_ui_path / "app.js").write_text("console.log('test');")
-
-    # Mock the environment variable and os.path operations
-    monkeypatch.setenv("LITELLM_NON_ROOT", "true")
-
-    # Create a mock logger to capture log messages
-    mock_logger = MagicMock()
-
-    # We need to reimport or reload the relevant code section
-    # Since this is module-level code, we'll test the logic directly
-    ui_path = None
-    non_root_ui_path = str(test_ui_path)
-
-    # Simulate the logic from proxy_server.py lines 909-920
-    if os.getenv("LITELLM_NON_ROOT", "").lower() == "true":
-        if os.path.exists(non_root_ui_path) and os.listdir(non_root_ui_path):
-            mock_logger.info(
-                f"Using pre-built UI for non-root Docker: {non_root_ui_path}"
-            )
-            mock_logger.info(
-                f"UI files found: {len(os.listdir(non_root_ui_path))} items"
-            )
-            ui_path = non_root_ui_path
-        else:
-            mock_logger.error(
-                f"UI not found at {non_root_ui_path}. UI will not be available."
-            )
-            mock_logger.error(
-                f"Path exists: {os.path.exists(non_root_ui_path)}, Has content: {os.path.exists(non_root_ui_path) and bool(os.listdir(non_root_ui_path))}"
-            )
-
-    # Verify behavior based on test parameters
-    if ui_exists and ui_has_content:
-        # UI should be found and used
-        assert ui_path == non_root_ui_path
-        assert mock_logger.info.call_count == 2
-        mock_logger.info.assert_any_call(
-            f"Using pre-built UI for non-root Docker: {non_root_ui_path}"
-        )
-        # Verify the second info call mentions the number of items
-        info_calls = [call[0][0] for call in mock_logger.info.call_args_list]
-        assert any("UI files found:" in call and "items" in call for call in info_calls)
-        assert mock_logger.error.call_count == 0
-    else:
-        # UI should not be found, error should be logged
-        assert ui_path is None
-        assert mock_logger.error.call_count == 2
-        mock_logger.error.assert_any_call(
-            f"UI not found at {non_root_ui_path}. UI will not be available."
-        )
-        # Verify the second error call has path existence info
-        error_calls = [call[0][0] for call in mock_logger.error.call_args_list]
-        assert any("Path exists:" in call for call in error_calls)
-        assert mock_logger.info.call_count == 0
-
-
 @pytest.mark.asyncio
 async def test_get_config_callbacks_with_all_types(client_no_auth):
     """
@@ -3652,6 +3568,137 @@ def test_get_litellm_model_info(data):
     ):
         get_litellm_model_info(model=model)
         get_info_mock.assert_called_once_with(data["expected"])
+
+
+def _register_base_model_rows(
+    provider_row: Mapping[str, object], provider_key: str = "github_copilot/base-model-60121"
+) -> None:
+    litellm.register_model(
+        {
+            "base-model-60121": {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "max_input_tokens": 2000,
+                "input_cost_per_token": 3e-06,
+                "output_cost_per_token": 6e-06,
+            },
+            provider_key: {
+                "litellm_provider": provider_key.split("/")[0],
+                "mode": "chat",
+                "max_input_tokens": 1000,
+                **provider_row,
+            },
+        },
+        persist_across_reloads=False,
+        add_to_provider_model_sets=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "provider_row", "expected_key", "expected_max_input_tokens", "expected_input_cost"),
+    [
+        pytest.param(
+            {"model": "github_copilot/base-model-60121"},
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06},
+            "github_copilot/base-model-60121",
+            1000,
+            1e-06,
+            id="provider row with rates is the row billing uses",
+        ),
+        pytest.param(
+            {"model": "base-model-60121", "custom_llm_provider": "github_copilot"},
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06},
+            "github_copilot/base-model-60121",
+            1000,
+            1e-06,
+            id="provider named only by custom_llm_provider on a model equal to the base model",
+        ),
+        pytest.param(
+            {"model": "github_copilot/base-model-60121"},
+            {},
+            "base-model-60121",
+            2000,
+            3e-06,
+            id="provider row without rates keeps the base model's own row",
+        ),
+        pytest.param(
+            {"model": "github_copilot/base-model-60121"},
+            {"litellm_provider": "text-completion-openai", "input_cost_per_token": 1e-06},
+            "base-model-60121",
+            2000,
+            3e-06,
+            id="provider-prefixed row served by another provider keeps the base model's own row",
+        ),
+        pytest.param(
+            {"model": "azure/base-model-60121"},
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06},
+            "base-model-60121",
+            2000,
+            3e-06,
+            id="another provider's priced row keeps the base model's own row",
+        ),
+    ],
+)
+def test_model_info_reads_unprefixed_base_model_under_the_deployment_provider(
+    local_model_cost_map: None,
+    litellm_params: Mapping[str, object],
+    provider_row: Mapping[str, object],
+    expected_key: str,
+    expected_max_input_tokens: int,
+    expected_input_cost: float,
+) -> None:
+    from litellm.proxy.proxy_server import get_litellm_model_info, get_model_group_info
+    from litellm.proxy.utils import create_model_info_response
+
+    provider: Final = litellm_params.get("custom_llm_provider") or str(litellm_params["model"]).split("/")[0]
+    _register_base_model_rows(provider_row, f"{provider}/base-model-60121")
+    deployment: Final = {
+        "model_name": "copilot-model",
+        "litellm_params": dict(litellm_params),
+        "model_info": {"id": "copilot-deployment", "base_model": "base-model-60121"},
+    }
+    router: Final = litellm.Router(model_list=[deployment])
+
+    model_info: Final = get_litellm_model_info(model=deployment)
+    group: Final = get_model_group_info(router, ["copilot-model"], None)[0]
+    listing: Final = router.get_model_listing_info("copilot-model")
+    listed: Final = create_model_info_response(model_id="copilot-model", provider="openai", llm_router=router)
+
+    assert listing is not None
+    assert (
+        (model_info["max_input_tokens"], model_info["input_cost_per_token"]),
+        (group.max_input_tokens, group.input_cost_per_token),
+        listing.cost_map_keys,
+        listed["max_input_tokens"],
+    ) == (
+        (expected_max_input_tokens, expected_input_cost),
+        (expected_max_input_tokens, expected_input_cost),
+        (expected_key,),
+        expected_max_input_tokens,
+    )
+
+
+def test_model_listing_keeps_the_bare_row_of_a_sibling_without_a_base_model(local_model_cost_map: None) -> None:
+    _register_base_model_rows({"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06})
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "mixed-group",
+                "litellm_params": {"model": "github_copilot/base-model-60121"},
+                "model_info": {"id": "copilot-deployment", "base_model": "base-model-60121"},
+            },
+            {
+                "model_name": "mixed-group",
+                "litellm_params": {"model": "base-model-60121", "custom_llm_provider": "openai"},
+                "model_info": {"id": "bare-deployment"},
+            },
+        ]
+    )
+
+    listing: Final = router.get_model_listing_info("mixed-group")
+
+    assert listing is not None
+    assert set(listing.cost_map_keys) == {"github_copilot/base-model-60121", "base-model-60121"}
 
 
 def test_live_session_accept_failure_releases_reservations(
@@ -4983,6 +5030,8 @@ def test_fail_startup_on_invalid_guardrail_write_is_refused_when_the_yaml_leaves
         ("DELETE", "/v1/skills/skill-1"),
         ("POST", "/queue/chat/completions"),
         ("POST", "/cache/delete"),
+        ("POST", "/assemblyai/v2/transcript"),
+        ("POST", "/eu.assemblyai/v2/transcript"),
     ],
 )
 def test_a_form_labelled_json_body_auth_already_read_answers_a_415_naming_the_json_header(
@@ -5014,3 +5063,51 @@ def test_a_form_labelled_json_body_auth_already_read_answers_a_415_naming_the_js
         "param": "content-type",
         "code": "415",
     }
+
+
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("POST", "/key/delete"),
+        ("POST", "/v2/key/info"),
+        ("POST", "/user/update"),
+        ("POST", "/customer/new"),
+        ("POST", "/end_user/new"),
+        ("POST", "/team/member_delete"),
+        ("POST", "/team/member_update"),
+        ("POST", "/team/team-1/callback"),
+        ("POST", "/project/new"),
+        ("POST", "/project/update"),
+        ("POST", "/credentials"),
+    ],
+)
+def test_a_form_labelled_json_body_on_a_management_model_route_answers_the_422_naming_the_body(
+    method: str, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    monkeypatch.setitem(litellm.proxy.proxy_server.app.dependency_overrides, user_api_key_auth, UserAPIKeyAuth)
+
+    client: Final = TestClient(litellm.proxy.proxy_server.app, raise_server_exceptions=False)
+    response: Final = client.request(
+        method, path, content=b'{"model": "m"}', headers={"content-type": "application/x-www-form-urlencoded"}
+    )
+
+    assert response.status_code == 422, response.text
+    assert [(error["type"], error["loc"]) for error in response.json()["detail"]] == [
+        ("model_attributes_type", ["body"])
+    ]
+
+
+@pytest.mark.parametrize("model_name", ["OrganizationMemberDeleteRequest", "OrganizationMemberUpdateRequest"])
+def test_raw_bytes_given_to_an_organization_member_request_model_raise_a_validation_error(model_name: str) -> None:
+    """The organization member routes sit behind the enterprise check, so their models are validated directly."""
+    import pydantic
+
+    import litellm.proxy._types
+
+    with pytest.raises(pydantic.ValidationError) as raised:
+        getattr(litellm.proxy._types, model_name).model_validate(b'{"model": "m"}')
+
+    assert [error["type"] for error in raised.value.errors()] == ["model_type"]

@@ -530,7 +530,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
         }
 
         // Set key type
-        if (prefillData.key_type) {
+        if (prefillData.key_type && (prefillData.key_type !== "management" || isProxyAdminRole(userRole))) {
           setKeyType(prefillData.key_type);
           form.setValue("key_type", prefillData.key_type);
         }
@@ -1159,7 +1159,11 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                         </SelectTrigger>
                         <SelectContent>
                           {keyTypeOptions.map((option) => (
-                            <SelectItem key={option.value} value={option.value}>
+                            <SelectItem
+                              key={option.value}
+                              value={option.value}
+                              disabled={option.value === "management" && !isProxyAdminRole(userRole ?? "")}
+                            >
                               <div className="py-1">
                                 <div className="font-medium">{option.label}</div>
                                 <div className="mt-0.5 text-[11px] text-muted-foreground">{option.hint}</div>

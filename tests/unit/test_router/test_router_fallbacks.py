@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 import respx
+import time_machine
 
 import litellm
 from litellm import Router
@@ -994,14 +995,15 @@ def test_usage_based_routing_falls_back_after_rpm_exhaustion() -> None:
         routing_strategy="usage-based-routing-v2",
         num_retries=0,
     )
-    responses: Final = tuple(
-        router.completion(
-            model="primary",
-            messages=[{"role": "user", "content": "usage-based fallback"}],
-            mock_response="fallback response",
+    with time_machine.travel("2026-07-15T10:17:00Z", tick=False):
+        responses: Final = tuple(
+            router.completion(
+                model="primary",
+                messages=[{"role": "user", "content": "usage-based fallback"}],
+                mock_response="fallback response",
+            )
+            for _ in range(11)
         )
-        for _ in range(11)
-    )
 
     assert responses[0]._hidden_params["model_id"] == "1"
     assert responses[-1]._hidden_params["model_id"] == "4"

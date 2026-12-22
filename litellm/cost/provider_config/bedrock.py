@@ -45,6 +45,7 @@ class BedrockProviderCostMapConfig(BaseProviderCostMapConfig):
     supports_stop_sequences: StrictBool | None = None
     supports_thinking_cache_preservation: StrictBool | None = None
     supports_tool_cache_point: StrictBool | None = None
+    supports_tool_call_streaming: StrictBool | None = None
     supports_tool_schema_defs: StrictBool | None = None
     token_count_model: BedrockTokenCountModel | None = None
     token_count_tokenizer: Literal["kimi_k3"] | None = None

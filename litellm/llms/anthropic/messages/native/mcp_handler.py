@@ -248,6 +248,7 @@ async def anthropic_messages_with_mcp(
             litellm_trace_id=context.litellm_trace_id,
             request_tags=list(context.request_tags) if context.request_tags else None,
             guardrail_context=context.guardrail_context,
+            request_logging_obj=kwargs.get("litellm_logging_obj"),
         )
 
     working_messages: Sequence[Mapping[str, object]] = messages

@@ -50,6 +50,7 @@ from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_o
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout, StreamKind
 from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
+    as_object_list,
     as_str_mapping,
     drops_unsupported_params,
     has_attributes,
@@ -74,6 +75,16 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     deployment_reasoning_effort_levels,
     model_group_from_metadata,
     resolve_deployment_reasoning_effort,
+)
+from litellm.litellm_core_utils.reasoning_effort_utils import (
+    extra_body_sets_reasoning,
+    input_with_reasoning_deadline,
+    is_hosted_clock_tool,
+    persistent_reasoning_over_effort,
+    requests_persistent_reasoning,
+    with_deployment_persistent_reasoning,
+    with_hosted_clock,
+    without_dropped_reasoning_fields,
 )
 from litellm.llms.azure_ai.common_utils import is_foundry_v1_model_router
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
@@ -103,7 +114,6 @@ from litellm.responses.utils import (
     answered_by_the_chat_bridge,
     native_reasoning,
     raise_refused_reasoning_fields,
-    without_dropped_reasoning_fields,
 )
 from litellm.types.integrations.custom_logger import CHAT_COMPLETION_AGENTIC_SURFACE
 from litellm.types.llms.openai import (
@@ -578,6 +588,7 @@ async def aresponses_api_with_mcp(
                         MappingProxyType({**kwargs, "metadata": metadata, "model": model})
                     ),
                     request_trace_id=_langfuse_request_trace_id(request_kwargs, tool_trace_id),
+                    request_logging_obj=logging_obj,
                 )
 
                 if tool_results:
@@ -778,6 +789,21 @@ def _bridge_kwargs(
     return MappingProxyType({key: value for key, value in kwargs.items() if key not in dropped_keys})
 
 
+def _without_top_logprobs_the_bridged_reply_loses(
+    bridge_kwargs: Mapping[str, object], custom_llm_provider: str | None, allowed_openai_params: Sequence[str] | None
+) -> Mapping[str, object] | _UntranslatableResponsesFields:
+    if custom_llm_provider != "databricks" or bridge_kwargs.get("top_logprobs") is None:
+        return bridge_kwargs
+    if "top_logprobs" in (
+        *_explicitly_dropped_fields(bridge_kwargs),
+        *allowed_openai_param_names(allowed_openai_params),
+    ):
+        return bridge_kwargs
+    if not drops_unsupported_params(bridge_kwargs.get("drop_params")):
+        return _UntranslatableResponsesFields(("top_logprobs",))
+    return MappingProxyType({key: value for key, value in bridge_kwargs.items() if key != "top_logprobs"})
+
+
 def _raise_untranslatable_responses_fields(
     failure: _UntranslatableResponsesFields, model: str, custom_llm_provider: str | None
 ) -> NoReturn:
@@ -803,7 +829,14 @@ def _chat_completions_bridge_kwargs(
     custom_llm_provider: str | None,
     prompt_kwargs: Mapping[str, object],
 ) -> Mapping[str, object]:
-    bridge_kwargs: Final = _bridge_kwargs(kwargs, responses_api_provider_config, allowed_openai_params)
+    translatable_kwargs: Final = _bridge_kwargs(kwargs, responses_api_provider_config, allowed_openai_params)
+    bridge_kwargs: Final = (
+        translatable_kwargs
+        if isinstance(translatable_kwargs, _UntranslatableResponsesFields)
+        else _without_top_logprobs_the_bridged_reply_loses(
+            translatable_kwargs, custom_llm_provider, allowed_openai_params
+        )
+    )
     if isinstance(bridge_kwargs, _UntranslatableResponsesFields):
         _raise_untranslatable_responses_fields(bridge_kwargs, model, custom_llm_provider)
     chat_kwargs: Final = bridged_audio_output_request({**bridge_kwargs, **prompt_kwargs}, model, custom_llm_provider)
@@ -964,11 +997,84 @@ def _with_sent_reasoning_checked(
         deployment_model_info=deployment_model_info,
     )
     if extra_body is None or "reasoning" not in extra_body:
-        return check(optional_params, sent_as=reasoning_sent_as), extra_body
+        checked: Final = check(optional_params, sent_as=reasoning_sent_as)
+        translated_persistent: Final = (
+            reasoning_sent_as == "reasoning_effort"
+            and requests_persistent_reasoning(checked.get("reasoning"))
+            and not _ignores_persistent_reasoning(responses_config)
+        )
+        if translated_persistent:
+            return _with_clock_in_sent_tools(checked, extra_body)
+        return _without_orphaned_clock(checked, optional_params.get("reasoning"), checked.get("reasoning")), extra_body
     checked_extra_body: Final = check(extra_body)
     if "reasoning" in checked_extra_body:
-        return optional_params, checked_extra_body
-    return {key: value for key, value in optional_params.items() if key != "reasoning"}, checked_extra_body
+        return (
+            _without_orphaned_clock(optional_params, extra_body.get("reasoning"), checked_extra_body.get("reasoning")),
+            checked_extra_body,
+        )
+    without_reasoning: Final = {key: value for key, value in optional_params.items() if key != "reasoning"}
+    return _without_orphaned_clock(without_reasoning, extra_body.get("reasoning"), None), checked_extra_body
+
+
+def _with_persistent_reasoning_effort(current: Reasoning | None, mapped_effort: Reasoning) -> Reasoning:
+    if current is None:
+        return mapped_effort
+    return cast(  # cast-ok: a Reasoning with its effort swapped for the persistent setting is still a Reasoning
+        Reasoning, persistent_reasoning_over_effort(current, mapped_effort)
+    )
+
+
+def _with_clock_in_sent_tools(
+    params: Mapping[str, object], extra_body: Mapping[str, object] | None
+) -> tuple[Mapping[str, object], Mapping[str, object] | None]:
+    if extra_body is None or extra_body.keys().isdisjoint(("tools", "tool_choice")):
+        return with_hosted_clock(params), extra_body
+    sent: Final = with_hosted_clock({**params, **extra_body})
+    sent_tool_fields: Final = {field: sent[field] for field in ("tools", "tool_choice") if field in sent}
+    return (
+        {**params, **{field: value for field, value in sent_tool_fields.items() if field not in extra_body}},
+        {**extra_body, **{field: value for field, value in sent_tool_fields.items() if field in extra_body}},
+    )
+
+
+def _ignores_persistent_reasoning(responses_config: BaseResponsesAPIConfig | None) -> bool:
+    return responses_config is not None and responses_config.ignores_unsupported_reasoning_fields()
+
+
+def _backend_drops_persistent_effort(
+    reasoning_effort: object,
+    *,
+    model: str,
+    custom_llm_provider: str | None,
+    request_kwargs: Mapping[str, object],
+    api_base: str | None,
+    responses_config: BaseResponsesAPIConfig | None,
+    use_chat_completions_api: bool,
+    deployment_model_info: object,
+) -> bool:
+    persistent: Final = as_str_mapping(reasoning_effort)
+    if persistent is None or not requests_persistent_reasoning(persistent):
+        return False
+    if custom_llm_provider is None or _bridges_to_chat_completions(responses_config, use_chat_completions_api):
+        return False
+    sent: Final = _with_reasoning_the_backend_accepts(
+        {"reasoning": persistent},
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        request_kwargs=request_kwargs,
+        api_base=api_base,
+        responses_config=responses_config,
+        deployment_model_info=deployment_model_info,
+        sent_as="reasoning_effort",
+    )
+    return not requests_persistent_reasoning(sent.get("reasoning"))
+
+
+def _without_orphaned_clock(params: Mapping[str, object], requested: object, kept: object) -> Mapping[str, object]:
+    tools: Final = as_object_list(params.get("tools"))
+    if tools is None or not requests_persistent_reasoning(requested) or requests_persistent_reasoning(kept):
+        return params
+    return {**params, "tools": [tool for tool in tools if not is_hosted_clock_tool(tool)]}
 
 
 _PROVIDERS_ADDRESSING_STORED_RESPONSES_BY_MODEL: Final = frozenset({litellm.LlmProviders.BEDROCK_MANTLE.value})
@@ -2041,11 +2147,31 @@ def responses(
             Reasoning | None, local_vars.get("reasoning")
         )
         reasoning_effort: Final[object] = local_vars.get("reasoning_effort")
+        effort_param_wins: Final = current_reasoning is None or (
+            requests_persistent_reasoning(reasoning_effort)
+            and not requests_persistent_reasoning(current_reasoning)
+            and not _ignores_persistent_reasoning(responses_api_provider_config)
+            and not _backend_drops_persistent_effort(
+                reasoning_effort,
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                request_kwargs=request_kwargs,
+                api_base=litellm_params.api_base,
+                responses_config=responses_api_provider_config,
+                use_chat_completions_api=use_chat_completions_api,
+                deployment_model_info=deployment_model_info,
+            )
+        )
         reasoning_sent_as: Final = (
-            "reasoning_effort" if current_reasoning is None and reasoning_effort is not None else "reasoning"
+            "reasoning_effort" if effort_param_wins and reasoning_effort is not None else "reasoning"
         )
         request_reasoning: Final = (
-            LiteLLMResponsesTransformationHandler().map_reasoning_effort(reasoning_effort, model, custom_llm_provider)
+            _with_persistent_reasoning_effort(
+                current_reasoning,
+                LiteLLMResponsesTransformationHandler().map_reasoning_effort(
+                    reasoning_effort, model, custom_llm_provider
+                ),
+            )
             if reasoning_sent_as == "reasoning_effort"
             else current_reasoning
         )
@@ -2082,6 +2208,14 @@ def responses(
         )
         response_api_optional_params: Final = cast(  # cast-ok: the caller's params, reasoning narrowed
             ResponsesAPIOptionalRequestParams, checked_optional_params
+        )
+        deployment_persistent_params: Final[Mapping[str, object]] = (
+            checked_optional_params
+            if reasoning_sent_as == "reasoning_effort"
+            and previous_response_id is None
+            and "reasoning" not in (checked_extra_body or {})
+            and not _ignores_persistent_reasoning(responses_api_provider_config)
+            else {}
         )
 
         _file_search_dispatch: Final = _responses_try_dispatch_emulated_file_search(
@@ -2187,14 +2321,20 @@ def responses(
                 per_call_model_info(model, custom_llm_provider, request_kwargs, "chat"), True
             )
         # Decode any litellm-encoded encrypted-content item IDs back to their original IDs
-        input = with_compaction_items_as_summaries(
-            with_compaction_items_as_params(
-                responses_input_without_foreign_thought_signatures(
-                    ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input),
-                    model,
-                    custom_llm_provider,
-                )
-            )
+        input = cast(  # cast-ok: LiteLLM's deadline items are plain Responses input items
+            str | ResponseInputParam,
+            input_with_reasoning_deadline(
+                with_compaction_items_as_summaries(
+                    with_compaction_items_as_params(
+                        responses_input_without_foreign_thought_signatures(
+                            ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input),
+                            model,
+                            custom_llm_provider,
+                        )
+                    )
+                ),
+                deployment_persistent_params,
+            ),
         )
 
         # Call the handler with _is_async flag instead of directly calling the async handler
@@ -3269,8 +3409,17 @@ def _first_ws_frame_with_routed_input(first_message: str, routed_input: object) 
     return json.dumps({**frame, "input": routed_input})
 
 
-def _build_responses_websocket_request_defaults(kwargs: Mapping[str, object]) -> ResponsesWebSocketRequestDefaults:
-    default_reasoning: Final = _deployment_reasoning_default(kwargs)
+def _build_responses_websocket_request_defaults(
+    kwargs: Mapping[str, object], *, backend_drops_persistent: bool = False, backend_ignores_persistent: bool = False
+) -> ResponsesWebSocketRequestDefaults:
+    deployment_effort: Final = kwargs.get("reasoning_effort")
+    configures_persistent: Final = requests_persistent_reasoning(deployment_effort) and not backend_ignores_persistent
+    persistent: Final = (
+        _JSON_OBJECT_ADAPTER.validate_python(deployment_effort)
+        if configures_persistent and not backend_drops_persistent and not extra_body_sets_reasoning(kwargs)
+        else None
+    )
+    default_reasoning: Final = None if configures_persistent else _deployment_reasoning_default(kwargs)
     candidate_params: Final[dict[str, object]] = {
         **kwargs,
         **({"reasoning": default_reasoning} if default_reasoning is not None else {}),
@@ -3279,6 +3428,7 @@ def _build_responses_websocket_request_defaults(kwargs: Mapping[str, object]) ->
     return ResponsesWebSocketRequestDefaults(
         fill_missing=MappingProxyType(dict(fill_missing)),
         overrides=MappingProxyType(_JSON_OBJECT_ADAPTER.validate_python(kwargs.get("extra_body")) or {}),
+        **({"shape_turn": partial(with_deployment_persistent_reasoning, persistent)} if persistent is not None else {}),
     )
 
 
@@ -3374,6 +3524,7 @@ async def _aresponses_websocket(
     remaining_kwargs: Final = {k: v for k, v in kwargs.items() if k not in _explicit_keys}
     deployment_kwargs: Final = {k: v for k, v in kwargs.items() if k not in _RESPONSES_WS_ROUTING_HINT_KEYS}
     first_message: Final = kwargs.get("first_message")
+    ignores_persistent: Final = _ignores_persistent_reasoning(responses_api_provider_config)
 
     return await base_llm_http_handler.async_responses_websocket(
         model=resolved_model,
@@ -3391,7 +3542,21 @@ async def _aresponses_websocket(
         user_api_key_dict=_user_api_key_auth_of(kwargs.get("user_api_key_dict")),
         litellm_metadata=_build_litellm_metadata_for_ws(kwargs),
         custom_llm_provider=_custom_llm_provider,
-        request_defaults=_build_responses_websocket_request_defaults(deployment_kwargs),
+        request_defaults=_build_responses_websocket_request_defaults(
+            deployment_kwargs,
+            backend_ignores_persistent=ignores_persistent,
+            backend_drops_persistent=not ignores_persistent
+            and _backend_drops_persistent_effort(
+                deployment_kwargs.get("reasoning_effort"),
+                model=resolved_model,
+                custom_llm_provider=_custom_llm_provider,
+                request_kwargs=deployment_kwargs,
+                api_base=resolved_api_base,
+                responses_config=responses_api_provider_config,
+                use_chat_completions_api=False,
+                deployment_model_info=deployment_kwargs.get("model_info"),
+            ),
+        ),
         turn_admission=turn_admission,
         turn_usage_recorder=turn_usage_recorder,
         frame_guard=responses_ws_frame_guard,
