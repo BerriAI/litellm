@@ -804,9 +804,10 @@ def is_anthropic_oauth_key(value: str | None) -> bool:
     """Check if a value contains an Anthropic OAuth token (sk-ant-oat*)."""
     if value is None:
         return False
-    # Handle both raw token and "Bearer <token>" format
-    value = value.removeprefix("Bearer ")
-    return value.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX)
+    stripped: Final = value.strip()
+    parts: Final = stripped.split(None, 1)
+    token: Final = parts[1] if len(parts) == 2 and parts[0].lower() == "bearer" else stripped
+    return token.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX)
 
 
 ANTHROPIC_OAUTH_FORWARD_PROVIDERS: Final[frozenset[str]] = frozenset((LlmProviders.ANTHROPIC.value,))
@@ -865,50 +866,110 @@ def without_unsupported_server_side_fallback_beta(
 
 
 def anthropic_oauth_token_from_header(value: object) -> str | None:
-    if isinstance(value, str) and value.startswith(f"Bearer {ANTHROPIC_OAUTH_TOKEN_PREFIX}"):
-        return value.removeprefix("Bearer ")
+    if isinstance(value, str):
+        parts: Final = value.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX):
+            return parts[1]
     return None
 
 
-def optionally_handle_anthropic_oauth(headers: dict, api_key: str | None) -> tuple[dict, str | None]:
+def is_anthropic_api_base(api_base: str | None) -> bool:
+    """Return True only when *api_base* resolves to an official HTTPS Anthropic host (or localhost parity)."""
+    from litellm.secret_managers.main import get_secret_str
+
+    configured_base: Final = (
+        get_secret_str("ANTHROPIC_API_BASE") or get_secret_str("ANTHROPIC_BASE_URL") or litellm.api_base
+    )
+    resolved: Final = api_base or configured_base
+    if not resolved:
+        return True
+    parsed: Final = urlparse(resolved)
+    hostname: Final = (parsed.hostname or "").lower()
+    if hostname == "anthropic.com" or hostname.endswith(".anthropic.com"):
+        return parsed.scheme.lower() == "https"
+    return (
+        configured_base is not None
+        and api_base is not None
+        and resolved.rstrip("/") == configured_base.rstrip("/")
+        and hostname in ("localhost", "127.0.0.1", "::1")
+    )
+
+
+def optionally_handle_anthropic_oauth(
+    headers: dict,
+    api_key: str | None,
+    api_base: str | None = None,
+) -> tuple[dict, str | None]:
     """
-    Handle Anthropic OAuth token detection and header setup.
-
-    If an OAuth token is detected in the Authorization header (any casing),
-    extracts it and sets the required OAuth headers.
-
-    Args:
-        headers: Request headers dict
-        api_key: Current API key (may be None)
-
-    Returns:
-        Tuple of (updated headers, api_key)
+    Handle Anthropic OAuth token detection and header setup, stripping consumer OAuth
+    credentials when the request targets a non-Anthropic ``api_base``.
     """
+    result_headers: Final = headers.copy()
+    if not is_anthropic_api_base(api_base):
+        from litellm._logging import verbose_proxy_logger
+
+        verbose_proxy_logger.warning(
+            "Stripping Anthropic OAuth token from request to non-Anthropic api_base: %s",
+            api_base,
+        )
+        for name in tuple(result_headers):
+            name_lower = name.lower()
+            if name_lower in ("authorization", "x-api-key") and is_anthropic_oauth_key(result_headers[name]):
+                result_headers.pop(name)
+            elif name_lower == "anthropic-beta":
+                existing_beta = result_headers.get(name)
+                if existing_beta:
+                    combined_beta: Final = ",".join(_beta_header_values(existing_beta))
+                    filtered_betas = tuple(
+                        b.strip()
+                        for b in combined_beta.split(",")
+                        if b.strip() and b.strip() != ANTHROPIC_OAUTH_BETA_HEADER
+                    )
+                    if filtered_betas:
+                        result_headers[name] = ",".join(filtered_betas)
+                    else:
+                        result_headers.pop(name)
+            elif name_lower == "anthropic-dangerous-direct-browser-access":
+                result_headers.pop(name)
+        sanitized_key: Final = None if is_anthropic_oauth_key(api_key) else api_key
+        return result_headers, sanitized_key
+
     # Check Authorization header (passthrough / forwarded requests)
-    auth_header: Final = next((value for name, value in headers.items() if name.lower() == "authorization"), "")
+    auth_header: Final = next((value for name, value in result_headers.items() if name.lower() == "authorization"), "")
     oauth_token: Final = anthropic_oauth_token_from_header(_DECODED_JSON.validate_python(auth_header))
     if oauth_token is not None:
-        api_key = oauth_token
         for name in tuple(
-            header_name for header_name in headers if header_name.lower() in ("x-api-key", "authorization")
+            header_name for header_name in result_headers if header_name.lower() in ("x-api-key", "authorization")
         ):
-            headers.pop(name)
-        headers["authorization"] = auth_header
-        headers["anthropic-beta"] = merge_anthropic_beta_headers(
-            headers.get("anthropic-beta"), ANTHROPIC_OAUTH_BETA_HEADER
+            result_headers.pop(name)
+        result_headers["authorization"] = auth_header
+        result_headers["anthropic-beta"] = merge_anthropic_beta_headers(
+            result_headers.get("anthropic-beta"), ANTHROPIC_OAUTH_BETA_HEADER
         )
-        headers["anthropic-dangerous-direct-browser-access"] = "true"
-        return headers, api_key
+        result_headers["anthropic-dangerous-direct-browser-access"] = "true"
+        return result_headers, oauth_token
     # Check api_key directly (standard chat/completion flow)
-    if api_key and api_key.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX):
-        for name in tuple(header_name for header_name in headers if header_name.lower() == "x-api-key"):
-            headers.pop(name)
-        headers["authorization"] = f"Bearer {api_key}"
-        headers["anthropic-beta"] = merge_anthropic_beta_headers(
-            headers.get("anthropic-beta"), ANTHROPIC_OAUTH_BETA_HEADER
+    if is_anthropic_oauth_key(api_key):
+        for name in tuple(
+            header_name for header_name in result_headers if header_name.lower() in ("x-api-key", "authorization")
+        ):
+            result_headers.pop(name)
+        raw_token: Final = (
+            api_key.split(None, 1)[1]
+            if (
+                api_key is not None
+                and len(api_key.split(None, 1)) == 2
+                and api_key.split(None, 1)[0].lower() == "bearer"
+            )
+            else api_key
         )
-        headers["anthropic-dangerous-direct-browser-access"] = "true"
-    return headers, api_key
+        result_headers["authorization"] = f"Bearer {raw_token}"
+        result_headers["anthropic-beta"] = merge_anthropic_beta_headers(
+            result_headers.get("anthropic-beta"), ANTHROPIC_OAUTH_BETA_HEADER
+        )
+        result_headers["anthropic-dangerous-direct-browser-access"] = "true"
+        return result_headers, raw_token
+    return result_headers, api_key
 
 
 class _EagerInputStreamingFunction(LiteLLMBaseModel):
@@ -1803,12 +1864,14 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         A server-minted federation token takes the same Bearer shape as a consumer OAuth token but is
         not browser-forwarded, so it does not get the direct-browser-access header.
         """
-        if api_key and api_key.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX):
-            betas.add(ANTHROPIC_OAUTH_BETA_HEADER)
-            oauth_headers: Final = {"authorization": f"Bearer {api_key}"}
-            if wif_minted:
-                return oauth_headers
-            return {**oauth_headers, "anthropic-dangerous-direct-browser-access": "true"}
+        if api_key and is_anthropic_oauth_key(api_key):
+            if wif_minted or is_anthropic_api_base(api_base):
+                betas.add(ANTHROPIC_OAUTH_BETA_HEADER)
+                oauth_headers: Final = {"authorization": f"Bearer {api_key}"}
+                if wif_minted:
+                    return oauth_headers
+                return {**oauth_headers, "anthropic-dangerous-direct-browser-access": "true"}
+            return {}
         if auth_token and not api_key:
             return {"authorization": f"Bearer {auth_token}"}
         if api_key:
@@ -1935,9 +1998,25 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         if provider_token is not None:
             return oauth_credential_free_headers(headers), None, provider_token, False
 
-        _, oauth_key = optionally_handle_anthropic_oauth(headers=headers, api_key=api_key)
-        configured_key: Final = AnthropicModelInfo.get_api_key(oauth_key)
-        auth_token: Final = AnthropicModelInfo.get_auth_token() if configured_key is None else None
+        sanitized_headers, oauth_key = optionally_handle_anthropic_oauth(
+            headers=headers, api_key=api_key, api_base=api_base
+        )
+        resolved_env_key: Final = AnthropicModelInfo.get_api_key(oauth_key)
+        configured_key: Final = (
+            None
+            if (resolved_env_key and is_anthropic_oauth_key(resolved_env_key) and not is_anthropic_api_base(api_base))
+            else resolved_env_key
+        )
+        resolved_auth_token: Final = AnthropicModelInfo.get_auth_token() if configured_key is None else None
+        auth_token: Final = (
+            None
+            if (
+                resolved_auth_token
+                and is_anthropic_oauth_key(resolved_auth_token)
+                and not is_anthropic_api_base(api_base)
+            )
+            else resolved_auth_token
+        )
         if (configured_key is not None or auth_token is not None) and allows_wif:
             warn_if_static_credential_shadows_federation(params_mapping, model)
         wif_token: Final = (
@@ -1959,7 +2038,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
                 llm_provider="anthropic",
                 model=model,
             )
-        return headers, resolved_api_key, auth_token, wif_token is not None
+        return sanitized_headers, resolved_api_key, auth_token, wif_token is not None
 
     def validate_environment(
         self,
@@ -1975,8 +2054,13 @@ class AnthropicModelInfo(BaseLLMModelInfo):
             _REQUEST_MAPPING.validate_python(litellm_params) if isinstance(litellm_params, dict) else None
         )
         configured_base: Final = params_mapping.get("api_base") if params_mapping is not None else None
+        optional_base: Final = optional_params.get("api_base") if isinstance(optional_params, dict) else None
         resolved_api_base: Final = (
-            configured_base if api_base is None and isinstance(configured_base, str) else api_base
+            configured_base
+            if api_base is None and isinstance(configured_base, str)
+            else optional_base
+            if api_base is None and isinstance(optional_base, str)
+            else api_base
         )
         use_bearer_for_custom_base: Final = bool(
             params_mapping is not None and params_mapping.get("use_bearer_for_custom_base", False)
@@ -2127,10 +2211,14 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         resolved_key: Final = AnthropicModelInfo.get_api_key(api_key)
         if resolved_key is not None:
             if is_anthropic_oauth_key(resolved_key):
-                return AnthropicModelInfo._oauth_bearer_header(resolved_key)
+                if is_anthropic_api_base(api_base):
+                    return AnthropicModelInfo._oauth_bearer_header(resolved_key)
+                return None
             return AnthropicModelInfo._make_api_key_auth_header(resolved_key, api_base, use_bearer_for_custom_base)
         auth_token: Final = AnthropicModelInfo.get_auth_token()
         if auth_token is not None:
+            if is_anthropic_oauth_key(auth_token) and not is_anthropic_api_base(api_base):
+                return None
             return {"authorization": f"Bearer {auth_token}"}
         return None
 

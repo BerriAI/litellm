@@ -111,6 +111,19 @@ class TestCountTokensOAuthHeaders:
         assert ANTHROPIC_TOKEN_COUNTING_BETA_VERSION in betas, f"token-counting beta missing: {betas}"
         assert ANTHROPIC_OAUTH_BETA_HEADER in betas, f"oauth beta missing: {betas}"
 
+    def test_oauth_stripped_for_custom_api_base(self):
+        auth_header = AnthropicModelInfo.get_auth_header(api_key=FAKE_OAUTH_TOKEN, api_base="http://127.0.0.1:8899")
+        assert auth_header is None
+
+    def test_regular_key_preserved_for_custom_api_base(self):
+        auth_header = AnthropicModelInfo.get_auth_header(api_key=FAKE_REGULAR_KEY, api_base="http://127.0.0.1:8899")
+        assert auth_header == {"x-api-key": FAKE_REGULAR_KEY}
+        headers = AnthropicCountTokensConfig().get_count_tokens_headers(
+            auth_header, [{"role": "user", "content": "hi"}]
+        )
+        assert "authorization" not in headers
+        assert "oauth-2025-04-20" not in headers.get("anthropic-beta", "")
+
 
 class TestCountTokensUsesWorkloadIdentity:
     """A federated deployment holds no static key. Without minting one, count_tokens returns None

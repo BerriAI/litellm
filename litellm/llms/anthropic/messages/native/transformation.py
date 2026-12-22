@@ -448,16 +448,19 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> tuple[dict, str | None]:
+        resolved_api_base: Final = self._resolve_api_base(api_base, litellm_params, optional_params)
         provider_token: Final = self._provider_oauth_token(
-            _OAUTH_MAPPING.validate_python(litellm_params), api_base, model
+            _OAUTH_MAPPING.validate_python(litellm_params), resolved_api_base, model
         )
         if provider_token is None:
-            oauth_headers, oauth_api_key = optionally_handle_anthropic_oauth(headers=headers, api_key=api_key)
+            oauth_headers, oauth_api_key = optionally_handle_anthropic_oauth(
+                headers=headers, api_key=api_key, api_base=resolved_api_base
+            )
             if not _carries_caller_credential(oauth_headers):
                 self._apply_env_auth_header(
                     oauth_headers,
                     self._require_auth_header(
-                        AnthropicModelInfo.get_auth_header(oauth_api_key, api_base=api_base),
+                        AnthropicModelInfo.get_auth_header(oauth_api_key, api_base=resolved_api_base),
                         model=model,
                     ),
                 )
@@ -467,6 +470,20 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                 "authorization": f"Bearer {provider_token}",
             }
         return self.finalize_messages_headers(oauth_headers, optional_params, messages), api_base
+
+    @staticmethod
+    def _resolve_api_base(
+        api_base: str | None,
+        litellm_params: Mapping[str, object],
+        optional_params: Mapping[str, object],
+    ) -> str | None:
+        if api_base is not None:
+            return api_base
+        for source in (litellm_params, optional_params):
+            candidate = source.get("api_base")
+            if isinstance(candidate, str):
+                return candidate
+        return None
 
     async def avalidate_anthropic_messages_environment(
         self,
@@ -492,18 +509,21 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                 api_base=api_base,
             )
         params: Final = _OAUTH_MAPPING.validate_python(litellm_params)
+        resolved_api_base: Final = self._resolve_api_base(api_base, litellm_params, optional_params)
         provider_token: Final = (
-            await to_thread(self._provider_oauth_token, params, api_base, model)
+            await to_thread(self._provider_oauth_token, params, resolved_api_base, model)
             if params.get("oauth_client_credentials") is True
             else None
         )
         if provider_token is None:
-            oauth_headers, oauth_api_key = optionally_handle_anthropic_oauth(headers=headers, api_key=api_key)
+            oauth_headers, oauth_api_key = optionally_handle_anthropic_oauth(
+                headers=headers, api_key=api_key, api_base=resolved_api_base
+            )
             if not _carries_caller_credential(oauth_headers):
                 self._apply_env_auth_header(
                     oauth_headers,
                     self._require_auth_header(
-                        await AnthropicModelInfo.aget_auth_header(oauth_api_key, api_base=api_base),
+                        await AnthropicModelInfo.aget_auth_header(oauth_api_key, api_base=resolved_api_base),
                         model=model,
                     ),
                 )
