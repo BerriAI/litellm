@@ -1,5 +1,8 @@
 import asyncio
+import contextvars
+import gc
 import json
+import weakref
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
@@ -120,6 +123,35 @@ async def test_tool_list_rechecks_revision_after_ingress_and_reuses_dispatch_sna
     await server.handle_streamable_http_mcp(scope, receive, AsyncMock())
 
     listing.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_closed_catalog_operation_releases_its_server_copies(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    manager: Final = MCPServerManager()
+    for server_id in ("catalog-a", "catalog-b"):
+        manager.registry[server_id] = MCPServer(
+            server_id=server_id, name=server_id, url=f"https://{server_id}.test/mcp", transport=MCPTransport.http
+        )
+    snapshots: Final = manager.catalog
+
+    async with snapshots.operation() as snapshot:
+        assert snapshots.current() is snapshot
+        copied_server: Final = weakref.ref(snapshot.servers["catalog-a"])
+        assert copied_server() is not manager.registry["catalog-a"]
+        retained_context: Final = contextvars.copy_context()
+        async with snapshots.operation() as nested:
+            assert nested is snapshot
+        assert set(snapshot.servers) == {"catalog-a", "catalog-b"}
+
+    del snapshot
+    gc.collect()
+    assert snapshots.current() is None
+    assert copied_server() is None, "a context retained from inside the operation still holds the server copies"
+    assert retained_context is not None
+    assert set(await snapshots.list()) == {"catalog-a", "catalog-b"}
 
 
 @pytest.mark.asyncio

@@ -248,7 +248,12 @@ class CatalogSnapshots:
         finally:
             closed.set()
             self._operation.reset(token)
-            self._retain_discovered_routing(snapshot, frozenset(routing.written_names))
+            try:
+                self._retain_discovered_routing(snapshot, frozenset(routing.written_names))
+            finally:
+                object.__setattr__(snapshot, "servers", MappingProxyType({}))
+                object.__setattr__(snapshot, "tools", MappingProxyType({}))
+                object.__setattr__(snapshot, "routing", {})
 
     def _retain_discovered_routing(self, snapshot: CatalogSnapshot, written_names: frozenset[str]) -> None:
         self.manager.published_tool_routes = self.manager.published_tool_routes | self._unchanged_routing(
