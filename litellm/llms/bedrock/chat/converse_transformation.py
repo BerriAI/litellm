@@ -2200,8 +2200,8 @@ class AmazonConverseConfig(BaseConfig):
                 model=model, custom_llm_provider=self.custom_llm_provider
             ) and AnthropicModelInfo.response_format_tool_can_be_forced(model, "bedrock", request_params)
             schema_description: Final = description if isinstance(description, str) else None
-            instructs_unforced_tool: Final = not tool_is_forced and BedrockModelInfo.get_base_model(model).startswith(
-                "anthropic"
+            instructs_unforced_tool: Final = not tool_is_forced and (
+                BedrockModelInfo.get_base_model(model).startswith("anthropic") or rejects_budget_thinking(model)
             )
             _tool: Final = self._create_json_tool_call_for_response_format(
                 json_schema=json_schema,
