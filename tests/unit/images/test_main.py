@@ -897,6 +897,8 @@ async def test_custom_handler_image_edit_is_logged_with_its_routed_deployment(
         "prompt": "draw",
         "image": b"input-image",
         "size": "1024x1536",
+        "quality": "high",
+        "additional_drop_params": ["quality"],
         "model_info": {"id": "flare-1@studio"},
         "metadata": {"model_group": "client-alias"},
         "litellm_logging_obj": logging_obj,

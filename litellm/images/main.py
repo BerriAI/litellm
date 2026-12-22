@@ -1083,7 +1083,9 @@ def image_edit(
                 kwargs=kwargs,
                 model=model,
                 user=user,
-                optional_params={key: value for key, value in openai_edit_params.items() if value is not None},
+                optional_params={
+                    key: value for key, value in custom_optional_params.items() if key in openai_edit_params
+                },
                 litellm_params={
                     **litellm_params.model_dump(
                         include=set(CustomPricingLiteLLMParams.model_fields), exclude_none=True
