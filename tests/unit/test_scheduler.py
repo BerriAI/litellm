@@ -68,6 +68,29 @@ async def test_scheduler_poll_persists_queue_to_cache():
     assert updated_queue[0][1] == "11"
 
 
+@pytest.mark.asyncio
+async def test_scheduler_queue_expires_from_redis_on_its_own_ttl_despite_a_global_redis_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class TtlRecordingRedisCache:
+        def __init__(self) -> None:
+            self.written_ttls: Final[list[object]] = []
+
+        async def async_get_cache(self, key, **kwargs):
+            return None
+
+        async def async_set_cache(self, key, value, **kwargs):
+            self.written_ttls.append(kwargs.get("ttl"))
+
+    monkeypatch.setattr(litellm, "default_redis_ttl", 3600)
+    redis_cache: Final = TtlRecordingRedisCache()
+    scheduler: Final = Scheduler(redis_cache=redis_cache)
+
+    await scheduler.add_request(FlowItem(priority=0, request_id="10", model_name="gpt-3.5-turbo"))
+
+    assert redis_cache.written_ttls == [SchedulerCacheKeys.default_in_memory_ttl.value]
+
+
 @pytest.mark.parametrize("p0, p1", [(0, 0), (0, 1), (1, 0)])
 @pytest.mark.parametrize("healthy_deployments", [[{"key": "value"}], []])
 @pytest.mark.asyncio
