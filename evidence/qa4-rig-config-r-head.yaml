@@ -1,0 +1,59 @@
+model_list:
+  - model_name: gpt-mini
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY}
+  - model_name: gpt-badkey
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/QA_BAD_OPENAI_KEY}
+  - model_name: haiku
+    litellm_params: {model: anthropic/claude-haiku-5-5, api_key: os.environ/ANTHROPIC_API_KEY}
+  - model_name: embed-small
+    litellm_params: {model: openai/text-embedding-3-small, api_key: os.environ/OPENAI_API_KEY}
+  - model_name: gpt-badkey-1
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/QA_BAD_OPENAI_KEY}
+  - model_name: gpt-badkey-2
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/QA_BAD_OPENAI_KEY}
+  - model_name: gpt-badkey-3
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/QA_BAD_OPENAI_KEY}
+  - model_name: gpt-badkey-4
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/QA_BAD_OPENAI_KEY}
+  - model_name: haiku-badkey-1
+    litellm_params: {model: anthropic/claude-haiku-5-5, api_key: os.environ/QA_BAD_OPENAI_KEY}
+  - model_name: haiku-badkey-2
+    litellm_params: {model: anthropic/claude-haiku-5-5, api_key: os.environ/QA_BAD_OPENAI_KEY}
+  - model_name: gpt-slow-1
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY, timeout: 2}
+  - model_name: gpt-slow-2
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY, timeout: 2}
+  - model_name: smart-router
+    litellm_params:
+      model: auto_router/complexity_router
+      complexity_router_config:
+        tiers: {SIMPLE: ["gpt-mini"], REASONING: ["haiku"]}
+        session_affinity: false
+        keyword_tier_rules: [{keywords: ["deploy to k8s"], tier: REASONING}]
+  - model_name: resp-primary
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY, silent_model: resp-shadow}
+  - model_name: resp-shadow
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY}
+  - model_name: msg-primary
+    litellm_params: {model: anthropic/claude-haiku-5-5, api_key: os.environ/ANTHROPIC_API_KEY, silent_model: msg-shadow}
+  - model_name: msg-shadow
+    litellm_params: {model: anthropic/claude-haiku-5-5, api_key: os.environ/ANTHROPIC_API_KEY}
+  - model_name: msg-xprimary
+    litellm_params: {model: anthropic/claude-haiku-5-5, api_key: os.environ/ANTHROPIC_API_KEY, silent_model: xshadow-gpt}
+  - model_name: xshadow-gpt
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY}
+  - model_name: resp-badshadow
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/OPENAI_API_KEY, silent_model: shadow-badkey}
+  - model_name: shadow-badkey
+    litellm_params: {model: openai/gpt-5.4-mini, api_key: os.environ/QA_BAD_OPENAI_KEY}
+litellm_settings:
+  callbacks: ["prometheus", "otel", "langfuse", "custom_cb.handler"]
+  no_log_mode: redact
+router_settings:
+  redis_host: 127.0.0.1
+  redis_port: 25202
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  store_prompts_in_spend_logs: true
+  proxy_batch_write_at: 2
+  coordination_redis: {host: 127.0.0.1, port: 25202}
