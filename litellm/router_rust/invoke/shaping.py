@@ -35,6 +35,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
+from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_litellm_params import SUPPLEMENTAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider, inferred_provider
 from litellm.litellm_core_utils.per_call_pricing import model_info_with_request_prices
@@ -183,16 +184,22 @@ def _is_blank(value: object) -> bool:
     return value is None or (isinstance(value, str) and not value.strip())
 
 
+def _stored_credential_values(
+    deployment_params: Mapping[str, object], request: Mapping[str, object]
+) -> Mapping[str, object]:
+    name: Final = request.get("litellm_credential_name") or deployment_params.get("litellm_credential_name")
+    credential: Final = CredentialAccessor.find_credential(name) if isinstance(name, str) else None
+    return credential.credential_values if credential is not None else MappingProxyType({})
+
+
 def blank_request_credentials_over_configured(
     deployment_params: Mapping[str, object], defaults: Mapping[str, object], request: Mapping[str, object]
 ) -> frozenset[str]:
-    return frozenset(
-        key
-        for key in clientside_credential_keys
-        if key in request
-        and _is_blank(request[key])
-        and (deployment_params.get(key) is not None or defaults.get(key) is not None)
-    )
+    blank: Final = tuple(key for key in clientside_credential_keys if key in request and _is_blank(request[key]))
+    if not blank:
+        return frozenset()
+    configured: Final = (deployment_params, defaults, _stored_credential_values(deployment_params, request))
+    return frozenset(key for key in blank if any(source.get(key) is not None for source in configured))
 
 
 def _merged_tools(

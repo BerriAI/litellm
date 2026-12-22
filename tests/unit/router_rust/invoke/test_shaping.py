@@ -3,7 +3,10 @@ from typing import Final
 
 import pytest
 
+import litellm
+from litellm.models.credentials import CredentialItem
 from litellm.router_python_host import Endpoint
+from litellm.utils import with_named_credential
 from tests.unit.test_router.core.fallbacks_helpers import complete, metadata_of
 from tests.unit.test_router.core.scripted_host import ScriptedHost, rust_core
 
@@ -41,6 +44,24 @@ async def test_a_null_request_api_key_keeps_the_deployments_own_on_embeddings() 
 
     (call,) = host.calls_to("aembedding")
     assert call.kwargs["api_key"] == _CONFIGURED
+
+
+@pytest.mark.parametrize("blank", [None, ""])
+@pytest.mark.asyncio
+async def test_a_blank_request_api_key_keeps_the_named_credentials_key(
+    monkeypatch: pytest.MonkeyPatch, blank: str | None
+) -> None:
+    stored: Final = CredentialItem(
+        credential_name="stored", credential_values={"api_key": _CONFIGURED}, credential_info={}
+    )
+    monkeypatch.setattr(litellm, "credential_list", [stored])
+    host: Final = ScriptedHost()
+    core: Final = rust_core(host, model_list=[_deployment(litellm_credential_name="stored")], num_retries=0)
+
+    await complete(core, api_key=blank)
+
+    (call,) = host.calls_to("acompletion")
+    assert with_named_credential(call.kwargs)["api_key"] == _CONFIGURED
 
 
 @pytest.mark.asyncio
