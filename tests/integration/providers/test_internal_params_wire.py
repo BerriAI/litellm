@@ -569,7 +569,7 @@ API_BASE_CHAT_PROVIDERS: Final = (
     "pinstripes", "poe", "prism", "publicai", "qwen_ai_platform", "qwencloud", "refuseless", "reka", "resetdata", "sail",
     "sambanova", "sarvam", "scaleway", "scx-ai", "snowflake", "streamlake", "synthetic", "tencent", "tensormesh",
     "text-completion-codestral", "text-completion-inception", "text-completion-openai", "together_ai", "v0",
-    "vercel_ai_gateway", "vispark", "volcengine", "wally", "wandb", "xai", "xiaomi_mimo", "xinference", "zai",
+    "vercel_ai_gateway", "veselo", "vispark", "volcengine", "wally", "wandb", "xai", "xiaomi_mimo", "xinference", "zai",
     "zerogpu",
 )  # fmt: skip
 CHAT_ROUTES: Final = MappingProxyType(
@@ -634,8 +634,8 @@ EMBEDDING_ROUTES: Final = MappingProxyType(
                 "fireworks_ai", "gemini", "hosted_vllm", "hostinger_router", "infinity", "jina_ai", "litellm_proxy",
                 "llamafile", "lm_studio", "lyceum", "mistral", "nebius", "nvidia_nim", "ollama", "oobabooga", "openai",
                 "openai_like", "opencode", "opencode_go", "openrouter", "ovhcloud", "perplexity", "qwen_ai_platform",
-                "qwencloud", "sambanova", "snowflake", "together_ai", "triton", "vercel_ai_gateway", "volcengine",
-                "voyage", "wandb", "xinference",
+                "qwencloud", "sambanova", "snowflake", "together_ai", "triton", "vercel_ai_gateway", "veselo",
+                "volcengine", "voyage", "wandb", "xinference",
             )
         },
         "azure": Route("azure/wire-model", AZURE_CONNECTION),
