@@ -1,13 +1,15 @@
+import json
 import time
 from typing import Final
 from unittest.mock import AsyncMock
 
 import pytest
-from httpx import Request, Response
+from httpx import MockTransport, Request, Response
 
 from litellm.integrations.datadog.datadog_cost_management import (
     DatadogCostManagementLogger,
 )
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.utils import StandardLoggingPayload
 
 
@@ -216,6 +218,54 @@ async def test_async_send_batch_requeues_on_upload_failure(clean_env):
     logger.log_queue = [original]
     await logger.async_send_batch()
     assert logger.log_queue == [original]
+
+
+@pytest.mark.asyncio
+async def test_flush_queue_uploads_every_cost_once_across_a_failed_upload(clean_env):
+    """A failed flush keeps its costs, and a cost logged during a flush waits for the next one."""
+    logger: Final = DatadogCostManagementLogger()
+    uploads: Final[list[float]] = []
+    first, second = (
+        StandardLoggingPayload(custom_llm_provider="openai", model=model, response_cost=cost, startTime=1.0)
+        for model, cost in (("gpt-5", 0.25), ("gpt-5-mini", 0.5))
+    )
+
+    async def intake(request: Request) -> Response:
+        uploads.append(sum(entry["BilledCost"] for entry in json.loads(request.content)))
+        if len(uploads) == 1:
+            return Response(503, request=request)
+        if len(uploads) == 2:
+            logger.log_queue.append(second)
+        return Response(202, json={"status": "ok"}, request=request)
+
+    logger.async_client = AsyncHTTPHandler(transport=MockTransport(intake))
+    logger.log_queue.append(first)
+
+    for _ in range(3):
+        await logger.flush_queue()
+
+    assert uploads == [0.25, 0.25, 0.5]
+    assert logger.log_queue == []
+
+
+@pytest.mark.asyncio
+async def test_an_outage_retries_once_per_full_batch_not_once_per_request(clean_env):
+    logger: Final = DatadogCostManagementLogger(batch_size=2)
+    uploads: Final[list[int]] = []
+
+    async def intake(request: Request) -> Response:
+        uploads.append(len(json.loads(request.content)))
+        return Response(503, request=request)
+
+    logger.async_client = AsyncHTTPHandler(transport=MockTransport(intake))
+    for index in range(5):
+        payload = StandardLoggingPayload(
+            custom_llm_provider="openai", model=f"model-{index}", response_cost=0.25, startTime=1.0
+        )
+        await logger.async_log_success_event({"standard_logging_object": payload}, None, None, None)
+
+    assert uploads == [2, 4]
+    assert len(logger.log_queue) == 5
 
 
 @pytest.mark.asyncio
