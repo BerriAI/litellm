@@ -84,6 +84,7 @@ from litellm.types.utils import GenericImageParsingChunk
 
 from .common_utils import (
     DEFS_MAX_INLINED_BYTES,
+    REMOTE_URL_PREFIXES,
     DefsInliningBudgetExceededError,
     as_openai_image_part,
     converse_redacted_content,
@@ -2817,6 +2818,12 @@ def anthropic_infer_file_id_content_type(
         return "container_upload"
 
 
+def _anthropic_file_id_source(file_id: str) -> AnthropicContentParamSourceFileId | AnthropicContentParamSourceUrl:
+    if file_id.startswith(REMOTE_URL_PREFIXES):
+        return AnthropicContentParamSourceUrl(type="url", url=file_id)
+    return AnthropicContentParamSourceFileId(type="file", file_id=file_id)
+
+
 def anthropic_process_openai_file_message(
     message: ChatCompletionFileObject,
 ) -> AnthropicMessagesDocumentParam | AnthropicMessagesImageParam | AnthropicMessagesContainerUploadParam:
@@ -2857,10 +2864,7 @@ def anthropic_process_openai_file_message(
         if content_block_type == "document":
             return_block_param = AnthropicMessagesDocumentParam(
                 type="document",
-                source=AnthropicContentParamSourceFileId(
-                    type="file",
-                    file_id=file_id,
-                ),
+                source=_anthropic_file_id_source(file_id),
             )
         elif content_block_type == "document_url":
             return_block_param = AnthropicMessagesDocumentParam(
@@ -2873,10 +2877,7 @@ def anthropic_process_openai_file_message(
         elif content_block_type == "image":
             return_block_param = AnthropicMessagesImageParam(
                 type="image",
-                source=AnthropicContentParamSourceFileId(
-                    type="file",
-                    file_id=file_id,
-                ),
+                source=_anthropic_file_id_source(file_id),
             )
         elif content_block_type == "container_upload":
             return_block_param = AnthropicMessagesContainerUploadParam(type="container_upload", file_id=file_id)

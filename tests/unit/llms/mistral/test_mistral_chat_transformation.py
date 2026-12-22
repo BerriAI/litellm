@@ -1947,6 +1947,52 @@ async def test_async_codestral_call_sends_an_uploaded_file_by_its_id(respx_mock:
     assert sent_content[1] == {"type": "file", "file_id": "file-12345"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("acompletion", [True, False], ids=["async", "sync"])
+async def test_mistral_reads_a_linked_file_through_its_document_url_without_the_proxy_downloading_it(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, acompletion: bool
+) -> None:
+    import litellm
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    mistral_api_base: Final = "https://api.mistral.ai/v1"
+    pdf_url: Final = "https://docs.example/paper"
+    pdf_route: Final = respx_mock.get(pdf_url).mock(
+        return_value=httpx.Response(200, content=b"%PDF-1.4 linked", headers={"Content-Type": "application/pdf"})
+    )
+    mistral_route: Final = respx_mock.post(f"{mistral_api_base}/chat/completions").mock(
+        return_value=_chat_completion_reply()
+    )
+    request: Final[dict[str, object]] = {
+        "model": "mistral/mistral-small-latest",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "file", "file": {"file_id": pdf_url, "filename": "paper.pdf"}},
+                    {"type": "text", "text": "What is the title?"},
+                ],
+            }
+        ],
+        "api_base": mistral_api_base,
+        "api_key": "mistral-key",
+        "max_retries": 0,
+    }
+
+    if acompletion:
+        await litellm.acompletion(**request)
+    else:
+        litellm.completion(**request)
+
+    assert json.loads(mistral_route.calls.last.request.content)["messages"][0]["content"] == [
+        {"type": "document_url", "document_url": pdf_url},
+        {"type": "text", "text": "What is the title?"},
+    ]
+    assert not pdf_route.called
+
+
 def test_prompt_cache_key_rejection_for_a_sync_codestral_call_is_an_unsupported_params_error(
     respx_mock: respx.MockRouter,
 ) -> None:

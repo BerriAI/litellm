@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    REMOTE_URL_PREFIXES,
     convert_content_list_to_str,
     strip_litellm_internal_message_fields,
     strip_none_values_from_message,
@@ -599,6 +600,8 @@ class MistralConfig(OpenAIGPTConfig):
         )
         if not file_id:
             return block
+        if isinstance(file_id, str) and file_id.startswith(REMOTE_URL_PREFIXES):
+            return {"type": "document_url", "document_url": file_id}
         return {**{key: value for key, value in block.items() if key != "file"}, "file_id": file_id}
 
     @classmethod
@@ -610,6 +613,9 @@ class MistralConfig(OpenAIGPTConfig):
         return cast(  # cast-ok: only file blocks change, to the file_id shape the Mistral API takes
             AllMessageValues, {**message, "content": [cls._with_mistral_file_id(block) for block in blocks]}
         )
+
+    def _downloads_file_id_urls(self) -> bool:
+        return False
 
     def _handle_message_with_file(self, messages: list[AllMessageValues]) -> list[AllMessageValues]:
         """

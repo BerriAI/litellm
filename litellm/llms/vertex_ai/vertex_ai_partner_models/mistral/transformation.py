@@ -1,7 +1,10 @@
 from collections.abc import Coroutine, Mapping, Sequence
 from typing import Final, Literal, overload
 
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import as_object_list
+from litellm.litellm_core_utils.prompt_templates.common_utils import REMOTE_URL_PREFIXES
+from litellm.litellm_core_utils.prompt_templates.image_handling import has_file_id_urls
 from litellm.llms.mistral.chat.transformation import MistralConfig
 from litellm.llms.mistral.common_utils import with_mistral_tool_call_ids
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionTextObject
@@ -64,6 +67,12 @@ class VertexAIMistralConfig(MistralConfig):
         list[AllMessageValues]  # mutable-ok: mirrors override contract
         | Coroutine[object, object, list[AllMessageValues]]
     ):
+        if has_file_id_urls(messages, REMOTE_URL_PREFIXES):
+            raise BadRequestError(
+                message=f"vertex_ai/{model} does not accept document links. Send the document's text instead",
+                model=model,
+                llm_provider="vertex_ai",
+            )
         mistral_messages: Final = [
             self._with_bare_text_parts(with_mistral_tool_call_ids(message)) for message in messages
         ]

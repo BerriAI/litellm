@@ -435,9 +435,11 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
 
     def contains_pdf_url(self, content_item: ChatCompletionFileObjectFile) -> bool:
         file_id: Final = content_item.get("file_id")
-        if file_id and any(file_id.startswith(start) for start in _PDF_URL_STARTS):
-            return True
-        return False
+        return (
+            self._downloads_file_id_urls()
+            and bool(file_id)
+            and any(file_id.startswith(start) for start in _PDF_URL_STARTS)
+        )
 
     def _handle_pdf_url(self, content_item: ChatCompletionFileObjectFile) -> ChatCompletionFileObjectFile:
         content_copy: Final = content_item.copy()
@@ -445,7 +447,6 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         if file_id is not None:
             base64_data: Final = _pdf_data_url(file_id)
             content_copy["file_data"] = base64_data
-            content_copy["filename"] = "my_file.pdf"
             content_copy.pop("file_id")
         return content_copy
 
@@ -455,7 +456,6 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         if file_id is not None:  # check for file id being url done in _handle_pdf_url
             base64_data: Final = await async_convert_url_to_base64(file_id)
             content_copy["file_data"] = base64_data
-            content_copy["filename"] = "my_file.pdf"
             content_copy.pop("file_id")
         return content_copy
 
@@ -891,6 +891,9 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
     def _flattens_content_lists(self) -> bool:
         return False
 
+    def _downloads_file_id_urls(self) -> bool:
+        return True
+
     def _with_provider_roles(self, messages: Sequence[AllMessageValues], model: str) -> Sequence[AllMessageValues]:
         return messages
 
@@ -902,7 +905,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         litellm_params: dict[str, object],
         headers: dict[str, object],
     ) -> dict:
-        if not has_file_id_urls(messages, _PDF_URL_STARTS):
+        if not self._downloads_file_id_urls() or not has_file_id_urls(messages, _PDF_URL_STARTS):
             return self.transform_request(model, messages, optional_params, litellm_params, headers)
         sent_messages: Final = self._with_provider_roles(
             self._prompt_cache_ordered_messages(messages, litellm_params), model
