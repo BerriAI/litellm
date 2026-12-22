@@ -3627,7 +3627,14 @@ def test_ProxyConfig__load_alerting_settings_noop_when_no_alerting():
     }
 
 
-def test_ProxyConfig__load_alerting_settings_invalid_alerting_raises():
+def test_ProxyConfig__load_alerting_settings_invalid_alerting_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    proxy_logging: Final = proxy_server.proxy_logging_obj
+    slack_alerting: Final = proxy_logging.slack_alerting_instance
+    monkeypatch.setattr(proxy_logging, "alerting", proxy_logging.alerting)
+    monkeypatch.setattr(proxy_logging, "alerting_threshold", proxy_logging.alerting_threshold)
+    monkeypatch.setattr(slack_alerting, "alerting", slack_alerting.alerting)
     pc = ProxyConfig()
     with pytest.raises(RuntimeError):
         # alerting must be iterable — int triggers an error.
