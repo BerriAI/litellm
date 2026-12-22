@@ -337,15 +337,15 @@ def _compiled(pattern: str) -> Pattern[str]:
     return re.compile(pattern)
 
 
-_ASCII_WORD_CHAR: Final = "[a-z0-9_]"
+_SPACED_WORD_CHAR: Final = r"[^\W\u3040-\u9fff\uac00-\ud7af\uf900-\ufaff]"
 _EXCEPTION_CUT_SEARCH_CHARS: Final = 64
 
 
 @cache
 def _exception_pattern(phrase: str) -> str:
-    leading_boundary: Final = f"(?<!{_ASCII_WORD_CHAR})" if re.match(_ASCII_WORD_CHAR, phrase) else ""
+    leading_boundary: Final = f"(?<!{_SPACED_WORD_CHAR})" if re.match(_SPACED_WORD_CHAR, phrase) else ""
     trailing_boundary: Final = (
-        f"(?:s|es|d|ed|ing)?(?!{_ASCII_WORD_CHAR})" if re.search(f"{_ASCII_WORD_CHAR}$", phrase) else ""
+        f"(?:s|es|d|ed|ing)?(?!{_SPACED_WORD_CHAR})" if re.search(f"{_SPACED_WORD_CHAR}$", phrase) else ""
     )
     return leading_boundary + re.escape(phrase) + trailing_boundary
 
@@ -2246,7 +2246,7 @@ class ContentFilterGuardrail(CustomGuardrail):
     @staticmethod
     def _cut_splits_exception(text: str, cut: int, plan: _StreamedScanPlan) -> bool:
         tail_lower: Final = text[cut:].lower()
-        return re.match(_ASCII_WORD_CHAR, text[cut - 1 : cut].lower()) is not None and any(
+        return re.match(_SPACED_WORD_CHAR, text[cut - 1 : cut].lower()) is not None and any(
             _exception_may_start_text(phrase, tail_lower) for phrase in plan.exception_phrases
         )
 

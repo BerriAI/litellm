@@ -2294,6 +2294,7 @@ class TestContentFilterGuardrail:
                 "harmful_illegal_weapons",
             ),
             (("harmful_illegal_weapons",), "What does a bomb squad do all day?", None),
+            (("harmful_illegal_weapons",), "An explosive. éEODé.", "harmful_illegal_weapons"),
             (
                 ("harmful_illegal_weapons", "harmful_self_harm"),
                 "The mobile team is cutting a release branch today.",
