@@ -46,6 +46,7 @@ from litellm.proxy.mcp_server.db import (
     is_oauth_credential_expired,
     list_server_user_credentials,
     list_user_oauth_credentials,
+    record_oauth_refresh_refusal,
     record_oauth_scope_refusal,
     refresh_user_oauth_token,
     resolve_valid_user_oauth_token,
@@ -934,6 +935,38 @@ async def test_concurrent_refusals_preserve_each_missing_permission(
     assert set(grant["needs_scopes"]) == set(scopes)
     assert len(grant["needs_scopes"]) == len(set(scopes))
     assert (grant["access_token"], grant["refresh_token"]) == ("at-1", "rt-1")
+
+
+@pytest.mark.asyncio
+async def test_first_refused_refresh_is_noted_once_and_survives_a_scope_note(
+    credentials_prisma: SimpleNamespace,
+) -> None:
+    rows: Final = credentials_prisma.db.litellm_mcpusercredentials
+    await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-1", refresh_token="rt-1")
+    saved_at: Final = rows.rows[("alice", "srv-1")].updated_at
+    await record_oauth_refresh_refusal(credentials_prisma, "alice", "srv-1", "at-1", "rt-1", 1000.0)
+    await record_oauth_refresh_refusal(credentials_prisma, "alice", "srv-1", "at-1", "rt-1", 2000.0)
+    await record_oauth_scope_refusal(credentials_prisma, "alice", "srv-1", "gist")
+    grant: Final = await _saved_grant(credentials_prisma)
+    assert (grant["access_token"], grant["refresh_token"], grant["refresh_refused_since"]) == ("at-1", "rt-1", 1000.0)
+    assert rows.rows[("alice", "srv-1")].updated_at == saved_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refreshed_from", [None, "rt-1"], ids=["signin", "refresh"])
+@pytest.mark.parametrize("noted_before", [True, False])
+async def test_refresh_refusal_note_never_lands_on_or_outlives_into_a_newer_grant(
+    credentials_prisma: SimpleNamespace, refreshed_from: str | None, noted_before: bool
+) -> None:
+    await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-1", refresh_token="rt-1")
+    if noted_before:
+        await record_oauth_refresh_refusal(credentials_prisma, "alice", "srv-1", "at-1", "rt-1", 1000.0)
+    await store_user_oauth_credential(
+        credentials_prisma, "alice", "srv-1", "at-2", refresh_token="rt-1", refreshed_from=refreshed_from
+    )
+    await record_oauth_refresh_refusal(credentials_prisma, "alice", "srv-1", "at-1", "rt-1", 1000.0)
+    grant: Final = await _saved_grant(credentials_prisma)
+    assert grant["access_token"] == "at-2" and "refresh_refused_since" not in grant
 
 
 @pytest.mark.asyncio
@@ -2329,4 +2362,3 @@ async def test_refresh_user_oauth_token_blocks_ssrf_and_disables_redirects(monke
 
     _, captured = await _run_refresh(monkeypatch, _refresh_server())
     assert captured["follow_redirects"] is False
-
