@@ -617,6 +617,43 @@ def test_a_response_schema_whose_defs_inline_past_the_budget_gets_a_context_wind
         )
 
 
+def _defs_doubling_at_every_level(depth: int) -> dict[str, object]:
+    levels: Final = {
+        f"Level{index}": {
+            "type": "object",
+            "properties": {
+                "left": {"$ref": f"#/$defs/Level{index + 1}"},
+                "right": {"$ref": f"#/$defs/Level{index + 1}"},
+            },
+        }
+        for index in range(depth)
+    }
+    return {
+        "type": "object",
+        "properties": {"root": {"$ref": "#/$defs/Level0"}},
+        "$defs": {**levels, f"Level{depth}": {"type": "string"}},
+    }
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
+)
+def test_a_small_tool_whose_defs_double_at_every_level_gets_a_context_window_error_naming_the_tool(
+    config: VertexGeminiConfig, provider: str
+) -> None:
+    with pytest.raises(litellm.ContextWindowExceededError) as raised:
+        config.map_openai_params(
+            non_default_params={"tools": [_function_tool("walk_tree", _defs_doubling_at_every_level(30))]},
+            optional_params={},
+            model="gemini-2.5-flash",
+            drop_params=False,
+        )
+
+    assert raised.value.llm_provider == provider
+    assert "tool 'walk_tree'" in raised.value.message
+
+
 def test_vertex_ai_response_json_schema_preserves_refs_for_gemini_2():
     """
     Test that $defs and $ref are preserved for Gemini 2.0+ models using responseJsonSchema.
