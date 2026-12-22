@@ -7426,11 +7426,10 @@ _SCOPED_SPEND_REPORT_PATHS = [
 ]
 
 
-def _spend_report_mock_prisma(query_raw_returns=None, team_rows=None, user_row=None):
+def _spend_report_mock_prisma(query_raw_returns=None, user_row=None):
     pc = MagicMock()
     pc.db.query_raw = AsyncMock(return_value=query_raw_returns if query_raw_returns is not None else [])
     statement_timeout_reads(pc, pc.db.query_raw)
-    pc.db.litellm_teamtable.find_many = AsyncMock(return_value=team_rows if team_rows is not None else [])
     pc.db.litellm_usertable.find_unique = AsyncMock(return_value=user_row)
     return pc
 
@@ -7725,11 +7724,13 @@ def test_team_spend_report_no_team_400(client, monkeypatch):
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
 
-def test_org_spend_report_proxy_admin_override(client, monkeypatch):
-    mock_prisma = _spend_report_mock_prisma(
-        query_raw_returns=[{"api_key": "k1"}],
-        team_rows=[{"team_id": "team-a"}, {"team_id": "team-b"}],
-    )
+def test_org_spend_report_proxy_admin_override(client, monkeypatch, rust_auth_stores: RustAuthStores):
+    rust_auth_stores.team.rows = {
+        "team-a": {"team_id": "team-a", "organization_id": "org-x"},
+        "team-b": {"team_id": "team-b", "organization_id": "org-x"},
+        "team-elsewhere": {"team_id": "team-elsewhere", "organization_id": "org-y"},
+    }
+    mock_prisma = _spend_report_mock_prisma(query_raw_returns=[{"api_key": "k1"}])
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
     monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
     app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
@@ -7767,9 +7768,9 @@ def test_org_spend_report_org_admin_auto_scopes_to_own_org(client, monkeypatch, 
         membership_role=LitellmUserRoles.ORG_ADMIN.value,
     )
     rust_auth_stores.user.rows = {user_id: user_row.model_dump()}
+    rust_auth_stores.team.rows = {"team-a": {"team_id": "team-a", "organization_id": "org-acme"}}
     mock_prisma = _spend_report_mock_prisma(
         query_raw_returns=[{"api_key": "k1"}],
-        team_rows=[{"team_id": "team-a"}],
         user_row=user_row,
     )
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
