@@ -149,7 +149,6 @@ from litellm.utils import (
     add_dummy_tool,
     any_assistant_message_has_thinking_blocks,
     get_max_tokens,
-    has_tool_call_blocks,
     last_assistant_with_tool_calls_has_no_thinking_blocks,
     supports_mid_conversation_system,
     supports_reasoning,
@@ -172,6 +171,7 @@ from ..common_utils import (
     stop_reason_provider_specific_fields,
     strip_advisor_blocks_from_messages,
     tool_search_result_renamed,
+    tool_search_tools_to_replay,
     tools_marked_for_a_tool_config_point,
     validated_object_mapping,
     with_mcp_toolsets,
@@ -750,7 +750,7 @@ def _described_with_note(description: object, note: str) -> object:
 ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY: Final = "_anthropic_tool_name_map"
 
 
-def _basic_sanitize_anthropic_tool_name(name: str) -> str:
+def basic_sanitize_anthropic_tool_name(name: str) -> str:
     """Lossy: replace [^a-zA-Z0-9_-] with '_' and truncate to 128.
 
     Used as a candidate generator for the per-request forward map.
@@ -792,7 +792,7 @@ def build_anthropic_tool_name_maps(
     for original in original_names:
         if not isinstance(original, str) or not original:
             continue
-        candidate = _basic_sanitize_anthropic_tool_name(original)
+        candidate = basic_sanitize_anthropic_tool_name(original)
         if candidate == original:
             used.add(candidate)
 
@@ -800,7 +800,7 @@ def build_anthropic_tool_name_maps(
     for original in original_names:
         if not isinstance(original, str) or not original:
             continue
-        candidate = _basic_sanitize_anthropic_tool_name(original)
+        candidate = basic_sanitize_anthropic_tool_name(original)
         if candidate == original:
             continue
         # Skip duplicates of the same original name. Without this guard the
@@ -2841,6 +2841,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook, cache_control_count
         from litellm.litellm_core_utils.prompt_templates.factory import (
             anthropic_messages_pt,
+            has_tool_call_blocks_other_than_tool_searches,
         )
         from litellm.llms.anthropic.messages.native.utils import renames_tool_use_ids_up_front
 
@@ -2871,7 +2872,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             else translated_messages
         )
 
-        if "tools" not in optional_params and has_tool_call_blocks(capped_messages):
+        if "tools" not in optional_params and has_tool_call_blocks_other_than_tool_searches(capped_messages):
             optional_params["tools"], _ = self._map_tools(add_dummy_tool(custom_llm_provider="anthropic"))
 
         # Drop thinking param if thinking is enabled but thinking_blocks are missing
@@ -3008,25 +3009,24 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         ## Prevents Anthropic 400: advisor_tool_result in history requires advisor tool.
         _all_tools: Final = optional_params.get("tools") or []
         _has_advisor = any(isinstance(t, dict) and t.get("type") == ANTHROPIC_ADVISOR_TOOL_TYPE for t in _all_tools)
+        sent_tools: Final = _TOOLS_ADAPTER.validate_python(_all_tools)
         anthropic_messages = list(
             without_stale_tool_search_results(
                 anthropic_messages
                 if _has_advisor
                 else strip_advisor_blocks_from_messages(anthropic_messages, drop_params=drop_params, model=model),
-                _TOOLS_ADAPTER.validate_python(_all_tools),
+                sent_tools,
             )
         )
+        replayed_search_tools: Final = tool_search_tools_to_replay(anthropic_messages, sent_tools)
 
         ## Add code_execution tool if container_upload is in messages
-        _tools: Final = (
-            cast(
-                list[AllAnthropicToolsValues | dict] | None,
-                optional_params.get("tools"),
-            )
-            or []
-        )
+        _tools: Final = [
+            *replayed_search_tools,
+            *(cast(list[AllAnthropicToolsValues | dict] | None, optional_params.get("tools")) or []),
+        ]
         tools: Final = self.add_code_execution_tool(messages=anthropic_messages, tools=_tools)
-        if len(tools) > 1:
+        if len(tools) > 1 or replayed_search_tools:
             optional_params["tools"] = tools
 
         ## Load Config

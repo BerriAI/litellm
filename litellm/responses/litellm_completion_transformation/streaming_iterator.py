@@ -1,7 +1,8 @@
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from itertools import filterfalse
+from dataclasses import dataclass
+from itertools import chain, filterfalse
 from types import MappingProxyType
 from typing import Final, Protocol, cast
 
@@ -96,7 +97,11 @@ from litellm.types.llms.openai import (
     WebSearchCallInProgressEvent,
     WebSearchCallSearchingEvent,
 )
-from litellm.types.responses.main import GenericResponseOutputItemContentAnnotation, with_requested_web_search_action
+from litellm.types.responses.main import (
+    GenericResponseOutputItemContentAnnotation,
+    OutputText,
+    with_requested_web_search_action,
+)
 from litellm.types.utils import Delta as ChatCompletionDelta
 from litellm.types.utils import (
     ModelResponse,
@@ -133,6 +138,28 @@ def _output_items_with_id(items: tuple[object, ...], item_type: str, item_id: st
         if index == target_index
         else item
         for index, item in enumerate(items)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _StreamedReasoning:
+    output_index: int
+    item_id: str
+    text: str
+    encrypted_content: str | None
+
+
+def _reasoning_items_as_streamed(item: object, streamed: Sequence[_StreamedReasoning]) -> tuple[object, ...]:
+    copyable: Final = require_attributes(item, _CopiesWithUpdate, "model_copy")
+    return tuple(
+        copyable.model_copy(
+            update={
+                "id": part.item_id,
+                "content": [OutputText(type="output_text", text=part.text, annotations=[])] if part.text else [],
+                "encrypted_content": part.encrypted_content,
+            }
+        )
+        for part in streamed
     )
 
 
@@ -291,6 +318,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._reasoning_done_emitted = False
         self._reasoning_item_id: str | None = None
         self._accumulated_reasoning_content_parts: list[str] = []
+        self._done_reasoning_items: tuple[_StreamedReasoning, ...] = ()
+        self._reasoning_chunk_start: int = 0
         self._accumulated_provider_specific_fields: dict[str, object] = {}
         request_tools: Final = self.responses_api_request.get("tools")
         self._custom_tool_names: set[str] = extract_custom_tool_names(request_tools)
@@ -443,7 +472,14 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             case "message":
                 return self._message_output_index
             case "reasoning":
-                return self._reasoning_output_index
+                return next(
+                    (
+                        part.output_index
+                        for part in self._streamed_reasoning_items()
+                        if part.item_id == getattr(item, "id", None)
+                    ),
+                    self._reasoning_output_index,
+                )
             case "compaction":
                 return self._compaction_output_index
             case "tool_search_output":
@@ -1239,7 +1275,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
     def _streamed_encrypted_reasoning(self) -> str | None:
         chunks: Final = cast(  # cast-ok: the collected chunks are model_dump snapshots of ModelResponseStream
-            "list[_ThinkingChunk]", [chunk for chunk in self.collected_chat_completion_chunks if chunk.get("choices")]
+            "list[_ThinkingChunk]",
+            [
+                chunk
+                for chunk in self.collected_chat_completion_chunks[self._reasoning_chunk_start :]
+                if chunk.get("choices")
+            ],
         )
         thinking_blocks: Final = (ChunkProcessor(chunks).get_combined_thinking_content(chunks) or ()) if chunks else ()
         return encode_thinking_blocks(thinking_blocks, self._late_hosted_tool_results())
@@ -1285,6 +1326,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self,
         reasoning_item_id: str,
         reasoning_content: str,
+        encrypted_content: str | None,
     ) -> OutputItemDoneEvent:
         """
         Create response.output_item.done event for reasoning items.
@@ -1306,7 +1348,6 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             }
         }
         """
-        encrypted_content: Final = self._streamed_encrypted_reasoning()
         return OutputItemDoneEvent(
             type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
             output_index=self._reasoning_index(),
@@ -1443,21 +1484,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             if self._cached_reasoning_item_id is None:
                 self._cached_reasoning_item_id = mint_reasoning_item_id()
             self._reasoning_item_id = self._cached_reasoning_item_id
-
-            self._pending_response_events.append(
-                OutputItemAddedEvent(
-                    type=ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED,
-                    output_index=self._reasoning_index(),
-                    item=BaseLiteLLMOpenAIResponseObject(
-                        **{
-                            "id": self._cached_reasoning_item_id,
-                            "type": "reasoning",
-                            "status": "in_progress",
-                            "summary": None,
-                        }
-                    ),
-                )
-            )
+            self._queue_reasoning_item_added()
             return
 
         # Tool-first
@@ -1471,6 +1498,59 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             return
         self._queue_message_item_added_events()
         return
+
+    def _queue_reasoning_item_added(self) -> None:
+        self._pending_response_events.append(
+            OutputItemAddedEvent(
+                type=ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED,
+                output_index=self._reasoning_index(),
+                item=BaseLiteLLMOpenAIResponseObject(
+                    **{
+                        "id": self._cached_reasoning_item_id,
+                        "type": "reasoning",
+                        "status": "in_progress",
+                        "summary": None,
+                    }
+                ),
+            )
+        )
+
+    def _open_reasoning_item_for_late_reasoning(self, chunk: ModelResponseStream) -> None:
+        if self._reasoning_active or not _delta_opens_reasoning(_first_delta(chunk)):
+            return
+        self._reasoning_output_index = self._allocate_output_index()
+        self._cached_reasoning_item_id = mint_reasoning_item_id()
+        self._reasoning_item_id = self._cached_reasoning_item_id
+        self._accumulated_reasoning_content_parts = []
+        self._reasoning_chunk_start = len(self.collected_chat_completion_chunks)
+        self._reasoning_active = True
+        self._reasoning_done_emitted = False
+        self._queue_reasoning_item_added()
+
+    def _streamed_reasoning_items(self) -> tuple[_StreamedReasoning, ...]:
+        if not self._reasoning_active or self._reasoning_item_id is None or self._reasoning_output_index is None:
+            return self._done_reasoning_items
+        return (
+            *self._done_reasoning_items,
+            _StreamedReasoning(
+                self._reasoning_output_index,
+                self._reasoning_item_id,
+                "".join(self._accumulated_reasoning_content_parts),
+                self._streamed_encrypted_reasoning(),
+            ),
+        )
+
+    def _with_streamed_reasoning_items(self, items: tuple[object, ...]) -> tuple[object, ...]:
+        streamed: Final = self._streamed_reasoning_items()
+        if len(streamed) < 2:
+            return _output_items_with_id(items, "reasoning", self._cached_reasoning_item_id)
+        target_index: Final = _index_of_output_item_type(items, "reasoning")
+        return tuple(
+            chain.from_iterable(
+                _reasoning_items_as_streamed(item, streamed) if index == target_index else (item,)
+                for index, item in enumerate(items)
+            )
+        )
 
     def _queue_reasoning_done_events_on_reasoning_end(self, chunk: ModelResponseStream) -> None:
         if not self._reasoning_active or self._reasoning_done_emitted:
@@ -1498,11 +1578,17 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             reasoning_item_id=reasoning_item_id,
             reasoning_content=reasoning_content,
         )
+        encrypted_content: Final = self._streamed_encrypted_reasoning()
         reasoning_output_item_done_event: Final = self.create_reasoning_output_item_done_event(
             reasoning_item_id=reasoning_item_id,
             reasoning_content=reasoning_content,
+            encrypted_content=encrypted_content,
         )
         self._pending_response_events.extend([text_done_event, part_done_event, reasoning_output_item_done_event])
+        self._done_reasoning_items = (
+            *self._done_reasoning_items,
+            _StreamedReasoning(self._reasoning_index(), reasoning_item_id, reasoning_content, encrypted_content),
+        )
         self._reasoning_done_emitted = True
         self._reasoning_active = False
 
@@ -1566,6 +1652,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                                 self._queue_arrived_tool_search_outputs()
                         self._queue_web_search_calls_opening_the_output(chunk)
                         self._ensure_output_item_for_chunk(chunk)
+                        self._open_reasoning_item_for_late_reasoning(chunk)
                         # Proceed to transformation
                         self.collected_chat_completion_chunks.append(
                             self._snapshot_chunk_for_stream_chunk_builder(received)
@@ -1632,6 +1719,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                             self._queue_arrived_tool_search_outputs()
                     self._queue_web_search_calls_opening_the_output(chunk)
                     self._ensure_output_item_for_chunk(chunk)
+                    self._open_reasoning_item_for_late_reasoning(chunk)
                     # Always snapshot before returning any pending events so that
                     # finish_reason (e.g. content_filter) is captured even when
                     # _ensure_output_item_for_chunk queues events on the same chunk.
@@ -1786,11 +1874,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             "message",
             self._cached_item_id,
         )
-        reasoning_aligned: Final = _output_items_with_id(
-            message_aligned,
-            "reasoning",
-            self._cached_reasoning_item_id,
-        )
+        reasoning_aligned: Final = self._with_streamed_reasoning_items(message_aligned)
         compaction_aligned: Final = _output_items_with_id(reasoning_aligned, "compaction", self._compaction_item_id)
         streamed_items: Final = filterfalse(self._is_unstreamed_empty_message, compaction_aligned)
         return tuple(sorted(streamed_items, key=self._streamed_output_position))

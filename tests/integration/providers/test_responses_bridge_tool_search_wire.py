@@ -1126,16 +1126,14 @@ def test_a_callers_function_named_like_the_search_tool_stays_a_function_call(gat
         assert [tool["name"] for tool in _ITEMS.validate_python(body["tools"])] == [_REGEX_TOOL_NAME], body
 
 
-def test_an_unrequested_server_tool_use_from_the_vendor_is_not_returned_as_a_function_call(gateway: Gateway) -> None:
+def test_an_unrequested_server_tool_use_from_the_vendor_comes_back_as_tool_search_items(gateway: Gateway) -> None:
     marker: Final = uuid.uuid4().hex
     with wire_server(_Vendor(searched=True).respond) as wire, gateway.scenario() as scenario:
         model: Final = _deployment(scenario, "anthropic", wire.url, gateway.upstream_url)
         answer: Final = _raw_answer(
             gateway, _responses_body(model, marker, (_function_tool(defer_loading=False),), False)
         )
-        assert "tool_search_call" not in _output_types(answer.payload), answer
-        calls: Final = {str(item["call_id"]): str(item["name"]) for item in _tool_items(answer.payload)}
-        assert calls == {f"toolu_{marker}": "get_weather"}, answer
+        _assert_search_call_output(answer.payload, marker)
         server_calls: Final = _ITEMS.validate_python(
             _JSON_OBJECT.validate_python(answer.payload["provider_specific_fields"])["server_tool_calls"]
         )

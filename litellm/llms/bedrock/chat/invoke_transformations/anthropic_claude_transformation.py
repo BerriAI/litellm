@@ -423,7 +423,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         normalize_tool_input_schema_types_for_bedrock_invoke(anthropic_request)
         outbound_tools: Final = tools_without_eager_input_streaming(anthropic_request)
         if outbound_tools is not None:
-            anthropic_request["tools"] = outbound_tools
+            anthropic_request["tools"] = [_bedrock_tool_search_tool(tool) for tool in outbound_tools]
         return anthropic_request
 
     def _compute_bedrock_invoke_beta_headers(

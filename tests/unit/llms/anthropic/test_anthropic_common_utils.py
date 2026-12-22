@@ -34,6 +34,7 @@ from litellm.llms.anthropic.common_utils import (
     is_claude_tool_target,
     process_anthropic_headers,
     strip_advisor_blocks_from_messages,
+    tool_search_tools_to_replay,
     tools_without_strict,
     without_stale_tool_search_results,
 )
@@ -4848,6 +4849,98 @@ def test_a_replayed_tool_search_keeps_the_tools_it_found_that_the_follow_up_stil
         {"role": "assistant", "content": [search_use, search_result("get_weather"), weather_call]},
         messages[2],
     )
+
+
+_REPLAYED_SEARCH_USE: Final = {
+    "type": "server_tool_use",
+    "id": "srvtoolu_01Search",
+    "name": "tool_search_tool_regex",
+    "input": {"pattern": "weather"},
+}
+_REPLAYED_WEATHER_CALL: Final = {
+    "type": "tool_use",
+    "id": "toolu_01Weather",
+    "name": "get_weather",
+    "input": {"city": "Paris"},
+}
+_REGEX_SEARCH_TOOL: Final = {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
+_BM25_SEARCH_TOOL: Final = {"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"}
+
+
+def _replayed_search_result(*names: str) -> dict[str, object]:
+    return {
+        "type": "tool_search_tool_result",
+        "tool_use_id": "srvtoolu_01Search",
+        "content": {
+            "type": "tool_search_tool_search_result",
+            "tool_references": [{"type": "tool_reference", "tool_name": name} for name in names],
+        },
+    }
+
+
+def _searched_turn(*assistant_content: object, later_turns: bool) -> list[dict[str, object]]:
+    follow_up: Final = [
+        {"role": "assistant", "content": [{"type": "text", "text": "It is 18C in Paris."}]},
+        {"role": "user", "content": "How did you get that?"},
+    ]
+    return [
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {"role": "assistant", "content": list(assistant_content)},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01Weather", "content": "18C"}]},
+        *(follow_up if later_turns else []),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tools", "search_tools"),
+    [
+        pytest.param([{"name": "get_weather"}], [_REGEX_SEARCH_TOOL], id="no_search_tool"),
+        pytest.param([], [_REGEX_SEARCH_TOOL], id="no_tools"),
+        pytest.param([_REGEX_SEARCH_TOOL, {"name": "get_weather"}], [], id="same_search_tool"),
+        pytest.param([_BM25_SEARCH_TOOL, {"name": "get_weather"}], [], id="other_search_tool"),
+        pytest.param(
+            [{**_REGEX_SEARCH_TOOL, "name": "find_tools"}, {"name": "get_weather"}], [], id="renamed_search_tool"
+        ),
+    ],
+)
+def test_a_follow_up_that_offers_no_search_tool_gets_the_one_its_replayed_search_ran(
+    tools: list[dict[str, str]], search_tools: list[dict[str, str]]
+) -> None:
+    messages: Final = _searched_turn(
+        _REPLAYED_SEARCH_USE, _replayed_search_result("get_weather"), _REPLAYED_WEATHER_CALL, later_turns=True
+    )
+
+    assert list(tool_search_tools_to_replay(messages, tools)) == search_tools
+
+
+def test_each_search_tool_a_replayed_history_ran_is_offered_once_and_other_server_tools_are_not() -> None:
+    bm25_search_use: Final = {
+        "type": "server_tool_use",
+        "id": "srvtoolu_02Search",
+        "name": "tool_search_tool_bm25",
+        "input": {"query": "weather"},
+    }
+    web_search_use: Final = {
+        "type": "server_tool_use",
+        "id": "srvtoolu_03Web",
+        "name": "web_search",
+        "input": {"query": "Paris weather"},
+    }
+    messages: Final = [
+        *_searched_turn(_REPLAYED_SEARCH_USE, _replayed_search_result("get_weather"), later_turns=False),
+        {"role": "assistant", "content": [bm25_search_use, web_search_use, _REPLAYED_SEARCH_USE]},
+    ]
+
+    assert list(tool_search_tools_to_replay(messages, [{"name": "get_weather"}])) == [
+        _BM25_SEARCH_TOOL,
+        _REGEX_SEARCH_TOOL,
+    ]
+
+
+def test_a_history_with_no_replayed_search_gets_no_search_tool() -> None:
+    messages: Final = _searched_turn(_REPLAYED_WEATHER_CALL, later_turns=True)
+
+    assert tool_search_tools_to_replay(messages, [{"name": "get_weather"}]) == ()
 
 
 @pytest.mark.parametrize(

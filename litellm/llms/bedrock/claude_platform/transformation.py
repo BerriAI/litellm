@@ -1,9 +1,12 @@
 from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import TYPE_CHECKING, Final
 
+from pydantic import TypeAdapter
+
 import litellm
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.anthropic import ANTHROPIC_TOOL_SEARCH_BETA_HEADER
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
@@ -16,6 +19,8 @@ from .common_utils import (
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+
+_TOOLS_ADAPTER: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 
 
 class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
@@ -85,7 +90,7 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
         litellm_params: dict[str, object],
         headers: dict[str, str],
     ) -> dict[str, object]:
-        return super().transform_request(
+        request: Final[dict[str, object]] = super().transform_request(  # mutable-ok: the parent returns a dict
             model=model,
             messages=messages,
             optional_params=filter_claude_platform_request_body(
@@ -95,6 +100,9 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
             litellm_params=litellm_params,
             headers=headers,
         )
+        if self.is_tool_search_used(tools=_TOOLS_ADAPTER.validate_python(request.get("tools") or ())):
+            self._ensure_beta_header(headers, ANTHROPIC_TOOL_SEARCH_BETA_HEADER)
+        return request
 
     def get_model_response_iterator(
         self,

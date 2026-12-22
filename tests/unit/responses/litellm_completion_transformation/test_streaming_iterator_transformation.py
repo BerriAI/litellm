@@ -24,6 +24,7 @@ import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
+from litellm.responses.litellm_completion_transformation.reasoning_items import decode_thinking_blocks
 from litellm.responses.litellm_completion_transformation.streaming_iterator import (
     LiteLLMCompletionStreamingIterator,
 )
@@ -694,6 +695,208 @@ async def test_streamed_anthropic_tool_search_keeps_its_place_before_the_functio
     assert [(event.type, event.output_index) for event in search_item_events] == [
         (ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED, 1),
         (ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE, 1),
+    ]
+
+
+def _streamed_thinking(index: int, thinking: str) -> tuple[dict[str, object], ...]:
+    return (
+        {"type": "content_block_start", "index": index, "content_block": {"type": "thinking", "thinking": ""}},
+        {"type": "content_block_delta", "index": index, "delta": {"type": "thinking_delta", "thinking": thinking}},
+        {"type": "content_block_delta", "index": index, "delta": {"type": "signature_delta", "signature": f"sig{index}"}},
+        {"type": "content_block_stop", "index": index},
+    )
+
+
+def _streamed_text(index: int, text: str) -> tuple[dict[str, object], ...]:
+    return (
+        {"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}},
+        {"type": "content_block_stop", "index": index},
+    )
+
+
+_STREAMED_THINKING_AROUND_A_TOOL_SEARCH: Final[tuple[dict[str, object], ...]] = (
+    _STREAMED_WEB_FETCH_CALL[0],
+    *_streamed_thinking(0, "Look for a weather tool."),
+    *_streamed_text(1, "Searching. "),
+    {
+        "type": "content_block_start",
+        "index": 2,
+        "content_block": {"type": "server_tool_use", "id": "srvtoolu_01Search", "name": "tool_search_tool_regex"},
+    },
+    {"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": '{"pattern": "air"}'}},
+    {"type": "content_block_stop", "index": 2},
+    {
+        "type": "content_block_start",
+        "index": 3,
+        "content_block": {
+            "type": "tool_search_tool_result",
+            "tool_use_id": "srvtoolu_01Search",
+            "content": {"type": "tool_search_tool_search_result", "tool_references": []},
+        },
+    },
+    {"type": "content_block_stop", "index": 3},
+    *_streamed_thinking(4, "Nothing matched, answer without it."),
+    *_streamed_text(5, "I found no air quality tool."),
+    {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 9}},
+    {"type": "message_stop"},
+)
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_thinking_after_a_tool_search_streams_in_its_own_reasoning_item(sync_mode: bool) -> None:
+    from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+
+    parser: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=sync_mode, json_mode=False)
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-sonnet-5-5",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(
+            [parser.chunk_parser(event) for event in _STREAMED_THINKING_AROUND_A_TOOL_SEARCH]
+        ),
+        request_input="Can you check the air quality in Paris?",
+        responses_api_request={"tools": [{"type": "tool_search", "execution": "server"}]},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = [event.model_dump(exclude_none=True) for event in await _collect_events(iterator, sync_mode)]
+
+    added_at: Final = {
+        event["output_index"]: position
+        for position, event in enumerate(events)
+        if event["type"] == "response.output_item.added"
+    }
+    done_at: Final = {
+        event["output_index"]: position
+        for position, event in enumerate(events)
+        if event["type"] == "response.output_item.done"
+    }
+    assert [
+        (event["type"], event["output_index"])
+        for position, event in enumerate(events)
+        if "output_index" in event
+        and not added_at.get(event["output_index"], len(events)) <= position <= done_at.get(event["output_index"], -1)
+    ] == []
+    done_items: Final = [events[done_at[index]]["item"] for index in sorted(done_at)]
+    output: Final = events[-1]["response"]["output"]
+    assert [(item["type"], item["id"]) for item in output] == [(item["type"], item["id"]) for item in done_items]
+    assert [item["type"] for item in output] == [
+        "reasoning",
+        "message",
+        "tool_search_call",
+        "tool_search_output",
+        "reasoning",
+    ]
+    assert [[part["text"] for part in item["content"]] for item in output if item["type"] == "reasoning"] == [
+        ["Look for a weather tool."],
+        ["Nothing matched, answer without it."],
+    ]
+    assert [[part["text"] for part in item["summary"]] for item in done_items if item["type"] == "reasoning"] == [
+        ["Look for a weather tool."],
+        ["Nothing matched, answer without it."],
+    ]
+    assert [
+        [block["thinking"] for block in decode_thinking_blocks(item["encrypted_content"]) or ()]
+        for item in (*done_items, *output)
+        if item["type"] == "reasoning"
+    ] == [["Look for a weather tool."], ["Nothing matched, answer without it."]] * 2
+
+
+
+def _streamed_tool_search(index: int, search_id: str) -> tuple[dict[str, object], ...]:
+    return (
+        {
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {"type": "server_tool_use", "id": search_id, "name": "tool_search_tool_regex"},
+        },
+        {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "input_json_delta", "partial_json": '{"pattern": "weather"}'},
+        },
+        {"type": "content_block_stop", "index": index},
+        {
+            "type": "content_block_start",
+            "index": index + 1,
+            "content_block": {
+                "type": "tool_search_tool_result",
+                "tool_use_id": search_id,
+                "content": {"type": "tool_search_tool_search_result", "tool_references": []},
+            },
+        },
+        {"type": "content_block_stop", "index": index + 1},
+    )
+
+
+def _streamed_redacted_thinking(index: int, data: str) -> tuple[dict[str, object], ...]:
+    return (
+        {"type": "content_block_start", "index": index, "content_block": {"type": "redacted_thinking", "data": data}},
+        {"type": "content_block_stop", "index": index},
+    )
+
+
+def _streamed_weather_call(index: int, call_id: str, city: str) -> tuple[dict[str, object], ...]:
+    return (
+        {
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {"type": "tool_use", "id": call_id, "name": "get_weather", "input": {}},
+        },
+        {"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": city}},
+        {"type": "content_block_stop", "index": index},
+    )
+
+
+_STREAMED_REDACTED_THINKING_AFTER_A_SECOND_SEARCH: Final[tuple[dict[str, object], ...]] = (
+    _STREAMED_WEB_FETCH_CALL[0],
+    *_streamed_thinking(0, "Look for a weather tool."),
+    *_streamed_text(1, "Searching. "),
+    *_streamed_tool_search(2, "srvtoolu_01First"),
+    *_streamed_thinking(4, "Search once more."),
+    *_streamed_text(5, "Searching again. "),
+    *_streamed_tool_search(6, "srvtoolu_01Second"),
+    *_streamed_redacted_thinking(8, "redacted-one"),
+    *_streamed_redacted_thinking(9, "redacted-two"),
+    *_streamed_weather_call(10, "toolu_01Paris", '{"city": "Paris"}'),
+    *_streamed_weather_call(11, "toolu_01Lyon", '{"city": "Lyon"}'),
+    {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None}, "usage": {"output_tokens": 9}},
+    {"type": "message_stop"},
+)
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_redacted_thinking_after_a_closed_reasoning_item_streams_in_its_own_reasoning_item(
+    sync_mode: bool,
+) -> None:
+    from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+
+    parser: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=sync_mode, json_mode=False)
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-sonnet-5-5",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(
+            [parser.chunk_parser(event) for event in _STREAMED_REDACTED_THINKING_AFTER_A_SECOND_SEARCH]
+        ),
+        request_input="What is the weather in Paris and Lyon?",
+        responses_api_request={"tools": [{"type": "tool_search", "execution": "server"}]},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = [event.model_dump(exclude_none=True) for event in await _collect_events(iterator, sync_mode)]
+
+    output: Final = events[-1]["response"]["output"]
+    assert [
+        [
+            (block["type"], block.get("thinking") or block.get("data"))
+            for block in decode_thinking_blocks(item["encrypted_content"]) or ()
+        ]
+        for item in output
+        if item["type"] == "reasoning"
+    ] == [
+        [("thinking", "Look for a weather tool.")],
+        [("thinking", "Search once more.")],
+        [("redacted_thinking", "redacted-one"), ("redacted_thinking", "redacted-two")],
     ]
 
 

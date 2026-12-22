@@ -528,6 +528,56 @@ def test_chat_completion_claude_platform_sends_exact_body_through_strict_gateway
     _assert_gateway_accepted(requests[0], auth_kwargs)
 
 
+_REGEX_SEARCH_TOOL: Final = {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
+_CLAUDE_SEARCH_TURN: Final = {
+    "role": "assistant",
+    "content": "I found no weather tool.",
+    "tool_calls": [
+        {
+            "id": "srvtoolu_01Search",
+            "type": "function",
+            "function": {"name": "tool_search_tool_regex", "arguments": '{"pattern": "weather"}'},
+        }
+    ],
+    "provider_specific_fields": {
+        "tool_results": [
+            {
+                "type": "tool_search_tool_result",
+                "tool_use_id": "srvtoolu_01Search",
+                "content": {"type": "tool_search_tool_search_result", "tool_references": []},
+            }
+        ]
+    },
+}
+
+
+@pytest.mark.parametrize("tools", [[], [_REGEX_SEARCH_TOOL]], ids=["search_tool_added", "search_tool_sent"])
+def test_chat_completion_claude_platform_sends_the_tool_search_beta_with_every_search_tool(
+    tools: list[dict[str, str]],
+) -> None:
+    import litellm
+
+    requests: Final[list[dict]] = []
+
+    litellm.completion(
+        model="bedrock/claude_platform/claude-sonnet-4-6",
+        messages=[
+            {"role": "user", "content": "What is the weather in Paris?"},
+            _CLAUDE_SEARCH_TURN,
+            {"role": "user", "content": "What did you search for?"},
+        ],
+        max_tokens=10,
+        workspace_id="wrkspc_test",
+        client=_sync_gateway_client(requests),
+        **({"tools": tools} if tools else {}),
+        **API_KEY_KWARGS,
+    )
+
+    assert [tool["name"] for tool in requests[0]["body"]["tools"]] == ["tool_search_tool_regex"]
+    betas: Final = [beta.strip() for beta in requests[0]["headers"].get("anthropic-beta", "").split(",")]
+    assert "advanced-tool-use-2025-11-20" in betas
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("auth_kwargs", [API_KEY_KWARGS, SIGV4_KWARGS], ids=["api_key", "sigv4"])
 @pytest.mark.parametrize("workspace_alias", WORKSPACE_ALIASES)
