@@ -74,7 +74,11 @@ describe("useMCPServers", () => {
       expect(result.current.isSuccess).toBe(true);
     });
 
-    expect(networking.fetchMCPServers).toHaveBeenCalledWith(mockAccessToken, { teamId: undefined, userId: undefined, scope: "expand" });
+    expect(networking.fetchMCPServers).toHaveBeenCalledWith(mockAccessToken, {
+      teamId: undefined,
+      userId: undefined,
+      scope: "expand",
+    });
     expect(result.current.data).toEqual(mockServers);
   });
 
@@ -129,7 +133,11 @@ describe("useMCPServers", () => {
       expect(result.current.isSuccess).toBe(true);
     });
 
-    expect(networking.fetchMCPServers).toHaveBeenCalledWith(mockAccessToken, { teamId: null, userId: "user-7", scope: "expand" });
+    expect(networking.fetchMCPServers).toHaveBeenCalledWith(mockAccessToken, {
+      teamId: null,
+      userId: "user-7",
+      scope: "expand",
+    });
   });
 
   it("should return empty array when API returns empty list", async () => {
