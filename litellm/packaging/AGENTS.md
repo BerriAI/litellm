@@ -31,7 +31,7 @@ Releases are built by a release workflow that lives outside this repository. Tha
 A stock backend cannot build these projects from their folders
 
 - `litellm-core` ships the repository root's `litellm/`, `README.md`, and `LICENSE` under its own manifest, so its sources are not in its folder
-- The Rust crates live in `litellm/rust` and compile in files from outside it. `model_prices_and_context_window.json` sits at the repository root because Python reads the same file, and the gateway also embeds `litellm/proxy/auth/public_key.pem` and the Anthropic tokenizer. Maturin packs only what Cargo knows about, so a stock source archive leaves those files out and does not compile
+- The Rust crates live in `litellm/rust` and compile in files from outside it. `model_prices_and_context_window.json` sits at the repository root because Python reads the same file, `litellm/llms/openai_like/providers.json` is shared with Python too, and the gateway also embeds `litellm/proxy/auth/public_key.pem` and the Anthropic tokenizer. Maturin packs only what Cargo knows about, so a stock source archive leaves those files out and does not compile
 
 `build_sdist` in each folder's `build_backend.py` copies the sources into a temporary folder laid out like the archive, writes the manifest there with the stock backend, and lets the stock backend build it. A source archive never carries these backends, so a wheel builds from it with no repository and no litellm code
 

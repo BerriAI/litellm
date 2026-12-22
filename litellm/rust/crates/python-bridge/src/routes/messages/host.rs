@@ -13,7 +13,7 @@ use litellm_host_python::{
 use litellm_inference_messages::{
     DecodingError, Error, MessagesCall, MessagesHostCall, MessagesSettings, MessagesShaping,
     UnencodableHeader, UnsendableUrl, VertexShaping, filters_beta_headers, litellm_params,
-    messages_body,
+    messages_body, reads_module_api_key,
     route::{Messages, MessagesStreamHead},
 };
 use litellm_llms::{
@@ -27,6 +27,7 @@ use litellm_llms::{
         is_claude_platform_route, is_missing_region, logged_model as claude_platform_logged_model,
     },
     bedrock_mantle::messages::transformation::{mantle_capability_lookup, mantle_logged_model},
+    openai_like::json_loader,
 };
 use litellm_llms_types::headers::ProviderSpecificHeaders;
 use litellm_python_compat::urllib::urlsplit_fault;
@@ -279,11 +280,8 @@ const ENABLE_TOKEN_REFRESH: &str = "enable_azure_ad_token_refresh";
 
 const BEDROCK_PROVIDER: &str = "bedrock";
 
-/// The one provider whose Python Messages config is not a native Messages route.
 const EDENAI_PROVIDER: &str = "edenai";
 
-/// The providers beside Azure AI whose Python Messages config reads `litellm.api_key`.
-const MODULE_API_KEY_PROVIDERS: [&str; 4] = ["deepseek", EDENAI_PROVIDER, "minimax", "tencent"];
 const BEDROCK_PASSTHROUGH_PARAMS: [&str; 2] = ["model_id", "guardrailConfig"];
 const BEDROCK_METADATA_PARAMS: [&str; 2] = ["metadata", "litellm_metadata"];
 const BEDROCK_SPEND_LOGS_METADATA: &str = "spend_logs_metadata";
@@ -491,6 +489,20 @@ fn request_beta_headers_config() {
     });
 }
 
+/// Whether Python's Messages config for the provider is a native Messages route, which headers scoped
+/// to those routes may reach.
+fn is_native_messages_route(provider: &str) -> bool {
+    provider != EDENAI_PROVIDER && json_loader::provider(provider).is_none()
+}
+
+/// The model as Python's transform probes the model map for it, after `get_llm_provider` took the
+/// provider prefix off.
+fn without_provider_prefix<'a>(model: &'a str, provider: Option<&str>) -> &'a str {
+    provider
+        .and_then(|provider| model.strip_prefix(provider)?.strip_prefix('/'))
+        .unwrap_or(model)
+}
+
 /// Whether Rust's price table covers the provider. Python prices every other one, streamed cost
 /// included.
 fn is_priced_in_rust(provider: Option<&str>) -> bool {
@@ -584,9 +596,10 @@ fn azure_module_settings<'py>(
 /// `litellm.api_key`, for the providers whose Python Messages config falls back to it.
 fn module_api_key<'py>(
     provider: Option<&str>,
+    model: &str,
     global: impl Fn(&str) -> PyResult<Option<Bound<'py, PyAny>>>,
 ) -> PyResult<Option<SecretValue>> {
-    if !provider.is_some_and(|provider| MODULE_API_KEY_PROVIDERS.contains(&provider)) {
+    if !provider.is_some_and(|provider| reads_module_api_key(provider, model)) {
         return Ok(None);
     }
     Ok(global("api_key")?
@@ -886,7 +899,9 @@ impl MessagesPythonHost {
             py,
             arguments,
             custom_llm_provider.as_deref(),
-            custom_llm_provider.as_deref() != Some(EDENAI_PROVIDER),
+            custom_llm_provider
+                .as_deref()
+                .is_none_or(is_native_messages_route),
             settled_headers,
             &mut unencodable_request_header,
         )?;
@@ -923,11 +938,14 @@ impl MessagesPythonHost {
                     ..requested
                 }
             }
-            None => super::model_catalog::mapped_capabilities(
-                py,
-                &model,
-                custom_llm_provider.as_deref(),
-            )?,
+            None => {
+                let provider = custom_llm_provider.as_deref();
+                super::model_catalog::mapped_capabilities(
+                    py,
+                    without_provider_prefix(&model, provider),
+                    provider,
+                )?
+            }
         };
         let capabilities = MessagesModelCapabilities {
             supports_per_turn_effort: super::model_catalog::declared_per_turn_effort(argument(
@@ -960,7 +978,7 @@ impl MessagesPythonHost {
                 unencodable_request_header,
                 module_api_key: match &azure {
                     Some(azure) => azure.api_key.clone(),
-                    None => module_api_key(custom_llm_provider.as_deref(), |name| {
+                    None => module_api_key(custom_llm_provider.as_deref(), &model, |name| {
                         module_global(py, name)
                     })?,
                 },
@@ -1627,12 +1645,29 @@ mod tests {
     #[case::anthropic(Some("anthropic"), true)]
     #[case::minimax(Some("minimax"), true)]
     #[case::edenai(Some("edenai"), false)]
+    #[case::registry_host(Some("aiand"), false)]
+    #[case::passthrough_host(Some("openai"), false)]
     #[case::undecided(None, true)]
     fn only_the_providers_rust_prices_leave_python_out(
         #[case] provider: Option<&str>,
         #[case] priced: bool,
     ) {
         assert_eq!(is_priced_in_rust(provider), priced);
+    }
+
+    #[rstest]
+    #[case::prefixed("aiand/claude-sonnet-4-5", Some("aiand"), "claude-sonnet-4-5")]
+    #[case::nested_id("openrouter/openai/gpt-5", Some("openrouter"), "openai/gpt-5")]
+    #[case::bare("claude-sonnet-4-5", Some("aiand"), "claude-sonnet-4-5")]
+    #[case::other_prefix("anthropic/claude", Some("aiand"), "anthropic/claude")]
+    #[case::name_only_starts_like_it("aiandy/claude", Some("aiand"), "aiandy/claude")]
+    #[case::unknown_provider("aiand/claude", None, "aiand/claude")]
+    fn capabilities_are_read_for_the_model_without_its_provider(
+        #[case] model: &str,
+        #[case] provider: Option<&str>,
+        #[case] probed: &str,
+    ) {
+        assert_eq!(without_provider_prefix(model, provider), probed);
     }
 
     #[rstest]
@@ -1882,10 +1917,23 @@ mod tests {
     }
 
     #[rstest]
+    #[case::anthropic("anthropic", true)]
+    #[case::minimax("minimax", true)]
+    #[case::edenai("edenai", false)]
+    #[case::registry_host("aiand", false)]
+    fn scoped_headers_only_reach_native_messages_routes(
+        #[case] provider: &str,
+        #[case] native: bool,
+    ) {
+        assert_eq!(is_native_messages_route(provider), native);
+    }
+
+    #[rstest]
     #[case::a_provider_that_reads_it(Some("minimax"), json!({"api_key": "module"}), Some("module"))]
     #[case::tencent_reads_it(Some("tencent"), json!({"api_key": "module"}), Some("module"))]
     #[case::edenai_reads_it(Some("edenai"), json!({"api_key": "module"}), Some("module"))]
     #[case::deepseek_reads_it(Some("deepseek"), json!({"api_key": "module"}), Some("module"))]
+    #[case::a_registry_host_reads_it(Some("aiand"), json!({"api_key": "module"}), Some("module"))]
     #[case::empty(Some("minimax"), json!({"api_key": ""}), None)]
     #[case::unset(Some("minimax"), json!({}), None)]
     #[case::a_provider_that_does_not(Some("anthropic"), json!({"api_key": "module"}), None)]
@@ -1902,7 +1950,7 @@ mod tests {
                 .into_bound(py)
                 .cast_into::<PyDict>()
                 .unwrap();
-            let key = module_api_key(provider, |name| globals.get_item(name)).unwrap();
+            let key = module_api_key(provider, "model", |name| globals.get_item(name)).unwrap();
             assert_eq!(key.as_ref().map(SecretValue::expose), expected);
         });
     }

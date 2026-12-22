@@ -14,6 +14,7 @@ SOURCES: Final = (
 )
 NATIVE_SOURCES: Final = ("litellm/rust", "model_prices_and_context_window.json", "LICENSE")
 PROXY_SOURCES: Final = (
+    "litellm/llms/openai_like/providers.json",
     "litellm/proxy/auth/public_key.pem",
     "litellm/litellm_core_utils/tokenizers/anthropic_tokenizer.json",
 )
