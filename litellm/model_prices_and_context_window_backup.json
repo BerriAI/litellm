@@ -151147,6 +151147,7 @@
         "gemini_uses_thinking_level": true,
         "gemini_supports_integer_enums": true,
         "gemini_requires_thought_signature": true,
+        "gemini_max_image_size": "8K",
         "gemini_uses_v1alpha_api": true,
         "gemini_supports_response_json_schema": true
     },
@@ -151281,6 +151282,7 @@
         "gemini_uses_thinking_level": true,
         "gemini_supports_integer_enums": true,
         "gemini_requires_thought_signature": true,
+        "gemini_max_image_size": "8K",
         "gemini_uses_v1alpha_api": true,
         "gemini_supports_response_json_schema": true
     },
@@ -151343,6 +151345,7 @@
         "gemini_uses_thinking_level": true,
         "gemini_supports_integer_enums": true,
         "gemini_requires_thought_signature": true,
+        "gemini_max_image_size": "8K",
         "gemini_uses_v1alpha_api": true,
         "gemini_supports_response_json_schema": true
     },
