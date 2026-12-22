@@ -643,3 +643,50 @@ async def test_a_key_served_from_the_cache_needs_no_grant_query(
     cached: Final = await get_key_object("hashed-key", proxy_server.prisma_client, proxy_server.user_api_key_cache)
     assert await caller_auth_profile_grants(cached.model_copy(update={"team_id": None})) == (grants or {},)
     assert rows.lookups == [("perm-key", False)]
+
+
+def _custom_auth_caller(permission: LiteLLM_ObjectPermissionTable | None, *, fresh: bool = False) -> UserAPIKeyAuth:
+    caller: Final = UserAPIKeyAuth(object_permission=permission, requires_fresh_policy=fresh)
+    caller.authenticated_by_custom_auth = True
+    return caller
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize(("connected", "configured"), [(False, False), (False, True), (True, True)])
+@pytest.mark.parametrize(
+    ("permission", "expected"),
+    [
+        pytest.param(_permission("inline", {"tickets": "bots"}), ({"tickets": "bots"},), id="stated"),
+        pytest.param(
+            LiteLLM_ObjectPermissionTable.model_validate(
+                {"object_permission_id": "inline", "mcp_auth_profiles": ["Build"]}
+            ),
+            UnreadableGrants(),
+            id="malformed",
+        ),
+        pytest.param(LiteLLM_ObjectPermissionTable(object_permission_id="inline"), (), id="unstated"),
+        pytest.param(None, (), id="no-permission"),
+    ],
+)
+async def test_custom_auth_without_a_permission_id_grants_only_what_it_states(
+    monkeypatch: pytest.MonkeyPatch,
+    permission: LiteLLM_ObjectPermissionTable | None,
+    expected: tuple[Mapping[str, str], ...] | UnreadableGrants,
+    connected: bool,
+    configured: bool,
+    fresh: bool,
+) -> None:
+    rows: Final = RustStoreRows()
+    install_rust_auth_stores(monkeypatch, RustAuthStores(object_permission=rows))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock() if connected else None)
+    monkeypatch.setattr(proxy_server, "database_url_configured", configured)
+    assert await caller_auth_profile_grants(_custom_auth_caller(permission, fresh=fresh)) == expected
+    assert rows.lookups == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", ["via_virtual_key", "is_session_token", "mcp_admitted_user_subject"])
+async def test_an_inline_grant_without_a_permission_id_is_only_honored_for_custom_auth_keys(marker: str) -> None:
+    caller: Final = _custom_auth_caller(_permission("inline", {"tickets": "bots"})).model_copy(update={marker: True})
+    assert await caller_auth_profile_grants(caller) == ()

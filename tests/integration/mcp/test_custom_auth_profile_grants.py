@@ -7,7 +7,9 @@ import yaml
 from integration._support.client import gateway_from_environment
 from integration._support.database import write_rows
 from integration._support.mcp import call_tool, mcp_peer, tool_calls
+from integration._support.oauth_server import oauth_server
 from integration._support.process import CONFIGURATION, owned_proxy
+from pydantic import TypeAdapter
 
 _SERVER: Final = "archive-stable"
 _DEFAULTS: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
@@ -73,3 +75,72 @@ def test_custom_auth_permission_without_a_stored_row_keeps_calling_a_plain_serve
                 assert refused.status_code == 500, refused.text
                 assert "Reader" in refused.text and "does not exist" in refused.text
             assert not tool_calls(peer.drain())
+
+
+_INLINE_AUTH: Final = f"""
+from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
+
+
+async def authenticate(request, api_key):
+    stated = {{"mcp_auth_profiles": {{"{_SERVER}": "Reader"}}}} if api_key.startswith("assigned") else {{}}
+    return UserAPIKeyAuth(
+        api_key=api_key,
+        user_id="reader",
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="inline", mcp_servers=["{_SERVER}"], **stated
+        ),
+    )
+"""
+
+
+def test_custom_auth_inline_assignment_without_a_permission_id_selects_the_profile(tmp_path: Path) -> None:
+    (tmp_path / "inline_auth.py").write_text(_INLINE_AUTH)
+    settings: Final = CONFIGURATION.validate_python(yaml.safe_load(_DEFAULTS.read_text()))
+    general: Final = CONFIGURATION.validate_python(settings["general_settings"])
+    config: Final = tmp_path / "config.yaml"
+    environment: Final = {"TEST_MACHINE_SECRET": "stub-machine"}
+    with mcp_peer() as peer, oauth_server() as issuer, gateway_from_environment() as shared:
+        server: Final = {
+            **peer.registration(),
+            "server_id": _SERVER,
+            "alias": "archive",
+            "allow_all_keys": True,
+            "auth_type": "oauth2",
+            "oauth2_flow": "client_credentials",
+            "client_id": "writer-default",
+            "client_secret": "os.environ/TEST_MACHINE_SECRET",
+            "token_url": issuer.issuer + "/token",
+        }
+        server["additional_auth"] = [
+            {
+                "id": "Reader",
+                "auth_type": "oauth2",
+                "oauth2_flow": "client_credentials",
+                "client_id": "reader",
+                "client_secret": "os.environ/TEST_MACHINE_SECRET",
+                "token_url": issuer.issuer + "/token",
+            }
+        ]
+        with issuer.lock:
+            issuer.clients.update(dict.fromkeys(("reader", "writer-default"), environment["TEST_MACHINE_SECRET"]))
+        config.write_text(
+            yaml.safe_dump(
+                {
+                    **settings,
+                    "general_settings": {**general, "custom_auth": "inline_auth.authenticate"},
+                    "mcp_servers": {"archive": server},
+                }
+            )
+        )
+        with owned_proxy(shared, tmp_path, environment, config=config) as gateway:
+            peer.drain()
+            used: Final = []
+            for kind in ("assigned", "unassigned"):
+                response = call_tool(gateway, f"{kind}-{uuid4().hex}", _SERVER, "archive-add", {"a": 2, "b": 3})
+                assert response.status_code == 200, response.text
+                (call,) = tool_calls(peer.drain())
+                headers = TypeAdapter(dict[bytes, bytes]).validate_python(call["headers"])
+                token = headers[b"authorization"].decode().removeprefix("Bearer ")
+                with issuer.lock:
+                    used.append(issuer.access_tokens[token]["client_id"])
+            assert used == ["reader", "writer-default"]

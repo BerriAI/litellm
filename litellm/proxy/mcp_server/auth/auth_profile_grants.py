@@ -74,12 +74,14 @@ async def _with_grant_column(permission_id: str, *, fresh: bool) -> LiteLLM_Obje
     )
 
 
-async def _custom_auth_permission(caller: UserAPIKeyAuth, link: str) -> LiteLLM_ObjectPermissionTable | None:
-    """The row ``link`` names or, when nothing is stored, the supplied permission if it states profile grants."""
+async def _custom_auth_permission(caller: UserAPIKeyAuth, link: str | None) -> LiteLLM_ObjectPermissionTable | None:
+    """The row ``link`` names or, with no link or stored row, the supplied permission if it states profile grants."""
     from litellm.proxy.proxy_server import database_url_configured, prisma_client
 
     supplied: Final = caller.object_permission
     stated: Final = supplied if supplied and "mcp_auth_profiles" in supplied.model_fields_set else None
+    if not link:
+        return stated
     fresh: Final = caller.requires_fresh_policy
     if prisma_client is None and not database_url_configured:
         return stated
@@ -112,10 +114,16 @@ async def caller_auth_profile_grants(caller: UserAPIKeyAuth | None) -> tuple[Pro
     try:
         admitted_subject: Final = is_mcp_admitted_user_subject(caller)
         key_id: Final = None if admitted_subject or caller.is_session_token else caller.object_permission_id
-        custom_link: Final = key_id if caller.authenticated_by_custom_auth and not caller.via_virtual_key else None
+        by_custom_auth: Final = (
+            caller.authenticated_by_custom_auth
+            and not caller.via_virtual_key
+            and not admitted_subject
+            and not caller.is_session_token
+        )
+        custom_link: Final = key_id if by_custom_auth else None
         key: Final = (
             await _custom_auth_permission(caller, custom_link)
-            if custom_link
+            if by_custom_auth
             else await MCPRequestHandler.key_object_permission_hydrated(caller.take_catalog_key_permission())
             if key_id
             else None
