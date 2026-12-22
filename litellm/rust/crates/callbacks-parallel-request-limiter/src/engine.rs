@@ -822,15 +822,6 @@ impl Engine {
                 windows: None,
             });
         }
-        for (gauge, in_flight) in gauges.iter().zip(self.local_gauge_counts(&scopes)) {
-            if in_flight >= gauge.limit {
-                return Ok(Response::over(gauge_status(
-                    gauge,
-                    in_flight,
-                    Code::OverLimit,
-                )));
-            }
-        }
         if self.store.has_redis() {
             let specs: Vec<Gauge> = gauges
                 .iter()
