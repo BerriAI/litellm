@@ -580,6 +580,89 @@ describe("CredentialModal with Anthropic workload identity federation", () => {
   });
 });
 
+describe("Anthropic credentials", () => {
+  it("saves Claude subscription OAuth without the prior API key or endpoint", async () => {
+    const user = userEvent.setup();
+    const onSubmit = renderModal({ initialProvider: "Anthropic" });
+    await screen.findByLabelText("API Key");
+    fill("Credential Name:", "personal-claude");
+    fill("API Key", "previous-key");
+    fill("Upstream API Base", "https://example.org");
+    await chooseOption(user, /^Authentication:/, "Claude subscription OAuth");
+    expect(screen.queryByLabelText("Upstream API Base")).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/Subscription OAuth token/)).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: "Add Credential" }));
+    expect(onSubmit).not.toHaveBeenCalled();
+    fill(/Subscription OAuth token/, "os.environ/CLAUDE_SUBSCRIPTION_TOKEN");
+    await user.click(screen.getByRole("button", { name: "Add Credential" }));
+    expect(onSubmit).toHaveBeenCalledWith(
+      {
+        credential_name: "personal-claude",
+        custom_llm_provider: "Anthropic",
+        credential_values: {
+          anthropic_auth_type: "claude_subscription",
+          api_key: "os.environ/CLAUDE_SUBSCRIPTION_TOKEN",
+        },
+      },
+      [],
+    );
+  });
+
+  it("deletes the custom endpoint when editing a saved Anthropic credential to use a subscription", async () => {
+    const user = userEvent.setup();
+    const onSubmit = renderModal({
+      mode: "edit",
+      existingCredential: {
+        credential_name: "personal-claude",
+        credential_info: { custom_llm_provider: "Anthropic" },
+        credential_values: { api_key: "masked****", api_base: "https://gateway.example.com" },
+      },
+    });
+    expect(await screen.findByLabelText("Upstream API Base")).toHaveValue("https://gateway.example.com");
+    await chooseOption(user, /^Authentication:/, "Claude subscription OAuth");
+    expect(screen.queryByLabelText("Upstream API Base")).not.toBeInTheDocument();
+    fill(/Subscription OAuth token/, "os.environ/CLAUDE_SUBSCRIPTION_TOKEN");
+    await user.click(screen.getByRole("button", { name: "Update Credential" }));
+    expect(onSubmit).toHaveBeenCalledWith(
+      {
+        credential_name: "personal-claude",
+        custom_llm_provider: "Anthropic",
+        credential_values: {
+          anthropic_auth_type: "claude_subscription",
+          api_key: "os.environ/CLAUDE_SUBSCRIPTION_TOKEN",
+        },
+      },
+      ["api_base"],
+    );
+  });
+
+  it("removes subscription authentication when replacing a saved token with an API key", async () => {
+    const user = userEvent.setup();
+    const onSubmit = renderModal({
+      mode: "edit",
+      existingCredential: {
+        credential_name: "personal-claude",
+        credential_info: { custom_llm_provider: "Anthropic" },
+        credential_values: { anthropic_auth_type: "claude_subscription", api_key: "masked****" },
+      },
+    });
+    expect(await screen.findByRole("combobox", { name: /^Authentication:/ })).toHaveTextContent(
+      "Claude subscription OAuth",
+    );
+    await chooseOption(user, /^Authentication:/, "API key");
+    fill("API Key", "replacement");
+    await user.click(screen.getByRole("button", { name: "Update Credential" }));
+    expect(onSubmit).toHaveBeenCalledWith(
+      {
+        credential_name: "personal-claude",
+        custom_llm_provider: "Anthropic",
+        credential_values: { api_key: "replacement" },
+      },
+      ["anthropic_auth_type"],
+    );
+  });
+});
+
 describe("CredentialModal with GitHub Copilot auth types", () => {
   const perUserCopilotCredential: CredentialItem = {
     credential_name: "copilot-per-user",

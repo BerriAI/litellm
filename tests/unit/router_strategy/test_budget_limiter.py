@@ -1158,3 +1158,26 @@ def test_a_provider_window_attached_outside_an_event_loop_is_read_before_the_nex
         return await cache.in_memory_cache.async_get_cache("provider_budget_start_time:openai")
 
     assert asyncio.run(charge()) == 1000.0
+
+
+@pytest.mark.asyncio
+async def test_over_budget_deployment_error_names_the_budget_it_crossed(disable_budget_sync: None) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "shared",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "mock_response": "spent deployment",
+                    "max_budget": 0.25,
+                    "budget_duration": "1d",
+                },
+                "model_info": {"id": "spent"},
+            }
+        ],
+        num_retries=0,
+    )
+    await router.cache.async_set_cache(key="deployment_spend:spent:1d", value=0.5)
+
+    with pytest.raises(Exception, match=r"model_id: spent: 0\.5 >= 0\.25"):
+        await router.acompletion(model="shared", messages=[{"role": "user", "content": "budget check"}])

@@ -8309,7 +8309,9 @@ async def test_execute_mcp_tool_rest_server_id_injects_requested_server_credenti
     """REST server_id must inject the requested server's auth, not a URL-collision peer's."""
     from mcp.types import TextContent
 
+    from litellm.caching.caching import DualCache
     from litellm.proxy.mcp_server import server as mcp_module
+    from litellm.proxy.utils import ProxyLogging
 
     requested_server = MCPServer(
         server_id="requested-server-id",
@@ -8373,7 +8375,7 @@ async def test_execute_mcp_tool_rest_server_id_injects_requested_server_credenti
             "get_tool",
             return_value=None,
         ),
-        patch("litellm.proxy.proxy_server.proxy_logging_obj", None),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache())),
     ):
         await mcp_operations.execute_mcp_tool(
             name="echo",
@@ -12897,3 +12899,20 @@ def test_legacy_sse_message_billing_auth_inherits_and_overrides_team_id() -> Non
         connection,
     )
     assert cleared is not None and cleared.mcp_passthrough_team_id is None
+
+
+def test_a_tool_call_record_carries_the_id_of_the_server_that_owns_the_tool() -> None:
+    from litellm.proxy.mcp_server import operations
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    manager: Final = operations.global_mcp_server_manager
+    for server_id, name in (("id-1", "local"), ("id-2", "other")):
+        manager.registry[server_id] = MCPServer(
+            server_id=server_id, name=name, transport=MCPTransport.http, url="http://upstream"
+        )
+        manager.tool_name_to_mcp_server_name_mapping[f"{name}-echo"] = name
+
+    record: Final = operations._get_standard_logging_mcp_tool_call(name="echo", arguments={}, server_name="other")
+
+    assert record["mcp_server_id"] == "id-2"

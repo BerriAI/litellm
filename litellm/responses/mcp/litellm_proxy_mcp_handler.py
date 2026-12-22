@@ -1182,6 +1182,7 @@ class LiteLLM_Proxy_MCP_Handler:
                     "name": sanitized_tool_name,
                     "arguments": parsed_arguments,
                     "namespaced_tool_name": tool_name,
+                    "mcp_server_id": mcp_server.server_id if mcp_server else None,
                 }
                 if mcp_server:
                     mcp_info = mcp_server.mcp_info or {}
