@@ -1,0 +1,39 @@
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/messages -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"msg-primary\", \"max_tokens\": 200, \"system\": \"Answer plainly in one sentence. sys $INS\", \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}], \"tools\": [{\"name\": \"$TOOL\", \"description\": \"Look up a lighthouse by name.\", \"input_schema\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\"}}}}], \"no-log\": true}" | jq -c "{model, answer: ([.content[]? | select(.type == \"text\") | .text] | join(\"\")), usage: {input_tokens: .usage.input_tokens, output_tokens: .usage.output_tokens}}"
+{"model":"msg-primary","answer":"The lighthouse's beam swept across the dark waves, guiding ships safely toward the shore.","usage":{"input_tokens":427,"output_tokens":33}}
+
+$ grep -iE "^HTTP|x-litellm-call-id" $HDR
+HTTP/1.1 200 OK
+x-litellm-call-id: 2486bd9f-1378-4c59-82fc-147bbc507a09
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c ".[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, prompt_tokens, completion_tokens, messages, response, proxy_server_request}"
+{"model_group":"msg-shadow","is_silent_experiment":true,"status":"success","spend":0.0000607,"prompt_tokens":427,"completion_tokens":36,"messages":{},"response":{},"proxy_server_request":{}}
+{"model_group":"msg-primary","is_silent_experiment":null,"status":"success","spend":0.0000592,"prompt_tokens":427,"completion_tokens":33,"messages":{},"response":{},"proxy_server_request":{}}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -oE "$MARK|$INS|$TOOL|redacted-by-litellm" | sort | uniq -c
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_(requests|spend)_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/"
+litellm_requests_metric_total requested_model=msg-shadow 1.0
+litellm_requests_metric_total requested_model=msg-primary 1.0
+litellm_spend_metric_total requested_model=msg-shadow 6.07e-05
+litellm_spend_metric_total requested_model=msg-primary 5.92e-05
+
+$ curl -s "localhost:25204/api/traces?service=qa4-$NAME&lookback=1h&limit=3000" | jq -c --arg a "$ALIAS" "[.data[] | select([.spans[].tags[]? | select(.value == \$a)] | length > 0) | [.spans[] | .operationName + ((([.tags[] | select(.key | test(\"usage.(input|output)_tokens\")) | (.key | sub(\".*usage.\"; \"\")) + \"=\" + (.value | tostring)]) | if length > 0 then \" (\" + join(\" \") + \")\" else \"\" end))] | map(select(test(\"^(postgres|redis)\") | not)) | sort] | map(select(length > 0))"
+[["Received Proxy Server Request","auth","litellm_request (input_tokens=427 output_tokens=33)","proxy_pre_call","self"],["Received Proxy Server Request","generate_key_fn"],["litellm_request (input_tokens=427 output_tokens=36)"]]
+
+$ curl -s "localhost:25204/api/traces?service=qa4-$NAME&lookback=1h&limit=3000" | grep -oE "$MARK|$INS|$TOOL" | sort | uniq -c
+   2 pm337f5141788b5afd
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:25205/api/public/observations?limit=100" | jq -c --arg n "litellm:$ALIAS" "[.data[] | select(.name == \$n) | {model, input: (.input | tostring | .[0:90]), output: ([.output | .. | objects | (.text // .content) | strings] | join(\" \") | .[0:60]), usage: .usageDetails.total}]"
+[{"model":"anthropic/claude-haiku-5-5","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}],\"tools\":[{\"name\":\"qa_tool_11","output":"redacted-by-litellm","usage":463},{"model":"anthropic/claude-haiku-5-5","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}],\"tools\":[{\"name\":\"qa_tool_11","output":"redacted-by-litellm","usage":460}]
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:25205/api/public/observations?limit=100" | grep -oE "$MARK|$INS|$TOOL" | sort | uniq -c
+   2 pm337f5141788b5afd
+   2 qa_tool_11fc8fe4
+
+$ grep -h "\"$ALIAS\"" $CB_EVENTS | jq -c "{event, model_group, is_silent_experiment, prompt_tokens, response_cost, slo_messages: .slo_messages[0:60], prompt_marks}"
+{"event":"success","model_group":"msg-shadow","is_silent_experiment":true,"prompt_tokens":427,"response_cost":0.0000607,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]","prompt_marks":["pm337f5141788b5afd"]}
+{"event":"success","model_group":"msg-primary","is_silent_experiment":null,"prompt_tokens":427,"response_cost":0.0000592,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]","prompt_marks":["pm337f5141788b5afd"]}
+
+CALL_ID=2486bd9f-1378-4c59-82fc-147bbc507a09 MARK=pm6122447b2c4f07ba INS=pm337f5141788b5afd TOOL=qa_tool_11fc8fe4
