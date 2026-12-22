@@ -126,6 +126,7 @@ from litellm.types.utils import (
     CallTypesLiteral,
     ModelInfo,
     Usage,
+    with_deployment_extra_body,
 )
 
 try:
@@ -417,6 +418,7 @@ from litellm.types.proxy.policy_engine.pipeline_types import PipelineExecutionRe
 from litellm.types.utils import LLMResponseTypes, LoggedLiteLLMParams
 from litellm.utils import (
     add_configured_callback_to_specific_event,
+    caller_extra_body_sets_a_request_field,
     get_base_model_from_metadata,
     without_huggingface_tokenizer_downloads,
 )
@@ -4180,6 +4182,10 @@ class ProxyLogging:
         if data is None:
             return None
 
+        callers_extra_body_set_a_request_field: Final = caller_extra_body_sets_a_request_field(
+            cast("Mapping[str, object]", data).get("extra_body")  # cast-ok: untyped request payload
+        )
+
         from litellm.proxy.guardrails.guardrail_helpers import (
             reject_unregistered_guardrails_enabled,
             reject_unregistered_request_guardrails,
@@ -4238,7 +4244,7 @@ class ProxyLogging:
             independent_snapshot(data) if needs_raw_request_snapshot else None
         )
 
-        return await self._dispatch_pre_call(
+        latest: Final = await self._dispatch_pre_call(
             _PreCallRun(
                 user_api_key_dict=user_api_key_dict,
                 call_type=call_type,
@@ -4249,6 +4255,9 @@ class ProxyLogging:
                 latest=data,
             )
         )
+        if latest is not None and not callers_extra_body_set_a_request_field:
+            latest.update(with_deployment_extra_body(latest))
+        return latest
 
     async def _dispatch_pre_call(self, run: "_PreCallRun") -> dict[str, object] | None:  # mutable-ok: request dict
         try:

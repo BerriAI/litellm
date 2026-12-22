@@ -324,7 +324,7 @@ from litellm.types.router import (
     RoutingStrategy,
 )
 from litellm.types.semantic_cache import semantic_cache_policy
-from litellm.types.utils import CooldownDeploymentInfo, LlmProviders
+from litellm.types.utils import CooldownDeploymentInfo, LlmProviders, with_deployment_extra_body
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -4816,6 +4816,13 @@ def _deployment_id(deployment: Mapping[str, object]) -> object:
     return (as_str_mapping(deployment.get("model_info")) or {}).get("id")
 
 
+_REQUEST_FALLBACK_LISTS: Final = frozenset({"fallbacks", "context_window_fallbacks", "content_policy_fallbacks"})
+
+
+def _fallback_target_params(request: Mapping[str, object], params: Mapping[str, object]) -> Mapping[str, object]:
+    return params if not _REQUEST_FALLBACK_LISTS.isdisjoint(request) else with_deployment_extra_body(params)
+
+
 class _Driver:
     """Answers the attempt and fallback steps of one call, and shapes its result.
 
@@ -5820,7 +5827,12 @@ class _Driver:
         self._attempts += 1
         self._attempt_started = datetime.now()  # noqa: DTZ005  # see _call
         try:
-            answered: Final = await passthrough(self._request if params is None else {**self._request, **params}, name)
+            answered: Final = await passthrough(
+                self._request
+                if params is None
+                else {**self._request, **_fallback_target_params(self._request, params)},
+                name,
+            )
         except Exception as error:  # noqa: BLE001  # handed to the Rust call loop like any attempt failure
             return {**self._failed(step, {}, None, error), "recorded": True}
         self._last_response = answered
@@ -5885,7 +5897,7 @@ class _Driver:
         target: Final = as_str_mapping(step.get("params"))
         if target is None:
             return request
-        params: Final = canonical_drop_params(target)
+        params: Final = _fallback_target_params(self._request, canonical_drop_params(target))
         policy: Final = semantic_cache_policy(self._request) if "cache" in params else None
         if policy is None:
             return {**request, **params}

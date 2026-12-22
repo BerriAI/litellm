@@ -277,6 +277,7 @@ from litellm.utils import (
     validate_and_fix_thinking_param,
     validate_chat_completion_tool_choice,
     validate_openai_optional_params,
+    with_operator_extra_body,
 )
 from litellm.utils import (
     token_counter as token_counter,  # noqa: PLC0414  # public re-export
@@ -959,7 +960,9 @@ async def acompletion(
     )
     request_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: untyped request kwargs
     prompt_params: Final[Mapping[str, object]] = prompt_hook_result[2] if prompt_hook_result is not None else {}
-    prompt_overrides: Final = params_the_prompt_hook_changed(request_kwargs, prompt_params)
+    prompt_overrides: Final = with_operator_extra_body(
+        params_the_prompt_hook_changed(request_kwargs, prompt_params), request_kwargs.get("extra_body")
+    )
     prompt_management_marker: Final[Mapping[str, object]] = (
         PROMPT_MANAGEMENT_APPLIED
         if prompt_hook_result is not None

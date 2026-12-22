@@ -313,6 +313,7 @@ from litellm.types.utils import (
     Usage,
     credential_api_key_secret_reference,
     is_litellm_owned_kwarg,
+    with_deployment_extra_body,
 )
 from litellm.types.utils import (
     FileTypes as _FileTypes,
@@ -7173,6 +7174,19 @@ def get_optional_params(
 EXTRA_BODY_ROUTING_KEYS: Final = frozenset({"model"})
 CHAT_EXTRA_BODY_REQUEST_FIELDS: Final = EXTRA_BODY_ROUTING_KEYS | frozenset({"messages"})
 CUSTOM_API_EXTRA_BODY_REQUEST_FIELDS: Final = CHAT_EXTRA_BODY_REQUEST_FIELDS | frozenset({"params"})
+
+
+def caller_extra_body_sets_a_request_field(extra_body: object) -> bool:
+    body: Final = as_str_mapping(extra_body)
+    return (
+        body is not None
+        and not isinstance(extra_body, DeploymentExtraBody)
+        and not CUSTOM_API_EXTRA_BODY_REQUEST_FIELDS.isdisjoint(body)
+    )
+
+
+def with_operator_extra_body(params: Mapping[str, object], callers_extra_body: object) -> Mapping[str, object]:
+    return params if caller_extra_body_sets_a_request_field(callers_extra_body) else with_deployment_extra_body(params)
 
 
 LITELLM_ONLY_PARAMS: Final = frozenset(("cache_control_injection_points",))
