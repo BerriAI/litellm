@@ -1016,6 +1016,18 @@ async def test_turn_keeps_pure_unless_opencode_says_it_is_2(version: CompletedRu
     assert "instructions" not in json.loads(turn["env"]["OPENCODE_CONFIG_CONTENT"])
 
 
+@pytest.mark.parametrize("permissions", ["read-only", "edit"])
+async def test_opencode_2_restricted_modes_stay_inside_the_sandbox_folder(permissions: str) -> None:
+    turn: Final = await first_turn(OPENCODE_2, permissions=permissions)
+    rules: Final = json.loads(turn["env"]["OPENCODE_CONFIG_CONTENT"])["permission"]["external_directory"]
+    assert list(rules.items()) == [("*", "deny"), ("/tmp/oc-1/skills/*", "allow")]
+
+
+async def test_opencode_2_full_mode_may_leave_the_sandbox_folder() -> None:
+    turn: Final = await first_turn(OPENCODE_2, permissions="full")
+    assert json.loads(turn["env"]["OPENCODE_CONFIG_CONTENT"])["permission"] == {"*": "allow"}
+
+
 async def test_version_is_read_from_the_opencode_that_options_env_puts_on_the_path() -> None:
     sandbox: Final = FakeSandbox(version_by_path={"/opt/opencode2/bin": OPENCODE_2})
     handler, ctx, _ = await started(sandbox, options=OpenCodeOptions(env={"PATH": "/opt/opencode2/bin"}))

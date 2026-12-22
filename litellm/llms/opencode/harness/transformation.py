@@ -22,7 +22,8 @@ tries again. Verified against opencode 1.14.41, 1.15.5, 1.15.6 and 1.19.3.
 OpenCode 2 has no --pure and runs a repo's .opencode/plugin/*.js at startup, so OpenCode2HarnessConfig
 turns project config off instead. That also stops opencode reading the repo's AGENTS.md, so the one in
 the sandbox folder is passed as an instructions file. Export and import moved under `opencode session`
-with a new JSON shape. Verified against opencode 2.4.3 and 2.6.7.
+with a new JSON shape. It also lets tools leave the sandbox folder by default, so read-only and edit
+deny that. Verified against opencode 2.4.3 and 2.6.7.
 """
 
 from __future__ import annotations
@@ -426,6 +427,7 @@ def build_opencode_config(
     user_config: Mapping[str, object] | None = None,
     instructions_paths: Sequence[str] = (),
     skills_path: str | None = None,
+    external_directory: Mapping[str, str] = MappingProxyType({}),
 ) -> Mapping[str, object]:
     """The full opencode config: user config underneath, LiteLLM-managed keys on top."""
     user: Final = user_config or MappingProxyType({})
@@ -457,7 +459,10 @@ def build_opencode_config(
         "enabled_providers": [OPENCODE_PROVIDER_ID],  # mutable-ok: opencode config JSON
         "model": qualified,
         "small_model": qualified,
-        "permission": permission_rules(permissions, disable_tools),
+        "permission": {
+            **permission_rules(permissions, disable_tools),
+            **({"external_directory": dict(external_directory)} if external_directory else {}),
+        },
         "autoupdate": False,
         "share": "disabled",
     }
@@ -502,6 +507,10 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
         """Repo instructions files opencode has to be told about because it does not find them itself."""
         return ()
 
+    def get_external_directory_rules(self, ctx: SessionContext, private_dir: str) -> Mapping[str, str]:
+        """Rules for paths outside the sandbox folder, or none when opencode's own defaults already block them."""
+        return MappingProxyType({})
+
     def validate_environment(self, ctx: SessionContext) -> None:
         options: OpenCodeOptions = self.get_options(ctx)
         validate_user_config(options.config)
@@ -533,6 +542,7 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
                 *((f"{private_dir}/{INSTRUCTIONS_FILENAME}",) if instructions is not None else ()),
             ),
             skills_path=f"{private_dir}/skills" if ctx.skills else None,
+            external_directory=self.get_external_directory_rules(ctx, private_dir),
         )
         xdg: Final = MappingProxyType(
             {f"XDG_{sub.upper()}_HOME": f"{private_dir}/{XDG_DIRNAME}/{sub}" for sub in XDG_SUBDIRS}
@@ -640,6 +650,11 @@ class OpenCode2HarnessConfig(OpenCodeHarnessConfig):
 
     def get_project_instructions_paths(self, workdir: str) -> Sequence[str]:
         return (f"{workdir.rstrip('/')}/{PROJECT_INSTRUCTIONS_FILENAME}",)
+
+    def get_external_directory_rules(self, ctx: SessionContext, private_dir: str) -> Mapping[str, str]:
+        if ctx.permissions == "full":
+            return MappingProxyType({})
+        return MappingProxyType({"*": "deny", f"{private_dir}/skills/*": "allow"})
 
     def transform_session_setup(self, ctx: SessionContext, private_dir: str) -> HarnessSessionSetup:
         setup: Final = super().transform_session_setup(ctx, private_dir)
