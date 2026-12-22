@@ -75,7 +75,6 @@ from litellm.types.utils import COST_MAP_LOOKUP_KEY, ModelInfo, echoed_cost_map_
 from litellm.types.utils import ModelInfo as ModelMapInfo
 from litellm.utils import (
     catalog_with_runtime_registrations,
-    cost_map_entry_foreign_provider,
     get_utc_datetime,
     is_generalized_model_info,
 )
@@ -190,11 +189,8 @@ def _bare_model(deployment: Mapping[str, object]) -> str | None:
     if not isinstance(model, str):
         return None
     bare: Final = model.partition("/")[2] or model
-    entry: Final = raw_cost_map_entry(bare)
-    own_row: Final = (
-        entry is not None and cost_map_entry_foreign_provider(entry, _declared_provider(deployment)) is None
-    )
-    return bare if own_row else None
+    served_by: Final = (raw_cost_map_entry(bare) or {}).get("litellm_provider")
+    return bare if served_by is not None and served_by == _declared_provider(deployment) else None
 
 
 def _provider_base_model_rows(deployments: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, str], ...]:
