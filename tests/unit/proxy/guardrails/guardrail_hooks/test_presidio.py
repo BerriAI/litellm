@@ -8,8 +8,6 @@ import copy
 import json
 import os
 import re
-import socket
-import struct
 import tracemalloc
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -8078,56 +8076,88 @@ async def test_cancelling_a_numbered_scan_that_waits_its_turn_leaves_the_scan_ah
 
     assert masked == ("first: call <PHONE_NUMBER_1>", "third: call <PHONE_NUMBER_2>")
 
-async def _http_request(reader: asyncio.StreamReader) -> tuple[str, bytes]:
-    head: Final = await reader.readuntil(b"\r\n\r\n")
-    length: Final = re.search(rb"(?i)\r\ncontent-length: *(\d+)", head)
-    assert length is not None, head
-    return head.split(b" ")[1].decode(), await reader.readexactly(int(length[1]))
+
+class _DroppingPresidioTransport(asyncio.Transport):
+    """One in-memory keep-alive connection to a Presidio that finds phone numbers. The first time a path arrives
+    on a connection that already answered, it drops the connection without answering, closed or reset."""
+
+    def __init__(self, protocol: ResponseHandler, dropped: list[str], resets: bool) -> None:
+        super().__init__()
+        self._protocol: Final = protocol
+        self._dropped: Final = dropped
+        self._resets: Final = resets
+        self._received = b""
+        self._answered = False
+        self._closing = False
+
+    def write(self, data: bytes | bytearray | memoryview) -> None:
+        self._received += bytes(data)
+        head, separator, body = self._received.partition(b"\r\n\r\n")
+        if not separator:
+            return
+        request_line, *header_lines = head.decode().split("\r\n")
+        headers: Final = {name.lower(): value.strip() for name, _, value in (line.partition(":") for line in header_lines)}
+        if len(body) < int(headers.get("content-length", "0")):
+            return
+        self._received = b""
+        path: Final = request_line.split(" ")[1]
+        if self._answered and path not in self._dropped:
+            self._dropped.append(path)
+            self._closing = True
+            lost: Final = ConnectionResetError("Connection reset by peer") if self._resets else None
+            asyncio.get_running_loop().call_soon(self._protocol.connection_lost, lost)
+            return
+        text: Final = json.loads(body)["text"]
+        reply: Final = json.dumps(
+            _phone_and_card_findings(text) if path == "/analyze" else _phones_masked(text)
+        ).encode()
+        self._answered = True
+        asyncio.get_running_loop().call_soon(
+            self._protocol.data_received,
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {len(reply)}\r\n\r\n".encode()
+            + reply,
+        )
+
+    def is_closing(self) -> bool:
+        return self._closing
+
+    def close(self) -> None:
+        if not self._closing:
+            self._closing = True
+            asyncio.get_running_loop().call_soon(self._protocol.connection_lost, None)
+
+    def abort(self) -> None:
+        self.close()
+
+    def get_extra_info(self, name: str, default: object = None) -> object:
+        return default
+
+    def can_write_eof(self) -> bool:
+        return False
+
+    def get_write_buffer_size(self) -> int:
+        return 0
+
+    def pause_reading(self) -> None:
+        return None
+
+    def resume_reading(self) -> None:
+        return None
 
 
-@asynccontextmanager
-async def _presidio_dropping_one_reused_connection_per_path(
-    resets: bool,
-) -> AsyncIterator[tuple[str, list[str]]]:
-    """A local Presidio that drops the connection, without answering, the first time each path arrives on a
-    connection it already answered on, and answers every other request. It closes the connection, or resets it.
+class _DroppingPresidioConnector(aiohttp.BaseConnector):
+    def __init__(self, dropped: list[str], resets: bool) -> None:
+        super().__init__()
+        self._dropped: Final = dropped
+        self._resets: Final = resets
 
-    Yields its base URL and the paths of the requests it dropped."""
-    dropped: Final[list[str]] = []
-
-    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        answered: Final[list[str]] = []
-        try:
-            while True:
-                path, body = await _http_request(reader)
-                if answered and path not in dropped:
-                    dropped.append(path)
-                    if resets:
-                        writer.get_extra_info("socket").setsockopt(
-                            socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
-                        )
-                        writer.transport.abort()
-                    return
-                text: Final = json.loads(body)["text"]
-                reply: Final = json.dumps(
-                    _phone_and_card_findings(text) if path == "/analyze" else _phones_masked(text)
-                ).encode()
-                writer.write(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(reply)
-                )
-                writer.write(reply)
-                await writer.drain()
-                answered.append(path)
-        except asyncio.IncompleteReadError:
-            pass
-        finally:
-            writer.close()
-
-    server: Final = await asyncio.start_server(serve, "127.0.0.1", 0)
-    try:
-        yield f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/", dropped
-    finally:
-        server.close()
+    async def _create_connection(  # pyright: ignore[reportImplicitOverride]  # aiohttp's connector extension point
+        self, req: aiohttp.ClientRequest, traces: Sequence[object], timeout: aiohttp.ClientTimeout
+    ) -> ResponseHandler:
+        protocol: Final = ResponseHandler(asyncio.get_running_loop())
+        protocol.connection_made(_DroppingPresidioTransport(protocol, self._dropped, self._resets))
+        return protocol
 
 
 @pytest.mark.asyncio
@@ -8135,26 +8165,27 @@ async def _presidio_dropping_one_reused_connection_per_path(
 async def test_a_scan_is_sent_once_more_when_presidio_drops_its_pooled_connection(
     resets: bool, mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
 ) -> None:
-    async with _presidio_dropping_one_reused_connection_per_path(resets) as (base, dropped):
-        guardrail: Final = OPTIONAL_PresidioPIIMasking(
-            presidio_analyzer_api_base=base,
-            presidio_anonymizer_api_base=base,
-            pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
+    dropped: Final[list[str]] = []
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(
+        presidio_analyzer_api_base="http://presidio.test/",
+        presidio_anonymizer_api_base="http://presidio.test/",
+        pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
+    )
+    guardrail._http_session = aiohttp.ClientSession(connector=_DroppingPresidioConnector(dropped, resets))
+
+    async def masked(text: str) -> str:
+        result: Final = await guardrail.async_pre_call_hook(
+            user_api_key_dict=mock_user_api_key,
+            cache=mock_cache,
+            data={"messages": [{"role": "user", "content": text}]},
+            call_type="completion",
         )
+        return result["messages"][0]["content"]
 
-        async def masked(text: str) -> str:
-            result: Final = await guardrail.async_pre_call_hook(
-                user_api_key_dict=mock_user_api_key,
-                cache=mock_cache,
-                data={"messages": [{"role": "user", "content": text}]},
-                call_type="completion",
-            )
-            return result["messages"][0]["content"]
-
-        try:
-            scanned: Final = (await masked(f"first {_PHONE}"), await masked(f"second {_PHONE}"))
-        finally:
-            await guardrail._close_http_session()
+    try:
+        scanned: Final = (await masked(f"first {_PHONE}"), await masked(f"second {_PHONE}"))
+    finally:
+        await guardrail._close_http_session()
 
     assert scanned == ("first <PHONE_NUMBER>", "second <PHONE_NUMBER>")
     assert sorted(dropped) == ["/analyze", "/anonymize"], "both calls should have gone out on a dropped connection"
