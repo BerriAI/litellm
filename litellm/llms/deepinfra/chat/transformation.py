@@ -8,11 +8,13 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
+from litellm.utils import get_model_cost_key
 
 
 def _serves_logprobs(model: str) -> bool:
+    key: Final = get_model_cost_key(f"deepinfra/{model.removeprefix('deepinfra/')}")
     catalog: Final = cast(Mapping[str, object], litellm.model_cost)  # cast-ok: validating the map per call is slow
-    row: Final = as_str_mapping(catalog.get(f"deepinfra/{model.removeprefix('deepinfra/')}"))
+    row: Final = as_str_mapping(catalog.get(key)) if key is not None else None
     return row is None or row.get("supports_logprobs") is not False
 
 

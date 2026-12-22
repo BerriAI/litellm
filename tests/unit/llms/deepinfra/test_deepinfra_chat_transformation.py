@@ -281,14 +281,17 @@ def test_deepinfra_keeps_dropping_logprobs_for_a_model_the_cost_map_marks_as_not
     model: Final = "example-org/model-without-logprobs"
     monkeypatch.setitem(litellm.model_cost, f"deepinfra/{model}", {"supports_logprobs": False})
 
-    dropped: Final = litellm.get_optional_params(
-        model=model,
-        custom_llm_provider="deepinfra",
-        seed=7,
-        logprobs=True,
-        drop_params=True,
-    )
+    dropped: Final = [
+        litellm.get_optional_params(
+            model=spelling,
+            custom_llm_provider="deepinfra",
+            seed=7,
+            logprobs=True,
+            drop_params=True,
+        )
+        for spelling in (model, model.upper())
+    ]
 
-    assert dropped == {"seed": 7, "stream": False, "extra_body": {}}
+    assert dropped == [{"seed": 7, "stream": False, "extra_body": {}}] * 2
     with pytest.raises(litellm.UnsupportedParamsError, match="logprobs"):
         litellm.get_optional_params(model=model, custom_llm_provider="deepinfra", seed=7, logprobs=True)
