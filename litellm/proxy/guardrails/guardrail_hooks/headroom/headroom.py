@@ -83,6 +83,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.headroom import (
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, GuardrailStatus
 
 if TYPE_CHECKING:
+    from litellm import Router
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
     from litellm.types.guardrails import LitellmParams
@@ -451,6 +452,9 @@ async def _caller_may_use(request_data: Mapping[str, object], model: str) -> boo
     if not llm_router.registry().deployments(model, source="for_request", request=request_data):
         verbose_proxy_logger.debug("Headroom: keeping the requested model; %s is not a model on this proxy", model)
         return False
+    if _model_guardrails_change(request_data, model, llm_router):
+        verbose_proxy_logger.debug("Headroom: keeping the requested model; %s has guardrails this request lacks", model)
+        return False
     try:
         await can_key_call_resolved_model(
             model=ResolvedModelTarget(model),
@@ -473,6 +477,28 @@ async def _caller_may_use(request_data: Mapping[str, object], model: str) -> boo
     if verdict != "allowed":
         verbose_proxy_logger.debug("Headroom: keeping the requested model; %s is %s for this caller", model, verdict)
     return verdict == "allowed"
+
+
+def _model_guardrails_change(request_data: Mapping[str, object], model: str, llm_router: Router) -> bool:
+    """Whether ``model``'s model-level guardrails add to the ones the proxy merged for the requested model, which
+    ran before this guardrail and are the only ones the request will run."""
+    from litellm.proxy.utils import (
+        check_and_merge_model_level_guardrails,  # pyright: ignore[reportUnknownVariableType]  # takes and returns the untyped request dict
+    )
+
+    metadata: Final = as_str_mapping(request_data.get("metadata")) or {}
+    merged: Final = (
+        as_str_mapping(
+            check_and_merge_model_level_guardrails(  # pyright: ignore[reportUnknownArgumentType]  # returns the untyped request dict
+                data={**request_data, "metadata": {**metadata}},
+                llm_router=llm_router,
+                trust_client_model_info=False,
+                model_alias=model,
+            )
+        )
+        or {}
+    )
+    return (as_str_mapping(merged.get("metadata")) or {}).get("guardrails") != metadata.get("guardrails")
 
 
 def _json_or_none(response: HttpxResponse) -> object:

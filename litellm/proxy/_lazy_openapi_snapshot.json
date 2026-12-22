@@ -20850,7 +20850,7 @@
             },
             "gateway_turn_request_fields": {
               "default": [],
-              "description": "Off by default. Request fields the gateway turn may also change, beyond messages, system prompt and tools; any other change Headroom makes to the request is dropped. 'model' moves the request to the model Headroom returns, but only when it is a model on this proxy that the key, its team and its user may call within its per-model budgets and rate limits, with a request body that model accepts (such as a client `api_base`), and never when the guardrail's `model` is set; otherwise the request keeps its model. Guardrails a policy attaches by model are those of the model the caller asked for. 'reasoning_effort' takes the effort level Headroom returns in place of the one the caller set (`reasoning_effort`, `reasoning.effort` or `output_config.effort`), never adding one, and LiteLLM then fits it to the deployment as it does a caller's own. Spend is tracked on the model the request is sent to.",
+              "description": "Off by default. Request fields the gateway turn may also change, beyond messages, system prompt and tools; any other change Headroom makes to the request is dropped. 'model' moves the request to the model Headroom returns, but only when it is a model on this proxy that the key, its team and its user may call within its per-model budgets and rate limits, with a request body that model accepts (such as a client `api_base`), and never when the guardrail's `model` is set; otherwise the request keeps its model. It also keeps its model when the returned model has guardrails the requested one does not. 'reasoning_effort' takes the effort level Headroom returns in place of the one the caller set (`reasoning_effort`, `reasoning.effort` or `output_config.effort`), never adding one, and LiteLLM then fits it to the deployment as it does a caller's own. Spend is tracked on the model the request is sent to.",
               "items": {
                 "enum": [
                   "model",
@@ -20859,8 +20859,7 @@
                 "type": "string"
               },
               "title": "Gateway Turn Request Fields",
-              "type": "array",
-              "uniqueItems": true
+              "type": "array"
             },
             "grounding_check": {
               "anyOf": [

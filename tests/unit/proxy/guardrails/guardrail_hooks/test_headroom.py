@@ -3459,6 +3459,26 @@ def test_initializer_forwards_configured_timeout(monkeypatch: pytest.MonkeyPatch
     assert callback.timeout.read == 7.0
 
 
+def test_a_headroom_guardrail_saved_to_the_database_loads_back_with_its_gateway_turn_request_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+    from litellm.proxy.guardrails.guardrail_hooks.headroom import initialize_guardrail
+    from litellm.types.guardrails import LitellmParams
+
+    monkeypatch.setattr(litellm.logging_callback_manager, "add_litellm_callback", lambda callback: None)
+    saved: Final = safe_dumps(
+        LitellmParams(
+            guardrail="headroom", mode="pre_call", api_base=FAKE_API_BASE, gateway_turn_request_fields=["model"]
+        ).model_dump()
+    )
+    loaded: Final = LitellmParams(**json.loads(saved))
+
+    callback: Final = initialize_guardrail(loaded, {"guardrail_name": "headroom", "litellm_params": loaded})
+
+    assert set(callback.gateway_turn_request_fields) == {"model"}
+
+
 def test_in_place_update_keeps_the_timeout_resolved():
     """The base implementation copies every attribute over, nulling an unset timeout."""
     from litellm.types.guardrails import LitellmParams
@@ -4162,6 +4182,32 @@ async def test_gateway_turn_keeps_the_model_when_the_body_is_unsafe_for_the_retu
     )
 
     assert data["model"] == "gpt-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_guardrails", "sent_model"),
+    [
+        pytest.param(None, "gpt-5", id="returned_model_adds_a_guardrail"),
+        pytest.param(["pii-mask"], "gpt-5-mini", id="request_already_runs_it"),
+    ],
+)
+async def test_gateway_turn_moves_the_request_only_to_a_model_whose_guardrails_already_ran(
+    monkeypatch: pytest.MonkeyPatch, request_guardrails: list[str] | None, sent_model: str
+) -> None:
+    guarded_mini: Final = [
+        _PROXY_MODELS[0],
+        {**_PROXY_MODELS[1], "litellm_params": {**_PROXY_MODELS[1]["litellm_params"], "guardrails": ["pii-mask"]}},
+    ]
+    data: Final = _routed_request(["gpt-5", "gpt-5-mini"])
+    data["metadata"]["guardrails"] = request_guardrails
+
+    await _gateway_turn_on_proxy(
+        monkeypatch, data, {"model": "gpt-5-mini"}, guarded_mini, gateway_turn_request_fields=frozenset({"model"})
+    )
+
+    assert data["model"] == sent_model
+    assert data["metadata"].get("guardrails") == request_guardrails
 
 
 @pytest.mark.asyncio
