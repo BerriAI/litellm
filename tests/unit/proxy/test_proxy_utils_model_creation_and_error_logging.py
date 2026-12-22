@@ -3448,7 +3448,7 @@ NO_LOG_PROMPT: Final = "Summarize every open incident and who owns it. " * 40
 )
 def test_a_failed_no_log_request_that_redact_mode_logs_counts_the_prompt_it_sent(
     monkeypatch: pytest.MonkeyPatch, call_type: str, logged_prompt: object
-):
+) -> None:
     from litellm.litellm_core_utils.redact_messages import perform_redaction
     from litellm.proxy.utils import _failure_usage_to_lift
 

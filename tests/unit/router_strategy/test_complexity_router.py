@@ -10687,7 +10687,9 @@ class TestRedactedLoggingDropsPromptText:
         assert decision["cause"] == "literal_keyword_match"
 
     @pytest.mark.asyncio
-    async def test_a_no_log_request_that_redact_mode_logs_drops_quoted_prompt_text(self, monkeypatch):
+    async def test_a_no_log_request_that_redact_mode_logs_drops_quoted_prompt_text(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setattr(litellm, "no_log_mode", "redact")
         request_kwargs: Dict = {
             "no-log": False,

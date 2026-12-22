@@ -136,8 +136,12 @@ def test_event_carries_bodies_when_spend_logs_store_them():
     ids=["no-log-in-redact-mode", "no-log", "plain-in-redact-mode"],
 )
 def test_the_collector_row_of_a_no_log_request_is_built_as_no_log_without_its_request_body(
-    monkeypatch: pytest.MonkeyPatch, no_log_mode: str, params_no_log: bool, client_body: dict, no_log: bool
-):
+    monkeypatch: pytest.MonkeyPatch,
+    no_log_mode: str,
+    params_no_log: bool,
+    client_body: dict[str, object],
+    no_log: bool,
+) -> None:
     from litellm.proxy.spend_tracking.spend_tracking_utils import is_no_log_call
 
     monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
