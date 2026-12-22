@@ -276,6 +276,7 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
         <DeploymentHealthBanner handle={deploymentHealthHandle} />
         <DeploymentHealthPanel handle={deploymentHealthHandle} />
         <UserBanner accessToken={accessToken} />
+        <PreviewRoleBanner />
         <main className="flex min-h-0 flex-1 overflow-hidden">
           <AgentControlPlaneView />
         </main>

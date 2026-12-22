@@ -2,17 +2,28 @@
 
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { setPreviewRole } from "@/app/(dashboard)/hooks/previewRole";
+import { useQueryClient } from "@tanstack/react-query";
 import { Eye } from "lucide-react";
+import { useEffect, useRef } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
 export function PreviewRoleBanner() {
   const { previewRole, userRoleLabel } = useAuthorized();
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  const fetchedAsRole = useRef(previewRole);
+
+  useEffect(() => {
+    if (fetchedAsRole.current === previewRole) return;
+    fetchedAsRole.current = previewRole;
+    void queryClient.invalidateQueries();
+  }, [previewRole, queryClient]);
+
   if (!previewRole) return null;
   return (
     <div
       role="status"
-      className="flex h-7 items-center justify-center gap-2 border-b border-warning/30 bg-warning/10 px-4 text-xs text-foreground"
+      className="flex h-7 shrink-0 items-center justify-center gap-2 border-b border-warning/30 bg-warning/10 px-4 text-xs text-foreground"
     >
       <Eye className="size-3.5 text-warning" aria-hidden />
       <span>

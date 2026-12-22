@@ -2,6 +2,7 @@
  * Utility functions for managing cookies
  */
 
+import { setPreviewRole } from "@/app/(dashboard)/hooks/previewRole";
 import { clearAllMcpTokens } from "./mcpTokenStore";
 
 /**
@@ -69,6 +70,7 @@ export function clearTokenCookies() {
     // sessionStorage may be unavailable
   }
 
+  setPreviewRole(null);
   clearAllMcpTokens();
 }
 
