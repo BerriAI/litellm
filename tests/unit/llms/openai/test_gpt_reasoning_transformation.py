@@ -214,11 +214,23 @@ def test_gpt5_name_without_a_cost_map_row_still_rejects_tool_choice_off_the_open
         _forced_tool_call_params("gpt-5.9-preview", custom_llm_provider)
 
 
-def test_gpt5_name_whose_row_does_not_declare_tool_choice_still_rejects_it(monkeypatch: pytest.MonkeyPatch):
+def test_gpt5_name_whose_bundled_row_does_not_declare_tool_choice_still_rejects_it(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delitem(litellm.model_cost, "openai/gpt-5.9-preview", raising=False)
-    monkeypatch.setitem(litellm.model_cost, "gpt-5.9-preview", {"litellm_provider": "openai", "mode": "chat"})
+    undeclared_row: Final = {"litellm_provider": "openai", "mode": "chat"}
+    monkeypatch.setitem(litellm.model_cost, "gpt-5.9-preview", undeclared_row)
+    bundled_rows: Final = {**litellm.utils.GetModelCostMap.loaded_model_cost_map(), "gpt-5.9-preview": undeclared_row}
+    monkeypatch.setattr(litellm.utils.GetModelCostMap, "loaded_model_cost_map", staticmethod(lambda: bundled_rows))
     with pytest.raises(litellm.utils.UnsupportedParamsError, match="tool_choice"):
         _forced_tool_call_params("gpt-5.9-preview")
+
+
+def test_gpt5_name_without_a_cost_map_row_keeps_tool_choice_once_a_router_deployment_registers_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delitem(litellm.model_cost, "gpt-6.7", raising=False)
+    monkeypatch.delitem(litellm.model_cost, "openai/gpt-6.7", raising=False)
+    Router(model_list=[{"model_name": "next-gpt", "litellm_params": {"model": "openai/gpt-6.7", "api_key": "sk-test"}}])
+    assert _forced_tool_call_params("gpt-6.7")["tool_choice"] == "required"
 
 
 def test_gpt5_name_whose_row_disables_tool_choice_rejects_it(monkeypatch: pytest.MonkeyPatch):

@@ -8,11 +8,9 @@ from typing import ClassVar, Final
 import litellm
 from litellm._logging import WarningLogger, verbose_logger
 from litellm.utils import (
-    ModelInfoLookupMiss,
     declared_value_factory,
     has_catalog_entry,
     is_explicitly_disabled_factory,
-    lookup_catalog_model_info,
     supports_factory,
 )
 
@@ -356,8 +354,11 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
 
     @classmethod
     def _refuses_tool_choice(cls, model: str) -> bool:
-        return not isinstance(lookup_catalog_model_info(model, "openai"), ModelInfoLookupMiss) and not supports_factory(
+        return is_explicitly_disabled_factory(
             model=model, custom_llm_provider="openai", key="supports_tool_choice"
+        ) or (
+            has_catalog_entry(model, "openai")
+            and not supports_factory(model=model, custom_llm_provider="openai", key="supports_tool_choice")
         )
 
     def get_supported_openai_params(self, model: str) -> list[str]:
