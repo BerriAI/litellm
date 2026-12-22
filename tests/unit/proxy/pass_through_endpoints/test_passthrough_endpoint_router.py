@@ -224,6 +224,20 @@ def test_assemblyai_eu_uses_the_only_configured_key(api_base: str | None) -> Non
     )
 
 
+def test_assemblyai_eu_does_not_hand_a_team_deployment_key_to_every_caller(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", "env-key")
+    team_deployment: Final = {
+        **_flagged_deployment("assemblyai/best", api_key="team-key", api_base="https://api.eu.assemblyai.com"),
+        "model_info": {"team_id": "team-a"},
+    }
+    llm_router: Final = litellm.Router(model_list=[team_deployment])
+
+    assert (
+        _passthrough_router(llm_router).get_credentials(custom_llm_provider="assemblyai", region_name="eu")
+        == "env-key"
+    )
+
+
 def test_assemblyai_eu_keeps_using_the_only_deployment_over_the_env_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ASSEMBLYAI_API_KEY", "env-key")
     llm_router: Final = litellm.Router(

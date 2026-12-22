@@ -2852,8 +2852,8 @@ async def assemblyai_proxy_route(
     [Docs](https://api.assemblyai.com)
     """
     # Set base URL based on the route
-    assembly_region: Final = AssemblyAIPassthroughLoggingHandler.get_assembly_region_from_route(
-        get_request_route(request)
+    assembly_region: Final = AssemblyAIPassthroughLoggingHandler.get_assembly_region_from_request(
+        route=get_request_route(request), host=request.url.hostname
     )
     base_target_url: Final = AssemblyAIPassthroughLoggingHandler.get_assembly_base_url_from_region(
         region=assembly_region

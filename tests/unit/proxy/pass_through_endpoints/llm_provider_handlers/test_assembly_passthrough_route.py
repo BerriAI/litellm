@@ -363,7 +363,7 @@ def _regional_deployment(region: str, api_base: str) -> DeploymentTypedDict:
     [
         ("testserver", "/assemblyai/", "v2/transcript/eu.assemblyai", "https://api.assemblyai.com", "us-key"),
         ("testserver", "/eu.assemblyai/", "v2/transcript/tr_1", "https://api.eu.assemblyai.com", "eu-key"),
-        ("eu.assemblyai.com", "/assemblyai/", "v2/transcript/tr_1", "https://api.assemblyai.com", "us-key"),
+        ("eu.assemblyai.com", "/assemblyai/", "v2/transcript/tr_1", "https://api.eu.assemblyai.com", "eu-key"),
     ],
 )
 @pytest.mark.asyncio

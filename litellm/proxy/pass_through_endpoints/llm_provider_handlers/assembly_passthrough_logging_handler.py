@@ -308,11 +308,11 @@ class AssemblyAIPassthroughLoggingHandler:
     _get_assembly_region_from_url = get_assembly_region_from_url
 
     @staticmethod
-    def get_assembly_region_from_route(route: str) -> Literal["eu"] | None:
+    def get_assembly_region_from_request(route: str, host: str | None) -> Literal["eu"] | None:
         """
-        Get the region from the proxy route the request was sent to
+        Get the region from the proxy route, or from a client that addresses the proxy as eu.assemblyai.com
         """
-        return "eu" if route.startswith("/eu.assemblyai/") else None
+        return "eu" if route.startswith("/eu.assemblyai/") or host == "eu.assemblyai.com" else None
 
     @staticmethod
     def get_assembly_base_url_from_region(region: Literal["eu"] | None) -> str:

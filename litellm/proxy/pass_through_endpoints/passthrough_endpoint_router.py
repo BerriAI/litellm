@@ -139,7 +139,7 @@ class PassthroughEndpointRouter:
         deployment_credentials: Final = self._get_deployment_credentials(
             custom_llm_provider=custom_llm_provider,
             region_name=region_name,
-            include_team_deployments=True,
+            include_team_deployments=region_name is None,
         ) or (
             self._get_deployment_credentials(
                 custom_llm_provider=custom_llm_provider,
