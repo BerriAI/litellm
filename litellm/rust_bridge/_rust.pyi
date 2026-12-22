@@ -182,6 +182,7 @@ class RustCallContext:
         data_residency: str | None,
         vertex_location: str | None,
         at: datetime,
+        completion_window: str | None = None,
     ) -> RustCallContext: ...
 
 @final

@@ -6577,3 +6577,32 @@ async def test_a_chunk_hook_crash_after_a_router_fallback_logs_one_failure_row_a
     assert (logged.provider_calls_started, len(logged.successes)) == (1 if served_from_the_cache else 2, 0)
     assert [failure["api_base"] for failure in logged.failures] == [_FAILING_LUNA_API_BASE]
     assert {labels["api_base"] for labels, _ in _deployment_health_series(prometheus)} == {_FAILING_LUNA_API_BASE}
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_block_raised_before_a_responses_stream_sends_a_frame_streams_the_replacement_text() -> (
+    None
+):
+    async def upstream() -> AsyncIterator[object]:
+        raise ModifyResponseException(
+            message="blocked by policy", model="local-model", request_data={"stream": True}, guardrail_name="g"
+        )
+        yield
+
+    frames: Final = tuple(
+        [
+            frame.decode() if isinstance(frame, bytes) else frame
+            async for frame in select_data_generator(
+                response=upstream(), user_api_key_dict=_user_auth(), request_data={}, responses_stream_errors=True
+            )
+        ]
+    )
+    events: Final = [
+        json.loads(line.removeprefix("data: ")) for line in "".join(frames).splitlines() if line.startswith("data: {")
+    ]
+
+    assert [event["type"] for event in events][-1] == "response.completed"
+    assert "response.failed" not in [event["type"] for event in events]
+    assert [event["delta"] for event in events if event["type"] == "response.output_text.delta"] == [
+        "blocked by policy"
+    ]

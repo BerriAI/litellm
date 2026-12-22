@@ -20,7 +20,7 @@ from pydantic import BaseModel
 
 import litellm
 from litellm.caching.redis_cache import RedisCache
-from litellm.exceptions import MidStreamFallbackError
+from litellm.exceptions import GuardrailRaisedException, MidStreamFallbackError, ModifyResponseException
 from litellm.files.streaming import FileContentStreamingResponse
 from litellm.files.types import FileContentStreamingResult
 from litellm.google_genai.streaming_iterator import (
@@ -28,6 +28,7 @@ from litellm.google_genai.streaming_iterator import (
     GoogleGenAIGenerateContentStreamingIterator,
 )
 from litellm.images.streaming import AsyncImageStream, ImageStream
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.interactions.streaming_iterator import (
     InteractionsAPIStreamingIterator,
     SyncInteractionsAPIStreamingIterator,
@@ -36,6 +37,7 @@ from litellm.litellm_core_utils.audio_utils.transcription_streaming import Loggi
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.stream_usage_chunks import partial_usage_recorder, stream_served_from_cache
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamThatClosesItsResponse,
     SupportsAclose,
@@ -71,7 +73,7 @@ from litellm.router_rust.invoke.streaming import (
 )
 from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
 from litellm.types.llms.openai import HttpxBinaryResponseContent
-from litellm.types.utils import Delta, GenericStreamingChunk, ModelResponseStream, StreamingChoices
+from litellm.types.utils import CallTypes, Delta, GenericStreamingChunk, ModelResponseStream, StreamingChoices
 
 
 class _ManualClock:
@@ -1495,3 +1497,106 @@ async def test_wrap_chat_stream_disconnect_after_mid_stream_fallback_exposes_fal
     assert partial.id == "chatcmpl-fallback"
     assert partial.usage is not None
     assert partial.usage.completion_tokens > 0
+
+
+def _messages_frame(event: bytes, data: bytes) -> bytes:
+    return b"event: " + event + b"\ndata: " + data + b"\n\n"
+
+
+_OVERLOADED_FIRST_FRAME: Final = _messages_frame(
+    b"error", b'{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'
+)
+_CLEAN_MESSAGES_STREAM: Final = b"".join(
+    (
+        _messages_frame(
+            b"message_start",
+            b'{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant",'
+            b'"model":"claude","content":[],"usage":{"input_tokens":7,"output_tokens":0}}}',
+        ),
+        _messages_frame(
+            b"content_block_start",
+            b'{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+        ),
+        _messages_frame(
+            b"content_block_delta",
+            b'{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a clean answer"}}',
+        ),
+        _messages_frame(b"content_block_stop", b'{"type":"content_block_stop","index":0}'),
+        _messages_frame(
+            b"message_delta",
+            b'{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}',
+        ),
+        _messages_frame(b"message_stop", b'{"type":"message_stop"}'),
+    )
+)
+_PRIMARY_MESSAGES_BASE: Final = "https://primary-messages.example.test"
+_BACKUP_MESSAGES_BASE: Final = "https://backup-messages.example.test"
+
+
+class _BlocksTheFirstRetry(CustomLogger):
+    def __init__(self, block: Exception) -> None:
+        super().__init__()
+        self.block: Final = block
+        self.primary_attempts = 0  # rebind-ok: counts the primary's attempts
+
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict[str, object] | None:
+        if kwargs.get("api_base") != _PRIMARY_MESSAGES_BASE:
+            return kwargs
+        self.primary_attempts += 1
+        if self.primary_attempts == 2:
+            raise self.block
+        return kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "block",
+    [
+        GuardrailRaisedException(guardrail_name="banned-word", message="banned word"),
+        ModifyResponseException(
+            message="blocked by banned-word guardrail", model="primary", request_data={}, guardrail_name="banned-word"
+        ),
+    ],
+    ids=["with_a_status", "without_a_status"],
+)
+async def test_a_guardrail_block_on_a_messages_stream_retry_reaches_the_caller_instead_of_a_fallback(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, block: Exception
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "anthropic_messages", python_messages.anthropic_messages)
+    guardrail: Final = _BlocksTheFirstRetry(block)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    event_stream: Final = {"content-type": "text/event-stream"}
+    primary: Final = respx_mock.post(f"{_PRIMARY_MESSAGES_BASE}/v1/messages").mock(
+        side_effect=[
+            httpx.Response(200, headers=event_stream, content=_OVERLOADED_FIRST_FRAME),
+            httpx.Response(200, headers=event_stream, content=_CLEAN_MESSAGES_STREAM),
+        ]
+    )
+    backup: Final = respx_mock.post(f"{_BACKUP_MESSAGES_BASE}/v1/messages").mock(
+        return_value=httpx.Response(200, headers=event_stream, content=_CLEAN_MESSAGES_STREAM)
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": "anthropic/claude", "api_base": api_base, "api_key": "test"},
+            }
+            for name, api_base in (("primary", _PRIMARY_MESSAGES_BASE), ("backup", _BACKUP_MESSAGES_BASE))
+        ],
+        fallbacks=[{"primary": ["backup"]}],
+        num_retries=2,
+    )
+
+    stream: Final = await router.aanthropic_messages(
+        model="primary", messages=[{"role": "user", "content": "hi"}], max_tokens=10, stream=True
+    )
+    with pytest.raises(type(block)) as raised:
+        _ = [chunk async for chunk in stream]
+
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    assert raised.value is block
+    assert (guardrail.primary_attempts, primary.call_count, backup.call_count) == (2, 1, 0)

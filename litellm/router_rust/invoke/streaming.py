@@ -72,6 +72,7 @@ from litellm.exceptions import MidStreamFallbackError
 from litellm.files.types import FileContentStreamingResult
 from litellm.google_genai.streaming_iterator import AsyncGoogleGenAIGenerateContentStreamingIterator
 from litellm.images.streaming import AsyncImageStream, ImageStream
+from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
     get_hidden_params_dict,
@@ -738,6 +739,12 @@ def _raise_original_mid_stream_error(e: MidStreamFallbackError) -> NoReturn:
     if e.original_exception is not None:
         raise e.original_exception from e
     raise e
+
+
+def _raise_a_guardrail_block(retried: BaseException, trigger: Exception) -> None:
+    """A guardrail's block of a retry is its answer to the caller, so no fallback gets to replace it."""
+    if retried is not trigger and isinstance(retried, Exception) and is_guardrail_intervention(retried):
+        raise retried
 
 
 def _raise_fallback_failure(error: Exception) -> NoReturn:
@@ -2118,6 +2125,7 @@ async def _anthropic_recover_stream_error(
     await attempt.failure_recorded()
     retried: Final = await attempt.retry(_mid_stream_retry_trigger(fallback_error))
     if isinstance(retried, BaseException):
+        _raise_a_guardrail_block(retried, _mid_stream_retry_trigger(fallback_error))
         last_error: Final = (
             fallback_error
             if retried is _mid_stream_retry_trigger(fallback_error)
@@ -2845,6 +2853,7 @@ async def _responses_recover_stream_error(
             async for retried_item in _responses_yield_retried(retried, wrapper_ref, attempt.explain_failure):
                 yield retried_item
             return
+        _raise_a_guardrail_block(retried, trigger)
         if retried is not trigger:
             last_error = _stream_pre_content_error(  # rebind-ok: the retry failed again, so its failure is the newest
                 retried if isinstance(retried, Exception) else e, e.model or "", e.llm_provider

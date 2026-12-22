@@ -2732,6 +2732,56 @@ def test_create_model_info_response_omits_non_string_mode():
     assert "mode" not in response
 
 
+def test_create_model_info_response_includes_supported_endpoints_from_lookup():
+    response = create_model_info_response(
+        model_id="some-image-model",
+        provider="openai",
+        llm_router=None,
+        get_model_info=lambda _model: _fake_model_info(
+            mode="image_generation", supported_endpoints=["/v1/images/generations", "/v1/images/edits"]
+        ),
+    )
+
+    assert response["supported_endpoints"] == ("/v1/images/generations", "/v1/images/edits")
+
+
+def test_create_model_info_response_omits_supported_endpoints_when_undeclared():
+    response = create_model_info_response(
+        model_id="some-model",
+        provider="openai",
+        llm_router=None,
+        get_model_info=lambda _model: _fake_model_info(mode="chat"),
+    )
+
+    assert "supported_endpoints" not in response
+
+
+def test_create_model_info_response_reads_supported_endpoints_from_deployment_model_info():
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "team-image",
+                "litellm_params": {"model": "openai/custom-image-a", "api_key": "test-key"},
+                "model_info": {
+                    "mode": "image_generation",
+                    "supported_endpoints": ["/v1/images/generations", "/v1/images/edits"],
+                },
+            },
+            {
+                "model_name": "team-image",
+                "litellm_params": {"model": "openai/custom-image-b", "api_key": "test-key"},
+                "model_info": {"mode": "image_generation", "supported_endpoints": ["/v1/images/generations"]},
+            },
+        ]
+    )
+
+    response = create_model_info_response(
+        model_id="team-image", provider="openai", llm_router=router, get_model_info=_raise_unmapped
+    )
+
+    assert response["supported_endpoints"] == ("/v1/images/generations",)
+
+
 class TestPostCallFailureHookLLMExceptionAlerting:
     """The llm_exceptions alert is for infra / LLM-API failures, not user
     errors (https://github.com/BerriAI/litellm/issues/3395). Already-normalized
@@ -6334,3 +6384,65 @@ async def test_post_mcp_call_hook_runs_a_native_hook_guardrail_only_when_it_supp
     )
 
     assert (guardrail.call_count, [item.text for item in returned.content]) == (expected_calls, [expected_text])
+
+
+def test_create_model_info_response_omits_supported_endpoints_when_a_deployment_declares_none():
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "team-image",
+                "litellm_params": {"model": "openai/custom-image-c", "api_key": "test-key"},
+                "model_info": {"mode": "image_generation", "supported_endpoints": ["/v1/images/generations"]},
+            },
+            {
+                "model_name": "team-image",
+                "litellm_params": {"model": "openai/custom-image-d", "api_key": "test-key"},
+                "model_info": {"mode": "image_generation", "supported_endpoints": []},
+            },
+        ]
+    )
+
+    response = create_model_info_response(
+        model_id="team-image", provider="openai", llm_router=router, get_model_info=_raise_unmapped
+    )
+
+    assert "supported_endpoints" not in response
+
+
+def test_create_model_info_response_keeps_supported_endpoints_off_names_sharing_the_underlying_model():
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "shared-embed",
+                "litellm_params": {"model": "openai/custom-shared-backend", "api_key": "test-key"},
+                "model_info": {"supported_endpoints": ["/v1/embeddings"]},
+            },
+            {
+                "model_name": "shared-chat",
+                "litellm_params": {"model": "openai/custom-shared-backend", "api_key": "test-key"},
+            },
+            {
+                "model_name": "catalog-embed",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-key"},
+                "model_info": {"supported_endpoints": ["/v1/embeddings"]},
+            },
+            {
+                "model_name": "catalog-chat",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-key"},
+            },
+        ]
+    )
+
+    listed = {
+        name: create_model_info_response(model_id=name, provider="openai", llm_router=router).get(
+            "supported_endpoints"
+        )
+        for name in ("shared-embed", "shared-chat", "catalog-embed", "catalog-chat")
+    }
+
+    assert listed == {
+        "shared-embed": ("/v1/embeddings",),
+        "shared-chat": None,
+        "catalog-embed": ("/v1/embeddings",),
+        "catalog-chat": None,
+    }
