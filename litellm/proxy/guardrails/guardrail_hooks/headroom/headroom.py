@@ -1121,6 +1121,39 @@ class HeadroomGuardrail(CustomGuardrail):
     def _own_context(self, contexts: tuple[HeadroomRequestContext, ...]) -> HeadroomRequestContext | None:
         return next((c for c in contexts if c.owner == self.request_context_owner), None)
 
+    def _issuer_of(self, context: HeadroomRequestContext) -> HeadroomGuardrail | None:
+        if context.owner == self.request_context_owner:
+            return self
+        registered: Final[Sequence[object]] = litellm.callbacks
+        return next(
+            (
+                callback
+                for callback in registered
+                if isinstance(callback, HeadroomGuardrail) and callback.request_context_owner == context.owner
+            ),
+            None,
+        )
+
+    async def _answer_retrieve(
+        self, tool_call: Mapping[str, object], live_contexts: tuple[HeadroomRequestContext, ...]
+    ) -> str:
+        hash_value: Final = _retrieve_hash(tool_call)
+        context: Final = next((c for c in live_contexts if hash_value in c.issued_hashes), None)
+        issuer: Final = self._issuer_of(context) if context is not None else None
+        if context is None or issuer is None:
+            verbose_proxy_logger.warning(
+                "Headroom CCR: rejecting hash=%s not produced by current request compression",
+                hash_value,
+            )
+            return f"[Headroom: hash={hash_value} was not produced by the current request]"
+        arguments: Final = tool_call.get("arguments", {})
+        query: Final = arguments.get("query") if _is_str_object_dict(arguments) else None
+        content: Final = await issuer._call_retrieve(
+            hash_value=hash_value, affinity=context.affinity, query=str(query) if query else None
+        )
+        verbose_proxy_logger.debug("Headroom CCR: retrieved hash=%s (%d chars)", hash_value, len(content))
+        return content
+
     def _claims_retrieve(self, contexts: tuple[HeadroomRequestContext, ...], called_hashes: frozenset[str]) -> bool:
         if not contexts:
             return True
@@ -1170,28 +1203,9 @@ class HeadroomGuardrail(CustomGuardrail):
         live_contexts: Final = tuple(
             c for c in _request_contexts(_REQUEST_DATA_ADAPTER.validate_python(kwargs)) if c.expires_at > now
         )
-        valid_context: Final = self._own_context(live_contexts)
-        valid_hashes: Final[frozenset[str]] = valid_context.issued_hashes if valid_context is not None else frozenset()
-
-        retrieved: Final[list[tuple[dict[str, object], str]]] = []
-        for tc in tool_calls:
-            arguments = tc.get("arguments", {})
-            hash_value = _retrieve_hash(tc)
-            query = arguments.get("query") if _is_str_object_dict(arguments) else None
-            if hash_value not in valid_hashes:
-                verbose_proxy_logger.warning(
-                    "Headroom CCR: rejecting hash=%s not produced by current request compression",
-                    hash_value,
-                )
-                content = f"[Headroom: hash={hash_value} was not produced by the current request]"
-            else:
-                content = await self._call_retrieve(
-                    hash_value=hash_value,
-                    affinity=valid_context.affinity if valid_context is not None else None,
-                    query=str(query) if query else None,
-                )
-            verbose_proxy_logger.debug("Headroom CCR: retrieved hash=%s (%d chars)", hash_value, len(content))
-            retrieved.append((tc, content))
+        retrieved: Final[list[tuple[dict[str, object], str]]] = [
+            (tc, await self._answer_retrieve(tc, live_contexts)) for tc in tool_calls
+        ]
 
         if _is_responses_api_response(response):
             follow_up_messages = list(messages) + _build_responses_followup_items(response, retrieved)

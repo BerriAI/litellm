@@ -506,7 +506,7 @@ async def test_async_should_run_agentic_loop_declines_retrieve_issued_by_another
 
     assert not await _claims(guardrail_a, response, tools, kwargs), "must not claim a hash another guardrail issued"
     assert await _claims(guardrail_b, response, tools, kwargs), "the issuing guardrail must claim the retrieve call"
-    plan: Final = await _retrieve_plan(guardrail_b, issued_hash, response, kwargs)
+    plan: Final = await _retrieve_plan(guardrail_b, (issued_hash,), response, kwargs)
     assert _tool_results(plan) == [original_content]
     handler_b.get.assert_awaited_once()
 
@@ -531,17 +531,18 @@ def _tool_results(plan: AgenticLoopPlan) -> list[object]:
 
 
 async def _retrieve_plan(
-    guardrail: HeadroomGuardrail, retrieve_hash: str, response: object, kwargs: dict[str, object]
+    guardrail: HeadroomGuardrail, retrieve_hashes: tuple[str, ...], response: object, kwargs: dict[str, object]
 ) -> AgenticLoopPlan:
     return await guardrail.async_build_agentic_loop_plan(
         tools={
             "tool_calls": [
                 {
-                    "id": "call_abc123",
+                    "id": f"call_{retrieve_hash}",
                     "type": "function",
                     "name": HEADROOM_RETRIEVE_TOOL_NAME,
                     "arguments": {"hash": retrieve_hash, "query": "what was dropped?"},
                 }
+                for retrieve_hash in retrieve_hashes
             ]
         },
         model="gpt-4o",
@@ -580,9 +581,28 @@ async def test_guardrails_stacked_on_one_request_each_answer_the_hashes_they_iss
         await guardrail_b.apply_guardrail(inputs=compressed_by_a, request_data=request_data, input_type="request")
     ).get("tools")
 
-    def _asks_for(retrieve_hash: str) -> MagicMock:
-        return _make_openai_response_with_tool_call(
-            tool_name=HEADROOM_RETRIEVE_TOOL_NAME, arguments={"hash": retrieve_hash, "query": "what was dropped?"}
+    def _asks_for(*retrieve_hashes: str) -> litellm.ModelResponse:
+        return litellm.ModelResponse(
+            choices=[
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": f"call_{retrieve_hash}",
+                                "type": "function",
+                                "function": {
+                                    "name": HEADROOM_RETRIEVE_TOOL_NAME,
+                                    "arguments": json.dumps({"hash": retrieve_hash, "query": "what was dropped?"}),
+                                },
+                            }
+                            for retrieve_hash in retrieve_hashes
+                        ],
+                    },
+                }
+            ]
         )
 
     kwargs: Final = dict(request_data)
@@ -591,13 +611,17 @@ async def test_guardrails_stacked_on_one_request_each_answer_the_hashes_they_iss
     assert claims_for_a == [True, False]
     assert claims_for_b == [False, True]
 
-    plan_a: Final = await _retrieve_plan(guardrail_a, hash_a, _asks_for(hash_a), kwargs)
-    assert _tool_results(plan_a) == ["rows only headroom-a stored"]
-    assert plan_a.request_patch is not None
-    follow_up_kwargs: Final = dict(plan_a.request_patch.kwargs)
+    litellm.logging_callback_manager.add_litellm_callback(guardrail_b)
+    try:
+        assert await _claims(guardrail_a, _asks_for(hash_a, hash_b), tools, kwargs)
+        plan: Final = await _retrieve_plan(guardrail_a, (hash_a, hash_b), _asks_for(hash_a, hash_b), kwargs)
+    finally:
+        litellm.logging_callback_manager.remove_callback_from_all_lists(guardrail_b)
+
+    assert _tool_results(plan) == ["rows only headroom-a stored", "rows only headroom-b stored"]
+    assert plan.request_patch is not None
+    follow_up_kwargs: Final = dict(plan.request_patch.kwargs)
     assert await _claims(guardrail_b, _asks_for(hash_b), tools, follow_up_kwargs), "b's hashes outlive a's round"
-    plan_b: Final = await _retrieve_plan(guardrail_b, hash_b, _asks_for(hash_b), follow_up_kwargs)
-    assert _tool_results(plan_b) == ["rows only headroom-b stored"]
 
 
 @pytest.mark.asyncio
