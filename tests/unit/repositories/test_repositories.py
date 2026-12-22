@@ -45,6 +45,7 @@ from litellm.repositories.subscription_account_repository import (
 )
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
+from litellm.rust_bridge._rust import RustTeamRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
@@ -849,16 +850,30 @@ class TestTeamRepository:
         assert team.team_id == "team-1"
 
     @pytest.mark.asyncio
-    async def test_find_by_organization_id(self, repo):
-        repo._prisma_client.db.litellm_teamtable._records["team-1"] = {
-            "team_id": "team-1",
-            "organization_id": "org-1",
-            "admins": [],
-            "members": [],
-            "models": [],
-        }
-        teams = await repo.find_by_organization_id("org-1")
-        assert len(teams) == 1
+    @pytest.mark.parametrize(
+        ("stored", "members"),
+        (
+            ([{"role": "admin", "user_id": "ü"}], ("ü",)),
+            ('[{"role": "user", "user_id": "u"}]', ("u",)),
+            ({}, ()),
+            (None, ()),
+        ),
+        ids=("list", "json text", "column default", "null"),
+    )
+    async def test_rosters_of_organization_reads_every_stored_shape_of_the_members(
+        self, monkeypatch: pytest.MonkeyPatch, stored: object, members: tuple[str, ...]
+    ) -> None:
+        store = MagicMock()
+        store.rosters_of_organization = AsyncMock(
+            return_value=[json.dumps({"team_id": "team-1", "members_with_roles": stored})]
+        )
+        monkeypatch.setattr(rust_database, "repository", {RustTeamRepository: store}.get)
+
+        (roster,) = await TeamRepository(MagicMock(), use_writer=True).rosters_of_organization("org-1")
+
+        store.rosters_of_organization.assert_awaited_once_with("org-1", use_writer=True)
+        assert roster.team_id == "team-1"
+        assert tuple(member.user_id for member in roster.members_with_roles) == members
 
     @pytest.mark.asyncio
     async def test_find_by_member(self, repo):

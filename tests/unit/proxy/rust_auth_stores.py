@@ -686,6 +686,15 @@ class FakeTeamStore:
     async def find_up_to_two_by_alias(self, alias: str) -> list[str]:
         return _answers_by_alias(self.rows, "team_alias", alias, LiteLLM_TeamTable)
 
+    async def rosters_of_organization(self, organization_id: str, *, use_writer: bool = False) -> list[str]:
+        source: Final = self.writer if use_writer and self.writer is not None else self.rows
+        teams: Final = [LiteLLM_TeamTable.model_validate(team) for team in source.values()]
+        return [
+            team.model_dump_json(include={"team_id", "members_with_roles"})
+            for team in teams
+            if team.organization_id == organization_id
+        ]
+
 
 @dataclass
 class FakeTeamMembershipStore:
