@@ -1112,7 +1112,7 @@ class LangFuseLogger:
     ) -> list[str]:
         request_tags: Final = (standard_logging_object or {}).get("request_tags") or []
         if not header_tags:
-            return request_tags
+            return list(request_tags)
         return list(dict.fromkeys(header_tags + caller_tag_list(request_tags)))
 
     def add_default_langfuse_tags(self, tags: list[str], kwargs: Mapping[str, object], metadata) -> list[str]:

@@ -2006,6 +2006,32 @@ def test_request_tags_reach_the_trace_as_sent_when_no_tags_header_is_present():
     ]
 
 
+def test_default_tags_stay_out_of_the_payload_the_other_callbacks_read(monkeypatch):
+    monkeypatch.setattr(litellm, "langfuse_default_tags", ["cache_hit", "user_api_key_alias"])
+    logger, exporter = _steering_logger()
+    now: Final = datetime.datetime.now()
+    payload: Final = {"request_tags": ["prod"], "metadata": {}}
+
+    logger.log_event_on_langfuse(
+        kwargs={
+            "litellm_params": {"metadata": {"user_api_key_alias": "bob"}},
+            "standard_logging_object": payload,
+            "messages": [{"role": "user", "content": "the-input"}],
+            "optional_params": {},
+        },
+        response_obj=litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "the-output"}}]),
+        start_time=now,
+        end_time=now,
+    )
+
+    assert set(_exported_span(logger, exporter).attributes["langfuse.trace.tags"]) == {
+        "prod",
+        "user_api_key_alias:bob",
+        "cache_hit:False",
+    }
+    assert payload["request_tags"] == ["prod"]
+
+
 def test_tags_header_leaves_the_request_tags_the_next_router_attempt_reuses():
     request_metadata: Final = {"tags": ["team:a"]}
     litellm_params: Final = {
