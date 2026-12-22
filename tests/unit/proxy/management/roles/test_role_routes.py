@@ -13,8 +13,8 @@ from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.guardrails import guardrail_endpoints
 from litellm.proxy.management.roles.authorize import may, role_route, widened_by_roles, with_role_permissions
 from litellm.proxy.management.roles.permissions import Permission
-from litellm.proxy.mcp_server.catalog import catalog_operation
 from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
+from litellm.proxy.mcp_server.catalog import catalog_operation
 
 TESTER_ROW: Final = {"role_id": "tester", "permissions": ["guardrail.test"]}
 TEST_ROUTE: Final = "/guardrails/test_custom_code"
@@ -75,7 +75,12 @@ def _request(endpoint: object = _marked, path: str = TEST_ROUTE) -> Request:
 
 
 def _caller(**fields: object) -> UserAPIKeyAuth:
-    return UserAPIKeyAuth(**{"user_id": "someone", "user_role": LitellmUserRoles.INTERNAL_USER, **fields})
+    person: Final = {
+        "user_id": "someone",
+        "user_role": LitellmUserRoles.INTERNAL_USER,
+        "jwt_claims": {"sub": "someone"},
+    }
+    return UserAPIKeyAuth(**{**person, **fields})
 
 
 def _attached(caller: UserAPIKeyAuth, request: Request | None = None) -> UserAPIKeyAuth:
