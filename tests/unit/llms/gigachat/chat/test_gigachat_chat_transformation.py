@@ -249,26 +249,28 @@ class TestMapOpenAiParams:
         [{"stop": ["\n\n"]}, {"response_format": {"type": "json_object"}}],
         ids=["stop", "response_format_json_object"],
     )
-    def test_param_gigachat_cannot_send_raises_unless_dropped(self, unsupported, monkeypatch):
+    def test_param_gigachat_cannot_send_raises_unless_dropped(
+        self, unsupported: dict[str, object], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setattr(litellm, "drop_params", False)
         with pytest.raises(litellm.UnsupportedParamsError) as exc_info:
             get_optional_params(model="GigaChat-Pro", custom_llm_provider="gigachat", **unsupported)
         assert next(iter(unsupported)) in exc_info.value.message
 
-        dropped = get_optional_params(
+        dropped: Final = get_optional_params(
             model="GigaChat-Pro", custom_llm_provider="gigachat", drop_params=True, max_tokens=50, **unsupported
         )
         assert dropped == {"stream": False, "max_tokens": 50}
 
         monkeypatch.setattr(litellm, "drop_params", True)
-        globally_dropped = get_optional_params(
+        globally_dropped: Final = get_optional_params(
             model="GigaChat-Pro", custom_llm_provider="gigachat", max_tokens=50, **unsupported
         )
         assert globally_dropped == {"stream": False, "max_tokens": 50}
 
-    def test_response_format_text_is_accepted(self, monkeypatch):
+    def test_response_format_text_is_accepted(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(litellm, "drop_params", False)
-        result = get_optional_params(
+        result: Final = get_optional_params(
             model="GigaChat-Pro", custom_llm_provider="gigachat", response_format={"type": "text"}
         )
         assert result == {"stream": False}
