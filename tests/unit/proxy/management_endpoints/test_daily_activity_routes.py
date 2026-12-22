@@ -745,6 +745,22 @@ def test_aggregated_activity_can_omit_entities_without_changing_chart_data(
     }
 
 
+def _model_groups(response: httpx.Response) -> set[str]:
+    return {group for day in response.json()["results"] for group in day["breakdown"]["model_groups"]}
+
+
+def test_only_the_user_aggregated_route_filters_by_model_group(
+    daily_activity_client: tuple[TestClient, _FakeRepository],
+) -> None:
+    client, _ = daily_activity_client
+    params: Final = {**_DATE_PARAMS, "model_group": "rare-group"}
+    user: Final = client.get("/user/daily/activity/aggregated", params=params)
+    team: Final = client.get("/team/daily/activity/aggregated", params=params)
+    assert user.status_code == team.status_code == 200, (user.text, team.text)
+    assert _model_groups(user) == {"rare-group"}
+    assert _model_groups(team) == {"rare-group", "popular-group"}
+
+
 def _ptu_sized_router(
     model_group: str, shares: Mapping[str, int] = MappingProxyType({"team-a": 30, "team-b": 20})
 ) -> Router:

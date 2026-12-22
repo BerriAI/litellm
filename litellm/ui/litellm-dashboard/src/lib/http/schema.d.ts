@@ -60119,7 +60119,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_agent_ids?: string | null;
                 timezone?: number | null;
@@ -60159,7 +60158,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_agent_ids?: string | null;
                 timezone?: number | null;
@@ -60239,7 +60237,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_agent_ids?: string | null;
                 timezone?: number | null;
@@ -60281,7 +60278,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_agent_ids?: string | null;
                 timezone?: number | null;
@@ -66627,7 +66623,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_end_user_ids?: string | null;
                 timezone?: number | null;
@@ -66668,7 +66663,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_end_user_ids?: string | null;
                 timezone?: number | null;
@@ -66750,7 +66744,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_end_user_ids?: string | null;
                 timezone?: number | null;
@@ -66793,7 +66786,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_end_user_ids?: string | null;
                 timezone?: number | null;
@@ -67743,7 +67735,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_end_user_ids?: string | null;
                 timezone?: number | null;
@@ -67784,7 +67775,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_end_user_ids?: string | null;
                 timezone?: number | null;
@@ -67866,7 +67856,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_end_user_ids?: string | null;
                 timezone?: number | null;
@@ -67909,7 +67898,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_end_user_ids?: string | null;
                 timezone?: number | null;
@@ -79968,7 +79956,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_organization_ids?: string | null;
                 timezone?: number | null;
@@ -80008,7 +79995,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_organization_ids?: string | null;
                 timezone?: number | null;
@@ -80088,7 +80074,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_organization_ids?: string | null;
                 timezone?: number | null;
@@ -80130,7 +80115,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_organization_ids?: string | null;
                 timezone?: number | null;
@@ -86850,7 +86834,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 tags?: string | null;
                 timezone?: number | null;
@@ -86889,7 +86872,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 tags?: string | null;
                 timezone?: number | null;
@@ -86967,7 +86949,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 tags?: string | null;
                 timezone?: number | null;
@@ -87008,7 +86989,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 tags?: string | null;
                 timezone?: number | null;
@@ -87553,7 +87533,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_team_ids?: string | null;
                 timezone?: number | null;
@@ -87593,7 +87572,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_team_ids?: string | null;
                 timezone?: number | null;
@@ -87673,7 +87651,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_team_ids?: string | null;
                 timezone?: number | null;
@@ -87715,7 +87692,6 @@ export interface operations {
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
-                model_group?: string | null;
                 api_key?: string | null;
                 exclude_team_ids?: string | null;
                 timezone?: number | null;
