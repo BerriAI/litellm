@@ -1450,6 +1450,63 @@ async def test_a_streamed_reply_replayed_to_a_json_call_keeps_its_mcp_tool_input
     assert upstream.call_count == 1
 
 
+_COMPACTION_BLOCK: Final = {"type": "compaction", "content": "The user asked for the weather in Paris."}
+_PROGRAMMATIC_TOOL_USE: Final = {
+    "type": "tool_use",
+    "id": "toolu_1",
+    "name": "get_weather",
+    "caller": {"type": "code_execution_20260120", "tool_id": "srvtoolu_0"},
+}
+_COMPACTION_TOOL_STREAM_EVENTS: Final = (
+    STREAM_EVENTS[0],
+    _sse({"type": "content_block_start", "index": 0, "content_block": {"type": "compaction", "content": None}}),
+    _sse(
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "compaction_delta", "content": _COMPACTION_BLOCK["content"]},
+        }
+    ),
+    _sse({"type": "content_block_stop", "index": 0}),
+    _sse({"type": "content_block_start", "index": 1, "content_block": {**_PROGRAMMATIC_TOOL_USE, "input": {}}}),
+    _sse(
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": json.dumps({"city": "Paris"})},
+        }
+    ),
+    _sse({"type": "content_block_stop", "index": 1}),
+    _sse({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 3}}),
+    STREAM_EVENTS[5],
+)
+
+
+def _anthropic_compaction_tool_reply(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content).get("stream") is True:
+        return httpx.Response(
+            200, content=b"".join(_COMPACTION_TOOL_STREAM_EVENTS), headers={"content-type": "text/event-stream"}
+        )
+    return httpx.Response(200, json=_anthropic_response("msg_json", "BRAVO"))
+
+
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_streamed_reply_replayed_to_a_json_call_keeps_its_compaction_summary_and_tool_caller(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(side_effect=_anthropic_compaction_tool_reply)
+    await _native_stream_call(cache_key=caller_cache_key)
+
+    response: Final = await _native_json_call(cache_key=caller_cache_key)
+
+    assert response["content"] == [_COMPACTION_BLOCK, {**_PROGRAMMATIC_TOOL_USE, "input": {"city": "Paris"}}]
+    assert upstream.call_count == 1
+
+
 @pytest.mark.usefixtures("local_cache")
 @pytest.mark.asyncio
 async def test_a_json_messages_entry_under_the_caller_cache_key_is_replayed_to_a_streamed_call(

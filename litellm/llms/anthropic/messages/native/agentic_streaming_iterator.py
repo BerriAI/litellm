@@ -190,13 +190,7 @@ def _handle_content_block_start(data: dict, content_blocks: dict[int, dict[str, 
         },
     }
     if block_type in ("tool_use", "server_tool_use"):
-        content_blocks[idx] = {
-            "type": block_type,
-            "id": block.get("id", ""),
-            "name": block.get("name", ""),
-            "input": {},
-            "_partial_json": "",
-        }
+        content_blocks[idx] = {"id": "", "name": "", "input": {}, **block, "_partial_json": ""}
     elif block_type in _BLOCK_TEMPLATES:
         content_blocks[idx] = dict(_BLOCK_TEMPLATES[block_type])
     else:
@@ -221,6 +215,8 @@ def _handle_content_block_delta(data: dict, content_blocks: dict[int, dict]) -> 
         block["signature"] = delta.get("signature", block.get("signature", ""))
     elif delta_type == "citations_delta":
         block["citations"] = [*block.get("citations", []), delta.get("citation")]
+    elif delta_type == "compaction_delta":
+        block["content"] = delta.get("content")
 
 
 def _handle_content_block_stop(data: dict, content_blocks: dict[int, dict]) -> None:
