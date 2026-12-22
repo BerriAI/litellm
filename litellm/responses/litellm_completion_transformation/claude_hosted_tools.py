@@ -17,7 +17,7 @@ from openai.types.responses.response_computer_tool_call import (
     ActionType,
     ActionWait,
 )
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.exceptions import UnsupportedParamsError
@@ -489,23 +489,24 @@ def _is_native_computer_tool(tool: object) -> bool:
 
 
 def _with_native_computer_call(message: object) -> object:
-    fields: Final = as_str_mapping(message)
     tool_calls: Final = parts_of(message_field(message, "tool_calls"))
-    if fields is None or not any(map(_is_toolset_computer_call, tool_calls)):
+    fields: Final = _fields(message) if any(map(_is_toolset_computer_call, tool_calls)) else None
+    if fields is None:
         return message
     return {**fields, "tool_calls": [_native_computer_call(tool_call) for tool_call in tool_calls]}
 
 
+def _fields(value: object) -> Mapping[str, object] | None:
+    return as_str_mapping(value.model_dump() if isinstance(value, BaseModel) else value)
+
+
 def _is_toolset_computer_call(tool_call: object) -> bool:
-    match tool_call:
-        case {"provider_specific_fields": {"toolset_name": "computer"}}:
-            return True
-        case _:
-            return False
+    toolset_name: Final = message_field(message_field(tool_call, "provider_specific_fields"), "toolset_name")
+    return toolset_name == COMPUTER_TOOLSET_NAME
 
 
 def _native_computer_call(tool_call: object) -> object:
-    match as_str_mapping(tool_call):
+    match _fields(tool_call):
         case {
             "provider_specific_fields": {"toolset_name": "computer"},
             "function": {"name": str() as member, "arguments": str() as arguments},

@@ -458,6 +458,29 @@ fn redacted_output_item(item: &Value) -> Value {
                 redacted_web_search_action(get_or_none(source, "action")),
             );
         }
+        if kind == "code_interpreter_call" {
+            if is_set(source, "code") {
+                copy.set("code", redaction_marker());
+            }
+            if is_set(source, "outputs") {
+                copy.set("outputs", Value::None);
+            }
+        }
+        if kind == "computer_call" && is_set(source, "action") {
+            copy.set(
+                "action",
+                redacted_computer_action(get_or_none(source, "action")),
+            );
+        }
+    })
+}
+
+/// `_redacted_computer_action(action)`.
+fn redacted_computer_action(action: &Value) -> Value {
+    edit_dict(action, |source, copy| {
+        if is_set(source, "text") {
+            copy.set("text", redaction_marker());
+        }
     })
 }
 

@@ -588,6 +588,35 @@ def _tool_type_anthropic_cannot_express(tool: object) -> str | None:
             return None
 
 
+def _tool_type_databricks_claude_cannot_express(tool: object) -> str | None:
+    return _tool_type(tool) if _reaches_anthropic_as_sent(tool) else _tool_type_anthropic_cannot_express(tool)
+
+
+def _unexpressible_types(tool: object, cannot_express: Callable[[object], str | None]) -> tuple[str, ...]:
+    match as_str_mapping(tool):
+        case {"type": "namespace", "tools": list() as members}:
+            return tuple(
+                tool_type
+                for member in _TOOLS_ADAPTER.validate_python(members)
+                if (tool_type := cannot_express(member)) is not None
+            )
+        case _:
+            return tuple(tool_type for tool_type in (cannot_express(tool),) if tool_type is not None)
+
+
+def _expressible_part(tool: object, cannot_express: Callable[[object], str | None]) -> object | None:
+    match as_str_mapping(tool):
+        case {"type": "namespace", "tools": list() as members} as fields:
+            return {
+                **fields,
+                "tools": [
+                    member for member in _TOOLS_ADAPTER.validate_python(members) if cannot_express(member) is None
+                ],
+            }
+        case _:
+            return tool if cannot_express(tool) is None else None
+
+
 def _without_defer_loading(fields: object) -> object:
     match fields:
         case Mapping():
@@ -646,7 +675,7 @@ def _validated_defer_loading(value: object) -> bool:
     try:
         return _DEFER_LOADING_ADAPTER.validate_python(value, strict=True)
     except ValidationError as exc:
-        raise ValueError("defer_loading must be a boolean") from exc
+        raise litellm.utils.UnsupportedParamsError(message="defer_loading must be a boolean", status_code=400) from exc
 
 
 def _hosted_web_tool_use(block: object) -> tuple[str, str, object] | None:
@@ -949,10 +978,22 @@ DROP_UNEXPRESSIBLE_TOOLS_WARNING: Final = (
 
 
 def tools_anthropic_can_express(tools: Sequence[object], model: str, route: str, drop_params: bool) -> Sequence[object]:
+    return _tools_expressible_by(_tool_type_anthropic_cannot_express, tools, model, route, drop_params)
+
+
+def tools_databricks_claude_can_express(tools: Sequence[object], model: str, drop_params: bool) -> Sequence[object]:
+    return _tools_expressible_by(_tool_type_databricks_claude_cannot_express, tools, model, "databricks", drop_params)
+
+
+def _tools_expressible_by(
+    cannot_express: Callable[[object], str | None],
+    tools: Sequence[object],
+    model: str,
+    route: str,
+    drop_params: bool,
+) -> Sequence[object]:
     unexpressible_types: Final = tuple(
-        dict.fromkeys(
-            tool_type for tool in tools if (tool_type := _tool_type_anthropic_cannot_express(tool)) is not None
-        )
+        dict.fromkeys(chain.from_iterable(_unexpressible_types(tool, cannot_express) for tool in tools))
     )
     if not unexpressible_types:
         return tools
@@ -967,7 +1008,7 @@ def tools_anthropic_can_express(tools: Sequence[object], model: str, route: str,
             status_code=400,
         )
     litellm.verbose_logger.warning(DROP_UNEXPRESSIBLE_TOOLS_WARNING, named_types, model, route)
-    return [tool for tool in tools if _tool_type_anthropic_cannot_express(tool) is None]
+    return [part for part in (_expressible_part(tool, cannot_express) for tool in tools) if part is not None]
 
 
 def openai_tool_call_chunk(
@@ -1637,7 +1678,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
             tool_name_obj = tool.get("name", "tool_search_tool_regex")
             if not isinstance(tool_name_obj, str):
-                raise ValueError("Tool search tool must have a valid name")
+                raise litellm.utils.UnsupportedParamsError(
+                    message="Tool search tool must have a valid name", status_code=400
+                )
             tool_name = tool_name_obj
             returned_tool = AnthropicToolSearchToolRegex(
                 type="tool_search_tool_regex_20251119",
@@ -1649,7 +1692,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
             tool_name_obj = tool.get("name", "tool_search_tool_bm25")
             if not isinstance(tool_name_obj, str):
-                raise ValueError("Tool search tool must have a valid name")
+                raise litellm.utils.UnsupportedParamsError(
+                    message="Tool search tool must have a valid name", status_code=400
+                )
             tool_name = tool_name_obj
             returned_tool = AnthropicToolSearchToolBM25(
                 type="tool_search_tool_bm25_20251119",
@@ -1661,7 +1706,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             _tool_dict: Final = cast(dict, tool)
             advisor_model: Final = _tool_dict.get("model")
             if not isinstance(advisor_model, str):
-                raise ValueError("Advisor tool must have a valid model")
+                raise litellm.utils.UnsupportedParamsError(
+                    message="Advisor tool must have a valid model", status_code=400
+                )
             _advisor_tool: Final = AnthropicAdvisorTool(
                 type=ANTHROPIC_ADVISOR_TOOL_TYPE,
                 name="advisor",
@@ -1673,7 +1720,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 _advisor_tool["caching"] = _tool_dict["caching"]
             returned_tool = _advisor_tool
         if returned_tool is None and mcp_server is None:
-            raise ValueError(f"Unsupported tool type: {tool['type']}")
+            raise litellm.utils.UnsupportedParamsError(
+                message=f"LiteLLM does not map the `{tool['type']}` tool type to a Claude tool.", status_code=400
+            )
 
         ## check if cache_control is set in the tool
         _cache_control: Final = tool.get("cache_control", None)
@@ -1706,7 +1755,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     returned_tool["defer_loading"] = _validated_defer_loading(_defer_loading)
                 elif _defer_loading_function is not None:
                     if not isinstance(_defer_loading_function, bool):
-                        raise ValueError("defer_loading must be a boolean")
+                        raise litellm.utils.UnsupportedParamsError(
+                            message="defer_loading must be a boolean", status_code=400
+                        )
                     returned_tool["defer_loading"] = _defer_loading_function
 
         ## check if allowed_callers is set in the tool
@@ -1725,13 +1776,17 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     if not isinstance(_allowed_callers, list) or not all(
                         isinstance(item, str) for item in _allowed_callers
                     ):
-                        raise ValueError("allowed_callers must be a list of strings")
+                        raise litellm.utils.UnsupportedParamsError(
+                            message="allowed_callers must be a list of strings", status_code=400
+                        )
                     returned_tool["allowed_callers"] = _allowed_callers
                 elif _allowed_callers_function is not None:
                     if not isinstance(_allowed_callers_function, list) or not all(
                         isinstance(item, str) for item in _allowed_callers_function
                     ):
-                        raise ValueError("allowed_callers must be a list of strings")
+                        raise litellm.utils.UnsupportedParamsError(
+                            message="allowed_callers must be a list of strings", status_code=400
+                        )
                     returned_tool["allowed_callers"] = _allowed_callers_function
 
         ## check if input_examples is set in the tool

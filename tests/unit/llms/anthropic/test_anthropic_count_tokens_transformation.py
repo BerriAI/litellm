@@ -1530,7 +1530,7 @@ async def test_handler_sends_the_beta_inference_sends_for_a_native_computer_tool
             tools=[
                 {"type": computer_tool_type, "name": "computer", "display_width_px": 1024, "display_height_px": 768}
             ],
-            auth_header={"x-api-key": "sk-ant-api03-test-key"},
+            auth_header={"x-api-key": "test-key"},
             api_base="https://gateway.example",
         )
 

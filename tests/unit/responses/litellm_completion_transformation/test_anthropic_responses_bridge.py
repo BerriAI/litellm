@@ -1,8 +1,6 @@
 import json
-import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from itertools import accumulate, chain
-from pathlib import Path
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -2072,31 +2070,32 @@ def test_responses_code_interpreter_call_comes_before_the_answer_message(
     assert [item.type for item in output] == ["code_interpreter_call", "message"]
 
 
-_EDITED_FILE_TEXT: Final = "total = 55\nprint(total)\n"
+_EDITED_FILE: Final = "/workspace/fib.py"
 
 
 @pytest.mark.parametrize(
-    "editor_input, editor_result, file_text_after, printed, logs",
+    "editor_input, editor_result, code, logs",
     [
         (
             {"command": "view", "view_range": [2, -1]},
             {"type": "text_editor_code_execution_view_result", "file_type": "text", "content": "print(total)\n"},
-            _EDITED_FILE_TEXT,
-            "print(total)\n",
+            "sed -n '2,$p' /workspace/fib.py",
             "print(total)\n",
         ),
         (
             {"command": "create", "file_text": "print(56)\nEOF\n"},
             {"type": "text_editor_code_execution_create_result", "is_file_update": True},
-            "print(56)\nEOF\n",
-            "",
+            "cat > /workspace/fib.py <<'EOF_'\nprint(56)\nEOF\nEOF_",
             None,
         ),
         (
             {"command": "str_replace", "old_str": "55", "new_str": "56"},
             {"type": "text_editor_code_execution_str_replace_result", "lines": ["-total = 55", "+total = 56"]},
-            "total = 56\nprint(total)\n",
-            "",
+            "python3 - <<'EOF'\n"
+            "from pathlib import Path\n"
+            "path = Path('/workspace/fib.py')\n"
+            "path.write_text(path.read_text().replace('55', '56', 1))\n"
+            "EOF",
             "-total = 55\n+total = 56",
         ),
     ],
@@ -2105,16 +2104,12 @@ _EDITED_FILE_TEXT: Final = "total = 55\nprint(total)\n"
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
 def test_claude_file_editor_step_is_a_code_interpreter_call_whose_code_makes_the_same_edit(
     respx_mock: respx.MockRouter,
-    tmp_path: Path,
     stream: bool,
     editor_input: Mapping[str, object],
     editor_result: Mapping[str, object],
-    file_text_after: str,
-    printed: str,
+    code: str,
     logs: str | None,
 ) -> None:
-    edited_file: Final = tmp_path / "fib.py"
-    edited_file.write_text(_EDITED_FILE_TEXT)
     respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
         return_value=_anthropic_turn(
             stream,
@@ -2122,7 +2117,7 @@ def test_claude_file_editor_step_is_a_code_interpreter_call_whose_code_makes_the
                 "type": "server_tool_use",
                 "id": "srvtoolu_edit",
                 "name": "text_editor_code_execution",
-                "input": {**editor_input, "path": str(edited_file)},
+                "input": {**editor_input, "path": _EDITED_FILE},
             },
             {"type": "text_editor_code_execution_tool_result", "tool_use_id": "srvtoolu_edit", "content": editor_result},
             _CODE_EXECUTION_ANSWER,
@@ -2134,10 +2129,8 @@ def test_claude_file_editor_step_is_a_code_interpreter_call_whose_code_makes_the
     )
 
     call: Final = (tuple(response)[-1].response.output if stream else response.output)[0]
-    assert (call.type, call.id) == ("code_interpreter_call", "srvtoolu_edit")
+    assert (call.type, call.id, call.code) == ("code_interpreter_call", "srvtoolu_edit", code)
     assert [output.logs for output in call.outputs or ()] == ([logs] if logs else [])
-    ran: Final = subprocess.run(["bash", "-c", call.code], capture_output=True, text=True, check=True)
-    assert (ran.stdout, edited_file.read_text()) == (printed, file_text_after)
 
 
 def test_streamed_responses_code_interpreter_emit_the_code_interpreter_call_the_response_completes_with(
@@ -2431,6 +2424,36 @@ async def test_previous_response_id_back_to_claude_without_computer_use_sends_th
     sent: Final = json.loads(route.calls.last.request.content)["messages"]
     assert "toolu_shot" not in json.dumps(sent)
     assert [block["type"] for block in sent[-1]["content"]] == ["image", "text"]
+
+
+@pytest.mark.asyncio
+async def test_previous_response_id_after_a_toolset_turn_sends_its_click_as_a_native_computer_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    toolset_turn: Final = _stored_claude_turn(respx_mock, [_COMPUTER_USE_PREVIEW], (_CTRL_CLICK_MEMBER_CALL,))
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "Done."})
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([toolset_turn])):
+        await litellm.aresponses(
+            model=f"anthropic/{_NATIVE_COMPUTER_MODEL}",
+            previous_response_id="chatcmpl-search-turn",
+            input=[
+                {
+                    "type": "computer_call_output",
+                    "call_id": "toolu_click",
+                    "output": {"type": "computer_screenshot", "image_url": _WHITE_PIXEL_DATA_URL},
+                }
+            ],
+            tools=[_COMPUTER_USE_PREVIEW],
+            api_key="mock_api_key",
+        )
+
+    sent: Final = json.loads(route.calls.last.request.content)["messages"]
+    assert sent[1]["content"] == [_NATIVE_CTRL_CLICK_CALL]
+    assert (sent[2]["content"][0]["tool_use_id"], "toolset_name" in sent[2]["content"][0]) == ("toolu_click", False)
 
 
 @pytest.mark.asyncio

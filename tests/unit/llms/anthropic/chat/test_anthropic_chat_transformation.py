@@ -1745,7 +1745,7 @@ def test_defer_loading_rejects_non_boolean_values():
         "defer_loading": "true",
     }
 
-    with pytest.raises(ValueError, match="defer_loading must be a boolean"):
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="defer_loading must be a boolean"):
         config.map_tool_helper(tool)
 
 
@@ -5881,10 +5881,10 @@ def test_advisor_tool_map_tool_helper_with_optional_fields():
 
 
 def test_advisor_tool_map_tool_helper_missing_model():
-    """advisor_20260301 without model should raise ValueError."""
+    """advisor_20260301 without model should answer 400."""
     config = AnthropicConfig()
     tool = {"type": "advisor_20260301", "name": "advisor"}
-    with pytest.raises(ValueError, match="valid model"):
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="valid model"):
         config.map_tool_helper(tool)  # type: ignore
 
 
@@ -11808,6 +11808,78 @@ def test_tool_type_claude_cannot_express_answers_400_naming_it_or_drops_under_dr
     litellm.completion(**request, drop_params=True)
 
     assert [sent_tool["name"] for sent_tool in json.loads(route.calls.last.request.content)["tools"]] == ["lookup"]
+
+
+@pytest.mark.parametrize(
+    "member",
+    [{"type": "made_up_tool_v1"}, {"type": "made_up_tool_v1", "name": "made_up"}],
+    ids=["nameless", "named"],
+)
+def test_namespace_member_claude_cannot_express_answers_400_naming_it_or_drops_under_drop_params(
+    respx_mock: respx.MockRouter, member: dict[str, object]
+):
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=_anthropic_message_body([{"type": "text", "text": "ok"}], "end_turn"))
+    )
+    lookup_member: Final = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+    request: Final = {
+        "model": "anthropic/claude-sonnet-5-5",
+        "api_key": "mock_api_key",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "namespace", "name": "ns", "tools": [member, lookup_member]}],
+    }
+
+    with pytest.raises(litellm.exceptions.BadRequestError) as rejected:
+        litellm.completion(**request)
+
+    assert rejected.value.status_code == 400
+    assert "`made_up_tool_v1` tool type, since LiteLLM does not map it to a Claude tool" in str(rejected.value)
+    assert route.call_count == 0
+
+    litellm.completion(**request, drop_params=True)
+
+    assert [sent_tool["name"] for sent_tool in json.loads(route.calls.last.request.content)["tools"]] == ["lookup"]
+
+
+@pytest.mark.parametrize(
+    "tool, message",
+    [
+        (
+            {
+                "type": "function",
+                "function": {"name": "lookup", "parameters": {"type": "object"}},
+                "defer_loading": "yes",
+            },
+            "defer_loading must be a boolean",
+        ),
+        (
+            {
+                "type": "function",
+                "function": {"name": "lookup", "parameters": {"type": "object"}, "allowed_callers": "direct"},
+            },
+            "allowed_callers must be a list of strings",
+        ),
+        ({"type": "advisor_20260301"}, "Advisor tool must have a valid model"),
+    ],
+    ids=["defer_loading", "allowed_callers", "advisor_model"],
+)
+def test_malformed_tool_answers_400_without_calling_anthropic(
+    respx_mock: respx.MockRouter, tool: dict[str, object], message: str
+):
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=_anthropic_message_body([{"type": "text", "text": "ok"}], "end_turn"))
+    )
+
+    with pytest.raises(litellm.exceptions.BadRequestError, match=message) as rejected:
+        litellm.completion(
+            model="anthropic/claude-sonnet-5-5",
+            api_key="mock_api_key",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[tool],
+        )
+
+    assert rejected.value.status_code == 400
+    assert route.call_count == 0
 
 
 def test_anthropic_shaped_tool_without_a_type_reaches_anthropic_as_sent(respx_mock: respx.MockRouter):
