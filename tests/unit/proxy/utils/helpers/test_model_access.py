@@ -1131,6 +1131,20 @@ async def test_team_tag_lists_a_router_alias_of_a_team_model_only_to_its_own_tea
 
 
 @pytest.mark.asyncio
+async def test_a_router_alias_that_is_neither_a_name_nor_an_item_leaves_the_model_list_working() -> None:
+    router: Final = Router(
+        model_list=[{"model_name": "shared", "litellm_params": {"model": "openai/shared", "mock_response": "pong"}}],
+        model_group_alias={"shared-alias": "shared", "list-alias": ["shared"], "number-alias": 7},  # pyright: ignore[reportArgumentType]  # a config value outside the declared alias type
+    )
+
+    result: Final = await _models_listed_for_a_team_key_granted_my_tag(
+        router, UserAPIKeyAuth(api_key=hash_token("test-key"), user_id="user-1", models=[])
+    )
+
+    assert {"shared", "shared-alias"} <= set(result)
+
+
+@pytest.mark.asyncio
 async def test_agent_ceiling_on_a_tag_keeps_the_model_the_team_of_the_key_serves_under_it() -> None:
     router: Final = Router(model_list=[_team_tagged_deployment("team-1", "own-team-model")])
 

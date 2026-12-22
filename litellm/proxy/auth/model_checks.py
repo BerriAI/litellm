@@ -33,7 +33,7 @@ from litellm.responses.main import strip_responses_routing_prefix
 from litellm.router import Router
 from litellm.router_api import RouterRegistry, fallback_chain
 from litellm.router_rust.surface.registry import cost_map_backend_model
-from litellm.types.router import CredentialLiteLLMParams, Deployment, LiteLLM_Params, RouterModelGroupAliasItem
+from litellm.types.router import CredentialLiteLLMParams, Deployment, LiteLLM_Params
 from litellm.types.utils import LlmProviders
 from litellm.utils import (
     AZURE_MODEL_PLACEHOLDER,
@@ -306,8 +306,8 @@ def _alias_targets(registry: RouterRegistry, names: frozenset[str]) -> Mapping[s
     )
 
 
-def _is_listed_alias(item: str | RouterModelGroupAliasItem) -> bool:
-    return isinstance(item, str) or item.get("hidden") is not True
+def _is_listed_alias(item: object) -> bool:
+    return isinstance(item, str) or (is_str_keyed_mapping(item) and item.get("hidden") is not True)
 
 
 def _public_name_alias_targets(registry: RouterRegistry, public_names: AbstractSet[str]) -> Mapping[str, str]:
