@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from starlette.routing import Match
 
 from litellm.proxy.management_endpoints.mcp_management_endpoints import router
-from litellm.proxy.mcp_server.catalog_flag import CatalogGatedRoute, mcp_catalog_enabled
+from litellm.proxy.mcp_server.catalog_flag import mcp_catalog_enabled
 from litellm.proxy.mcp_server.mcp_catalog import load_mcp_catalog
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import SafeRouteAdder
 
@@ -46,8 +46,10 @@ def test_the_install_route_exists_only_while_the_switch_is_on(
     monkeypatch.setenv(_VARIABLE, value)
     route: Final = next(route for route in router.routes if getattr(route, "path", "") == "/v1/mcp/server/install")
 
-    assert isinstance(route, CatalogGatedRoute)
-    assert route.include_in_schema is False
+    app: Final = FastAPI()
+    app.include_router(router)
+
+    assert "/v1/mcp/server/install" not in app.openapi()["paths"]
     assert route.matches({"type": "http", "method": "POST", "path": "/v1/mcp/server/install"})[0] is expected
 
 
