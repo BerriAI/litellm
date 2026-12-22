@@ -7,18 +7,12 @@ import litellm.proxy.proxy_server as ps
 from litellm.proxy.spend_tracking.rust_spend_log_rows import uses_spend_logs_ledger
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
     capture_spend_logs_ledger_setting,
-    note_spend_logs_delivery_stored,
     spend_logs_ledger_drains,
     spend_logs_ledger_enabled,
 )
 
 _LEDGER_OFF: Final = {"use_spend_logs_ledger": False}
 _LEDGER_ON: Final = {"use_spend_logs_ledger": True}
-
-
-@pytest.fixture(autouse=True)
-def no_delivery_stored_by_this_process() -> None:
-    note_spend_logs_delivery_stored()()
 
 
 @pytest.fixture
@@ -65,22 +59,3 @@ def test_stored_deliveries_are_applied_only_with_the_setting_on_or_behind_the_ru
     capture_spend_logs_ledger_setting(_LEDGER_OFF)()
 
     assert spend_logs_ledger_drains(settings, behind_rust_gateway=behind_rust_gateway) is drains
-
-
-@pytest.mark.parametrize("settings", [{}, _LEDGER_OFF])
-def test_a_process_applies_deliveries_once_it_has_stored_one(settings: dict[str, bool]) -> None:
-    capture_spend_logs_ledger_setting(_LEDGER_OFF)()
-    forget: Final = note_spend_logs_delivery_stored()
-    try:
-        assert spend_logs_ledger_drains(settings, behind_rust_gateway=False) is True
-    finally:
-        forget()
-    assert spend_logs_ledger_drains(settings, behind_rust_gateway=False) is False
-
-
-def test_an_unset_setting_captured_at_startup_outlives_later_settings() -> None:
-    forget: Final = capture_spend_logs_ledger_setting({})
-    try:
-        assert spend_logs_ledger_enabled(_LEDGER_ON) is False
-    finally:
-        forget()

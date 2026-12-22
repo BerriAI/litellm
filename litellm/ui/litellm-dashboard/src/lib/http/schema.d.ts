@@ -34770,7 +34770,7 @@ export interface components {
             use_google_kms?: boolean | null;
             /**
              * Use Spend Logs Ledger
-             * @description Apply request accounting from stored SpendLogs deliveries for every request. Unset or false, only the Rust gateway and customer usage requests do, and every other request uses the in-memory and Redis spend queues.
+             * @description Apply request accounting from stored SpendLogs deliveries for every request. Unset or false, only requests the Rust gateway serves do, and every other request uses the in-memory and Redis spend queues.
              */
             use_spend_logs_ledger?: boolean | null;
             /**

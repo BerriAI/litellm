@@ -37,10 +37,8 @@ from litellm.proxy.db.db_spend_update_writer import (
     DBSpendUpdateWriter,
     _spend_tables_left_to_send,
     _SpendTableName,
-    request_uses_spend_logs_ledger,
 )
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
-from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyIds
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
 from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdateQueue
@@ -6713,28 +6711,70 @@ async def test_a_row_without_a_caller_session_or_cost_adds_nothing(litellm_param
     assert await totals.read("hashed-key", "minted-1") is None
 
 
-_CUSTOMER: Final = CustomerHierarchyIds(customer_org_id="org-1")
-_APP_ONLY: Final = CustomerHierarchyIds(app_id="app-1")
-
-
-@pytest.mark.parametrize(
-    ("settings", "charged", "ledger"),
-    [
-        ({}, None, False),
-        ({}, _APP_ONLY, False),
-        ({}, _CUSTOMER, True),
-        ({"use_spend_logs_ledger": False}, None, False),
-        ({"use_spend_logs_ledger": False}, _CUSTOMER, True),
-        ({"use_spend_logs_ledger": True}, None, True),
-        ({"use_spend_logs_ledger": True}, _CUSTOMER, True),
-    ],
-)
-def test_unless_the_ledger_is_on_only_a_request_charged_to_a_customer_organization_stores_a_delivery(
-    settings: dict[str, bool], charged: CustomerHierarchyIds | None, ledger: bool
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings", [{}, {"use_spend_logs_ledger": False}])
+async def test_a_request_attributed_to_a_customer_is_charged_through_the_spend_queues(
+    monkeypatch: pytest.MonkeyPatch, settings: dict[str, bool]
 ) -> None:
-    capture_spend_logs_ledger_setting({"use_spend_logs_ledger": False})()
+    from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
+    from litellm.proxy import proxy_server
+    from litellm.proxy.utils import PrismaClient
+    from litellm.responses.streaming_iterator import drain_logging_tasks
+    from litellm.types.utils import ModelResponse, Usage
 
-    assert request_uses_spend_logs_ledger(settings, charged) is ledger
+    capture_spend_logs_ledger_setting({})()
+    client: Final = PrismaClient(
+        database_url="postgresql://unused", proxy_logging_obj=proxy_server.proxy_logging_obj
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", client)
+    monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    monkeypatch.setattr(client, "spend_log_transactions", [])
+    writer: Final = DBSpendUpdateWriter()
+    attribution: Final = CustomerUsageAttribution(
+        customer_org_id="org-1", customer_team_id="team-1", customer_member_id="member-1"
+    )
+
+    await writer.update_database(
+        token="hashed-key",
+        user_id=None,
+        end_user_id=None,
+        team_id=None,
+        org_id=None,
+        kwargs={
+            "model": "customer-test",
+            "custom_llm_provider": "openai",
+            "call_type": "acompletion",
+            "litellm_params": {"metadata": {CUSTOMER_USAGE_METADATA_KEY: attribution.model_dump_json()}},
+        },
+        completion_response=ModelResponse(
+            id="customer-request", model="customer-test", usage=Usage(prompt_tokens=10, completion_tokens=5)
+        ),
+        start_time=datetime(2026, 12, 1, tzinfo=timezone.utc),
+        end_time=datetime(2026, 12, 1, tzinfo=timezone.utc),
+        response_cost=0.25,
+    )
+    await drain_logging_tasks()
+
+    queued: Final = await writer.spend_update_queue.flush_all_updates_from_in_memory_queue()
+    daily: Final = (
+        await writer.daily_customer_member_spend_update_queue.flush_and_get_aggregated_daily_spend_update_transactions()
+    )
+    assert "accounting_payload" not in client.spend_log_transactions[0]
+    assert {
+        (item["entity_type"], item["entity_id"]): item["response_cost"]
+        for item in queued
+        if item["entity_type"].value.startswith("customer_")
+    } == {
+        (Litellm_EntityType.CUSTOMER_ORG, "org-1"): 0.25,
+        (Litellm_EntityType.CUSTOMER_TEAM, "team-1"): 0.25,
+        (Litellm_EntityType.CUSTOMER_MEMBER, "member-1"): 0.25,
+    }
+    assert [(row["customer_member_id"], row["customer_org_id"], row["spend"]) for row in daily.values()] == [
+        ("member-1", "org-1", 0.25)
+    ]
+
+
 NOT_A_STRING_AGENT_IDS: Final = (
     pytest.param({"a": 1}, id="dict"),
     pytest.param([{"a": 1}], id="list_of_dicts"),

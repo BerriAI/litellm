@@ -106,10 +106,7 @@ from litellm.proxy.spend_tracking.savings import (
 )
 from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
-from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
-    note_spend_logs_delivery_stored,
-    spend_logs_ledger_enabled,
-)
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.transaction_buffer import TransactionBufferStore
@@ -202,15 +199,6 @@ def _org_member_transaction_key(org_id: str, user_id: str) -> str:
 
 
 ACCOUNTING_LEDGER_KWARG: Final = "accounting_ledger"
-
-
-def request_uses_spend_logs_ledger(
-    settings: Mapping[str, object], charged_customers: CustomerHierarchyIds | None
-) -> bool:
-    """Unless `use_spend_logs_ledger` is true, only a request charged to a customer organization stores a delivery."""
-    return spend_logs_ledger_enabled(settings) or (
-        charged_customers is not None and charged_customers.customer_org_id is not None
-    )
 
 
 def _persistable_api_key(token: str | None, logged_api_key: str) -> str | None:
@@ -965,9 +953,7 @@ class DBSpendUpdateWriter:
         request_fields: Final = _SPEND_METADATA_ADAPTER.validate_python(kwargs or {})
         customer_hierarchy: Final = customer_hierarchy_ids_from_request(request_fields)
         charged_customers: Final = charged_customer_hierarchy(request_fields, customer_hierarchy)
-        use_ledger: Final = request_uses_spend_logs_ledger(proxy_settings, charged_customers)
-        if use_ledger:
-            _ = note_spend_logs_delivery_stored()
+        use_ledger: Final = spend_logs_ledger_enabled(proxy_settings)
         if kwargs is not None:
             kwargs[ACCOUNTING_LEDGER_KWARG] = use_ledger  # rebind-ok: spend counters leave ledger windows to the worker
         try:
@@ -1110,7 +1096,7 @@ class DBSpendUpdateWriter:
                         litellm_proxy_budget_name=litellm_proxy_budget_name,
                         payload=payload,
                         request_model_access_groups=get_request_model_access_groups(request_fields),
-                        customer_hierarchy=customer_hierarchy,
+                        customer_hierarchy=charged_customers,
                     ),
                     task_name="spend rollups",
                 )
