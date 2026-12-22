@@ -6141,8 +6141,14 @@ class Logging(LiteLLMLoggingBaseClass):
             dynamic_success_callbacks=self.dynamic_async_success_callbacks,
             global_callbacks=litellm._async_success_callback,
         )
+        listed_for_sync: Final = self.get_combined_callback_list(
+            dynamic_success_callbacks=self.dynamic_success_callbacks,
+            global_callbacks=litellm.success_callback,
+        )
         delivery_callbacks: Final = (
-            self._get_completed_success_callbacks(asynchronous=True) if not self.stream else callbacks
+            (*callbacks, *litellm.logging_callback_manager.unlisted_loggers(listed_for_sync, callbacks))
+            if self.stream
+            else self._get_completed_success_callbacks(asynchronous=True)
         )
 
         self._snapshot_held_sync_success()
