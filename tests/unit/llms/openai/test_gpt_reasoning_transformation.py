@@ -183,6 +183,46 @@ def test_gpt_chat_latest_keeps_tool_choice_on_providers_without_a_row_that_flags
     assert params["tool_choice"] == "required"
 
 
+def _forced_tool_call_params(model: str) -> dict[str, object]:
+    function_tool: Final = {
+        "type": "function",
+        "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+    }
+    return litellm.get_optional_params(
+        model=model, custom_llm_provider="openai", tools=[function_tool], tool_choice="required", drop_params=False
+    )
+
+
+@pytest.mark.parametrize("model", ["gpt-5.9-preview", "gpt-6.7", "my-gpt-5-finetune"])
+def test_gpt5_name_without_a_cost_map_row_keeps_tool_choice(model: str):
+    assert model not in litellm.model_cost, f"{model} gained a cost map row, pick an unlisted name"
+    assert _forced_tool_call_params(model)["tool_choice"] == "required"
+
+
+def test_gpt5_name_whose_row_disables_tool_choice_rejects_it(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-5.9-preview",
+        {"litellm_provider": "openai", "mode": "chat", "supports_tool_choice": False},
+    )
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="tool_choice"):
+        _forced_tool_call_params("gpt-5.9-preview")
+
+
+def test_gpt5_provider_prefixed_row_overrides_a_bare_row_that_disables_tool_choice(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-5.9-preview",
+        {"litellm_provider": "openai", "mode": "chat", "supports_tool_choice": False},
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/gpt-5.9-preview",
+        {"litellm_provider": "openai", "mode": "chat", "supports_tool_choice": True},
+    )
+    assert _forced_tool_call_params("gpt-5.9-preview")["tool_choice"] == "required"
+
+
 @pytest.mark.parametrize(
     ("custom_llm_provider", "model"),
     [
