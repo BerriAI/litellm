@@ -5560,9 +5560,14 @@ class Logging(LiteLLMLoggingBaseClass):
             return _LogHookRun(details=run.details, result=run.result)
         if not isinstance(callback, CustomLogger):
             return prepared
-        details, result = callback.logging_hook(
-            kwargs=prepared.details, result=prepared.result, call_type=self.call_type
-        )
+        try:
+            details, result = callback.logging_hook(
+                kwargs=prepared.details, result=prepared.result, call_type=self.call_type
+            )
+        except Exception:  # noqa: BLE001  # one failing hook must not skip later callbacks
+            verbose_logger.exception("LiteLLM.LoggingError: [Non-Blocking] Exception occurred in logging_hook")
+            self._handle_callback_failure(callback=callback)
+            return None
         return _LogHookRun(details=details, result=result)
 
     def _own_sync_logging_hook_outcome(

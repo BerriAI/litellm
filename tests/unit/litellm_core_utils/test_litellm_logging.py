@@ -19089,6 +19089,29 @@ def test_sync_success_chains_logging_hooks_and_delivers_past_a_failing_logger(
     assert logging_obj.model_call_details.get("hooked_by_last") is True
 
 
+class _FailingSyncHook(CustomLogger):
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        raise RuntimeError("hook down")
+
+
+def test_sync_success_reaches_every_logger_when_one_logging_hook_raises(
+    logging_obj: LitellmLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    journal: Final[list[object]] = []
+    first: Final = _Entry("first", journal)
+    last: Final = _Entry("last", journal)
+    _plane_lists(monkeypatch, success_callback=[first, _FailingSyncHook(), last])
+    logging_obj.stream = False
+    logging_obj.update_environment_variables(litellm_params={}, optional_params={})
+    now: Final = datetime.datetime.now()
+
+    logging_obj.success_handler(result=ModelResponse(id="served"), start_time=now, end_time=now)
+
+    assert _ran(journal, "success") == [("first", "success", "last"), ("last", "success", "last")]
+
+
 @pytest.mark.parametrize("inert", [False, True])
 async def test_async_success_chains_logging_hooks_past_a_failing_hook_and_delivers_in_order(
     logging_obj: LitellmLogging, monkeypatch: pytest.MonkeyPatch, inert: bool
