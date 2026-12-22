@@ -1,4 +1,6 @@
+import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Final
 
@@ -7,6 +9,7 @@ import pytest
 import respx
 
 from litellm.integrations.literal_ai import LiteralAILogger
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 START: Final = datetime(2026, 9, 1, 12, 0, 0)
 ASSISTANT_MESSAGE: Final = {"role": "assistant", "content": "it ships tomorrow"}
@@ -91,3 +94,41 @@ def test_literal_ai_sync_logging_uploads_each_step_once(
     assert [(upload["id_0"], upload["id_1"]) for upload in uploads] == [("a", "b"), ("c", "d")]
     assert not any("id_2" in upload for upload in uploads)
     assert logger.log_queue == []
+
+
+def test_literal_ai_uploads_each_step_once_when_threads_log_together(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITERAL_BATCH_SIZE", "3")
+    uploaded: Final[list[str]] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        variables: Final = json.loads(request.content)["variables"]
+        uploaded.extend(value for name, value in variables.items() if name.startswith("id_"))
+        return httpx.Response(200, json={})
+
+    logger: Final = LiteralAILogger(literalai_api_key="literal-key")
+    logger.sync_http_handler.client = httpx.Client(transport=httpx.MockTransport(record))
+    step_ids: Final = [f"step-{number}" for number in range(300)]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda step_id: logger.log_success_event(_logged_call({}, step_id), None, START, START), step_ids))
+    logger._send_batch()
+
+    assert sorted(uploaded) == sorted(step_ids)
+    assert logger.log_queue == []
+
+
+@pytest.mark.asyncio
+async def test_literal_ai_keeps_steps_logged_while_a_flush_is_uploading() -> None:
+    logger: Final = LiteralAILogger(literalai_api_key="literal-key")
+
+    async def log_another_step(request: httpx.Request) -> httpx.Response:
+        logger.log_success_event(_logged_call({}, "late"), None, START, START)
+        return httpx.Response(200, json={})
+
+    logger.async_httpx_client = AsyncHTTPHandler()
+    logger.async_httpx_client.client = httpx.AsyncClient(transport=httpx.MockTransport(log_another_step))
+    logger.log_success_event(_logged_call({}, "first"), None, START, START)
+
+    await logger.flush_queue()
+
+    assert [step["id"] for step in logger.log_queue] == ["late"]
