@@ -452,18 +452,18 @@ def _is_malformed_without_output(choice: object) -> bool:
     )
 
 
+def _malformed_message(native_finish_reason: object) -> str:
+    return f"Gemini finished with {native_finish_reason} and returned no output"
+
+
 def malformed_without_output_message(response: ModelResponse) -> str | None:
     if not response.choices or not all(_is_malformed_without_output(choice) for choice in response.choices):
         return None
-    return f"Gemini finished with {_native_finish_reason(response.choices[0])} and returned no output"
+    return _malformed_message(_native_finish_reason(response.choices[0]))
 
 
-def _malformed_without_output_error(
-    response: ModelResponse, headers: httpx.Headers, response_id: object
-) -> VertexAIError | None:
-    message: Final = malformed_without_output_message(response)
-    if message is None:
-        return None
+def _malformed_error(native_finish_reason: object, headers: httpx.Headers, response_id: object) -> VertexAIError:
+    message: Final = _malformed_message(native_finish_reason)
     request_id: Final = headers.get("x-goog-request-id")
     return VertexAIError(
         status_code=500,
@@ -471,11 +471,27 @@ def _malformed_without_output_error(
         headers=headers,
         body={
             "message": message,
-            "native_finish_reason": _native_finish_reason(response.choices[0]),
+            "native_finish_reason": native_finish_reason,
             **({"response_id": response_id} if isinstance(response_id, str) else {}),
             **({"request_id": request_id} if request_id else {}),
         },
     )
+
+
+def _malformed_without_output_error(
+    response: ModelResponse, headers: httpx.Headers, response_id: object
+) -> VertexAIError | None:
+    if malformed_without_output_message(response) is None:
+        return None
+    return _malformed_error(_native_finish_reason(response.choices[0]), headers, response_id)
+
+
+def _streamed_malformed_reason(endings: Mapping[int, str | None], indexes_with_output: frozenset[int]) -> str | None:
+    if not endings or any(
+        reason not in _MALFORMED_FINISH_REASONS or index in indexes_with_output for index, reason in endings.items()
+    ):
+        return None
+    return endings[min(endings)]
 
 
 def _served_model_name(model_version: object) -> str | None:
@@ -5105,6 +5121,8 @@ class ModelResponseIterator:
         self._hop_answer_bytes: int = 0
         self._held_thought_images: Mapping[int, tuple[ImageURLListItem, ...]] = MappingProxyType({})
         self._image_settled_indexes: frozenset[int] = frozenset()
+        self._indexes_with_output: frozenset[int] = frozenset()
+        self._candidate_endings: Mapping[int, str | None] = MappingProxyType({})
 
     @property
     def accumulated_json(self) -> str:
@@ -5359,11 +5377,36 @@ class ModelResponseIterator:
             )
             if provider_finish_reasons:
                 set_hidden_param(released_response, PROVIDER_FINISH_REASONS_HIDDEN_PARAM, provider_finish_reasons)
+            self._raise_if_malformed_without_output(_candidates or (), released_response)
             released_response.hidden_params["is_finished"] = False
             return released_response
 
         except json.JSONDecodeError:
             raise ValueError(f"Failed to decode JSON from chunk: {chunk}")
+
+    def _raise_if_malformed_without_output(
+        self, candidates: Sequence[Candidates], chunk: "ModelResponseStream"
+    ) -> None:
+        self._indexes_with_output = self._indexes_with_output | frozenset(
+            choice.index
+            for choice in chunk.choices
+            if any(getattr(choice.delta, field, None) for field in _OUTPUT_FIELDS)
+        )
+        self._candidate_endings = MappingProxyType(
+            {
+                **self._candidate_endings,
+                **{
+                    candidate.get("index", position): candidate.get("finishReason")
+                    for position, candidate in enumerate(candidates)
+                },
+            }
+        )
+        reason: Final = _streamed_malformed_reason(self._candidate_endings, self._indexes_with_output)
+        if reason is None:
+            return
+        failed_attempt: Final = self.logging_obj.served_round(chunk)
+        self.logging_obj.record_served_rounds_for_failure(() if failed_attempt is None else (failed_attempt,))
+        raise _malformed_error(reason, httpx.Headers(self.response_headers), self._first_response_id)
 
     def _report_web_search_calls_so_far(self, model_response: "ModelResponseStream") -> None:
         searched: Final = frozenset(
