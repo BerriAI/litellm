@@ -1067,6 +1067,7 @@ from litellm.proxy.pass_through_endpoints.openai_passthrough_endpoints import (
     router as openai_passthrough_router,
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+    PassThroughRouteFailure,
     initialize_pass_through_endpoints,
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
@@ -1175,6 +1176,7 @@ from litellm.router import (
     ModelGroupInfo,
 )
 from litellm.router_api import ChangeSet, RoutingContext, deployment_id, router_init_args
+from litellm.router_rust.surface.settings import read_settings_update
 from litellm.router_strategy.tag_based_routing import (
     get_deployments_for_tag,
     get_tag_metadata_variable_name_from_kwargs,
@@ -5697,17 +5699,28 @@ def _general_settings_row_is_readable(row: _ConfigParamValueRow | None) -> bool:
     return row is None or row.param_value is None or isinstance(row.param_value, Mapping)
 
 
+def _log_db_setting_failure(setting: str, error: Exception) -> None:
+    verbose_proxy_logger.error(
+        "Could not apply %s from the DB, the other settings still apply and this one is retried on the next sync: "
+        "%s: %s",
+        setting,
+        type(error).__name__,
+        error,
+        exc_info=error if verbose_proxy_logger.isEnabledFor(logging.DEBUG) else None,
+    )
+
+
+def _log_pass_through_route_failures(failures: Sequence[PassThroughRouteFailure]) -> None:
+    for failure in failures:
+        _log_db_setting_failure(f"pass_through_endpoints route {failure.path}", failure.error)
+
+
 @contextmanager
 def _applying_db_setting(setting: str) -> Generator[None]:
     try:
         yield
     except Exception as error:
-        verbose_proxy_logger.exception(
-            "Could not apply %s from the DB, the other settings still apply and this one is retried "
-            "on the next sync: %s",
-            setting,
-            error,
-        )
+        _log_db_setting_failure(setting, error)
 
 
 # The Rust gateway keeps a copy in litellm/rust/crates/config/src/db/settings/keys.rs, which
@@ -7453,10 +7466,12 @@ class ProxyConfig:
             ## pass through endpoints
             if general_settings.get("pass_through_endpoints", None) is not None:
                 config_passthrough_endpoints = general_settings["pass_through_endpoints"]
-                await initialize_pass_through_endpoints(
+                config_route_failures: Final = await initialize_pass_through_endpoints(
                     pass_through_endpoints=general_settings["pass_through_endpoints"],
                     config_file_path=config_file_path,
                 )
+                if config_route_failures:
+                    raise config_route_failures[0].error
 
             ## ADMIN UI ACCESS ##
             ui_access_mode = general_settings.get("ui_access_mode", "all")  # can be either ["admin_only" or "all"]
@@ -8434,12 +8449,17 @@ class ProxyConfig:
 
     @staticmethod
     def _apply_router_setting_values(llm_router: Router, settings: Mapping[str, object]) -> None:
-        try:
-            llm_router.apply(ChangeSet(settings=settings))
-        except (TypeError, ValueError):
-            for key, value in settings.items():
-                with _applying_db_setting(f"router_settings {key}"):
-                    llm_router.apply(ChangeSet(settings={key: value}))
+        routing_strategy: Final = llm_router.settings().routing_strategy
+        failures: Final = MappingProxyType(
+            {
+                key: failure
+                for key, value in settings.items()
+                if (failure := read_settings_update({key: value}, routing_strategy).failure) is not None
+            }
+        )
+        for key, failure in failures.items():
+            _log_db_setting_failure(f"router_settings {key}", failure)
+        llm_router.apply(ChangeSet(settings={key: value for key, value in settings.items() if key not in failures}))
 
     @staticmethod
     def _apply_router_settings(
@@ -8586,7 +8606,11 @@ class ProxyConfig:
 
     async def serve_pass_through_endpoints(self, db_endpoints: Sequence[SettingsJsonValue]) -> None:
         self._publish_pass_through_endpoints(db_endpoints)
-        await initialize_pass_through_endpoints(pass_through_endpoints=_ENDPOINT_DICTS.validate_python(db_endpoints))
+        _log_pass_through_route_failures(
+            await initialize_pass_through_endpoints(
+                pass_through_endpoints=_ENDPOINT_DICTS.validate_python(db_endpoints)
+            )
+        )
 
     _serve_pass_through_endpoints = serve_pass_through_endpoints
 
@@ -9107,52 +9131,41 @@ class ProxyConfig:
         ex. Vector Stores, Guardrails, MCP tools, etc.
         """
         if self._should_load_db_object(object_type="guardrails"):
-            with _applying_db_setting("guardrails"):
-                await self._init_guardrails_in_db(prisma_client=prisma_client)
+            await self._init_guardrails_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="policies"):
-            with _applying_db_setting("policies"):
-                await self._init_policies_in_db(prisma_client=prisma_client)
+            await self._init_policies_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="vector_stores"):
-            with _applying_db_setting("vector_stores"):
-                await self._init_vector_stores_in_db(prisma_client=prisma_client)
+            await self._init_vector_stores_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="vector_store_indexes"):
-            with _applying_db_setting("vector_store_indexes"):
-                await self._init_vector_store_indexes_in_db(prisma_client=prisma_client)
+            await self._init_vector_store_indexes_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="mcp"):
-            with _applying_db_setting("mcp servers"):
-                await self._init_mcp_servers_in_db(skip_unchanged=skip_unchanged_mcp_catalog)
+            await self._init_mcp_servers_in_db(skip_unchanged=skip_unchanged_mcp_catalog)
 
         if self._should_load_db_object(object_type="agents"):
-            with _applying_db_setting("agents"):
-                await self._init_agents_in_db(prisma_client=prisma_client)
+            await self._init_agents_in_db(prisma_client=prisma_client)
 
         if refresh_pass_through_endpoints and self._should_load_db_object(object_type="pass_through_endpoints"):
             with _applying_db_setting("pass_through_endpoints"):
                 await self._init_pass_through_endpoints_in_db()
 
         if self._should_load_db_object(object_type="prompts"):
-            with _applying_db_setting("prompts"):
-                await self._init_prompts_in_db(prisma_client=prisma_client)
+            await self._init_prompts_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="search_tools"):
-            with _applying_db_setting("search_tools"):
-                await self._init_search_tools_in_db(prisma_client=prisma_client)
+            await self._init_search_tools_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="tools"):
-            with _applying_db_setting("tool policies"):
-                await self._init_tool_policy_in_db(prisma_client=prisma_client)
+            await self._init_tool_policy_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="anthropic_beta_headers"):
-            with _applying_db_setting("anthropic_beta_headers"):
-                await self._check_and_reload_anthropic_beta_headers(prisma_client=prisma_client)
+            await self._check_and_reload_anthropic_beta_headers(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="sso_settings"):
-            with _applying_db_setting("sso_settings"):
-                await self._init_sso_settings_in_db(prisma_client=prisma_client)
+            await self._init_sso_settings_in_db(prisma_client=prisma_client)
         else:
             self._restore_sso_environment_removals(frozenset())
         if self._should_load_db_object(object_type="cache_settings"):
@@ -9160,25 +9173,19 @@ class ProxyConfig:
                 CacheSettingsManager,
             )
 
-            with _applying_db_setting("cache_settings"):
-                await CacheSettingsManager.init_cache_settings_in_db(prisma_client=prisma_client, proxy_config=self)
+            await CacheSettingsManager.init_cache_settings_in_db(prisma_client=prisma_client, proxy_config=self)
 
         if self._should_load_db_object(object_type="semantic_filter_settings"):
-            with _applying_db_setting("semantic_filter_settings"):
-                await self.init_semantic_filter_settings_in_db(prisma_client=prisma_client)
+            await self.init_semantic_filter_settings_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type=SupportedDBObjectType.WEBSEARCH_INTERCEPTION_SETTINGS):
-            with _applying_db_setting("websearch_interception_settings"):
-                await self.init_websearch_interception_settings_in_db(prisma_client=prisma_client)
+            await self.init_websearch_interception_settings_in_db(prisma_client=prisma_client)
 
         if self._should_load_db_object(object_type="config_overrides"):
-            with _applying_db_setting("hashicorp_vault config override"):
-                await self._init_hashicorp_vault_config_override(prisma_client=prisma_client)
-            with _applying_db_setting("cyberark config override"):
-                await self._init_cyberark_config_override(prisma_client=prisma_client)
+            await self._init_hashicorp_vault_config_override(prisma_client=prisma_client)
+            await self._init_cyberark_config_override(prisma_client=prisma_client)
 
-        with _applying_db_setting("litellm_settings"):
-            await self._apply_safe_litellm_settings_overrides_from_db(prisma_client=prisma_client)
+        await self._apply_safe_litellm_settings_overrides_from_db(prisma_client=prisma_client)
 
     async def _apply_safe_litellm_settings_overrides_from_db(self, prisma_client: PrismaClient) -> None:
         config_record: Final[_ConfigParamValueRow | None] = await get_config_param(prisma_client, "litellm_settings")
@@ -9999,7 +10006,7 @@ class ProxyConfig:
             initialize_pass_through_endpoints_in_db,
         )
 
-        await initialize_pass_through_endpoints_in_db()
+        _log_pass_through_route_failures(await initialize_pass_through_endpoints_in_db())
 
     def decrypt_credentials(self, credential: dict | BaseModel) -> CredentialItem:
         if isinstance(credential, dict):

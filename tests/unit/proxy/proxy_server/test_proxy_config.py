@@ -5474,25 +5474,33 @@ async def test_ProxyConfig__update_general_settings_serves_pass_through_routes_w
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_route", "logged"),
+    [
+        (
+            {"path": "/langfuse", "target": "http://upstream.test", "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}},
+            "pass_through_endpoints route /langfuse",
+        ),
+        ({"path": 5, "target": "http://upstream.test"}, "pass_through_endpoints"),
+    ],
+)
 async def test_ProxyConfig__init_non_llm_objects_in_db_applies_later_settings_when_a_stored_pass_through_route_fails(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    stored_route: JsonValue,
+    logged: str,
 ) -> None:
     from fastapi import FastAPI
 
     from litellm.proxy import proxy_server
     from litellm.proxy.pass_through_endpoints import pass_through_endpoints
 
-    route_missing_its_langfuse_secret: Final = {
-        "path": "/langfuse",
-        "target": "http://upstream.test",
-        "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"},
-    }
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
     stored_rows: Final = MappingProxyType(
         {
             "general_settings": SimpleNamespace(
                 param_name="general_settings",
-                param_value={"pass_through_endpoints": [route_missing_its_langfuse_secret]},
+                param_value={"pass_through_endpoints": [stored_route]},
             ),
             "litellm_settings": SimpleNamespace(
                 param_name="litellm_settings", param_value={"log_auth_failure_key_identity": True}
@@ -5524,7 +5532,45 @@ async def test_ProxyConfig__init_non_llm_objects_in_db_applies_later_settings_wh
     await _evict_config_rows()
 
     assert litellm.log_auth_failure_key_identity is True
-    assert any("pass_through_endpoints" in record.getMessage() for record in caplog.records)
+    assert any(logged in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_ProxyConfig_serve_pass_through_endpoints_names_each_broken_route_and_serves_the_rest(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from fastapi import FastAPI
+    from starlette.routing import Match
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints import pass_through_endpoints
+
+    app: Final = FastAPI()
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    monkeypatch.setattr(proxy_server, "app", app)
+    monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+    monkeypatch.setattr(pass_through_endpoints, "_registered_pass_through_routes", dict())
+    pc: Final = ProxyConfig()
+    monkeypatch.setattr(proxy_server, "general_settings", pc.settings)
+
+    def missing_langfuse_secret(path: str) -> dict[str, JsonValue]:
+        return {"path": path, "target": "http://upstream.test", "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}}
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+        await pc.serve_pass_through_endpoints(
+            [
+                missing_langfuse_secret("/broken-one"),
+                missing_langfuse_secret("/broken-two"),
+                {"path": "/just-saved", "target": "http://upstream.test"},
+            ]
+        )
+
+    messages: Final = tuple(record.getMessage() for record in caplog.records)
+    assert any("/broken-one" in message for message in messages), messages
+    assert any("/broken-two" in message for message in messages), messages
+    scope: Final = {"type": "http", "path": "/just-saved", "method": "POST"}
+    assert any(route.matches(scope)[0] is Match.FULL for route in app.router.routes)
 
 
 # ---------------------------------------------------------------------------
@@ -5827,7 +5873,7 @@ async def test_ProxyConfig_get_config_reload_keeps_db_pass_through_endpoints_wit
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     monkeypatch.setattr(proxy_server, "store_model_in_db", False)
     monkeypatch.setattr(proxy_server, "general_settings", {})
-    monkeypatch.setattr(proxy_server, "initialize_pass_through_endpoints", AsyncMock())
+    monkeypatch.setattr(proxy_server, "initialize_pass_through_endpoints", AsyncMock(return_value=()))
     monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
     pc: Final = ProxyConfig()
     await pc.get_config(config_file_path=str(config_file))
@@ -5836,6 +5882,37 @@ async def test_ProxyConfig_get_config_reload_keeps_db_pass_through_endpoints_wit
     await pc.get_config(config_file_path=str(config_file))
 
     assert [endpoint["path"] for endpoint in pc.settings["pass_through_endpoints"]] == ["/db", "/config"]
+
+
+@pytest.mark.asyncio
+async def test_ProxyConfig_load_config_fails_boot_when_a_config_file_pass_through_route_cannot_register(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints import pass_through_endpoints
+
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "general_settings:\n"
+        "  pass_through_endpoints:\n"
+        "    - path: /langfuse\n"
+        "      target: http://upstream.test\n"
+        "      headers:\n"
+        "        LANGFUSE_PUBLIC_KEY: pk-lf-test\n"
+    )
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+    monkeypatch.setattr(proxy_server, "app", FastAPI())
+    monkeypatch.setattr(pass_through_endpoints, "_registered_pass_through_routes", dict())
+
+    with pytest.raises(KeyError, match="LANGFUSE_SECRET_KEY"):
+        await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
 
 
 @pytest.mark.asyncio

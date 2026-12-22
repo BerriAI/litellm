@@ -182,6 +182,30 @@ class TestUpdateLlmRouterResilience:
 
         assert len(router.get_model_list(model_name="house-model")) == 1
 
+    @pytest.mark.asyncio
+    async def test_bad_stored_router_setting_keeps_the_strategy_args_saved_beside_it(self):
+        proxy_config = ProxyConfig()
+        strategy_args = {"ttl": 7, "lowest_latency_buffer": 0.5}
+        stored_router_settings = MagicMock()
+        stored_router_settings.param_value = {
+            "num_retries": "three",
+            "routing_strategy": "latency-based-routing",
+            "routing_strategy_args": strategy_args,
+        }
+        prisma = MagicMock()
+        prisma.db.litellm_config.find_first = AsyncMock(return_value=stored_router_settings)
+        router = Router(
+            model_list=[{"model_name": "primary", "litellm_params": {"model": "openai/primary", "api_key": "sk-test"}}],
+            routing_strategy_args=strategy_args,
+        )
+
+        await proxy_config._add_router_settings_from_db_config(llm_router=router, prisma_client=prisma)
+
+        settings = router.settings().as_dict()
+        assert settings["routing_strategy"] == "latency-based-routing"
+        assert settings["routing_strategy_args"]["ttl"] == 7
+        assert settings["routing_strategy_args"]["lowest_latency_buffer"] == 0.5
+
 
 class TestDeleteDeploymentResilience:
     """Test _delete_deployment handles get_config failures gracefully."""
