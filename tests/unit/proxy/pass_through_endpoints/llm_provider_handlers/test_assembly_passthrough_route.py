@@ -43,7 +43,7 @@ class _SuccessRecorder(CustomLogger):
             self.loop.call_soon_threadsafe(self.logged.set)
 
 
-def _request(method: str, path: str, body: bytes = b"") -> Request:
+def _request(method: str, path: str, body: bytes = b"", content_type: str = "application/json") -> Request:
     scope: Final = {
         "type": "http",
         "http_version": "1.1",
@@ -53,7 +53,7 @@ def _request(method: str, path: str, body: bytes = b"") -> Request:
         "raw_path": path.encode(),
         "root_path": "",
         "query_string": b"",
-        "headers": [(b"content-type", b"application/json")],
+        "headers": [(b"content-type", content_type.encode())],
         "client": ("127.0.0.1", 51234),
         "server": ("proxy.local", 4000),
         "state": {},
@@ -170,3 +170,35 @@ async def test_assemblyai_transcribe_with_non_admin_key_logs_key_identity(
     assert logged["metadata"]["user_api_key_user_id"] == "non-admin-user"
     assert logged["metadata"]["user_api_key_team_id"] == "non-admin-team"
     assert logged["custom_llm_provider"] == "assemblyai"
+
+
+@pytest.mark.parametrize("content_type", ["application/octet-stream", "audio/wav", "video/mp4"])
+@pytest.mark.asyncio
+async def test_assemblyai_upload_forwards_binary_body_unchanged(
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    content_type: str,
+) -> None:
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", _KEY)
+    upload_url: Final = "https://cdn.assemblyai.com/upload/tone"
+    upload_route: Final = respx_mock.post("https://api.assemblyai.com/v2/upload").mock(
+        return_value=httpx.Response(200, json={"upload_url": upload_url})
+    )
+    audio: Final = bytes(range(256))
+
+    response: Final = await assemblyai_proxy_route(
+        endpoint="v2/upload",
+        request=_request("POST", "/assemblyai/v2/upload", audio, content_type),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-master", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert isinstance(response, Response)
+    assert response.status_code == 200, response.body
+    assert json.loads(response.body) == {"upload_url": upload_url}
+    assert upload_route.call_count == 1
+    upstream: Final = upload_route.calls[0].request
+    assert upstream.content == audio
+    assert upstream.headers["content-type"] == content_type
+    assert upstream.headers["authorization"] == _KEY

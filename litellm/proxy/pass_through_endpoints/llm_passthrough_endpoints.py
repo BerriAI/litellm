@@ -2827,6 +2827,14 @@ def _is_bedrock_agent_runtime_passthrough_disabled() -> bool:
     return setting is True
 
 
+def _assemblyai_media_upload_content_type(request: Request) -> str | None:
+    content_type: Final = request.headers.get("content-type", "")
+    media_type: Final = content_type.split(";", 1)[0].strip().lower()
+    if media_type == "application/octet-stream" or media_type.startswith(("audio/", "video/")):
+        return content_type
+    return None
+
+
 @router.api_route(
     "/assemblyai/{endpoint:path}",
     methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
@@ -2873,19 +2881,27 @@ async def assemblyai_proxy_route(
         region_name=assembly_region,
     )
 
+    media_upload_content_type: Final = _assemblyai_media_upload_content_type(request)
+
     ## check for streaming
     is_streaming_request = False
     # assemblyai is streaming when 'stream' = True is in the body
     if request.method == "POST":
-        _request_body: Final = require_get(_DECODED_JSON.validate_python(await parse_json_route_body(request)))
-        if _request_body.get("stream"):
-            is_streaming_request = True
+        if media_upload_content_type is not None:
+            setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, await request.body())
+        else:
+            _request_body: Final = require_get(_DECODED_JSON.validate_python(await parse_json_route_body(request)))
+            if _request_body.get("stream"):
+                is_streaming_request = True
 
     ## CREATE PASS-THROUGH
     endpoint_func: Final = create_pass_through_route(
         endpoint=endpoint,
         target=str(updated_url),
-        custom_headers={"Authorization": f"{assemblyai_api_key}"},
+        custom_headers={
+            "Authorization": f"{assemblyai_api_key}",
+            **({"Content-Type": media_upload_content_type} if media_upload_content_type is not None else {}),
+        },
         is_streaming_request=is_streaming_request,
     )  # dynamically construct pass-through endpoint based on incoming path
     received_value: Final = await endpoint_func(
