@@ -137,7 +137,7 @@ class _UserTableClient(Protocol):
         where: Mapping[str, object] | None = None,
         skip: int | None = None,
         take: int | None = None,
-        order: Mapping[str, str] | None = None,
+        order: Mapping[str, str] | Sequence[Mapping[str, str]] | None = None,
     ) -> Sequence[LiteLLM_UserTable]: ...
 
     async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> LiteLLM_UserTable: ...
@@ -1831,7 +1831,7 @@ async def get_users(
             where=where_conditions,
             skip=(startIndex - 1),
             take=page_size,
-            order={"created_at": "desc"},
+            order=({"created_at": "desc"}, {"user_id": "asc"}),
         )
 
         # Get total count for pagination

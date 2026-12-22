@@ -129,6 +129,31 @@ def test_user_list_pages_tied_sort_values_by_user_id(
     )
 
 
+def test_user_filter_and_scim_pages_order_tied_creation_times_by_user_id(gateway: Gateway, scenario: Scenario) -> None:
+    prefix: Final = f"sort-created-tie-{uuid4().hex}"
+    ids: Final = tuple(
+        scenario.user(user_id=f"{prefix}-{index}", user_role="internal_user") for index in (4, 2, 5, 1, 3, 0)
+    )
+    write_rows(
+        "UPDATE \"LiteLLM_UserTable\" SET created_at = timestamp '2040-01-01' WHERE user_id LIKE %s", (f"{prefix}-%",)
+    )
+    filter_pages: Final = tuple(
+        gateway.request("GET", "/user/filter/ui", params={"search": prefix, "page_size": "2", "page": str(page)})
+        for page in (1, 2, 3)
+    )
+    scim_pages: Final = tuple(
+        gateway.request("GET", "/scim/v2/Users", params={"startIndex": str(start), "count": "2"}) for start in (1, 3, 5)
+    )
+    assert all(page.status_code == 200 for page in filter_pages + scim_pages), [
+        page.text for page in filter_pages + scim_pages
+    ]
+    listed: Final = {
+        "/user/filter/ui": tuple(user["user_id"] for page in filter_pages for user in page.json()),
+        "/scim/v2/Users": tuple(user["id"] for page in scim_pages for user in page.json()["Resources"]),
+    }
+    assert listed == {"/user/filter/ui": tuple(sorted(ids)), "/scim/v2/Users": tuple(sorted(ids))}
+
+
 @pytest.mark.parametrize("field", ("status", "key_count"))
 def test_computed_user_sorts_preserve_filters(field: str, gateway: Gateway, scenario: Scenario) -> None:
     team: Final = scenario.team()
