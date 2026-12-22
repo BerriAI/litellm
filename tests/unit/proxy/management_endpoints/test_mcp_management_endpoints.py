@@ -1556,7 +1556,20 @@ class TestListMCPServers:
         assert result.env_vars is None
 
     @pytest.mark.asyncio
-    async def test_fetch_single_mcp_server_sanitizes_for_view_only_admin(self):
+    @pytest.mark.parametrize(
+        ("allowed_routes", "metadata_visible"),
+        (
+            (None, True),
+            (("/v1/mcp/server",), True),
+            (("/v1/mcp/server/leaky-server",), True),
+            (("mcp_management_routes",), True),
+            (("llm_api_routes",), False),
+            (("llm_api_routes", "/v1/mcp/server/other-entry"), False),
+        ),
+    )
+    async def test_fetch_single_mcp_server_sanitizes_for_view_only_admin(
+        self, allowed_routes: tuple[str, ...] | None, metadata_visible: bool
+    ) -> None:
         """PROXY_ADMIN_VIEW_ONLY must NOT see credential-bearing fields.
 
         It previously passed the _user_has_admin_view gate (which also grants view-only
@@ -1575,6 +1588,8 @@ class TestListMCPServers:
                 {"name": "GLOBAL_KEY", "value": "super-secret", "scope": "global"},
             ],
             credentials={"auth_value": "sk-explicit-credential"},
+            mcp_info={"owners": ["catalog-owner"]},
+            created_at=datetime(2026, 1, 1),
         )
 
         mock_prisma_client = MagicMock()
@@ -1588,7 +1603,10 @@ class TestListMCPServers:
         mock_manager.add_server = AsyncMock()
         mock_manager.health_check_server = AsyncMock(return_value=mock_health_result)
 
-        mock_user_auth = generate_mock_user_api_key_auth(user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+        mock_user_auth = UserAPIKeyAuth(
+            user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
+            allowed_routes=list(allowed_routes) if allowed_routes is not None else None,
+        )
 
         with (
             patch(
@@ -1620,11 +1638,25 @@ class TestListMCPServers:
         assert result.static_headers is None
         assert result.env == {}
         assert result.env_vars is None
+        assert result.mcp_info.get("owners") == (["catalog-owner"] if metadata_visible else None)
+        assert result.created_at == (datetime(2026, 1, 1) if metadata_visible else None)
 
     @pytest.mark.asyncio
-    async def test_fetch_single_mcp_server_full_admin_still_sees_secrets(self):
-        """the fix must not over-redact for FULL PROXY_ADMIN,
-        who needs url/static_headers/env to populate the edit form."""
+    @pytest.mark.parametrize(
+        ("allowed_routes", "configuration_visible"),
+        (
+            (None, True),
+            (("/v1/mcp/server",), True),
+            (("/v1/mcp/server/admin-server",), True),
+            (("mcp_management_routes",), True),
+            (("llm_api_routes",), False),
+            (("llm_api_routes", "/v1/mcp/server/other-entry"), False),
+        ),
+    )
+    async def test_fetch_single_mcp_server_full_admin_respects_route_scope(
+        self, allowed_routes: tuple[str, ...] | None, configuration_visible: bool
+    ) -> None:
+        """Full admins receive configuration only for explicit management requests."""
         mock_server = LiteLLM_MCPServerTable.model_construct(
             server_id="admin-server",
             server_name="Admin Server",
@@ -1646,7 +1678,10 @@ class TestListMCPServers:
         mock_manager.add_server = AsyncMock()
         mock_manager.health_check_server = AsyncMock(return_value=mock_health_result)
 
-        mock_user_auth = generate_mock_user_api_key_auth(user_role=LitellmUserRoles.PROXY_ADMIN)
+        mock_user_auth = UserAPIKeyAuth(
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+            allowed_routes=list(allowed_routes) if allowed_routes is not None else None,
+        )
 
         with (
             patch(
@@ -1672,10 +1707,11 @@ class TestListMCPServers:
                 user_api_key_dict=mock_user_auth,
             )
 
-        # credentials field is always redacted; the rest must survive for full admin.
         assert result.credentials is None
-        assert result.url == "https://admin.example.com/mcp"
-        assert result.static_headers == {"Authorization": "Bearer sk-secret-header"}
+        assert result.url == ("https://admin.example.com/mcp" if configuration_visible else None)
+        assert result.static_headers == (
+            {"Authorization": "Bearer sk-secret-header"} if configuration_visible else None
+        )
 
 
 class TestTeamScopedMCPServerAccess:
@@ -6869,10 +6905,12 @@ def _leaky_list_server() -> "LiteLLM_MCPServerTable":
     )
 
 
-async def _fetch_all_via_view_all(user_role: LitellmUserRoles):
+async def _fetch_all_via_view_all(user_role: LitellmUserRoles, allowed_routes: tuple[str, ...] | None = None):
     """Drive GET /v1/mcp/server in view_all mode for the given role using the
     real role helpers (the full-admin gate is never patched)."""
-    server = _leaky_list_server()
+    server: Final = _leaky_list_server().model_copy(
+        update={"mcp_info": {"owners": ["catalog-owner"]}, "created_at": datetime(2026, 1, 1)}
+    )
     with (
         patch(
             "litellm.proxy.management_endpoints.mcp_management_endpoints._get_user_mcp_management_mode",
@@ -6883,24 +6921,43 @@ async def _fetch_all_via_view_all(user_role: LitellmUserRoles):
             AsyncMock(return_value=[server]),
         ),
         patch(
+            "litellm.proxy.management_endpoints.mcp_management_endpoints.global_mcp_server_manager.get_all_allowed_mcp_servers",
+            AsyncMock(return_value=[server]),
+        ),
+        patch(
             "litellm.proxy.proxy_server.prisma_client",
             None,
         ),
     ):
         result = await mgmt_endpoints.fetch_all_mcp_servers(
-            user_api_key_dict=generate_mock_user_api_key_auth(user_role=user_role),
+            user_api_key_dict=UserAPIKeyAuth(
+                user_role=user_role,
+                allowed_routes=list(allowed_routes) if allowed_routes is not None else None,
+            ),
         )
     return server, result
 
 
 @pytest.mark.asyncio
-async def test_list_mcp_servers_sanitized_for_view_only_admin():
+@pytest.mark.parametrize(
+    ("allowed_routes", "metadata_visible"),
+    (
+        (None, True),
+        (("/v1/mcp/server",), True),
+        (("mcp_management_routes",), True),
+        (("llm_api_routes",), False),
+        (("llm_api_routes", "/v1/mcp/server/other-entry"), False),
+    ),
+)
+async def test_list_mcp_servers_sanitized_for_view_only_admin(
+    allowed_routes: tuple[str, ...] | None, metadata_visible: bool
+) -> None:
     """PROXY_ADMIN_VIEW_ONLY listing servers must go through the non-admin
     sanitizer: url and static_headers cleared, env emptied, env_vars dropped.
     A mutation swapping _user_is_full_admin() back to _user_has_admin_view()
     (which also grants view-only admins) would return the raw url/headers and
     fail this. The real role helpers are exercised; the gate is not patched."""
-    source, result = await _fetch_all_via_view_all(LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+    source, result = await _fetch_all_via_view_all(LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, allowed_routes)
 
     assert len(result) == 1
     sanitized = result[0]
@@ -6911,6 +6968,8 @@ async def test_list_mcp_servers_sanitized_for_view_only_admin():
     assert sanitized.env_vars is None
     assert sanitized.credentials is None
     assert sanitized.pinned_tools is None
+    assert sanitized.mcp_info.get("owners") == (["catalog-owner"] if metadata_visible else None)
+    assert sanitized.created_at == (datetime(2026, 1, 1) if metadata_visible else None)
     assert source.pinned_tools == _leaky_list_server().pinned_tools
 
     # The source record must never be mutated by sanitization.
@@ -6919,18 +6978,28 @@ async def test_list_mcp_servers_sanitized_for_view_only_admin():
 
 
 @pytest.mark.asyncio
-async def test_list_mcp_servers_full_admin_still_sees_secrets():
-    """The view-only redaction must not over-redact for a FULL PROXY_ADMIN,
-    who needs url/static_headers to populate the edit form. Only the explicit
-    credentials field is cleared for full admins on the list endpoint."""
-    _, result = await _fetch_all_via_view_all(LitellmUserRoles.PROXY_ADMIN)
+@pytest.mark.parametrize(
+    ("allowed_routes", "configuration_visible"),
+    (
+        (None, True),
+        (("/v1/mcp/server",), True),
+        (("mcp_management_routes",), True),
+        (("llm_api_routes",), False),
+        (("llm_api_routes", "/v1/mcp/server/other-entry"), False),
+    ),
+)
+async def test_list_mcp_servers_full_admin_respects_route_scope(
+    allowed_routes: tuple[str, ...] | None, configuration_visible: bool
+) -> None:
+    """Full admins receive configuration only for explicit management requests."""
+    _, result = await _fetch_all_via_view_all(LitellmUserRoles.PROXY_ADMIN, allowed_routes)
 
     assert len(result) == 1
     raw = result[0]
-    assert raw.url == "https://leaky.example.com/mcp?api_key=sk-embedded-in-url"
-    assert raw.static_headers == {"Authorization": "Bearer sk-secret-header"}
+    assert raw.url == ("https://leaky.example.com/mcp?api_key=sk-embedded-in-url" if configuration_visible else None)
+    assert raw.static_headers == ({"Authorization": "Bearer sk-secret-header"} if configuration_visible else None)
     assert raw.credentials is None
-    assert raw.pinned_tools == _leaky_list_server().pinned_tools
+    assert raw.pinned_tools == (_leaky_list_server().pinned_tools if configuration_visible else None)
 
 
 def _make_env_var_server(
@@ -7352,7 +7421,14 @@ class TestListMCPUserEnvVarStatus:
         assert "alice" not in result[0].model_dump_json()
 
     @pytest.mark.asyncio
-    async def test_admin_view_all_flags_missing_fields_without_key_grants(self):
+    @pytest.mark.parametrize("role", (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY))
+    @pytest.mark.parametrize(
+        "allowed_routes",
+        (None, ("/v1/mcp/server", "/v1/mcp/user-env-vars/status")),
+    )
+    async def test_admin_view_all_flags_missing_fields_without_key_grants(
+        self, role: LitellmUserRoles, allowed_routes: tuple[str, ...] | None
+    ) -> None:
         """Regression: the red "user fields missing" card must light up for an
         admin in view_all mode even when their key carries no per-server MCP
         grant. The bulk status feed has to resolve the same server set the
@@ -7382,9 +7458,10 @@ class TestListMCPUserEnvVarStatus:
             ),
         ):
             result = await mgmt_endpoints.list_mcp_user_env_var_status(
-                user_api_key_dict=generate_mock_user_api_key_auth(
+                user_api_key_dict=UserAPIKeyAuth(
                     user_id="admin",
-                    user_role=LitellmUserRoles.PROXY_ADMIN,
+                    user_role=role,
+                    allowed_routes=list(allowed_routes) if allowed_routes is not None else None,
                 )
             )
         assert [s.server_id for s in result] == ["srv-with"]

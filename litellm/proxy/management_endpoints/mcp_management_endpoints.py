@@ -164,6 +164,7 @@ if MCP_AVAILABLE:
         AdminNewMCPServerRequest,
         LiteLLM_MCPServerTable,
         LiteLLM_ObjectPermissionTable,
+        LiteLLMRoutes,
         LitellmUserRoles,
         MakeMCPServersPublicRequest,
         MCPApprovalStatus,
@@ -186,6 +187,7 @@ if MCP_AVAILABLE:
         UserMCPManagementMode,
         is_per_server_oauth_discovery_eligible,
     )
+    from litellm.proxy.auth.route_checks import RouteChecks
     from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy module exports
         _user_api_key_auth_builder,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
         user_api_key_auth,
@@ -800,16 +802,30 @@ if MCP_AVAILABLE:
             )
         return caller_user_id
 
-    def _is_restricted_virtual_key_request(user_api_key_dict: UserAPIKeyAuth) -> bool:
-        """Best-effort detection for route-restricted virtual keys.
+    def _has_explicit_mcp_management_route(allowed_routes: Sequence[str], *, route: str) -> bool:
+        """Match this management request without the inference discovery exception."""
+        if not RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.mcp_management_routes.value):
+            return False
+        for allowed_route in allowed_routes:
+            if allowed_route in LiteLLMRoutes.__members__:
+                if RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes[allowed_route].value):
+                    return True
+            elif route.startswith(allowed_route + "/") or RouteChecks.route_matches_wildcard_pattern(
+                route=route, pattern=allowed_route
+            ):
+                return True
+        return False
 
-        We treat a requestor as a "restricted" virtual key if `allowed_routes`
-        is a non-empty list. This matches the auth gate that blocks routes with
-        the error: "Virtual key is not allowed to call this route...".
-        """
-
+    def _is_restricted_virtual_key_request(user_api_key_dict: UserAPIKeyAuth, *, route: str) -> bool:
+        """Keep discovery sanitization unless this request has an explicit management grant."""
         allowed_routes: Final = getattr(user_api_key_dict, "allowed_routes", None)
-        return isinstance(allowed_routes, list) and len(allowed_routes) > 0
+        if not (isinstance(allowed_routes, list) and len(allowed_routes) > 0):
+            return False
+
+        return not (
+            user_api_key_has_admin_view(user_api_key_dict)
+            and _has_explicit_mcp_management_route(allowed_routes, route=route)
+        )
 
     def _sanitize_mcp_server_for_non_admin(
         mcp_server: LiteLLM_MCPServerTable,
@@ -1367,7 +1383,9 @@ if MCP_AVAILABLE:
         aligned with the cards actually rendered: an admin in view_all mode sees
         every server even when their key carries no per-server MCP grant.
         """
-        if _get_user_mcp_management_mode() == "view_all" and not _is_restricted_virtual_key_request(user_api_key_dict):
+        if _get_user_mcp_management_mode() == "view_all" and not _is_restricted_virtual_key_request(
+            user_api_key_dict, route="/v1/mcp/server"
+        ):
             return await global_mcp_server_manager.get_all_mcp_servers_unfiltered()
 
         aggregated: Final[dict[str, LiteLLM_MCPServerTable]] = {}
@@ -1390,13 +1408,15 @@ if MCP_AVAILABLE:
     async def _user_scoped_servers_for_request(
         user_api_key_dict: UserAPIKeyAuth,
         user_id: str | None,
+        *,
+        route: str,
     ) -> Sequence[LiteLLM_MCPServerTable] | None:
         """The user-scoped list for ``GET /v1/mcp/server?user_id=``, or ``None`` when no user
         scope applies (no user_id, or the user belongs to no team). Only admins may scope to
         another user, and restricted virtual keys may not use the filter at all."""
         if not isinstance(user_id, str) or not user_id.strip():
             return None
-        if _is_restricted_virtual_key_request(user_api_key_dict):
+        if _is_restricted_virtual_key_request(user_api_key_dict, route=route):
             raise HTTPException(
                 status_code=403,
                 detail="Restricted virtual keys cannot query user-scoped MCP servers.",
@@ -1455,7 +1475,8 @@ if MCP_AVAILABLE:
         """
 
         # If team_id is provided, return team-scoped servers + allow_all_keys servers
-        is_restricted_virtual_key: Final = _is_restricted_virtual_key_request(user_api_key_dict)
+        route: Final = "/v1/mcp/server"
+        is_restricted_virtual_key: Final = _is_restricted_virtual_key_request(user_api_key_dict, route=route)
         if team_id is not None and isinstance(team_id, str) and team_id.strip():
             # Restricted virtual keys must not use the team_id filter to
             # bypass their own access limitations.
@@ -1496,7 +1517,7 @@ if MCP_AVAILABLE:
                 await _get_team_scoped_mcp_server_list(sanitized_team_id), key=_mcp_server_display_order
             )
         else:
-            user_scoped_servers: Final = await _user_scoped_servers_for_request(user_api_key_dict, user_id)
+            user_scoped_servers: Final = await _user_scoped_servers_for_request(user_api_key_dict, user_id, route=route)
             servers: Final = (
                 user_scoped_servers
                 if user_scoped_servers is not None
@@ -1581,7 +1602,9 @@ if MCP_AVAILABLE:
         """
         user_mcp_management_mode: Final = _get_user_mcp_management_mode()
 
-        if user_mcp_management_mode == "view_all" and not _is_restricted_virtual_key_request(user_api_key_dict):
+        if user_mcp_management_mode == "view_all" and not _is_restricted_virtual_key_request(
+            user_api_key_dict, route="/v1/mcp/server/health"
+        ):
             servers = await global_mcp_server_manager.get_all_mcp_servers_with_health_unfiltered(server_ids=server_ids)
             return [
                 {
@@ -1981,7 +2004,9 @@ if MCP_AVAILABLE:
 
         client_ip: Final = IPAddressUtils.get_mcp_client_ip(request)
         is_admin_view: Final = user_api_key_has_admin_view(user_api_key_dict)
-        is_restricted_virtual_key: Final = _is_restricted_virtual_key_request(user_api_key_dict)
+        is_restricted_virtual_key: Final = _is_restricted_virtual_key_request(
+            user_api_key_dict, route=f"/v1/mcp/server/{server_id}"
+        )
         resolved: Final = await resolve_mcp_server(
             server_id,
             manager=global_mcp_server_manager,
