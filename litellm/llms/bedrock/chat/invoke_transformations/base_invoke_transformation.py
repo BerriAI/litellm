@@ -23,6 +23,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 )
 from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.anthropic.chat.transformation import ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.bedrock.chat.invoke_handler import make_call, make_sync_call
 from litellm.llms.bedrock.common_utils import BEDROCK_SERVICE_TIER_HEADER, BedrockError
@@ -52,6 +53,7 @@ else:
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 
 _GUARDRAIL_CONFIG_VALIDATOR: Final["TypeAdapter[GuardrailConfigBlock]"] = TypeAdapter(GuardrailConfigBlock)
+_TOOL_NAME_REVERSE_MAP: Final = TypeAdapter[Mapping[str, str] | None](Mapping[str, str] | None)
 
 
 @with_config(ConfigDict(extra="allow", strict=True))
@@ -563,6 +565,9 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
             json_mode=json_mode,
             stream_chunk_size=chunk_size,
             timeout=timeout,
+            tool_name_reverse_map=_TOOL_NAME_REVERSE_MAP.validate_python(
+                litellm_params.get(ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY)
+            ),
         )
         streaming_response: Final = CustomStreamWrapper(
             completion_stream=completion_stream,
@@ -608,6 +613,9 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
             json_mode=json_mode,
             stream_chunk_size=chunk_size,
             timeout=timeout,
+            tool_name_reverse_map=_TOOL_NAME_REVERSE_MAP.validate_python(
+                litellm_params.get(ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY)
+            ),
         )
         streaming_response: Final = CustomStreamWrapper(
             completion_stream=completion_stream,
