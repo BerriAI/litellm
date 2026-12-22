@@ -139,13 +139,15 @@ async def resumable_session_id(
 
 
 async def config_for_installed_version(
-    config: BaseCLIHarnessConfig[object, object], sandbox: Sandbox
+    config: BaseCLIHarnessConfig[object, object], ctx: SessionContext
 ) -> BaseCLIHarnessConfig[object, object]:
-    command: Final = config.get_version_command()
-    if command is None:
+    request: Final = config.get_version_request(ctx)
+    if request is None:
         return config
     try:
-        run: Final = await sandbox.run(command, timeout=HARNESS_VERSION_COMMAND_TIMEOUT_SECONDS)
+        run: Final = await ctx.sandbox.run(
+            request.argv, env=request.env, timeout=HARNESS_VERSION_COMMAND_TIMEOUT_SECONDS
+        )
     except SandboxError as exc:
         verbose_logger.debug("harness: could not read the version of %s: %s", config.get_binary(), exc)
         return config
@@ -177,7 +179,7 @@ class CLIHarnessHandler(BaseHarnessHandler):
             raise HarnessInstallFailed(
                 f"`{binary}` was not found on PATH in the sandbox. Install it with: {self.config.get_install_hint()}"
             )
-        self.config = await config_for_installed_version(self.config, ctx.sandbox)
+        self.config = await config_for_installed_version(self.config, ctx)
         private_dir = await private_dir_for(ctx.sandbox)
         setup = self.config.transform_session_setup(ctx, private_dir)
         for link, cache_subpath in setup.persisted_dirs:

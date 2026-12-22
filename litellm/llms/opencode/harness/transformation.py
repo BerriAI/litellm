@@ -59,6 +59,7 @@ from litellm.llms.base_llm.harness.transformation import (
     HarnessTurnError,
     HarnessTurnRequest,
     HarnessTurnResponse,
+    HarnessVersionRequest,
     event_list,
 )
 from litellm.llms.base_llm.harness.utils import (
@@ -487,8 +488,8 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
     def get_binary(self) -> str:
         return OPENCODE_BINARY
 
-    def get_version_command(self) -> Sequence[str]:
-        return (OPENCODE_BINARY, "--version")
+    def get_version_request(self, ctx: SessionContext) -> HarnessVersionRequest:
+        return HarnessVersionRequest(argv=(OPENCODE_BINARY, "--version"), env=self.get_options(ctx).env)
 
     def for_version(self, version_output: str) -> BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStreamState]:
         version: Final = OPENCODE_MAJOR_VERSION.search(version_output)

@@ -119,6 +119,7 @@ class FakeSandbox:
     failing_subcommand: str | None = None
     run_stdout: str = ""
     version: CompletedRun | SandboxError = field(default_factory=lambda: CompletedRun("1.19.3\n", "", 0))
+    version_by_path: dict[str, CompletedRun] = field(default_factory=dict)
     runs: list[Sequence[str]] = field(default_factory=list)
     run_envs: list[dict[str, str]] = field(default_factory=list)
     tempdirs: int = 0
@@ -129,6 +130,8 @@ class FakeSandbox:
 
     async def run(self, cmd, *, env=None, cwd=None, timeout=None):
         if tuple(cmd) == ("opencode", "--version"):
+            if (env or {}).get("PATH") in self.version_by_path:
+                return self.version_by_path[env["PATH"]]
             if isinstance(self.version, SandboxError):
                 raise self.version
             return self.version
@@ -1011,6 +1014,15 @@ async def test_turn_keeps_pure_unless_opencode_says_it_is_2(version: CompletedRu
     assert turn["cmd"][:3] == ["opencode", "run", "--pure"]
     assert "OPENCODE_DISABLE_PROJECT_CONFIG" not in turn["env"]
     assert "instructions" not in json.loads(turn["env"]["OPENCODE_CONFIG_CONTENT"])
+
+
+async def test_version_is_read_from_the_opencode_that_options_env_puts_on_the_path() -> None:
+    sandbox: Final = FakeSandbox(version_by_path={"/opt/opencode2/bin": OPENCODE_2})
+    handler, ctx, _ = await started(sandbox, options=OpenCodeOptions(env={"PATH": "/opt/opencode2/bin"}))
+    sandbox.outputs.append(fixture_proc("turn1_write_read.jsonl"))
+    await collect(handler, ctx, "hi")
+    assert sandbox.execs[0]["env"]["PATH"] == "/opt/opencode2/bin"
+    assert "--pure" not in sandbox.execs[0]["cmd"]
 
 
 async def test_restart_follows_an_opencode_downgrade() -> None:
