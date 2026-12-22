@@ -8999,10 +8999,10 @@ def test_team_alias_targeting_live_team_deployment_still_rewrites(monkeypatch):
 def test_team_alias_rewrites_the_native_advisor_tool_model_and_no_other_tool():
     from litellm.proxy.litellm_pre_call_utils import _update_advisor_models_if_team_alias_exists
 
-    advisor_tool = {"type": "advisor_20260301", "name": "advisor", "model": "team-alias"}
-    other_tool = {"type": "custom", "name": "lookup", "model": "team-alias"}
-    test_data = {"model": "claude-sonnet-5", "tools": [advisor_tool, other_tool]}
-    user_api_key_dict = UserAPIKeyAuth(
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": "team-alias"}
+    other_tool: Final = {"type": "custom", "name": "lookup", "model": "team-alias"}
+    test_data: Final = {"model": "claude-sonnet-5", "tools": [advisor_tool, other_tool]}
+    user_api_key_dict: Final = UserAPIKeyAuth(
         api_key="test_key", team_id="team-1", team_model_aliases={"team-alias": "shared-advisor"}
     )
 
