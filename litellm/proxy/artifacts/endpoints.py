@@ -1,15 +1,21 @@
-"""JSON routes for artifacts. The dashboard's Artifacts tab and its viewer page are the only clients: a browser
-never loads an artifact's HTML from the gateway as a document."""
+"""Artifact JSON routes and the write-only file transfer for an MCP publish."""
 
-from collections.abc import Mapping
+import asyncio
+from collections.abc import AsyncGenerator, Mapping
 from typing import TYPE_CHECKING, Annotated, Final, Literal, NoReturn, TypeAlias
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
-from pydantic import BaseModel, ConfigDict
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from litellm._logging import verbose_proxy_logger
+from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.artifacts import limits, service
+from litellm.proxy.artifacts import files, limits, service, uploads
+from litellm.proxy.artifacts.domains import ArtifactDomains
+from litellm.proxy.artifacts.files import MAX_FILES
 from litellm.proxy.artifacts.limits import Audience, StoredLimit
 from litellm.proxy.artifacts.service import (
     ARTIFACT_NOT_FOUND,
@@ -22,6 +28,7 @@ from litellm.proxy.artifacts.service import (
     Viewer,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.route_metadata import RouteCategory, route_category
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -37,15 +44,26 @@ class ArtifactListResponse(BaseModel):
     next_offset: int | None = None
     allow_public_links: bool
     allow_sharing_with_everyone: bool
+    recommend_object_storage: bool = False
+    viewer_policy: ArtifactDomains | None = None
+    managed_viewer_fields: tuple[str, ...] = ()
 
 
-def _enabled() -> "tuple[PrismaClient, ArtifactSettings]":
+async def _enabled(*, library: bool = False) -> "tuple[PrismaClient, ArtifactSettings]":
     from litellm.proxy import proxy_server
 
-    settings: Final = service.load_artifact_settings(proxy_server.general_settings_view())
-    if settings is None or proxy_server.prisma_client is None:
+    prisma_client: Final = proxy_server.prisma_client
+    if prisma_client is None:
         raise HTTPException(status_code=404, detail=ARTIFACT_NOT_FOUND)
-    return proxy_server.prisma_client, settings
+    settings: Final = await service.resolve_artifact_settings(prisma_client, proxy_server.current_general_settings())
+    if isinstance(settings, service.ArtifactSettingsError):
+        if settings is service.ArtifactSettingsError.UNAVAILABLE:
+            raise HTTPException(status_code=503, detail=settings.message)
+        detail: Final = (
+            settings.value if library and settings is not service.ArtifactSettingsError.INVALID else ARTIFACT_NOT_FOUND
+        )
+        raise HTTPException(status_code=404, detail=detail)
+    return prisma_client, settings
 
 
 async def _viewer(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> Viewer:
@@ -64,6 +82,8 @@ _UNCACHED: Final = [Depends(_uncached)]
 
 
 def _raise_public(refused: Refused) -> NoReturn:
+    if refused == service.MANAGE_REQUIRES_ADMIN:
+        raise HTTPException(status_code=403, detail=refused.reason)
     if refused == service.STALE_ARTIFACT:
         raise HTTPException(status_code=409, detail=refused.reason)
     raise HTTPException(status_code=404 if refused.not_found else 400, detail=refused.reason)
@@ -90,30 +110,111 @@ async def list_artifacts(
     ],
     offset: Annotated[int, Query(ge=0)] = 0,
     search: str = "",
+    scope: service.ArtifactBrowseScope = "accessible",
 ) -> ArtifactListResponse:
     """A page of the artifacts the caller can open, newest first. ``has_more`` says another page follows, and
     ``next_offset`` is the ``offset`` to ask for it with."""
-    prisma_client, settings = _enabled()
+    prisma_client, settings = await _enabled(library=True)
     viewer: Final = await _viewer(prisma_client, user_api_key_dict)
     sharing: Final = await service.sharing_for(prisma_client, settings)
-    page: Final = await service.list_visible(prisma_client, viewer, sharing, offset=offset, search=search)
+    page: Final = await service.list_visible(prisma_client, viewer, sharing, offset=offset, search=search, scope=scope)
+    if isinstance(page, Refused):
+        _raise_public(page)
+    can_configure: Final = viewer.is_admin and offset == 0 and scope in ("library", "shared")
     return ArtifactListResponse(
+        viewer_policy=sharing.viewer_policy if can_configure else None,
+        managed_viewer_fields=tuple(sorted(settings.viewer_domains.model_fields_set)) if can_configure else (),
         artifacts=page.artifacts,
         has_more=page.has_more,
         next_offset=page.next_offset,
         allow_public_links=sharing.public_links,
         allow_sharing_with_everyone=sharing.everyone,
+        recommend_object_storage=viewer.is_admin and settings.storage_backend == LITELLM_DB_STORAGE_BACKEND_NAME,
     )
 
 
-@router.get("/public/artifact", tags=["artifacts"], dependencies=_UNCACHED)
+@router.get(
+    "/public/artifact",
+    openapi_extra=route_category(RouteCategory.PUBLIC),
+    tags=["artifacts"],
+    dependencies=_UNCACHED,
+)
 async def open_public_artifact(artifact_id: str) -> OpenedArtifact:
     """An artifact its owner made public, for a visitor who is not signed in. Answers 404 for every other
     artifact, and for all of them unless the admin set ``allow_public_links``."""
-    prisma_client, settings = _enabled()
+    prisma_client, settings = await _enabled()
     if not settings.allow_public_links:
         raise HTTPException(status_code=404, detail=ARTIFACT_NOT_FOUND)
     return await _opened(prisma_client, settings, None, artifact_id)
+
+
+async def _bounded_body(request: Request, limit: int) -> AsyncGenerator[bytes, None]:
+    received = 0  # rebind-ok: enforce the total while streaming, even without Content-Length
+    async for chunk in request.stream():
+        received += len(chunk)
+        if received > limit:
+            raise MultiPartException("Upload too large")
+        yield chunk
+
+
+def _upload_error(error: Refused) -> NoReturn:
+    if error == uploads.UNAVAILABLE:
+        raise HTTPException(status_code=503, detail=error.reason)
+    raise HTTPException(status_code=404, detail=error.reason)
+
+
+class _UploadBody(BaseModel, frozen=True):
+    files: tuple[bytes, ...] = Field(min_length=1, max_length=MAX_FILES)
+
+
+@router.post(
+    "/public/artifact/upload",
+    tags=["artifacts"],
+    openapi_extra={
+        **route_category(RouteCategory.PUBLIC),
+        "requestBody": {
+            "required": True,
+            "content": {"multipart/form-data": {"schema": _UploadBody.model_json_schema()}},
+        },
+    },
+)
+async def upload_artifact_files(
+    request: Request, upload_id: Annotated[str, Query(pattern=uploads.UPLOAD_ID)]
+) -> uploads.Completion:
+    """Upload the exact files reserved by litellm_publish_files within five minutes.
+
+    Send one files field per file in the declared order. Do not send gateway credentials.
+    To publish, pass the returned upload_id back to the same MCP tool as the original caller.
+    """
+    await _enabled()
+    reservation: Final = await uploads.pending(upload_id)
+    if isinstance(reservation, Refused):
+        _upload_error(reservation)
+    manifest: Final = reservation.manifest
+    limit: Final = sum(file.size for file in manifest.files) + 64 * 1024
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "multipart/form-data":
+        raise HTTPException(status_code=415, detail="Send multipart/form-data.")
+    try:
+        form: Final = await MultiPartParser(
+            request.headers, _bounded_body(request, limit), max_files=len(manifest.files), max_fields=0
+        ).parse()
+    except (MultiPartException, ValueError) as error:
+        raise HTTPException(status_code=400, detail="Invalid or oversized multipart upload.") from error
+    try:
+        items: Final = form.multi_items()
+        parts: Final = tuple(part for name, part in items if name == "files" and isinstance(part, UploadFile))
+        if len(parts) != len(items) or len(parts) != len(manifest.files):
+            raise HTTPException(status_code=400, detail="Send the declared files in order using the files field.")
+        contents: Final = await asyncio.gather(*(part.read() for part in parts))
+    finally:
+        await form.close()
+    page: Final = await asyncio.to_thread(files.pack, manifest, contents)
+    if isinstance(page, Refused):
+        raise HTTPException(status_code=400, detail=page.reason)
+    refused: Final = await uploads.stage(upload_id, reservation, page)
+    if refused is not None:
+        _upload_error(refused)
+    return uploads.Completion(upload_id=upload_id)
 
 
 @router.get("/artifact/{artifact_id}", tags=["artifacts"], dependencies=_UNCACHED)
@@ -125,7 +226,7 @@ async def open_artifact(
     ],
 ) -> OpenedArtifact:
     """An artifact with its page. One that does not exist and one the caller may not open answer the same 404."""
-    prisma_client, settings = _enabled()
+    prisma_client, settings = await _enabled()
     return await _opened(prisma_client, settings, await _viewer(prisma_client, user_api_key_dict), artifact_id)
 
 
@@ -139,7 +240,7 @@ async def share_artifact(
     ],
 ) -> Artifact:
     """Change who can open an artifact. Only its owner or a proxy admin may."""
-    prisma_client, settings = _enabled()
+    prisma_client, settings = await _enabled()
     viewer: Final = await _viewer(prisma_client, user_api_key_dict)
     updated: Final = await service.update_sharing(prisma_client, settings, viewer, artifact_id, data)
     if isinstance(updated, Refused):
@@ -156,7 +257,7 @@ async def delete_artifact(
     ],
 ) -> Mapping[str, str]:
     """Delete an artifact and its page. Only its owner or a proxy admin may."""
-    prisma_client, settings = _enabled()
+    prisma_client, settings = await _enabled()
     viewer: Final = await _viewer(prisma_client, user_api_key_dict)
     refused: Final = await service.delete(prisma_client, settings, viewer, artifact_id)
     if refused is not None:
@@ -188,8 +289,76 @@ _Caller: TypeAlias = Annotated[
 ]
 
 
-def _for_admin(key: UserAPIKeyAuth) -> "PrismaClient":
-    prisma_client, _ = _enabled()
+class ArtifactCommentInput(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
+
+    body: str = Field(min_length=1, max_length=4000, pattern=r"^[^\x00]+$")
+    parent_id: UUID | None = None
+    anchor: service.CommentAnchor | None = None
+
+
+class ArtifactResolution(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    resolved: bool
+
+
+async def _discussion(artifact_id: str, key: UserAPIKeyAuth) -> tuple[service.Discussion, ArtifactSettings]:
+    client, settings = await _enabled()
+    viewer: Final = await _viewer(client, key)
+    discussion: Final = await service.discussion_for(client, settings, viewer, artifact_id)
+    if discussion is None:
+        _raise_public(service.NOT_FOUND)
+    return discussion, settings
+
+
+@router.get("/artifact/{artifact_id}/comments", tags=["artifacts"], dependencies=_UNCACHED)
+async def list_artifact_comments(artifact_id: str, user_api_key_dict: _Caller) -> service.ArtifactThreads:
+    """List threads with their messages in posting order for a signed-in reader."""
+    discussion, _ = await _discussion(artifact_id, user_api_key_dict)
+    return await discussion.comments()
+
+
+@router.post("/artifact/{artifact_id}/comments", tags=["artifacts"], status_code=201)
+async def add_artifact_comment(
+    artifact_id: str, data: ArtifactCommentInput, user_api_key_dict: _Caller
+) -> Mapping[str, str]:
+    """Comment on the document or a Markdown passage, or reply to an existing thread."""
+    discussion, settings = await _discussion(artifact_id, user_api_key_dict)
+    if data.anchor:
+        if data.parent_id:
+            raise HTTPException(400, "A reply inherits its thread's passage")
+        page: Final = await _opened(discussion.client, settings, discussion.viewer, artifact_id)
+        if page.source.format != "markdown" or page.content_hash != data.anchor.content_hash:
+            raise HTTPException(409, "Select a passage in the current document")
+    saved: Final = await discussion.add(data.body, str(data.parent_id) if data.parent_id else None, data.anchor)
+    if isinstance(saved, Refused):
+        _raise_public(saved)
+    return {"comment_id": saved}
+
+
+@router.patch("/artifact/{artifact_id}/comments/{comment_id}", tags=["artifacts"])
+async def resolve_artifact_comment(
+    artifact_id: str, comment_id: UUID, data: ArtifactResolution, user_api_key_dict: _Caller
+) -> Mapping[str, bool]:
+    """Resolve or reopen a thread as a signed-in reader."""
+    discussion, _ = await _discussion(artifact_id, user_api_key_dict)
+    if not await discussion.resolve((str(comment_id),), data.resolved):
+        raise HTTPException(404, "Thread not found")
+    return {"resolved": data.resolved}
+
+
+@router.delete("/artifact/{artifact_id}/comments/{comment_id}", tags=["artifacts"])
+async def delete_artifact_comment(artifact_id: str, comment_id: UUID, user_api_key_dict: _Caller) -> Mapping[str, str]:
+    """Delete your comment while keeping replies. Artifact editors may also remove other readers' comments."""
+    discussion, _ = await _discussion(artifact_id, user_api_key_dict)
+    if not await discussion.remove(str(comment_id)):
+        raise HTTPException(404, "Comment not found")
+    return {"comment_id": str(comment_id)}
+
+
+async def _for_admin(key: UserAPIKeyAuth) -> "PrismaClient":
+    prisma_client, _ = await _enabled()
     if key.user_role != LitellmUserRoles.PROXY_ADMIN:
         raise HTTPException(status_code=403, detail=_ONLY_ADMINS)
     return prisma_client
@@ -198,7 +367,7 @@ def _for_admin(key: UserAPIKeyAuth) -> "PrismaClient":
 async def _set(
     level: limits.LimitLevel, target_id: str | None, data: SharingLimitUpdate, key: UserAPIKeyAuth
 ) -> StoredLimit:
-    stored: Final = await limits.set_limit(_for_admin(key), level, target_id, data.max_audience, key.user_id)
+    stored: Final = await limits.set_limit(await _for_admin(key), level, target_id, data.max_audience, key.user_id)
     if isinstance(stored, limits.NoSuchTarget):
         raise HTTPException(status_code=404, detail=f"No {stored.level} with the id {stored.target_id!r}")
     if isinstance(stored, limits.Unsaved):
@@ -207,7 +376,7 @@ async def _set(
 
 
 async def _cleared(level: limits.LimitLevel, target_id: str | None, key: UserAPIKeyAuth) -> Mapping[str, str]:
-    unsaved: Final = await limits.clear_limit(_for_admin(key), level, target_id)
+    unsaved: Final = await limits.clear_limit(await _for_admin(key), level, target_id)
     if unsaved is not None:
         raise HTTPException(status_code=_UNSAVED_STATUS[unsaved], detail=unsaved.reason)
     return {"level": level, "target_id": target_id or limits.GATEWAY_LIMIT_ID}
@@ -216,7 +385,7 @@ async def _cleared(level: limits.LimitLevel, target_id: str | None, key: UserAPI
 @router.get("/artifact/sharing_limit/list", tags=["artifacts"], dependencies=_UNCACHED)
 async def list_sharing_limits(user_api_key_dict: _Caller, offset: Annotated[int, Query(ge=0)] = 0) -> SharingLimitList:
     """A page of the sharing limits admins set, the most recently changed first. Proxy admins only."""
-    page, has_more = await limits.list_limits(_for_admin(user_api_key_dict), offset=offset)
+    page, has_more = await limits.list_limits(await _for_admin(user_api_key_dict), offset=offset)
     return SharingLimitList(limits=page, has_more=has_more)
 
 
@@ -230,7 +399,7 @@ async def effective_sharing_limit(
     """The limit that applies to one artifact, or to a page ``user_id`` would publish with a key of ``team_id``,
     and the level it comes from. Proxy admins only."""
     effective: Final = await service.effective_limit(
-        _for_admin(user_api_key_dict), artifact_id=artifact_id, user_id=user_id, team_id=team_id
+        await _for_admin(user_api_key_dict), artifact_id=artifact_id, user_id=user_id, team_id=team_id
     )
     if isinstance(effective, Refused):
         _raise_public(effective)

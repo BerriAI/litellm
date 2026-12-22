@@ -1,4 +1,5 @@
-from typing import Optional
+from collections.abc import Mapping
+from typing import Final, Optional, cast
 
 from litellm.proxy._types import GenerateKeyRequest, LiteLLM_TeamTable
 
@@ -13,11 +14,10 @@ def add_team_member_key_duration(
     if data.user_id is None:  # only apply for team member keys, not service accounts
         return data
 
-    if (
-        team_table.metadata is not None
-        and team_table.metadata.get("team_member_key_duration") is not None
-    ):
-        data.duration = team_table.metadata["team_member_key_duration"]
+    team_metadata: Final = cast("Mapping[str, object] | None", team_table.metadata)
+    team_duration: Final = (team_metadata or {}).get("team_member_key_duration")
+    if isinstance(team_duration, str) and team_duration.strip():
+        data.duration = team_duration
 
     return data
 

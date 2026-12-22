@@ -9,6 +9,7 @@ Docs: https://www.edenai.co/docs
 """
 
 from collections.abc import AsyncIterator, Iterator, Mapping
+from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -17,7 +18,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import set_response_cost_in_hidden_params
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget
 from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler, OpenAIGPTConfig
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import AllMessageValues
@@ -143,3 +144,11 @@ class EdenAIChatConfig(OpenAIGPTConfig):
             raise EdenAIException(status_code=response.status_code, message=response.text, headers=response.headers)
         catalog: Final = _EdenAIModelCatalog.model_validate(response.json())
         return [f"edenai/{model.id}" for model in catalog.data]
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_base=self.get_api_base(target.api_base),
+            api_key=self.get_api_key(target.api_key or litellm.api_key),
+            headers=target.headers or litellm.headers,
+        )

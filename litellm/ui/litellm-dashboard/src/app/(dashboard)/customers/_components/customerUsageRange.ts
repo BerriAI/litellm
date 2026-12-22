@@ -40,8 +40,8 @@ export const customerPresetRange = (preset: Preset, now = new Date()): Range => 
   if (preset === "YTD") return { from: new Date(year, 0, 1), to };
   if (preset === "MTD") return { from: new Date(year, month, 1), to };
   if (preset === "today" || preset === "7d" || preset === "30d") {
-    const days = { today: 0, "7d": 7, "30d": 30 }[preset];
-    return { from: new Date(year, month, day - days), to };
+    const days = { today: 1, "7d": 7, "30d": 30 }[preset];
+    return { from: new Date(year, month, day - (days - 1)), to };
   }
   const targetMonth = preset === "previous" ? month - 1 : month;
   return { from: new Date(year, targetMonth, 1), to: new Date(year, targetMonth + 1, 0, 23, 59, 59) };

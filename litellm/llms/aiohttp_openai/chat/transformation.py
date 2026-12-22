@@ -17,7 +17,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.openai_like.chat.transformation import OpenAILikeChatConfig
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.utils import Choices, ModelResponse
+from litellm.types.utils import Choices, ModelResponse, Usage
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -40,6 +40,7 @@ class _ChatCompletionBody(TypedDict, extra_items=object):
     choices: ReadOnly[JsonValue]
     system_fingerprint: ReadOnly[NotRequired[str | None]]
     service_tier: ReadOnly[NotRequired[str | None]]
+    usage: ReadOnly[NotRequired[JsonValue]]
 
 
 class AiohttpOpenAIChatConfig(OpenAILikeChatConfig):
@@ -93,6 +94,9 @@ class AiohttpOpenAIChatConfig(OpenAILikeChatConfig):
         model_response.model = _json_response.get("model")
         model_response.object = _json_response.get("object")
         model_response.system_fingerprint = _json_response.get("system_fingerprint")
-        if "service_tier" in _json_response:
-            return model_response.model_copy(update={"service_tier": _json_response.get("service_tier")})
-        return model_response
+        usage: Final = _json_response.get("usage")
+        updates: Final[Mapping[str, object]] = {
+            **({"usage": Usage.model_validate(usage)} if isinstance(usage, dict) else {}),
+            **({"service_tier": _json_response.get("service_tier")} if "service_tier" in _json_response else {}),
+        }
+        return model_response.model_copy(update=updates) if updates else model_response
