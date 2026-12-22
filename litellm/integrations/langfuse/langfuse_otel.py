@@ -858,6 +858,12 @@ def _extract_output_items(response_obj: _Gettable) -> str | None:
     return safe_dumps(list(rendered), ensure_ascii=False) if rendered else None
 
 
+def _joined_part_text(parts: tuple[object, ...], part_type: str, field: str) -> str | None:
+    typed_parts: Final = (part for part in parts if _attr(part, "type") == part_type)
+    texts: Final = tuple(text for part in typed_parts if isinstance(text := _attr(part, field), str))
+    return "".join(texts) if texts else None
+
+
 def _output_items(item: object) -> tuple[dict[str, object], ...]:
     item_type: Final = _attr(item, "type")
     if item_type == "reasoning":
@@ -870,16 +876,18 @@ def _output_items(item: object) -> tuple[dict[str, object], ...]:
             if hasattr(summary, "text")
         )
     if item_type == "message":
-        content_items: Final = _attr(item, "content", [{}])
-        first_content: Final = (
-            content_items[0]
-            if isinstance(content_items, Sequence) and not isinstance(content_items, (str, bytes)) and content_items
-            else {}
+        content_items: Final = _attr(item, "content")
+        parts: Final[tuple[object, ...]] = (
+            (*content_items,)
+            if isinstance(content_items, Sequence) and not isinstance(content_items, (str, bytes))
+            else ()
         )
+        refusal: Final = _joined_part_text(parts, "refusal", "refusal")
         return (
             {
                 "role": _attr(item, "role", "assistant"),
-                "content": _attr(first_content, "text", ""),
+                "content": _joined_part_text(parts, "output_text", "text") or "",
+                **({} if refusal is None else {"refusal": refusal}),
             },
         )
     if item_type == "function_call":

@@ -1711,9 +1711,9 @@ def function_setup(
 
         if add_breadcrumb:
             try:
-                from litellm.litellm_core_utils.core_helpers import safe_deep_copy
+                from litellm.litellm_core_utils.core_helpers import safe_deep_copy, with_parent_otel_span_hidden
 
-                details_to_log = safe_deep_copy(kwargs)
+                details_to_log = safe_deep_copy(with_parent_otel_span_hidden(kwargs))
             except Exception:
                 details_to_log = kwargs
 
