@@ -728,7 +728,7 @@ def scim_id_gateway(session_gateway: Gateway, tmp_path_factory: pytest.TempPathF
     directory: Final = tmp_path_factory.mktemp("scim-user-id")
     config: Final = JSON_OBJECT.validate_python(yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text()))
     path: Final = directory / "scim-user-id.yaml"
-    path.write_text(yaml.safe_dump({**config, "scim_settings": {"user_name_attribute": "user_id"}}))
+    path.write_text(yaml.safe_dump({**config, "scim_settings": {"attribute_mapping": {"userName": "user_id"}}}))
     with owned_proxy_process(session_gateway, directory, {}, config=path, workers=2) as owned:
         yield owned.gateway
 

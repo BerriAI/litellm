@@ -6408,6 +6408,99 @@ async def test_delete_verification_tokens_leaves_unowned_cache_entries_alone_on_
     assert fake.published == [(hashed_token, None, None), (resource.key, None, None)]
 
 
+_TEAMMATE: Final = UserAPIKeyAuth(
+    user_id="teammate", api_key="teammate-key", user_role=LitellmUserRoles.INTERNAL_USER.value
+)
+_OUTSIDER: Final = UserAPIKeyAuth(
+    user_id="outsider", api_key="outsider-key", user_role=LitellmUserRoles.INTERNAL_USER.value
+)
+
+
+def _service_account(team_id: str) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(api_key="service-account-key", team_id=team_id, metadata={"service_account_id": "ci"})
+
+
+async def _delete_one_key(
+    monkeypatch: pytest.MonkeyPatch,
+    caller: UserAPIKeyAuth,
+    key_team_id: str | None,
+    team_member_permissions: list[str] | None,
+) -> AsyncMock:
+    hashed_token: Final = hash_token("sk-" + uuid4().hex)
+    key_row: Final = _owned_key_row(hashed_token).model_copy(update={"user_id": "key-owner", "team_id": key_team_id})
+    prisma_client: Final = _prisma_with_key_row(key_row)
+    team: Final = LiteLLM_TeamTableCachedObj(
+        team_id="team-a",
+        members_with_roles=[Member(user_id="key-owner", role="user"), Member(user_id="teammate", role="user")],
+        team_member_permissions=team_member_permissions,
+    )
+
+    async def get_team(*, team_id: str, **_: object) -> LiteLLM_TeamTableCachedObj | None:
+        return (
+            team
+            if team_id == team.team_id
+            else LiteLLM_TeamTableCachedObj(team_id=team_id, team_member_permissions=team_member_permissions)
+        )
+
+    monkeypatch.setattr("litellm.proxy.management_endpoints.key_management_endpoints.get_team_object", get_team)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
+    _ = _install_channel(monkeypatch, Worker(UserApiKeyCache()))
+    _ = await delete_verification_tokens(
+        tokens=[hashed_token], user_api_key_cache=UserApiKeyCache(), user_api_key_dict=caller
+    )
+    return prisma_client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", [_TEAMMATE, _service_account("team-a")], ids=["team_member", "service_account"])
+async def test_delete_verification_tokens_honors_the_team_key_delete_permission(
+    monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth
+) -> None:
+    prisma_client: Final = await _delete_one_key(
+        monkeypatch, caller=caller, key_team_id="team-a", team_member_permissions=["/key/delete"]
+    )
+
+    assert prisma_client.delete_data.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "key_team_id", "team_member_permissions"),
+    [
+        (_TEAMMATE, "team-a", None),
+        (_TEAMMATE, "team-a", ["/key/update", "/key/regenerate"]),
+        (_service_account("team-a"), "team-a", ["/key/generate", "/key/update"]),
+        (_OUTSIDER, "team-a", ["/key/delete"]),
+        (_TEAMMATE, "team-b", ["/key/delete"]),
+        (_service_account("team-a"), "team-b", ["/key/delete"]),
+        (_TEAMMATE, None, ["/key/delete"]),
+        (_service_account("team-a"), None, ["/key/delete"]),
+    ],
+    ids=[
+        "team_member_default_permissions",
+        "team_member_without_delete_permission",
+        "service_account_without_delete_permission",
+        "non_member",
+        "team_member_other_team_key",
+        "service_account_other_team_key",
+        "team_member_personal_key",
+        "service_account_personal_key",
+    ],
+)
+async def test_delete_verification_tokens_refuses_a_key_outside_the_team_key_delete_permission(
+    monkeypatch: pytest.MonkeyPatch,
+    caller: UserAPIKeyAuth,
+    key_team_id: str | None,
+    team_member_permissions: list[str] | None,
+) -> None:
+    with pytest.raises(HTTPException) as refused:
+        _ = await _delete_one_key(
+            monkeypatch, caller=caller, key_team_id=key_team_id, team_member_permissions=team_member_permissions
+        )
+
+    assert refused.value.status_code == 403, refused.value.detail
+
+
 @pytest.mark.asyncio
 async def test_delete_key_fn_persists_deleted_keys(monkeypatch):
     from litellm.proxy._types import KeyRequest
@@ -16049,6 +16142,7 @@ class TestAllowedRoutesCallerPermission:
             )
         assert exc_info.value.status_code == 403
         assert "allowed_routes" in str(exc_info.value.detail)
+        assert "`management` key type" in str(exc_info.value.detail)
 
     def test_helper_rejects_when_provided_and_none_without_typeerror(self):
         """`_check_allowed_routes_caller_permission` returns a 403 (not a
@@ -21653,6 +21747,64 @@ def test_owner_cannot_change_the_routes_a_key_got_from_default_key_generate_para
     )
 
     assert _owner_route_update_status(existing, incoming) == expected_status
+
+
+@pytest.mark.parametrize(
+    ("existing", "incoming"),
+    [
+        (["management_routes"], ["llm_api_routes"]),
+        (["management_routes"], []),
+        (["info_routes"], ["llm_api_routes"]),
+        (["llm_api_routes"], ["management_routes"]),
+    ],
+    ids=["management_to_ai_apis", "management_to_full_access", "read_only_to_ai_apis", "ai_apis_to_management"],
+)
+def test_owner_route_update_refusal_names_proxy_admins_without_key_type_advice(
+    existing: list[str], incoming: list[str]
+) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import (
+        _enforce_allowed_routes_update_permission,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        _enforce_allowed_routes_update_permission(
+            data=UpdateKeyRequest(key="sk-owned", allowed_routes=incoming),
+            existing_key_row=LiteLLM_VerificationToken(
+                token="hashed-owned", user_id="internal-user", allowed_routes=existing
+            ),
+            user_api_key_dict=UserAPIKeyAuth(user_id="internal-user", user_role=LitellmUserRoles.INTERNAL_USER),
+        )
+
+    detail: Final = str(exc_info.value.detail)
+    assert exc_info.value.status_code == 403
+    assert "Only proxy admins" in detail
+    assert "key_type" not in detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "data",
+    (
+        RegenerateKeyRequest(key="sk-owned", key_type=LiteLLMKeyType.MANAGEMENT),
+        RegenerateKeyRequest(key="sk-owned", allowed_routes=["management_routes"]),
+    ),
+    ids=("key_type", "allowed_routes"),
+)
+async def test_regenerate_refusal_names_management_without_suggesting_other_key_types(
+    data: RegenerateKeyRequest,
+) -> None:
+    with pytest.raises(ProxyException) as exc_info:
+        await regenerate_key_fn(
+            key=None,
+            data=data,
+            user_api_key_dict=UserAPIKeyAuth(user_id="internal-user", user_role=LitellmUserRoles.INTERNAL_USER),
+            litellm_changed_by=None,
+        )
+
+    message: Final = str(exc_info.value.message)
+    assert int(exc_info.value.code) == 403
+    assert "Only proxy admins" in message and "`management` key type" in message
+    assert not any(preset in message for preset in ("llm_api", "read_only"))
 
 
 @pytest.mark.asyncio

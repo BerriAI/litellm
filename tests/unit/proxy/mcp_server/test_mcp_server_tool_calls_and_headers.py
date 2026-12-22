@@ -8309,7 +8309,9 @@ async def test_execute_mcp_tool_rest_server_id_injects_requested_server_credenti
     """REST server_id must inject the requested server's auth, not a URL-collision peer's."""
     from mcp.types import TextContent
 
+    from litellm.caching.caching import DualCache
     from litellm.proxy.mcp_server import server as mcp_module
+    from litellm.proxy.utils import ProxyLogging
 
     requested_server = MCPServer(
         server_id="requested-server-id",
@@ -8373,7 +8375,7 @@ async def test_execute_mcp_tool_rest_server_id_injects_requested_server_credenti
             "get_tool",
             return_value=None,
         ),
-        patch("litellm.proxy.proxy_server.proxy_logging_obj", None),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache())),
     ):
         await mcp_operations.execute_mcp_tool(
             name="echo",
