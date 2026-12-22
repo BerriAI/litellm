@@ -982,3 +982,14 @@ def test_exit_sends_the_queue_before_it_waits_for_a_stuck_timed_upload(
 
     assert ["last"] in _sent_names(route)
     assert logger.log_queue == []
+
+
+def test_a_run_logged_by_a_later_exit_hook_is_still_sent(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://langsmith.example/api/v1/runs/batch").respond(202)
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+    logger.log_success_event(_sync_event("before"), None, None, None)
+
+    logger._flush_at_exit()
+    logger.log_success_event(_sync_event("after"), None, None, None)
+
+    assert _sent_names(route) == [["before"], ["after"]]

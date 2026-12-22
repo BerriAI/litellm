@@ -117,6 +117,7 @@ class LangsmithLogger(CustomBatchLogger):
         self._sync_pid: int | None = None
         self._sync_flusher: threading.Thread | None = None
         self._exiting = threading.Event()
+        self._exit_deadline: float | None = None
         self._flush_task: asyncio.Task[None] | None = self._start_periodic_flush_task()
 
     def _start_periodic_flush_task(self) -> asyncio.Task[None] | None:
@@ -322,7 +323,10 @@ class LangsmithLogger(CustomBatchLogger):
             )
             verbose_logger.debug("Langsmith, event added to queue. Will flush in %s seconds...", self.flush_interval)
 
-            if len(self.log_queue) >= self.batch_size:
+            if self._exit_deadline is not None:
+                # Another exit hook logged this after ours ran, so nothing else would send it
+                self._send_queue_sync(self._exit_deadline)
+            elif len(self.log_queue) >= self.batch_size:
                 self._send_batch()
             else:
                 self._start_sync_flusher()
@@ -446,7 +450,7 @@ class LangsmithLogger(CustomBatchLogger):
         langsmith_tenant_id: Final = credentials.get("LANGSMITH_TENANT_ID")
         url: Final = self._add_endpoint_to_url(credentials["LANGSMITH_BASE_URL"], "runs/batch")
         headers: Final = {
-            "x-api-key": credentials["LANGSMITH_API_KEY"],
+            "x-api-key": credentials["LANGSMITH_API_KEY"] or "",
             "Content-Type": "application/json",
             **({"x-tenant-id": langsmith_tenant_id} if langsmith_tenant_id else {}),
         }
@@ -506,7 +510,7 @@ class LangsmithLogger(CustomBatchLogger):
         except (httpx.TransportError, litellm.Timeout):
             verbose_logger.exception("Langsmith Layer Error - %s", traceback.format_exc())
             return True
-        except Exception:
+        except Exception:  # noqa: BLE001  # a tracing failure must not reach the caller or end the flush thread
             verbose_logger.exception("Langsmith Layer Error - %s", traceback.format_exc())
         return False
 
@@ -632,6 +636,7 @@ class LangsmithLogger(CustomBatchLogger):
         if self._sync_pid != os.getpid():
             return
         deadline: Final = time.monotonic() + EXIT_FLUSH_TIMEOUT_SECONDS
+        self._exit_deadline = deadline
         flusher: Final = self._sync_flusher
         self._exiting.set()
         self._send_queue_sync(deadline)
