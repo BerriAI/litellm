@@ -9,25 +9,21 @@ use std::{
 };
 
 use axum::{http::StatusCode, response::Response};
-use futures_util::StreamExt;
 use litellm_framer::sse::SseBlock;
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::AuthzDenial;
 use litellm_host::interceptors::Cost;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
-use litellm_router_core::{Deployment, RouterResponse};
+use litellm_router_core::Deployment;
 use serde_json::{Map, Value};
-use tokio::sync::oneshot;
 
 use crate::{
     Ended, Error, Gateway, Host,
-    headers::Routing,
     observed_stream::BlockWatcher,
-    record::{self, AttemptRecord, CallFailure, ServedDeployment},
+    record::{self, CallFailure},
     routing::RouteChunks,
     serve::Endpoint,
-    stream_event::{Counts, Read},
-    stream_hold::Chunks,
+    stream_event::Counts,
     stream_outcome::{self, Outcome, StreamFailure},
 };
 
@@ -146,7 +142,8 @@ pub enum Ending {
     StreamBroke { charge: Charge, cause: CallFailure },
     /// The client dropped its stream after some of it was read, which is charged as served.
     Disconnected(ServedCall),
-    /// The client dropped its stream before anything of it was read.
+    /// Its stream was dropped before anything of it was read, which only a shutdown that does not
+    /// wait for it does, since `client_left.rs` reads a stream its client leaves unread.
     Abandoned,
     /// A limit refused it before its body was read.
     RefusedBeforeBody(Refusal),
@@ -217,8 +214,9 @@ pub struct ServedCall {
 ///
 /// A stream the client drops before its end tells `succeeded` with what was read of it, once any
 /// of it was read, as Python logs the chunks its stream wrapper read when its client disconnects.
-/// One dropped before anything of it was read tells neither, so a callback that holds something
-/// for the call gives it back when its state for the request is dropped.
+/// A call whose client leaves before that runs on without it (`client_left.rs`) and tells the
+/// hooks how it ended all the same. A callback that holds something for the call still gives it
+/// back when its state for the request is dropped, since a shutdown can end a call untold.
 /// Accepted difference: an attempt a retry or a fallback answered for is not logged as a
 /// failure, since the route only hears how its call ended.
 pub trait CallHooks: Send + Sync + 'static {
@@ -335,112 +333,6 @@ impl StreamSeen {
     }
 }
 
-/// A stream `routing::call` holds while another attempt may still answer in its place, with what
-/// the hold read of it so far. The call's record keeps it until `post_call` watches the stream, so
-/// a call dropped before then is charged as served with it (`serve::ChargedIfDropped`), as
-/// Python's stream wrapper logs the chunks it held when its client disconnects.
-pub(crate) struct HeldStream {
-    routing: Routing,
-    model_group: String,
-    attempt: AttemptRecord,
-    /// What the blocks read so far counted, `None` before the first arrived.
-    counted: Option<Counts>,
-    seen: StreamSeen,
-    /// Closes once the stream is dropped, by which time a meter inside it has settled.
-    dropped: oneshot::Receiver<()>,
-}
-
-impl HeldStream {
-    /// What is kept of the stream of the attempt that served `routed` while it is held, and what
-    /// the stream carries until it is dropped (`kept_alive`).
-    pub(crate) fn of<R>(
-        routed: &RouterResponse<(R, AttemptRecord)>,
-    ) -> (oneshot::Sender<()>, Self) {
-        let (alive, dropped) = oneshot::channel::<()>();
-        let held = Self {
-            routing: Routing::from_routed(routed),
-            model_group: routed.model_group.clone(),
-            attempt: routed.output.response.1.clone(),
-            counted: None,
-            seen: StreamSeen::default(),
-            dropped,
-        };
-        (alive, held)
-    }
-
-    /// `chunks` carrying `alive` until they are dropped.
-    pub(crate) fn kept_alive<E: Send + 'static>(
-        chunks: Chunks<E>,
-        alive: oneshot::Sender<()>,
-    ) -> Chunks<E> {
-        chunks
-            .map(move |block| {
-                let _alive = &alive;
-                block
-            })
-            .boxed()
-    }
-
-    pub(crate) fn see(
-        &mut self,
-        block: &SseBlock,
-        read: Read,
-        response_id: fn(&str) -> Option<String>,
-    ) {
-        let counted = self.counted.unwrap_or_default();
-        let usage = block
-            .event
-            .as_ref()
-            .and_then(|event| read(&event.data).usage);
-        self.counted = Some(usage.map_or(counted, |usage| usage.over(counted)));
-        self.seen.see(block, response_id);
-    }
-
-    /// Whether any of the stream was read, so a call dropped with it is charged.
-    pub(crate) fn read(&self) -> bool {
-        self.counted.is_some()
-    }
-
-    pub(crate) fn deployment(&self) -> &Deployment {
-        &self.attempt.deployment
-    }
-
-    /// Ends the call as one the client dropped with this stream, once the stream is dropped: the
-    /// attempt that served it goes into the call's record, by `served_deployment`, and it is
-    /// charged what the hold read.
-    pub(crate) async fn charge<K: CallHooks>(
-        self,
-        hooks: Arc<K>,
-        usage: fn(Counts) -> Option<ChatCompletionsUsage>,
-        served_deployment: ServedDeployment,
-    ) {
-        let Self {
-            routing,
-            model_group,
-            attempt,
-            counted,
-            seen,
-            dropped,
-            ..
-        } = self;
-        let _ = dropped.await;
-        let charge = Charge::for_stream(counted.unwrap_or_default(), attempt.cost.clone(), usage);
-        let deployment = attempt.deployment.clone();
-        record::write(|entries| {
-            entries.record_routing(routing, Some(served_deployment), attempt);
-            entries.stream_response = true;
-        });
-        let served = ServedCall {
-            model_group,
-            deployment,
-            response_id: seen.response_id.into_inner(),
-            charge,
-            first_event: seen.first_event.into_inner(),
-        };
-        end(&*hooks, Ending::Disconnected(served)).await;
-    }
-}
-
 /// Runs the post-call hooks on the `outcome` that served a call of route `E`, which `served` says
 /// served it. A complete answer tells what it counted now, and a stream is watched by
 /// [`watch_stream`], which tells how it went once it ends.
@@ -468,7 +360,6 @@ pub(crate) async fn post_call<E: Endpoint, K: CallHooks>(
         });
     };
     hooks.response_headers().await;
-    record::write(|entries| entries.held = None);
     watch_stream::<E, K>(chunks, hooks.clone(), served);
     // The stream's success log is written by its stage when it ends, not here.
     Ok(PostCall { success_log: None })

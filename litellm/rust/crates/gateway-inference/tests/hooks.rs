@@ -311,20 +311,25 @@ async fn a_stream_the_client_drops_after_its_first_event_is_logged_once_with_wha
     drop(body);
 
     let seen = recording.seen(4).await;
-    let mut disconnected = ended("success", 3, 1, 0);
-    disconnected["FailedWith"] = Value::from("ClientDisconnected");
     assert_eq!(
         (hooks(&seen), seen.last().map(|(_, read)| read.clone())),
         (
             vec![Hook::PreCall, Hook::ResponseHeaders, Hook::AttemptEnded],
-            Some(disconnected)
+            Some(disconnected())
         )
     );
 }
 
+/// What the success log reads of a [`STREAM`] whose client left after or before its first event.
+fn disconnected() -> Value {
+    let mut disconnected = ended("success", 3, 1, 0);
+    disconnected["FailedWith"] = Value::from("ClientDisconnected");
+    disconnected
+}
+
 #[rstest]
 #[tokio::test]
-async fn a_stream_the_client_drops_before_its_first_event_tells_neither_log() {
+async fn a_stream_the_client_drops_before_its_first_event_is_logged_with_what_was_read_of_it() {
     let upstream =
         upstream_returning(ResponseTemplate::new(200).set_body_raw(STREAM, "text/event-stream"))
             .await;
@@ -332,9 +337,74 @@ async fn a_stream_the_client_drops_before_its_first_event_tells_neither_log() {
 
     drop(send_message(app(&upstream, &recording), true).await);
 
+    let seen = recording.seen(3).await;
     assert_eq!(
-        hooks(&recording.seen(3).await),
-        vec![Hook::PreCall, Hook::ResponseHeaders]
+        (hooks(&seen), seen.last().map(|(_, read)| read.clone())),
+        (
+            vec![Hook::PreCall, Hook::ResponseHeaders, Hook::AttemptEnded],
+            Some(disconnected())
+        )
+    );
+}
+
+/// The provider bills a request it was sent whether or not the client waits for the answer, so
+/// the call runs on and is logged as Python logs it.
+#[rstest]
+#[case::a_stream(
+    true,
+    ResponseTemplate::new(200).set_body_raw(STREAM, "text/event-stream"),
+    Hook::AttemptEnded,
+    disconnected()
+)]
+#[case::an_error(
+    false,
+    ResponseTemplate::new(400).set_body_json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": "no"}})),
+    Hook::PostCallFailure,
+    json!({"Outcome": "failure"})
+)]
+#[tokio::test]
+async fn a_call_whose_client_leaves_before_the_provider_answers_is_logged_once_it_does(
+    #[case] stream: bool,
+    #[case] answer: ResponseTemplate,
+    #[case] hook: Hook,
+    #[case] expected: Value,
+) {
+    let upstream = upstream_returning(answer.set_delay(Duration::from_millis(400))).await;
+    let recording = Recording::silent();
+
+    let left = tokio::time::timeout(
+        Duration::from_millis(100),
+        send_message(app(&upstream, &recording), stream),
+    )
+    .await;
+
+    assert!(left.is_err(), "the answer arrived before the client left");
+    let told = |seen: &[(Hook, Value)]| {
+        seen.iter()
+            .filter(|(told, _)| *told == hook)
+            .map(|(_, read)| {
+                let read = read.as_object().unwrap();
+                expected
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(|name| (name.clone(), read[name].clone()))
+                    .collect::<Map<_, _>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..200 {
+        if !told(&recording.seen.lock()).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        told(&recording.seen.lock())
+            .into_iter()
+            .map(Value::Object)
+            .collect::<Vec<_>>(),
+        vec![expected.clone()]
     );
 }
 
