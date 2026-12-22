@@ -14,6 +14,7 @@ import re
 import traceback
 from typing import ClassVar, Final
 
+import httpx
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
@@ -358,5 +359,14 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
             # Attempt to send a single message
             await self._send_message_or_raise(standard_logging_object)
             return IntegrationHealthCheckStatus(status="healthy", error_message=None)
+        except httpx.HTTPStatusError as e:
+            verbose_logger.exception("SQS health check failed: %s", e)
+            return IntegrationHealthCheckStatus(
+                status="unhealthy", error_message=f"SQS answered the test message with status {e.response.status_code}"
+            )
         except Exception as e:
-            return IntegrationHealthCheckStatus(status="unhealthy", error_message=str(e))
+            verbose_logger.exception("SQS health check failed: %s", e)
+            return IntegrationHealthCheckStatus(
+                status="unhealthy",
+                error_message=f"The test message was not sent ({type(e).__name__}). See the proxy logs for details",
+            )

@@ -456,8 +456,8 @@ async def test_strip_base64_preserves_responses_api_input_and_output_text() -> N
     ("queue_status", "queue_url", "expected_status", "expected_error"),
     [
         (200, "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue", "healthy", None),
-        (403, "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue", "unhealthy", "403"),
-        (200, None, "unhealthy", "sqs_queue_url not set"),
+        (403, "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue", "unhealthy", "status 403"),
+        (200, None, "unhealthy", "not sent (ValueError)"),
     ],
     ids=["accepted", "rejected by the queue", "no queue configured"],
 )
@@ -485,3 +485,4 @@ async def test_async_health_check_reports_whether_the_test_message_was_delivered
 
     assert health["status"] == expected_status
     assert (health["error_message"] is None) if expected_error is None else (expected_error in health["error_message"])
+    assert "123456789012" not in str(health["error_message"])
