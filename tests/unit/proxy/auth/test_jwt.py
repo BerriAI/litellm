@@ -412,6 +412,9 @@ async def _user_teams_never_read() -> tuple[str, ...]:
     [
         pytest.param(_PLURAL_CLAIM, {"groups": ["a", "b"]}, _user_teams_never_read, ("a", "b"), id="plural_claim"),
         pytest.param(
+            _PLURAL_CLAIM, {"groups": ["b", "a"]}, _user_teams_never_read, ("a", "b"), id="plural_claim_out_of_order"
+        ),
+        pytest.param(
             _PLURAL_CLAIM_OR_DB_TEAMS,
             {"groups": ["a", "b"]},
             _user_teams_never_read,

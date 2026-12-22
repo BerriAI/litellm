@@ -77,8 +77,7 @@ async def model_selected_teams(
     user_teams: Callable[[], Awaitable[Sequence[str]]],
 ) -> tuple[str, ...]:
     """The teams `authorize_jwt` picks `auth.team_id` from by the request's model, in the order it tries them,
-    as `claimed_team` and `db_team_fallback` in gateway-auth-core do. Empty when the token names one team
-    whatever the model, or maps to a virtual key."""
+    as `claimed_team` and `db_team_fallback` in gateway-auth-core do. Empty when auth chose the team another way."""
     if not auth.jwt_claims or auth.token is not None or auth.agent_id is not None:
         return ()
     mapped: Final = claims(auth.jwt_claims, litellm_jwtauth)
