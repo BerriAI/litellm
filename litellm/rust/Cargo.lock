@@ -4270,6 +4270,7 @@ dependencies = [
  "litellm-auth",
  "litellm-auth-aws",
  "litellm-auth-store",
+ "litellm-cache-memory",
  "litellm-cache-redis",
  "litellm-cache-response",
  "litellm-call-scope",
