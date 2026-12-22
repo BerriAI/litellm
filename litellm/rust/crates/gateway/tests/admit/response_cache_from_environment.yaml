@@ -1,5 +1,4 @@
-# cache: true with no cache_params is a Redis cache Python builds from REDIS_*, which the native
-# app does not serve yet.
+# cache: true with no cache_params is a Redis cache built from REDIS_*, as Python builds it.
 config:
   model_list:
     - model_name: claude
@@ -10,11 +9,11 @@ config:
     cache: true
   general_settings:
     master_key: gateway-key
+  environment_variables:
+    REDIS_HOST: 127.0.0.1
 
 requests:
   - name: plain
     headers: {authorization: Bearer gateway-key}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: python
-    reason: settings
-    over: litellm_settings.cache
+    expect: rust

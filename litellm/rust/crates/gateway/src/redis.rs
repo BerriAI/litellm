@@ -1,7 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
+use litellm_cache_memory::InMemoryCache;
 use litellm_cache_redis::RedisCache;
-use litellm_cache_response::{ResponseCache, ResponseCacheCodec, ResponseCacheConfig};
+use litellm_cache_response::{
+    CacheEntry, ResponseCache, ResponseCacheCodec, ResponseCacheConfig, ResponseCacheService,
+};
 use litellm_callbacks_prometheus::services::Services;
 use litellm_circuit_breaker::Config as BreakerConfig;
 use litellm_config::{CacheMode, CacheSettings, Config, Environment, RedisSettings};
@@ -18,6 +21,7 @@ use litellm_redis_resolve::{Expected, Surface};
 use litellm_redis_store::{Remote, RouterTiers};
 use litellm_redis_types::Resolution;
 use litellm_secrets::SecretResolver;
+use parking_lot::Mutex;
 use serde::Deserialize;
 
 use crate::{Error, Resources, services::RedisCalls};
@@ -40,6 +44,26 @@ pub struct RedisClients {
     /// The Redis `router_settings` names, else the coordination Redis, which the proxy attaches to
     /// a router that names none.
     pub router: Option<RedisClient>,
+    pub response_memory: Arc<ResponseMemory>,
+}
+
+/// The answers a `type: local` response cache holds, kept while the configs a process serves give
+/// them the same expiry, as the proxy keeps its cache when a reload only changes its models.
+#[derive(Default)]
+pub struct ResponseMemory(Mutex<Option<(Duration, Arc<InMemoryCache<CacheEntry>>)>>);
+
+impl ResponseMemory {
+    fn expiring_after(&self, ttl: Duration) -> Arc<InMemoryCache<CacheEntry>> {
+        let mut held = self.0.lock();
+        match &*held {
+            Some((held_ttl, cache)) if *held_ttl == ttl => cache.clone(),
+            _ => {
+                let cache = Arc::new(InMemoryCache::new(None, Some(ttl)));
+                *held = Some((ttl, cache.clone()));
+                cache
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -59,7 +83,7 @@ enum Target {
 pub(crate) async fn plan(config: &Config, secrets: &SecretResolver) -> Result<Plan, Error> {
     let router = resolve(Surface::Router(&config.router_settings.redis), secrets).await?;
     let response_cache = match redis_cache_params(config) {
-        Some(settings) => resolve(Surface::CacheParams(settings), secrets).await?,
+        Some(settings) => resolve(Surface::CacheParams(&settings), secrets).await?,
         None => None,
     };
     let coordination = match &config.general_settings.coordination_redis {
@@ -158,6 +182,7 @@ pub(crate) async fn connect(
         transaction_buffer,
         response_cache,
         router,
+        response_memory: Arc::default(),
     })
 }
 
@@ -188,24 +213,39 @@ pub(crate) fn routing(redis: &RedisClients, environment: &Environment) -> Routin
     RoutingCache::new(remote, router_tiers(environment))
 }
 
-/// The response cache `/v1/messages` is served from: the `cache_params` Redis, while its settings
-/// cache Messages calls without the caller opting in, as `litellm.Cache` would.
+/// The response cache `/v1/messages` is served from: the `cache_params` Redis, or for a
+/// `type: local` cache this process's [`ResponseMemory`], while its settings cache Messages calls without the caller opting in, as `litellm.Cache` would.
 pub(crate) fn response_caching(config: &Config, redis: &RedisClients) -> Option<ResponseCaching> {
-    let client = redis.response_cache.clone()?;
-    let settings = redis_cache_params(config)?.response_cache().ok()?;
-    let cached = settings.mode == CacheMode::DefaultOn && settings.caches(MESSAGES_CALL_TYPE);
-    cached.then(|| ResponseCaching {
-        service: Arc::new(
+    let backend = config.litellm_settings.response_cache()?;
+    let settings = match &*backend {
+        CacheSettings::Redis(settings) => settings.response_cache(),
+        CacheSettings::Local(settings) => settings.response_cache(),
+        CacheSettings::Other(_) => return None,
+    }
+    .ok()
+    .filter(|settings| {
+        settings.mode == CacheMode::DefaultOn && settings.caches(MESSAGES_CALL_TYPE)
+    })?;
+    let keys = ResponseCacheConfig {
+        namespace: RESPONSE_CACHE_PREFIX.to_owned(),
+        max_entry_bytes: usize::MAX,
+    };
+    let service: Arc<dyn ResponseCacheService> = match &*backend {
+        CacheSettings::Local(_) => Arc::new(
+            ResponseCache::new(redis.response_memory.expiring_after(settings.ttl))
+                .with_config(keys),
+        ),
+        CacheSettings::Redis(_) | CacheSettings::Other(_) => Arc::new(
             ResponseCache::new(Arc::new(RedisCache::new(
-                client,
+                redis.response_cache.clone()?,
                 ResponseCacheCodec,
                 settings.ttl,
             )))
-            .with_config(ResponseCacheConfig {
-                namespace: RESPONSE_CACHE_PREFIX.to_owned(),
-                max_entry_bytes: usize::MAX,
-            }),
+            .with_config(keys),
         ),
+    };
+    Some(ResponseCaching {
+        service,
         max_messages: settings.max_messages,
     })
 }
@@ -246,7 +286,7 @@ fn asks_for_password_refresh(config: &Config, environment: &dyn Lookup) -> bool 
             .and_then(|value| litellm_python_compat::Value::deserialize(value).ok()),
         environment,
     );
-    block_asks(redis_cache_params(config))
+    block_asks(redis_cache_params(config).as_ref())
         || block_asks(config.general_settings.coordination_redis.as_ref())
         || router_asks
         || environment
@@ -254,12 +294,10 @@ fn asks_for_password_refresh(config: &Config, environment: &dyn Lookup) -> bool 
             .is_some_and(|text| redis_str_to_bool(&text))
 }
 
-fn redis_cache_params(config: &Config) -> Option<&RedisSettings> {
-    let settings = &config.litellm_settings;
-    let params = settings.cache_params.as_ref()?;
-    match (settings.cache, params) {
-        (Some(true), CacheSettings::Redis(redis)) => Some(redis),
-        _ => None,
+fn redis_cache_params(config: &Config) -> Option<RedisSettings> {
+    match config.litellm_settings.response_cache()?.into_owned() {
+        CacheSettings::Redis(redis) => Some(*redis),
+        CacheSettings::Local(_) | CacheSettings::Other(_) => None,
     }
 }
 
@@ -369,7 +407,7 @@ mod tests {
     use litellm_router_core::{RouterCache, health::CooldownValue};
     use rstest::rstest;
 
-    use super::{Params, Plan, Target, asks_for_password_refresh, plan};
+    use super::{Params, Plan, ResponseMemory, Target, asks_for_password_refresh, plan};
     use crate::{Error, Resources};
 
     fn resources(config: &Config, environment: &[(&str, &str)]) -> Resources {
@@ -496,6 +534,11 @@ mod tests {
         &[("REDIS_HOST", "env")],
         configured(host("env", 6379), None)
     )]
+    #[case::a_cache_with_no_params_is_the_environments_redis(
+        "litellm_settings:\n  cache: true",
+        &[("REDIS_HOST", "env")],
+        configured(host("env", 6379), Some(host("env", 6379)))
+    )]
     #[case::environment_only_coordination_is_probed(
         "model_list: []",
         &[("REDIS_HOST", "env")],
@@ -545,6 +588,16 @@ mod tests {
             config_sync::channel(namespace.as_str()),
             config_sync::channel(proxy)
         );
+    }
+
+    #[rstest]
+    #[case::the_same_ttl(60, true)]
+    #[case::another_ttl(30, false)]
+    fn a_local_cache_outlives_a_reload_that_keeps_its_ttl(#[case] ttl: u64, #[case] kept: bool) {
+        let memory = ResponseMemory::default();
+        let held = memory.expiring_after(Duration::from_secs(60));
+        let next = memory.expiring_after(Duration::from_secs(ttl));
+        assert_eq!(Arc::ptr_eq(&held, &next), kept);
     }
 
     #[rstest]

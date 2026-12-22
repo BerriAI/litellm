@@ -1357,6 +1357,51 @@ async fn a_stream_no_other_attempt_may_answer_goes_out_as_the_provider_sent_it(
     );
 }
 
+#[rstest]
+#[case::local("  cache: true\n  cache_params:\n    type: local\n", &["hi", "hi", "bye"], 2)]
+#[case::keys_without_a_type("  cache: true\n  cache_params:\n    ttl: 60\n", &["hi", "hi"], 1)]
+#[case::opt_in("  cache: true\n  cache_params:\n    type: local\n    mode: default_off\n", &["hi", "hi"], 2)]
+#[case::off("  cache_params:\n    type: local\n", &["hi", "hi"], 2)]
+#[tokio::test]
+async fn a_local_response_cache_answers_a_repeated_call(
+    #[case] settings: &str,
+    #[case] sent: &[&str],
+    #[case] served: usize,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(served_message())
+        .mount(&upstream)
+        .await;
+    let config = Config::from_yaml(&format!(
+        "model_list:\n{}litellm_settings:\n{settings}general_settings:\n  master_key: gateway-key\n",
+        deployment("primary", "primary-1", &upstream),
+    ))
+    .unwrap();
+    let app = global(litellm_gateway::router(
+        without_stores(inference_for(&config).await),
+        &config,
+    ));
+
+    for content in sent {
+        let request = Request::post("/v1/messages")
+            .header("authorization", "Bearer gateway-key")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"model": "primary", "max_tokens": 8, "messages": [{"role": "user", "content": content}]})
+                    .to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), 200);
+        axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(upstream.received_requests().await.unwrap().len(), served);
+}
+
 const SERVED_STREAM: &str = concat!(
     "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-unlisted-9\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
     "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",

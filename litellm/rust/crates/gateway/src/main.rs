@@ -609,7 +609,7 @@ mod tests {
 
     #[rstest]
     #[case::a_setting_the_rust_app_does_not_honor(
-        "litellm_settings:\n  cache: true\n",
+        "litellm_settings:\n  cache: true\n  cache_params:\n    type: s3\n",
         StoredConfig::Unused,
         "settings"
     )]
