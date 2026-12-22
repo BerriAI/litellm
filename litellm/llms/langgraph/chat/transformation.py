@@ -322,6 +322,7 @@ class LangGraphConfig(BaseConfig):
             data=json.dumps(data),
             stream=True,
             logging_obj=logging_obj,
+            timeout=timeout,
         )
 
         if response.status_code != 200:
@@ -384,6 +385,7 @@ class LangGraphConfig(BaseConfig):
             data=json.dumps(data),
             stream=True,
             logging_obj=logging_obj,
+            timeout=timeout,
         )
 
         if response.status_code != 200:

@@ -79,6 +79,7 @@ from litellm.llms.openai.vector_store_files.transformation import OpenAIVectorSt
 from litellm.llms.openai.vector_stores.transformation import OpenAIVectorStoreConfig
 from litellm.llms.openai.videos.transformation import OpenAIVideoConfig
 from litellm.llms.tinyfish.search.transformation import TinyfishSearchConfig
+from litellm.llms.vertex_ai.agent_engine.transformation import VertexAgentEngineConfig
 from litellm.llms.vertex_ai.image_edit.vertex_gemini_transformation import VertexAIGeminiImageEditConfig
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
@@ -9864,3 +9865,47 @@ async def test_a_binding_mismatch_retry_after_a_strip_is_recorded_as_a_thinking_
         "thinking_strip",
         "thinking_strip",
     ]
+
+
+_AWS_STREAM_AUTH: Final = MappingProxyType(
+    {"aws_access_key_id": "unused", "aws_secret_access_key": "unused", "aws_region_name": "us-west-2"}
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "extra"),
+    [
+        ("sagemaker_chat/endpoint", _AWS_STREAM_AUTH),
+        ("bedrock/agentcore/arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/agent", _AWS_STREAM_AUTH),
+        ("langgraph/agent", {"api_base": "http://langgraph.example"}),
+        ("vertex_ai/agent_engine/projects/p/locations/us-central1/reasoningEngines/1", {}),
+    ],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_a_caller_timeout_reaches_providers_with_their_own_stream_wrapper(
+    model: str,
+    extra: Mapping[str, str],
+    sync_mode: bool,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(VertexAgentEngineConfig, "get_access_token", lambda *_args, **_kwargs: ("unused", "p"))
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    route: Final = respx_mock.route().respond(400, text="refused")
+    request: Final = {
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+        "timeout": 7,
+        **extra,
+    }
+
+    with pytest.raises(litellm.BadRequestError):
+        if sync_mode:
+            litellm.completion(**request)
+        else:
+            await litellm.acompletion(**request)
+
+    assert [call.request.extensions["timeout"]["read"] for call in route.calls] == [7]
