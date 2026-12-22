@@ -1082,6 +1082,7 @@ def _assign_attributes(target: BaseModel, values: Iterable[tuple[str, object]]) 
 
 
 _PARENT_OTEL_SPAN_KEY: Final = "litellm_parent_otel_span"
+_METADATA_BUCKETS: Final = ("metadata", "litellm_metadata")
 
 
 def _copy_keeping_parent_otel_span(
@@ -1090,6 +1091,16 @@ def _copy_keeping_parent_otel_span(
     """A span is not picklable, so the rest of the bucket is deep-copied and the span is carried over as is."""
     copied: Final = copy.deepcopy({k: v for k, v in bucket.items() if k != _PARENT_OTEL_SPAN_KEY})
     return {k: bucket[k] if k == _PARENT_OTEL_SPAN_KEY else copied[k] for k in bucket}
+
+
+def with_parent_otel_span_hidden(request: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: a request's kwargs
+    """For a view of the request that must stay out of the caller's trace, like a shadow call or logged text."""
+    return {
+        k: {**v, _PARENT_OTEL_SPAN_KEY: "placeholder"}
+        if k in _METADATA_BUCKETS and isinstance(v, dict) and _PARENT_OTEL_SPAN_KEY in v
+        else v
+        for k, v in request.items()
+    }
 
 
 def safe_deep_copy(data):
@@ -1115,7 +1126,7 @@ def safe_deep_copy(data):
             try:
                 new_data[k] = (
                     _copy_keeping_parent_otel_span(v)  # pyright: ignore[reportUnknownArgumentType]  # the untyped request's bucket
-                    if k in ("metadata", "litellm_metadata") and isinstance(v, dict) and _PARENT_OTEL_SPAN_KEY in v
+                    if k in _METADATA_BUCKETS and isinstance(v, dict) and _PARENT_OTEL_SPAN_KEY in v
                     else copy.deepcopy(v)
                 )
             except Exception:

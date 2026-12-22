@@ -14024,3 +14024,21 @@ def test_best_effort_and_drop_params_share_one_setting(monkeypatch: pytest.Monke
     assert litellm.drop_params is True
     monkeypatch.setattr(litellm, "drop_params", False)
     assert litellm.best_effort is False
+
+
+def test_the_error_tracker_breadcrumb_for_a_call_does_not_print_the_caller_s_otel_span(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    span: Final = threading.Lock()
+    breadcrumbs: Final[list[str]] = []
+    monkeypatch.setattr(litellm.utils, "add_breadcrumb", lambda category, message, level: breadcrumbs.append(message))
+    metadata: Final = {"litellm_parent_otel_span": span}
+
+    litellm.completion(
+        model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], mock_response="pong", metadata=metadata
+    )
+
+    assert len(breadcrumbs) == 1
+    assert "'litellm_parent_otel_span': 'placeholder'" in breadcrumbs[0]
+    assert repr(span) not in breadcrumbs[0]
+    assert metadata["litellm_parent_otel_span"] is span
