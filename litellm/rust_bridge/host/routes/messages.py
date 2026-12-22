@@ -63,6 +63,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     use_custom_pricing_for_model,
 )
 from litellm.litellm_core_utils.model_latest_aliases import is_model_latest_alias
+from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
 from litellm.litellm_core_utils.provider_affinity import (
     ANTHROPIC_MESSAGES_PROTOCOL_HEADERS,
     add_provider_affinity_header,
@@ -1745,8 +1746,10 @@ def _with_call_settings(
     mock: Final = _mock(request, logger, asynchronous=True)
     if mock is not None:
         return replace(configured, model=model, mock_response=mock)
+    model_id: Final = _invoked_model_id(request)
     if isinstance(logger, LiteLLMLoggingObj):
         logger.set_price_region(_bedrock_price_region(request))
+        _price_like_chat(request, logger, model_id)
     return replace(
         configured,
         model=model,
@@ -1766,9 +1769,31 @@ def _bedrock_price_region(request: Mapping[str, object]) -> str | None:
     )
 
 
+def _invoked_model_id(request: Mapping[str, object]) -> str | None:
+    model_id: Final = request.get("model_id")
+    if model_id is None or isinstance(model_id, str):
+        return model_id
+    if _resolved_provider(request) != "bedrock":
+        return None
+    raise litellm.BadRequestError(
+        message=f"model_id must be a string naming the Bedrock model or profile to call, got {type(model_id).__name__}",
+        model=str(request["model"]),
+        llm_provider="bedrock",
+    )
+
+
+def _price_like_chat(request: Mapping[str, object], logger: LiteLLMLoggingObj, model_id: str | None) -> None:
+    provider: Final = _resolved_provider(request)
+    logger.set_per_call_pricing(
+        None if provider is None else per_call_model_info(_requested_model(request), provider, request, "chat")
+    )
+    if model_id is not None:
+        logger.price_as_invoked_model(model_id)
+
+
 def _priced_another_way(request: Mapping[str, object]) -> bool:
     return (
-        request.get("model_id") is not None
+        _invoked_model_id(request) is not None
         or use_custom_pricing_for_model(litellm_params=request)
         or router_pricing_provider(request) is not None
     )
@@ -1811,6 +1836,12 @@ def _profile_model(request: Mapping[str, object], logger: LiteLLMLoggingObj) -> 
     if model_id is not None:
         logger.price_as_base_model(model_id)
     return model_id
+
+
+def price_if_settled(request: Mapping[str, object]) -> None:
+    logger: Final = request.get("litellm_logging_obj")
+    if isinstance(logger, LiteLLMLoggingObj):
+        _profile_model(request, logger)
 
 
 def _pricing_identity(request: Mapping[str, object], logger: object) -> PricingIdentity | None:

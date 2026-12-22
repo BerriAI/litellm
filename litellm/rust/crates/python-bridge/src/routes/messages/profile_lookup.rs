@@ -1,5 +1,7 @@
-use litellm_host::hooks::CallHooks;
-use litellm_host_python::{Error, HookStep, PythonOwned, PythonRuntime, effective_py_args};
+use litellm_host::{hooks::CallHooks, lifecycle::ExecutionEvent};
+use litellm_host_python::{
+    Error, HookStep, PythonCallEvent, PythonOwned, PythonRuntime, effective_py_args,
+};
 use pyo3::{
     gc::{PyTraverseError, PyVisit},
     prelude::*,
@@ -11,6 +13,7 @@ use super::host::ROUTE_HOST_MODULE;
 pub(super) struct ProfileLookup {
     base: Option<Py<PyDict>>,
     arguments: Option<Py<PyDict>>,
+    looked_up: Option<Py<PyDict>>,
 }
 
 impl ProfileLookup {
@@ -18,6 +21,7 @@ impl ProfileLookup {
         Self {
             base: Some(base.clone().unbind()),
             arguments: None,
+            looked_up: None,
         }
     }
 
@@ -48,12 +52,30 @@ impl CallHooks<PythonRuntime> for ProfileLookup {
         let lookup = py
             .import(ROUTE_HOST_MODULE)?
             .getattr("profile_lookup")?
-            .call1((request,))?;
+            .call1((&request,))?;
         if lookup.is_none() {
             return Ok(HookStep::Ready(arguments));
         }
+        self.looked_up = Some(request.unbind());
         self.arguments = Some(arguments);
         Ok(HookStep::Await(lookup.unbind(), Self::resume))
+    }
+
+    fn on_event(
+        &mut self,
+        py: Python<'_>,
+        event: PythonCallEvent<'_>,
+    ) -> PyResult<HookStep<Self, ()>> {
+        if let (
+            PythonCallEvent::Execution(ExecutionEvent::ProviderResponseReceived { .. }),
+            Some(request),
+        ) = (event, &self.looked_up)
+        {
+            py.import(ROUTE_HOST_MODULE)?
+                .getattr("price_if_settled")?
+                .call1((request.bind(py),))?;
+        }
+        Ok(HookStep::Ready(()))
     }
 }
 
@@ -61,6 +83,7 @@ impl PythonOwned for ProfileLookup {
     fn close(&mut self, _: Python<'_>) {
         self.base = None;
         self.arguments = None;
+        self.looked_up = None;
     }
 
     fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
@@ -69,6 +92,9 @@ impl PythonOwned for ProfileLookup {
         }
         if let Some(arguments) = &self.arguments {
             visit.call(arguments)?;
+        }
+        if let Some(request) = &self.looked_up {
+            visit.call(request)?;
         }
         Ok(())
     }

@@ -40,6 +40,7 @@ INFERENCE_PROFILE_LOOKUP_PENDING_SECONDS: Final = 2 * INFERENCE_PROFILE_LOOKUP_T
 INFERENCE_PROFILE_CALL_WAIT_SECONDS: Final = 1.0
 INFERENCE_PROFILE_LOOKUP_RETRY_SECONDS: Final = 600.0
 INFERENCE_PROFILE_CACHE_SIZE: Final = 1000
+INFERENCE_PROFILE_LOOKUPS_IN_FLIGHT: Final = 16
 
 _APPLICATION_PROFILE_ARN: Final = re.compile(
     r"(?:\A|/)(?P<arn>arn:aws(?:-[a-z0-9-]+)?:bedrock:(?P<region>[a-z0-9-]+):[0-9]{12}:"
@@ -152,8 +153,10 @@ class InferenceProfileModels:
         wait_seconds: float,
         clock: Callable[[], float],
         spawn: Callable[[Callable[[], None]], None] = _spawn_daemon,
+        max_in_flight: int = INFERENCE_PROFILE_LOOKUPS_IN_FLIGHT,
     ) -> None:
         self._spawn: Final = spawn
+        self._in_flight: Final = threading.BoundedSemaphore(max_in_flight)
         self._retry_seconds: Final = retry_seconds
         self._pending_seconds: Final = pending_seconds
         self._wait_seconds: Final = wait_seconds
@@ -207,15 +210,21 @@ class InferenceProfileModels:
         except BaseException:
             self._abandon(key, pending, ProfileLookupFailure("the lookup was interrupted"))
             raise
+        finally:
+            self._in_flight.release()
         self._settle(key, pending, outcome)
 
     def _start(self, key: _ProfileKey, lookup: Callable[[], ProfileLookup]) -> concurrent.futures.Future[ProfileLookup]:
         pending, owner = self._claim(key)
         if not owner:
             return pending
+        if not self._in_flight.acquire(blocking=False):
+            self._abandon(key, pending, ProfileLookupFailure("too many profile lookups are already running"))
+            return pending
         try:
             self._spawn(partial(self._run, key, pending, lookup))
         except RuntimeError as error:
+            self._in_flight.release()
             self._abandon(key, pending, ProfileLookupFailure(repr(error)))
         return pending
 
@@ -265,6 +274,7 @@ class ApplicationProfilePricing:
     client: HTTPHandler | None
     models: InferenceProfileModels
     identity: str
+    rate_key: str | None
 
     def _control_plane_endpoint(self) -> object:
         return self.request_params.get("aws_bedrock_control_plane_endpoint") or self.litellm_params.get(
@@ -315,13 +325,13 @@ class ApplicationProfilePricing:
         return profile_lookup_from_response(response)
 
     async def amodel_id(self) -> str | None:
-        return await self.models.amodel_id(self.arn, self._lookup, self.identity)
+        return self.rate_key or await self.models.amodel_id(self.arn, self._lookup, self.identity)
 
     def settled_model_id(self) -> str | None:
-        return self.models.settled_model_id(self.arn, self.identity)
+        return self.rate_key or self.models.settled_model_id(self.arn, self.identity)
 
     def price(self, logging: PricedLogging) -> None:
-        model_id: Final = self.models.model_id(self.arn, self._lookup, self.identity)
+        model_id: Final = self.rate_key or self.models.model_id(self.arn, self._lookup, self.identity)
         if model_id is not None:
             logging.price_as_base_model(model_id)
 
@@ -358,7 +368,7 @@ def application_profile_pricing(
     models: InferenceProfileModels = INFERENCE_PROFILE_MODELS,
 ) -> ApplicationProfilePricing | None:
     match: Final = _APPLICATION_PROFILE_ARN.search(model)
-    if match is None or _priced_without_a_lookup(model, request_params.get("model_id")):
+    if match is None or isinstance(request_params.get("model_id"), str):
         return None
     return ApplicationProfilePricing(
         arn=match["arn"],
@@ -370,32 +380,28 @@ def application_profile_pricing(
         client=client if isinstance(client, HTTPHandler) else None,
         models=models,
         identity=_credential_identity(request_params, api_key),
+        rate_key=_rate_key(model, match["arn"]),
     )
 
 
-def _priced_without_a_lookup(model: str, invoked_model_id: object) -> bool:
-    return invoked_model_id is not None or any(
-        _has_a_rate(name) for name in dict.fromkeys((model, strip_bedrock_routing_prefix(model)))
-    )
+def _rate_key(model: str, arn: str) -> str | None:
+    names: Final = (model, strip_bedrock_routing_prefix(model), arn, f"bedrock/{arn}", f"bedrock/converse/{arn}")
+    keys: Final = (cached_cost_map_key(name, LlmProviders.BEDROCK.value) for name in dict.fromkeys(names))
+    return next((key for key in keys if key is not None and cost_map_key_prices_anything(key)), None)
 
 
-def _has_a_rate(model: str) -> bool:
-    key: Final = cached_cost_map_key(model, LlmProviders.BEDROCK.value)
-    return key is not None and cost_map_key_prices_anything(key)
-
-
-def priced_by_profile_lookup(model: str, invoked_model_id: object) -> bool:
+def priced_by_profile(model: str, invoked_model_id: object) -> bool:
     return (
         BedrockModelInfo.get_bedrock_route(model) in ("invoke", "converse")
         and _APPLICATION_PROFILE_ARN.search(model) is not None
-        and not _priced_without_a_lookup(model, invoked_model_id)
+        and not isinstance(invoked_model_id, str)
     )
 
 
 def request_profile_pricing(
     model: str, provider: str | None, request: Mapping[str, object]
 ) -> ApplicationProfilePricing | None:
-    if provider != LlmProviders.BEDROCK.value or not priced_by_profile_lookup(model, request.get("model_id")):
+    if provider != LlmProviders.BEDROCK.value or not priced_by_profile(model, request.get("model_id")):
         return None
     client: Final = request.get("client")
     return application_profile_pricing(

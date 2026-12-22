@@ -109,7 +109,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
 )
 from litellm.litellm_core_utils.routing_groups import apply_routing_group_priority
 from litellm.litellm_core_utils.routing_metrics import invalid_routing_metrics
-from litellm.llms.bedrock.chat.inference_profile_pricing import priced_by_profile_lookup
+from litellm.llms.bedrock.chat.inference_profile_pricing import priced_by_profile
 from litellm.llms.bedrock.common_utils import is_bedrock_application_inference_profile_arn
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
@@ -584,7 +584,7 @@ def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str 
     if profile_arn is None:
         return None
     params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True))
-    if not _bedrock_profile(params, model) or priced_by_profile_lookup(model, params.get("model_id")):
+    if not _bedrock_profile(params, model) or priced_by_profile(model, params.get("model_id")):
         return None
     params_base_model: Final = params.get("base_model")
     base_model_field, billed_base_model = (

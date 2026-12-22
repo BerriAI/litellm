@@ -3732,6 +3732,9 @@ class Logging(LiteLLMLoggingBaseClass):
             self._litellm_params_view
         )
 
+    def price_as_invoked_model(self, model_id: str) -> None:
+        self.model_call_details["model_id"] = model_id
+
     def price_as_base_model(self, base_model: str) -> None:
         own: Final = self._litellm_params_view
         logged: Final[object] = self.model_call_details.get("litellm_params")
