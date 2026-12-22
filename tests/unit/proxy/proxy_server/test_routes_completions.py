@@ -9,6 +9,7 @@ Pins (PR2):
 
 from __future__ import annotations
 
+import copy
 import json
 from collections.abc import Callable
 from contextlib import AbstractContextManager
@@ -28,6 +29,7 @@ from litellm.proxy import common_request_processing, proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.router import RouterErrors
+from litellm.types.utils import CallTypesLiteral
 
 from .conftest import normalize  # type: ignore[import-not-found]
 
@@ -51,9 +53,7 @@ HAPPY_RESPONSE = {
 @pytest.fixture
 def patched_completion(monkeypatch):
     monkeypatch.setattr(proxy_server, "llm_router", MagicMock())
-    monkeypatch.setattr(
-        proxy_server, "proxy_logging_obj", MagicMock(post_call_failure_hook=AsyncMock())
-    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", MagicMock(post_call_failure_hook=AsyncMock()))
 
     async def _fake_process(self, *args, **kwargs):
         return dict(HAPPY_RESPONSE)
@@ -69,9 +69,7 @@ def patched_completion(monkeypatch):
 @pytest.fixture
 def completion_pipeline_raises(monkeypatch):
     monkeypatch.setattr(proxy_server, "llm_router", MagicMock())
-    monkeypatch.setattr(
-        proxy_server, "proxy_logging_obj", MagicMock(post_call_failure_hook=AsyncMock())
-    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", MagicMock(post_call_failure_hook=AsyncMock()))
 
     async def _raise(self, *args, **kwargs):
         raise ValueError("boom")
@@ -276,18 +274,27 @@ def test_completion_failure_body_types_the_status_it_answers_with(
 
 
 class _CopyingPreCallHook(CustomLogger):
-    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
-        return {**data, "metadata": dict(data["metadata"])}
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict[str, object],
+        call_type: CallTypesLiteral,
+    ) -> dict[str, object]:
+        return {**data, "metadata": copy.copy(data["metadata"])}
 
 
-@pytest.mark.parametrize("pre_call_hooks", [[], [_CopyingPreCallHook()]], ids=["no-hook", "hook-copies-request"])
+@pytest.mark.parametrize("pre_call_hooks", [(), (_CopyingPreCallHook(),)], ids=["no-hook", "hook-copies-request"])
 def test_a_provider_failure_names_the_completion_deployment_that_failed(
-    client, auth_as, provider_rejecting_router, monkeypatch, pre_call_hooks
-):
-    monkeypatch.setattr(litellm, "callbacks", pre_call_hooks)
-    monkeypatch.setattr(ProxyLogging, "_callback_capabilities_cache", {})
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    provider_rejecting_router: None,
+    monkeypatch: pytest.MonkeyPatch,
+    pre_call_hooks: tuple[CustomLogger, ...],
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", list(pre_call_hooks))
     with auth_as():
-        response = client.post("/v1/completions", json={"model": "gpt-3.5-turbo-instruct", "prompt": "hi"})
+        response: Final = client.post("/v1/completions", json={"model": "gpt-3.5-turbo-instruct", "prompt": "hi"})
 
     assert response.status_code == 401, response.text
     assert response.headers["x-litellm-call-id"]
