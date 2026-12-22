@@ -2890,11 +2890,10 @@ def client(original_function):
                     and model in context_window_fallback_dict
                     and not is_completion_litellm_router_call
                 ):
-                    if len(args) > 0:
-                        args[0] = context_window_fallback_dict[model]
-                    else:
+                    fallback_args: Final = (context_window_fallback_dict[model], *args[1:]) if args else args  # pyright: ignore[reportUnknownVariableType]  # args is the untyped request tuple
+                    if not args:
                         kwargs["model"] = context_window_fallback_dict[model]
-                    return original_function(*args, **kwargs)
+                    return original_function(*fallback_args, **kwargs)
             elif call_type == CallTypes.responses.value:
                 num_retries, _ = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
 
@@ -3239,9 +3238,15 @@ def client(original_function):
                 context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict")
 
                 is_acompletion_litellm_router_call: Final = _is_litellm_router_call(kwargs)
+                has_context_window_fallback: Final = (
+                    isinstance(e, litellm.exceptions.ContextWindowExceededError)
+                    and context_window_fallback_dict
+                    and json_contains(context_window_fallback_dict, model)
+                )
 
                 if (
                     num_retries
+                    and not has_context_window_fallback
                     and not is_acompletion_litellm_router_call
                     and not isinstance(e, ImportError)
                     and not is_agentic_followup_failure(e)
@@ -3260,17 +3265,12 @@ def client(original_function):
                             raise
                     else:
                         return result
-                elif (
-                    isinstance(e, litellm.exceptions.ContextWindowExceededError)
-                    and context_window_fallback_dict
-                    and json_contains(context_window_fallback_dict, model)
-                    and not is_acompletion_litellm_router_call
-                ):
-                    if len(args) > 0:
-                        args[0] = subscript(context_window_fallback_dict, model)
-                    else:
-                        kwargs["model"] = subscript(context_window_fallback_dict, model)
-                    result = await retried_function(*args, **kwargs)  # pyright: ignore[reportUnknownArgumentType]  # args is the untyped request tuple
+                elif has_context_window_fallback and not is_acompletion_litellm_router_call:
+                    fallback_model: Final = subscript(context_window_fallback_dict, model)
+                    fallback_args: Final = (fallback_model, *args[1:]) if args else args  # pyright: ignore[reportUnknownVariableType]  # args is the untyped request tuple
+                    if not args:
+                        kwargs["model"] = fallback_model
+                    result = await retried_function(*fallback_args, **kwargs)  # pyright: ignore[reportUnknownArgumentType]  # args is the untyped request tuple
                     return result
             elif retry_call_type == CallTypes.aresponses.value:
                 is_aresponses_litellm_router_call: Final = _is_litellm_router_call(kwargs)
