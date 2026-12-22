@@ -1312,7 +1312,8 @@ def test_stream_chunk_builder_tolerates_trailing_chunk_without_choices():
     assert response.choices[0].message.content == "Hello world"
 
 
-def test_stream_chunk_builder_keeps_reasoning_details_from_every_chunk():
+@pytest.mark.parametrize("as_dicts", [False, True])
+def test_stream_chunk_builder_keeps_reasoning_details_from_every_chunk(as_dicts: bool):
     text_entry: Final = {"type": "reasoning.text", "text": "step one", "index": 0}
     signature_entry: Final = {"type": "reasoning.text", "signature": "signed", "index": 0}
     encrypted_entry: Final = {"type": "reasoning.encrypted", "data": "opaque", "index": 0}
@@ -1332,7 +1333,7 @@ def test_stream_chunk_builder_keeps_reasoning_details_from_every_chunk():
         ModelResponseStream(model="m", choices=[StreamingChoices(index=0, delta=Delta(content=" there"))]),
     ]
 
-    response: Final = stream_chunk_builder(chunks=chunks)
+    response: Final = stream_chunk_builder(chunks=[chunk.model_dump() for chunk in chunks] if as_dicts else chunks)
 
     assert response is not None
     message: Final = response.choices[0].message
