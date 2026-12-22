@@ -694,6 +694,53 @@ class TestOllamaGetModelInfo:
         assert model_info["litellm_provider"] == "ollama"
 
 
+@pytest.mark.parametrize("provider", ("ollama", "ollama_chat"))
+@pytest.mark.parametrize("tag", ("", ":cloud"))
+@pytest.mark.respx(assert_all_called=False)
+def test_glm_flash_cloud_has_catalog_metadata_for_both_ollama_routes(
+    provider: str, tag: str, respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"{provider}/glm-5.3-flash{tag}"
+    respx_mock.post("https://ollama.test/api/show").respond(503)
+
+    info: Final = litellm.get_model_info(model, api_base="https://ollama.test")
+
+    assert info["litellm_provider"] == provider
+    assert info["max_input_tokens"] == info["max_tokens"]
+    assert info["max_input_tokens"]
+    assert info["max_output_tokens"] is None
+    assert info["supports_vision"] is True
+    assert info["supports_reasoning"] is True
+    assert info["supports_prompt_caching"] is True
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize(
+    ("provider", "capabilities", "expected"),
+    (
+        ("ollama", ["completion", "vision", "thinking", "tools"], (True, True)),
+        ("ollama_chat", ["completion", "thinking"], (False, True)),
+        ("ollama_chat", ["completion"], (False, False)),
+    ),
+)
+def test_unmapped_ollama_model_uses_capabilities_from_show(
+    provider: str, capabilities: list[str], expected: tuple[bool, bool], respx_mock: respx.MockRouter
+) -> None:
+    context_length: Final = 65536
+    model: Final = f"capability-probe-{len(capabilities)}"
+    respx_mock.post("https://ollama.test/api/show", json={"name": model}).respond(
+        200,
+        json={"capabilities": capabilities, "model_info": {"test.context_length": context_length}},
+    )
+
+    info: Final = litellm.get_model_info(f"{provider}/{model}", api_base="https://ollama.test")
+
+    assert info["max_input_tokens"] == context_length
+    assert info["max_output_tokens"] is None
+    assert (info["supports_vision"], info["supports_reasoning"]) == expected
+    assert info.get("supports_prompt_caching") is None
+
+
 @pytest.mark.parametrize(
     ("api_key", "extra_headers", "environment_key", "authorization", "lookup_authorization"),
     [

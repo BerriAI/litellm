@@ -58339,6 +58339,20 @@
         "output_cost_per_token": 0.0,
         "supports_function_calling": true
     },
+    "ollama/glm-5.3-flash": {
+        "input_cost_per_token": 0.0,
+        "litellm_provider": "ollama",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 0.0,
+        "source": "https://ollama.com/library/glm-5.3-flash:cloud",
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": true
+    },
+    "ollama/glm-5.3-flash:cloud": {
+        "alias_of": "ollama/glm-5.3-flash"
+    },
     "ollama/gpt-oss:120b-cloud": {
         "input_cost_per_token": 0.0,
         "litellm_provider": "ollama",
@@ -58517,6 +58531,21 @@
         "max_output_tokens": 2048,
         "mode": "completion",
         "output_cost_per_token": 0.0
+    },
+    "ollama_chat/glm-5.3-flash": {
+        "input_cost_per_token": 0.0,
+        "litellm_provider": "ollama_chat",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 0.0,
+        "source": "https://ollama.com/library/glm-5.3-flash:cloud",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": true
+    },
+    "ollama_chat/glm-5.3-flash:cloud": {
+        "alias_of": "ollama_chat/glm-5.3-flash"
     },
     "omni-moderation-2024-09-26": {
         "input_cost_per_token": 0.0,
