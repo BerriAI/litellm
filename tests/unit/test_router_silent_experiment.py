@@ -1736,8 +1736,12 @@ async def test_the_shadow_of_a_no_log_request_that_redact_mode_logs_is_logged_as
 @pytest.mark.usefixtures("respx_provider_transport")
 @pytest.mark.parametrize(
     ("key_disabled", "disabled"),
-    [([], ["langfuse", "datadog"]), (["otel"], ["otel", "langfuse", "datadog"])],
-    ids=["header", "key-and-header"],
+    [
+        ([], ["langfuse", "datadog"]),
+        (["otel"], ["otel", "langfuse", "datadog"]),
+        (["otel", 123, None, {"name": "x"}], ["otel", "langfuse", "datadog"]),
+    ],
+    ids=["header", "key-and-header", "key-with-non-string-names"],
 )
 @pytest.mark.parametrize("surface", ["responses", "messages"])
 async def test_the_shadow_of_a_no_log_request_that_redact_mode_logs_skips_the_callbacks_the_request_disables(
@@ -1745,7 +1749,7 @@ async def test_the_shadow_of_a_no_log_request_that_redact_mode_logs_skips_the_ca
     monkeypatch: pytest.MonkeyPatch,
     recording_logger: _RecordingLogger,
     surface: str,
-    key_disabled: list[str],
+    key_disabled: list[object],
     disabled: list[str],
 ) -> None:
     from litellm.litellm_core_utils.llm_request_utils import get_proxy_server_request_headers

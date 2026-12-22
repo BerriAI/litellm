@@ -1685,12 +1685,12 @@ def _object_mapping(value: object) -> Mapping[str, object]:
         return {}
 
 
-_CALLBACK_NAMES: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
+_CALLBACK_NAMES: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 
 
 def _callback_names(value: object) -> tuple[str, ...]:
     try:
-        return _CALLBACK_NAMES.validate_python(value)
+        return tuple(name for name in _CALLBACK_NAMES.validate_python(value) if isinstance(name, str))
     except ValidationError:
         return ()
 
