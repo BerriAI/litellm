@@ -591,6 +591,21 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "changes": {
+      "differences": "What would change",
+      "previous": "Before",
+      "notSet": "Not set",
+      "proposedValue": "Proposed",
+      "destination": "Destination",
+      "headers": "Header names",
+      "protected": "Protected values",
+      "unchanged": "No protected values changed.",
+      "protection": {
+        "added": "Added",
+        "removed": "Removed",
+        "modified": "Changed"
+      }
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "None",
@@ -2296,6 +2311,41 @@
         "actions": "Actions"
       }
     },
+    "comments": {
+      "detach": "Comment on the whole page instead",
+      "longBody": "Comments can be up to 4,000 characters.",
+      "tip": "Discuss this artifact",
+      "hint": "Select a passage to comment, or leave a note on the whole page. You can ask your agent to apply the feedback.",
+      "htmlHint": "Leave a note on the whole page, then ask your agent to apply the feedback.",
+      "dismiss": "Got it",
+      "add": "Add a comment",
+      "ask": "Ask agent to apply",
+      "copied": "Prompt copied. Paste it into your agent.",
+      "delete": "Delete comment",
+      "removeThread": "Delete this comment? Replies will stay.",
+      "removed": "Comment deleted",
+      "removeReply": "Delete this reply?",
+      "confirm": "Delete",
+      "tooLong": "Select up to 2,000 characters to comment on a passage.",
+      "title": "Comments",
+      "comment": "Comment",
+      "reply": "Reply",
+      "resolve": "Resolve",
+      "reopen": "Reopen",
+      "open": "Open",
+      "resolved": "Resolved",
+      "write": "Add a comment…",
+      "writeReply": "Write a reply…",
+      "close": "Close comments",
+      "deleted": "Deleted user",
+      "stale": "Passage from an earlier version",
+      "loading": "Loading comments…",
+      "error": "Couldn’t load comments. Try again.",
+      "empty": "No open comments",
+      "saveError": "Couldn’t save changes. Try again.",
+      "unavailable": "This thread is unavailable. Copy your reply or cancel.",
+      "noResolved": "No resolved comments"
+    },
     "reader": {
       "outline": "Outline",
       "linkSelection": "Link to selection",
@@ -2357,12 +2407,28 @@
     }
   },
   "memory": {
+    "settings": {
+      "beta": "Beta memory features",
+      "enable": "To enable memory content search and agent memory, set beta_memory_features_enabled to true under litellm_settings and restart the gateway. For semantic search, also set memory_embedding_model.",
+      "feedback": "Share feedback on GitHub",
+      "title": "Memory settings",
+      "demo": "MCP clients can remember personal, team and organization facts across conversations. Try asking “Remember that I prefer brief summaries.” Then open a new chat and ask “What kind of summaries do I prefer?”",
+      "facts": "Facts and permissions",
+      "search": "Search",
+      "keyword": "Keyword search",
+      "semantic": "Keywords and semantic search",
+      "model": "Embedding model",
+      "vectors": "Vector storage",
+      "default": "No embedding model or S3 bucket is required.",
+      "guidance": "To add semantic search, set memory_embedding_model under litellm_settings. Vectors stay in PostgreSQL unless you set memory_s3_vector_index to bucket:index. Restart the gateway after changes.",
+      "incomplete": "The S3 index requires an embedding model. Search currently uses keywords."
+    },
     "page": {
       "title": "Memory"
     },
     "view": {
       "title": "Memory",
-      "intro": "Inspect what your agents have stored under <endpoint/>. Scoped to memories visible to your user / team (admins see all).",
+      "intro": "Manage key-value entries from <endpoint/>. MCP facts are separate and follow personal, team and organization permissions.",
       "newMemory": "New memory",
       "toasts": {
         "created": "Created {{name}}",
@@ -5095,7 +5161,7 @@
         "unattributed": "Per-router records differ from recorded savings by {{amount}}, for example history from before per-router tracking, so the baseline comparison is unavailable",
         "actualSpend": {
           "label": "Actual auto-router spend",
-          "tooltip": "Auto-routed spend in the range, including classification costs, for complexity routers. Adaptive and quality routers are excluded. Baseline is this spend plus recorded savings."
+          "tooltip": "Auto-routed spend in the range, including classification costs, for complexity and Switchyard routers. Adaptive and quality routers are excluded. Baseline is this spend plus recorded savings."
         },
         "llmSpend": "LLM spend",
         "classificationCost": "Classification cost",
@@ -5125,7 +5191,7 @@
         "loading": "Loading auto-router usage...",
         "forbidden": "Auto-router usage is visible to proxy admin roles only",
         "unavailable": "Auto-router usage is unavailable right now",
-        "savingsNote": "Savings and spend count requests on the selected UTC days. Actual spend covers every request on complexity routers, including LLM classification cost. Baseline is actual spend plus recorded savings, so savings can be zero or negative.",
+        "savingsNote": "Savings and spend count requests on the selected UTC days. Actual spend covers every request on complexity and Switchyard routers, including LLM classification cost. Baseline is actual spend plus recorded savings, so savings can be zero or negative.",
         "sessionNote": "Session metrics cover every session that overlaps the range, including its turns outside the range."
       },
       "metrics": {
@@ -11890,6 +11956,7 @@
         "percentYes": "{{percentage}}% yes",
         "yes": "Yes",
         "selectedChoice": "Selected choice",
+        "selectedChoices": "Selected choices",
         "confidence": "{{percentage}}% confidence",
         "score": "Score",
         "refused": "Model refused to answer",
@@ -13690,7 +13757,7 @@
         "blockedCount": "{{value}} blocked",
         "avgLatency": "Avg. latency added",
         "latencyValue": "{{value}}ms",
-        "perRequest": "Per request (avg)",
+        "perRequest": "Per run (avg)",
         "noData": "No data"
       }
     },
@@ -19291,6 +19358,14 @@
       "extraction": "Extraction - /v1/extraction"
     },
     "providerAuthTypes": {
+      "anthropicApiKey": {
+        "description": "Use an Anthropic API key or forward the caller’s key."
+      },
+      "claudeSubscription": {
+        "label": "Claude subscription OAuth",
+        "token": "Subscription OAuth token",
+        "description": "Use your own Claude Code setup token. Turn off extra usage in Claude to prevent overage charges."
+      },
       "sharedDeviceLogin": {
         "label": "Shared device login",
         "description": "One GitHub device login on the proxy host, stored in its token file, is used for every caller of models on this credential."
@@ -20964,7 +21039,7 @@
         "unknownDate": "Unknown date"
       },
       "costs": {
-        "perSecondTooltip": "Cost per 1M tokens; /s is cost per second of output",
+        "perSecondTooltip": "Cost per 1M tokens; /s is cost per second of input or output",
         "tooltip": "Cost per 1M tokens",
         "input": "IN",
         "output": "OUT"
@@ -21749,6 +21824,7 @@
     "overridesCostMap": "Overrides the model cost map for {{fields}}",
     "inputPerMillion": "Input: ${{cost}}/1M tokens",
     "outputPerMillion": "Output: ${{cost}}/1M tokens",
+    "inputPerSecond": "Input: {{cost}}",
     "outputPerSecond": "Output: {{cost}}",
     "outputPerSecondTier": "Output ({{resolution}}): {{cost}}"
   },
@@ -22080,6 +22156,8 @@
         "maxBudgetDescription": "Default maximum budget for new users",
         "resetBudget": "Reset Budget",
         "resetBudgetDescription": "How often the default budget resets",
+        "tpmLimitDescription": "Default tokens per minute limit for new users",
+        "rpmLimitDescription": "Default requests per minute limit for new users",
         "maxParallelRequestsDescription": "Default maximum parallel requests for new users",
         "models": "Default Models",
         "modelsDescription": "Models new users can access",

@@ -1,6 +1,6 @@
 # Claude subscriptions
 
-The `claude_subscription/` route authenticates with an existing Claude subscription OAuth token. Generate a long-lived token with the official `claude setup-token` command. Set `api_key` explicitly on each deployment using its own secret reference. A missing credential fails closed even when the host has `CLAUDE_CODE_OAUTH_TOKEN` set. LiteLLM does not refresh these tokens or read or modify Claude Code's credential store
+Keep the model on `anthropic/` and set `anthropic_auth_type: claude_subscription` on its credential to use a Claude subscription OAuth token. Generate a long-lived token with the official `claude setup-token` command. Store that token in the credential’s `api_key` field. Each account needs its own secret reference. A missing credential fails closed even when the host has `CLAUDE_CODE_OAUTH_TOKEN` set. LiteLLM does not refresh these tokens or read or modify Claude Code's credential store
 
 Anthropic controls which subscriptions, clients, and models may use these credentials. Check its [authentication documentation](https://code.claude.com/docs/en/authentication) and [credential-use rules](https://code.claude.com/docs/en/legal-and-compliance). Use only your own credentials in a permitted environment. Do not offer Claude sign-in or proxy subscription access for other users. When all deployments fail, the Router can report that all deployments are in cooldown. This message alone does not establish why a request failed upstream
 
@@ -20,7 +20,8 @@ router = Router(
         {
             "model_name": "claude-subscriptions",
             "litellm_params": {
-                "model": "claude_subscription/claude-sonnet-5-5",
+                "model": "anthropic/claude-sonnet-5-5",
+                "anthropic_auth_type": "claude_subscription",
                 "api_key": os.environ["CLAUDE_SUBSCRIPTION_PRIMARY"],
                 "order": 1,
             },
@@ -28,7 +29,8 @@ router = Router(
         {
             "model_name": "claude-subscriptions",
             "litellm_params": {
-                "model": "claude_subscription/claude-sonnet-5-5",
+                "model": "anthropic/claude-sonnet-5-5",
+                "anthropic_auth_type": "claude_subscription",
                 "api_key": os.environ["CLAUDE_SUBSCRIPTION_SECONDARY"],
                 "order": 2,
             },
@@ -54,29 +56,47 @@ Without the client object, Chat Completions and native Messages use Anthropic HT
 
 The Router uses the same retry order and cooldowns for both paths. The local client reports authentication failures, quota limits and upstream server errors using the status returned by Claude Code. Set the retry count high enough to attempt the accounts you configure. Keep metered deployments and fallbacks out of the group for subscription-only routing
 
-This route rejects API keys and ignores `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and Anthropic endpoint environment overrides. The HTTP route pins the destination to Anthropic’s HTTPS Messages endpoint. The local client supplies only the selected deployment’s token through `CLAUDE_CODE_OAUTH_TOKEN` to the executable you trust. Ordinary `anthropic/` deployments retain their existing authentication and pricing behavior
+Subscription authentication rejects API keys and ignores `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and Anthropic endpoint environment overrides. The HTTP route pins the destination to Anthropic’s HTTPS Messages endpoint. The local client supplies only the selected deployment’s token through `CLAUDE_CODE_OAUTH_TOKEN` to the executable you trust.
 
-LiteLLM reports zero marginal cost for subscription tokens by default. It applies Anthropic token prices when the response headers indicate paid overage or when you enable `price_subscriptions_at_api_rates`. The local CLI does not provide billing headers. A zero estimate cannot confirm your account’s billing status. Disable paid extra usage and usage-credit auto-reload on each Claude account if you require a subscription-only spending policy. LiteLLM does not change your account's billing settings or promise that Anthropic will never revoke or expire a token
+LiteLLM reports zero marginal cost for subscription tokens by default. Explicit per-request prices take precedence over this estimate. It applies Anthropic token prices when the response headers indicate paid overage or when you enable `price_subscriptions_at_api_rates`. The local CLI does not provide billing headers. A zero estimate cannot confirm your account’s billing status. Disable paid extra usage and usage-credit auto-reload on each Claude account if you require a subscription-only spending policy. LiteLLM does not change your account's billing settings or promise that Anthropic will never revoke or expire a token
 
 ## Add Model
 
-In the Admin UI, select **Claude Subscription** under **Add Model**. Set the model name and enter a secret reference such as `os.environ/CLAUDE_SUBSCRIPTION_PRIMARY` in **Subscription OAuth token**. Repeat with the same model group and another reference. For ordered failover, set the deployment order and Router settings shown below
+1. In **Add Model**, select **Anthropic** and **Claude subscription OAuth**
+2. Create a credential, give it a name and enter a secret reference such as `os.environ/CLAUDE_SUBSCRIPTION_PRIMARY` in **Subscription OAuth token**
+3. Select the saved credential for the deployment. Repeat for each account in the same model group
+4. For ordered failover, set the deployment order and Router settings shown below
+
+The credential determines how LiteLLM authenticates. Existing Anthropic API key and workload identity deployments keep their current behavior
 
 ## Claude Code through the gateway
 
 For an actual Claude Code client, forward its client headers and keep the gateway model name equal to the model you select in Claude Code
 
 ```yaml
+credential_list:
+  - credential_name: claude-primary
+    credential_info:
+      custom_llm_provider: anthropic
+    credential_values:
+      anthropic_auth_type: claude_subscription
+      api_key: os.environ/CLAUDE_SUBSCRIPTION_PRIMARY
+  - credential_name: claude-secondary
+    credential_info:
+      custom_llm_provider: anthropic
+    credential_values:
+      anthropic_auth_type: claude_subscription
+      api_key: os.environ/CLAUDE_SUBSCRIPTION_SECONDARY
 model_list:
   - model_name: claude-sonnet-5-5
     litellm_params:
-      model: claude_subscription/claude-sonnet-5-5
-      api_key: os.environ/CLAUDE_SUBSCRIPTION_PRIMARY
+      model: anthropic/claude-sonnet-5-5
+      litellm_credential_name: claude-primary
       order: 1
   - model_name: claude-sonnet-5-5
     litellm_params:
-      model: claude_subscription/claude-sonnet-5-5
-      api_key: os.environ/CLAUDE_SUBSCRIPTION_SECONDARY
+      model: anthropic/claude-sonnet-5-5
+      litellm_credential_name: claude-secondary
       order: 2
 router_settings:
   num_retries: 2

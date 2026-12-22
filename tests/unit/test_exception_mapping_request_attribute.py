@@ -28,7 +28,6 @@ object doesn't have a request attribute, which was the root cause of the bug.
 """
 
 import pytest
-import httpx
 from unittest.mock import patch
 
 import litellm
@@ -79,31 +78,6 @@ def test_exception_mapping_request_attribute_fix():
     except Exception:
         # Any other exception is fine - we just want to ensure no AttributeError about 'request'
         pass
-
-
-def test_request_attribute_safety_with_getattr():
-    """
-    Test that the getattr approach works correctly for both cases:
-    1. When request attribute exists
-    2. When request attribute doesn't exist
-    """
-
-    # Case 1: Exception with request attribute
-    class MockExceptionWithRequest:
-        def __init__(self):
-            self.status_code = 500
-            self.message = "Test error"
-            self.request = httpx.Request(method="POST", url="https://api.example.com")
-
-    exception_with_request = MockExceptionWithRequest()
-    request_value = getattr(exception_with_request, "request", None)
-    assert request_value is not None
-    assert isinstance(request_value, httpx.Request)
-
-    # Case 2: Exception without request attribute
-    exception_without_request = MockExceptionWithoutRequest()
-    request_value = getattr(exception_without_request, "request", None)
-    assert request_value is None  # Should be None, not raise AttributeError
 
 
 def test_providers_affected_by_fix():
@@ -260,7 +234,6 @@ def test_openrouter_specific_case():
 if __name__ == "__main__":
     # Run tests for manual verification
     test_exception_mapping_request_attribute_fix()
-    test_request_attribute_safety_with_getattr()
     test_providers_affected_by_fix()
     test_huggingface_specific_case()
     test_nlp_cloud_specific_case()

@@ -299,3 +299,21 @@ def test_mlflow_end_span_or_trace_works_with_mlflow_2x_client():
             span=child_span, outputs="out", end_time_ns=1, status="OK"
         )
         assert client.ended_spans == [("req-2", "span-2")]
+
+
+def test_mlflow_reads_optional_params_without_removing_them_for_the_next_logger() -> None:
+    optional_params = {"tools": [{"type": "function"}], "tool_choice": "auto", "user": "u1", "temperature": 0.2}
+    kwargs = {"messages": [{"role": "user", "content": "hi"}], "optional_params": dict(optional_params)}
+
+    with patch.dict("sys.modules", _mock_mlflow_modules()):
+        from litellm.integrations.mlflow import MlflowLogger
+
+        inputs = MlflowLogger()._construct_input(kwargs)
+
+    assert inputs == {
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function"}],
+        "tool_choice": "auto",
+        "user": "u1",
+    }
+    assert kwargs["optional_params"] == optional_params

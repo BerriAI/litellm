@@ -3,7 +3,7 @@ import os
 import unittest
 from datetime import datetime
 from typing import Final
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
 import litellm
@@ -13,7 +13,7 @@ from litellm.litellm_core_utils import litellm_logging
 from litellm.integrations.braintrust_logging import BraintrustLogger
 
 
-class TestBraintrustLogger(unittest.TestCase):
+class TestBraintrustLogger(unittest.IsolatedAsyncioTestCase):
     @patch.dict(os.environ, {"BRAINTRUST_API_KEY": "test-env-api-key"})
     @patch.dict(os.environ, {"BRAINTRUST_API_BASE": "https://test-env-api.com/v1"})
     def test_init_with_env_var(self):
@@ -162,7 +162,7 @@ class TestBraintrustLogger(unittest.TestCase):
         mock_response = Mock()
         mock_response.json.return_value = {"id": "test-project-id"}
         mock_http_handler = MagicMock()
-        mock_http_handler.post = MagicMock(return_value=mock_response)
+        mock_http_handler.post = AsyncMock(return_value=mock_response)
         mock_get_http_handler.return_value = mock_http_handler
 
         # Setup
@@ -215,7 +215,7 @@ class TestBraintrustLogger(unittest.TestCase):
         mock_response = Mock()
         mock_response.json.return_value = {"id": "test-project-id"}
         mock_http_handler = MagicMock()
-        mock_http_handler.post = MagicMock(return_value=mock_response)
+        mock_http_handler.post = AsyncMock(return_value=mock_response)
         mock_get_http_handler.return_value = mock_http_handler
 
         # Setup

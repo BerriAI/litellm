@@ -97,6 +97,12 @@ pub const PASSTHROUGH_PREFIXES: [&str; 30] = [
     "/fal_ai",
 ];
 
+/// `/openai_passthrough/{endpoint:path}` is registered ahead of `/{provider}/v1/files` and
+/// `/{provider}/v1/batches`, so its file and batch calls stay pass-through calls.
+const PASSTHROUGH_AHEAD_OF_PROVIDER_SCOPED_ROUTES: &str = "openai_passthrough";
+const NATIVE_BATCH_CANCEL_PREFIX: &str = "v1/batches/";
+const NATIVE_BATCH_CANCEL_SUFFIX: &str = "/cancel";
+
 const MCP_MANAGEMENT_PREFIX: &str = "/v1/mcp";
 /// The REST wrapper's tool call executes a tool and logs like the `/mcp` transport; its list and
 /// test siblings do not count.
@@ -121,6 +127,23 @@ fn is_dynamic_mcp_transport(path: &str) -> bool {
         .and_then(|path| path.strip_suffix("/mcp"))
         .is_some_and(|server| {
             is_segment(server) || server.strip_prefix("toolset/").is_some_and(is_segment)
+        })
+}
+
+/// Matched on the raw path like the router does, so a trailing slash or a deeper path still
+/// reaches the provider's pass-through route or the `/mcp` mount.
+fn is_native_provider_scoped_file_or_batch_route(path: &str) -> bool {
+    path.strip_prefix('/')
+        .and_then(|path| path.split_once('/'))
+        .is_some_and(|(provider, route)| {
+            !provider.is_empty()
+                && provider != PASSTHROUGH_AHEAD_OF_PROVIDER_SCOPED_ROUTES
+                && (route == "v1/files"
+                    || route == "v1/batches"
+                    || route
+                        .strip_prefix(NATIVE_BATCH_CANCEL_PREFIX)
+                        .and_then(|batch| batch.strip_suffix(NATIVE_BATCH_CANCEL_SUFFIX))
+                        .is_some())
         })
 }
 
@@ -167,6 +190,10 @@ fn llm_route(path: &str) -> Option<&'static str> {
 /// does not count. MCP and A2A count on any method, an inference route only on `POST`: non-POST
 /// calls that log (pass-through reads) never count, so any drift is an undercount.
 pub fn classify(path: &str, method: &str) -> Option<(Category, &'static str)> {
+    let is_post = method.eq_ignore_ascii_case("POST");
+    if is_post && is_native_provider_scoped_file_or_batch_route(path) {
+        return None;
+    }
     let path = match path.trim_end_matches('/') {
         "" => "/",
         trimmed => trimmed,
@@ -177,7 +204,7 @@ pub fn classify(path: &str, method: &str) -> Option<(Category, &'static str)> {
     if let Some(route) = a2a_route(path) {
         return Some((Category::A2a, route));
     }
-    if !method.eq_ignore_ascii_case("POST") {
+    if !is_post {
         return None;
     }
     llm_route(path).map(|route| (Category::Llm, route))
@@ -212,6 +239,37 @@ mod tests {
         Some((Category::Llm, "/bedrock"))
     )]
     #[case::bare_passthrough_prefix("/bedrock", None)]
+    #[case::provider_scoped_file_upload("/azure/v1/files", None)]
+    #[case::provider_scoped_batch_create("/azure/v1/batches", None)]
+    #[case::provider_scoped_batch_cancel("/openai/v1/batches/batch_abc/cancel", None)]
+    #[case::passthrough_with_trailing_slash(
+        "/openai/v1/batches/",
+        Some((Category::Llm, "/openai"))
+    )]
+    #[case::passthrough_below_provider_scoped_files(
+        "/anthropic/v1/files/file_abc",
+        Some((Category::Llm, "/anthropic"))
+    )]
+    #[case::passthrough_below_provider_scoped_cancel(
+        "/azure/v1/batches/batch_abc/cancel/extra",
+        Some((Category::Llm, "/azure"))
+    )]
+    #[case::mcp_scoped_file_upload("/mcp/v1/files", None)]
+    #[case::mcp_scoped_batch_create("/mcp/v1/batches", None)]
+    #[case::mcp_scoped_batch_cancel("/mcp/v1/batches/batch_abc/cancel", None)]
+    #[case::mcp_below_scoped_files("/mcp/v1/files/", Some((Category::Mcp, "/mcp")))]
+    #[case::openai_passthrough_batch_create(
+        "/openai_passthrough/v1/batches",
+        Some((Category::Llm, "/openai_passthrough"))
+    )]
+    #[case::passthrough_below_v1(
+        "/anthropic/v1/messages",
+        Some((Category::Llm, "/anthropic"))
+    )]
+    #[case::passthrough_sharing_the_batches_prefix(
+        "/azure/v1/batchesx",
+        Some((Category::Llm, "/azure"))
+    )]
     #[case::langfuse_does_not_count("/langfuse/api/public/ingestion", None)]
     #[case::opensearch_index_search("/opensearch/logs/_search", Some((Category::Llm, "/opensearch")))]
     #[case::opensearch_document_write("/opensearch/logs/_doc", None)]
@@ -245,6 +303,14 @@ mod tests {
         #[case] expected: Option<(Category, &'static str)>,
     ) {
         assert_eq!(classify(path, "GET"), expected);
+    }
+
+    #[rstest]
+    fn a_delete_on_a_native_file_route_path_reaches_mcp() {
+        assert_eq!(
+            classify("/mcp/v1/files", "DELETE"),
+            Some((Category::Mcp, "/mcp"))
+        );
     }
 
     #[rstest]

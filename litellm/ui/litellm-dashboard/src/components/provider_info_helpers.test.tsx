@@ -32,14 +32,6 @@ describe("provider_info_helpers", () => {
     expect(providerLogoMap[Providers.LITELLM_PROXY]).toContain("litellm_monogram");
   });
 
-  it("keeps the Claude subscription choice distinct from Anthropic API billing", () => {
-    const entry = PROVIDER_CREATE_FIELDS.find((item) => item.litellm_provider === "claude_subscription")!;
-    expect(entry.provider.toLowerCase()).toBe("claude_subscription");
-    expect(resolveLitellmProviderSlug(entry.provider)).toBe("claude_subscription");
-    expect(getProviderLogoAndName(entry.litellm_provider).displayName).toBe("Claude Subscription");
-    expect(getPlaceholder(entry.provider)).toBe("claude-sonnet-5-5");
-  });
-
   it("resolves Meta Model API separately from Meta Llama and isolates their bundled models", () => {
     expect(resolveLitellmProviderSlug("META")).toBe("meta");
     expect(getPlaceholder(Providers.META)).toBe("meta/muse-spark-1.1");
@@ -290,6 +282,7 @@ describe("provider_info_helpers", () => {
       const knownLogolessProviders = [
         Providers.AUTO_ROUTER,
         Providers.Bespoke,
+        Providers.Bivia,
         Providers.BYTEZ,
         Providers.CLARIFAI,
         Providers.Cognition,
@@ -335,6 +328,16 @@ describe("provider_info_helpers", () => {
     it("should resolve the Tencent provider to its bundled logo", () => {
       const { logo } = getProviderLogoAndName("tencent");
       expect(logo).toContain("tencent");
+    });
+
+    it("should resolve the eevo slug and Eevo enum key to the Eevo name and bundled logo", () => {
+      const fromSlug = getProviderLogoAndName("eevo");
+      expect(fromSlug.displayName).toBe(Providers.Eevo);
+      expect(fromSlug.logo).toContain("eevo");
+
+      const fromEnumKey = getProviderLogoAndName("Eevo");
+      expect(fromEnumKey.displayName).toBe(Providers.Eevo);
+      expect(fromEnumKey.logo).toBe(fromSlug.logo);
     });
 
     it("should resolve the typesafe slug and TypeSafe enum key to the TypeSafe name and bundled logo", () => {
@@ -482,6 +485,8 @@ describe("provider_info_helpers", () => {
     it.each([
       [Providers.Laya, "laya/english"],
       [Providers.Bespoke, "bespoke/nimble"],
+      [Providers.Eevo, "eevo/eevo-1"],
+      [Providers.Bivia, "bivia/dec-1"],
     ])("should return the %s decisions model placeholder", (provider, placeholder) => {
       expect(getPlaceholder(provider)).toBe(placeholder);
     });

@@ -58,46 +58,6 @@ def test_should_update_prisma_schema(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_recreate_prisma_client_successful_disconnect():
-    """
-    Test that recreate_prisma_client works normally when disconnect succeeds.
-    """
-    # Mock the original prisma client
-    mock_prisma = AsyncMock()
-
-    # Create a mock PrismaWrapper instance
-    wrapper = Mock()
-    wrapper._original_prisma = mock_prisma
-
-    # Configure disconnect to succeed
-    mock_prisma.disconnect.return_value = None
-
-    # Mock the entire recreate_prisma_client method to avoid import issues
-    async def mock_recreate_prisma_client(new_db_url: str, http_client=None):
-        try:
-            await mock_prisma.disconnect()
-        except Exception:
-            pass
-
-        mock_new_prisma = AsyncMock()
-        wrapper._original_prisma = mock_new_prisma
-        await mock_new_prisma.connect()
-
-    # Assign the mock method to the wrapper
-    wrapper.recreate_prisma_client = mock_recreate_prisma_client
-
-    # Call the method
-    await wrapper.recreate_prisma_client("postgresql://new:new@localhost:5432/new")
-
-    # Verify that disconnect was called
-    mock_prisma.disconnect.assert_called_once()
-
-    # Verify that the new client replaced the original
-    assert wrapper._original_prisma != mock_prisma
-    assert hasattr(wrapper._original_prisma, "connect")
-
-
-@pytest.mark.asyncio
 async def test_recreate_prisma_client_kills_old_engine_on_disconnect_failure(
     mock_prisma_binary,
 ):
@@ -221,6 +181,20 @@ ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV = [
         / "migration.sql"
     ),
 ]
+MEMORY_OWNER_DELETION_TRIGGERS_ARGV = [
+    "db",
+    "execute",
+    "--schema",
+    str(importlib.resources.files("litellm_proxy_extras") / "schema.prisma"),
+    "--file",
+    str(
+        importlib.resources.files("litellm_proxy_extras")
+        / "migrations"
+        / "20261221010000_memory_owner_deletion"
+        / "migration.sql"
+    ),
+]
+POST_PUSH_TRIGGER_ARGVS = [ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV, MEMORY_OWNER_DELETION_TRIGGERS_ARGV]
 
 
 def test_db_push_applies_replica_identity_full_when_requested(monkeypatch, fake_prisma_cli, unset_database_url):
@@ -240,7 +214,7 @@ def test_db_push_applies_replica_identity_full_when_requested(monkeypatch, fake_
 
     assert PrismaManager.setup_database(use_migrate=False) is True
 
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
+    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, *POST_PUSH_TRIGGER_ARGVS]
     assert applied == [True]
 
 
@@ -273,7 +247,30 @@ def test_db_push_proceeds_when_spend_logs_is_not_partitioned(monkeypatch, fake_p
     )
     assert PrismaManager.setup_database(use_migrate=False) is True
 
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
+    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, *POST_PUSH_TRIGGER_ARGVS]
+
+
+def test_db_push_installs_memory_owner_deletion_triggers(fake_prisma_cli, unset_database_url):
+    """`prisma db push` never runs migrations, so without this step a gateway
+    started with --use_prisma_db_push keeps a deleted owner's memory notes and a
+    recreated owner with the same ID can read them."""
+    from litellm.proxy.db.prisma_client import PrismaManager
+
+    assert PrismaManager.setup_database(use_migrate=False) is True
+
+    assert MEMORY_OWNER_DELETION_TRIGGERS_ARGV in fake_prisma_cli.calls
+
+
+def test_db_push_fails_when_memory_owner_deletion_triggers_cannot_install(
+    monkeypatch, fake_prisma_cli, unset_database_url
+):
+    """Without the triggers a recreated owner with the same ID can read the deleted
+    owner's notes, so a failed install must fail setup instead of reporting success."""
+    from litellm.proxy.db.prisma_client import PrismaManager
+
+    monkeypatch.setenv("FAKE_PRISMA_FAIL_MATCH", "memory_owner_deletion")
+
+    assert PrismaManager.setup_database(use_migrate=False) is False
 
 
 def _entra_jwt(expires_in_seconds: int) -> str:
@@ -763,7 +760,7 @@ def test_db_push_timeout_takes_its_process_tree_with_it(fake_prisma_cli, unset_d
     monkeypatch.setenv("FAKE_PRISMA_HANG_FIRST", "1")
 
     assert PrismaManager.setup_database(use_migrate=False) is True
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
+    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, DB_PUSH_ARGV, *POST_PUSH_TRIGGER_ARGVS]
     assert fake_prisma_cli.grandchild_is_gone(within_seconds=5)
 
 

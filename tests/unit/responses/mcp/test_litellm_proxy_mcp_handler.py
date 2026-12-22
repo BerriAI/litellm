@@ -876,6 +876,57 @@ async def test_execute_tool_calls_logs_each_tool_call_under_its_own_id_on_the_re
     assert [kwargs.get("litellm_trace_id") for kwargs in captured] == ["tid", "tid"]
 
 
+class _LoggedToolCalls(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.server_ids: tuple[str | None, ...] = ()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        record: Final = kwargs["standard_logging_object"]["metadata"]["mcp_tool_call_metadata"]
+        self.server_ids = (*self.server_ids, record["mcp_server_id"])
+
+
+@pytest.mark.asyncio
+async def test_a_model_driven_tool_call_is_logged_with_its_servers_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
+
+    logged: Final = _LoggedToolCalls()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    server: Final = MCPServer(
+        server_id="srv-reports",
+        name="report_api",
+        server_name="report_api",
+        url="https://api.example.com",
+        transport=MCPTransport.http,
+        spec_path="https://api.example.com/openapi.json",
+    )
+    monkeypatch.setitem(global_mcp_server_manager.registry, server.server_id, server)
+    monkeypatch.setattr(global_mcp_tool_registry, "published_tools", {})
+    tool_name: Final = add_server_prefix_to_name("list_reports", get_server_prefix(server))
+
+    async def list_reports() -> str:
+        return "no reports"
+
+    global_mcp_tool_registry.register_tool(
+        name=tool_name,
+        description="Lists reports",
+        input_schema={"type": "object", "properties": {}},
+        handler=list_reports,
+        server_id=server.server_id,
+    )
+
+    results: Final = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+        tool_server_map={tool_name: server.server_name},
+        tool_calls=[{"id": "call-1", "function": {"name": tool_name, "arguments": "{}"}}],
+        user_api_key_auth=None,
+    )
+    await drain_logging_tasks()
+
+    assert results[0]["result"] == "no reports"
+    assert logged.server_ids == (server.server_id,)
+
+
 @pytest.mark.asyncio
 async def test_execute_tool_calls_threads_logging_obj_into_call_tool(monkeypatch):
     """The Responses-API MCP path must hand the request's litellm_logging_obj to
