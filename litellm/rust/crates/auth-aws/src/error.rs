@@ -1,11 +1,15 @@
 use aws_credential_types::provider::error::CredentialsError;
+use aws_sdk_sso::operation::get_role_credentials::GetRoleCredentialsError;
 use aws_sdk_sts::{
     error::ErrorMetadata,
     operation::{
         assume_role::AssumeRoleError, assume_role_with_web_identity::AssumeRoleWithWebIdentityError,
     },
 };
-use aws_smithy_runtime_api::client::result::ConnectorError;
+use aws_smithy_runtime_api::client::{
+    orchestrator::HttpResponse,
+    result::{ConnectorError, SdkError},
+};
 use litellm_error::Source;
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
@@ -22,6 +26,13 @@ pub enum Error {
     /// raises as `ProfileNotFound`.
     #[error("the AWS profile {profile} is not in the AWS config or credentials files")]
     ProfileNotFound { profile: String },
+    /// The profile signs in through AWS SSO and its cached login is absent, expired or refused.
+    #[error("the AWS SSO login of profile {profile} is missing or expired, run `aws sso login`")]
+    SsoLogin {
+        profile: String,
+        #[source]
+        source: Source,
+    },
     #[error(
         "the AWS web identity token must name a secret or an oidc/ provider, not an environment variable"
     )]
@@ -89,31 +100,34 @@ impl Error {
             return None;
         };
         let cause: &(dyn std::error::Error + 'static) = &**source;
-        let rejected = |operation: &'static str, meta: &ErrorMetadata| StsFailure::Rejected {
-            operation,
-            code: meta.code().unwrap_or_default().to_owned(),
-            message: meta.message().unwrap_or_default().to_owned(),
+        let rejected = |operation: &'static str, meta: &ErrorMetadata| {
+            Some(StsFailure::Rejected {
+                operation,
+                code: meta.code()?.to_owned(),
+                message: meta.message().unwrap_or_default().to_owned(),
+            })
         };
         if let Some(error) = litellm_error::find::<AssumeRoleWithWebIdentityError>(cause) {
-            return Some(match (flow, error) {
+            return match (flow, error) {
                 (
                     CredentialFlow::WebIdentity,
                     AssumeRoleWithWebIdentityError::InvalidIdentityTokenException(_),
-                ) => StsFailure::InvalidWebIdentityToken {
+                ) => Some(StsFailure::InvalidWebIdentityToken {
                     message: error.meta().message().unwrap_or_default().to_owned(),
-                },
+                }),
                 _ => rejected("AssumeRoleWithWebIdentity", error.meta()),
-            });
+            };
         }
         if let Some(error) = litellm_error::find::<AssumeRoleError>(cause) {
-            return Some(rejected("AssumeRole", error.meta()));
+            return rejected("AssumeRole", error.meta());
         }
         litellm_error::find::<ConnectorError>(cause).map(|_| StsFailure::Unreachable)
     }
 
-    pub fn is_empty_default_chain(&self) -> bool {
+    /// The profile or the default chain was read without a failure and names no credentials.
+    pub fn found_no_credentials(&self) -> bool {
         let Self::Credentials {
-            flow: CredentialFlow::DefaultChain,
+            flow: CredentialFlow::DefaultChain | CredentialFlow::Profile,
             source,
         } = self
         else {
@@ -122,6 +136,35 @@ impl Error {
         matches!(
             source.downcast_ref::<CredentialsError>(),
             Some(CredentialsError::CredentialsNotLoaded(_))
+        )
+    }
+
+    /// For a profile that signs in through AWS SSO, whether logging in again fixes the failure. A
+    /// service that did not answer, or answered with anything but a refused token, is an outage.
+    pub(crate) fn needs_sso_login(&self) -> bool {
+        let Self::Credentials {
+            flow: CredentialFlow::DefaultChain | CredentialFlow::Profile,
+            source,
+        } = self
+        else {
+            return false;
+        };
+        match litellm_error::find::<SdkError<GetRoleCredentialsError, HttpResponse>>(&**source) {
+            Some(SdkError::ServiceError(answer)) => answer.err().is_unauthorized_exception(),
+            Some(_) => false,
+            None => matches!(
+                source.downcast_ref::<CredentialsError>(),
+                Some(CredentialsError::ProviderError(_))
+            ),
+        }
+    }
+
+    /// Whether AWS SSO answered that the saved login is no longer good, and not that no usable login is saved.
+    pub fn sso_refused_the_login(&self) -> bool {
+        matches!(
+            self,
+            Self::SsoLogin { source, .. }
+                if litellm_error::find::<SdkError<GetRoleCredentialsError, HttpResponse>>(source).is_some()
         )
     }
 
@@ -152,6 +195,9 @@ impl From<Error> for litellm_auth_types::Error {
 
 #[cfg(test)]
 mod tests {
+    use aws_sdk_sso::types::error::UnauthorizedException;
+    use aws_smithy_types::body::SdkBody;
+
     use super::*;
 
     #[rstest::rstest]
@@ -168,21 +214,92 @@ mod tests {
     #[case::empty_profile(
         CredentialFlow::Profile,
         CredentialsError::not_loaded("the profile has no credentials"),
-        false
+        true
     )]
-    fn only_a_default_chain_that_loaded_nothing_is_empty(
+    fn only_a_source_that_loaded_nothing_has_no_credentials(
         #[case] flow: CredentialFlow,
         #[case] failure: CredentialsError,
         #[case] empty: bool,
     ) {
         assert_eq!(
-            Error::credentials(flow)(failure).is_empty_default_chain(),
+            Error::credentials(flow)(failure).found_no_credentials(),
             empty
         );
     }
 
+    #[rstest::rstest]
+    #[case::no_saved_login(
+        CredentialsError::provider_error(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        false
+    )]
+    #[case::refused_token(
+        sso_answer(
+            GetRoleCredentialsError::UnauthorizedException(UnauthorizedException::builder().build()),
+            401
+        ),
+        true
+    )]
+    fn only_an_answer_from_sso_refuses_a_login(
+        #[case] failure: CredentialsError,
+        #[case] refused: bool,
+    ) {
+        let error = Error::SsoLogin {
+            profile: "work".into(),
+            source: Source::new(failure),
+        };
+        assert_eq!(error.sso_refused_the_login(), refused);
+    }
+
     #[test]
-    fn a_web_identity_failure_is_not_an_empty_default_chain() {
-        assert!(!Error::MissingWebIdentityToken.is_empty_default_chain());
+    fn an_sts_answer_without_a_code_is_not_a_refusal() {
+        let failure = Error::credentials(CredentialFlow::AssumeRole)(
+            CredentialsError::provider_error(AssumeRoleError::unhandled("the answer is not XML")),
+        );
+        assert_eq!(failure.sts_failure(), None);
+    }
+
+    #[test]
+    fn a_web_identity_failure_is_not_an_absence_of_credentials() {
+        assert!(!Error::MissingWebIdentityToken.found_no_credentials());
+    }
+
+    fn sso_answer(error: GetRoleCredentialsError, status: u16) -> CredentialsError {
+        CredentialsError::provider_error(SdkError::service_error(
+            error,
+            HttpResponse::new(status.try_into().unwrap(), SdkBody::empty()),
+        ))
+    }
+
+    #[rstest::rstest]
+    #[case::no_cached_token(
+        CredentialsError::provider_error(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        true
+    )]
+    #[case::refused_token(
+        sso_answer(
+            GetRoleCredentialsError::UnauthorizedException(UnauthorizedException::builder().build()),
+            401
+        ),
+        true
+    )]
+    #[case::service_failure(
+        sso_answer(GetRoleCredentialsError::unhandled("InternalFailure"), 500),
+        false
+    )]
+    #[case::unreachable_service(
+        CredentialsError::provider_error(
+            SdkError::<GetRoleCredentialsError, HttpResponse>::timeout_error("no answer")
+        ),
+        false
+    )]
+    #[case::invalid_profile(CredentialsError::invalid_configuration("no sso_region"), false)]
+    fn only_a_login_the_caller_can_renew_needs_one(
+        #[case] failure: CredentialsError,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            Error::credentials(CredentialFlow::Profile)(failure).needs_sso_login(),
+            expected
+        );
     }
 }

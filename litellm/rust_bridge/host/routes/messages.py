@@ -860,60 +860,61 @@ def _body_cut(received: int, expected: int | None, reset: bool) -> httpx.Transpo
     return read_error
 
 
-@dataclass(frozen=True, slots=True)
-class _ProviderCall:
-    config: BaseAnthropicMessagesConfig
-    model: str
-    params: dict[str, object]  # mutable-ok: the config hooks take a params dict
-
-
-def _provider_call(request: Mapping[str, object]) -> _ProviderCall | None:
-    """The config, model and params Python's handler hands its provider config for the call."""
-    model, provider, _, _ = _requested_provider(
-        str(request["model"]), optional_str(request.get("custom_llm_provider")), _handler_params(request)
+def _credential_failure(error: Exception, kind: str) -> Exception | None:
+    """The botocore or litellm class for a credential failure Rust names. A credential source that
+    failed on its own is `CredentialRetrievalError`, which stays retryable."""
+    from botocore.exceptions import (
+        CredentialRetrievalError,
+        NoCredentialsError,
+        PartialCredentialsError,
+        ProfileNotFound,
+        SSOTokenLoadError,
+        UnauthorizedSSOTokenError,
     )
-    config: Final = native_messages_config(
-        model, provider, request.get("model_info"), optional_str(request.get("api_base"))
-    )
-    if config is None:
-        return None
-    return _ProviderCall(config=config, model=model, params=dict(_python_handler_params(request, provider)))
-
-
-def _complete_url(call: _ProviderCall, request: Mapping[str, object]) -> str:
-    return call.config.get_complete_url(  # pyright: ignore[reportUnknownMemberType]  # the config's untyped params dicts
-        api_base=optional_str(request.get("api_base")),
-        api_key=optional_str(request.get("api_key")),
-        model=call.model,
-        optional_params=call.params,
-        litellm_params=call.params,
-        stream=request.get("stream") is True,
-    )
-
-
-def _signing_failure(kind: str, profile: str | None) -> Exception | None:
-    """The exception Python's AWS signing raises for a credential failure whose outcome needs no STS,
-    IMDS or secret manager call. botocore's environment provider raises `PartialCredentialsError`
-    for an access key without its secret, where Rust's default chain finds nothing."""
-    from botocore.exceptions import NoCredentialsError, ProfileNotFound
 
     from litellm.llms.bedrock.base_aws_llm import AwsAuthError
 
-    if kind == "web_identity_reference":
-        return AwsAuthError(status_code=400, message="Invalid web identity token reference.")
-    if kind == "missing_web_identity_token":
-        return AwsAuthError(status_code=401, message="OIDC token could not be retrieved from secret manager.")
-    if kind == "no_credentials" and not os.environ.get("AWS_ACCESS_KEY_ID"):
-        return NoCredentialsError()
-    if kind == "profile_not_found" and profile is not None:
-        return ProfileNotFound(profile=profile)
-    return None
+    match kind:
+        case "web_identity_reference":
+            return AwsAuthError(status_code=400, message="Invalid web identity token reference.")
+        case "missing_web_identity_token":
+            return AwsAuthError(status_code=401, message="OIDC token could not be retrieved from secret manager.")
+        case "profile_not_found":
+            return ProfileNotFound(profile=optional_str(getattr(error, "messages_missing_profile", None)) or "")
+        case "sso_login":
+            return SSOTokenLoadError(error_msg="the saved login is missing or expired, run `aws sso login`")
+        case "sso_login_refused":
+            return UnauthorizedSSOTokenError()
+        case "no_credentials" if os.environ.get("AWS_ACCESS_KEY_ID"):
+            return PartialCredentialsError(provider="env", cred_var="AWS_SECRET_ACCESS_KEY")
+        case "no_credentials":
+            return NoCredentialsError()
+        case "unavailable":
+            return _sts_failure(getattr(error, "messages_sts_failure", None)) or CredentialRetrievalError(
+                provider="aws", error_msg=str(error)
+            )
+        case _:
+            return None
+
+
+@functools.lru_cache(maxsize=64)
+def _sts_refusal_class(code: str) -> type[Exception]:
+    """The class boto3 raises for an STS error `code`: the `ClientError` subclass STS documents for it, such as
+    `ExpiredTokenException`, or `ClientError` itself."""
+    from botocore.errorfactory import ClientExceptionsFactory
+    from botocore.loaders import Loader
+    from botocore.model import ServiceModel
+
+    description: Final = _METADATA.validate_python(Loader().load_service_model("sts", "service-2"))
+    exceptions: Final = ClientExceptionsFactory().create_client_exceptions(ServiceModel(description, "sts"))
+    refusal: Final = exceptions.from_code(code)
+    return refusal  # pyright: ignore[reportReturnType]  # botocore-stubs types the class as an instance
 
 
 def _sts_failure(failure: object) -> Exception | None:
     """The exception Python's AWS credential code lets through for an STS call that failed, which the
     Bedrock Mantle signer does not wrap: botocore's own class, or `AwsAuthError` for a refused web identity token."""
-    from botocore.exceptions import ClientError, EndpointConnectionError
+    from botocore.exceptions import EndpointConnectionError
 
     from litellm.llms.bedrock.base_aws_llm import AwsAuthError
 
@@ -922,68 +923,29 @@ def _sts_failure(failure: object) -> Exception | None:
     if failure.kind == "invalid_web_identity_token":
         return AwsAuthError(status_code=401, message=f"AWS STS rejected the web identity token: {failure.message}")
     if failure.kind == "rejected":
-        return ClientError({"Error": {"Code": failure.code, "Message": failure.message}}, failure.operation)
+        refusal: Final = _sts_refusal_class(failure.code)
+        return refusal({"Error": {"Code": failure.code, "Message": failure.message}}, failure.operation)
     return EndpointConnectionError(endpoint_url="AWS STS") if failure.kind == "unreachable" else None
 
 
-def _python_signing_failure(request: Mapping[str, object]) -> Exception | None:
-    # TODO: Rust migration: this reruns Python's signing to produce the exception for credential failures Rust
-    # does not name yet. Have Rust name each kind (as it does for `profile_not_found`) and drop the replay.
-    call: Final = _provider_call(request)
-    if call is None:
-        return None
-    try:
-        call.config.sign_request(  # pyright: ignore[reportUnknownMemberType]  # the config's untyped params dicts
-            headers={},
-            optional_params=call.params,
-            request_data={},
-            api_base=_complete_url(call, request),
-            api_key=optional_str(request.get("api_key")),
-            model=call.model,
-            stream=request.get("stream") is True,
-            fake_stream=False,
-        )
-    except Exception as python_failure:  # noqa: BLE001  # the exception Python's signing raises is the answer
-        return python_failure
-    return None
+def _bedrock_credential_failure(error: Exception, request_provider: str) -> Exception | None:
+    """The exception for a Bedrock call whose AWS credentials Rust could not acquire. Bedrock Mantle
+    also takes a Bearer token, so its error for absent credentials names both."""
+    from botocore.exceptions import CredentialRetrievalError
 
-
-def _bedrock_credential_failure(
-    error: Exception, request: Mapping[str, object], request_provider: str
-) -> Exception | None:
-    """The exception Python's bedrock config raises while signing a call whose credentials Rust
-    could not acquire, from botocore's `NoCredentialsError` to an STS or `AwsAuthError` failure. A failure
-    Rust does not name runs Python's signing again for its exception."""
-    from litellm.llms.bedrock.base_aws_llm import AwsAuthError
     from litellm.llms.bedrock_mantle.common_utils import MANTLE_AUTH_FAILED, BedrockMantleAuthError
 
     kind: Final = getattr(error, "messages_credential_failure", None)
     if not isinstance(kind, str):
         return None
-    known: Final = _signing_failure(kind, optional_str(getattr(error, "messages_missing_profile", None)))
-    if request_provider == "bedrock_mantle":
-        sts: Final = _sts_failure(getattr(error, "messages_sts_failure", None))
-        if sts is not None:
-            return _raised(sts)
-        if isinstance(known, AwsAuthError):
-            return _raised(known)
-        if kind in ("no_credentials", "profile_not_found"):
-            return _raised(BedrockMantleAuthError())
-        replayed: Final = _python_signing_failure(request)
-        return _raised(
-            replayed if replayed is not None and is_aws_credential_error(replayed) else ValueError(MANTLE_AUTH_FAILED)
-        )
-    if known is not None:
-        return _raised(known)
-    if kind == "unavailable":
-        from botocore.exceptions import NoCredentialsError
-
-        sts_failure: Final = _sts_failure(getattr(error, "messages_sts_failure", None))
-        if sts_failure is not None:
-            return _raised(sts_failure)
-        signing_failure: Final = _python_signing_failure(request)
-        return _raised(signing_failure if signing_failure is not None else NoCredentialsError())
-    return _python_signing_failure(request)
+    failure: Final = _credential_failure(error, kind)
+    if failure is None:
+        return None
+    if request_provider != "bedrock_mantle":
+        return _raised(failure)
+    if kind in ("no_credentials", "profile_not_found"):
+        return _raised(BedrockMantleAuthError())
+    return _raised(ValueError(MANTLE_AUTH_FAILED) if isinstance(failure, CredentialRetrievalError) else failure)
 
 
 def _sent_base(
@@ -1366,7 +1328,7 @@ def map_failure(
     if google_login_failure is not None:
         return map_token_failure(_raised(google_login_failure), request, request_provider, asynchronous)
     credential_failure: Final = (
-        _bedrock_credential_failure(error, request, request_provider)
+        _bedrock_credential_failure(error, request_provider)
         if request_provider in ("bedrock", "bedrock_mantle")
         else None
     )
