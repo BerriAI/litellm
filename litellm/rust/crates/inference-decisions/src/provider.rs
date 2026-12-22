@@ -25,6 +25,7 @@ use litellm_llms::{
     strands_decider::decisions::transformation::STRANDS_DECIDER_DECISIONS_CONFIG,
     typesafe::decisions::transformation::TYPESAFE_DECISIONS_CONFIG,
     vercel_ai_gateway::decisions::transformation::VERCEL_AI_GATEWAY_DECISIONS_CONFIG,
+    vertex_ai::decisions::transformation::{GOOGLE_CLOUD_PROJECT_ENV, VERTEX_AI_DECISIONS_CONFIG},
 };
 
 #[derive(
@@ -77,6 +78,8 @@ pub enum DecisionsProvider {
     TypeSafe,
     #[strum(serialize = "vercel_ai_gateway")]
     VercelAiGateway,
+    #[strum(serialize = "vertex_ai")]
+    VertexAi,
 }
 
 impl DecisionsProvider {
@@ -88,6 +91,7 @@ impl DecisionsProvider {
             Self::Cloudflare => &["CLOUDFLARE_ACCOUNT_ID"],
             Self::Databricks => &["DATABRICKS_CLIENT_ID", "DATABRICKS_CLIENT_SECRET"],
             Self::Laya => &["LAYA_API_BASE", "LAYA_API_KEY"],
+            Self::VertexAi => &[GOOGLE_CLOUD_PROJECT_ENV],
             _ => &[],
         };
         config
@@ -95,6 +99,10 @@ impl DecisionsProvider {
             .iter()
             .chain(config.api_base_env())
             .chain(extra)
+            .chain(match self {
+                Self::VertexAi => litellm_auth_gcp::secret_names(),
+                _ => &[],
+            })
             .copied()
             .collect()
     }
@@ -126,7 +134,15 @@ impl DecisionsProvider {
             Self::StrandsDecider => &STRANDS_DECIDER_DECISIONS_CONFIG,
             Self::TypeSafe => &TYPESAFE_DECISIONS_CONFIG,
             Self::VercelAiGateway => &VERCEL_AI_GATEWAY_DECISIONS_CONFIG,
+            Self::VertexAi => &VERTEX_AI_DECISIONS_CONFIG,
         }
+    }
+
+    /// Whether `model` is a Decisions model here. Only Vertex AI, which serves every Gemini model, is asked:
+    /// the catalog's mode says so, and for a model it does not list, the name
+    pub(crate) fn serves(self, model: &str, decisions_mode: Option<bool>) -> bool {
+        self != Self::VertexAi
+            || decisions_mode.unwrap_or_else(|| model.to_lowercase().contains("decision"))
     }
 }
 

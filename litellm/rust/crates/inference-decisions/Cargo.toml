@@ -11,7 +11,8 @@ bytes.workspace = true
 futures-util.workspace = true
 indexmap = { version = "2.14.0", features = ["serde"] }
 jiff = { version = "0.2.37", default-features = false, features = ["std"] }
-litellm-auth.workspace = true
+litellm-auth = { workspace = true, features = ["aws", "azure", "gcp"] }
+litellm-auth-gcp.workspace = true
 litellm-cost.workspace = true
 litellm-core-utils.workspace = true
 litellm-env.workspace = true
@@ -32,6 +33,7 @@ url.workspace = true
 veil.workspace = true
 
 [dev-dependencies]
+litellm-auth-gcp = { workspace = true, features = ["test-support"] }
 litellm-http = { workspace = true, features = ["test-support"] }
 rstest.workspace = true
 litellm-inference-testing.workspace = true

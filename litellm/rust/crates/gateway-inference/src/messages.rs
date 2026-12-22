@@ -43,7 +43,7 @@ use crate::{
 };
 
 /// Client headers Python forwards to Anthropic-speaking providers on every call.
-const ANTHROPIC_API_HEADERS: [&str; 2] = ["anthropic-version", "anthropic-beta"];
+pub(crate) const ANTHROPIC_API_HEADERS: [&str; 2] = ["anthropic-version", "anthropic-beta"];
 const OPENROUTER_API_HEADERS: [&str; 2] = [
     "x-openrouter-metadata",
     "x-openrouter-experimental-metadata",

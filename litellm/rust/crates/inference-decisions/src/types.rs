@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use litellm_auth::VertexParams;
 use litellm_secret_value::SecretValue;
 
 use litellm_llms_types::formats::decisions::{
@@ -28,13 +29,15 @@ pub struct DeploymentCapabilities {
 }
 
 /// What the model catalog says about the deployment's model
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CatalogFacts {
     /// The catalog lists the model with a decisions mode
     pub decisions_mode: Option<bool>,
     pub supports_box_questions: bool,
     pub supports_audio_input: bool,
     pub supports_video_input: bool,
+    /// The Vertex AI locations the model is served in
+    pub supported_regions: Vec<String>,
 }
 
 /// One Decisions call: the caller's body and the deployment it goes to
@@ -58,6 +61,8 @@ pub struct DecisionsRequest {
     pub drop_params: bool,
     pub deployment: DeploymentCapabilities,
     pub catalog: CatalogFacts,
+    /// The deployment's Google credentials, project and location, which only Vertex AI reads
+    pub vertex: VertexParams,
     pub pricing: Option<litellm_inference::pricing::PricingIdentity>,
 }
 
@@ -106,6 +111,7 @@ mod tests {
             drop_params: false,
             deployment: DeploymentCapabilities::default(),
             catalog: CatalogFacts::default(),
+            vertex: VertexParams::default(),
             pricing: None,
         };
 

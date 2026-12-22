@@ -125,7 +125,10 @@ fn remaining_image_bytes(call: &PreparedCall) -> Result<Option<u64>, Error> {
     let Some(total) = call.config.max_total_image_bytes() else {
         return Ok(None);
     };
-    if call.provider != DecisionsProvider::Gemini {
+    if !matches!(
+        call.provider,
+        DecisionsProvider::Gemini | DecisionsProvider::VertexAi
+    ) {
         return Ok(None);
     }
     if let Some(refused) = refused_sizes(call) {
