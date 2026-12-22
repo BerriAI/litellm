@@ -22,7 +22,8 @@ import os
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from itertools import chain
+from itertools import chain, starmap
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
 
 import httpx
@@ -107,6 +108,16 @@ class _ScanContext:
     surface: str
     direction: str
     trailing_assistant_as_prompt: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _InspectEntry:
+    """One message sent to AI Defense, with the request field and list index its text came from."""
+
+    role: str
+    content: str
+    field: str
+    index: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -862,17 +873,19 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
     def _relabeled_prompt_turn(cls, request_data: Mapping[str, object]) -> tuple[Mapping[str, str], ...] | None:
         entries: Final = cls._inspect_entries(request_data)
         turn_start: Final = max(
-            (index + 1 for index, entry in enumerate(entries) if cls._is_prompt_role(entry["role"])),
+            (index + 1 for index, entry in enumerate(entries) if cls._is_prompt_role(entry.role)),
             default=0,
         )
         scanned: Final = tuple(
-            (entry, index >= turn_start and cls._is_assistant_role(entry["role"]))
+            (entry, index >= turn_start and cls._is_assistant_role(entry.role))
             for index, entry in enumerate(entries)
-            if entry["content"]
+            if entry.content
         )
         if not any(relabeled for _, relabeled in scanned):
             return None
-        return tuple({**entry, "role": "user"} if relabeled else entry for entry, relabeled in scanned)
+        return tuple(
+            {"role": "user" if relabeled else entry.role, "content": entry.content} for entry, relabeled in scanned
+        )
 
     @classmethod
     def _is_prompt_role(cls, role: object) -> bool:
@@ -886,23 +899,39 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
     def _redact_trailing_assistant_turn(
         cls, request_data: dict[str, object], sanitized_messages: Sequence[Mapping[str, object]] | None
     ) -> bool:
-        field: Final = "messages" if "messages" in request_data else "input"
-        request_messages: Final = object_items(request_data.get(field))
-        if sanitized_messages is None or not request_messages or len(request_messages) != len(sanitized_messages):
+        sent: Final = tuple(entry for entry in cls._inspect_entries(request_data) if entry.content)
+        if sanitized_messages is None or len(sent) != len(sanitized_messages):
             return False
         masked: Final = tuple(
-            message
-            for message in map(cls._with_masked_text, request_messages, sanitized_messages)
-            if message is not None
+            (entry, sanitized.get("content"))
+            for entry, sanitized in zip(sent, sanitized_messages, strict=True)
+            if sanitized.get("content") != entry.content
         )
-        if len(masked) != len(request_messages):
+        rewritten: Final = tuple(
+            (field, cls._with_masked_field(request_data.get(field), field, masked))
+            for field in frozenset(entry.field for entry, _ in masked)
+        )
+        if any(value is None for _, value in rewritten):
             return False
-        request_data[field] = list(masked)  # rebind-ok: guardrail hooks rewrite the caller's request in place
+        request_data.update(rewritten)
         return True
 
     @classmethod
-    def _with_masked_text(cls, original: object, sanitized: Mapping[str, object]) -> Mapping[str, object] | None:
-        masked_text: Final = sanitized.get("content")
+    def _with_masked_field(cls, value: object, field: str, masked: Sequence[tuple[_InspectEntry, object]]) -> object:
+        masked_by_index: Final = MappingProxyType({entry.index: text for entry, text in masked if entry.field == field})
+        if None in masked_by_index:
+            whole_text: Final = masked_by_index[None]
+            return whole_text if isinstance(value, str) and isinstance(whole_text, str) else None
+        rewritten: Final = tuple(
+            cls._with_masked_text(item, masked_by_index[index]) if index in masked_by_index else item
+            for index, item in enumerate(object_items(value))
+        )
+        if any(item is None and index in masked_by_index for index, item in enumerate(rewritten)):
+            return None
+        return list(rewritten)
+
+    @classmethod
+    def _with_masked_text(cls, original: object, masked_text: object) -> Mapping[str, object] | None:
         if (
             not is_str_keyed_dict(original)
             or not isinstance(masked_text, str)
@@ -1999,26 +2028,30 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
     @classmethod
     def _extract_inspect_messages_from_request(cls, data: Mapping[str, object]) -> list[dict[str, str]]:
         """Build {role, content} messages for the Cisco AI Defense chat API."""
-        messages: Final = [entry for entry in cls._inspect_entries(data) if entry["content"]]
+        messages: Final = [
+            {"role": entry.role, "content": entry.content} for entry in cls._inspect_entries(data) if entry.content
+        ]
         if messages or data.get("prompt") is None:
             return messages
         prompt_text: Final = cls._normalize_message_content(data.get("prompt"))
         return [{"role": "user", "content": prompt_text}] if prompt_text else []
 
     @classmethod
-    def _inspect_entries(cls, data: Mapping[str, object]) -> tuple[dict[str, str], ...]:
+    def _inspect_entries(cls, data: Mapping[str, object]) -> tuple[_InspectEntry, ...]:
         instructions_text: Final = cls._normalize_message_content(data.get("instructions"))
         chat_entries: Final = tuple(
-            entry for entry in map(cls._chat_message_entry, object_items(data.get("messages"))) if entry is not None
+            entry
+            for entry in starmap(cls._chat_message_entry, enumerate(object_items(data.get("messages"))))
+            if entry is not None
         )
         return (
-            (({"role": "system", "content": instructions_text},) if instructions_text else ())
+            ((_InspectEntry("system", instructions_text, "instructions"),) if instructions_text else ())
             + chat_entries
             + (cls._responses_input_entries(data.get("input")) if "input" in data else ())
         )
 
     @classmethod
-    def _chat_message_entry(cls, message: object) -> dict[str, str] | None:
+    def _chat_message_entry(cls, index: int, message: object) -> _InspectEntry | None:
         if not is_str_keyed_dict(message):
             return None
         role: Final = message.get("role")
@@ -2026,10 +2059,10 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             return None
         text: Final = cls._normalize_message_content(message.get("content"))
         parts: Final = ((text,) if text else ()) + tuple(cls._extract_message_tool_argument_parts(message))
-        return {"role": role, "content": " ".join(parts)}
+        return _InspectEntry(role, " ".join(parts), "messages", index)
 
     @classmethod
-    def _responses_input_entries(cls, input_value: object) -> tuple[dict[str, str], ...]:
+    def _responses_input_entries(cls, input_value: object) -> tuple[_InspectEntry, ...]:
         """Flatten the OpenAI Responses API ``input`` into chat-message form.
 
         Recognized shapes:
@@ -2046,21 +2079,22 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         if input_value is None:
             return ()
         if isinstance(input_value, str):
-            return ({"role": "user", "content": input_value},)
+            return (_InspectEntry("user", input_value, "input"),)
         items: Final = object_items(input_value)
         if not isinstance(input_value, list):
-            return ({"role": "user", "content": str(input_value)},)
+            return (_InspectEntry("user", str(input_value), "input"),)
         if any(is_str_keyed_dict(item) and "role" in item for item in items):
-            return tuple(cls._responses_item_entry(item) for item in items if is_str_keyed_dict(item))
-        return ({"role": "user", "content": cls._normalize_message_content(list(items))},)
+            return tuple(
+                cls._responses_item_entry(index, item) for index, item in enumerate(items) if is_str_keyed_dict(item)
+            )
+        return (_InspectEntry("user", cls._normalize_message_content(list(items)), "input"),)
 
     @classmethod
-    def _responses_item_entry(cls, item: Mapping[str, object]) -> dict[str, str]:
+    def _responses_item_entry(cls, index: int, item: Mapping[str, object]) -> _InspectEntry:
         role: Final = item.get("role")
-        return {
-            "role": role if isinstance(role, str) and role else "user",
-            "content": cls._normalize_message_content([item]),
-        }
+        return _InspectEntry(
+            role if isinstance(role, str) and role else "user", cls._normalize_message_content([item]), "input", index
+        )
 
     @staticmethod
     def _normalize_message_content(content: object) -> str:

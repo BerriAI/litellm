@@ -3185,6 +3185,14 @@ def _fake_ai_defense(redact: bool = False) -> Callable[..., Awaitable[Response]]
     return _inspect
 
 
+_IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+_HISTORY_WITH_IMAGES: Final = (
+    {"role": "user", "content": [_IMAGE_PART]},
+    {"role": "user", "content": [{"type": "text", "text": "What is in this picture?"}, _IMAGE_PART]},
+)
+_PREFILL: Final = {"role": "assistant", "content": "Sure"}
+
+
 class TestCiscoAIDefenseTrailingAssistantTurn:
     @pytest.mark.parametrize(
         "call_type,data",
@@ -3506,11 +3514,44 @@ class TestCiscoAIDefenseTrailingAssistantTurn:
                 ],
                 id="responses_item_fields",
             ),
+            pytest.param(
+                {"messages": [*_HISTORY_WITH_IMAGES, {"role": "user", "content": f"My card is {_CARD}"}, _PREFILL]},
+                "messages",
+                [*_HISTORY_WITH_IMAGES, {"role": "user", "content": "My card is [REDACTED]"}, _PREFILL],
+                id="unmasked_messages_with_images_kept",
+            ),
+            pytest.param(
+                {
+                    "instructions": "Answer in one word.",
+                    "input": [
+                        {"role": "user", "content": [{"type": "input_text", "text": f"My card is {_CARD}"}]},
+                        {"role": "assistant", "content": [{"type": "output_text", "text": "Sure"}]},
+                    ],
+                },
+                "input",
+                [
+                    {"role": "user", "content": [{"type": "input_text", "text": "My card is [REDACTED]"}]},
+                    {"role": "assistant", "content": [{"type": "output_text", "text": "Sure"}]},
+                ],
+                id="responses_input_with_instructions",
+            ),
+            pytest.param(
+                {
+                    "instructions": f"The card on file is {_CARD}.",
+                    "input": [
+                        {"role": "user", "content": [{"type": "input_text", "text": f"My card is {_CARD}"}]},
+                        {"role": "assistant", "content": [{"type": "output_text", "text": "Sure"}]},
+                    ],
+                },
+                "instructions",
+                "The card on file is [REDACTED].",
+                id="responses_instructions",
+            ),
         ],
     )
     @pytest.mark.asyncio
     async def test_redact_keeps_trailing_assistant_turn_as_assistant_message(
-        self, data: dict[str, object], field: str, expected: list[dict[str, object]]
+        self, data: dict[str, object], field: str, expected: object
     ) -> None:
         g = _make_guardrail()
         with _patch_inspection_post(g, _fake_ai_defense(redact=True)):
@@ -3537,14 +3578,6 @@ class TestCiscoAIDefenseTrailingAssistantTurn:
                     {"role": "assistant", "content": "Sure"},
                 ],
                 id="text_and_image_message",
-            ),
-            pytest.param(
-                [
-                    {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]},
-                    {"role": "user", "content": f"My card is {_CARD}"},
-                    {"role": "assistant", "content": "Sure"},
-                ],
-                id="image_only_message",
             ),
             pytest.param(
                 [
