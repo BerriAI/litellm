@@ -5966,20 +5966,20 @@ class TestModelInfoCostMapEchoFilter:
         from litellm.proxy.proxy_server import get_litellm_model_info
         from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 
-        db_model = Deployment(
+        db_model: Final = Deployment(
             model_name="copilot-opus",
             litellm_params=LiteLLM_Params(**litellm_params),
             model_info=ModelInfo(id="dep-echo-copilot", base_model="claude-opus-5"),
         )
-        shown = get_litellm_model_info(
+        shown: Final = get_litellm_model_info(
             {"litellm_params": litellm_params, "model_info": {"id": "dep-echo-copilot", "base_model": "claude-opus-5"}}
         )
         assert shown["key"] == "github_copilot/claude-opus-5"
-        echo = {**shown, "id": "dep-echo-copilot", "base_model": "claude-opus-5", "db_model": True}
+        echo: Final = {**shown, "id": "dep-echo-copilot", "base_model": "claude-opus-5", "db_model": True}
 
-        result = update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=ModelInfo(**echo)))
+        result: Final = update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=ModelInfo(**echo)))
 
-        info = json.loads(result["model_info"])
+        info: Final = json.loads(result["model_info"])
         assert not frozenset(info).intersection(frozenset(shown) - frozenset(("mode",))), info
 
     def test_encrypted_stored_model_is_decrypted_for_the_lookup(self, monkeypatch):
