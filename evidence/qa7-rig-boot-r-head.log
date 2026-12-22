@@ -1,0 +1,4 @@
+r-head: tree /Users/yucheng/wt/lit11195-qa-h7 HEAD d208bd063d2fafba4a00191b09bdf9201ba054a4 clean; litellm.__file__ = /Users/yucheng/wt/lit11195-qa-h7/litellm/__init__.py skip /private/tmp/claude-501/-Users-yucheng/48f7546b-b4b2-44fa-aa5b-9de4487efbcf/scratchpad/qa7r/prismagen/prisma/__init__.py 
+$ /Users/yucheng/wt/lit11195/.venv/bin/python /Users/yucheng/wt/lit11195-qa-h7/litellm/proxy/proxy_cli.py --config /Users/yucheng/rigs/lit11195/stamp/qa7/rig/config-r-head.yaml --port 27511 --num_workers 2
+r-head: ready on 27511 pid 63349
+head exit 0

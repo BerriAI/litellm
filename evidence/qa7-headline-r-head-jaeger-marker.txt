@@ -1,0 +1,3 @@
+$ curl -s "localhost:27504/api/traces?service=qa7-r-head&lookback=2h&tags=%7B%22litellm.call_id%22%3A%22$CALL_ID%22%7D" | grep -c "$MARK"; curl -s "localhost:27504/api/traces?service=qa7-r-head&lookback=2h&tags=%7B%22litellm.call_id%22%3A%22$CALL_ID%22%7D" | jq "[.data[].spans[]] | length"
+0
+8

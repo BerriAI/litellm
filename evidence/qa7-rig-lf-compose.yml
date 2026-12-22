@@ -1,0 +1,102 @@
+name: qa7x58679-lf
+x-logging: &logging
+  driver: json-file
+  options: {max-size: "20m", max-file: "2"}
+x-lf-env: &lfenv
+  DATABASE_URL: postgresql://postgres:${LF_PG_PW}@postgres:5432/postgres
+  SALT: ${LF_SALT}
+  ENCRYPTION_KEY: ${LF_ENC}
+  TELEMETRY_ENABLED: "false"
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_USER: clickhouse
+  CLICKHOUSE_PASSWORD: ${LF_CH_PW}
+  CLICKHOUSE_CLUSTER_ENABLED: "false"
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: minio
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${LF_MINIO_PW}
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+  LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
+  LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: minio
+  LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${LF_MINIO_PW}
+  LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_AUTH: ${LF_REDIS_PW}
+  LANGFUSE_INIT_ORG_ID: qa7x58679-org
+  LANGFUSE_INIT_ORG_NAME: QA7 58679
+  LANGFUSE_INIT_PROJECT_ID: qa7x58679
+  LANGFUSE_INIT_PROJECT_NAME: qa7x58679
+  LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LF_PK}
+  LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LF_SK}
+  LANGFUSE_INIT_USER_EMAIL: qa7x58679@example.com
+  LANGFUSE_INIT_USER_NAME: QA
+  LANGFUSE_INIT_USER_PASSWORD: ${LF_USER_PW}
+services:
+  langfuse-worker:
+    image: ghcr.io/langfuse/langfuse-worker:3
+    container_name: qa7x58679-lf-worker
+    mem_limit: 900m
+    restart: always
+    logging: *logging
+    depends_on: [postgres, minio, redis, clickhouse]
+    environment:
+      <<: *lfenv
+      NODE_OPTIONS: --max-old-space-size=600
+  langfuse-web:
+    image: ghcr.io/langfuse/langfuse:3
+    container_name: qa7x58679-lf-web
+    mem_limit: 1400m
+    restart: always
+    logging: *logging
+    depends_on: [postgres, minio, redis, clickhouse]
+    ports: ["127.0.0.1:27405:3000"]
+    environment:
+      <<: *lfenv
+      NEXTAUTH_URL: http://localhost:27505
+      NEXTAUTH_SECRET: ${LF_NEXTAUTH}
+      NODE_OPTIONS: --max-old-space-size=1100
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.9.6.6
+    container_name: qa7x58679-lf-ch
+    mem_limit: 1100m
+    restart: always
+    logging: *logging
+    user: "101:101"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: ${LF_CH_PW}
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: qa7x58679-lf-minio
+    mem_limit: 300m
+    restart: always
+    logging: *logging
+    command: ["server", "--address", ":9000", "/data"]
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: ${LF_MINIO_PW}
+  redis:
+    image: public.ecr.aws/docker/library/redis:7
+    container_name: qa7x58679-lf-redis
+    mem_limit: 128m
+    restart: always
+    logging: *logging
+    command: --requirepass ${LF_REDIS_PW}
+  postgres:
+    image: public.ecr.aws/docker/library/postgres:16
+    container_name: qa7x58679-lf-pg
+    mem_limit: 300m
+    restart: always
+    logging: *logging
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${LF_PG_PW}
+      POSTGRES_DB: postgres

@@ -1,0 +1,40 @@
+% bash promshot.sh
+## Before 54648499a11
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E "^litellm_requests_metric_total\{" | grep -E "api_key_alia
+s=\"(M1|M2|B1|B2)-$NAME\"" | sed -E "s/^.*api_key_alias=\"([^\"]*)\".*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort; echo "
+samples: $(curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E "^litellm_requests_metric_total\{" | grep -cE "ap
+i_key_alias=\"(M1|M2|B1|B2)-$NAME\"")"
+samples: 0
+
+## 6981703eec7 (previous head)
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E "^litellm_requests_metric_total\{" | grep -E "api_key_alia
+s=\"(M1|M2|B1|B2)-$NAME\"" | sed -E "s/^.*api_key_alias=\"([^\"]*)\".*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort; echo "
+samples: $(curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E "^litellm_requests_metric_total\{" | grep -cE "ap
+i_key_alias=\"(M1|M2|B1|B2)-$NAME\"")"
+M1-r-prev requested_model=resp-shadow 1.0
+M2-r-prev requested_model=msg-shadow 1.0
+samples: 2
+
+## After d208bd063d2
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E "^litellm_requests_metric_total\{" | grep -E "api_key_alia
+s=\"(M1|M2|B1|B2)-$NAME\"" | sed -E "s/^.*api_key_alias=\"([^\"]*)\".*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort; echo "
+samples: $(curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E "^litellm_requests_metric_total\{" | grep -cE "ap
+i_key_alias=\"(M1|M2|B1|B2)-$NAME\"")"
+samples: 0
+
+%
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

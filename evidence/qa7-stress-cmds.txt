@@ -1,0 +1,2 @@
+$ LEGS_JSON='{"base": 27510, "head": 27511}' RUNS_JSON='{"27510": "r-base", "27511": "r-head"}' $PYC -I sstress7.py sload7 load 120 2 > out/sload7.log 2>&1
+$ LEGS_JSON='{"base": 27510, "head": 27511}' RUNS_JSON='{"27510": "r-base", "27511": "r-head"}' $PYC -I sstress7.py sspike7 spike 0 60 > out/sspike7.log 2>&1

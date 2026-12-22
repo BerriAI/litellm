@@ -1,0 +1,858 @@
+## A1: responses to resp-primary, no-log=1, x-litellm-disable-callbacks='langfuse', key litellm_disabled_callbacks='', x-tenant-id=, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/responses -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-disable-callbacks: langfuse" -d "{\"model\": \"resp-primary\", \"input\": \"Write one short sentence about a lighthouse at night. ref $MARK\", \"no-log\": true}" | jq -c "{model, status, answer: ([.output[]? | select(.type == \"message\") | .content[]?.text] | join(\"\"))}"
+{"model":"resp-primary","status":"completed","answer":"The lighthouse blinked steadily through the dark, guiding ships safely home."}
+
+HTTP 200, x-litellm-call-id 8ca4b298-bc96-4627-93b2-bb711bbbb283, MARK=pme66533f2d200bc3e
+
+## A2: responses to resp-primary, no-log=1, x-litellm-disable-callbacks='', key litellm_disabled_callbacks='', x-tenant-id=, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/responses -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"resp-primary\", \"input\": \"Write one short sentence about a lighthouse at night. ref $MARK\", \"no-log\": true}" | jq -c "{model, status, answer: ([.output[]? | select(.type == \"message\") | .content[]?.text] | join(\"\"))}"
+{"model":"resp-primary","status":"completed","answer":"The lighthouse cast a steady beam across the dark, rippling sea."}
+
+HTTP 200, x-litellm-call-id 9a974a3d-1017-40e3-a2fc-d2fee700d16b, MARK=pma6209b99a0331b20
+
+## A3: messages to msg-primary, no-log=1, x-litellm-disable-callbacks='langfuse', key litellm_disabled_callbacks='', x-tenant-id=, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/messages -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-disable-callbacks: langfuse" -d "{\"model\": \"msg-primary\", \"max_tokens\": 200, \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}], \"no-log\": true}" | jq -c "{model, stop_reason, answer: ([.content[]? | select(.type == \"text\") | .text] | join(\"\"))}"
+{"model":"msg-primary","stop_reason":"end_turn","answer":"The lighthouse beam swept across the dark waves, guiding lost ships safely toward the shore."}
+
+HTTP 200, x-litellm-call-id 2c3e2cd2-889b-4c4b-a548-bf3f5f55845c, MARK=pm9545a86dcf91119a
+
+## A4: messages to msg-primary, no-log=1, x-litellm-disable-callbacks='', key litellm_disabled_callbacks='', x-tenant-id=, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/messages -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"msg-primary\", \"max_tokens\": 200, \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}], \"no-log\": true}" | jq -c "{model, stop_reason, answer: ([.content[]? | select(.type == \"text\") | .text] | join(\"\"))}"
+{"model":"msg-primary","stop_reason":"end_turn","answer":"The lighthouse beam swept across the dark, restless waves, guiding lost ships safely home."}
+
+HTTP 200, x-litellm-call-id a9dfa4f2-5934-48fe-9ece-a477a74ed435, MARK=pm3337bace57c66800
+
+## A5: responses to resp-primary, no-log=0, x-litellm-disable-callbacks='langfuse', key litellm_disabled_callbacks='', x-tenant-id=, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/responses -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-disable-callbacks: langfuse" -d "{\"model\": \"resp-primary\", \"input\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}" | jq -c "{model, status, answer: ([.output[]? | select(.type == \"message\") | .content[]?.text] | join(\"\"))}"
+{"model":"resp-primary","status":"completed","answer":"A lighthouse beams steadily through the dark night, guiding ships safely along the coast."}
+
+HTTP 200, x-litellm-call-id 38b12e87-aa61-44ca-8f11-4b310d5876e8, MARK=pm6cff34ca9b327ba5
+
+## A6: messages to msg-primary, no-log=0, x-litellm-disable-callbacks='langfuse', key litellm_disabled_callbacks='', x-tenant-id=, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/messages -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-disable-callbacks: langfuse" -d "{\"model\": \"msg-primary\", \"max_tokens\": 200, \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}]}" | jq -c "{model, stop_reason, answer: ([.content[]? | select(.type == \"text\") | .text] | join(\"\"))}"
+{"model":"msg-primary","stop_reason":"end_turn","answer":"The lighthouse's beam swept across the dark waves, guiding lost ships safely toward the shore."}
+
+HTTP 200, x-litellm-call-id caaf18f9-1ea6-49d2-bd84-827f53dacdf6, MARK=pm3a5935deebb54f3e
+
+## B1: responses to resp-primary, no-log=1, x-litellm-disable-callbacks='langfuse', key litellm_disabled_callbacks='["prometheus"]', x-tenant-id=, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\", \"metadata\": {\"litellm_disabled_callbacks\": [\"prometheus\"]}}" | jq -r .key)
+
+$ curl -s "localhost:$PORT/key/info?key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "{key_alias: .info.key_alias, metadata: .info.metadata}"
+{"key_alias":"B1-r-prev","metadata":{"litellm_disabled_callbacks":["prometheus"]}}
+
+$ curl -s -D $HDR localhost:$PORT/v1/responses -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-disable-callbacks: langfuse" -d "{\"model\": \"resp-primary\", \"input\": \"Write one short sentence about a lighthouse at night. ref $MARK\", \"no-log\": true}" | jq -c "{model, status, answer: ([.output[]? | select(.type == \"message\") | .content[]?.text] | join(\"\"))}"
+{"model":"resp-primary","status":"completed","answer":"A lone lighthouse beams through the dark night, guiding ships safely home."}
+
+HTTP 200, x-litellm-call-id f838c90f-5c05-4eb4-8318-4f0f095f31f0, MARK=pmaa423c3c0bf80e80
+
+## B2: messages to msg-primary, no-log=1, x-litellm-disable-callbacks='langfuse', key litellm_disabled_callbacks='["prometheus"]', x-tenant-id=, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\", \"metadata\": {\"litellm_disabled_callbacks\": [\"prometheus\"]}}" | jq -r .key)
+
+$ curl -s "localhost:$PORT/key/info?key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "{key_alias: .info.key_alias, metadata: .info.metadata}"
+{"key_alias":"B2-r-prev","metadata":{"litellm_disabled_callbacks":["prometheus"]}}
+
+$ curl -s -D $HDR localhost:$PORT/v1/messages -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-disable-callbacks: langfuse" -d "{\"model\": \"msg-primary\", \"max_tokens\": 200, \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}], \"no-log\": true}" | jq -c "{model, stop_reason, answer: ([.content[]? | select(.type == \"text\") | .text] | join(\"\"))}"
+{"model":"msg-primary","stop_reason":"end_turn","answer":"The lighthouse beam swept across the dark, restless sea, guiding lost ships safely home."}
+
+HTTP 200, x-litellm-call-id df77c9ed-0fa6-479f-b63a-ecd37e692d5c, MARK=pm960bb012ac403fc1
+
+## B3: responses to resp-primary, no-log=1, x-litellm-disable-callbacks='', key litellm_disabled_callbacks='["prometheus"]', x-tenant-id=, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\", \"metadata\": {\"litellm_disabled_callbacks\": [\"prometheus\"]}}" | jq -r .key)
+
+$ curl -s "localhost:$PORT/key/info?key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "{key_alias: .info.key_alias, metadata: .info.metadata}"
+{"key_alias":"B3-r-prev","metadata":{"litellm_disabled_callbacks":["prometheus"]}}
+
+$ curl -s -D $HDR localhost:$PORT/v1/responses -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"resp-primary\", \"input\": \"Write one short sentence about a lighthouse at night. ref $MARK\", \"no-log\": true}" | jq -c "{model, status, answer: ([.output[]? | select(.type == \"message\") | .content[]?.text] | join(\"\"))}"
+{"model":"resp-primary","status":"completed","answer":"A lighthouse beams through the dark, guiding ships safely at night."}
+
+HTTP 200, x-litellm-call-id 31ca0d7e-df71-4ce3-9699-4f39c5d17ac9, MARK=pm88ef2072d0a67534
+
+## B4: messages to msg-primary, no-log=1, x-litellm-disable-callbacks='', key litellm_disabled_callbacks='["prometheus"]', x-tenant-id=, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\", \"metadata\": {\"litellm_disabled_callbacks\": [\"prometheus\"]}}" | jq -r .key)
+
+$ curl -s "localhost:$PORT/key/info?key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "{key_alias: .info.key_alias, metadata: .info.metadata}"
+{"key_alias":"B4-r-prev","metadata":{"litellm_disabled_callbacks":["prometheus"]}}
+
+$ curl -s -D $HDR localhost:$PORT/v1/messages -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"msg-primary\", \"max_tokens\": 200, \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}], \"no-log\": true}" | jq -c "{model, stop_reason, answer: ([.content[]? | select(.type == \"text\") | .text] | join(\"\"))}"
+{"model":"msg-primary","stop_reason":"end_turn","answer":"The lighthouse beam swept across the dark, restless sea, guiding lost ships safely toward the shore."}
+
+HTTP 200, x-litellm-call-id 3465e8cb-77fc-4406-b955-520f8363de18, MARK=pmcfc6f260ec734ea0
+
+## C1: responses to resp-primary, no-log=1, x-litellm-disable-callbacks=' Langfuse , PROMETHEUS ', key litellm_disabled_callbacks='', x-tenant-id=, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/responses -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-disable-callbacks:  Langfuse , PROMETHEUS " -d "{\"model\": \"resp-primary\", \"input\": \"Write one short sentence about a lighthouse at night. ref $MARK\", \"no-log\": true}" | jq -c "{model, status, answer: ([.output[]? | select(.type == \"message\") | .content[]?.text] | join(\"\"))}"
+{"model":"resp-primary","status":"completed","answer":"A lone lighthouse casts a steady beam across the dark sea at night."}
+
+HTTP 200, x-litellm-call-id a07f8640-ee9d-4a92-a286-aece019b90cf, MARK=pm799658cd9cefa405
+
+## C2: messages to msg-xprimary, no-log=1, x-litellm-disable-callbacks='langfuse', key litellm_disabled_callbacks='', x-tenant-id=, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/messages -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-disable-callbacks: langfuse" -d "{\"model\": \"msg-xprimary\", \"max_tokens\": 200, \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}], \"no-log\": true}" | jq -c "{model, stop_reason, answer: ([.content[]? | select(.type == \"text\") | .text] | join(\"\"))}"
+{"model":"msg-xprimary","stop_reason":"end_turn","answer":"A lighthouse beam swept across the dark, restless sea, guiding lost ships safely home."}
+
+HTTP 200, x-litellm-call-id e1e31793-7f44-4a7a-a547-25a934013a22, MARK=pm5ac41ffb9c658fd9
+
+## C3: responses to resp-primary, no-log=1, x-litellm-disable-callbacks='langfuse', key litellm_disabled_callbacks='', x-tenant-id=, stream=1
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -sN -D $HDR localhost:$PORT/v1/responses -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-disable-callbacks: langfuse" -d "{\"model\": \"resp-primary\", \"input\": \"Write one short sentence about a lighthouse at night. ref $MARK\", \"no-log\": true, \"stream\": true}" | grep -oE '"type":"response\.(created|output_text\.done|completed)"' | sort | uniq -c
+   1 "type":"response.completed"
+   1 "type":"response.created"
+   1 "type":"response.output_text.done"
+
+HTTP 200, x-litellm-call-id f218956b-3a4d-4389-8ee4-0904c07bc9ab, MARK=pm47cf26d0c20e67c5
+
+## C4: responses to resp-badshadow, no-log=1, x-litellm-disable-callbacks='langfuse', key litellm_disabled_callbacks='', x-tenant-id=, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/responses -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-disable-callbacks: langfuse" -d "{\"model\": \"resp-badshadow\", \"input\": \"Write one short sentence about a lighthouse at night. ref $MARK\", \"no-log\": true}" | jq -c "{model, status, answer: ([.output[]? | select(.type == \"message\") | .content[]?.text] | join(\"\"))}"
+{"model":"resp-badshadow","status":"completed","answer":"A lighthouse at night casts a steady beam across the dark sea."}
+
+HTTP 200, x-litellm-call-id 6b20919b-3f01-45b6-911d-b3b071d2ec5a, MARK=pm4e16d0fa13b5dbc8
+
+## G1: responses to resp-g-primary, no-log=1, x-litellm-disable-callbacks='langfuse', key litellm_disabled_callbacks='', x-tenant-id=1, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/responses -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-disable-callbacks: langfuse" -H "x-tenant-id: tenant-42" -d "{\"model\": \"resp-g-primary\", \"input\": \"Write one short sentence about a lighthouse at night. ref $MARK\", \"no-log\": true}" | jq -c "{model, status, answer: ([.output[]? | select(.type == \"message\") | .content[]?.text] | join(\"\"))}"
+{"model":"resp-g-primary","status":"completed","answer":"A lighthouse glows steadily at night, guiding ships safely through the dark sea."}
+
+HTTP 200, x-litellm-call-id 41985e84-5386-49f4-ae2c-2940cd7336b9, MARK=pm5ddc75828249d878
+
+## G2: responses to resp-g-primary, no-log=1, x-litellm-disable-callbacks='', key litellm_disabled_callbacks='', x-tenant-id=1, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/responses -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-tenant-id: tenant-42" -d "{\"model\": \"resp-g-primary\", \"input\": \"Write one short sentence about a lighthouse at night. ref $MARK\", \"no-log\": true}" | jq -c "{model, status, answer: ([.output[]? | select(.type == \"message\") | .content[]?.text] | join(\"\"))}"
+{"model":"resp-g-primary","status":"completed","answer":"A lighthouse at night sends a steady beam across the dark sea."}
+
+HTTP 200, x-litellm-call-id 8d9335c7-3046-45e4-937a-21360caf2dce, MARK=pma231ccce3e7e2e4b
+
+## G3: responses to resp-g-primary, no-log=0, x-litellm-disable-callbacks='langfuse', key litellm_disabled_callbacks='', x-tenant-id=1, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/responses -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-disable-callbacks: langfuse" -H "x-tenant-id: tenant-42" -d "{\"model\": \"resp-g-primary\", \"input\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}" | jq -c "{model, status, answer: ([.output[]? | select(.type == \"message\") | .content[]?.text] | join(\"\"))}"
+{"model":"resp-g-primary","status":"completed","answer":"The lighthouse beams steadily through the dark night, guiding ships safely along the coast."}
+
+HTTP 200, x-litellm-call-id 0b2aa80e-3116-4718-845e-e1316084ecc8, MARK=pmdc79ae17e34eae40
+
+## G4: messages to msg-g-primary, no-log=1, x-litellm-disable-callbacks='langfuse', key litellm_disabled_callbacks='', x-tenant-id=1, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/messages -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-disable-callbacks: langfuse" -H "x-tenant-id: tenant-42" -d "{\"model\": \"msg-g-primary\", \"max_tokens\": 200, \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}], \"no-log\": true}" | jq -c "{model, stop_reason, answer: ([.content[]? | select(.type == \"text\") | .text] | join(\"\"))}"
+{"model":"msg-g-primary","stop_reason":"end_turn","answer":"The lighthouse beam swept across the dark waves, guiding weary sailors safely toward the harbor."}
+
+HTTP 200, x-litellm-call-id 11e2bb68-67a4-4504-bfb3-fd5b0daf5f56, MARK=pme10a7d6b73c1909b
+
+## G5: messages to msg-g-primary, no-log=1, x-litellm-disable-callbacks='', key litellm_disabled_callbacks='', x-tenant-id=1, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/messages -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-tenant-id: tenant-42" -d "{\"model\": \"msg-g-primary\", \"max_tokens\": 200, \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}], \"no-log\": true}" | jq -c "{model, stop_reason, answer: ([.content[]? | select(.type == \"text\") | .text] | join(\"\"))}"
+{"model":"msg-g-primary","stop_reason":"end_turn","answer":"The lighthouse beam swept across the dark waves, guiding lost ships safely toward the shore."}
+
+HTTP 200, x-litellm-call-id 443ad007-94f0-4a73-b6d5-cd372564eb01, MARK=pm2f714fdcfa8b73f2
+
+## G6: messages to msg-g-primary, no-log=0, x-litellm-disable-callbacks='langfuse', key litellm_disabled_callbacks='', x-tenant-id=1, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\"}" | jq -r .key)
+
+$ curl -s -D $HDR localhost:$PORT/v1/messages -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-disable-callbacks: langfuse" -H "x-tenant-id: tenant-42" -d "{\"model\": \"msg-g-primary\", \"max_tokens\": 200, \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}]}" | jq -c "{model, stop_reason, answer: ([.content[]? | select(.type == \"text\") | .text] | join(\"\"))}"
+{"model":"msg-g-primary","stop_reason":"end_turn","answer":"The lighthouse beam swept across the dark waves, guiding lost ships safely toward the shore."}
+
+HTTP 200, x-litellm-call-id 66d58d54-8049-4e81-badf-93d346fcf7ea, MARK=pm591cc9b7ea0dd38c
+
+## M1: responses to resp-primary, no-log=1, x-litellm-disable-callbacks='langfuse', key litellm_disabled_callbacks='["prometheus", 123, null]', x-tenant-id=, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\", \"metadata\": {\"litellm_disabled_callbacks\": [\"prometheus\", 123, null]}}" | jq -r .key)
+
+$ curl -s "localhost:$PORT/key/info?key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "{key_alias: .info.key_alias, metadata: .info.metadata}"
+{"key_alias":"M1-r-prev","metadata":{"litellm_disabled_callbacks":["prometheus",123,null]}}
+
+$ curl -s -D $HDR localhost:$PORT/v1/responses -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-disable-callbacks: langfuse" -d "{\"model\": \"resp-primary\", \"input\": \"Write one short sentence about a lighthouse at night. ref $MARK\", \"no-log\": true}" | jq -c "{model, status, answer: ([.output[]? | select(.type == \"message\") | .content[]?.text] | join(\"\"))}"
+{"model":"resp-primary","status":"completed","answer":"A lighthouse beam sweeps across the dark sea at night."}
+
+HTTP 200, x-litellm-call-id 61994498-e3e2-48f9-a311-be1036796351, MARK=pm1e09aeaa94750bf2
+
+## M2: messages to msg-primary, no-log=1, x-litellm-disable-callbacks='langfuse', key litellm_disabled_callbacks='["prometheus", 123, null]', x-tenant-id=, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\", \"metadata\": {\"litellm_disabled_callbacks\": [\"prometheus\", 123, null]}}" | jq -r .key)
+
+$ curl -s "localhost:$PORT/key/info?key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "{key_alias: .info.key_alias, metadata: .info.metadata}"
+{"key_alias":"M2-r-prev","metadata":{"litellm_disabled_callbacks":["prometheus",123,null]}}
+
+$ curl -s -D $HDR localhost:$PORT/v1/messages -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-disable-callbacks: langfuse" -d "{\"model\": \"msg-primary\", \"max_tokens\": 200, \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}], \"no-log\": true}" | jq -c "{model, stop_reason, answer: ([.content[]? | select(.type == \"text\") | .text] | join(\"\"))}"
+{"model":"msg-primary","stop_reason":"end_turn","answer":"The lighthouse beam swept across the dark waves, guiding lost ships safely toward the shore."}
+
+HTTP 200, x-litellm-call-id f3bbf192-ef78-46a6-82d3-ad560d054bf3, MARK=pm3123ec71163d9682
+
+## M3: responses to resp-primary, no-log=1, x-litellm-disable-callbacks='', key litellm_disabled_callbacks='["prometheus", 123, null]', x-tenant-id=, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\", \"metadata\": {\"litellm_disabled_callbacks\": [\"prometheus\", 123, null]}}" | jq -r .key)
+
+$ curl -s "localhost:$PORT/key/info?key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "{key_alias: .info.key_alias, metadata: .info.metadata}"
+{"key_alias":"M3-r-prev","metadata":{"litellm_disabled_callbacks":["prometheus",123,null]}}
+
+$ curl -s -D $HDR localhost:$PORT/v1/responses -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"resp-primary\", \"input\": \"Write one short sentence about a lighthouse at night. ref $MARK\", \"no-log\": true}" | jq -c "{model, status, answer: ([.output[]? | select(.type == \"message\") | .content[]?.text] | join(\"\"))}"
+{"model":"resp-primary","status":"completed","answer":"The lighthouse glowed softly through the night mist, guiding ships safely home."}
+
+HTTP 200, x-litellm-call-id e0b16671-e0ef-4635-9c16-7126d8321d28, MARK=pm134640da4a7457c3
+
+## M4: messages to msg-primary, no-log=1, x-litellm-disable-callbacks='', key litellm_disabled_callbacks='["prometheus", 123, null]', x-tenant-id=, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\", \"metadata\": {\"litellm_disabled_callbacks\": [\"prometheus\", 123, null]}}" | jq -r .key)
+
+$ curl -s "localhost:$PORT/key/info?key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "{key_alias: .info.key_alias, metadata: .info.metadata}"
+{"key_alias":"M4-r-prev","metadata":{"litellm_disabled_callbacks":["prometheus",123,null]}}
+
+$ curl -s -D $HDR localhost:$PORT/v1/messages -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d "{\"model\": \"msg-primary\", \"max_tokens\": 200, \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}], \"no-log\": true}" | jq -c "{model, stop_reason, answer: ([.content[]? | select(.type == \"text\") | .text] | join(\"\"))}"
+{"model":"msg-primary","stop_reason":"end_turn","answer":"The lighthouse beam swept across the dark, restless sea, guiding lost ships safely toward the shore."}
+
+HTTP 200, x-litellm-call-id d2c88952-6923-459c-a4dc-0cd671f3e06c, MARK=pmc6fb0f0aa2a56e0b
+
+## M5: responses to resp-primary, no-log=1, x-litellm-disable-callbacks='langfuse', key litellm_disabled_callbacks='[" Prometheus ", 123, null, {"name": "x"}]', x-tenant-id=, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\", \"metadata\": {\"litellm_disabled_callbacks\": [\" Prometheus \", 123, null, {\"name\": \"x\"}]}}" | jq -r .key)
+
+$ curl -s "localhost:$PORT/key/info?key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "{key_alias: .info.key_alias, metadata: .info.metadata}"
+{"key_alias":"M5-r-prev","metadata":{"litellm_disabled_callbacks":[" Prometheus ",123,null,{"name":"x"}]}}
+
+$ curl -s -D $HDR localhost:$PORT/v1/responses -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-disable-callbacks: langfuse" -d "{\"model\": \"resp-primary\", \"input\": \"Write one short sentence about a lighthouse at night. ref $MARK\", \"no-log\": true}" | jq -c "{model, status, answer: ([.output[]? | select(.type == \"message\") | .content[]?.text] | join(\"\"))}"
+{"model":"resp-primary","status":"completed","answer":"A lighthouse glows through the night, guiding ships safely across the dark sea."}
+
+HTTP 200, x-litellm-call-id b59e6502-d8d7-430a-9e02-d0263a1dd6db, MARK=pmda1efffbb56115f2
+
+## M6: messages to msg-g-primary, no-log=1, x-litellm-disable-callbacks='langfuse', key litellm_disabled_callbacks='["prometheus", 123, null]', x-tenant-id=1, stream=0
+$ KEY=$(curl -s localhost:$PORT/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "{\"key_alias\": \"$ALIAS\", \"metadata\": {\"litellm_disabled_callbacks\": [\"prometheus\", 123, null]}}" | jq -r .key)
+
+$ curl -s "localhost:$PORT/key/info?key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "{key_alias: .info.key_alias, metadata: .info.metadata}"
+{"key_alias":"M6-r-prev","metadata":{"litellm_disabled_callbacks":["prometheus",123,null]}}
+
+$ curl -s -D $HDR localhost:$PORT/v1/messages -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -H "x-litellm-disable-callbacks: langfuse" -H "x-tenant-id: tenant-42" -d "{\"model\": \"msg-g-primary\", \"max_tokens\": 200, \"messages\": [{\"role\": \"user\", \"content\": \"Write one short sentence about a lighthouse at night. ref $MARK\"}], \"no-log\": true}" | jq -c "{model, stop_reason, answer: ([.content[]? | select(.type == \"text\") | .text] | join(\"\"))}"
+{"model":"msg-g-primary","stop_reason":"end_turn","answer":"The lighthouse beam swept across the dark waves, guiding lost ships safely toward the shore."}
+
+HTTP 200, x-litellm-call-id dd4cbe50-8e00-46a6-b5a0-707faf2c85a4, MARK=pm019f18bd8e01443c
+
+## A1: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"resp-primary","is_silent_experiment":null,"status":"success","spend":0.000102,"content_free":true},{"model_group":"resp-shadow","is_silent_experiment":true,"status":"success","spend":0.0001065,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=resp-primary 1.0
+litellm_requests_metric_total requested_model=resp-shadow 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat resp-primary","chat resp-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"resp-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"resp-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+## A2: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"resp-primary","is_silent_experiment":null,"status":"success","spend":0.000102,"content_free":true},{"model_group":"resp-shadow","is_silent_experiment":true,"status":"success","spend":0.0001155,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=resp-primary 1.0
+litellm_requests_metric_total requested_model=resp-shadow 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[{"model":"openai/gpt-5.4-mini","is_silent_experiment":false,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}"},{"model":"openai/gpt-5.4-mini","is_silent_experiment":true,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}"}]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat resp-primary","chat resp-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"resp-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"resp-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+## A3: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"msg-primary","is_silent_experiment":null,"status":"success","spend":0.0000209,"content_free":true},{"model_group":"msg-shadow","is_silent_experiment":true,"status":"success","spend":0.0000204,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=msg-primary 1.0
+litellm_requests_metric_total requested_model=msg-shadow 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat msg-primary","chat msg-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"msg-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"msg-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+## A4: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"msg-primary","is_silent_experiment":null,"status":"success","spend":0.0000202,"content_free":true},{"model_group":"msg-shadow","is_silent_experiment":true,"status":"success","spend":0.0000222,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=msg-primary 1.0
+litellm_requests_metric_total requested_model=msg-shadow 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[{"model":"anthropic/claude-haiku-5-5","is_silent_experiment":false,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}"},{"model":"anthropic/claude-haiku-5-5","is_silent_experiment":true,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}"}]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat msg-primary","chat msg-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"msg-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"msg-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+## A5: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"resp-primary","is_silent_experiment":null,"status":"success","spend":0.00011025,"content_free":false},{"model_group":"resp-shadow","is_silent_experiment":true,"status":"success","spend":0.00009675000000000001,"content_free":false}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=resp-primary 1.0
+litellm_requests_metric_total requested_model=resp-shadow 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[{"model":"openai/gpt-5.4-mini","is_silent_experiment":true,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"Write one short sente"}]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat resp-primary","chat resp-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"resp-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'Write one short sentence about"}
+{"event":"success","model_group":"resp-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'Write one short sentence about"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+1
+1
+2
+
+## A6: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"msg-primary","is_silent_experiment":null,"status":"success","spend":0.0000215,"content_free":false},{"model_group":"msg-shadow","is_silent_experiment":true,"status":"success","spend":0.000021,"content_free":false}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=msg-primary 1.0
+litellm_requests_metric_total requested_model=msg-shadow 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[{"model":"anthropic/claude-haiku-5-5","is_silent_experiment":true,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"Write one short sente"}]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat msg-primary","chat msg-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"msg-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'Write one short sentence about"}
+{"event":"success","model_group":"msg-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'Write one short sentence about"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+1
+1
+2
+
+## B1: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"resp-primary","is_silent_experiment":null,"status":"success","spend":0.000102,"content_free":true},{"model_group":"resp-shadow","is_silent_experiment":true,"status":"success","spend":0.0001065,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat resp-primary","chat resp-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"resp-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"resp-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+## B2: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"msg-primary","is_silent_experiment":null,"status":"success","spend":0.0000204,"content_free":true},{"model_group":"msg-shadow","is_silent_experiment":true,"status":"success","spend":0.0000239,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat msg-primary","chat msg-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"msg-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"msg-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+## B3: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"resp-primary","is_silent_experiment":null,"status":"success","spend":0.00009675000000000001,"content_free":true},{"model_group":"resp-shadow","is_silent_experiment":true,"status":"success","spend":0.00010575,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[{"model":"openai/gpt-5.4-mini","is_silent_experiment":false,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}"},{"model":"openai/gpt-5.4-mini","is_silent_experiment":true,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}"}]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat resp-primary","chat resp-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"resp-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"resp-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+## B4: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"msg-primary","is_silent_experiment":null,"status":"success","spend":0.0000226,"content_free":true},{"model_group":"msg-shadow","is_silent_experiment":true,"status":"success","spend":0.0000216,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[{"model":"anthropic/claude-haiku-5-5","is_silent_experiment":false,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}"},{"model":"anthropic/claude-haiku-5-5","is_silent_experiment":true,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}"}]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat msg-primary","chat msg-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"msg-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"msg-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+## C1: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"resp-primary","is_silent_experiment":null,"status":"success","spend":0.00009975000000000001,"content_free":true},{"model_group":"resp-shadow","is_silent_experiment":true,"status":"success","spend":0.00008625000000000001,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat resp-primary","chat resp-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"resp-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"resp-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+## C2: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"msg-xprimary","is_silent_experiment":null,"status":"success","spend":0.0000207,"content_free":true},{"model_group":"xshadow-gpt","is_silent_experiment":true,"status":"success","spend":0.000102,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=msg-xprimary 1.0
+litellm_requests_metric_total requested_model=xshadow-gpt 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat msg-xprimary","chat xshadow-gpt"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"msg-xprimary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"xshadow-gpt","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+## C3: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"resp-primary","is_silent_experiment":null,"status":"success","spend":0.00008925,"content_free":true},{"model_group":"resp-shadow","is_silent_experiment":true,"status":"success","spend":0.00009825,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=resp-primary 1.0
+litellm_requests_metric_total requested_model=resp-shadow 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat resp-primary","chat resp-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"resp-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"resp-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+## C4: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"resp-badshadow","is_silent_experiment":null,"status":"success","spend":0.00009825,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=resp-badshadow 1.0
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -E "^litellm_[a-z_]*fail[a-z_]*_total\{" | grep -E "shadow-badkey|api_key_alias=\"$ALIAS\"" | sed -E "s/^([a-z_]+)\{.*(requested_model|model_group)=\"([^\"]*)\".*\} (.*)$/\1 \2=\3 \4/" | sort | uniq
+litellm_deployment_failure_responses_total requested_model=shadow-badkey 1.0
+litellm_llm_api_failed_requests_metric_total{api_key_alias="C4-r-prev",end_user="None",hashed_api_key="<redacted>",model="gpt-5.4-mini",model_id="225f198a9aa3d1ec5a5cca84d0bd3142e481793d14222bb38ba0d425952fee53",team="None",team_alias="None",user="None"} 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat resp-badshadow","chat shadow-badkey"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"failure","model_group":"shadow-badkey","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"resp-badshadow","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+## G1: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"resp-g-primary","is_silent_experiment":null,"status":"success","spend":0.0001095,"content_free":true},{"model_group":"resp-g-shadow","is_silent_experiment":true,"status":"success","spend":0.000114,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=resp-g-primary 1.0
+litellm_requests_metric_total requested_model=resp-g-shadow 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat resp-g-primary","chat resp-g-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"resp-g-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"resp-g-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+# the admin's guardrail service, calls for this key: the primary is the call id the client got in x-litellm-call-id (41985e84-5386-49f4-ae2c-2940cd7336b9), the other call is the shadow
+$ jq -c --arg a "$ALIAS" --arg leg "$LEG" --arg cid "$CALL_ID" "select(.leg == \$leg and .key_alias == \$a) | {call: (if .litellm_call_id == \$cid then \"primary\" else \"shadow\" end), input_type, request_headers}" $GR_CALLS | sort
+{"call":"primary","input_type":"response","request_headers":{"accept":"*/*","content-length":"132","content-type":"application/json","host":"localhost:27512","user-agent":"curl/8.7.1","x-litellm-disable-callbacks":"langfuse","x-tenant-id":"tenant-42"}}
+{"call":"shadow","input_type":"response","request_headers":{"accept":"*/*","content-length":"132","content-type":"application/json","host":"localhost:27512","user-agent":"curl/8.7.1","x-litellm-disable-callbacks":"langfuse","x-tenant-id":"tenant-42"}}
+
+## G2: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"resp-g-primary","is_silent_experiment":null,"status":"success","spend":0.00009900000000000001,"content_free":true},{"model_group":"resp-g-shadow","is_silent_experiment":true,"status":"success","spend":0.0001125,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=resp-g-primary 1.0
+litellm_requests_metric_total requested_model=resp-g-shadow 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[{"model":"openai/gpt-5.4-mini","is_silent_experiment":false,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}"},{"model":"openai/gpt-5.4-mini","is_silent_experiment":true,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}"}]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat resp-g-primary","chat resp-g-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"resp-g-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"resp-g-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+# the admin's guardrail service, calls for this key: the primary is the call id the client got in x-litellm-call-id (8d9335c7-3046-45e4-937a-21360caf2dce), the other call is the shadow
+$ jq -c --arg a "$ALIAS" --arg leg "$LEG" --arg cid "$CALL_ID" "select(.leg == \$leg and .key_alias == \$a) | {call: (if .litellm_call_id == \$cid then \"primary\" else \"shadow\" end), input_type, request_headers}" $GR_CALLS | sort
+{"call":"primary","input_type":"response","request_headers":{"accept":"*/*","content-length":"132","content-type":"application/json","host":"localhost:27512","user-agent":"curl/8.7.1","x-tenant-id":"tenant-42"}}
+{"call":"shadow","input_type":"response","request_headers":{"accept":"*/*","content-length":"132","content-type":"application/json","host":"localhost:27512","user-agent":"curl/8.7.1","x-tenant-id":"tenant-42"}}
+
+## G3: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"resp-g-primary","is_silent_experiment":null,"status":"success","spend":0.000111,"content_free":false},{"model_group":"resp-g-shadow","is_silent_experiment":true,"status":"success","spend":0.0001155,"content_free":false}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=resp-g-primary 1.0
+litellm_requests_metric_total requested_model=resp-g-shadow 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[{"model":"openai/gpt-5.4-mini","is_silent_experiment":true,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"Write one short sente"}]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat resp-g-primary","chat resp-g-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"resp-g-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'Write one short sentence about"}
+{"event":"success","model_group":"resp-g-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'Write one short sentence about"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+1
+1
+2
+
+# the admin's guardrail service, calls for this key: the primary is the call id the client got in x-litellm-call-id (0b2aa80e-3116-4718-845e-e1316084ecc8), the other call is the shadow
+$ jq -c --arg a "$ALIAS" --arg leg "$LEG" --arg cid "$CALL_ID" "select(.leg == \$leg and .key_alias == \$a) | {call: (if .litellm_call_id == \$cid then \"primary\" else \"shadow\" end), input_type, request_headers}" $GR_CALLS | sort
+{"call":"primary","input_type":"response","request_headers":{"accept":"*/*","content-length":"116","content-type":"application/json","host":"localhost:27512","user-agent":"curl/8.7.1","x-litellm-disable-callbacks":"langfuse","x-tenant-id":"tenant-42"}}
+{"call":"shadow","input_type":"response","request_headers":{"accept":"*/*","content-length":"116","content-type":"application/json","host":"localhost:27512","user-agent":"curl/8.7.1","x-litellm-disable-callbacks":"langfuse","x-tenant-id":"tenant-42"}}
+
+## G4: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"msg-g-primary","is_silent_experiment":null,"status":"success","spend":0.000022,"content_free":true},{"model_group":"msg-g-shadow","is_silent_experiment":true,"status":"success","spend":0.0000225,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=msg-g-primary 1.0
+litellm_requests_metric_total requested_model=msg-g-shadow 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat msg-g-primary","chat msg-g-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"msg-g-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"msg-g-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+# the admin's guardrail service, calls for this key: the primary is the call id the client got in x-litellm-call-id (11e2bb68-67a4-4504-bfb3-fd5b0daf5f56), the other call is the shadow
+$ jq -c --arg a "$ALIAS" --arg leg "$LEG" --arg cid "$CALL_ID" "select(.leg == \$leg and .key_alias == \$a) | {call: (if .litellm_call_id == \$cid then \"primary\" else \"shadow\" end), input_type, request_headers}" $GR_CALLS | sort
+{"call":"primary","input_type":"response","request_headers":{"accept":"*/*","content-length":"184","content-type":"application/json","host":"localhost:27512","user-agent":"curl/8.7.1","x-litellm-disable-callbacks":"langfuse","x-tenant-id":"tenant-42"}}
+{"call":"shadow","input_type":"response","request_headers":{"accept":"*/*","content-length":"184","content-type":"application/json","host":"localhost:27512","user-agent":"curl/8.7.1","x-litellm-disable-callbacks":"langfuse","x-tenant-id":"tenant-42"}}
+
+## G5: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"msg-g-primary","is_silent_experiment":null,"status":"success","spend":0.0000212,"content_free":true},{"model_group":"msg-g-shadow","is_silent_experiment":true,"status":"success","spend":0.0000207,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=msg-g-primary 1.0
+litellm_requests_metric_total requested_model=msg-g-shadow 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[{"model":"anthropic/claude-haiku-5-5","is_silent_experiment":false,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}"},{"model":"anthropic/claude-haiku-5-5","is_silent_experiment":true,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}"}]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat msg-g-primary","chat msg-g-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"msg-g-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"msg-g-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+# the admin's guardrail service, calls for this key: the primary is the call id the client got in x-litellm-call-id (443ad007-94f0-4a73-b6d5-cd372564eb01), the other call is the shadow
+$ jq -c --arg a "$ALIAS" --arg leg "$LEG" --arg cid "$CALL_ID" "select(.leg == \$leg and .key_alias == \$a) | {call: (if .litellm_call_id == \$cid then \"primary\" else \"shadow\" end), input_type, request_headers}" $GR_CALLS | sort
+{"call":"primary","input_type":"response","request_headers":{"accept":"*/*","content-length":"184","content-type":"application/json","host":"localhost:27512","user-agent":"curl/8.7.1","x-tenant-id":"tenant-42"}}
+{"call":"shadow","input_type":"response","request_headers":{"accept":"*/*","content-length":"184","content-type":"application/json","host":"localhost:27512","user-agent":"curl/8.7.1","x-tenant-id":"tenant-42"}}
+
+## G6: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"msg-g-primary","is_silent_experiment":null,"status":"success","spend":0.0000212,"content_free":false},{"model_group":"msg-g-shadow","is_silent_experiment":true,"status":"success","spend":0.0000227,"content_free":false}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=msg-g-primary 1.0
+litellm_requests_metric_total requested_model=msg-g-shadow 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[{"model":"anthropic/claude-haiku-5-5","is_silent_experiment":true,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"Write one short sente"}]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat msg-g-primary","chat msg-g-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"msg-g-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'Write one short sentence about"}
+{"event":"success","model_group":"msg-g-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'Write one short sentence about"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+1
+1
+2
+
+# the admin's guardrail service, calls for this key: the primary is the call id the client got in x-litellm-call-id (66d58d54-8049-4e81-badf-93d346fcf7ea), the other call is the shadow
+$ jq -c --arg a "$ALIAS" --arg leg "$LEG" --arg cid "$CALL_ID" "select(.leg == \$leg and .key_alias == \$a) | {call: (if .litellm_call_id == \$cid then \"primary\" else \"shadow\" end), input_type, request_headers}" $GR_CALLS | sort
+{"call":"primary","input_type":"response","request_headers":{"accept":"*/*","content-length":"168","content-type":"application/json","host":"localhost:27512","user-agent":"curl/8.7.1","x-litellm-disable-callbacks":"langfuse","x-tenant-id":"tenant-42"}}
+{"call":"shadow","input_type":"response","request_headers":{"accept":"*/*","content-length":"168","content-type":"application/json","host":"localhost:27512","user-agent":"curl/8.7.1","x-litellm-disable-callbacks":"langfuse","x-tenant-id":"tenant-42"}}
+
+## M1: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"resp-primary","is_silent_experiment":null,"status":"success","spend":0.00009225,"content_free":true},{"model_group":"resp-shadow","is_silent_experiment":true,"status":"success","spend":0.00010575,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=resp-shadow 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat resp-primary","chat resp-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"resp-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"resp-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+## M2: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"msg-primary","is_silent_experiment":null,"status":"success","spend":0.0000208,"content_free":true},{"model_group":"msg-shadow","is_silent_experiment":true,"status":"success","spend":0.0000188,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=msg-shadow 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat msg-primary","chat msg-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"msg-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"msg-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+## M3: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"resp-primary","is_silent_experiment":null,"status":"success","spend":0.00010575,"content_free":true},{"model_group":"resp-shadow","is_silent_experiment":true,"status":"success","spend":0.00011025,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[{"model":"openai/gpt-5.4-mini","is_silent_experiment":false,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}"},{"model":"openai/gpt-5.4-mini","is_silent_experiment":true,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}"}]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat resp-primary","chat resp-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"resp-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"resp-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+## M4: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"msg-primary","is_silent_experiment":null,"status":"success","spend":0.0000229,"content_free":true},{"model_group":"msg-shadow","is_silent_experiment":true,"status":"success","spend":0.0000229,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[{"model":"anthropic/claude-haiku-5-5","is_silent_experiment":false,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}"},{"model":"anthropic/claude-haiku-5-5","is_silent_experiment":true,"level":"DEFAULT","input":"{\"messages\":[{\"role\":\"user\",\"content\":\"redacted-by-litellm\"}"}]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat msg-primary","chat msg-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"msg-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"msg-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+## M5: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"resp-primary","is_silent_experiment":null,"status":"success","spend":0.00011025,"content_free":true},{"model_group":"resp-shadow","is_silent_experiment":true,"status":"success","spend":0.00010575,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=resp-shadow 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat resp-primary","chat resp-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"resp-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"resp-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+## M6: what the admin sees
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq -c "[.[] | {model_group, is_silent_experiment: .metadata.is_silent_experiment, status, spend, content_free: ((.messages == {}) and (.response == {}) and (.proxy_server_request == {}))}] | sort_by(.model_group)"
+[{"model_group":"msg-g-primary","is_silent_experiment":null,"status":"success","spend":0.0000209,"content_free":true},{"model_group":"msg-g-shadow","is_silent_experiment":true,"status":"success","spend":0.0000214,"content_free":true}]
+
+$ curl -s localhost:$PORT/metrics/ -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep "api_key_alias=\"$ALIAS\"" | grep -E "^litellm_requests_metric_total" | sed -E "s/^([a-z_]+)\{.*requested_model=\"([^\"]*)\".*\} (.*)$/\1 requested_model=\2 \3/" | sort
+litellm_requests_metric_total requested_model=msg-g-shadow 1.0
+
+$ curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | jq -c "[.data[] | {model, is_silent_experiment: (.metadata.is_silent_experiment // false), level, input: (.input | tostring | .[0:60])}] | sort_by(.is_silent_experiment)"
+[]
+
+$ curl -s "localhost:27504/api/traces?service=qa7-$NAME&lookback=1h&limit=100&tags=%7B%22litellm.metadata.user_api_key_alias%22%3A%22$ALIAS%22%7D" | jq -c "[.data[] | .spans[] | .operationName | select(test(\"^(chat|responses|messages|anthropic_messages) \"))] | sort"
+["chat msg-g-primary","chat msg-g-shadow"]
+
+$ jq -c --arg a "$ALIAS" "select(.key_alias == \$a) | {event, model_group, is_silent_experiment, slo_messages: .slo_messages[0:60]}" $CB_EVENTS | sort
+{"event":"success","model_group":"msg-g-primary","is_silent_experiment":null,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+{"event":"success","model_group":"msg-g-shadow","is_silent_experiment":true,"slo_messages":"[{'role': 'user', 'content': 'redacted-by-litellm'}]"}
+
+$ curl -s "localhost:$PORT/spend/logs?api_key=$KEY" -H "Authorization: Bearer $LITELLM_MASTER_KEY" | grep -c "$MARK"; curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "localhost:27505/api/public/observations?name=litellm:$ALIAS&limit=50" | grep -c "$MARK"; jq -c --arg a "$ALIAS" --arg m "$MARK" "select(.key_alias == \$a and (.prompt_marks | index(\$m)))" $CB_EVENTS | wc -l | tr -d " "
+0
+0
+0
+
+# the admin's guardrail service, calls for this key: the primary is the call id the client got in x-litellm-call-id (dd4cbe50-8e00-46a6-b5a0-707faf2c85a4), the other call is the shadow
+$ jq -c --arg a "$ALIAS" --arg leg "$LEG" --arg cid "$CALL_ID" "select(.leg == \$leg and .key_alias == \$a) | {call: (if .litellm_call_id == \$cid then \"primary\" else \"shadow\" end), input_type, request_headers}" $GR_CALLS | sort
+{"call":"primary","input_type":"response","request_headers":{"accept":"*/*","content-length":"184","content-type":"application/json","host":"localhost:27512","user-agent":"curl/8.7.1","x-litellm-disable-callbacks":"langfuse","x-tenant-id":"tenant-42"}}
+{"call":"shadow","input_type":"response","request_headers":{"accept":"*/*","content-length":"184","content-type":"application/json","host":"localhost:27512","user-agent":"curl/8.7.1","x-litellm-disable-callbacks":"langfuse","x-tenant-id":"tenant-42"}}
+
