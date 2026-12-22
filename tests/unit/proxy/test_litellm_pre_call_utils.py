@@ -13047,6 +13047,32 @@ def test_add_user_api_key_auth_to_request_metadata_gives_only_a_keyless_jwt_user
     assert metadata["user_api_key_user_id"] == caller.user_id
 
 
+@pytest.mark.parametrize(
+    ("jwt_user_id", "headers"),
+    [
+        pytest.param("jane.doe@example.com", {}, id="a_user_id_with_two_dots"),
+        pytest.param("alice", {"x-attribution": "jane.doe@example.com"}, id="a_header_mapped_user_id_with_two_dots"),
+    ],
+)
+def test_an_auth_object_rebuilt_from_a_jwt_users_request_metadata_logs_the_same_jwt_session_key(
+    jwt_user_id: str, headers: Mapping[str, str]
+) -> None:
+    settings: Final = {"user_header_mappings": [{"header_name": "x-attribution", "litellm_user_role": "internal_user"}]}
+    caller: Final = LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
+        settings, UserAPIKeyAuth(api_key=None, user_id=jwt_user_id, jwt_claims={"sub": jwt_user_id}), headers
+    )
+    metadata: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"model": "gpt-5.4-nano", "messages": [], "metadata": {}},
+        user_api_key_dict=caller,
+        _metadata_variable_name="metadata",
+    )["metadata"]
+
+    rebuilt: Final = UserAPIKeyAuth(user_id=metadata["user_api_key_user_id"], api_key=metadata["user_api_key"])
+
+    assert metadata["user_api_key"] == "jwt-session-jane.doe@example.com"
+    assert LiteLLMProxyRequestSetup.get_logged_api_key(rebuilt) == "jwt-session-jane.doe@example.com"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/mcp-rest/tools/call", "/v1/responses", "/v1/chat/completions"])
 @pytest.mark.parametrize("custom_auth", ["x-mcp-auth", "x-private-mcp-token"])
