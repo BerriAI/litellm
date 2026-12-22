@@ -86,6 +86,7 @@ def is_outage(error: Exception) -> bool:
 
 async def transaction(client: PrismaClient, work: Callable[[PrismaTransaction], Awaitable[T | Refused]]) -> T | Refused:
     """Run ``work`` on the primary. Nothing it wrote is kept when it returns a refusal or fails."""
+    work_done: Final = asyncio.Event()
 
     async def run() -> T:
         async with _SLOTS, client.writer_db.tx(max_wait=_MAX_WAIT, timeout=_TRANSACTION_TIMEOUT) as tx:
@@ -94,12 +95,22 @@ async def transaction(client: PrismaClient, work: Callable[[PrismaTransaction], 
             result: Final = await work(tx)
             if isinstance(result, Refused):
                 raise _RollBack(result)
+            work_done.set()
             return result
 
+    saving: Final = asyncio.create_task(run())
     try:
-        return await asyncio.wait_for(run(), timeout=_DEADLINE_SECONDS)
+        await asyncio.wait((saving,), timeout=_DEADLINE_SECONDS)
+        # Past this point only the commit is left. Giving up on it would report a stored save as failed.
+        if not saving.done() and not work_done.is_set():
+            saving.cancel()
+            await asyncio.wait((saving,))
+            raise asyncio.TimeoutError
+        return await saving
     except Exception as exc:  # noqa: BLE001  # re-raised below unless it is an expected failure
         refusal: Final = _refusal_for(exc)
         if refusal is None:
             raise
         return refusal
+    finally:
+        saving.cancel()

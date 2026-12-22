@@ -84,3 +84,79 @@ async def test_a_fifth_save_waits_for_one_of_four_to_finish(monkeypatch: pytest.
     assert len(opened) == 4
     release.set()
     assert await asyncio.gather(*saves) == [1] * 6
+
+
+class _SlowPrimary:
+    """A primary that records how each transaction ended, and takes ``commit_seconds`` to commit."""
+
+    def __init__(self, commit_seconds: float = 0) -> None:
+        self.ended: Final[list[str]] = []
+        self.commit_seconds: Final = commit_seconds
+        self.writer_db: Final = SimpleNamespace(tx=self.tx)
+
+    @contextlib.asynccontextmanager
+    async def tx(self, *, max_wait: timedelta, timeout: timedelta) -> AsyncGenerator[PrismaTransaction]:
+        async def execute_raw(query: str) -> int:
+            return 0
+
+        try:
+            yield cast("PrismaTransaction", SimpleNamespace(execute_raw=execute_raw))
+        except BaseException:
+            await asyncio.sleep(0)
+            self.ended.append("rolled back")
+            raise
+        await asyncio.sleep(self.commit_seconds)
+        self.ended.append("committed")
+
+
+@pytest.fixture
+def short_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agent_transaction, "_DEADLINE_SECONDS", 0.05)
+    monkeypatch.setattr(agent_transaction, "_SLOTS", asyncio.Semaphore(1))
+
+
+@pytest.mark.asyncio
+async def test_a_commit_that_outlasts_the_deadline_is_reported_as_saved(short_deadline: None) -> None:
+    primary: Final = _SlowPrimary(commit_seconds=0.2)
+
+    async def work(_: PrismaTransaction) -> str:
+        return "saved"
+
+    assert await transaction(cast("PrismaClient", primary), work) == "saved"
+    assert primary.ended == ["committed"]
+
+
+@pytest.mark.asyncio
+async def test_work_that_outlasts_the_deadline_is_refused_once_it_is_rolled_back(short_deadline: None) -> None:
+    primary: Final = _SlowPrimary()
+    client: Final = cast("PrismaClient", primary)
+
+    async def work(_: PrismaTransaction) -> None:
+        await asyncio.Event().wait()
+
+    async def quick(_: PrismaTransaction) -> str:
+        return "saved"
+
+    refused: Final = Refused("store_unavailable", "The database is unavailable. Try again.")
+    assert await asyncio.gather(transaction(client, work), transaction(client, work)) == [refused, refused]
+    assert primary.ended == ["rolled back"]
+    assert await transaction(client, quick) == "saved"
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_caller_rolls_back_and_frees_its_slot() -> None:
+    primary: Final = _SlowPrimary()
+    started: Final = asyncio.Event()
+
+    async def work(_: PrismaTransaction) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    caller: Final = asyncio.create_task(transaction(cast("PrismaClient", primary), work))
+    await started.wait()
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert primary.ended == ["rolled back"]
