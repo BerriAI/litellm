@@ -34510,6 +34510,12 @@ export interface components {
              */
             mcp_prefer_client_id_metadata_document?: boolean | null;
             /**
+             * Mcp Remove Single Server Prefix
+             * @description When true, single-server MCP gateway endpoints (/mcp/{server} and /{server}/mcp) omit the LiteLLM server prefix from listed tool, prompt, resource, and resource-template names. Aggregate /mcp, x-mcp-servers header-scoped requests, multi-server selections, access-group endpoints, and /mcp/proxy keep prefixes. Off by default.
+             * @default false
+             */
+            mcp_remove_single_server_prefix: boolean;
+            /**
              * Mcp Require Explicit Server Scope
              * @description Require aggregate MCP requests to include x-mcp-servers unless a toolset or gateway OAuth session already scopes the server. Off by default.
              * @default false
@@ -38920,16 +38926,16 @@ export interface components {
              */
             group_search_base: string;
             /**
-             * Interval Minutes
-             * @default 30
-             */
-            interval_minutes: number;
-            /**
              * Litellm Match Field
              * @default user_email
              * @enum {string}
              */
             litellm_match_field: "user_email" | "user_id" | "sso_user_id";
+            /**
+             * Max Run Seconds
+             * @default 600
+             */
+            max_run_seconds: number;
             /**
              * Member Attribute
              * @default member
@@ -38940,6 +38946,11 @@ export interface components {
              * @default uid
              */
             member_lookup_attribute: string;
+            /**
+             * Schedule
+             * @default *\/30 * * * *
+             */
+            schedule: string;
             /**
              * Server Url
              * @default

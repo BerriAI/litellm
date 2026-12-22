@@ -2504,9 +2504,15 @@ class LiteLLMProxyRequestSetup:
         Workaround for client request from Vercel's AI SDK.
         """
         num_retries_header: Final = headers.get("x-litellm-num-retries", None)
-        if num_retries_header is not None:
+        if num_retries_header is None:
+            return None
+        try:
             return int(num_retries_header)
-        return None
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid x-litellm-num-retries header: {num_retries_header!r}. Expected an integer.",
+            ) from None
 
     @staticmethod
     def get_spend_logs_metadata_from_request_headers(headers: Mapping[str, str]) -> object:

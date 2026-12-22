@@ -22,6 +22,8 @@ _STATEMENT_TIMEOUT_MS: Final = 10_000
 _MAX_WAIT: Final = timedelta(seconds=10)
 _TRANSACTION_TIMEOUT: Final = timedelta(seconds=15)
 _DEADLINE_SECONDS: Final = 20
+# A waiting save holds a connection, and chat needs the rest of the pool.
+_SLOTS: Final = asyncio.Semaphore(4)
 _UNIQUE_VIOLATION: Final = "23505"
 # SQLSTATE classes: connection, out of resources, server shutdown or statement timeout, system error. 25006: read-only
 _OUTAGE_STATES: Final = ("08", "53", "57", "58", "25006")
@@ -43,7 +45,7 @@ def _refusal_for(error: Exception) -> Refused | None:
         return Refused("history_key_unavailable", "History encryption key is unavailable.")
     if isinstance(error, UnreadableRevision):
         return Refused("unreadable_version", "Stored revision cannot be read.")
-    if is_contention(error):
+    if _is_contention(error):
         return Refused("retry_transaction", "Another change holds this agent. Try again.")
     if is_unique_violation(error) or PrismaDBExceptionHandler.postgres_sqlstate(error) == _UNIQUE_VIOLATION:
         taken: Final = Refused("name_conflict", "An agent with this name or ID already exists.")
@@ -54,7 +56,7 @@ def _refusal_for(error: Exception) -> Refused | None:
     return None
 
 
-def is_contention(error: Exception) -> bool:
+def _is_contention(error: Exception) -> bool:
     return PrismaDBExceptionHandler.is_deadlock_error(error) or PrismaDBExceptionHandler.is_lock_timeout_error(error)
 
 
@@ -84,20 +86,31 @@ def is_outage(error: Exception) -> bool:
 
 async def transaction(client: PrismaClient, work: Callable[[PrismaTransaction], Awaitable[T | Refused]]) -> T | Refused:
     """Run ``work`` on the primary. Nothing it wrote is kept when it returns a refusal or fails."""
+    work_done: Final = asyncio.Event()
 
     async def run() -> T:
-        async with client.writer_db.tx(max_wait=_MAX_WAIT, timeout=_TRANSACTION_TIMEOUT) as tx:
+        async with _SLOTS, client.writer_db.tx(max_wait=_MAX_WAIT, timeout=_TRANSACTION_TIMEOUT) as tx:
             await tx.execute_raw(f"SET LOCAL lock_timeout = '{_LOCK_TIMEOUT_MS}ms'")
             await tx.execute_raw(f"SET LOCAL statement_timeout = '{_STATEMENT_TIMEOUT_MS}ms'")
             result: Final = await work(tx)
             if isinstance(result, Refused):
                 raise _RollBack(result)
+            work_done.set()
             return result
 
+    saving: Final = asyncio.create_task(run())
     try:
-        return await asyncio.wait_for(run(), timeout=_DEADLINE_SECONDS)
+        await asyncio.wait((saving,), timeout=_DEADLINE_SECONDS)
+        # Past this point only the commit is left. Giving up on it would report a stored save as failed.
+        if not saving.done() and not work_done.is_set():
+            saving.cancel()
+            await asyncio.wait((saving,))
+            raise asyncio.TimeoutError
+        return await saving
     except Exception as exc:  # noqa: BLE001  # re-raised below unless it is an expected failure
         refusal: Final = _refusal_for(exc)
         if refusal is None:
             raise
         return refusal
+    finally:
+        saving.cancel()
