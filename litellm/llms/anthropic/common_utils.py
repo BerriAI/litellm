@@ -542,11 +542,18 @@ def supports_anthropic_cache_control(
         provider: Final = custom_llm_provider if custom_llm_provider is not None else get_llm_provider(model=model)[1]
     except Exception:  # noqa: BLE001  # Optional caching must not block an unroutable request
         return False
+    identified_model: Final = model if "claude" in model.lower() else _declared_base_model(model_info)
     return (
         provider in ("anthropic", "anthropic_google_cloud", "bedrock", "vertex_ai", "azure_ai")
-        and "claude" in model.lower()
-        and _deployment_supports_prompt_caching(model, provider, model_info)
+        and identified_model is not None
+        and "claude" in identified_model.lower()
+        and _deployment_supports_prompt_caching(identified_model, provider, model_info)
     )
+
+
+def _declared_base_model(model_info: Mapping[str, object] | None) -> str | None:
+    base_model: Final = None if model_info is None else model_info.get("base_model")
+    return base_model if isinstance(base_model, str) else None
 
 
 def _deployment_supports_prompt_caching(model: str, provider: str, model_info: Mapping[str, object] | None) -> bool:
