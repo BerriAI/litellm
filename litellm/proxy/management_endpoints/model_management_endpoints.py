@@ -210,6 +210,7 @@ from litellm.types.proxy.management_endpoints.model_management_endpoints import 
     PatchModelRequest,
     UpdateUsefulLinksRequest,
 )
+from litellm.types.proxy.public_endpoints.public_endpoints import ProviderCreateInfo, ProviderCredentialField
 from litellm.types.router import (
     SPECIAL_MODEL_INFO_PARAMS,
     Deployment,
@@ -234,6 +235,8 @@ from litellm.utils import get_utc_datetime
 if TYPE_CHECKING:
     from prisma import models as prisma_models
     from prisma import types as prisma_types
+
+    from litellm.provider_plugins import ProviderMetadata
 
 router: Final = APIRouter()
 
@@ -1765,6 +1768,46 @@ def update_db_model(
         prisma_compatible_model_dict["blocked"] = updated_patch.blocked
 
     return prisma_compatible_model_dict
+
+
+class PluginProviderInfo(ProviderCreateInfo):
+    model_config = ConfigDict(frozen=True)
+
+    logo: str | None
+    models: tuple[str, ...]
+
+
+def _plugin_provider_info(prefix: str, metadata: "ProviderMetadata") -> PluginProviderInfo:
+    return PluginProviderInfo(
+        provider=prefix,
+        litellm_provider=prefix,
+        provider_display_name=metadata.display_name or prefix,
+        logo=metadata.logo,
+        models=tuple(f"{prefix}/{name}" for name in metadata.models),
+        default_model_placeholder=f"{prefix}/model",
+        credential_fields=[
+            ProviderCredentialField(
+                key="api_key", label="API Key", field_type="password", required=metadata.api_key_required
+            )
+        ],
+    )
+
+
+@router.get(
+    "/model/provider_plugins",
+    tags=["model management"],
+    dependencies=[Depends(user_api_key_auth)],
+)
+async def get_provider_plugins() -> tuple[PluginProviderInfo, ...]:
+    """List enabled provider plugins and their Add Model fields."""
+    from litellm.llms.custom_llm import CustomLLM
+    from litellm.provider_plugins import plugin_metadata
+
+    return tuple(
+        _plugin_provider_info(entry["provider"], plugin_metadata(entry["custom_handler"]))
+        for entry in litellm.custom_provider_map
+        if entry.get("is_plugin") and isinstance(entry["custom_handler"], CustomLLM)
+    )
 
 
 @router.get(

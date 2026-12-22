@@ -1,5 +1,8 @@
 import asyncio
+import contextvars
+import gc
 import json
+import weakref
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
@@ -120,6 +123,31 @@ async def test_tool_list_rechecks_revision_after_ingress_and_reuses_dispatch_sna
     await server.handle_streamable_http_mcp(scope, receive, AsyncMock())
 
     listing.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_context_copied_inside_operation_releases_server_copies_on_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    manager: Final = MCPServerManager()
+    manager.registry["catalog-a"] = MCPServer(
+        server_id="catalog-a", name="catalog-a", url="https://catalog-a.test/mcp", transport=MCPTransport.http
+    )
+    snapshots: Final = manager.catalog
+
+    async with snapshots.operation() as snapshot:
+        copied_server: Final = weakref.ref(snapshot.servers["catalog-a"])
+        session_context: Final = contextvars.copy_context()
+        assert session_context.run(snapshots.current) is snapshot
+
+    del snapshot
+    gc.collect()
+    assert session_context.run(snapshots.current) is None
+    assert copied_server() is None
+    assert set(await snapshots.list()) == {"catalog-a"}
 
 
 @pytest.mark.asyncio
