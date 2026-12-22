@@ -3135,7 +3135,7 @@ async def _fire_mcp_tool_call_logging(
     callbacks.
     """
     checked: Final = await _apply_mcp_result_callbacks(logging_obj, result, start_time, end_time)
-    return await _log_mcp_tool_result(logging_obj, checked, start_time, end_time, user_api_key_auth, request_data)
+    return await log_mcp_tool_result(logging_obj, checked, start_time, end_time, user_api_key_auth, request_data)
 
 
 async def _apply_mcp_result_callbacks(
@@ -3150,14 +3150,19 @@ async def _apply_mcp_result_callbacks(
     )
 
 
-async def _log_mcp_tool_result(
+async def log_mcp_tool_result(
     logging_obj: LiteLLMLoggingObj,
     result: CallToolResult,
     start_time: datetime,
     end_time: datetime,
     user_api_key_auth: UserAPIKeyAuth | None,
     request_data: Mapping[str, object] | None,
+    *,
+    error_in_place_of_result_text: str | None = None,
+    redact_result: bool = False,
 ) -> CallToolResult:
+    """``error_in_place_of_result_text``: log this as the error, and keep the result as the failed call's
+    logged response, where content and redaction settings apply to it. ``redact_result`` redacts that log."""
     from litellm.proxy.proxy_server import proxy_logging_obj
 
     logging_obj.call_type = CallTypes.call_mcp_tool.value
@@ -3168,7 +3173,12 @@ async def _log_mcp_tool_result(
 
     logging_obj.mark_logging_complete(event_type="sync_success")
     logging_obj.mark_logging_complete(event_type="async_success")
-    tool_error: Final = MCPToolResultError(error_message)
+    if error_in_place_of_result_text is not None:
+        logging_obj.failed_call_response = result  # rebind-ok: the failure handlers read it off this call's log
+    if error_in_place_of_result_text is not None and redact_result:
+        redacting: Final = {**logging_obj.standard_callback_dynamic_params, "turn_off_message_logging": True}
+        logging_obj.model_call_details["standard_callback_dynamic_params"] = redacting  # rebind-ok: this call's log
+    tool_error: Final = MCPToolResultError(error_in_place_of_result_text or error_message)
     logging_obj.failure_handler(tool_error, "", start_time, end_time, async_handler_follows=True)
     await logging_obj.async_failure_handler(tool_error, "", start_time, end_time)
 
@@ -3312,7 +3322,7 @@ async def call_gateway_native_tool(
     except Exception as error:
         await fire_mcp_tool_call_failure_logging(logging_obj, error, start_time, user_api_key_auth, request_data)
         raise
-    return await _log_mcp_tool_result(
+    return await log_mcp_tool_result(
         logging_obj, refused or checked, start_time, end_time, user_api_key_auth, request_data
     )
 

@@ -27,7 +27,7 @@ from opentelemetry.trace import TracerProvider as ApiTracerProvider
 from typing_extensions import TypedDict, Unpack
 
 import litellm
-from litellm._internal_context import without_request_parent_otel_span
+from litellm._internal_context import nested_failure_spares_request_span, without_request_parent_otel_span
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.otel.emitter import SpanEmitter, stamp_error
@@ -989,7 +989,7 @@ class OpenTelemetryV2(CustomLogger):
         call aimed its error at the ``initialize`` request's finished span and the
         SDK dropped it, leaving the POST that actually failed unmarked."""
         span: Final = mcp_message_transport_span() or request_root_span() or user_api_key_dict.parent_otel_span
-        if span is None or not is_recordable_span(span):
+        if span is None or not is_recordable_span(span) or nested_failure_spares_request_span():
             return
         stamp_error(
             span,
