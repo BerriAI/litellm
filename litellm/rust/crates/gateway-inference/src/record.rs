@@ -78,10 +78,17 @@ pub fn write<R>(change: impl FnOnce(&mut CallState) -> R) -> Option<R> {
         .ok()
 }
 
-/// Puts the call under the session its body's `metadata` names, when none of its headers names one.
-pub(crate) fn name_session(headers: &HeaderMap, metadata: &Map<String, Value>) {
-    if let Some(session) = trace::named_by_body(headers, metadata) {
-        write(|state| state.trace_id = session.to_owned());
+/// Puts the call under the session or trace its body's `metadata` names, when none of its headers
+/// names one, and leaves a `user_id` object that names it as that session's id, the text Python
+/// sends the provider and logs.
+pub(crate) fn name_session(headers: &HeaderMap, metadata: &mut Map<String, Value>) {
+    if let Some(named) = trace::named_by_body(headers, metadata) {
+        write(|state| state.trace_id = named);
+    }
+    if let Some(session) = trace::user_id_session(headers, metadata).map(str::to_owned)
+        && let Some(user_id @ Value::Object(_)) = metadata.get_mut("user_id")
+    {
+        *user_id = Value::from(session);
     }
 }
 

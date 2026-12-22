@@ -228,12 +228,26 @@ async fn a_complete_answer_runs_the_hooks_in_the_proxys_order_and_logs_what_it_u
 }
 
 #[rstest]
+#[case::in_its_text(
+    json!({"user_id": "user_1_account__session_s-1"}),
+    json!({"user_id": "user_1_account__session_s-1"})
+)]
+#[case::as_an_object(json!({"user_id": {"device_id": "d", "session_id": "s-1"}}), json!({"user_id": "s-1"}))]
+#[case::beside_it(json!({"user_id": "u", "session_id": "s-1", "job": 2}), json!({"user_id": "u"}))]
 #[tokio::test]
-async fn every_hook_finds_the_call_under_the_session_its_user_id_names() {
-    let upstream = upstream_returning(message()).await;
+async fn every_hook_finds_the_call_under_the_session_its_metadata_names(
+    #[case] metadata: Value,
+    #[case] sent: Value,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"metadata": sent})))
+        .respond_with(message())
+        .mount(&upstream)
+        .await;
     let recording = Recording::silent();
     let body = json!({"model": "public/model", "messages": [{"role": "user", "content": "hi"}],
-        "max_tokens": 16, "metadata": {"user_id": "user_1_account__session_s-1"}});
+        "max_tokens": 16, "metadata": metadata});
 
     let response = send_body(app(&upstream, &recording), body).await;
 

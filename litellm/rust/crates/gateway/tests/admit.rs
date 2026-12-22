@@ -365,6 +365,7 @@ impl Sent {
 #[case::dynamic_rate_limiter_borrowing("dynamic_rate_limiter_borrowing")]
 #[case::deployment_pricing("deployment_pricing")]
 #[case::messages_settings("messages_settings")]
+#[case::request_metadata("request_metadata")]
 #[case::request_timeout_float_refuses("request_timeout_float_refuses")]
 #[case::request_timeout_beside_router_timeout("request_timeout_beside_router_timeout")]
 #[case::request_timeout_beside_router_request_timeout(

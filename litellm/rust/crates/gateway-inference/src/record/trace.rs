@@ -1,8 +1,8 @@
 //! The id the proxy logs a request's calls under, which the spend log row names as its session: the
 //! call chain the caller names (`get_chain_id_from_headers`), else the session its
 //! `metadata.user_id` names (`_get_anthropic_session_id_from_metadata`), else the `session.id` of a
-//! W3C `baggage` header, else the trace of a W3C `traceparent`, else a fresh id.
-//! `add_litellm_metadata_from_request_headers` reads them in that order.
+//! W3C `baggage` header, else the `session_id` of its `metadata`, else the trace of a W3C
+//! `traceparent`, else the `trace_id` of its `metadata`, else a fresh id.
 
 use std::sync::LazyLock;
 
@@ -103,12 +103,27 @@ fn baggage(headers: &HeaderMap) -> Option<&str> {
         })
 }
 
-fn user_id_session(metadata: &Map<String, Value>) -> Option<&str> {
-    let (_, session) = metadata
-        .get("user_id")?
-        .as_str()?
-        .rsplit_once(USER_ID_SESSION)?;
-    (within(session) && USER_ID_SESSION_VALUE.is_match(session)).then_some(session)
+/// The session `metadata.user_id` names, in its text or as the `session_id` of an object, unless a
+/// header names one first.
+pub(super) fn user_id_session<'a>(
+    headers: &HeaderMap,
+    metadata: &'a Map<String, Value>,
+) -> Option<&'a str> {
+    let session = match metadata.get("user_id")? {
+        Value::String(user_id) => user_id.rsplit_once(USER_ID_SESSION)?.1,
+        Value::Object(user_id) => user_id.get("session_id")?.as_str()?,
+        _ => return None,
+    };
+    (chain(headers).is_none() && within(session) && USER_ID_SESSION_VALUE.is_match(session))
+        .then_some(session)
+}
+
+/// The text `metadata` holds under `name`, when it can name a trace.
+fn metadata_id<'a>(metadata: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
+    metadata
+        .get(name)?
+        .as_str()
+        .filter(|id| !id.is_empty() && within(id))
 }
 
 /// The request's trace as its headers name it, before its body is read.
@@ -120,27 +135,38 @@ pub(crate) fn of(headers: &HeaderMap) -> String {
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
 }
 
-/// The trace the body's `metadata` names in place of the one [`of`] gave the request, `None` when
-/// that one stands.
-pub(crate) fn named_by_body<'a>(
-    headers: &HeaderMap,
-    metadata: &'a Map<String, Value>,
-) -> Option<&'a str> {
-    match chain(headers) {
-        Some(_) => None,
-        None => user_id_session(metadata),
+/// The trace of a request whose body holds `metadata`, `None` when the one [`of`] gave it stands.
+/// The body's own `session_id` comes before a `baggage` session and a `traceparent`, and its
+/// `trace_id` before a `traceparent`.
+pub(super) fn named_by_body(headers: &HeaderMap, metadata: &Map<String, Value>) -> Option<String> {
+    if chain(headers).is_some() {
+        return None;
     }
+    let (session, trace) = (
+        metadata_id(metadata, "session_id"),
+        metadata_id(metadata, "trace_id"),
+    );
+    user_id_session(headers, metadata)
+        .or_else(|| baggage(headers).filter(|named| session.is_none_or(|sent| sent == *named)))
+        .or(session)
+        .map(str::to_owned)
+        .or_else(|| {
+            traceparent(headers).filter(|named| trace.is_none_or(|sent| sent == named.as_str()))
+        })
+        .or_else(|| trace.map(str::to_owned))
 }
 
 #[cfg(test)]
 mod tests {
     use axum::http::{HeaderName, HeaderValue};
     use rstest::rstest;
+    use serde_json::json;
 
     use super::*;
 
     const SESSION: &str = "e96634a3-fa28-4083-b354-55542e2dca01";
     const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    const TRACEPARENT_HEADER: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 
     fn headers(sent: &[(&str, &str)]) -> HeaderMap {
         sent.iter()
@@ -229,7 +255,37 @@ mod tests {
         #[case] session: Option<&str>,
     ) {
         let metadata = Map::from_iter([("user_id".to_owned(), Value::from(user_id))]);
-        assert_eq!(named_by_body(&headers(sent), &metadata), session);
+        assert_eq!(named_by_body(&headers(sent), &metadata).as_deref(), session);
+    }
+
+    #[rstest]
+    #[case::the_session_of_a_user_id_object(
+        &[], json!({"user_id": {"device_id": "d", "session_id": "s-1"}, "session_id": "own"}), Some("s-1")
+    )]
+    #[case::a_user_id_object_that_names_no_session(&[], json!({"user_id": {"device_id": "d"}}), None)]
+    #[case::its_own_session(&[], json!({"session_id": "own", "trace_id": "t"}), Some("own"))]
+    #[case::its_own_trace(&[], json!({"trace_id": "t"}), Some("t"))]
+    #[case::its_own_session_over_baggage(
+        &[("baggage", "session.id=abc")], json!({"session_id": "own"}), Some("own")
+    )]
+    #[case::its_own_session_over_a_traceparent(
+        &[("traceparent", TRACEPARENT_HEADER)], json!({"session_id": "own"}), Some("own")
+    )]
+    #[case::a_traceparent(&[("traceparent", TRACEPARENT_HEADER)], json!({"job": 1}), Some(TRACE))]
+    #[case::its_own_trace_over_a_traceparent(
+        &[("traceparent", TRACEPARENT_HEADER)], json!({"trace_id": "t"}), Some("t")
+    )]
+    #[case::a_session_header_over_its_own(
+        &[("x-session-id", SESSION)], json!({"session_id": "own"}), None
+    )]
+    #[case::ids_that_are_no_text(&[], json!({"session_id": 7, "trace_id": ""}), None)]
+    fn metadata_names_the_session_no_header_does(
+        #[case] sent: &[(&str, &str)],
+        #[case] metadata: Value,
+        #[case] trace: Option<&str>,
+    ) {
+        let named = named_by_body(&headers(sent), metadata.as_object().unwrap());
+        assert_eq!(named.as_deref(), trace);
     }
 
     #[rstest]
