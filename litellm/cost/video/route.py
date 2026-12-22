@@ -11,6 +11,7 @@ from litellm.cost.video.calculator import (
     VideoGenerationCostCalculator,
     VideoGenerationCostRequest,
     billable_units_cost,
+    reports_billable_units,
 )
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 
@@ -39,16 +40,21 @@ def video_cost(request: CostRequest, resolved: ResolvedCandidate) -> float:
 
 
 def video_poll_cost(request: CostRequest, resolved: ResolvedCandidate) -> float:
-    base_cost: Final = billable_units_cost(
-        VideoGenerationCostRequest(
-            model=resolved.model,
-            custom_llm_provider=resolved.custom_llm_provider,
-            usage=attribute_or_none(request.completion_response, "usage"),
-            model_info=deployment_model_info(
-                request.litellm_logging_obj, request.custom_pricing, request.router_model_id
-            ),
-            requested_model=request.requested_model,
+    usage: Final = attribute_or_none(request.completion_response, "usage")
+    base_cost: Final = (
+        billable_units_cost(
+            VideoGenerationCostRequest(
+                model=resolved.model,
+                custom_llm_provider=resolved.custom_llm_provider,
+                usage=usage,
+                model_info=deployment_model_info(
+                    request.litellm_logging_obj, request.custom_pricing, request.router_model_id
+                ),
+                requested_model=request.requested_model,
+            )
         )
+        if reports_billable_units(usage)
+        else None
     )
     if base_cost is None:
         return token_cost(request, resolved)

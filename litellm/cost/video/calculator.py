@@ -61,13 +61,22 @@ class ProviderVideoGenerationCostCalculator:
         ) * _video_count(request.usage)
 
 
+def _billable_units(usage: object) -> float | None:
+    units: Final = _video_usage_value(usage, "billable_units")
+    return float(units) if isinstance(units, (int, float)) and not isinstance(units, bool) else None
+
+
+def reports_billable_units(usage: object) -> bool:
+    return _billable_units(usage) is not None
+
+
 def billable_units_cost(request: VideoGenerationCostRequest) -> float | None:
     """The cost of a finished video whose provider reports what it billed, in the row's billable unit.
 
     None when the poll reports no units or the row sets no ``output_cost_per_billable_unit``, so every other row keeps
     charging at create alone.
     """
-    units: Final = _VIDEO_USAGE_NUMBER.validate_python(_video_usage_value(request.usage, "billable_units"))
+    units: Final = _billable_units(request.usage)
     if units is None:
         return None
     cost_info: Final = (
