@@ -266,3 +266,39 @@ def setup_and_teardown():
         if hasattr(litellm, "in_memory_llm_clients_cache"):
             litellm.in_memory_llm_clients_cache.flush_cache()
     yield
+
+
+@pytest.mark.asyncio
+async def test_policy_and_model_ids_set_in_the_guardrail_config_are_sent(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.dynamoai import initialize_guardrail
+    from litellm.types.guardrails import LitellmParams
+
+    monkeypatch.delenv("DYNAMOAI_POLICY_IDS", raising=False)
+    monkeypatch.delenv("DYNAMOAI_MODEL_ID", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route = respx_mock.post("https://dynamo.example/v1/moderation/analyze/").respond(json={"finalAction": "NONE"})
+    guardrail = initialize_guardrail(
+        LitellmParams(
+            guardrail="dynamoai",
+            mode="pre_call",
+            default_on=True,
+            api_key="<API_KEY>",
+            api_base="https://dynamo.example",
+            policy_ids=["policy-1", "policy-2"],
+            model_id="model-1",
+        ),
+        {"guardrail_name": "dynamo-guard"},
+    )
+
+    await guardrail.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(),
+        cache=DualCache(),
+        data={"messages": [{"role": "user", "content": "hi"}]},
+        call_type="completion",
+    )
+
+    sent = json.loads(route.calls.last.request.content)
+    assert sent["policyIds"] == ["policy-1", "policy-2"]
+    assert sent["modelId"] == "model-1"

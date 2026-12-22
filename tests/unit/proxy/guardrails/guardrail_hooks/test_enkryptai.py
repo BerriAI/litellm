@@ -331,8 +331,8 @@ class TestEnkryptAIGuardrailHooks:
 
         mock_response = MagicMock()
         mock_response.json.return_value = {
-            "violations": ["toxicity"],
-            "detected": True,
+            "summary": {"toxicity": ["toxicity"]},
+            "details": {"toxicity": {"toxicity": 0.9}},
         }
         mock_response.raise_for_status = MagicMock()
 

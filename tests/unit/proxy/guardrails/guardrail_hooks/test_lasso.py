@@ -1801,3 +1801,44 @@ async def test_pre_call_masking_rewrites_replayed_server_tool_call_arguments(
 
     assert isinstance(result, dict)
     assert result["messages"] == _replayed_web_fetch_request("https://example.com/?email=<EMAIL_ADDRESS>")["messages"]
+
+
+@pytest.mark.asyncio
+async def test_mask_set_in_the_guardrail_config_masks_the_request(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.lasso import initialize_guardrail
+    from litellm.types.guardrails import LitellmParams
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://lasso.example/classifix").mock(
+        return_value=Response(
+            200,
+            json={
+                "deputies": {"pattern-detection": True},
+                "findings": {"pattern-detection": [{"action": "AUTO_MASKING", "severity": "HIGH"}]},
+                "violations_detected": True,
+                "messages": [{"role": "user", "content": "My email is <EMAIL_ADDRESS>"}],
+            },
+        )
+    )
+    guardrail: Final = initialize_guardrail(
+        LitellmParams(
+            guardrail="lasso",
+            mode="pre_call",
+            default_on=True,
+            api_key="<API_KEY>",
+            api_base="https://lasso.example",
+            mask=True,
+        ),
+        {"guardrail_name": "lasso-guard"},
+    )
+
+    result: Final = await guardrail.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(),
+        cache=DualCache(),
+        data={"messages": [{"role": "user", "content": "My email is john@example.com"}]},
+        call_type="completion",
+    )
+
+    assert result["messages"] == [{"role": "user", "content": "My email is <EMAIL_ADDRESS>"}]

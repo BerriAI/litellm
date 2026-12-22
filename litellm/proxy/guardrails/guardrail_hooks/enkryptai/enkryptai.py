@@ -50,6 +50,7 @@ class EnkryptAIGuardrails(CustomGuardrail):
         api_key: str | None = None,
         api_base: str | None = None,
         policy_name: str | None = None,
+        block_on_violation: bool | None = None,
         **kwargs,
     ):
         self.async_handler = get_async_httpx_client(llm_provider=httpxSpecialProvider.GuardrailCallback)
@@ -68,6 +69,8 @@ class EnkryptAIGuardrails(CustomGuardrail):
         self.policy_name = policy_name
         self.guardrail_name = guardrail_name
         self.guardrail_provider = "enkryptai"
+
+        self.block_on_violation = block_on_violation is not False
 
         # store kwargs as optional_params
         self.optional_params = kwargs
@@ -268,6 +271,14 @@ class EnkryptAIGuardrails(CustomGuardrail):
 
         return error_message.strip()
 
+    def _raise_on_violation(self, processed_result: EnkryptAIProcessedResult) -> None:
+        attacks_detected: Final = processed_result["attacks_detected"]
+        if not attacks_detected:
+            return
+        if self.block_on_violation:
+            raise ValueError(self._create_error_message(processed_result))
+        verbose_proxy_logger.warning("EnkryptAI violations allowed by block_on_violation=false: %s", attacks_detected)
+
     async def async_pre_call_hook(
         self,
         user_api_key_dict: UserAPIKeyAuth,
@@ -304,12 +315,7 @@ class EnkryptAIGuardrails(CustomGuardrail):
 
                     # Process the guardrails response
                     processed_result = self._process_enkryptai_guardrails_response(result)
-                    attacks_detected = processed_result["attacks_detected"]
-
-                    # If any attacks are detected, raise an error
-                    if attacks_detected:
-                        error_message = self._create_error_message(processed_result)
-                        raise ValueError(error_message)
+                    self._raise_on_violation(processed_result)
 
         # Add guardrail to applied guardrails header
         add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
@@ -350,12 +356,7 @@ class EnkryptAIGuardrails(CustomGuardrail):
 
                     # Process the guardrails response
                     processed_result = self._process_enkryptai_guardrails_response(result)
-                    attacks_detected = processed_result["attacks_detected"]
-
-                    # If any attacks are detected, raise an error
-                    if attacks_detected:
-                        error_message = self._create_error_message(processed_result)
-                        raise ValueError(error_message)
+                    self._raise_on_violation(processed_result)
 
         # Add guardrail to applied guardrails header
         add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
@@ -412,12 +413,7 @@ class EnkryptAIGuardrails(CustomGuardrail):
 
                         # Process the guardrails response
                         processed_result = self._process_enkryptai_guardrails_response(result)
-                        attacks_detected = processed_result["attacks_detected"]
-
-                        # If any attacks are detected, raise an error
-                        if attacks_detected:
-                            error_message = self._create_error_message(processed_result)
-                            raise ValueError(error_message)
+                        self._raise_on_violation(processed_result)
 
         # Add guardrail to applied guardrails header
         add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
@@ -455,12 +451,7 @@ class EnkryptAIGuardrails(CustomGuardrail):
             )
             # Process the guardrails response
             processed_result = self._process_enkryptai_guardrails_response(result)
-            attacks_detected = processed_result["attacks_detected"]
-
-            # If any attacks are detected, raise an error
-            if attacks_detected:
-                error_message = self._create_error_message(processed_result)
-                raise ValueError(error_message)
+            self._raise_on_violation(processed_result)
 
         return inputs
 

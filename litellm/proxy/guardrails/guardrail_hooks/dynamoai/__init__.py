@@ -14,6 +14,8 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
     _dynamoai_callback: Final = DynamoAIGuardrails(
         api_base=litellm_params.api_base,
         api_key=litellm_params.api_key,
+        model_id=getattr(litellm_params, "model_id", None) or "",
+        policy_ids=getattr(litellm_params, "policy_ids", None) or [],
         guardrail_name=guardrail.get("guardrail_name", ""),
         event_hook=litellm_params.mode,
         default_on=litellm_params.default_on,
