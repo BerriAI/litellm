@@ -116,6 +116,7 @@ class LangsmithLogger(CustomBatchLogger):
         self.log_queue: list[LangsmithQueueObject] = []
         self._sync_pid: int | None = None
         self._sync_flush_timer: threading.Timer | None = None
+        self._timer_uploads: tuple[threading.Thread, ...] = ()
         self._flush_task: asyncio.Task[None] | None = self._start_periodic_flush_task()
 
     def _start_periodic_flush_task(self) -> asyncio.Task[None] | None:
@@ -604,10 +605,9 @@ class LangsmithLogger(CustomBatchLogger):
     def _start_sync_flush_timer(self) -> None:
         """Sends a partial batch after flush_interval, for services that go quiet or never exit cleanly"""
         with self._queue_lock:
-            pending: Final = self._sync_flush_timer
-            if pending is not None and pending.is_alive() and pending is not threading.current_thread():
+            if self._sync_flush_timer is not None and self._sync_flush_timer.is_alive():
                 return
-            timer: Final = threading.Timer(self.flush_interval, self._send_queue_sync)
+            timer: Final = threading.Timer(self.flush_interval, self._send_queue_on_timer)
             timer.daemon = True
             try:
                 timer.start()
@@ -616,6 +616,14 @@ class LangsmithLogger(CustomBatchLogger):
                 return
             self._sync_flush_timer = timer
 
+    def _send_queue_on_timer(self) -> None:
+        upload: Final = threading.current_thread()
+        with self._queue_lock:
+            # Runs logged from here on miss this upload, so they need a timer of their own
+            self._sync_flush_timer = None
+            self._timer_uploads = (*(other for other in self._timer_uploads if other.is_alive()), upload)
+        self._send_queue_sync()
+
     def _flush_at_exit(self) -> None:
         if self._sync_pid != os.getpid():
             return
@@ -623,7 +631,9 @@ class LangsmithLogger(CustomBatchLogger):
         timer: Final = self._sync_flush_timer
         if timer is not None:
             timer.cancel()
-            timer.join(timeout=EXIT_FLUSH_TIMEOUT_SECONDS)
+        self._send_queue_sync(deadline)
+        for upload in self._timer_uploads:
+            upload.join(timeout=max(0.0, deadline - time.monotonic()))
         self._send_queue_sync(deadline)
 
     def _send_batch(self):

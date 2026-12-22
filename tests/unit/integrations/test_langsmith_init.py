@@ -925,3 +925,57 @@ def test_a_forked_child_leaves_the_parents_runs_to_the_parent(
     logger._flush_at_exit()
 
     assert _sent_names(route) == [["child"]]
+
+
+def test_a_run_logged_during_a_timed_upload_gets_its_own_upload(respx_mock: respx.MockRouter) -> None:
+    uploading: Final = threading.Event()
+    release: Final = threading.Event()
+    second: Final = threading.Event()
+
+    def record(request: httpx.Request) -> httpx.Response:
+        if json.loads(request.content)["post"][0]["name"] == "b":
+            second.set()
+        else:
+            uploading.set()
+            release.wait(timeout=10)
+        return httpx.Response(202)
+
+    respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(side_effect=record)
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+    logger.flush_interval = 0.05
+
+    logger.log_success_event(_sync_event("a"), None, None, None)
+    assert uploading.wait(timeout=10)
+    logger.log_success_event(_sync_event("b"), None, None, None)
+    arrived: Final = second.wait(timeout=10)
+    release.set()
+
+    assert arrived
+
+
+def test_exit_sends_the_queue_before_it_waits_for_a_stuck_timed_upload(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    uploading: Final = threading.Event()
+    release: Final = threading.Event()
+
+    def record(request: httpx.Request) -> httpx.Response:
+        if json.loads(request.content)["post"][0]["name"] == "stuck":
+            uploading.set()
+            release.wait(timeout=10)
+        return httpx.Response(202)
+
+    monkeypatch.setattr("litellm.integrations.langsmith.EXIT_FLUSH_TIMEOUT_SECONDS", 0.5)
+    route: Final = respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(side_effect=record)
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+    logger.flush_interval = 0.05
+    logger.log_success_event(_sync_event("stuck"), None, None, None)
+    assert uploading.wait(timeout=10)
+    logger.flush_interval = 60
+    logger.log_success_event(_sync_event("last"), None, None, None)
+
+    logger._flush_at_exit()
+    release.set()
+
+    assert ["last"] in _sent_names(route)
+    assert logger.log_queue == []
