@@ -172,6 +172,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
 from litellm.proxy.common_utils.sse_keepalive import (
     wrap_passthrough_sse_bytes_with_keepalive_pings,
 )
+from litellm.proxy.common_utils.switched_route import SwitchedRoute
 from litellm.proxy.hooks.parallel_request_limiter_v3 import ResponsesWebSocketClose
 from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy module exports
     ROUTER_RESERVED_METADATA_FIELDS,
@@ -4609,7 +4610,10 @@ class SafeRouteAdder:
         return tuple(
             route
             for route in app.routes
-            if isinstance(route, Route) and route.path == path and not wanted.isdisjoint(route.methods or ())
+            if isinstance(route, Route)
+            and route.path == path
+            and not wanted.isdisjoint(route.methods or ())
+            and not (isinstance(route, SwitchedRoute) and route.switched_off)
         )
 
     @staticmethod

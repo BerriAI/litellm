@@ -23353,13 +23353,12 @@ async def get_routes():
     """
     Get a list of available routes in the FastAPI application.
     """
-    from litellm.proxy.agent_endpoints.change_request_route import ChangeRequestGatedRoute
     from litellm.proxy.common_utils.get_routes import GetRoutes
-    from litellm.proxy.management.roles.feature_flag import RolesGatedRoute
+    from litellm.proxy.common_utils.switched_route import SwitchedRoute
 
     routes: Final = []
     for route in app.routes:
-        if isinstance(route, (ChangeRequestGatedRoute, RolesGatedRoute)):
+        if isinstance(route, SwitchedRoute):
             continue
         endpoint_route = attribute_or_none(route, "endpoint")
         if endpoint_route is not None:
