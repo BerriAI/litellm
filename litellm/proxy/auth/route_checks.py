@@ -639,9 +639,10 @@ class RouteChecks:
     @staticmethod
     def _is_get_mcp_server_discovery_route(route: str, request: Request | None) -> bool:
         """
-        Returns True if `request` is a GET against one of the two read-only
+        Returns True if `request` is a GET against one of the read-only
         MCP-server discovery paths:
 
+        - GET `/v1/mcp/discover`             (curated MCP catalog)
         - GET `/v1/mcp/server`               (list)
         - GET `/v1/mcp/server/{server_id}`   (single server, single segment)
 
@@ -651,7 +652,7 @@ class RouteChecks:
         """
         if request is None or request.method.upper() != "GET":
             return False
-        if route == "/v1/mcp/server":
+        if route in ("/v1/mcp/discover", "/v1/mcp/server"):
             return True
         prefix: Final = "/v1/mcp/server/"
         if not route.startswith(prefix):

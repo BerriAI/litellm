@@ -50553,6 +50553,7 @@ export interface components {
             safety_identifier?: string | null;
             /** Service Tier */
             service_tier?: string | null;
+            storage_routing?: components["schemas"]["ResponsesAPIStorageRouting"] | null;
             /** Store */
             store?: boolean | null;
             /** Stream */
@@ -50732,6 +50733,11 @@ export interface components {
             user?: string | null;
         } & {
             [key: string]: unknown;
+        };
+        /** ResponsesAPIStorageRouting */
+        ResponsesAPIStorageRouting: {
+            /** Routing Key */
+            routing_key?: string | null;
         };
         /** ResponsesAPIStreamOptions */
         ResponsesAPIStreamOptions: {
@@ -78960,6 +78966,7 @@ export interface operations {
                     safety_identifier?: string | null;
                     /** Service Tier */
                     service_tier?: string | null;
+                    storage_routing?: components["schemas"]["ResponsesAPIStorageRouting"] | null;
                     /** Store */
                     store?: boolean | null;
                     /** Stream */
@@ -82931,6 +82938,7 @@ export interface operations {
                     safety_identifier?: string | null;
                     /** Service Tier */
                     service_tier?: string | null;
+                    storage_routing?: components["schemas"]["ResponsesAPIStorageRouting"] | null;
                     /** Store */
                     store?: boolean | null;
                     /** Stream */
@@ -93543,6 +93551,8 @@ export interface operations {
                 query?: string | null;
                 /** @description Filter by category */
                 category?: string | null;
+                /** @description Filter by deployment mode ('remote' or 'self_hosted') */
+                deployment_mode?: ("remote" | "self_hosted") | null;
             };
             header?: never;
             path?: never;
@@ -95452,6 +95462,7 @@ export interface operations {
                     safety_identifier?: string | null;
                     /** Service Tier */
                     service_tier?: string | null;
+                    storage_routing?: components["schemas"]["ResponsesAPIStorageRouting"] | null;
                     /** Store */
                     store?: boolean | null;
                     /** Stream */
