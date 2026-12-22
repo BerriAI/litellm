@@ -648,6 +648,61 @@ async fn a_finished_call_is_priced_from_its_usage_on_the_decisions_channel(
     }
 }
 
+/// Python's cost of an answer with no usage. An OpenAI answer tells its caller zero tokens, a System One answer none
+#[rstest]
+#[case::system_one("hosted_vllm/judge-1", false, None)]
+#[case::openai("hosted_vllm/judge-1", true, Some(0.0))]
+#[case::system_one_per_query("parallel_ai/decision", false, None)]
+#[case::openai_per_query("parallel_ai/decision", true, Some(0.001))]
+#[tokio::test]
+async fn an_answer_with_no_usage_costs_what_the_usage_it_tells_costs(
+    mut call: DecisionsRequest,
+    #[case] model: &str,
+    #[case] answers_openai: bool,
+    #[case] expected: Option<f64>,
+) {
+    let server = upstream(ResponseTemplate::new(200).set_body_json(json!({
+        "mode": "fast",
+        "answers": {"urgent": {"type": "noul", "noul": 0.9}},
+    })))
+    .await;
+    if answers_openai {
+        call.body = openai(json!({
+            "model": "judge",
+            "input": "the ticket",
+            "questions": [{"type": "predicate", "name": "urgent", "instructions": "Is it urgent?"}],
+        }));
+    }
+    call.model = model.to_owned();
+    call.api_base = Some(server.uri());
+    call.pricing = Some(PricingIdentity::default());
+    let pricing = Arc::new(CatalogPricing(
+        litellm_model_catalog::Catalog::parse(
+            json!({
+                "hosted_vllm/judge-1": {"litellm_provider": "hosted_vllm", "mode": "decisions", "input_cost_per_token": 2e-6},
+                "parallel_ai/decision": {"litellm_provider": "parallel_ai", "mode": "decisions", "input_cost_per_query": 0.001},
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap()
+        .value,
+    ));
+    let settled = Settled::default();
+
+    let reply = route(RecordingSecrets::empty())
+        .with_pricing(pricing)
+        .execute(call, &settled, None)
+        .await
+        .unwrap();
+
+    let [cost] = <[Cost; 1]>::try_from(settled.0.into_inner().unwrap()).unwrap();
+    assert_eq!(
+        (priced_total(&cost), reply.usage),
+        (expected, answers_openai.then(Default::default))
+    );
+}
+
 #[rstest]
 #[case::the_query_price_of_a_row_without_token_rates(
     json!({"input_cost_per_query": 0.001, "input_cost_per_token": 0.0, "output_cost_per_token": 0.0}),
@@ -674,6 +729,7 @@ async fn a_parallel_call_is_priced_per_query_whatever_its_usage(
     let server = upstream(ResponseTemplate::new(200).set_body_json(json!({
         "mode": "fast",
         "answers": {"urgent": {"type": "noul", "noul": 0.9}},
+        "usage": {"input_tokens": 1000, "output_tokens": 20},
     })))
     .await;
     let mut row = json!({"litellm_provider": "parallel_ai", "mode": "evaluation"});

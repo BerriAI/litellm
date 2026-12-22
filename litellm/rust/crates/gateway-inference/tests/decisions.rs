@@ -128,6 +128,62 @@ async fn a_limit_only_the_catalog_sets_is_counted_and_told() {
     );
 }
 
+#[rstest]
+#[case::read_by_the_providers_config("openrouter/acme/judge", Some("0.0042"), None)]
+#[case::told_by_fireworks("fireworks_ai/judge", None, None)]
+#[case::shown_to_the_caller("hosted_vllm/judge", None, Some("0.0"))]
+#[tokio::test]
+async fn a_cost_the_provider_reports_is_told_as_python_tells_it(
+    #[case] model: &str,
+    #[case] stated: Option<&str>,
+    #[case] adjustment: Option<&str>,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "judge-1",
+            "answers": {"urgent": {"type": "noul", "noul": 0.75}},
+            "usage": {"input_tokens": 1000, "output_tokens": 10, "cost": 0.0042},
+        })))
+        .mount(&upstream)
+        .await;
+
+    let response = support::post(
+        support::app(model, &upstream.uri()),
+        "/v1/systemone",
+        systemone_body(),
+    )
+    .await;
+
+    assert_eq!(response.status(), 200);
+    let told = |name: &str| Some(response.headers().get(name)?.to_str().unwrap());
+    assert_eq!(
+        [
+            "x-litellm-response-cost",
+            "x-litellm-response-cost-original",
+            "x-litellm-response-cost-discount-amount",
+            "x-litellm-response-cost-margin-amount",
+            "x-litellm-response-cost-margin-percent",
+            "x-litellm-response-cost-input",
+            "x-litellm-response-cost-output",
+            "x-litellm-response-cost-tool-usage",
+            "llm_provider-x-litellm-response-cost",
+        ]
+        .map(told),
+        [
+            Some("0.0042"),
+            Some("0.0042"),
+            adjustment,
+            adjustment,
+            adjustment,
+            Some("0.0"),
+            Some("0.0042"),
+            Some("0.0"),
+            stated,
+        ]
+    );
+}
+
 fn openai_body() -> Value {
     json!({
         "model": "public/model",

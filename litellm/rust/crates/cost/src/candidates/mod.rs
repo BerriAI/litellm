@@ -256,12 +256,9 @@ pub fn priced_row<T: CandidateTable + ?Sized>(
     model: &str,
     provider: &str,
     region: Option<&str>,
+    decisions: bool,
 ) -> Result<Option<RowRef>, RustRefusal> {
-    Walk {
-        table,
-        decisions: false,
-    }
-    .priced_row(model, provider, region)
+    Walk { table, decisions }.priced_row(model, provider, region)
 }
 
 struct Walk<'a, T: ?Sized> {

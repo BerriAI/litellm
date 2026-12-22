@@ -467,6 +467,15 @@ fn served_details(entries: &CallState, now: Instant) -> Vec<(String, String)> {
 
 const RESPONSE_COST: &str = "x-litellm-response-cost";
 
+/// `llm_provider-x-litellm-response-cost`: the cost the provider's config read from its answer, as
+/// Python hands it on.
+pub(crate) fn tell_stated_cost(cost: f64) {
+    let _ = record::add_header(
+        format!("{PREFIX}{RESPONSE_COST}"),
+        Value::from(float_repr(cost)),
+    );
+}
+
 /// Python's `cost_headers` for the cost the served attempt's route settled: the total, and for a
 /// call it priced the breakdown Python stores beside it, with the cache read and write taken out
 /// of the input and each cache or reasoning amount sent only above zero. A stream's meter settles
@@ -493,20 +502,21 @@ fn breakdown(receipt: &Receipt) -> Vec<(&'static str, Option<f64>)> {
         reasoning,
     } = receipt.breakdown;
     let above_zero = |amount: f64| (amount > 0.0).then_some(amount);
+    let adjustment = |amount: f64| receipt.adjusted.then_some(amount);
     vec![
         (RESPONSE_COST, Some(receipt.total)),
         ("x-litellm-response-cost-original", Some(receipt.original())),
         (
             "x-litellm-response-cost-discount-amount",
-            Some(receipt.discount.amount),
+            adjustment(receipt.discount.amount),
         ),
         (
             "x-litellm-response-cost-margin-amount",
-            Some(receipt.margin.total),
+            adjustment(receipt.margin.total),
         ),
         (
             "x-litellm-response-cost-margin-percent",
-            Some(receipt.margin.percent),
+            adjustment(receipt.margin.percent),
         ),
         (
             "x-litellm-response-cost-input",
