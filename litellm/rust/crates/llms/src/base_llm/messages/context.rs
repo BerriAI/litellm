@@ -214,6 +214,8 @@ pub struct ThinkingContext {
     /// The host reads `output_config.effort` itself, ignores thinking budgets and takes any
     /// `temperature` beside thinking, so neither is reshaped for a model without adaptive thinking.
     pub takes_effort_as_sent: bool,
+    /// The host reads `reasoning_effort` itself, so it is sent instead of being mapped to thinking.
+    pub keeps_reasoning_effort: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MessagesTransformContext {
@@ -250,6 +252,7 @@ impl MessagesTransformContext {
                 warns_dropped_disabled_thinking: false,
                 keeps_clear_thinking_edits: false,
                 takes_effort_as_sent: false,
+                keeps_reasoning_effort: false,
             },
             drop_params,
             drops_unsupported_params: false,
@@ -281,6 +284,18 @@ impl MessagesTransformContext {
         Self {
             thinking: ThinkingContext {
                 keeps_clear_thinking_edits: true,
+                ..self.thinking
+            },
+            ..*self
+        }
+    }
+
+    #[must_use]
+    pub fn keeping_effort_params(&self) -> Self {
+        Self {
+            thinking: ThinkingContext {
+                takes_effort_as_sent: true,
+                keeps_reasoning_effort: true,
                 ..self.thinking
             },
             ..*self

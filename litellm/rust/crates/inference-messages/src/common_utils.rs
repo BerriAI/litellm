@@ -11,6 +11,7 @@ use litellm_llms::{
     azure_ai::messages::transformation::AZURE_AI_MESSAGES_CONFIG,
     base_llm::messages::transformation::BaseMessagesConfig,
     bedrock::messages::invoke::transformation::BEDROCK_INVOKE_MESSAGES_CONFIG,
+    bigmodel::messages::transformation::BIGMODEL_MESSAGES_CONFIG,
     deepseek::messages::transformation::DEEPSEEK_MESSAGES_CONFIG,
     edenai::messages::transformation::EDENAI_MESSAGES_CONFIG,
     minimax::messages::transformation::MINIMAX_MESSAGES_CONFIG,
@@ -80,6 +81,7 @@ pub(crate) fn messages_provider(provider: LlmProviders, model: &str) -> Option<M
             &BEDROCK_MANTLE_MESSAGES_CONFIG
         }
         LlmProviders::BedrockMantle => return None,
+        LlmProviders::Bigmodel => &BIGMODEL_MESSAGES_CONFIG,
         LlmProviders::Deepseek => &DEEPSEEK_MESSAGES_CONFIG,
         LlmProviders::Edenai => &EDENAI_MESSAGES_CONFIG,
         LlmProviders::Minimax => &MINIMAX_MESSAGES_CONFIG,
@@ -168,6 +170,7 @@ mod tests {
     #[case::bedrock(LlmProviders::Bedrock, "bedrock")]
     #[case::bedrock_mantle(LlmProviders::BedrockMantle, "bedrock_mantle")]
     #[case::dashscope(LlmProviders::Dashscope, "dashscope")]
+    #[case::bigmodel(LlmProviders::Bigmodel, "bigmodel")]
     #[case::deepseek(LlmProviders::Deepseek, "deepseek")]
     #[case::opencode_go(LlmProviders::OpencodeGo, "opencode_go")]
     #[case::edenai(LlmProviders::Edenai, "edenai")]

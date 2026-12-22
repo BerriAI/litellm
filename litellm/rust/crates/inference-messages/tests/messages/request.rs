@@ -480,6 +480,7 @@ async fn azure_username_and_password_come_from_the_process_environment(
 
 #[rstest]
 #[case::anthropic("anthropic")]
+#[case::bigmodel("bigmodel")]
 #[case::minimax("minimax")]
 #[tokio::test]
 async fn a_call_without_credentials_fails_before_sending(
@@ -1082,6 +1083,7 @@ async fn null_safeguards_are_dropped_instead_of_sent_without_their_beta(
 #[case::aiand("aiand", false)]
 #[case::anthropic("anthropic", true)]
 #[case::azure_ai("azure_ai", false)]
+#[case::bigmodel("bigmodel", false)]
 #[case::dashscope("dashscope", false)]
 #[case::deepseek("deepseek", false)]
 #[case::edenai("edenai", false)]
