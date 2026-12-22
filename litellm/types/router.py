@@ -1451,9 +1451,7 @@ class MockRouterTestingParams:
 
 
 _HEADER_NAME: Final = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
-# Printable ASCII with no leading or trailing space: what HTTP clients and servers accept as a header value.
 _HEADER_VALUE: Final = re.compile(r"^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$")
-# A header the proxy, the HTTP client or the provider's integration owns: a mapping cannot set one.
 _RESERVED_LLM_API_HEADER_PREFIXES: Final = ("x-litellm-", "x-amz-", "x-mcp-", "x-pass-", "typesafe-danger-zone-")
 _RESERVED_LLM_API_HEADERS: Final = (
     frozenset(
@@ -1474,7 +1472,6 @@ _RESERVED_LLM_API_HEADERS: Final = (
             "expect",
             "content-encoding",
             "accept-encoding",
-            # forwarded to the provider on their own path, which `override` does not reach
             "anthropic-beta",
             "anthropic-version",
             "chatgpt-account-id",
@@ -1525,6 +1522,8 @@ class LlmApiHeaderMapping(LiteLLMBaseModel):
     tested against the first characters of the source header. No source header, or no match, sets nothing. A
     ``header`` the client sent itself (as a request header) is kept unless ``override`` is true, which never
     forwards the client's own request header of that name to a group the mapping applies to, matched or not.
+    A request that sets ``headers`` in its body keeps them as sent and gets no derived header, unless the proxy
+    forwards client headers for it, which replace them as they always did.
 
     The mapping applies to the model groups ``model_group_settings.forward_client_headers_to_llm_api`` covers, for
     the group the request names. A router fallback keeps or drops the derived header as it does any forwarded

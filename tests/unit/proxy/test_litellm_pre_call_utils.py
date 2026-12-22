@@ -66,6 +66,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     _add_otel_traceparent_to_data,
     _apply_credential_overrides_from_model_config,
+    _caller_credential_fields,
     _extract_credential_from_entry,
     _get_enforced_params,
     _match_and_track_policies,
@@ -79,16 +80,19 @@ from litellm.proxy.litellm_pre_call_utils import (
     check_if_token_is_service_account,
     clean_headers,
     forwarded_anthropic_oauth_token,
+    forwarded_client_headers_stamp,
     get_dynamic_logging_metadata,
     get_metadata_variable_name,
     move_guardrails_to_metadata,
     resolve_tenant_otel_destinations,
 )
 from litellm.proxy.pricing_currency import ReferenceRateLookup
+from litellm.router_rust.invoke.shaping import attempt_inherited_request
 from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting, get_logging_payload
 from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
 from litellm.types.litellm_params import AGENTIC_LOOP_KWARG_NAMES, PROMPT_MANAGEMENT_APPLIED_FIELD
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
+from litellm.types.router import LlmApiHeaderMapping, ModelGroupSettings
 from litellm.types.utils import CredentialItem, ProviderSpecificHeader
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
@@ -15241,3 +15245,411 @@ async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_ser
     )
 
     assert updated["api_key"] == _SERVICE_KEY_TEXT
+
+
+_HEADER_MAPPING_USER: Final = UserAPIKeyAuth(api_key="test-key", user_id="test-user")
+_TOOL_USER_AGENTS: Final = {
+    "claude": "claude-cli/2.1.345 (external, sdk-cli)",
+    "codex": "codex_exec/0.179.0 (Mac OS 26.7.3; arm64) xterm-256color (codex_exec; 0.179.0)",
+    "opencode": "opencode/latest/2.5.1/cli",
+    "pi": "pi/1.10.0 (darwin; node/v26.15.0; arm64)",
+}
+
+
+def _header_mapping_settings(**overrides: object) -> ModelGroupSettings:
+    mapping: Final = LlmApiHeaderMapping.model_validate(
+        {
+            "header": "X-Client-Tool",
+            "source_header": "User-Agent",
+            "mappings": [
+                {"match": "claude-cli/*", "value": "claude"},
+                {"match": "codex_exec/*", "value": "codex"},
+                {"match": "opencode/*", "value": "opencode"},
+                {"match": "pi/*", "value": "pi"},
+            ],
+            **overrides,
+        }
+    )
+    return ModelGroupSettings(forward_client_headers_to_llm_api=["gateway/*"], llm_api_header_mappings=(mapping,))
+
+
+@pytest.fixture
+def use_header_mapping_settings(monkeypatch: pytest.MonkeyPatch):
+    def use(settings: ModelGroupSettings | None) -> None:
+        monkeypatch.setattr(litellm, "model_group_settings", settings)
+
+    return use
+
+
+def _mapped_headers_for(
+    model: str,
+    headers: Mapping[str, str],
+    body_headers: dict[str, str] | None = None,
+    globally_forwarded: dict[str, str] | None = None,
+) -> Mapping[str, object] | None:
+    data: Final[dict[str, object]] = {"model": model, "messages": []}
+    if body_headers is not None:
+        data["headers"] = body_headers
+    if globally_forwarded is not None:
+        data["headers"] = globally_forwarded
+    result: Final = LiteLLMProxyRequestSetup.add_headers_to_llm_call_by_model_group(
+        data=data,
+        headers=headers,
+        user_api_key_dict=_HEADER_MAPPING_USER,
+        request_supplied_headers=body_headers,
+    )
+    return as_str_mapping(result.get("headers"))
+
+
+@pytest.mark.parametrize(("tool", "user_agent"), _TOOL_USER_AGENTS.items())
+def test_llm_api_header_mapping_names_a_tool_from_the_user_agent_it_sends(
+    use_header_mapping_settings, tool, user_agent
+):
+    use_header_mapping_settings(_header_mapping_settings())
+
+    assert _mapped_headers_for("gateway/auto", {"User-Agent": user_agent}) == {"X-Client-Tool": tool}
+
+
+@pytest.mark.parametrize("user_agent", ["curl/8.7.1", "", "Mozilla/5.0", "Claude-CLI/2.1.345"])
+def test_llm_api_header_mapping_sets_nothing_when_no_entry_fits(use_header_mapping_settings, user_agent):
+    use_header_mapping_settings(_header_mapping_settings())
+
+    assert _mapped_headers_for("gateway/auto", {"User-Agent": user_agent}) is None
+
+
+def test_llm_api_header_mapping_sets_nothing_without_the_source_header(use_header_mapping_settings):
+    use_header_mapping_settings(_header_mapping_settings())
+
+    assert _mapped_headers_for("gateway/auto", {"X-Other": "1"}) == {"X-Other": "1"}
+
+
+def test_llm_api_header_mapping_first_matching_entry_wins(use_header_mapping_settings):
+    use_header_mapping_settings(
+        _header_mapping_settings(
+            mappings=[{"match": "claude*", "value": "first"}, {"match": "claude-cli/*", "value": "second"}]
+        )
+    )
+
+    assert _mapped_headers_for("gateway/auto", {"User-Agent": _TOOL_USER_AGENTS["claude"]}) == {
+        "X-Client-Tool": "first"
+    }
+
+
+def test_llm_api_header_mapping_finds_the_source_header_whatever_its_case(use_header_mapping_settings):
+    use_header_mapping_settings(_header_mapping_settings(source_header="user-agent"))
+
+    assert _mapped_headers_for("gateway/auto", {"USER-AGENT": _TOOL_USER_AGENTS["pi"]}) == {"X-Client-Tool": "pi"}
+
+
+@pytest.mark.parametrize("client_value", ["cursor", ""], ids=["value", "empty"])
+def test_llm_api_header_mapping_keeps_a_header_the_client_sent(use_header_mapping_settings, client_value):
+    use_header_mapping_settings(_header_mapping_settings())
+
+    forwarded: Final = _mapped_headers_for(
+        "gateway/auto", {"User-Agent": _TOOL_USER_AGENTS["claude"], "x-client-tool": client_value}
+    )
+
+    assert forwarded == {"x-client-tool": client_value}
+
+
+def test_llm_api_header_mapping_sets_a_header_the_proxy_would_not_forward(use_header_mapping_settings):
+    use_header_mapping_settings(_header_mapping_settings(header="Client-Name"))
+
+    forwarded: Final = _mapped_headers_for(
+        "gateway/auto", {"User-Agent": _TOOL_USER_AGENTS["claude"], "Client-Name": "cursor"}
+    )
+
+    assert forwarded == {"Client-Name": "claude"}
+
+
+def test_llm_api_header_mapping_override_replaces_the_clients_header_whatever_its_case(use_header_mapping_settings):
+    use_header_mapping_settings(_header_mapping_settings(override=True))
+
+    forwarded: Final = _mapped_headers_for(
+        "gateway/auto", {"User-Agent": _TOOL_USER_AGENTS["claude"], "x-client-tool": "cursor"}
+    )
+
+    assert forwarded == {"X-Client-Tool": "claude"}
+
+
+@pytest.mark.parametrize("headers", [{"User-Agent": "curl/8.7.1"}, {}], ids=["no-entry-fits", "no-source-header"])
+def test_llm_api_header_mapping_override_never_forwards_the_clients_own_value(use_header_mapping_settings, headers):
+    use_header_mapping_settings(_header_mapping_settings(override=True))
+
+    forwarded: Final = _mapped_headers_for("gateway/auto", {**headers, "x-client-tool": "anything", "X-App": "cli"})
+
+    assert forwarded == {"X-App": "cli"}
+
+
+def test_llm_api_header_mapping_override_clears_a_value_global_forwarding_already_set(use_header_mapping_settings):
+    use_header_mapping_settings(_header_mapping_settings(override=True))
+
+    forwarded: Final = _mapped_headers_for(
+        "gateway/auto",
+        {"User-Agent": "curl/8.7.1", "x-client-tool": "anything", "X-App": "cli"},
+        globally_forwarded={"x-client-tool": "anything", "X-App": "cli"},
+    )
+
+    assert forwarded == {"X-App": "cli"}
+
+
+def test_llm_api_header_mapping_override_clears_the_only_globally_forwarded_header(use_header_mapping_settings):
+    use_header_mapping_settings(_header_mapping_settings(override=True))
+
+    forwarded: Final = _mapped_headers_for(
+        "gateway/auto",
+        {"User-Agent": "curl/8.7.1", "x-client-tool": "anything"},
+        globally_forwarded={"x-client-tool": "anything"},
+    )
+
+    assert forwarded is None
+
+
+def test_llm_api_header_mapping_override_applies_only_to_the_groups_it_covers(use_header_mapping_settings):
+    use_header_mapping_settings(_header_mapping_settings(override=True))
+    client: Final = {"User-Agent": "curl/8.7.1", "x-client-tool": "anything", "X-App": "cli"}
+
+    assert _mapped_headers_for("gateway/auto", client) == {"X-App": "cli"}
+    assert _mapped_headers_for("anthropic/claude", client) is None
+    assert LiteLLMProxyRequestSetup.add_headers_to_llm_call(client, _HEADER_MAPPING_USER) == {
+        "x-client-tool": "anything",
+        "X-App": "cli",
+    }
+
+
+@pytest.mark.parametrize("override", [False, True])
+@pytest.mark.parametrize(
+    "body_headers",
+    [{"Authorization": "Bearer body-supplied", "x-client-tool": "body-value"}, {}],
+    ids=["with-headers", "empty"],
+)
+def test_llm_api_header_mapping_leaves_the_headers_the_request_body_set_alone(
+    use_header_mapping_settings, override, body_headers
+):
+    use_header_mapping_settings(_header_mapping_settings(override=override))
+
+    forwarded: Final = _mapped_headers_for(
+        "gateway/auto", {"User-Agent": _TOOL_USER_AGENTS["claude"]}, body_headers=dict(body_headers)
+    )
+
+    assert forwarded == body_headers
+
+
+def test_llm_api_header_mapping_replaces_the_request_bodys_headers_only_when_the_client_sent_some_to_forward(
+    use_header_mapping_settings,
+):
+    use_header_mapping_settings(_header_mapping_settings())
+
+    forwarded: Final = _mapped_headers_for(
+        "gateway/auto",
+        {"User-Agent": _TOOL_USER_AGENTS["claude"], "X-App": "cli"},
+        body_headers={"Authorization": "Bearer body-supplied"},
+    )
+
+    assert forwarded == {"X-App": "cli", "X-Client-Tool": "claude"}
+
+
+def test_llm_api_header_mapping_applies_only_to_groups_that_forward_client_headers(use_header_mapping_settings):
+    use_header_mapping_settings(_header_mapping_settings())
+
+    assert _mapped_headers_for("anthropic/claude", {"User-Agent": _TOOL_USER_AGENTS["claude"]}) is None
+
+
+def test_llm_api_header_mapping_leaves_forwarding_as_before_without_a_mapping(use_header_mapping_settings):
+    use_header_mapping_settings(ModelGroupSettings(forward_client_headers_to_llm_api=["gateway/*"]))
+
+    forwarded: Final = _mapped_headers_for("gateway/auto", {"User-Agent": _TOOL_USER_AGENTS["claude"], "X-App": "cli"})
+
+    assert forwarded == {"X-App": "cli"}
+
+
+@pytest.mark.parametrize("user_agent", ["claude-cli/1\r\nX-Injected: 1", "claude-cli/" + "A" * 5000])
+def test_llm_api_header_mapping_sends_only_the_value_the_admin_wrote(use_header_mapping_settings, user_agent):
+    use_header_mapping_settings(_header_mapping_settings())
+
+    assert _mapped_headers_for("gateway/auto", {"User-Agent": user_agent}) == {"X-Client-Tool": "claude"}
+
+
+def test_llm_api_header_mapping_matches_only_the_start_of_the_source_header(use_header_mapping_settings):
+    use_header_mapping_settings(_header_mapping_settings(mappings=[{"match": "*claude-cli*", "value": "claude"}]))
+
+    assert _mapped_headers_for("gateway/auto", {"User-Agent": "x" * 2000 + "claude-cli/2"}) is None
+
+
+def test_llm_api_header_mapping_wildcard_with_many_stars_still_just_does_not_match(use_header_mapping_settings):
+    use_header_mapping_settings(_header_mapping_settings(mappings=[{"match": "*a" * 30 + "b", "value": "never"}]))
+
+    assert _mapped_headers_for("gateway/auto", {"User-Agent": "a" * 5000}) is None
+
+
+def test_forwarded_client_headers_stamp_covers_a_derived_header(use_header_mapping_settings):
+    use_header_mapping_settings(_header_mapping_settings())
+    forwarded: Final = _mapped_headers_for("gateway/auto", {"User-Agent": _TOOL_USER_AGENTS["claude"]})
+
+    stamp: Final = forwarded_client_headers_stamp(forwarded, forwarded_globally=False, forwarded_for_model_group=True)
+
+    assert stamp is not None
+    assert set(as_str_mapping(stamp["digests"]) or ()) == {"x-client-tool"}
+
+
+@pytest.mark.parametrize(
+    ("admits", "expected"),
+    [
+        pytest.param(True, {"X-Client-Tool": "claude"}, id="group-forwards"),
+        pytest.param(False, None, id="group-does-not-forward"),
+    ],
+)
+def test_a_fallback_drops_the_derived_header_from_a_group_that_does_not_forward(
+    use_header_mapping_settings, admits, expected
+):
+    use_header_mapping_settings(_header_mapping_settings())
+    forwarded: Final = _mapped_headers_for("gateway/auto", {"User-Agent": _TOOL_USER_AGENTS["claude"]})
+    request: Final = {
+        "model": "gateway/auto",
+        "headers": forwarded,
+        "proxy_server_request": {
+            "forwarded_client_headers": forwarded_client_headers_stamp(
+                forwarded, forwarded_globally=False, forwarded_for_model_group=True
+            )
+        },
+    }
+
+    inherited: Final = attempt_inherited_request(
+        request,
+        target_params={},
+        owner_provider=lambda: None,
+        deployment_params={},
+        router_defaults={},
+        rechecks_header_scope=True,
+        header_forwarding_admits=lambda: admits,
+    )
+
+    assert as_str_mapping(inherited.get("headers")) == expected
+
+
+def test_a_derived_header_is_not_a_caller_header_that_changes_the_providers_auth(use_header_mapping_settings):
+    use_header_mapping_settings(_header_mapping_settings())
+
+    assert _caller_credential_fields({"headers": {"X-Client-Tool": "claude"}}) == ()
+    assert _caller_credential_fields({"headers": {"X-Client-Tool": "claude", "X-App": "cli"}}) == ("headers",)
+
+
+def test_only_a_value_the_admin_wrote_is_exempt_from_the_caller_credential_check(use_header_mapping_settings):
+    use_header_mapping_settings(_header_mapping_settings())
+
+    assert _caller_credential_fields({"headers": {"X-Client-Tool": "anything"}}) == ("headers",)
+    assert _caller_credential_fields({"extra_headers": {"X-Client-Tool": "claude"}}) == ("extra_headers",)
+    assert _caller_credential_fields(
+        {"provider_specific_header": [{"extra_headers": {"X-Client-Tool": "claude"}}]}
+    ) == ("provider_specific_header",)
+
+
+def test_without_a_mapping_that_header_is_a_caller_header(use_header_mapping_settings):
+    use_header_mapping_settings(ModelGroupSettings(forward_client_headers_to_llm_api=["gateway/*"]))
+
+    assert _caller_credential_fields({"headers": {"X-Client-Tool": "claude"}}) == ("headers",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("override", "general_settings", "client_headers", "body_headers", "expected_headers"),
+    [
+        pytest.param(
+            False,
+            {},
+            {"User-Agent": _TOOL_USER_AGENTS["claude"]},
+            {"Authorization": "Bearer body-supplied"},
+            {"Authorization": "Bearer body-supplied"},
+            id="body-headers-are-left-alone",
+        ),
+        pytest.param(
+            True,
+            {},
+            {"User-Agent": "curl/8.7.1"},
+            {"x-client-tool": "body-value"},
+            {"x-client-tool": "body-value"},
+            id="override-leaves-body-headers-alone",
+        ),
+        pytest.param(
+            True,
+            {"forward_client_headers_to_llm_api": True},
+            {"User-Agent": "curl/8.7.1", "x-client-tool": "anything", "x-app": "cli"},
+            None,
+            {"x-app": "cli"},
+            id="override-clears-a-globally-forwarded-value",
+        ),
+        pytest.param(
+            True,
+            {"forward_client_headers_to_llm_api": True},
+            {"User-Agent": "curl/8.7.1", "x-client-tool": "anything"},
+            None,
+            None,
+            id="override-clears-the-only-globally-forwarded-header",
+        ),
+        pytest.param(
+            False,
+            {},
+            {"User-Agent": _TOOL_USER_AGENTS["claude"]},
+            {},
+            {},
+            id="an-empty-body-headers-field-is-left-alone",
+        ),
+        pytest.param(
+            False,
+            {},
+            {"User-Agent": _TOOL_USER_AGENTS["claude"], "x-app": "cli"},
+            {"Authorization": "Bearer body-supplied"},
+            {"x-app": "cli", "X-Client-Tool": "claude"},
+            id="forwarded-headers-replace-body-headers-as-before",
+        ),
+    ],
+)
+async def test_add_litellm_data_to_request_applies_llm_api_header_mappings(
+    use_header_mapping_settings,
+    override: bool,
+    general_settings: dict[str, object],
+    client_headers: dict[str, str],
+    body_headers: dict[str, str] | None,
+    expected_headers: dict[str, str] | None,
+):
+    use_header_mapping_settings(_header_mapping_settings(override=override))
+    data: Final[dict[str, object]] = {"model": "gateway/auto", "messages": [{"role": "user", "content": "hello"}]}
+    if body_headers is not None:
+        data["headers"] = body_headers
+
+    updated = await add_litellm_data_to_request(
+        data=data,
+        request=_make_request_mock("/v1/chat/completions", {"Content-Type": "application/json", **client_headers}),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings=general_settings,
+        version="test-version",
+    )
+
+    assert updated.get("headers") == expected_headers
+
+
+@pytest.mark.asyncio
+async def test_add_litellm_data_to_request_stamps_nothing_for_headers_the_request_body_set(
+    use_header_mapping_settings,
+):
+    use_header_mapping_settings(_header_mapping_settings())
+
+    updated = await add_litellm_data_to_request(
+        data={
+            "model": "gateway/auto",
+            "messages": [{"role": "user", "content": "hello"}],
+            "headers": {"x-api-key": "body-key"},
+        },
+        request=_make_request_mock(
+            "/v1/chat/completions",
+            {"Content-Type": "application/json", "User-Agent": _TOOL_USER_AGENTS["claude"]},
+        ),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert updated["headers"] == {"x-api-key": "body-key"}
+    assert updated["proxy_server_request"].get("forwarded_client_headers") is None

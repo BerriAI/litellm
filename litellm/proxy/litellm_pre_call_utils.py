@@ -543,7 +543,6 @@ _HEADERS_THAT_CANNOT_CHANGE_PROVIDER_AUTH: Final = frozenset(
 service_logger_obj: Final = ServiceLogging()  # used for tracking latency on OTEL
 # Bounded dedup for stale-alias warnings (FIFO eviction when over cap).
 _MAX_STALE_ALIAS_WARNING_KEYS: Final = 10_000
-# How much of the source header a `llm_api_header_mappings` entry is matched against.
 _MAX_MAPPED_HEADER_CHARS: Final = 1024
 _STALE_TEAM_ALIAS_WARNING_KEYS: Final[OrderedDict[str, None]] = OrderedDict()
 # Cache the stale alias bypass flag at module load to avoid hot-path secret lookups
@@ -2667,10 +2666,16 @@ class LiteLLMProxyRequestSetup:
 
     @staticmethod
     def add_headers_to_llm_call_by_model_group(
-        data: dict, headers: Mapping[str, str], user_api_key_dict: UserAPIKeyAuth
+        data: dict,
+        headers: Mapping[str, str],
+        user_api_key_dict: UserAPIKeyAuth,
+        request_supplied_headers: Mapping[str, object] | None = None,
     ) -> dict:
         """
-        Add headers to the LLM call by model group
+        Add headers to the LLM call by model group.
+
+        `request_supplied_headers` is the `headers` field the request body set itself: when nothing is forwarded for
+        the group it is left exactly as the caller sent it, with no header derived.
         """
         from litellm.proxy.auth.auth_checks import check_model_access_helper
         from litellm.proxy.proxy_server import llm_router
@@ -2695,14 +2700,23 @@ class LiteLLMProxyRequestSetup:
             _kept: Final = {
                 name: value
                 for name, value in LiteLLMProxyRequestSetup.add_headers_to_llm_call(headers, user_api_key_dict).items()
-                if name.lower() not in _overridden  # `override` never forwards the client's own request header
+                if name.lower() not in _overridden
             }
-            _headers: Final = {
-                **_kept,
-                **LiteLLMProxyRequestSetup.derive_llm_api_headers(headers=headers, forwarded=_kept),
-            }
-            if _headers != {}:
-                data["headers"] = _headers
+            _derived: Final = LiteLLMProxyRequestSetup.derive_llm_api_headers(headers=headers, forwarded=_kept)
+            _supplied: Final = as_str_mapping(_REQUEST_FIELDS.validate_python(data).get("headers"))
+            _current: Final = _supplied or {}
+            _body_owned: Final = not _kept and _supplied is not None and _supplied is request_supplied_headers
+            _rewrites: Final = bool(_kept or _derived) or any(name.lower() in _overridden for name in _current)
+            if _rewrites and not _body_owned:
+                _updated: Final = {
+                    name: value
+                    for name, value in {**(_kept or _current), **_derived}.items()
+                    if name in _derived or name.lower() not in _overridden
+                }
+                if _updated:
+                    data["headers"] = _updated
+                else:
+                    data.pop("headers", None)  # pyright: ignore[reportUnknownMemberType]  # untyped request dict
         return data
 
     @staticmethod
@@ -2727,7 +2741,7 @@ class LiteLLMProxyRequestSetup:
     ) -> str | None:
         source: Final = LiteLLMProxyRequestSetup._get_case_insensitive_header(headers, mapping.source_header)
         if source is None or mapping.header.lower() in sent:
-            return None  # nothing to map from, or the client's own header stays (`override` never forwards it)
+            return None
         window: Final = source[:_MAX_MAPPED_HEADER_CHARS]
         return next((entry.value for entry in mapping.mappings if fnmatch.fnmatchcase(window, entry.match)), None)
 
@@ -3906,7 +3920,10 @@ async def add_litellm_data_to_request(
 
     # check for forwardable headers
     data = LiteLLMProxyRequestSetup.add_headers_to_llm_call_by_model_group(
-        data=data, headers=_headers, user_api_key_dict=user_api_key_dict
+        data=data,
+        headers=_headers,
+        user_api_key_dict=user_api_key_dict,
+        request_supplied_headers=as_str_mapping(_headers_before_forwarding),
     )
     _forwarded_headers: Final = _REQUEST_FIELDS.validate_python(data).get("headers")
     _forwarded_headers_stamp: Final = forwarded_client_headers_stamp(

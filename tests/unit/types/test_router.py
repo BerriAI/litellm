@@ -12,6 +12,7 @@ from litellm.types.router import (
     Deployment,
     GenericLiteLLMParams,
     LiteLLM_Params,
+    ModelGroupSettings,
     ModelInfo,
     holds_secret_pointer,
     reject_server_owned_wif_params,
@@ -417,3 +418,78 @@ def test_reject_server_owned_wif_params_names_each_openai_field(param_name: str)
 def test_reject_server_owned_wif_params_catches_the_array_form_key(param_name: str):
     with pytest.raises(ValueError, match=param_name):
         reject_server_owned_wif_params({f"{param_name}[]": "client-supplied"})
+
+
+def test_model_group_settings_load_llm_api_header_mappings_from_a_config_file():
+    settings: Final = ModelGroupSettings.model_validate(
+        {
+            "forward_client_headers_to_llm_api": ["gateway/*"],
+            "llm_api_header_mappings": [
+                {
+                    "header": "X-Client-Tool",
+                    "source_header": "User-Agent",
+                    "override": False,
+                    "mappings": [{"match": "claude-cli/*", "value": "claude"}],
+                }
+            ],
+        }
+    )
+
+    assert settings.llm_api_header_mappings is not None
+    assert [mapping.header for mapping in settings.llm_api_header_mappings] == ["X-Client-Tool"]
+    assert [entry.value for entry in settings.llm_api_header_mappings[0].mappings] == ["claude"]
+
+
+_VALID_HEADER_MAPPING: Final = {
+    "header": "X-Client-Tool",
+    "source_header": "User-Agent",
+    "mappings": [{"match": "a*", "value": "a"}],
+}
+
+
+def test_model_group_settings_reject_two_mappings_for_one_header():
+    mapping: Final = _VALID_HEADER_MAPPING
+
+    with pytest.raises(ValidationError, match="more than one mapping for x-client-tool"):
+        ModelGroupSettings.model_validate(
+            {"llm_api_header_mappings": [mapping, {**mapping, "header": "x-CLIENT-tool"}]}
+        )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param({"mappings": []}, id="no-mappings"),
+        pytest.param({"mappings": [{"match": "", "value": "a"}]}, id="empty-match"),
+        pytest.param({"mappings": [{"match": "a*", "value": ""}]}, id="empty-value"),
+        pytest.param({"mappings": [{"match": "a*", "value": " a"}]}, id="value-with-an-edge-space"),
+        pytest.param({"mappings": [{"match": "a*", "value": "a\r\nX-Injected: 1"}]}, id="value-with-a-line-break"),
+        pytest.param({"mappings": [{"match": "a*", "value": "é"}]}, id="value-not-ascii"),
+        pytest.param({"mappings": [{"match": "a*", "value": "a", "extra": 1}]}, id="unknown-entry-key"),
+        pytest.param({"mappings": [{"pattern": "^a", "value": "a"}]}, id="regular-expression-key"),
+        pytest.param({"header": "Authorization"}, id="header-is-authorization"),
+        pytest.param({"header": "content-length"}, id="header-is-content-length"),
+        pytest.param({"header": "X-Api-Key"}, id="header-is-a-provider-credential"),
+        pytest.param({"header": "api-key"}, id="header-is-azure-credential"),
+        pytest.param({"header": "x-goog-api-key"}, id="header-is-google-credential"),
+        pytest.param({"header": "Ocp-Apim-Subscription-Key"}, id="header-is-apim-credential"),
+        pytest.param({"header": "Upgrade"}, id="header-is-hop-by-hop"),
+        pytest.param({"header": "Content-Encoding"}, id="header-is-an-encoding"),
+        pytest.param({"header": "x-litellm-user_api_key_user_id"}, id="header-is-a-proxy-identity-header"),
+        pytest.param({"header": "X-Amz-Security-Token"}, id="header-is-an-aws-credential"),
+        pytest.param({"header": "x-mcp-auth"}, id="header-is-an-mcp-credential"),
+        pytest.param({"header": "x-pass-authorization"}, id="header-is-a-pass-through-credential"),
+        pytest.param({"header": "typesafe-danger-zone-anything"}, id="header-is-a-typesafe-passthrough"),
+        pytest.param({"header": "Anthropic-Beta"}, id="header-is-forwarded-by-the-provider-path"),
+        pytest.param({"header": "anthropic-version"}, id="header-is-an-anthropic-version"),
+        pytest.param({"header": "OpenAI-Organization"}, id="header-is-an-openai-organization"),
+        pytest.param({"header": "Not A Header"}, id="header-has-spaces"),
+        pytest.param({"header": ""}, id="header-is-empty"),
+        pytest.param({"source_header": "User Agent"}, id="source-header-has-spaces"),
+        pytest.param({"models": ["gateway/*"]}, id="models-is-not-a-key"),
+        pytest.param({"override": "maybe"}, id="override-is-not-a-flag"),
+    ],
+)
+def test_model_group_settings_reject_a_header_mapping_the_proxy_cannot_apply(changes):
+    with pytest.raises(ValidationError):
+        ModelGroupSettings.model_validate({"llm_api_header_mappings": [{**_VALID_HEADER_MAPPING, **changes}]})
