@@ -9,7 +9,7 @@ from httpx._models import Headers, Response
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.exceptions import UnsupportedParamsError
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_object_list, drops_unsupported_params
 from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig, with_base64_embeddings
@@ -37,7 +37,7 @@ def _text_inputs(input: "AllEmbeddingInputValues") -> list[str]:  # mutable-ok: 
     except ValidationError as e:
         raise SagemakerError(
             status_code=400,
-            message="JumpStart sentence-similarity endpoints only take text input, not token ids.",
+            message="The jumpstart/ route only takes text input, not token ids.",
         ) from e
     if not texts:
         raise SagemakerError(status_code=400, message="input cannot be an empty list.")
@@ -52,21 +52,22 @@ def _prompt_tokens(request_data: Mapping[str, object] | None) -> int:
     return sum(token_counter(text=text) for text in texts)
 
 
+def dropped_body_fields(additional_drop_params: object) -> frozenset[str]:
+    return frozenset(name for name in as_object_list(additional_drop_params) or () if isinstance(name, str))
+
+
 def jumpstart_extra_body_params(config: BaseEmbeddingConfig, extra_body: Mapping[str, object]) -> Mapping[str, object]:
     if not isinstance(config, SagemakerJumpStartEmbeddingConfig) or "mode" not in extra_body:
         return {}
     return {"mode": extra_body["mode"]}
 
 
-def with_jumpstart_route_hint(config: BaseEmbeddingConfig, endpoint_name: str, error_message: str) -> str:
-    if isinstance(config, SagemakerJumpStartEmbeddingConfig):
-        return error_message
-    if "invalid key" not in error_message or "text_inputs" not in error_message:
-        return error_message
-    return (
-        f"{error_message}\n JumpStart sentence-similarity endpoints take `text_inputs`, "
-        f'use `model="sagemaker/jumpstart/{endpoint_name}"`'
-    )
+def without_dropped_jumpstart_fields(
+    config: BaseEmbeddingConfig, request_data: Mapping[str, object], dropped: frozenset[str]
+) -> dict[str, object]:  # mutable-ok: BaseEmbeddingConfig takes the request body as a dict
+    if not isinstance(config, SagemakerJumpStartEmbeddingConfig):
+        return dict(request_data)
+    return {k: v for k, v in request_data.items() if k not in dropped}
 
 
 class SagemakerJumpStartEmbeddingConfig(BaseEmbeddingConfig):

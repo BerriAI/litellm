@@ -8,7 +8,6 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
-from botocore.exceptions import ClientError
 
 import litellm
 from litellm.exceptions import UnsupportedParamsError
@@ -25,11 +24,6 @@ AWS_PARAMS: Final = {
     "aws_secret_access_key": "test-secret",
 }
 VECTORS: Final = [[0.25, -0.5, 1.0], [2.0, -4.0, 0.125]]
-CONTAINER_KEY_ERROR: Final = (
-    'Received client error (400) from primary with message "{\n  "code": 400,\n  "type": "InternalServerException",\n'
-    '  "message": "Input payload contains an invalid key \\u0027{key}\\u0027. Valid keys are [\\u0027text_inputs\\u0027,'
-    ' \\u0027top_k\\u0027, \\u0027corpus\\u0027, \\u0027queries\\u0027, \\u0027mode\\u0027, \\u0027return_text\\u0027]."\n}\n".'
-)
 
 
 def fake_sagemaker_session(response_body: object) -> tuple[MagicMock, MagicMock]:
@@ -97,9 +91,9 @@ def test_input_goes_out_as_a_text_inputs_list_in_embedding_mode_to_the_bare_endp
 @pytest.mark.parametrize(
     ("input", "reason"),
     [
-        ([1985, 505, 13], "only take text input"),
-        ([[1985, 505, 13, 1137]], "only take text input"),
-        (["hello", 505], "only take text input"),
+        ([1985, 505, 13], "only takes text input"),
+        ([[1985, 505, 13, 1137]], "only takes text input"),
+        (["hello", 505], "only takes text input"),
         ([], "input cannot be an empty list"),
     ],
 )
@@ -148,31 +142,26 @@ def test_a_caller_mode_other_than_embedding_answers_400_without_calling_the_endp
     assert "only serves mode 'embedding'" in rejected.value.message
 
 
+@pytest.mark.parametrize("call", ["sync", "async"])
 @pytest.mark.parametrize(
-    ("model", "rejected_key", "hint"),
+    ("caller_fields", "expected_body"),
     [
-        (f"sagemaker/{ENDPOINT}", "inputs", f'use `model="sagemaker/jumpstart/{ENDPOINT}"`'),
-        (f"sagemaker/openai/{ENDPOINT}", "input", f'use `model="sagemaker/jumpstart/{ENDPOINT}"`'),
-        (MODEL, "top_n", None),
+        ({"additional_drop_params": ["mode"]}, {"text_inputs": ["hello"]}),
+        ({"additional_drop_params": ["mode"], "mode": "nn_corpus"}, {"text_inputs": ["hello"]}),
+        ({"additional_drop_params": ["mode"], "extra_body": {"mode": "nn_corpus"}}, {"text_inputs": ["hello"]}),
+        (
+            {"additional_drop_params": ["top_k"], "top_k": 3, "extra_body": {"top_k": 3, "normalize": False}},
+            {"normalize": False, "text_inputs": ["hello"], "mode": "embedding"},
+        ),
     ],
 )
-def test_a_sentence_similarity_container_rejecting_another_route_body_points_to_the_jumpstart_route(
-    model: str, rejected_key: str, hint: str | None
+def test_additional_drop_params_removes_those_fields_from_the_body_sent(
+    call: str, caller_fields: Mapping[str, object], expected_body: Mapping[str, object]
 ) -> None:
-    container_error: Final = CONTAINER_KEY_ERROR.replace("{key}", rejected_key)
-    session, client = fake_sagemaker_session({})
-    client.invoke_endpoint.side_effect = ClientError(
-        {
-            "Error": {"Code": "ModelError", "Message": container_error},
-            "ResponseMetadata": {"HTTPStatusCode": 424},
-        },
-        "InvokeEndpoint",
-    )
-    with patch("boto3.Session", return_value=session), pytest.raises(litellm.BadRequestError) as raised:
-        litellm.embedding(model=model, input=["hello"], **AWS_PARAMS)
+    result, client = embed(call, {"embedding": VECTORS[:1]}, input=["hello"], **caller_fields)
 
-    assert container_error in raised.value.message
-    assert (hint in raised.value.message) if hint else ("sagemaker/jumpstart/" not in raised.value.message)
+    assert sent_body(client) == expected_body
+    assert [row["embedding"] for row in result.data] == VECTORS[:1]
 
 
 @pytest.mark.parametrize("call", ["sync", "async"])
@@ -273,6 +262,26 @@ def test_a_response_that_is_not_the_jumpstart_shape_raises(body: object) -> None
 
     assert raised.value.status_code == 422
     assert "Expected {'embedding': [[...]]}" in raised.value.message
+
+
+@pytest.mark.parametrize("request_data", [None, {}, {"text_inputs": [1985, 505]}])
+def test_usage_is_zero_when_the_request_has_no_text_to_count(request_data: Mapping[str, object] | None) -> None:
+    config: Final = SagemakerEmbeddingConfig.get_model_config(f"jumpstart/{ENDPOINT}")
+
+    result: Final = config.transform_embedding_response(
+        model=ENDPOINT,
+        raw_response=httpx.Response(200, json={"embedding": VECTORS[:1]}),
+        model_response=EmbeddingResponse(),
+        logging_obj=MagicMock(),
+        api_key=None,
+        request_data=request_data,
+        optional_params={},
+        litellm_params={},
+    )
+
+    assert result.usage is not None
+    assert (result.usage.prompt_tokens, result.usage.total_tokens) == (0, 0)
+    assert [row["embedding"] for row in result.data] == VECTORS[:1]
 
 
 def test_config_reports_errors_as_sagemaker_errors_and_sends_json() -> None:

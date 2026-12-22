@@ -31,6 +31,7 @@ from integration._support.sagemaker_embedding import (
     invocations_target,
     jumpstart_invalid_key,
     jumpstart_route,
+    text_embedding_undocumented,
     openai_deployment,
     openai_route,
     plain_route,
@@ -108,6 +109,8 @@ def _model_list(health_endpoint: str, jumpstart_health_endpoint: str) -> list[Js
         deployment("sm-jumpstart", jumpstart_route("jumpstart")),
         deployment("sm-jumpstart-cohere", jumpstart_route("jumpstart-cohere")),
         deployment("sm-plain-jumpstart", plain_route("jumpstart")),
+        deployment("sm-jumpstart-textembed", jumpstart_route("textembed")),
+        deployment("sm-jumpstart-no-mode", jumpstart_route("textembed"), additional_drop_params=["mode"]),
         deployment(
             "sm-jumpstart-health",
             f"sagemaker/jumpstart/{jumpstart_health_endpoint}",
@@ -866,12 +869,31 @@ def test_jumpstart_route_rejects_an_unsupported_openai_param_without_drop_params
     assert wire.drain() == (), response.text
 
 
+def test_text_embedding_container_rejects_the_default_mode_and_takes_the_body_once_mode_is_dropped(
+    proxy: Gateway, wire: Wire
+) -> None:
+    rejected: Final = _embed(proxy, "sm-jumpstart-textembed", [_text()])
+    assert rejected.status_code == 424, rejected.text
+    assert text_embedding_undocumented(("mode",)) in rejected.text, rejected.text
+    wire.drain()
+
+    texts: Final = [_text(), _text()]
+    response: Final = _embed(proxy, "sm-jumpstart-no-mode", texts, mode="nn_corpus")
+    assert response.status_code == 200, response.text
+    payload: Final = JSON_OBJECT.validate_json(response.content)
+    assert payload["data"] == [
+        {"object": "embedding", "index": 0, "embedding": [0.25, -0.5, 1.0]},
+        {"object": "embedding", "index": 1, "embedding": [0.25, -0.5, 2.0]},
+    ], response.text
+    assert _body(_only_request(wire)) == {"text_inputs": texts}, response.text
+    assert _spend_row(response)["status"] == "success"
+
+
 def test_plain_route_body_is_rejected_by_a_jumpstart_container(proxy: Gateway, wire: Wire) -> None:
     text: Final = _text()
     response: Final = _embed(proxy, "sm-plain-jumpstart", [text])
     assert response.status_code == 424, response.text
     assert jumpstart_invalid_key("inputs") in response.text, response.text
-    assert f"sagemaker/jumpstart/{endpoint('jumpstart')}" in response.text, response.text
     assert _body(_only_request(wire)) == {"inputs": [text]}
     assert _spend_row(response)["status"] == "failure"
 
