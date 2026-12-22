@@ -31,6 +31,8 @@ pub enum CostProvider {
     AzureAi,
     #[strum(serialize = "vertex_ai")]
     VertexAi,
+    #[strum(serialize = "deepseek")]
+    Deepseek,
     #[strum(serialize = "minimax")]
     Minimax,
     #[strum(serialize = "tencent")]

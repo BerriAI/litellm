@@ -5,29 +5,32 @@ use litellm_secret_value::SecretValue;
 use litellm_env::resolve_non_empty;
 use litellm_llms_types::{
     formats::messages::{
-        ContentBlock, ContentBlockType, Message, MessageContent, MessagesOptionalParams,
-        MessagesRequest, MessagesTool, ThinkingConfig,
+        ContentBlock, ContentBlockType, EffortLevel, Message, MessageContent,
+        MessagesOptionalParams, MessagesRequest, MessagesTool, OutputConfig,
     },
     providers::anthropic::MESSAGES_PATH,
     recognized::Recognized,
 };
+use litellm_python_compat::{json::from_json, repr::repr};
 use litellm_router_types::LitellmParams;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::anthropic::messages::handler::shape_anthropic_messages_request;
 use crate::{
-    Error,
+    Error, ErrorDetail,
     anthropic::{
+        beta_headers::BetaPolicy,
         common_utils::{has_anthropic_credential, strip_billing_metadata_from_system},
-        messages::transformation::{
-            ANTHROPIC_MESSAGES_CONFIG, transform_messages_request,
-            update_headers_with_anthropic_beta,
-        },
+        messages::transformation::{ANTHROPIC_MESSAGES_CONFIG, transform_messages_request},
     },
     base_llm::{
         auth::{AuthScheme, Headers, ValidatedEnvironment},
         messages::{
-            context::{MessagesModelCapabilities, MessagesShapeOptions, MessagesTransformContext},
+            context::{
+                MessagesModelCapabilities, MessagesShapeOptions, MessagesTransformContext,
+                ThinkingContext,
+            },
             tools::ToolCustomField,
             transformation::{MessagesAuth, MessagesDialect, MessagesEndpoint, MessagesReply},
         },
@@ -43,9 +46,14 @@ const ANTHROPIC_PATH_SEGMENT: &str = "/anthropic";
 const CUSTOM_TOOL_TYPE: &str = "custom";
 const ASSISTANT_ROLE: &str = "assistant";
 const USER_ROLE: &str = "user";
+const NO_EFFORT: &str = "none";
+/// Python's `DEEPSEEK_EFFORT_LEVELS`, in the order its error lists them.
+const EFFORT_LEVELS: [&str; 8] = [
+    NO_EFFORT, "minimal", "low", "medium", "high", "xhigh", "ultra", "max",
+];
 
 /// DeepSeek's Anthropic-compatible Messages API: the Anthropic payload shaping, a key in
-/// `x-api-key`, and a host that rejects the explicit `custom` tool discriminator and the
+/// `x-api-key`, native effort levels, and a host that rejects the explicit `custom` tool discriminator and the
 /// first-party billing system blocks, and that in thinking mode needs a thinking block on every
 /// assistant turn of the open tool loop.
 pub struct DeepSeekMessagesConfig;
@@ -82,7 +90,8 @@ impl MessagesAuth for DeepSeekMessagesConfig {
     }
 
     /// A forwarded `x-api-key` or `authorization` is the credential; otherwise the DeepSeek
-    /// key goes in `x-api-key`.
+    /// key goes in `x-api-key`. Without either the call goes out unauthenticated, as in Python,
+    /// so a proxy that needs no key can stand in for DeepSeek.
     fn validate_environment(
         &self,
         headers: Headers,
@@ -92,25 +101,22 @@ impl MessagesAuth for DeepSeekMessagesConfig {
         _litellm_params: &LitellmParams,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<ValidatedEnvironment, Error> {
-        if has_anthropic_credential(&headers) {
-            return Ok(ValidatedEnvironment {
-                headers,
-                auth: AuthScheme::Forwarded,
-            });
-        }
-        let key = get_api_key(api_key, env_lookup).ok_or(Error::Auth(
-            litellm_auth::Error::MissingApiKey {
-                provider: "DeepSeek",
-                environment_variable: DEEPSEEK_API_KEY_ENV,
-            },
-        ))?;
+        let key = get_api_key(api_key, env_lookup).filter(|_| !has_anthropic_credential(&headers));
         Ok(ValidatedEnvironment {
             headers,
-            auth: AuthScheme::Credential {
+            auth: key.map_or(AuthScheme::Forwarded, |key| AuthScheme::Credential {
                 placement: CredentialPlacement::Header("x-api-key"),
                 secret: SecretValue::new(key),
-            },
+            }),
         })
+    }
+
+    fn skips_module_api_key(
+        &self,
+        _litellm_params: &LitellmParams,
+        env_lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        get_api_key(None, env_lookup).is_some()
     }
 }
 
@@ -142,7 +148,21 @@ impl MessagesDialect for DeepSeekMessagesConfig {
         request: MessagesRequest,
         context: &MessagesTransformContext,
     ) -> Result<MessagesRequest, Error> {
-        let request = transform_messages_request(without_billing_system_blocks(request), context)?;
+        let capabilities = &context.thinking.capabilities;
+        let takes_effort_as_sent = !capabilities.known_non_reasoning;
+        let request = if takes_effort_as_sent {
+            with_deepseek_effort(request, context.drops_unsupported_params)?
+        } else {
+            request
+        };
+        let context = MessagesTransformContext {
+            thinking: ThinkingContext {
+                takes_effort_as_sent,
+                ..context.thinking
+            },
+            ..*context
+        };
+        let request = transform_messages_request(without_billing_system_blocks(request), &context)?;
         Ok(with_open_tool_loop_thinking(
             without_custom_tool_type(request),
             &context.thinking.capabilities,
@@ -153,8 +173,9 @@ impl MessagesDialect for DeepSeekMessagesConfig {
         ANTHROPIC_MESSAGES_CONFIG.default_headers()
     }
 
-    fn request_headers(&self, headers: Headers, request: &MessagesRequest) -> Headers {
-        update_headers_with_anthropic_beta(headers, request)
+    /// Python filters every beta out, since its beta config lists none for DeepSeek.
+    fn request_headers(&self, headers: Headers, _request: &MessagesRequest) -> Headers {
+        BetaPolicy::Drop.apply(headers)
     }
 }
 
@@ -209,6 +230,97 @@ pub fn complete_deepseek_anthropic_url(
     format!("{api_base}{ANTHROPIC_PATH_SEGMENT}{MESSAGES_PATH}")
 }
 
+/// Python's `_deepseek_effort_params`: DeepSeek reads its own levels in `output_config.effort`, so
+/// `reasoning_effort` moves there when the caller set no level itself, and a level DeepSeek does
+/// not have is refused, or dropped under `drop_params`.
+fn with_deepseek_effort(
+    request: MessagesRequest,
+    drop_params: bool,
+) -> Result<MessagesRequest, Error> {
+    let alias = match as_sent(request.params.reasoning_effort.as_ref()) {
+        Some(Value::String(alias)) => alias,
+        _ => return with_output_config_effort(request, None, drop_params),
+    };
+    let request = MessagesRequest {
+        params: MessagesOptionalParams {
+            reasoning_effort: None,
+            ..request.params
+        },
+        ..request
+    };
+    match (is_effort_level(&alias), drop_params) {
+        (true, _) => with_output_config_effort(request, Some(alias), drop_params),
+        (false, true) => with_output_config_effort(request, None, drop_params),
+        (false, false) => Err(invalid_effort("reasoning_effort", &Value::String(alias))),
+    }
+}
+
+fn with_output_config_effort(
+    request: MessagesRequest,
+    alias: Option<String>,
+    drop_params: bool,
+) -> Result<MessagesRequest, Error> {
+    let config = match request.params.output_config.clone() {
+        Some(Recognized::Known(config)) => config,
+        None | Some(Recognized::Unrecognized(Value::Null)) => OutputConfig::default(),
+        Some(Recognized::Unrecognized(_)) => return Ok(request),
+    };
+    let requested = as_sent(config.effort.as_ref()).filter(|effort| !effort.is_null());
+    if requested.is_none() && alias.is_none() {
+        return Ok(request);
+    }
+    if requested
+        .as_ref()
+        .and_then(Value::as_str)
+        .is_some_and(is_effort_level)
+    {
+        return Ok(request);
+    }
+    if let Some(requested) = requested.filter(|_| !drop_params) {
+        return Err(invalid_effort("output_config.effort", &requested));
+    }
+    let thinking = request
+        .params
+        .thinking
+        .filter(|_| alias.as_deref() != Some(NO_EFFORT));
+    let config = OutputConfig {
+        effort: alias.map(effort_level),
+        ..config
+    };
+    Ok(MessagesRequest {
+        params: MessagesOptionalParams {
+            thinking,
+            output_config: (config != OutputConfig::default()).then_some(Recognized::Known(config)),
+            ..request.params
+        },
+        ..request
+    })
+}
+
+fn is_effort_level(effort: &str) -> bool {
+    EFFORT_LEVELS.contains(&effort)
+}
+
+/// A level as `output_config.effort` holds it: the ones Anthropic has are typed, the ones only
+/// DeepSeek has are kept as written.
+fn effort_level(level: String) -> Recognized<EffortLevel> {
+    let level = Value::String(level);
+    EffortLevel::deserialize(&level).map_or(Recognized::Unrecognized(level), Recognized::Known)
+}
+
+/// The JSON the caller sent for a field that was read into its type.
+fn as_sent<T: Serialize>(field: Option<&T>) -> Option<Value> {
+    field.and_then(|field| serde_json::to_value(field).ok())
+}
+
+fn invalid_effort(field: &'static str, effort: &Value) -> Error {
+    Error::InvalidRequest(ErrorDetail::InvalidDeepSeekEffort {
+        field,
+        actual: repr(&from_json(effort.clone())),
+        levels: EFFORT_LEVELS.map(|level| format!("'{level}'")).join(", "),
+    })
+}
+
 fn without_billing_system_blocks(request: MessagesRequest) -> MessagesRequest {
     MessagesRequest {
         params: MessagesOptionalParams {
@@ -257,15 +369,22 @@ fn sanitize_tool(tool: Recognized<MessagesTool>) -> Recognized<MessagesTool> {
 /// is more than tool results carries a thinking block once a tool result follows it, so each such
 /// turn without one gets an empty block first. Earlier turns and a prefill with no tool result
 /// before it are sent as given, and nothing changes when the request will not think, meaning
-/// thinking is disabled, or left unset on a model the model map lists without reasoning.
+/// thinking is disabled, or left unset with effort `none` or on a model the model map lists without
+/// reasoning.
 fn with_open_tool_loop_thinking(
     request: MessagesRequest,
     capabilities: &MessagesModelCapabilities,
 ) -> MessagesRequest {
-    let thinks = match request.params.thinking {
-        Some(Recognized::Known(ThinkingConfig::Disabled(_))) => false,
-        Some(_) => true,
-        None => !capabilities.known_non_reasoning,
+    let thinking_type = as_sent(request.params.thinking.as_ref())
+        .and_then(|thinking| thinking.get("type").cloned())
+        .filter(|thinking_type| !thinking_type.is_null());
+    let effort = as_sent(request.params.output_config.as_ref())
+        .and_then(|config| config.get("effort").cloned());
+    let thinks = match thinking_type {
+        Some(thinking_type) => thinking_type != "disabled",
+        None => {
+            !capabilities.known_non_reasoning && effort.is_none_or(|effort| effort != NO_EFFORT)
+        }
     };
     if !thinks {
         return request;
@@ -504,14 +623,10 @@ mod tests {
     }
 
     #[rstest]
-    fn a_call_without_a_key_names_the_deepseek_variable() {
-        assert!(matches!(
-            validated(&[], None, &no_env).unwrap_err(),
-            Error::Auth(litellm_auth::Error::MissingApiKey {
-                provider: "DeepSeek",
-                environment_variable: "DEEPSEEK_API_KEY",
-            })
-        ));
+    fn a_call_without_a_key_is_sent_unauthenticated() {
+        let validated = validated(&[], None, &no_env).unwrap();
+        assert!(matches!(validated.auth, AuthScheme::Forwarded));
+        assert!(validated.headers.is_empty());
     }
 
     #[rstest]
@@ -621,7 +736,7 @@ mod tests {
     #[rstest]
     #[case::without_client_betas(&[])]
     #[case::with_client_betas(&[("anthropic-beta", "claude-code-20250219,interleaved-thinking-2025-05-14")])]
-    fn safeguards_and_client_betas_reach_deepseek_as_sent(#[case] client: &[(&str, &str)]) {
+    fn safeguards_reach_deepseek_as_sent_and_client_betas_do_not(#[case] client: &[(&str, &str)]) {
         let safeguards = json!([{"type": "dangerous_tool_use", "classifier_context": {"v": 1}}]);
         let body = json!({
             "model": "deepseek-v4-pro",
@@ -634,8 +749,8 @@ mod tests {
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
         assert_eq!(
-            DEEPSEEK_MESSAGES_CONFIG.request_headers(headers.clone(), &request_from(body.clone())),
-            headers
+            DEEPSEEK_MESSAGES_CONFIG.request_headers(headers, &request_from(body.clone())),
+            Headers::new()
         );
         assert_eq!(transformed(body)["safeguards"], safeguards);
     }
@@ -851,10 +966,121 @@ mod tests {
         );
     }
 
+    fn with_effort(
+        fields: Value,
+        capabilities: MessagesModelCapabilities,
+        drop_params: bool,
+    ) -> Result<Value, String> {
+        let body =
+            json!({"max_tokens": 4096, "messages": [question()], "model": "deepseek-v4-pro"})
+                .as_object()
+                .into_iter()
+                .chain(fields.as_object())
+                .flatten()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+        let context = MessagesTransformContext {
+            drops_unsupported_params: drop_params,
+            ..MessagesTransformContext::new(capabilities, drop_params)
+        };
+        let sent = DEEPSEEK_MESSAGES_CONFIG
+            .transform_anthropic_messages_request(request_from(Value::Object(body)), &context)
+            .map_err(|error| litellm_error::Report::new(&error).to_string())?;
+        let sent = serde_json::to_value(sent).unwrap();
+        Ok([
+            "thinking",
+            "output_config",
+            "reasoning_effort",
+            "temperature",
+        ]
+        .into_iter()
+        .filter_map(|name| Some((name.to_owned(), sent.get(name)?.clone())))
+        .collect::<serde_json::Map<_, _>>()
+        .into())
+    }
+
+    #[rstest]
+    #[case::anthropic_level(json!({"output_config": {"effort": "xhigh"}}), json!({"output_config": {"effort": "xhigh"}}))]
+    #[case::deepseek_level(json!({"output_config": {"effort": "ultra"}}), json!({"output_config": {"effort": "ultra"}}))]
+    #[case::alias(json!({"reasoning_effort": "minimal"}), json!({"output_config": {"effort": "minimal"}}))]
+    #[case::the_callers_level_outranks_the_alias(
+        json!({"reasoning_effort": "low", "output_config": {"effort": "max"}}),
+        json!({"output_config": {"effort": "max"}})
+    )]
+    #[case::alias_beside_a_format(
+        json!({"reasoning_effort": "low", "output_config": {"format": {"type": "json_schema"}}}),
+        json!({"output_config": {"effort": "low", "format": {"type": "json_schema"}}})
+    )]
+    #[case::alias_none_clears_thinking(
+        json!({"reasoning_effort": "none", "thinking": {"type": "enabled", "budget_tokens": 2048}}),
+        json!({"output_config": {"effort": "none"}})
+    )]
+    #[case::the_callers_none_keeps_thinking(
+        json!({"output_config": {"effort": "none"}, "thinking": {"type": "adaptive"}}),
+        json!({"output_config": {"effort": "none"}, "thinking": {"type": "adaptive"}})
+    )]
+    #[case::temperature_beside_thinking(
+        json!({"thinking": {"type": "adaptive"}, "temperature": 0.5}),
+        json!({"thinking": {"type": "adaptive"}, "temperature": 0.5})
+    )]
+    fn a_reasoning_model_gets_deepseeks_own_effort_levels(
+        #[case] fields: Value,
+        #[case] expected: Value,
+        #[values(false, true)] drop_params: bool,
+    ) {
+        assert_eq!(
+            with_effort(fields, MessagesModelCapabilities::default(), drop_params),
+            Ok(expected)
+        );
+    }
+
+    #[rstest]
+    #[case::alias(
+        json!({"reasoning_effort": "extreme"}),
+        "Invalid reasoning_effort: 'extreme'. DeepSeek accepts one of: 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ultra', 'max'",
+        json!({})
+    )]
+    #[case::output_config(
+        json!({"output_config": {"effort": 5}}),
+        "Invalid output_config.effort: 5. DeepSeek accepts one of: 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ultra', 'max'",
+        json!({})
+    )]
+    #[case::the_alias_replaces_it_when_dropped(
+        json!({"output_config": {"effort": "extreme"}, "reasoning_effort": "high"}),
+        "Invalid output_config.effort: 'extreme'. DeepSeek accepts one of: 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ultra', 'max'",
+        json!({"output_config": {"effort": "high"}})
+    )]
+    fn a_level_deepseek_does_not_have_is_refused_or_dropped(
+        #[case] fields: Value,
+        #[case] refused: &str,
+        #[case] dropped: Value,
+    ) {
+        let capabilities = MessagesModelCapabilities::default();
+        let error = with_effort(fields.clone(), capabilities, false).unwrap_err();
+        assert!(error.contains(refused), "{error}");
+        assert_eq!(with_effort(fields, capabilities, true), Ok(dropped));
+    }
+
+    #[rstest]
+    fn a_model_listed_without_reasoning_keeps_anthropics_translation() {
+        let capabilities = MessagesModelCapabilities {
+            known_non_reasoning: true,
+            ..MessagesModelCapabilities::default()
+        };
+        assert_eq!(
+            with_effort(
+                json!({"thinking": {"type": "adaptive"}}),
+                capabilities,
+                false
+            ),
+            Ok(json!({}))
+        );
+    }
+
     #[rstest]
     #[case::output_config(json!({"output_config": {"effort": "none"}}))]
     #[case::reasoning_effort(json!({"reasoning_effort": "none"}))]
-    fn effort_none_adds_the_block_only_while_the_sent_request_still_thinks(#[case] params: Value) {
+    fn effort_none_adds_no_block_to_the_open_tool_loop(#[case] params: Value) {
         let messages = json!([
             question(),
             assistant(json!([tool_use("toolu_1")])),
@@ -869,10 +1095,6 @@ mod tests {
                 .map(|(name, value)| (name.clone(), value.clone()))
                 .collect::<serde_json::Map<_, _>>();
         let sent = transformed(Value::Object(body));
-        let still_thinks = sent["thinking"]["type"] != "disabled";
-        assert_eq!(
-            sent["messages"][1]["content"][0] == empty_thinking(),
-            still_thinks
-        );
+        assert_eq!(sent["messages"], messages);
     }
 }
