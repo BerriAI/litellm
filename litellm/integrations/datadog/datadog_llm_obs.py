@@ -624,8 +624,20 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         if self._async_queued_sync_calls.forget(call_id):
             return
         self._sync_sent_calls.remember(call_id)
-        if not self._hand_off_sync_span(span):
+        if self._runs_on_event_loop():
+            self._ensure_periodic_flush()
+            self.log_queue.append(span)
+        elif not self._hand_off_sync_span(span):
             self._send_sync_span(span)
+
+    @staticmethod
+    def _runs_on_event_loop() -> bool:
+        """True where a blocking send would stall every other request, as in a proxy logging a failed MCP tool call."""
+        try:
+            _ = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return True
 
     def _hand_off_sync_span(self, span: LLMObsPayload) -> bool:
         # The executor refuses work when its backlog is full or a script is exiting right after its call
