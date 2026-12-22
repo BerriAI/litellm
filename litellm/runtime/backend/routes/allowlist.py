@@ -62,6 +62,7 @@ BACKEND_PATH_PREFIXES: tuple[str, ...] = (
     "/credential",
     "/provider/budgets",
     # Tools / agents (registry & policy admin)
+    "/artifact/",
     "/v1/tool/",
     "/v1/agents",
     "/agent/daily/activity/",
@@ -160,6 +161,7 @@ BACKEND_EXACT_PATHS: frozenset[str] = frozenset(
         "/docs",
         "/docs/oauth2-redirect",
         "/fallback/login",
+        "/metrics",
         "/mcp",  # bare spelling of the aggregate MCP endpoint; /mcp/ prefix covers the rest
     }
 )

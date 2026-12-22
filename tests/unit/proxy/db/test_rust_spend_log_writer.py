@@ -107,8 +107,9 @@ def _proxy_logging(*, parked: bool = False) -> MagicMock:
     proxy_logging_obj: Final = MagicMock()
     proxy_logging_obj.failure_handler = AsyncMock()
     proxy_logging_obj.db_spend_update_writer.db_update_spend_transaction_handler = AsyncMock()
-    buffer: Final = proxy_logging_obj.db_spend_update_writer.redis_update_buffer
-    buffer.redis_cache = MagicMock() if parked else None
+    buffer: Final = MagicMock(spec=RedisUpdateBuffer())
+    proxy_logging_obj.db_spend_update_writer.redis_update_buffer = buffer
+    buffer.buffer = MagicMock() if parked else None
     buffer.get_spend_logs_from_redis_buffer = AsyncMock(return_value=[])
     buffer.store_spend_logs_in_redis = AsyncMock(return_value=parked)
     return proxy_logging_obj
@@ -247,7 +248,7 @@ async def test_installing_moves_python_rows_ahead_and_uninstalling_moves_them_ba
     client: Final = FakePrismaClient()
     await enqueue_spend_logs(client, [_row("early"), _charged("earlier")])
 
-    writer: Final = await install_rust_spend_log_writer(client, await _unreachable_database(), {})
+    writer: Final = await install_rust_spend_log_writer(client, await _unreachable_database(), _LEDGER_ON)
     await enqueue_spend_logs(client, [_row("late")])
 
     assert writer is not None

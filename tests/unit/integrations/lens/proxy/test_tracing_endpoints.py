@@ -6,10 +6,11 @@ import asyncio
 import gzip
 import json
 from queue import Queue
-from collections.abc import AsyncGenerator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from itertools import chain
+from types import SimpleNamespace
 from typing import Final, Literal, NamedTuple
 from unittest.mock import AsyncMock, MagicMock, call
 from urllib.parse import urlsplit
@@ -28,6 +29,7 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm.constants import (
     AGENT_TRACING_AGENT_LIST_LIMIT,
     DEFAULT_AGENT_TRACING_RETENTION_DAYS,
+    PROXY_DB_LOOKUP_DEADLINE_SECONDS,
     TRACE_READ_RETRY_AFTER_SECONDS,
 )
 from litellm.integrations.lens import TraceReceiver
@@ -45,6 +47,8 @@ from litellm.proxy._types import LitellmUserRoles, ProxyLifespanState, UserAPIKe
 from litellm.proxy.auth.authorization import OwnedRows, ReadScope
 from litellm.proxy.auth.authorization_dependencies import get_log_team_lookup
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.redis.stores.auth_cache import AuthObject
+from tests.unit.redis.stores.auth_cache_double import DeclaredOp, FakeAuthCache, shared_cache
 
 SQL_ROWS: Final[tuple[Mapping[str, JsonValue], ...]] = (
     {
@@ -254,7 +258,7 @@ def test_agent_telemetry_reaches_lens_unchanged_under_the_owner_of_the_key_that_
         received.put_nowait(request)
         return httpx.Response(200, content=b"stored")
 
-    client.app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+    auth: Final = UserAPIKeyAuth(
         api_key="hashed-key",
         team_id="team-a",
         org_id="org-a",
@@ -262,6 +266,7 @@ def test_agent_telemetry_reaches_lens_unchanged_under_the_owner_of_the_key_that_
         key_alias="工程 key%" if has_owner_labels else None,
         user_email="user+test@example.com" if has_owner_labels else None,
     )
+    client.app.dependency_overrides[user_api_key_auth] = lambda: auth
     response: Final = _forward_agent_spans(
         client,
         httpx.MockTransport(accept),
@@ -321,6 +326,110 @@ def test_agent_spans_are_retried_later_when_lens_cannot_be_reached(client: TestC
         "Lens is unavailable. Please try again.",
         str(tracing_endpoints.OTLP_RETRY_AFTER_SECONDS),
     )
+
+
+@pytest.mark.parametrize("path", ("/v1/traces", "/v1/logs"))
+@pytest.mark.parametrize(
+    ("media_type", "empty_response"),
+    (("application/json", b"{}"), ("application/x-protobuf", b"")),
+)
+@pytest.mark.parametrize(
+    ("key_policy", "team_policy", "enabled"),
+    (
+        pytest.param({}, {"lens_enabled": False}, False, id="inherits-disabled-team"),
+        pytest.param({"lens_enabled": None}, {"lens_enabled": True}, True, id="inherits-enabled-team"),
+        pytest.param({"lens_enabled": False}, {"lens_enabled": True}, False, id="key-disabled"),
+        pytest.param({"lens_enabled": True}, {"lens_enabled": False}, True, id="key-enabled"),
+    ),
+)
+def test_agent_otlp_forwarding_respects_key_and_team_policy(
+    client: TestClient,
+    path: str,
+    media_type: str,
+    empty_response: bytes,
+    key_policy: dict[str, bool | None],
+    team_policy: dict[str, bool],
+    enabled: bool,
+) -> None:
+    received: Final = Queue[tuple[str, bytes]]()
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        received.put_nowait((request.url.path, request.content))
+        return httpx.Response(200, content=b"stored")
+
+    client.app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        metadata=key_policy, team_metadata=team_policy
+    )
+    response: Final = _forward_agent_spans(client, httpx.MockTransport(accept), {"content-type": media_type}, path)
+
+    assert (response.status_code, response.content, response.headers["content-type"]) == (
+        200,
+        b"stored" if enabled else empty_response,
+        media_type,
+    )
+    assert (None if received.empty() else received.get_nowait()) == ((path, AGENT_SPANS) if enabled else None)
+    assert received.empty()
+
+
+@pytest.mark.parametrize("path", ("/v1/traces", "/v1/logs"))
+def test_agent_exports_are_discarded_when_the_owner_policy_is_unavailable(
+    client: TestClient, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.database_url_configured", True)
+    client.app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="owner", metadata={"lens_enabled": True}
+    )
+
+    def reject_unexpected_forward(request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"Export reached Lens: {request.url.path}")
+
+    response: Final = _forward_agent_spans(
+        client, httpx.MockTransport(reject_unexpected_forward), {"content-type": "application/json"}, path
+    )
+
+    assert (response.status_code, response.content) == (200, b"{}")
+
+
+def test_agent_export_uses_postgres_after_the_redis_privacy_read_times_out(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class StalledRead(DeclaredOp):
+        async def resolve(self) -> object:
+            loop: Final = asyncio.get_running_loop()
+            clock: Final = loop.time
+            monkeypatch.setattr(loop, "time", lambda: clock() + PROXY_DB_LOOKUP_DEADLINE_SECONDS + 1)
+            return await asyncio.Future[object]()
+
+    class StalledRedis(FakeAuthCache):
+        def get_many(
+            self, keys: Sequence[AuthObject], send: object, *, bool_ttl_seconds: float | None = None
+        ) -> DeclaredOp:
+            return StalledRead(send, lambda: None)
+
+    queried: Final = Queue[str]()
+    received: Final = Queue[bytes]()
+
+    async def query(_sql: str, owners: str) -> tuple[Mapping[str, object], ...]:
+        queried.put_nowait(owners)
+        return ()
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        received.put_nowait(request.content)
+        return httpx.Response(200, content=b"stored")
+
+    cache, _ = shared_cache(StalledRedis())
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=query))
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
+    client.app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="owner")
+
+    response: Final = _forward_agent_spans(client, httpx.MockTransport(accept), {"content-type": "application/json"})
+
+    assert (response.status_code, response.content) == (200, b"stored")
+    assert json.loads(queried.get_nowait()) == ["owner"]
+    assert received.get_nowait() == AGENT_SPANS
 
 
 def test_agent_spans_larger_than_the_forwarding_limit_are_refused_before_lens_sees_them(client: TestClient) -> None:
@@ -1381,3 +1490,48 @@ async def test_connected_gateway_sends_lens_no_spans_of_its_own_for_a_model_call
         assert not any(isinstance(callback, OpenTelemetryV2) for callback in litellm.callbacks)
 
     assert tuple(path for path, _, _ in lens_uploads if path in ("/v1/traces", "/v1/logs")) == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_at_start", (False, True), ids=("default-saved-later", "default-saved-before-start"))
+async def test_a_connected_gateway_sends_its_own_traces_only_after_a_default_is_saved(
+    saved_at_start: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    import litellm
+    from litellm.integrations.lens.collection import CollectionSettings, collection_state
+    from litellm.integrations.lens.proxy.tracing_runtime import manage_tracing
+    from litellm.integrations.lens.remote import LensConnection
+    from litellm.integrations.lens.sdk_callback import LensLogger
+    from litellm.proxy import proxy_server
+    from tests.unit.integrations.lens.collection_store import CollectionStore
+
+    monkeypatch.setenv("LITELLM_LENS_URL", "http://lens.test")
+    monkeypatch.setenv("LITELLM_LENS_SERVICE_TOKEN", "test-service-token-with-32-characters")
+    store: Final = CollectionStore(CollectionSettings(mode="selected") if saved_at_start else None)
+    monkeypatch.setattr(proxy_server, "prisma_client", store)
+
+    def client(connection: LensConnection) -> httpx.AsyncClient:
+        return httpx.AsyncClient(base_url=connection.url, transport=httpx.MockTransport(lambda _: httpx.Response(204)))
+
+    def gateway_loggers() -> list[LensLogger]:
+        return [
+            callback
+            for callback in litellm._async_success_callback
+            if isinstance(callback, LensLogger) and callback.sends_as_gateway
+        ]
+
+    async with manage_tracing(enabled=True, client_factory=client):
+        state: Final = collection_state()
+        assert state is not None
+        assert len(gateway_loggers()) == int(saved_at_start)
+        store.settings = CollectionSettings(mode="everyone")
+        await state.refresh()
+        await state.refresh()
+        started: Final = gateway_loggers()
+        assert len(started) == 1
+        assert started[0].OTEL_ENDPOINT == "http://lens.test/v1/traces"
+
+    assert gateway_loggers() == []
+    assert collection_state() is None

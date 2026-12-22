@@ -1,13 +1,16 @@
 import base64
+import concurrent.futures
 import hashlib
 import json
 import os
 import re
 import secrets
 import textwrap
+import threading
 import time
 import uuid
 from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +25,7 @@ from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, generat
 from integration._support.client import Gateway, Scenario, eventually, gateway_from_environment
 from integration._support.database import read_rows
 from integration._support.mcp import (
+    ARTIFACT_TOOL_NAMES,
     ENTRY_POINTS,
     INITIALIZE,
     EntryPoint,
@@ -40,7 +44,7 @@ from integration._support.mcp import (
 )
 from integration._support.mcp_grants import create_toolset
 from integration._support.oauth_server import AuthorizationServer, oauth_server
-from integration._support.process import OwnedState, owned_proxy
+from integration._support.process import OwnedState, owned_proxy, owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import TypeAdapter
 
@@ -48,6 +52,7 @@ pytestmark: Final = pytest.mark.shares_worker_state
 
 ADD: Final = {"a": 2, "b": 3}
 CLIENT_REDIRECT: Final = "http://127.0.0.1:9/cb"
+_CONSENT_BURST: Final = 40
 ACCEPT: Final = {"Accept": "application/json, text/event-stream"}
 _DCR_GATEWAY_BASE_URL: Final = "https://mcp-gateway.example.test"
 
@@ -718,6 +723,83 @@ def test_per_user_authorization_code_with_pkce_binds_the_token_to_the_authorizin
         )
 
 
+def _scopes_requested_upstream(auth: AuthorizationServer) -> tuple[str, ...]:
+    return tuple(
+        parse_qs(urlsplit(item.target).query)["scope"][0]
+        for item in auth.drain()
+        if item.target.startswith("/authorize")
+    )
+
+
+def test_reauthorization_requests_the_configured_scope_when_the_token_response_reported_another_form(
+    gateway: Gateway,
+) -> None:
+    with (
+        mcp_peer() as peer,
+        oauth_server(scopes=("read",), granted_scope=lambda requested: f"api://x/{requested}") as auth,
+        gateway.scenario() as scenario,
+    ):
+        alias: Final = "rs" + uuid.uuid4().hex[:8]
+        identity: Final = _register_oauth(
+            scenario,
+            peer,
+            auth,
+            alias,
+            auth_type="oauth2",
+            oauth2_flow="authorization_code",
+            credentials={"client_id": "rs-client", "client_secret": "rs-secret", "scopes": ["read"]},
+        )
+        user: Final = scenario.user()
+        owner: Final = scenario.key(user_id=user, object_permission={"mcp_servers": [identity]})
+        registered: Final = gateway.client.post(
+            f"/{alias}/register", json={"redirect_uris": [CLIENT_REDIRECT], "client_name": "integration"}
+        )
+        assert registered.status_code in (200, 201), registered.text
+        client_id: Final = str(_response_object(registered)["client_id"])
+        pkce: Final = _Pkce(secrets.token_urlsafe(32))
+        code, _ = _authorize_through_gateway(gateway, auth, alias, owner, client_id, pkce, scope="read")
+        redeemed: Final = _redeem(gateway, alias, owner, client_id, code, pkce)
+        assert redeemed.status_code == 200, redeemed.text
+        stored: Final = read_rows(
+            'SELECT 1 FROM "LiteLLM_MCPUserCredentials" WHERE user_id = %s AND server_id = %s', (user, identity)
+        )
+        assert len(stored) == 1, stored
+        assert _scopes_requested_upstream(auth) == ("read",)
+        _authorize_through_gateway(gateway, auth, alias, owner, client_id, pkce, scope="read")
+        assert _scopes_requested_upstream(auth) == ("read",)
+
+
+def test_reauthorization_keeps_a_prior_scope_the_server_advertises_with_a_comma_in_its_name(
+    gateway: Gateway,
+) -> None:
+    advertised: Final = ("read", "user:read,write")
+    with mcp_peer() as peer, oauth_server(scopes=advertised) as auth, gateway.scenario() as scenario:
+        alias: Final = "cs" + uuid.uuid4().hex[:8]
+        identity: Final = _register_oauth(
+            scenario,
+            peer,
+            auth,
+            alias,
+            auth_type="oauth2",
+            oauth2_flow="authorization_code",
+            credentials={"client_id": "cs-client", "client_secret": "cs-secret", "scopes": list(advertised)},
+        )
+        user: Final = scenario.user()
+        owner: Final = scenario.key(user_id=user, object_permission={"mcp_servers": [identity]})
+        registered: Final = gateway.client.post(
+            f"/{alias}/register", json={"redirect_uris": [CLIENT_REDIRECT], "client_name": "integration"}
+        )
+        assert registered.status_code in (200, 201), registered.text
+        client_id: Final = str(_response_object(registered)["client_id"])
+        pkce: Final = _Pkce(secrets.token_urlsafe(32))
+        code, _ = _authorize_through_gateway(gateway, auth, alias, owner, client_id, pkce, scope=" ".join(advertised))
+        redeemed: Final = _redeem(gateway, alias, owner, client_id, code, pkce)
+        assert redeemed.status_code == 200, redeemed.text
+        assert _scopes_requested_upstream(auth) == ("read user:read,write",)
+        _authorize_through_gateway(gateway, auth, alias, owner, client_id, pkce, scope="read")
+        assert _scopes_requested_upstream(auth) == ("read user:read,write",)
+
+
 URL_ELICITATION: Final = {
     "code": -32042,
     "message": "This request requires more information.",
@@ -1127,7 +1209,7 @@ def test_spec_client_discovers_the_aggregate_authorization_server_and_signs_in_t
         assert started.status_code == 303, started.text
         connect_location: Final = urlsplit(started.headers["location"])
         assert (
-            connect_location.scheme + "://" + connect_location.netloc + connect_location.path == f"{base}/ui/connect"
+            connect_location.scheme + "://" + connect_location.netloc + connect_location.path == f"{base}/ui/connect/"
         ), started.headers["location"]
         connect_flow: Final = parse_qs(connect_location.query)["connect_flow"][0]
         flow_cookie: Final = f"mcp_connect_flow_{connect_flow}"
@@ -1183,6 +1265,7 @@ def test_spec_client_discovers_the_aggregate_authorization_server_and_signs_in_t
         assert listed.ok, listed.raw
         open_after: Final = open_before | _open_aliases()
         assert _without_foreign_open_servers(listed.tools, open_after) == {
+            *ARTIFACT_TOOL_NAMES,
             f"{alias}-add",
             f"{alias}-multiply",
             f"{alias}-fail",
@@ -1237,7 +1320,7 @@ def test_per_server_resource_scopes_the_session_bearer_to_the_named_server(gatew
         assert started.status_code == 303, started.text
         connect_location: Final = urlsplit(started.headers["location"])
         assert (
-            connect_location.scheme + "://" + connect_location.netloc + connect_location.path == f"{base}/ui/connect"
+            connect_location.scheme + "://" + connect_location.netloc + connect_location.path == f"{base}/ui/connect/"
         ), started.headers["location"]
         connect_flow: Final = parse_qs(connect_location.query)["connect_flow"][0]
         flow_cookie: Final = f"mcp_connect_flow_{connect_flow}"
@@ -1392,6 +1475,7 @@ def test_rotated_session_refresh_token_cannot_be_replayed_after_revocation(gatew
         assert listed.ok, listed.raw
         open_after: Final = open_before | _open_aliases()
         assert _without_foreign_open_servers(listed.tools, open_after) == {
+            *ARTIFACT_TOOL_NAMES,
             f"{alias}-add",
             f"{alias}-multiply",
             f"{alias}-fail",
@@ -1520,6 +1604,367 @@ def test_lite_logout_revokes_the_cli_refresh_token_sent_the_way_the_cli_sends_it
             key=str(rotated_body["access_token"]),
         )
         assert completion.status_code == 200, completion.text
+
+
+def _preselected_teams(page: str) -> list[str]:
+    return re.findall(r'<option value="([^"]*)" selected>', page)
+
+
+def test_lite_login_team_hint_preselects_that_team_on_the_consent_page(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        first_team: Final = scenario.team()
+        hinted_alias: Final = f"hinted-{uuid.uuid4().hex}"
+        hinted_team: Final = scenario.team(team_alias=hinted_alias)
+        outsider_alias: Final = f"outsider-{uuid.uuid4().hex}"
+        scenario.team(team_alias=outsider_alias)
+        member: Final = scenario.member(first_team)
+        gateway.post("/team/member_add", {"team_id": hinted_team, "member": {"role": "user", "user_id": member}})
+        client_id: Final = _registered_dcr_client(gateway)
+        pkce: Final = _Pkce(secrets.token_urlsafe(64))
+        cookies: Final = _ui_session_cookie(scenario, member)
+
+        def consent(hint: Mapping[str, str]) -> httpx.Response:
+            page: Final = gateway.client.get(
+                "/authorize",
+                params={
+                    "response_type": "code",
+                    "client_id": client_id,
+                    "redirect_uri": CLIENT_REDIRECT,
+                    "state": "lite-login-team-hint",
+                    "code_challenge": pkce.challenge,
+                    "code_challenge_method": "S256",
+                    "resource": _base(gateway),
+                    **hint,
+                },
+                cookies=cookies,
+            )
+            assert page.status_code == 200, page.text
+            assert set(re.findall(r'<option value="([^"]*)"', page.text)) == {first_team, hinted_team}, page.text
+            return page
+
+        unhinted: Final = consent({})
+        assert _preselected_teams(unhinted.text) == [], unhinted.text
+        for unmatched in ("no-such-team", outsider_alias):
+            page = consent({"team": unmatched})
+            assert _preselected_teams(page.text) == [], page.text
+            assert unmatched not in page.text, page.text
+        by_id: Final = consent({"team": hinted_team})
+        assert _preselected_teams(by_id.text) == [hinted_team], by_id.text
+        by_alias: Final = consent({"team": hinted_alias})
+        assert _preselected_teams(by_alias.text) == [hinted_team], by_alias.text
+        (preselected_team,) = _preselected_teams(by_alias.text)
+        approved: Final = gateway.client.post(
+            "/authorize/complete",
+            data={**_consent_form_fields(by_alias.text), "team_id": preselected_team, "decision": "approve"},
+            cookies={**cookies, **dict(by_alias.cookies)},
+        )
+        assert approved.status_code == 303, approved.text
+        issued: Final = gateway.client.post(
+            "/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": parse_qs(urlsplit(approved.headers["location"]).query)["code"][0],
+                "redirect_uri": CLIENT_REDIRECT,
+                "client_id": client_id,
+                "code_verifier": pkce.verifier,
+                "resource": _base(gateway),
+            },
+        )
+        assert issued.status_code == 200, issued.text
+        assert _response_object(issued)["team_id"] == hinted_team, issued.text
+
+
+def _native_client_query(gateway: Gateway, client_id: str, pkce: _Pkce) -> dict[str, str]:
+    return {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": CLIENT_REDIRECT,
+        "state": "lite-login-team-hint",
+        "code_challenge": pkce.challenge,
+        "code_challenge_method": "S256",
+        "resource": _base(gateway),
+    }
+
+
+def _member_of_every_team(gateway: Gateway, scenario: Scenario, teams: tuple[str, ...]) -> str:
+    member: Final = scenario.member(teams[0])
+    for team in teams[1:]:
+        gateway.post("/team/member_add", {"team_id": team, "member": {"role": "user", "user_id": member}})
+    return member
+
+
+def _offered_teams(page: str) -> set[str]:
+    return set(re.findall(r'<option value="([^"]*)"', page))
+
+
+def _credential_for_the_submitted_team(
+    gateway: Gateway, cookies: Mapping[str, str], consent: httpx.Response, pkce: _Pkce, team_id: str | None
+) -> httpx.Response:
+    approved: Final = gateway.client.post(
+        "/authorize/complete",
+        data={
+            **_consent_form_fields(consent.text),
+            **({} if team_id is None else {"team_id": team_id}),
+            "decision": "approve",
+        },
+        cookies={**cookies, **dict(consent.cookies)},
+    )
+    assert approved.status_code == 303, approved.text
+    return gateway.client.post(
+        "/token",
+        data={
+            "grant_type": "authorization_code",
+            "code": parse_qs(urlsplit(approved.headers["location"]).query)["code"][0],
+            "redirect_uri": CLIENT_REDIRECT,
+            "client_id": parse_qs(urlsplit(str(consent.request.url)).query)["client_id"][0],
+            "code_verifier": pkce.verifier,
+            "resource": _base(gateway),
+        },
+    )
+
+
+def test_lite_login_team_hint_that_names_no_single_team_preselects_nothing(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        hinted_alias: Final = f"hinted-{uuid.uuid4().hex}"
+        shared_alias: Final = f"shared-{uuid.uuid4().hex}"
+        teams: Final = (
+            scenario.team(),
+            scenario.team(team_alias=hinted_alias),
+            scenario.team(team_alias=shared_alias),
+            scenario.team(team_alias=shared_alias),
+        )
+        cookies: Final = _ui_session_cookie(scenario, _member_of_every_team(gateway, scenario, teams))
+        query: Final = _native_client_query(gateway, _registered_dcr_client(gateway), _Pkce(secrets.token_urlsafe(64)))
+        markup: Final = '"><script>alert(1)</script>'
+        for hint in ("", "x" * 5120, markup, hinted_alias.upper(), f" {hinted_alias}", shared_alias):
+            page = gateway.client.get("/authorize", params={**query, "team": hint}, cookies=cookies)
+            assert page.status_code == 200, f"{hint[:40]!r}: {page.text}"
+            assert _offered_teams(page.text) == set(teams), page.text
+            assert _preselected_teams(page.text) == [], f"{hint[:40]!r}: {page.text}"
+            assert hint in ("", shared_alias) or hint not in page.text, f"{hint[:40]!r} was reflected: {page.text}"
+
+
+def test_lite_login_team_hint_sent_twice_preselects_the_team_once(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        teams: Final = (scenario.team(), scenario.team())
+        cookies: Final = _ui_session_cookie(scenario, _member_of_every_team(gateway, scenario, teams))
+        query: Final = _native_client_query(gateway, _registered_dcr_client(gateway), _Pkce(secrets.token_urlsafe(64)))
+        page: Final = gateway.client.get(
+            "/authorize", params=(*query.items(), ("team", teams[1]), ("team", teams[1])), cookies=cookies
+        )
+        assert page.status_code == 200, page.text
+        assert _preselected_teams(page.text) == [teams[1]], page.text
+
+
+def test_lite_login_team_hint_prefers_a_team_id_over_another_teams_alias(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        named_by_id: Final = scenario.team()
+        named_by_alias: Final = scenario.team(team_alias=named_by_id)
+        teams: Final = (scenario.team(), named_by_alias, named_by_id)
+        cookies: Final = _ui_session_cookie(scenario, _member_of_every_team(gateway, scenario, teams))
+        pkce: Final = _Pkce(secrets.token_urlsafe(64))
+        query: Final = _native_client_query(gateway, _registered_dcr_client(gateway), pkce)
+        page: Final = gateway.client.get("/authorize", params={**query, "team": named_by_id}, cookies=cookies)
+        assert page.status_code == 200, page.text
+        assert _preselected_teams(page.text) == [named_by_id], page.text
+        issued: Final = _credential_for_the_submitted_team(gateway, cookies, page, pkce, named_by_id)
+        assert issued.status_code == 200, issued.text
+        assert _response_object(issued)["team_id"] == named_by_id, issued.text
+
+
+def test_lite_login_team_hint_changes_nothing_for_a_member_of_one_team(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        only_team: Final = scenario.team()
+        other_alias: Final = f"other-{uuid.uuid4().hex}"
+        scenario.team(team_alias=other_alias)
+        cookies: Final = _ui_session_cookie(scenario, scenario.member(only_team))
+        pkce: Final = _Pkce(secrets.token_urlsafe(64))
+        query: Final = _native_client_query(gateway, _registered_dcr_client(gateway), pkce)
+        for hint in ({}, {"team": only_team}, {"team": other_alias}):
+            page = gateway.client.get("/authorize", params={**query, **hint}, cookies=cookies)
+            assert page.status_code == 200, page.text
+            assert "<select" not in page.text and other_alias not in page.text, page.text
+            assert _consent_form_fields(page.text)["team_id"] == only_team, page.text
+        issued: Final = _credential_for_the_submitted_team(gateway, cookies, page, pkce, None)
+        assert issued.status_code == 200, issued.text
+        assert _response_object(issued)["team_id"] == only_team, issued.text
+
+
+def test_lite_login_team_hint_survives_the_sign_in_redirect(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        hinted_alias: Final = f"hinted-{uuid.uuid4().hex}"
+        scenario.team(team_alias=hinted_alias)
+        query: Final = _native_client_query(gateway, _registered_dcr_client(gateway), _Pkce(secrets.token_urlsafe(64)))
+        with httpx.Client(base_url=_base(gateway), trust_env=False, timeout=30) as signed_out:
+            redirected: Final = signed_out.get("/authorize", params={**query, "team": hinted_alias})
+        assert redirected.status_code == 303, redirected.text
+        location: Final = urlsplit(redirected.headers["location"])
+        assert f"{location.scheme}://{location.netloc}{location.path}" == f"{_base(gateway)}/sso/key/generate"
+        return_to: Final = urlsplit(parse_qs(location.query)["return_to"][0])
+        assert return_to.path == "/authorize", redirected.headers["location"]
+        assert {name: values[0] for name, values in parse_qs(return_to.query).items()} == {
+            **query,
+            "team": hinted_alias,
+        }, redirected.headers["location"]
+
+
+def test_lite_login_team_hint_is_only_a_default_the_consent_form_can_change(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        other_team: Final = scenario.team()
+        hinted_team: Final = scenario.team()
+        outsider_team: Final = scenario.team()
+        cookies: Final = _ui_session_cookie(
+            scenario, _member_of_every_team(gateway, scenario, (other_team, hinted_team))
+        )
+        pkce: Final = _Pkce(secrets.token_urlsafe(64))
+        query: Final = _native_client_query(gateway, _registered_dcr_client(gateway), pkce)
+
+        def hinted_consent() -> httpx.Response:
+            page: Final = gateway.client.get("/authorize", params={**query, "team": hinted_team}, cookies=cookies)
+            assert page.status_code == 200, page.text
+            assert _preselected_teams(page.text) == [hinted_team], page.text
+            return page
+
+        changed: Final = _credential_for_the_submitted_team(gateway, cookies, hinted_consent(), pkce, other_team)
+        assert changed.status_code == 200, changed.text
+        assert _response_object(changed)["team_id"] == other_team, changed.text
+
+        forged: Final = _credential_for_the_submitted_team(gateway, cookies, hinted_consent(), pkce, outsider_team)
+        assert forged.status_code == 400, forged.text
+        assert _response_object(forged)["error"] == "invalid_grant", forged.text
+
+        refused_page: Final = hinted_consent()
+        denied: Final = gateway.client.post(
+            "/authorize/complete",
+            data={**_consent_form_fields(refused_page.text), "team_id": hinted_team, "decision": "deny"},
+            cookies={**cookies, **dict(refused_page.cookies)},
+        )
+        assert denied.status_code == 303, denied.text
+        assert parse_qs(urlsplit(denied.headers["location"]).query) == {
+            "error": ["access_denied"],
+            "state": [query["state"]],
+        }, denied.headers["location"]
+
+
+def test_team_hint_is_ignored_by_every_authorize_branch_that_renders_no_consent_page(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        teams: Final = (scenario.team(), scenario.team())
+        cookies: Final = _ui_session_cookie(scenario, _member_of_every_team(gateway, scenario, teams))
+        query: Final = _native_client_query(gateway, _registered_dcr_client(gateway), _Pkce(secrets.token_urlsafe(64)))
+        hint: Final = {"team": teams[1]}
+
+        aggregate: Final = {name: value for name, value in query.items() if name != "resource"}
+        connect: Final = gateway.client.get("/authorize", params={**aggregate, **hint}, cookies=cookies)
+        assert connect.status_code == 303, connect.text
+        connect_page: Final = urlsplit(connect.headers["location"])
+        assert connect_page.path == "/ui/connect/", connect.headers["location"]
+        assert list(parse_qs(connect_page.query)) == ["connect_flow"], connect.headers["location"]
+
+        hosted: Final = gateway.client.post(
+            "/register", json={"redirect_uris": ["https://client.example/cb"], "client_name": "integration"}
+        )
+        assert hosted.status_code in (200, 201), hosted.text
+        refused_requests: Final = (
+            {**query, "code_challenge_method": "plain"},
+            {**query, "response_type": "token"},
+            {**query, "redirect_uri": "http://127.0.0.1:9/unregistered"},
+            {
+                **query,
+                "client_id": str(_response_object(hosted)["client_id"]),
+                "redirect_uri": "https://client.example/cb",
+            },
+        )
+        for refused in refused_requests:
+            unhinted = gateway.client.get("/authorize", params=refused, cookies=cookies)
+            hinted = gateway.client.get("/authorize", params={**refused, **hint}, cookies=cookies)
+            assert unhinted.status_code == 400, unhinted.text
+            assert (hinted.status_code, hinted.json()) == (400, unhinted.json()), hinted.text
+            assert teams[1] not in hinted.text, hinted.text
+
+
+def test_team_hint_on_a_per_server_authorize_is_not_relayed_to_the_upstream_authorization_server(
+    gateway: Gateway,
+) -> None:
+    with mcp_peer() as peer, oauth_server() as auth, gateway.scenario() as scenario:
+        alias: Final = "th" + uuid.uuid4().hex[:8]
+        identity: Final = _register_oauth(
+            scenario,
+            peer,
+            auth,
+            alias,
+            auth_type="oauth2",
+            oauth2_flow="authorization_code",
+            credentials={"client_id": "ac-client", "client_secret": "ac-secret", "scopes": ["tools.call"]},
+        )
+        team: Final = scenario.team()
+        key: Final = scenario.key(user_id=scenario.member(team), object_permission={"mcp_servers": [identity]})
+        registered: Final = gateway.client.post(
+            f"/{alias}/register", json={"redirect_uris": [CLIENT_REDIRECT], "client_name": "integration"}
+        )
+        assert registered.status_code in (200, 201), registered.text
+        started: Final = gateway.client.get(
+            f"/{alias}/authorize",
+            params={
+                "client_id": str(_response_object(registered)["client_id"]),
+                "redirect_uri": CLIENT_REDIRECT,
+                "response_type": "code",
+                "state": "client-state",
+                "code_challenge": _Pkce(secrets.token_urlsafe(32)).challenge,
+                "code_challenge_method": "S256",
+                "scope": "tools.call",
+                "team": team,
+            },
+            headers={"x-litellm-api-key": key},
+        )
+        assert started.status_code in (302, 307), started.text
+        upstream: Final = started.headers["location"]
+        assert upstream.startswith(auth.issuer + "/authorize"), upstream
+        assert "team" not in parse_qs(urlsplit(upstream).query) and team not in upstream, upstream
+
+
+@pytest.mark.timeout(900)
+def test_consent_pages_keep_their_own_team_hint_while_a_worker_is_killed_mid_burst(tmp_path: Path) -> None:
+    with gateway_from_environment() as rig, owned_proxy_process(rig, tmp_path, {}, workers=2) as owned:
+        gateway: Final = owned.gateway
+        with gateway.scenario() as scenario:
+            aliases: Final = tuple(f"burst-{index}-{uuid.uuid4().hex}" for index in range(4))
+            teams: Final = tuple(scenario.team(team_alias=alias) for alias in aliases)
+            cookies: Final = _ui_session_cookie(scenario, _member_of_every_team(gateway, scenario, teams))
+            pkce: Final = _Pkce(secrets.token_urlsafe(64))
+            query: Final = _native_client_query(gateway, _registered_dcr_client(gateway), pkce)
+            burst: Final = tuple(
+                ((teams, aliases)[index % 2][index % 4], teams[index % 4]) for index in range(_CONSENT_BURST)
+            )
+
+            def consent(hint: str) -> httpx.Response | None:
+                try:
+                    with httpx.Client(base_url=_base(gateway), trust_env=False, timeout=60) as browser:
+                        return browser.get("/authorize", params={**query, "team": hint}, cookies=cookies)
+                except httpx.TransportError:
+                    return None
+
+            before_the_kill: Final = consent(aliases[0])
+            assert before_the_kill is not None and before_the_kill.status_code == 200
+            assert _preselected_teams(before_the_kill.text) == [teams[0]], before_the_kill.text
+            workers: Final = eventually(owned.worker_pids, lambda pids: len(pids) == 2, seconds=60)
+            with ThreadPoolExecutor(max_workers=_CONSENT_BURST) as pool:
+                with owned.replacing_worker(min(workers)) as kill:
+                    first_half: Final = tuple(pool.submit(consent, hint) for hint, _ in burst[: _CONSENT_BURST // 2])
+                    kill()
+                    second_half: Final = tuple(pool.submit(consent, hint) for hint, _ in burst[_CONSENT_BURST // 2 :])
+                    pages: Final = tuple(pending.result() for pending in (*first_half, *second_half))
+            answered: Final = tuple((page, team) for page, (_, team) in zip(pages, burst) if page is not None)
+            assert answered, "no consent page was served while one worker was down"
+            for page, team in answered:
+                assert page.status_code == 200, page.text
+                assert _preselected_teams(page.text) == [team], page.text
+            for hint, team in (asked for page, asked in zip(pages, burst) if page is None):
+                retried = eventually(lambda hint=hint: consent(hint), lambda page: page is not None, seconds=60)
+                assert retried is not None and retried.status_code == 200
+                assert _preselected_teams(retried.text) == [team], retried.text
+            issued: Final = _credential_for_the_submitted_team(gateway, cookies, before_the_kill, pkce, teams[0])
+            assert issued.status_code == 200, issued.text
+            assert _response_object(issued)["team_id"] == teams[0], issued.text
 
 
 def _toolset_rpc(
@@ -1941,6 +2386,9 @@ def test_idp_subject_token_exchange_mints_a_credential_for_the_mapped_user_and_r
         "refresh_token",
         "user_id",
         "team_id",
+        "user_role",
+        "user_email",
+        "user_alias",
         "issued_token_type",
     }, id_token_exchange.text
     assert id_token_exchange_body["token_type"] == "Bearer", id_token_exchange.text
@@ -1949,6 +2397,7 @@ def test_idp_subject_token_exchange_mints_a_credential_for_the_mapped_user_and_r
     )
     assert id_token_exchange_body["user_id"] == subject, id_token_exchange.text
     assert id_token_exchange_body["team_id"] is None, id_token_exchange.text
+    assert id_token_exchange_body["user_role"] == "internal_user", id_token_exchange.text
     assert isinstance(id_token_exchange_body["expires_in"], int) and id_token_exchange_body["expires_in"] > 0, (
         id_token_exchange.text
     )
@@ -1977,12 +2426,16 @@ def test_idp_subject_token_exchange_mints_a_credential_for_the_mapped_user_and_r
         "refresh_token",
         "user_id",
         "team_id",
+        "user_role",
+        "user_email",
+        "user_alias",
         "issued_token_type",
     }, exchanged.text
     assert exchanged_body["token_type"] == "Bearer", exchanged.text
     assert exchanged_body["issued_token_type"] == "urn:ietf:params:oauth:token-type:access_token", exchanged.text
     assert exchanged_body["user_id"] == subject, exchanged.text
     assert exchanged_body["team_id"] is None, exchanged.text
+    assert exchanged_body["user_role"] == "internal_user", exchanged.text
     assert isinstance(exchanged_body["expires_in"], int) and exchanged_body["expires_in"] > 0, exchanged.text
     assert str(exchanged_body["refresh_token"]).startswith("llm_srefresh_"), exchanged.text
     access_token: Final = str(exchanged_body["access_token"])
@@ -2357,10 +2810,11 @@ def test_standard_pattern_discovery_ignores_forwarded_headers_from_an_untrusted_
 @contextmanager
 def _sdk_scope_peer() -> Iterator[McpPeer]:
     import queue
-    from mcp.server.mcpserver import MCPServer
-    from mcp.server.transport_security import TransportSecuritySettings
+
     from integration._support.asgi import asgi_server
     from integration._support.mcp import _capturing
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.transport_security import TransportSecuritySettings
 
     service = MCPServer("scope-operations")
 
@@ -2576,3 +3030,463 @@ def test_managed_step_up_advertises_sdk_compatible_metadata_and_bound_permission
             if request.body and json.loads(request.body).get("method") == "tools/call"
         )
         assert len(attempts) == 1, "denied operation was retried"
+
+
+def _user_credential_row_count(user_id: str, server_id: str) -> int:
+    rows: Final = read_rows(
+        'SELECT 1 AS present FROM "LiteLLM_MCPUserCredentials" WHERE user_id = %s AND server_id = %s',
+        (user_id, server_id),
+    )
+    return len(rows)
+
+
+@contextmanager
+def _live_token_enforcing_peer(auth: AuthorizationServer) -> Iterator[tuple[McpPeer, Wire]]:
+    with scripted_peer(
+        ScriptedTool("add", lambda params: text_result(str(params["arguments"]["a"] + params["arguments"]["b"])))
+    ) as inner:
+
+        def enforce(request: Request) -> Reply:
+            body: Final = json.loads(request.body) if request.body else {}
+            if body.get("method") == "tools/call":
+                token: Final = request.headers.get("authorization", "").removeprefix("Bearer ")
+                if not auth.is_live(token):
+                    return Reply(
+                        status=401,
+                        body=b'{"error":"invalid token"}',
+                        headers={
+                            "WWW-Authenticate": 'Bearer resource_metadata="http://upstream.example/.well-known/oauth-protected-resource"'
+                        },
+                    )
+            forwarded: Final = httpx.request(
+                request.method, inner.url, content=request.body, headers=dict(request.headers)
+            )
+            return Reply(
+                status=forwarded.status_code,
+                body=forwarded.content,
+                content_type=forwarded.headers.get("content-type", "application/json"),
+            )
+
+        with wire_server(enforce) as wire:
+            yield McpPeer(wire.url + "/mcp", inner.calls), wire
+
+
+@contextmanager
+def _paired_token_enforcing_peer(auth: AuthorizationServer) -> Iterator[tuple[McpPeer, Wire]]:
+    with scripted_peer(
+        ScriptedTool("add", lambda params: text_result(str(params["arguments"]["a"] + params["arguments"]["b"])))
+    ) as inner:
+        rejected_pair: Final = threading.Barrier(2)
+
+        def enforce(request: Request) -> Reply:
+            body: Final = json.loads(request.body) if request.body else {}
+            if body.get("method") == "tools/call":
+                token: Final = request.headers.get("authorization", "").removeprefix("Bearer ")
+                if not auth.is_live(token):
+                    rejected_pair.wait(timeout=10)
+                    return Reply(status=401, body=b'{"error":"invalid token"}', headers={"WWW-Authenticate": "Bearer"})
+            forwarded: Final = httpx.request(
+                request.method, inner.url, content=request.body, headers=dict(request.headers)
+            )
+            return Reply(
+                status=forwarded.status_code,
+                body=forwarded.content,
+                content_type=forwarded.headers.get("content-type", "application/json"),
+            )
+
+        with wire_server(enforce) as wire:
+            yield McpPeer(wire.url + "/mcp", inner.calls), wire
+
+
+def _complete_per_user_oauth(
+    gateway: Gateway,
+    scenario: Scenario,
+    peer: McpPeer,
+    auth: AuthorizationServer,
+    alias: str,
+    user_id: str,
+) -> tuple[str, str, dict[str, object]]:
+    identity: Final = _register_oauth(
+        scenario,
+        peer,
+        auth,
+        alias,
+        auth_type="oauth2",
+        oauth2_flow="authorization_code",
+        credentials={"client_id": "ac-client", "client_secret": "ac-secret", "scopes": ["tools.call"]},
+    )
+    key: Final = scenario.key(user_id=user_id, object_permission={"mcp_servers": [identity]})
+    registered: Final = gateway.client.post(
+        f"/{alias}/register", json={"redirect_uris": [CLIENT_REDIRECT], "client_name": "integration"}
+    )
+    assert registered.status_code in (200, 201), registered.text
+    client_id: Final = str(_response_object(registered)["client_id"])
+    pkce: Final = _Pkce(secrets.token_urlsafe(32))
+    code, _ = _authorize_through_gateway(gateway, auth, alias, key, client_id, pkce)
+    redeemed: Final = _redeem(gateway, alias, key, client_id, code, pkce)
+    assert redeemed.status_code == 200, redeemed.text
+    return identity, key, redeemed.json()
+
+
+def test_valid_access_token_is_reused_without_another_token_endpoint_call(gateway: Gateway) -> None:
+    with mcp_peer() as peer, oauth_server() as auth, gateway.scenario() as scenario:
+        alias: Final = "valid" + uuid.uuid4().hex[:8]
+        user_id: Final = scenario.user()
+        identity, key, issued = _complete_per_user_oauth(gateway, scenario, peer, auth, alias, user_id)
+        peer.drain()
+        auth.drain()
+
+        first: Final = call_tool(gateway, key, identity, f"{alias}-add", ADD)
+        second: Final = call_tool(gateway, key, identity, f"{alias}-add", ADD)
+        assert first.status_code == 200, first.text
+        assert second.status_code == 200, second.text
+        assert auth.token_requests() == ()
+        assert _authorizations(peer) == (f"Bearer {_issued_token(issued)}".encode(),) * 2
+
+
+def test_expired_access_token_with_a_valid_refresh_grant_is_refreshed_transparently(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    with mcp_peer() as peer, oauth_server(authorization_code_expires_in=1) as auth, gateway.scenario() as scenario:
+        alias: Final = "fresh" + uuid.uuid4().hex[:8]
+        user_id: Final = scenario.user()
+        identity, key, issued = _complete_per_user_oauth(gateway, scenario, peer, auth, alias, user_id)
+        original_access: Final = _issued_token(issued)
+        peer.drain()
+        auth.drain()
+        config: Final = tmp_path / "no_redis.yaml"
+        config.write_text(
+            "general_settings:\n"
+            "  master_key: os.environ/LITELLM_MASTER_KEY\n"
+            "  database_url: os.environ/DATABASE_URL\n"
+            "  store_model_in_db: true\n"
+        )
+        with owned_proxy(gateway, tmp_path, {}, config=config, remove_environment=("REDIS_HOST", "REDIS_PORT")) as cold:
+            response: Final = call_tool(cold, key, identity, f"{alias}-add", ADD)
+        assert response.status_code == 200, response.text
+        assert [request["grant_type"] for request in auth.token_requests()] == ["refresh_token"]
+        seen: Final = _authorizations(peer)
+        assert len(seen) == 1 and seen[0] is not None and seen[0] != f"Bearer {original_access}".encode()
+        assert _user_credential_row_count(user_id, identity) == 1
+
+
+def test_expired_access_with_a_transient_refresh_failure_preserves_the_grant_and_is_retryable(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    with mcp_peer() as peer, oauth_server(authorization_code_expires_in=1) as auth, gateway.scenario() as scenario:
+        alias: Final = "busy" + uuid.uuid4().hex[:8]
+        user_id: Final = scenario.user()
+        identity, key, _issued = _complete_per_user_oauth(gateway, scenario, peer, auth, alias, user_id)
+        peer.drain()
+        auth.drain()
+        auth.fail_next_refreshes(2)
+        config: Final = tmp_path / "no_redis.yaml"
+        config.write_text(
+            "general_settings:\n"
+            "  master_key: os.environ/LITELLM_MASTER_KEY\n"
+            "  database_url: os.environ/DATABASE_URL\n"
+            "  store_model_in_db: true\n"
+        )
+        with owned_proxy(gateway, tmp_path, {}, config=config, remove_environment=("REDIS_HOST", "REDIS_PORT")) as cold:
+            caller: Final = McpCaller(cold, key, "server_mcp", alias)
+            failed: Final = caller.list_tools()
+            assert failed.status == 200, failed.raw
+            assert failed.error is not None and '"http_status": 503' in failed.error, failed.raw
+            assert _user_credential_row_count(user_id, identity) == 1
+            assert tool_calls(peer.drain()) == ()
+            recovered: Final = caller.list_tools()
+        assert recovered.status == 200, recovered.raw
+        assert [request["grant_type"] for request in auth.token_requests()] == ["refresh_token"] * 3
+        assert _user_credential_row_count(user_id, identity) == 1
+
+
+@pytest.mark.parametrize("invalid_grant_status", [400, 403])
+def test_rejected_access_with_dead_refresh_grant_is_invalidated_and_challenges_for_reauth(
+    gateway: Gateway, invalid_grant_status: int
+) -> None:
+    with (
+        oauth_server(invalid_grant_status=invalid_grant_status) as auth,
+        _live_token_enforcing_peer(auth) as (peer, wire),
+        gateway.scenario() as scenario,
+    ):
+        alias: Final = "dead" + uuid.uuid4().hex[:8]
+        user_id: Final = scenario.user()
+        identity, key, issued = _complete_per_user_oauth(gateway, scenario, peer, auth, alias, user_id)
+        assert _user_credential_row_count(user_id, identity) == 1
+        peer.drain()
+        wire.drain()
+        auth.drain()
+        auth.revoke_access_token(_issued_token(issued))
+        auth.revoke_refresh_tokens()
+        response: Final = McpCaller(gateway, key, "server_mcp", alias).rpc(
+            "tools/call", {"name": f"{alias}-add", "arguments": ADD}
+        )
+        assert response.status_code == 401, response.text
+        assert response.headers.get("www-authenticate") == (
+            f'Bearer resource_metadata="{_base(gateway)}/.well-known/oauth-protected-resource/{alias}/mcp"'
+        )
+        assert _user_credential_row_count(user_id, identity) == 1
+        status: Final = gateway.request("GET", f"/v1/mcp/server/{identity}/oauth-user-credential/status", key=key)
+        assert status.status_code == 200 and status.json()["has_credential"] is False, status.text
+        credentials: Final = gateway.request("GET", "/v1/mcp/user-credentials", key=key)
+        assert credentials.status_code == 200, credentials.text
+        assert all(item.get("server_id") != identity for item in credentials.json())
+        assert tool_calls(peer.drain()) == ()
+        assert [request["grant_type"] for request in auth.token_requests()] == ["refresh_token"]
+
+
+def test_rejected_access_on_the_aggregate_route_challenges_with_the_aggregate_resource(gateway: Gateway) -> None:
+    with oauth_server() as auth, _live_token_enforcing_peer(auth) as (peer, wire), gateway.scenario() as scenario:
+        alias: Final = "deadagg" + uuid.uuid4().hex[:8]
+        user_id: Final = scenario.user()
+        identity, key, issued = _complete_per_user_oauth(gateway, scenario, peer, auth, alias, user_id)
+        assert _user_credential_row_count(user_id, identity) == 1
+        peer.drain()
+        wire.drain()
+        auth.drain()
+        auth.revoke_access_token(_issued_token(issued))
+        auth.revoke_refresh_tokens()
+        response: Final = McpCaller(gateway, key, "mcp", alias).rpc(
+            "tools/call", {"name": f"{alias}-add", "arguments": ADD}
+        )
+        assert response.status_code == 401, response.text
+        assert response.headers.get("www-authenticate") == (
+            f'Bearer resource_metadata="{_base(gateway)}/.well-known/oauth-protected-resource"'
+        )
+        assert _user_credential_row_count(user_id, identity) == 1
+        assert tool_calls(peer.drain()) == ()
+        assert [request["grant_type"] for request in auth.token_requests()] == ["refresh_token"]
+
+
+def test_expired_access_with_dead_refresh_grant_is_invalidated_and_listing_challenges_for_reauth(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    with mcp_peer() as peer, oauth_server(authorization_code_expires_in=1) as auth, gateway.scenario() as scenario:
+        alias: Final = "deadlist" + uuid.uuid4().hex[:8]
+        user_id: Final = scenario.user()
+        identity, key, _issued = _complete_per_user_oauth(gateway, scenario, peer, auth, alias, user_id)
+        assert _user_credential_row_count(user_id, identity) == 1
+        peer.drain()
+        auth.drain()
+        auth.revoke_refresh_tokens()
+        config: Final = tmp_path / "no_redis.yaml"
+        config.write_text(
+            "general_settings:\n"
+            "  master_key: os.environ/LITELLM_MASTER_KEY\n"
+            "  database_url: os.environ/DATABASE_URL\n"
+            "  store_model_in_db: true\n"
+        )
+        with owned_proxy(gateway, tmp_path, {}, config=config, remove_environment=("REDIS_HOST", "REDIS_PORT")) as cold:
+            outcome: Final = McpCaller(cold, key, "server_mcp", alias).list_tools()
+        assert outcome.status == 401, outcome.raw
+        assert _user_credential_row_count(user_id, identity) == 1
+        assert tool_calls(peer.drain()) == ()
+        assert [request["grant_type"] for request in auth.token_requests()] == ["refresh_token"]
+
+
+@pytest.mark.parametrize("shape", ["single_call", "comma_list", "comma_call"])
+def test_expired_access_with_dead_refresh_grant_challenges_on_first_request(
+    gateway: Gateway, tmp_path: Path, shape: str
+) -> None:
+    with (
+        mcp_peer() as peer,
+        mcp_peer() as plain_peer,
+        oauth_server(authorization_code_expires_in=0) as auth,
+        gateway.scenario() as scenario,
+    ):
+        alias: Final = "deadexp" + uuid.uuid4().hex[:8]
+        plain_alias: Final = "plainexp" + uuid.uuid4().hex[:8]
+        user_id: Final = scenario.user()
+        identity, _single_key, _issued = _complete_per_user_oauth(gateway, scenario, peer, auth, alias, user_id)
+        plain_identity: Final = register_mcp(scenario, plain_peer, plain_alias, auth_type="none")
+        key: Final = scenario.key(user_id=user_id, object_permission={"mcp_servers": [identity, plain_identity]})
+        peer.drain()
+        plain_peer.drain()
+        auth.drain()
+        auth.revoke_refresh_tokens()
+        config: Final = tmp_path / "no_redis.yaml"
+        config.write_text(
+            "general_settings:\n"
+            "  master_key: os.environ/LITELLM_MASTER_KEY\n"
+            "  database_url: os.environ/DATABASE_URL\n"
+            "  store_model_in_db: true\n"
+        )
+        with owned_proxy(gateway, tmp_path, {}, config=config, remove_environment=("REDIS_HOST", "REDIS_PORT")) as cold:
+            if shape == "single_call":
+                response: Final = McpCaller(cold, key, "server_mcp", alias).rpc(
+                    "tools/call", {"name": f"{alias}-add", "arguments": ADD}
+                )
+                assert response.status_code == 401, response.text
+                assert "www-authenticate" in response.headers, response.headers
+            elif shape == "comma_list":
+                outcome: Final = McpCaller(cold, key, "server_mcp", f"{alias},{plain_alias}").list_tools()
+                assert outcome.status == 401, outcome.raw
+            else:
+                comma_call: Final = McpCaller(cold, key, "server_mcp", f"{alias},{plain_alias}").rpc(
+                    "tools/call", {"name": f"{alias}-add", "arguments": ADD}
+                )
+                assert comma_call.status_code == 401, comma_call.text
+                assert "www-authenticate" in comma_call.headers, comma_call.headers
+
+        assert tool_calls(peer.drain()) == ()
+        assert [request["grant_type"] for request in auth.token_requests()] == ["refresh_token"]
+
+
+def test_upstream_401_refreshes_once_and_retries_with_the_rotated_token(gateway: Gateway) -> None:
+    with oauth_server() as auth, _live_token_enforcing_peer(auth) as (peer, wire), gateway.scenario() as scenario:
+        alias: Final = "react" + uuid.uuid4().hex[:8]
+        user_id: Final = scenario.user()
+        identity, key, issued = _complete_per_user_oauth(gateway, scenario, peer, auth, alias, user_id)
+        original_access: Final = _issued_token(issued)
+        auth.revoke_access_token(original_access)
+        peer.drain()
+        wire.drain()
+        auth.drain()
+
+        outcome: Final = McpCaller(gateway, key, "mcp").call(f"{alias}-add", ADD)
+        assert outcome.status == 200, outcome.raw
+        attempts: Final = tuple(
+            request
+            for request in wire.drain()
+            if request.body and json.loads(request.body).get("method") == "tools/call"
+        )
+        assert len(attempts) == 2, attempts
+        assert attempts[0].headers.get("authorization") == f"Bearer {original_access}"
+        retried_token: Final = attempts[1].headers.get("authorization", "").removeprefix("Bearer ")
+        assert retried_token != original_access and auth.is_live(retried_token)
+        assert [request["grant_type"] for request in auth.token_requests()] == ["refresh_token"]
+        assert _user_credential_row_count(user_id, identity) == 1
+
+
+def test_invalid_refresh_client_preserves_the_grant_and_never_challenges_the_user(
+    gateway: Gateway,
+) -> None:
+    with oauth_server() as auth, _live_token_enforcing_peer(auth) as (peer, wire), gateway.scenario() as scenario:
+        alias: Final = "conf" + uuid.uuid4().hex[:8]
+        user_id: Final = scenario.user()
+        identity, key, issued = _complete_per_user_oauth(gateway, scenario, peer, auth, alias, user_id)
+        auth.revoke_access_token(_issued_token(issued))
+        auth.rotate_client_secret("ac-client", "rotated-secret")
+        peer.drain()
+        wire.drain()
+        auth.drain()
+
+        response: Final = call_tool(gateway, key, identity, f"{alias}-add", ADD)
+        assert response.status_code == 500, response.text
+        assert "www-authenticate" not in response.headers
+        assert _user_credential_row_count(user_id, identity) == 1
+        assert [request["grant_type"] for request in auth.token_requests()] == ["refresh_token"]
+
+        auth.rotate_client_secret("ac-client", "ac-secret")
+        recovered: Final = call_tool(gateway, key, identity, f"{alias}-add", ADD)
+        assert recovered.status_code == 200, recovered.text
+        assert _user_credential_row_count(user_id, identity) == 1
+
+
+def test_two_replicas_coordinate_one_refresh_after_the_same_token_is_rejected(gateway: Gateway, tmp_path: Path) -> None:
+    with oauth_server() as auth, _paired_token_enforcing_peer(auth) as (peer, wire), gateway.scenario() as scenario:
+        alias: Final = "race" + uuid.uuid4().hex[:8]
+        user_id: Final = scenario.user()
+        identity, key, issued = _complete_per_user_oauth(gateway, scenario, peer, auth, alias, user_id)
+        original_access: Final = _issued_token(issued)
+        auth.revoke_access_token(original_access)
+        peer.drain()
+        wire.drain()
+        auth.drain()
+        config: Final = tmp_path / "shared.yaml"
+        config.write_text(
+            "general_settings:\n"
+            "  master_key: os.environ/LITELLM_MASTER_KEY\n"
+            "  database_url: os.environ/DATABASE_URL\n"
+            "  store_model_in_db: true\n"
+        )
+        with (
+            owned_proxy(
+                gateway, tmp_path / "first", {}, config=config, database_setup=(), state=OwnedState.SHARED_WITH_WORKER
+            ) as first,
+            owned_proxy(
+                gateway, tmp_path / "second", {}, config=config, database_setup=(), state=OwnedState.SHARED_WITH_WORKER
+            ) as second,
+        ):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                calls: Final = tuple(
+                    executor.submit(call_tool, proxy, key, identity, f"{alias}-add", ADD) for proxy in (first, second)
+                )
+                responses: Final = tuple(call.result(timeout=30) for call in calls)
+        assert [response.status_code for response in responses] == [200, 200], [response.text for response in responses]
+        attempts: Final = tuple(
+            request
+            for request in wire.drain()
+            if request.body and json.loads(request.body).get("method") == "tools/call"
+        )
+        rejected: Final = sum(
+            request.headers.get("authorization") == f"Bearer {original_access}" for request in attempts
+        )
+        assert rejected in (1, 2) and len(attempts) == rejected + 2, attempts
+        refreshed: Final = {
+            request.headers.get("authorization", "").removeprefix("Bearer ")
+            for request in attempts
+            if request.headers.get("authorization") != f"Bearer {original_access}"
+        }
+        assert len(refreshed) == 1 and auth.is_live(next(iter(refreshed)))
+        assert [request["grant_type"] for request in auth.token_requests()] == ["refresh_token"]
+        assert _user_credential_row_count(user_id, identity) == 1
+
+
+def test_reauth_during_a_stale_rejection_is_not_deleted_by_that_rejection(gateway: Gateway) -> None:
+    with oauth_server() as auth, _live_token_enforcing_peer(auth) as (peer, wire), gateway.scenario() as scenario:
+        alias: Final = "race" + uuid.uuid4().hex[:8]
+        user_id: Final = scenario.user()
+        identity, key, issued = _complete_per_user_oauth(gateway, scenario, peer, auth, alias, user_id)
+        auth.revoke_access_token(_issued_token(issued))
+        auth.revoke_refresh_tokens()
+        release: Final = threading.Event()
+        auth.hold_invalid_grant_refreshes_until(release)
+        peer.drain()
+        wire.drain()
+        auth.drain()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            rejected_call: Final = executor.submit(call_tool, gateway, key, identity, f"{alias}-add", ADD)
+            assert auth.refresh_invalid_grant_started.wait(10), "stale refresh did not reach the token endpoint"
+
+            registered: Final = gateway.client.post(
+                f"/{alias}/register", json={"redirect_uris": [CLIENT_REDIRECT], "client_name": "integration"}
+            )
+            assert registered.status_code in (200, 201), registered.text
+            client_id: Final = str(_response_object(registered)["client_id"])
+            pkce: Final = _Pkce(secrets.token_urlsafe(32))
+            code, _ = _authorize_through_gateway(gateway, auth, alias, key, client_id, pkce)
+            reauthed: Final = _redeem(gateway, alias, key, client_id, code, pkce)
+            assert reauthed.status_code == 200, reauthed.text
+            release.set()
+            response: Final = rejected_call.result(timeout=10)
+        assert response.status_code == 200, response.text
+        assert _user_credential_row_count(user_id, identity) == 1
+
+        recovered: Final = call_tool(gateway, key, identity, f"{alias}-add", ADD)
+        assert recovered.status_code == 200, recovered.text
+        assert sorted(request["grant_type"] for request in auth.token_requests()) == [
+            "authorization_code",
+            "refresh_token",
+        ]
+
+
+def test_transient_refresh_failure_preserves_the_grant_and_is_retryable(gateway: Gateway) -> None:
+    with oauth_server() as auth, _live_token_enforcing_peer(auth) as (peer, wire), gateway.scenario() as scenario:
+        alias: Final = "busy" + uuid.uuid4().hex[:8]
+        user_id: Final = scenario.user()
+        identity, key, issued = _complete_per_user_oauth(gateway, scenario, peer, auth, alias, user_id)
+        auth.revoke_access_token(_issued_token(issued))
+        peer.drain()
+        wire.drain()
+        auth.drain()
+        auth.fail_next_refreshes(1)
+
+        response: Final = call_tool(gateway, key, identity, f"{alias}-add", ADD)
+        assert response.status_code == 503, response.text
+        assert _user_credential_row_count(user_id, identity) == 1
+        assert tool_calls(peer.drain()) == ()
+        assert [request["grant_type"] for request in auth.token_requests()] == ["refresh_token"]
+
+        recovered: Final = call_tool(gateway, key, identity, f"{alias}-add", ADD)
+        assert recovered.status_code == 200, recovered.text

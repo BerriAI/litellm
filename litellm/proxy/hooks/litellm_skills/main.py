@@ -27,7 +27,7 @@ Usage:
 import base64
 import json
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import ConfigDict, TypeAdapter, with_config
 from typing_extensions import ReadOnly, TypedDict
@@ -108,6 +108,10 @@ class _HasModelExtra(Protocol):
 
 class _AttributeTarget(Protocol):
     def __setattr__(self, name: str, value: object, /) -> None: ...
+
+
+class _ModelDumpable(Protocol):
+    def model_dump(self) -> object: ...
 
 
 @with_config(ConfigDict(extra="allow", strict=True))
@@ -441,7 +445,7 @@ class SkillsInjectionHook(CustomLogger):
         request_data: dict,
         response: LLMResponseTypes,
         call_type: CallTypes | None,
-    ) -> LLMResponseTypes | None:
+    ) -> object:
         """
         Post-call hook to handle automatic code execution.
 
@@ -560,7 +564,7 @@ class SkillsInjectionHook(CustomLogger):
         data: dict,
         response: object,
         skill_files: dict[str, bytes],
-    ) -> LLMResponseTypes | None:
+    ) -> object:
         """
         Execute the code execution loop for messages API (Anthropic format).
 
@@ -590,23 +594,25 @@ class SkillsInjectionHook(CustomLogger):
         for iteration in range(self.max_iterations):
             # Extract tool calls from current response
             tool_calls = self._extract_tool_calls(current_response)
+            current_mapping = _dict_or_none(current_response)
             stop_reason = (
-                current_response.get("stop_reason")
-                if isinstance(current_response, dict)
+                current_mapping.get("stop_reason")
+                if current_mapping is not None
                 else getattr(current_response, "stop_reason", None)
             )
 
             # Get content for assistant message - convert to plain dicts
             raw_content = (
-                current_response.get("content", [])
-                if isinstance(current_response, dict)
+                current_mapping.get("content", [])
+                if current_mapping is not None
                 else getattr(current_response, "content", [])
             )
             content_blocks: list[object] = []
-            for block in raw_content or []:
-                if isinstance(block, dict):
-                    content_blocks.append(block)
-                elif hasattr(block, "model_dump"):
+            for block in iter_items(raw_content or []):
+                block_mapping = _dict_or_none(block)
+                if block_mapping is not None:
+                    content_blocks.append(block_mapping)
+                elif has_attributes(block, _ModelDumpable, "model_dump"):
                     content_blocks.append(block.model_dump())
                 elif hasattr(block, "__dict__"):
                     content_blocks.append(dict(block.__dict__))
@@ -789,7 +795,7 @@ print('No executable skill module found')
         data: dict,
         response: object,
         skill_files: dict[str, bytes],
-    ) -> LLMResponseTypes:
+    ) -> object:
         """
         Execute the code execution loop until model gives final response.
 
@@ -949,9 +955,9 @@ print('No executable skill module found')
 
     def _attach_files_to_response(
         self,
-        response: Any,
+        response: object,
         generated_files: Sequence[Mapping[str, object]],
-    ) -> LLMResponseTypes:
+    ) -> object:
         """
         Attach generated files to the response object.
 

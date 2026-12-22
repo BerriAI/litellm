@@ -247,6 +247,42 @@ async def test_count_tokens_openai_format_with_tool_calls_and_tool_results(monke
 
 
 @pytest.mark.asyncio
+async def test_count_tokens_sends_a_custom_tool_call_to_mistral_as_a_function_call(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    counter: Final = MistralTokenCounter()
+    messages: Final[list[dict[str, object]]] = [
+        {"role": "user", "content": "Run the code"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "call_1", "type": "custom", "custom": {"name": "code_exec", "input": "print(1)"}}],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "1"},
+    ]
+    with respx.mock:
+        route: Final = respx.post(COUNT_URL).mock(
+            return_value=httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 41})
+        )
+        result: Final = await counter.count_tokens(
+            model_to_use="mistral-large-4",
+            messages=messages,
+            contents=None,
+            deployment={"litellm_params": {"api_key": "test-key"}},
+            request_model="mistral/mistral-large-4",
+            messages_format="openai",
+        )
+
+    assert result is not None
+    assert result.total_tokens == 41
+    sent: Final = decoded_json_object(json.loads(route.calls.last.request.content))
+    assert sent["input"] == [
+        {"role": "user", "content": "Run the code"},
+        {"type": "function_call", "call_id": "call_1", "name": "code_exec", "arguments": "print(1)"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "1"},
+    ]
+
+
+@pytest.mark.asyncio
 async def test_count_tokens_anthropic_format_with_tool_use_and_tool_result(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     counter: Final = MistralTokenCounter()

@@ -42,12 +42,14 @@ from litellm.router_api import deployment_id
 from litellm.router_host import router_host
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     AUTO_ROUTER_MODEL_PREFIX,
+    COMPLEXITY_ROUTER_DEFAULT_MODEL_REQUIRED,
     STRATEGY_ROUTER_PARAM_FIELDS,
     GatedAutoRouterCapability,
     capability_limit_violation,
     claimed_capabilities,
     classify_strategy_router_model,
     count_capability_routers,
+    resolve_complexity_router_default_model,
 )
 from litellm.router_strategy.complexity_router.context_compaction import (
     arm_compaction,
@@ -83,6 +85,7 @@ _ALIAS_PARAMS_NEVER_FORWARDED: Final = frozenset(
     {"model", "api_base", "api_key", "api_version", "responses_api_version"}
 )
 _ALIAS_MARKER_FORWARDED_PARAMS_KWARG: Final = "_alias_marker_forwarded_params"
+_EFFORT_NONE_TIER_PIN_KWARG: Final = "_effort_none_tier_pin"
 _CLAUDE_CODE_SESSION_ID_RE: Final = re.compile(r"^[a-zA-Z0-9_\-]{8,}$")
 _CLAUDE_CODE_SESSION_ROUTER_TTL_SECONDS: Final = 3600
 CLAUDE_CODE_SESSION_ROUTER_BINDING_TARGET: Final = "claude_code_session_router_binding"
@@ -412,24 +415,16 @@ class PreRoutingStrategies:
 
     def _init_complexity_router(self, deployment: Deployment, *, replace_existing: bool = False) -> None:
         from litellm.router_strategy.complexity_router.complexity_router import ComplexityRouter
-        from litellm.router_strategy.complexity_router.config import ComplexityRouterConfig
 
         config: Final = deployment.litellm_params.complexity_router_config
         for capability in claimed_capabilities(config):
             if (violation := self._capability_violation(capability, deployment)) is not None:
                 raise ValueError(violation)
-        default_model: Final = (
-            ComplexityRouterConfig.model_validate(config).resolve_default_model(
-                deployment.litellm_params.complexity_router_default_model
-            )
-            if config
-            else deployment.litellm_params.complexity_router_default_model
+        default_model: Final = resolve_complexity_router_default_model(
+            config, deployment.litellm_params.complexity_router_default_model
         )
         if default_model is None:
-            raise ValueError(
-                "complexity_router_default_model is required for complexity-router deployments, "
-                "or configure tiers in complexity_router_config. Please set it in the litellm_params"
-            )
+            raise ValueError(COMPLEXITY_ROUTER_DEFAULT_MODEL_REQUIRED)
         router: Final = ComplexityRouter(
             model_name=deployment.model_name,
             default_model=default_model,
@@ -497,6 +492,7 @@ class PreRoutingStrategies:
         self._register(self.quality, deployment, router, "Quality-router", replace_existing=replace_existing)
 
     def _init_switchyard_router(self, deployment: Deployment, *, replace_existing: bool = False) -> None:
+        from litellm.router_strategy.savings_baseline import resolve_baseline
         from litellm.router_strategy.switchyard_router.config import SwitchyardRouterConfig, build_algorithm
         from litellm.router_strategy.switchyard_router.switchyard_router import SwitchyardRouter
         from litellm.types.decisions import OpenAIDecisionResponse
@@ -519,7 +515,19 @@ class PreRoutingStrategies:
                 raise TypeError("Switchyard decision judge must return an OpenAI-shaped decision response")
             return result
 
-        router: Final = SwitchyardRouter(deployment.model_name, config, build_algorithm(config), complete_judge, decide)
+        def baseline_version() -> object:
+            registry: Final = ctx.registry()  # pyright: ignore[reportAttributeAccessIssue, reportAny]  # see above
+            return registry.version, registry.prices_version  # pyright: ignore[reportAny]  # see above
+
+        router: Final = SwitchyardRouter(
+            deployment.model_name,
+            config,
+            build_algorithm(config),
+            complete_judge,
+            decide,
+            lambda capable: resolve_baseline(ctx, (capable,)),  # pyright: ignore[reportArgumentType]  # the core's RoutingContext
+            baseline_version,
+        )
         self._register(self.switchyard, deployment, router, "Switchyard", replace_existing=replace_existing)
 
     def _init_adaptive_router(self, deployment: Deployment) -> None:
@@ -1162,6 +1170,8 @@ class PreRouter:
         surface: Final = _tier_ceiling_under_the_surface_name(accepted, responses_call=responses_call)
         _drop_client_carriers_a_tier_pin_supersedes(request_kwargs, surface)
         request_kwargs.update(surface)
+        if surface.get("reasoning_effort") == "none":
+            request_kwargs.update({_EFFORT_NONE_TIER_PIN_KWARG: True})
 
 
 def as_dict(value: object) -> Mapping[str, object]:

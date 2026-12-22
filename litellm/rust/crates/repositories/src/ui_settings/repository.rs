@@ -3,6 +3,7 @@
 use litellm_db::Call;
 
 use super::queries;
+use crate::database::DefaultSchema;
 use crate::{Database, RawJson, Side};
 
 const FIND_UI_SETTINGS: Call = Call {
@@ -26,9 +27,11 @@ impl UiSettingsRepository {
     /// startup and on each config reload.
     pub async fn find(&self) -> Result<Option<RawJson>, litellm_db::Error> {
         self.database
-            .run(FIND_UI_SETTINGS, || async {
-                let mut session = self.database.open_session(Side::Read).await?;
-                queries::find_ui_settings(session.executor()).await
+            .run(FIND_UI_SETTINGS, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                        queries::find_ui_settings(db).await
+                    })
             })
             .await
     }

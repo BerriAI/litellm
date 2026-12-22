@@ -90,6 +90,7 @@ def target_digest(server: MCPServer) -> str:
                 "protocol": server.protocol_version,
                 "command": server.command,
                 "args": server.args,
+                "auth_profile_id": server.auth_profile_id,
             }
         )
     )
