@@ -46,25 +46,28 @@ pub(crate) async fn signed_in(
     let Some(target) = call.vertex.take() else {
         return Ok(call);
     };
-    let VertexLogin { token, project_id } = match call.api_key.take() {
-        Some(token) => VertexLogin {
-            token,
-            project_id: match (target.project, &target.credentials) {
-                (Some(project), _) => Some(project),
-                (None, Some(_)) => None,
-                (None, None) => login.login(None, None).await.ok().map(|login| login.project_id),
-            }
-            .ok_or_else(|| {
-                refused(
-                    "Vertex AI Decisions needs a project: set vertex_project, VERTEXAI_PROJECT or GOOGLE_CLOUD_PROJECT, or use credentials that carry a project_id or quota_project_id",
-                )
-            })?,
-        },
-        None => login.login(target.credentials, target.project).await?,
+    let project_id = if call.api_key.is_some() {
+        match (target.project, &target.credentials) {
+            (Some(project), _) => Some(project),
+            (None, Some(_)) => None,
+            (None, None) => login.login(None, None).await.ok().map(|login| login.project_id),
+        }
+        .ok_or_else(|| {
+            refused(
+                "Vertex AI Decisions needs a project: set vertex_project, VERTEXAI_PROJECT or GOOGLE_CLOUD_PROJECT, or use credentials that carry a project_id or quota_project_id",
+            )
+        })?
+    } else {
+        let VertexLogin { token, project_id } =
+            login.login(target.credentials, target.project).await?;
+        call.auth_headers = vec![(
+            "Authorization".to_owned(),
+            format!("Bearer {}", token.expose()),
+        )];
+        project_id
     };
     call.api_base = project_api_base(&call.api_base, &project_id, &target.location);
     call.headers = with_user_project(call.headers, &project_id);
-    call.api_key = Some(token);
     Ok(call)
 }
 

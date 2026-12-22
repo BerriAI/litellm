@@ -2,7 +2,6 @@
 
 use litellm_llms::{
     ErrorDetail,
-    base_llm::decisions::error::DecisionsRefusal,
     base_llm::decisions::transformation::{
         DecisionsResponseError, SentRequest, ir_to_systemone_response,
     },
@@ -27,10 +26,10 @@ use serde_json::Number;
 
 use crate::{
     Error,
-    prepare::{CallerFormat, PreparedCall},
+    credentials::{HostCredentials, UnsignedRequest},
+    prepare::PreparedCall,
     pricing::{PricedDecision, ReportedCost},
-    refuse,
-    types::{DecisionsReply, DecisionsResponseBody},
+    types::{CallerFormat, DecisionsReply, DecisionsResponseBody},
 };
 
 pub(crate) async fn send(
@@ -38,30 +37,21 @@ pub(crate) async fn send(
     interceptors: &impl Interceptors<Error>,
     observers: Option<&ObservationSender>,
     pricing: Option<&dyn TokenPricing>,
-    call: PreparedCall,
+    host: Option<&dyn HostCredentials>,
+    mut call: PreparedCall,
 ) -> Result<DecisionsReply, Error> {
     let provider = call.provider_name();
-    let body = call
-        .config
-        .transform_decisions_request(&call.model, &call.request)
-        .map_err(|error| {
-            refuse(DecisionsRefusal::CannotServe {
-                provider: provider.to_owned(),
-                reason: error.reason,
-            })
-        })?;
-    let headers = call.config.sign_request(
-        call.config.validate_environment(
-            &call.headers,
-            call.api_key.as_ref().map(SecretValue::expose),
-        ),
-        &call.api_base,
+    let body = call.provider_body()?;
+    let mut headers = call.config.validate_environment(
+        &call.headers,
+        call.api_key.as_ref().map(SecretValue::expose),
     );
+    headers.append(&mut call.auth_headers);
     let url = call.config.get_complete_url(&call.api_base, &call.model);
     let context = RequestContext {
         model: call.model.clone(),
         custom_llm_provider: provider.to_owned(),
-        optional_params: body.clone(),
+        optional_params: call.logged_body.take().unwrap_or_else(|| body.clone()),
         secret_fields: Vec::new(),
         api_key: call.api_key.clone(),
         host_transport: false,
@@ -72,12 +62,22 @@ pub(crate) async fn send(
         .await?;
     let sent_body =
         Bytes::from(serde_json::to_vec(&wire.body).map_err(litellm_http::Error::request_body)?);
-    let request = litellm_http::outbound::json_bytes(
-        &wire.url,
-        &wire.headers,
-        sent_body.clone(),
-        call.timeout,
-    )?;
+    let signed = match host {
+        Some(host) => {
+            let unsigned = UnsignedRequest {
+                api_base: &call.api_base,
+                url: &wire.url,
+                headers: &wire.headers,
+                body: &sent_body,
+                has_api_key: call.api_key.is_some(),
+            };
+            host.sign(call.provider, unsigned).await?
+        }
+        None => None,
+    };
+    let headers = signed.unwrap_or_else(|| call.config.sign_request(wire.headers, &call.api_base));
+    let request =
+        litellm_http::outbound::json_bytes(&wire.url, &headers, sent_body.clone(), call.timeout)?;
     let response = litellm_inference::outbound::send(request, http).await?;
     let status = response.status();
     let response_headers = response.headers().clone();

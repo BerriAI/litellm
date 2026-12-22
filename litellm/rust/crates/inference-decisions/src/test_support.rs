@@ -1,5 +1,6 @@
 //! Requests the inline tests prepare, sent to a deployment that is never called
 
+use futures_util::FutureExt;
 use serde_json::Value;
 
 use litellm_secret_value::SecretValue;
@@ -39,5 +40,7 @@ pub(crate) fn request(model: &str, body: DecisionsBody) -> DecisionsRequest {
 
 pub(crate) fn prepared(request: DecisionsRequest) -> Result<PreparedCall, Error> {
     let (provider, upstream_model) = prepare::provider(&request)?;
-    prepare::prepare(request, provider, upstream_model, &|_: &str| None)
+    prepare::prepare(request, provider, upstream_model, &|_: &str| None, None)
+        .now_or_never()
+        .expect("nothing to wait for without a host")
 }

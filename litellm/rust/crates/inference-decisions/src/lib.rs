@@ -1,5 +1,7 @@
 //! Decisions calls in Rust: the port of `litellm/decisions/call.py`
 
+pub mod credentials;
+pub mod route;
 pub mod types;
 pub use litellm_inference::Error;
 pub use prepare::reads_documents;
@@ -25,9 +27,12 @@ use litellm_cost::candidates::TokenPricing;
 use litellm_host::interceptors::Interceptors;
 use litellm_host::observation::ObservationSender;
 use litellm_http::media::MediaFetcher;
-use litellm_llms::base_llm::decisions::error::DecisionsRefusal;
+use litellm_llms::base_llm::{
+    decisions::error::DecisionsRefusal, ocr::settings::DEFAULT_MAX_DOWNLOAD_BYTES,
+};
 use litellm_secrets::source::SecretSource;
 
+use crate::credentials::HostCredentials;
 use crate::types::{DecisionsReply, DecisionsRequest};
 
 /// The Decisions route: checks a call, sends it to its provider, and answers in the caller's
@@ -36,9 +41,11 @@ use crate::types::{DecisionsReply, DecisionsRequest};
 pub struct DecisionsRoute {
     http: litellm_http::Client,
     media: MediaFetcher,
+    max_download_bytes: u64,
     auth: Arc<AuthServices>,
     secrets: Arc<dyn SecretSource>,
     pricing: Option<Arc<dyn TokenPricing>>,
+    host_credentials: Option<Arc<dyn HostCredentials>>,
 }
 
 impl DecisionsRoute {
@@ -51,15 +58,33 @@ impl DecisionsRoute {
         Self {
             http,
             media,
+            max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
             auth,
             secrets,
             pricing: None,
+            host_credentials: None,
         }
     }
 
     pub fn with_pricing(self, pricing: Arc<dyn TokenPricing>) -> Self {
         Self {
             pricing: Some(pricing),
+            ..self
+        }
+    }
+
+    /// The most bytes one remote image may take. Zero refuses every remote image
+    pub fn with_max_download_bytes(self, max_download_bytes: u64) -> Self {
+        Self {
+            max_download_bytes,
+            ..self
+        }
+    }
+
+    /// Without a host, a call only Python can authenticate is declined
+    pub fn with_host_credentials(self, credentials: Arc<dyn HostCredentials>) -> Self {
+        Self {
+            host_credentials: Some(credentials),
             ..self
         }
     }
@@ -94,21 +119,34 @@ impl DecisionsRoute {
         let run: BoxFuture<'_, Result<DecisionsReply, Error>> = Box::pin(async {
             let (provider, upstream_model) = prepare::provider(&request)?;
             let secrets = self.secrets.resolve(&provider.secret_names()).await?;
-            let call = prepare::prepare(request, provider, upstream_model, &*secrets)?;
+            let host = self.host_credentials.as_deref();
+            let call = prepare::prepare(request, provider, upstream_model, &*secrets, host).await?;
             litellm_inference::diagnostic::record_provider(&call.model, call.provider_name());
-            let call = images::checked(call, &self.media).await?;
+            let call = images::checked(call, &self.media, self.max_download_bytes).await?;
             let call = vertex::signed_in(call, &self.auth.vertex_login).await?;
+            let call = credentials::authorized(call, host).await?;
             handler::send(
                 &self.http,
                 interceptors,
                 observers,
                 self.pricing.as_deref(),
+                host,
                 call,
             )
             .await
         });
         litellm_inference::diagnostic::unary(run).await
     }
+}
+
+/// The ported provider `model` goes to and the model it is asked for there
+pub fn resolve<'a>(
+    model: &'a str,
+    custom_llm_provider: Option<&'a str>,
+) -> Option<(&'static str, &'a str)> {
+    prepare::ported(model, custom_llm_provider)
+        .ok()
+        .map(|(provider, model)| (provider.into(), model))
 }
 
 /// Whether the route serves a call to `model` itself, the decision it declines an unported

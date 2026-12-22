@@ -51,13 +51,13 @@ pub enum DecisionsRefusal {
         max: usize,
         got: usize,
     },
-    #[error("{provider} takes images of at most {max} bytes each, got one of {got} bytes")]
+    #[error("{provider} takes images of at most {} each, got one of {} bytes", byte_limit(*max), grouped(*got))]
     ImageTooLarge {
         provider: String,
         max: usize,
         got: usize,
     },
-    #[error("{provider} takes at most {max} bytes of images per request, got {got} bytes")]
+    #[error("{provider} takes at most {} of images per request, got {} bytes", byte_limit(*max), grouped(*got))]
     ImagesTooLarge {
         provider: String,
         max: usize,
@@ -87,6 +87,27 @@ pub enum ImageFetchFault {
     #[default]
     #[error("")]
     Unread,
+}
+
+fn byte_limit(bytes: usize) -> String {
+    format!(
+        "{} bytes ({} MiB)",
+        grouped(bytes),
+        bytes as f64 / 1_048_576.0
+    )
+}
+
+fn grouped(number: usize) -> String {
+    let digits = number.to_string();
+    let head = digits.len() % 3;
+    let (first, rest) = digits.split_at(head);
+    let groups = rest.as_bytes().chunks(3).map(String::from_utf8_lossy);
+    (!first.is_empty())
+        .then(|| first.into())
+        .into_iter()
+        .chain(groups)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// A request that breaks the Decisions format's own rules

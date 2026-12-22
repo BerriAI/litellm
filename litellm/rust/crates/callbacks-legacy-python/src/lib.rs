@@ -30,6 +30,16 @@ pub enum LoggingOperation {
     Responses,
     Messages,
     Ocr,
+    Decisions,
+    SystemOne,
+}
+
+impl LoggingOperation {
+    /// Both Decisions formats log alike: Python records the provider body as the input and passes
+    /// no optional params, and never records the reply
+    pub(crate) fn is_decision(self) -> bool {
+        matches!(self, Self::Decisions | Self::SystemOne)
+    }
 }
 
 #[cfg(test)]

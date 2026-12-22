@@ -165,7 +165,7 @@ mod tests {
     #[case::cloudflare(DecisionsProvider::Cloudflare, &["CLOUDFLARE_ACCOUNT_ID"])]
     #[case::azure(
         DecisionsProvider::Azure,
-        &["AZURE_OPENAI_API_KEY", "AZURE_API_KEY", "AZURE_API_BASE"]
+        &["AZURE_API_BASE"]
     )]
     #[case::databricks(
         DecisionsProvider::Databricks,

@@ -110,7 +110,7 @@ pub(crate) fn asset(reference: &str, asset: &DecisionsAsset) -> Result<(), Reque
 pub(crate) fn with_known_prompt_cache_settings(
     mut request: OpenAIDecisionRequest,
 ) -> OpenAIDecisionRequest {
-    let is_listed_ttl = |ttl: &String| matches!(ttl.as_str(), "30m" | "12h");
+    let is_listed_ttl = |ttl: &String| is_known_ttl(Some(ttl));
     if let OpenAIDecisionInput::Messages(messages) = &mut request.input {
         for message in messages {
             let OpenAIDecisionContent::Parts(parts) = &mut message.content else {
@@ -135,7 +135,7 @@ pub(crate) fn with_known_prompt_cache_settings(
     OpenAIDecisionRequest {
         prompt_cache_key: request
             .prompt_cache_key
-            .filter(|key| key.chars().count() <= MAX_PROMPT_CACHE_KEY_CHARS),
+            .filter(|key| is_prompt_cache_key(key)),
         prompt_cache_options: request.prompt_cache_options.map(|options| {
             OpenAIDecisionPromptCacheOptions {
                 mode: options
@@ -147,6 +147,47 @@ pub(crate) fn with_known_prompt_cache_settings(
         }),
         ..request
     }
+}
+
+pub(crate) fn is_prompt_cache_key(key: &str) -> bool {
+    key.chars().count() <= MAX_PROMPT_CACHE_KEY_CHARS
+}
+
+/// Whether every breakpoint and option holds only what the API lists. `drop_params` trims the rest
+pub(crate) fn has_known_prompt_cache_fields(request: &OpenAIDecisionRequest) -> bool {
+    let options = request.prompt_cache_options.as_ref().is_none_or(|options| {
+        matches!(
+            options.mode.as_deref(),
+            None | Some("implicit" | "explicit")
+        ) && is_known_ttl(options.ttl.as_deref())
+            && options.extra.is_empty()
+    });
+    let OpenAIDecisionInput::Messages(messages) = &request.input else {
+        return options;
+    };
+    options
+        && messages
+            .iter()
+            .filter_map(|message| match &message.content {
+                OpenAIDecisionContent::Parts(parts) => Some(parts),
+                OpenAIDecisionContent::Text(_) => None,
+            })
+            .flatten()
+            .filter_map(|part| match part {
+                OpenAIDecisionContentPart::InputText(text) => text.prompt_cache_breakpoint.as_ref(),
+                OpenAIDecisionContentPart::InputImage(image) => {
+                    image.prompt_cache_breakpoint.as_ref()
+                }
+                OpenAIDecisionContentPart::InputFile(_)
+                | OpenAIDecisionContentPart::InputJson(_) => None,
+            })
+            .all(|breakpoint| {
+                is_known_ttl(breakpoint.ttl.as_deref()) && breakpoint.extra.is_empty()
+            })
+}
+
+fn is_known_ttl(ttl: Option<&str>) -> bool {
+    matches!(ttl, None | Some("30m" | "12h"))
 }
 
 /// An RFC 9110 token name and a visible-ASCII value, the value's surrounding spaces and tabs
