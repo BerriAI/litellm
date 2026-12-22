@@ -10,9 +10,12 @@ from litellm.proxy.management_endpoints.user_agent_analytics_endpoints import (
     ActiveUsersAnalyticsResponse,
     DistinctTagResponse,
     DistinctTagsResponse,
+    PerUserAnalyticsResponse,
+    PerUserMetrics,
     TagActiveUsersResponse,
     get_daily_active_users,
     get_distinct_user_agent_tags,
+    get_per_user_analytics,
 )
 
 
@@ -52,3 +55,62 @@ async def test_daily_active_users_forwards_each_tag_filter_as_a_query_parameter(
     sql_query, *params = prisma.db.query_raw.await_args.args
     assert params[2:] == ["User-Agent:curl", "prod"]
     assert "dts.tag = $3 OR dts.tag = $4" in sql_query
+
+
+@pytest.mark.asyncio
+async def test_per_user_analytics_pages_users_by_successful_requests_and_binds_tag_filters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prisma: Final = _prisma_returning(
+        [
+            {
+                "user_id": "bob",
+                "user_email": None,
+                "user_agent": None,
+                "successful_requests": 4,
+                "failed_requests": 0,
+                "total_requests": 4,
+                "total_tokens": "120",
+                "spend": "0.2",
+            },
+            {
+                "user_id": "alice",
+                "user_email": "alice@example.com",
+                "user_agent": "User-Agent: opencode",
+                "successful_requests": 6,
+                "failed_requests": 1,
+                "total_requests": 7,
+                "total_tokens": "180",
+                "spend": "0.3",
+            },
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+
+    response: Final = await get_per_user_analytics(
+        tag_filter=None,
+        tag_filters=["User-Agent: opencode", "User-Agent: curl"],
+        page=1,
+        page_size=1,
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
+
+    assert response == PerUserAnalyticsResponse(
+        results=[
+            PerUserMetrics(
+                user_id="alice",
+                user_email="alice@example.com",
+                user_agent="User-Agent: opencode",
+                successful_requests=6,
+                failed_requests=1,
+                total_requests=7,
+                total_tokens=180,
+                spend=0.3,
+            )
+        ],
+        total_count=2,
+        page=1,
+        page_size=1,
+        total_pages=2,
+    )
+    assert prisma.db.query_raw.await_args.args[3:] == ("User-Agent: opencode", "User-Agent: curl")
