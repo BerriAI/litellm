@@ -60728,7 +60728,7 @@
         "output_cost_per_token": 0.0
     },
     "together_ai/black-forest-labs/FLUX.2-dev": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60736,7 +60736,7 @@
         "source": "https://www.together.ai/pricing"
     },
     "together_ai/openai/gpt-image-1.5": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60744,7 +60744,7 @@
         "source": "https://www.together.ai/pricing"
     },
     "together_ai/ByteDance-Seed/Seedream-3.0": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60752,7 +60752,7 @@
         "source": "https://www.together.ai/pricing"
     },
     "together_ai/ByteDance-Seed/Seedream-4.0": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60760,7 +60760,7 @@
         "source": "https://www.together.ai/pricing"
     },
     "together_ai/Rundiffusion/Juggernaut-Lightning-Flux": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60768,7 +60768,7 @@
         "source": "https://www.together.ai/pricing"
     },
     "together_ai/ideogram/ideogram-3.0": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60776,7 +60776,7 @@
         "source": "https://www.together.ai/pricing"
     },
     "together_ai/google/gemini-3-pro-image": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60784,7 +60784,7 @@
         "source": "https://www.together.ai/pricing"
     },
     "together_ai/stabilityai/stable-diffusion-xl-base-1.0": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60792,7 +60792,7 @@
         "source": "https://www.together.ai/pricing"
     },
     "together_ai/google/flash-image-2.5": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60800,7 +60800,7 @@
         "source": "https://www.together.ai/pricing"
     },
     "together_ai/RunDiffusion/Juggernaut-pro-flux": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60808,7 +60808,7 @@
         "source": "https://www.together.ai/pricing"
     },
     "together_ai/Qwen/Qwen-Image": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60816,7 +60816,7 @@
         "source": "https://www.together.ai/pricing"
     },
     "together_ai/google/flash-image-3.1": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60824,7 +60824,7 @@
         "source": "https://www.together.ai/pricing"
     },
     "together_ai/ideogram/ideogram-4.0": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60832,7 +60832,7 @@
         "source": "https://www.together.ai/pricing"
     },
     "together_ai/openai/gpt-image-2": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60840,7 +60840,7 @@
         "source": "https://www.together.ai/pricing"
     },
     "together_ai/prunaai/p-image-ideogram": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60869,7 +60869,7 @@
         "source": "https://www.together.ai/pricing"
     },
     "together_ai/cartesia/sonic-3": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "input_cost_per_character": 0.000065,
         "litellm_provider": "together_ai",
@@ -60895,7 +60895,7 @@
         "source": "https://www.together.ai/pricing"
     },
     "together_ai/ByteDance/Seedream-5.0-lite": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60903,7 +60903,7 @@
         "source": "https://api.together.ai/v1/models"
     },
     "together_ai/Qwen/Qwen-Image-2.0": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60911,7 +60911,7 @@
         "source": "https://api.together.ai/v1/models"
     },
     "together_ai/Qwen/Qwen-Image-2.0-Pro": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60919,7 +60919,7 @@
         "source": "https://api.together.ai/v1/models"
     },
     "together_ai/Wan-AI/Wan2.6-image": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60927,7 +60927,7 @@
         "source": "https://api.together.ai/v1/models"
     },
     "together_ai/black-forest-labs/FLUX.1-kontext-max": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60935,7 +60935,7 @@
         "source": "https://api.together.ai/v1/models"
     },
     "together_ai/black-forest-labs/FLUX.1-kontext-pro": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60943,7 +60943,7 @@
         "source": "https://api.together.ai/v1/models"
     },
     "together_ai/black-forest-labs/FLUX.1.1-pro": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60951,7 +60951,7 @@
         "source": "https://api.together.ai/v1/models"
     },
     "together_ai/black-forest-labs/FLUX.2-flex": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60959,7 +60959,7 @@
         "source": "https://api.together.ai/v1/models"
     },
     "together_ai/black-forest-labs/FLUX.2-max": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60967,7 +60967,7 @@
         "source": "https://api.together.ai/v1/models"
     },
     "together_ai/black-forest-labs/FLUX.2-pro": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -60975,7 +60975,7 @@
         "source": "https://api.together.ai/v1/models"
     },
     "together_ai/google/flash-image-3.1-lite": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "litellm_provider": "together_ai",
         "mode": "image_generation",
@@ -61180,7 +61180,7 @@
         "supports_vision": true
     },
     "together_ai/Qwen/Qwen3.6-Plus": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "input_cost_per_token": 5e-07,
         "litellm_provider": "together_ai",
@@ -61195,7 +61195,7 @@
     },
     "together_ai/Qwen/Qwen3.7-Max": {
         "cache_read_input_token_cost": 5e-07,
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "input_cost_per_token": 2.5e-06,
         "litellm_provider": "together_ai",
@@ -61209,7 +61209,7 @@
         "supports_response_schema": true
     },
     "together_ai/Qwen/Qwen3.7-Plus": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "input_cost_per_token": 3.2e-07,
         "litellm_provider": "together_ai",
@@ -84567,7 +84567,7 @@
         "supports_vision": true
     },
     "together_ai/Qwen/Qwen3.8-Flash": {
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "together_ai",
@@ -125944,7 +125944,7 @@
     },
     "together_ai/Qwen/Qwen4-Max": {
         "cache_read_input_token_cost": 7.5e-08,
-        "deprecation_date": "2026-12-18",
+        "deprecation_date": "2027-01-04",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
         "input_cost_per_token": 1.5e-06,
         "litellm_provider": "together_ai",
