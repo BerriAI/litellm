@@ -299,6 +299,7 @@ impl RequestSigner for SigV4Signer {
             Error::ExpiredCredentials
             | Error::Credentials { .. }
             | Error::ProfileNotFound { .. }
+            | Error::SsoLogin { .. }
             | Error::WebIdentityTokenReference
             | Error::MissingWebIdentityToken
             | Error::WebIdentityToken(_)

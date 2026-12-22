@@ -3549,6 +3549,7 @@ dependencies = [
  "aws-credential-types",
  "aws-lc-rs",
  "aws-runtime",
+ "aws-sdk-sso",
  "aws-sdk-sts",
  "aws-sigv4",
  "aws-smithy-runtime-api",
