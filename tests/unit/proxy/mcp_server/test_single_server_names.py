@@ -341,6 +341,71 @@ async def test_single_server_endpoint_keeps_the_prefix_on_a_tool_whose_name_anot
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", _SINGLE_SERVER_PATHS)
+@pytest.mark.parametrize(
+    ("by_group", "by_server", "name", "ran"),
+    [
+        pytest.param(True, False, "github-post", ("github", "post"), id="granted-the-group"),
+        pytest.param(False, True, "demo-free", ("demo", "free"), id="granted-the-server"),
+        pytest.param(True, True, "demo-free", ("demo", "free"), id="granted-both"),
+    ],
+)
+async def test_a_url_name_shared_with_an_access_group_keeps_prefixes(
+    path: str, by_group: bool, by_server: bool, name: str, ran: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream: Final = _FakeUpstream({"demo": ("free",), "github": ("post",)})
+    demo: Final = _http_server("demo", {"allow_all_keys": False})
+    github: Final = _http_server("github", {"allow_all_keys": False, "access_groups": ["demo"]})
+    grant: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="p",
+        mcp_access_groups=["demo"] if by_group else [],
+        mcp_servers=[demo.server_id] if by_server else [],
+    )
+    async with _single_server_gateway(monkeypatch, upstream, [demo, github], grant=grant) as client:
+        assert await client.names(path) == [name]
+        await client.call(path, name)
+        assert upstream.ran == [ran]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", _SINGLE_SERVER_PATHS)
+async def test_an_access_group_holding_only_the_named_server_leaves_names_unprefixed(
+    path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream: Final = _FakeUpstream({"demo": ("free",)})
+    server: Final = _http_server("demo", {"allow_all_keys": False, "access_groups": ["demo"]})
+    grant: Final = LiteLLM_ObjectPermissionTable(object_permission_id="p", mcp_access_groups=["demo"])
+    async with _single_server_gateway(monkeypatch, upstream, [server], grant=grant) as client:
+        assert await client.names(path) == ["free"]
+        await client.call(path, "free")
+        assert upstream.ran == [("demo", "free")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", _SINGLE_SERVER_PATHS)
+@pytest.mark.parametrize(
+    ("granted", "name", "ran"),
+    [
+        pytest.param("crm", "crm-free", ("demo", "free"), id="granted-the-first"),
+        pytest.param("ops", "ops-post", ("github", "post"), id="granted-the-second"),
+    ],
+)
+async def test_a_url_name_that_two_servers_answer_to_keeps_prefixes(
+    path: str, granted: str, name: str, ran: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream: Final = _FakeUpstream({"demo": ("free",), "github": ("post",)})
+    servers: Final = {
+        "crm": _http_server("demo", {"alias": "crm", "allow_all_keys": False}),
+        "ops": _http_server("demo", {"alias": "ops", "allow_all_keys": False, "url": "http://upstream/github/mcp"}),
+    }
+    grant: Final = LiteLLM_ObjectPermissionTable(object_permission_id="p", mcp_servers=[servers[granted].server_id])
+    async with _single_server_gateway(monkeypatch, upstream, tuple(servers.values()), grant=grant) as client:
+        assert await client.names(path) == [name]
+        await client.call(path, name)
+        assert upstream.ran == [ran]
+
+
+@pytest.mark.asyncio
 async def test_single_server_endpoint_applies_a_keys_tool_allow_list(monkeypatch: pytest.MonkeyPatch) -> None:
     upstream: Final = _FakeUpstream({"demo": ("free", "demo-free")})
     server: Final = _http_server("demo", {"allow_all_keys": False})
