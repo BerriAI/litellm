@@ -227,3 +227,19 @@ def test_model_cost_document_moves_with_a_write(monkeypatch: pytest.MonkeyPatch)
     assert moved != version
     assert document is not None
     assert "claude-test-document-write" in document
+
+
+def test_a_registered_flag_stays_above_the_rows_config_object_in_the_document(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    _flag_model(monkeypatch, "claude-test-registered-flag")
+    litellm.model_cost["claude-test-registered-flag"]["anthropic_chat_model_config"] = {
+        "supports_adaptive_thinking": True,
+        "supports_output_config": True,
+    }
+    litellm.register_model({"claude-test-registered-flag": {"supports_adaptive_thinking": False}})
+
+    _, document = model_cost_document(None)
+
+    assert document is not None
+    assert document["claude-test-registered-flag"]["supports_adaptive_thinking"] is False
+    assert document["claude-test-registered-flag"]["anthropic_chat_model_config"] == {"supports_output_config": True}
