@@ -46,6 +46,7 @@ from litellm.litellm_core_utils.model_param_helper import (
     embeds_thought_signature_in_tool_call_id,
     peek_reasoning_summary_aliases,
 )
+from litellm.litellm_core_utils.per_call_pricing import unmarked_model_info
 from litellm.llms.base_llm.embedding.transformation import extra_body_for_inputs, has_request_items
 from litellm.types.caching import *
 from litellm.types.caching import CallerMessageCount
@@ -946,7 +947,7 @@ class Cache:
             ),
         )
         metadata, litellm_metadata, params_metadata, params_litellm_metadata = metadata_sources
-        call_model_info: Final[object] = kwargs.get("model_info")
+        call_model_info: Final[object] = unmarked_model_info(kwargs.get("model_info"))
         routed_source: Final = next(
             (
                 source
