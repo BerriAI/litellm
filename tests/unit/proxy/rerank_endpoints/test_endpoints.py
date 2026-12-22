@@ -256,6 +256,24 @@ async def test_a_guardrails_retry_after_reaches_the_client_under_the_proxys_head
 
 
 @pytest.mark.asyncio
+async def test_a_routing_callbacks_proxy_exception_keeps_its_retry_after(monkeypatch: pytest.MonkeyPatch):
+    refusal: Final = ProxyException(
+        message="capacity_limit",
+        type="throttling_error",
+        param=None,
+        code=429,
+        headers={"Retry-After": "17", "X-Test-Reason": "capacity_limit", "Authorization": "<CALLBACK_CREDENTIAL>"},
+    )
+
+    error: Final = await _rerank_failure(
+        refusal, raised_before_routing=False, monkeypatch=monkeypatch, headers=((b"x-litellm-call-id", b"call-1"),)
+    )
+
+    assert error.code == "429"
+    assert error.headers == {"Retry-After": "17", "X-Test-Reason": "capacity_limit", "x-litellm-call-id": "call-1"}
+
+
+@pytest.mark.asyncio
 async def test_a_rejection_raised_before_routing_keeps_its_own_status(monkeypatch: pytest.MonkeyPatch):
     """A ProxyException stores its status as the string ``code``, which the tail used to
     miss and rewrap as a 500 while keeping the 4xx type and param."""

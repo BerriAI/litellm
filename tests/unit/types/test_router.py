@@ -386,7 +386,7 @@ def test_server_owned_registry_includes_anthropic_openai_and_oauth_token_exchang
         + oauth_token_exchange_litellm_params
         + github_copilot_oauth_litellm_params
         + provider_oauth_litellm_params
-        + ("chatgpt_auth_file",)
+        + ("anthropic_auth_type", "chatgpt_auth_file")
     )
     assert set(openai_wif_litellm_params) == {
         "openai_identity_provider_id",

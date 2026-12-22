@@ -567,8 +567,11 @@ def test_shipped_rules_flag_unmapped_fable_as_always_on_thinking(shipped_cost_ma
 @pytest.mark.parametrize(
     ("model", "provider", "expected"),
     [
-        ("claude-sonnet-5-7", "anthropic", {"type": "between_tools"}),
-        ("claude-sonnet-6", "anthropic", {"type": "between_tools"}),
+        ("in.anthropic.claude-sonnet-5-5", "bedrock_converse", {"type": "between_tools"}),
+        ("claude-sonnet-5-6-20261221", "anthropic", None),
+        ("eu.anthropic.claude-sonnet-5-6", "bedrock_converse", None),
+        ("claude-sonnet-5-7", "anthropic", None),
+        ("claude-sonnet-6", "anthropic", None),
         ("claude-opus-5-7", "anthropic", None),
         ("in.anthropic.claude-opus-5-5", "bedrock_converse", None),
         ("claude-haiku-5-7", "anthropic", {"type": "disabled"}),

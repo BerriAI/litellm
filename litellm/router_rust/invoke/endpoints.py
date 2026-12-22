@@ -2158,14 +2158,34 @@ class RustEndpoints:
         if name in _CONTAINER_ENDPOINTS:
             return await self._containers(plan, custom_llm_provider, kwargs)
         if name in _RESPONSE_ID_ENDPOINTS:
+            from litellm.exceptions import BadRequestError, NotFoundError
             from litellm.responses.utils import ResponsesAPIRequestUtils
+            from litellm.types.router import RouterErrors
 
             model_id: Final = ResponsesAPIRequestUtils.get_model_id_from_response_id(kwargs.get("response_id"))  # pyright: ignore[reportArgumentType]  # any id the caller sends
             if model_id is not None:
                 kwargs[  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
                     "model"
                 ] = model_id
-            return await self._ageneric(plan, kwargs)
+            try:
+                return await self._ageneric(plan, kwargs)
+            except BadRequestError as error:
+                response_id: Final = kwargs.get("response_id")
+                refused_for_no_model: Final = (
+                    kwargs.get("model") is None
+                    and not error.llm_provider
+                    and error.message.endswith(f"model=None. {RouterErrors.no_healthy_deployments.value}")
+                )
+                if name == "acompact_responses" or response_id is None or not refused_for_no_model:
+                    raise
+                raise NotFoundError(
+                    message=(
+                        f"Response '{response_id}' not found. LiteLLM cannot tell which deployment holds this response id, "
+                        "so it was not sent to a provider"
+                    ),
+                    model=None,
+                    llm_provider=custom_llm_provider,
+                ) from error
         if name in _VECTOR_STORE_ENDPOINTS:
             return await self._vector_stores(name, plan, custom_llm_provider, kwargs)
         if name in _INTERACTION_ENDPOINTS or name == "create_interaction":
@@ -2179,7 +2199,7 @@ class RustEndpoints:
                 kwargs[  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
                     "client"
                 ] = client
-            return await self._ageneric(plan, kwargs, passthrough=True)
+            return await self._ageneric(plan, kwargs, passthrough=True, keep_filter_refusal=True)
         return await self._ageneric(plan, kwargs)
 
     async def generic(self, plan: Plan, request: Mapping[str, object]) -> object:
@@ -2194,6 +2214,7 @@ class RustEndpoints:
         kwargs: Mapping[str, object],
         *,
         passthrough: bool = False,
+        keep_filter_refusal: bool = False,
     ) -> object:
         """`_ageneric_api_call_with_fallbacks`."""
         if "model" not in kwargs:
@@ -2203,7 +2224,12 @@ class RustEndpoints:
             sent: Final = without(prepared, *ROUTING_KEYS)
             return await self._direct(plan.host_op, {"model": name, **sent})
 
-        return await self._core.drive(plan, kwargs, passthrough=passthrough_call if passthrough else None)
+        return await self._core.drive(
+            plan,
+            kwargs,
+            {"keep_callback_filter_refusal": True} if keep_filter_refusal else None,
+            passthrough=passthrough_call if passthrough else None,
+        )
 
     def _sync_factory(self, name: str, plan: Plan) -> Callable[..., object]:
         is_vector_store: Final = name.startswith("vector_store_")

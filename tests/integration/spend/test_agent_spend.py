@@ -2,12 +2,16 @@ import json
 import uuid
 from hashlib import sha256
 from itertools import chain
+from pathlib import Path
 from typing import Final
 
 import httpx
+import litellm
 import pytest
+import yaml
 from integration._support.client import Gateway, eventually
 from integration._support.database import read_rows
+from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, wire_server
 from integration.compatibility._a2a_peers import legacy_send, peer, register, sse_frames
 from pydantic import BaseModel, JsonValue
@@ -332,3 +336,141 @@ def test_a2a_calls_that_reuse_a_jsonrpc_id_each_get_their_own_spend_row(
         )
         call_ids: Final = {response.headers["x-litellm-call-id"] for response in responses}
         assert {row["request_id"] for row in rows} == call_ids and len(call_ids) == 2, (rows, call_ids)
+
+
+_STREAM_ENDINGS: Final[dict[str, dict[str, JsonValue]]] = {
+    "completed": {
+        "result": {
+            "kind": "status-update",
+            "taskId": "t1",
+            "contextId": "c1",
+            "status": {"state": "completed"},
+            "final": True,
+        }
+    },
+    "upstream_error": {"error": {"code": -32603, "message": "Internal error"}},
+}
+
+
+@pytest.mark.parametrize("ending", tuple(_STREAM_ENDINGS))
+def test_a2a_stream_bills_every_bedrock_guardrail_scan_whether_the_stream_completes_or_fails(
+    gateway: Gateway, tmp_path: Path, ending: str
+) -> None:
+    marker: Final = "a2ascan" + uuid.uuid4().hex[:12]
+    chunks: Final = 3
+    units_per_scan: Final = 2
+    unit_price: Final = litellm.model_cost["bedrock/guardrails"]["guardrail_cost_per_unit"][
+        "sensitiveInformationPolicyUnits"
+    ]
+
+    def guardrail(request: Request) -> Reply:
+        return Reply(
+            body=json.dumps(
+                {
+                    "action": "NONE",
+                    "outputs": [],
+                    "assessments": [],
+                    "usage": {"sensitiveInformationPolicyUnits": units_per_scan},
+                }
+            ).encode()
+        )
+
+    def upstream(request: Request) -> Reply:
+        if request.method == "GET":
+            return Reply(body=json.dumps(_peer_card(peer.url, marker)).encode())
+        request_id: Final = json.loads(request.body)["id"]
+        events: Final = (
+            *(
+                {
+                    "result": {
+                        "kind": "artifact-update",
+                        "taskId": "t1",
+                        "contextId": "c1",
+                        "append": index > 0,
+                        "artifact": {"artifactId": "a1", "parts": [{"kind": "text", "text": f"part {index}. "}]},
+                    }
+                }
+                for index in range(chunks)
+            ),
+            _STREAM_ENDINGS[ending],
+        )
+        return Reply(
+            content_type="text/event-stream",
+            chunks=tuple(
+                f"data: {json.dumps({'jsonrpc': '2.0', 'id': request_id, **event})}\n\n".encode() for event in events
+            ),
+        )
+
+    with wire_server(guardrail) as policy, wire_server(upstream) as peer:
+        config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+        config["guardrails"] = [
+            {
+                "guardrail_name": marker,
+                "litellm_params": {
+                    "guardrail": "bedrock",
+                    "mode": "post_call",
+                    "guardrailIdentifier": "synthetic" + marker,
+                    "guardrailVersion": "DRAFT",
+                    "aws_region_name": "us-east-1",
+                    "aws_access_key_id": "synthetic-access-key",
+                    "aws_secret_access_key": "synthetic-secret",
+                    "aws_bedrock_runtime_endpoint": policy.url,
+                    "streaming_sampling_rate": 1,
+                    "streaming_buffer_until_moderated": False,
+                },
+            }
+        ]
+        path: Final = tmp_path / "a2a-bedrock-scan.yaml"
+        path.write_text(yaml.safe_dump(config))
+        with owned_proxy(gateway, tmp_path, {}, config=path) as candidate, candidate.scenario() as scenario:
+            created: Final = candidate.request(
+                "POST",
+                "/v1/agents",
+                {
+                    "agent_name": marker,
+                    "agent_card_params": _peer_card(peer.url, marker),
+                    "litellm_params": {"guardrails": [marker]},
+                },
+            )
+            assert created.status_code == 200, created.text
+            key: Final = scenario.key()
+            digest: Final = sha256(key.encode()).hexdigest()
+            with candidate.client.stream(
+                "POST",
+                f"/a2a/{created.json()['agent_id']}",
+                headers={"Authorization": f"Bearer {key}", "Accept": "text/event-stream"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": marker,
+                    "method": "message/stream",
+                    "params": {"message": {**_MESSAGE_V03, "messageId": marker + "-in"}},
+                },
+            ) as streamed:
+                text: Final = streamed.read().decode()
+                assert streamed.status_code == 200, text
+            assert text.count('"artifact-update"') == chunks, text
+            assert ('"code": -32603' in text) == (ending == "upstream_error"), text
+            assert len(policy.drain()) == chunks, "each streamed chunk is one Bedrock scan"
+
+            expected: Final = chunks * units_per_scan * unit_price
+            logs: Final = eventually(
+                lambda: read_rows(
+                    'SELECT spend, status FROM "LiteLLM_SpendLogs" WHERE api_key=%s',
+                    (digest,),
+                    database_url=candidate.database_url,
+                ),
+                lambda rows: len(rows) == 1,
+                seconds=70,
+            )
+            assert logs[0]["status"] == ("failure" if ending == "upstream_error" else "success"), logs
+            assert float(logs[0]["spend"]) == pytest.approx(expected), logs
+            keys: Final = eventually(
+                lambda: read_rows(
+                    'SELECT spend FROM "LiteLLM_VerificationToken" WHERE token=%s',
+                    (digest,),
+                    database_url=candidate.database_url,
+                ),
+                lambda rows: len(rows) == 1 and float(rows[0]["spend"]) > 0,
+                seconds=70,
+            )
+            assert float(keys[0]["spend"]) == pytest.approx(expected), keys
