@@ -230,7 +230,7 @@ AGENT_UNSUPPORTED_PARAMS: Final = {
 }
 
 
-@pytest.mark.parametrize("endpoint_source", ["api_base", "env"])
+@pytest.mark.parametrize("endpoint_source", ["api_base", "env", "global"])
 @respx.mock
 def test_completion_to_an_agent_endpoint_drops_tools_and_seed_when_drop_params_is_set(
     monkeypatch: pytest.MonkeyPatch, endpoint_source: str
@@ -238,6 +238,8 @@ def test_completion_to_an_agent_endpoint_drops_tools_and_seed_when_drop_params_i
     monkeypatch.delenv("GRADIENT_AI_AGENT_ENDPOINT", raising=False)
     if endpoint_source == "env":
         monkeypatch.setenv("GRADIENT_AI_AGENT_ENDPOINT", AGENT_ENDPOINT)
+    if endpoint_source == "global":
+        monkeypatch.setattr(litellm, "api_base", AGENT_ENDPOINT)
     route: Final = respx.post(f"{AGENT_ENDPOINT}/api/v1/chat/completions").mock(
         return_value=httpx.Response(
             200,
@@ -271,11 +273,14 @@ def test_completion_to_an_agent_endpoint_drops_tools_and_seed_when_drop_params_i
     assert response.choices[0].message.content == "Sunny"
 
 
+@pytest.mark.parametrize("endpoint_source", ["api_base", "global"])
 @respx.mock
 def test_completion_to_an_agent_endpoint_rejects_tools_and_seed_without_drop_params(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, endpoint_source: str
 ) -> None:
     monkeypatch.delenv("GRADIENT_AI_AGENT_ENDPOINT", raising=False)
+    if endpoint_source == "global":
+        monkeypatch.setattr(litellm, "api_base", AGENT_ENDPOINT)
     route: Final = respx.post(f"{AGENT_ENDPOINT}/api/v1/chat/completions").mock(return_value=httpx.Response(200))
 
     with pytest.raises(litellm.UnsupportedParamsError, match="seed"):
@@ -283,7 +288,7 @@ def test_completion_to_an_agent_endpoint_rejects_tools_and_seed_without_drop_par
             model="gradient_ai/agent",
             messages=AGENT_MESSAGES,
             api_key="test-key",
-            api_base=AGENT_ENDPOINT,
+            api_base=AGENT_ENDPOINT if endpoint_source == "api_base" else None,
             **AGENT_UNSUPPORTED_PARAMS,
         )
 

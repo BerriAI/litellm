@@ -28,7 +28,7 @@ def _agent_endpoint(api_base: object) -> str | None:
 
 
 def _params_for_endpoint(
-    model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
+    model: str, api_base: str | None, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
 ) -> Mapping[str, object]:
     allowed: Final = litellm_params.get("allowed_openai_params")
     unsupported: Final = [
@@ -36,7 +36,7 @@ def _params_for_endpoint(
         for param in SERVERLESS_ONLY_PARAMS
         if param in optional_params and not (isinstance(allowed, list) and param in allowed)
     ]
-    if not unsupported or _agent_endpoint(litellm_params.get("api_base")) is None:
+    if not unsupported or _agent_endpoint(api_base) is None:
         return optional_params
     if litellm.drop_params is not True and litellm_params.get("drop_params") is not True:
         raise UnsupportedParamsError(
@@ -185,17 +185,12 @@ class GradientAIConfig(OpenAILikeChatConfig):
         )
         return optional_params
 
-    def transform_request(
-        self,
-        model: str,
-        messages: list[AllMessageValues],  # mutable-ok: overrides the base config's transform_request contract
-        optional_params: dict[str, object],  # mutable-ok: overrides the base config's transform_request contract
-        litellm_params: dict[str, object],  # mutable-ok: overrides the base config's transform_request contract
-        headers: dict[str, object],  # mutable-ok: overrides the base config's transform_request contract
-    ) -> dict[str, object]:  # mutable-ok: the handler adds to the request body it gets back
-        return super().transform_request(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the parent returns a bare dict
-            model, messages, dict(_params_for_endpoint(model, optional_params, litellm_params)), litellm_params, headers
-        )
-
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
-        return replace(target, api_base=litellm.api_base or target.api_base)
+        api_base: Final = litellm.api_base or target.api_base
+        return replace(
+            target,
+            api_base=api_base,
+            optional_params=dict(
+                _params_for_endpoint(target.model, api_base, target.optional_params, target.litellm_params)
+            ),
+        )
