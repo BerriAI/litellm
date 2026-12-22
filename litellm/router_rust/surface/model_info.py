@@ -477,7 +477,7 @@ class HostModelInfo:
                     llm_provider,
                     _configured_deployment_id(deployment),
                     group.params[int(str(step["index"]))].model,
-                    model_info,
+                    self._priced_model_info(group, int(str(step["index"])), model_info),
                     resolve_vertex_location_for_cost(
                         llm_provider, deployment.get("litellm_params"), None, litellm_model
                     ),
@@ -510,6 +510,27 @@ class HostModelInfo:
                 return None if intersected is None else list(intersected)
             case _:
                 return self._answer_model_info_lookup(step, wire)
+
+    def _priced_model_info(
+        self, group: "_GroupBuild", index: int, model_info: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        """The model info a deployment's own prices are read from: in a group that mixes providers the limits
+        come from the bare row, while each deployment is still billed under its provider's row"""
+        deployment: Final = group.model_list[index]
+        provider_row: Final = _provider_base_model_row(deployment)
+        model_id: Final = _configured_deployment_id(deployment)
+        if not provider_row or group.provider_base_model_rows[index] or model_id is None:
+            return model_info
+        try:
+            priced: Final = self._core_get_deployment_model_info(
+                model_id=model_id,
+                model_name=group.params[index].model,
+                provider_base_model_row=provider_row,
+                ignore_unreadable_mode=True,
+            )
+        except Exception:  # noqa: BLE001  # the group still answers with the row it resolved
+            return model_info
+        return model_info if priced is None else priced
 
     def _group_deployment(self, group: "_GroupBuild", index: int, wire: "_Wire") -> Mapping[str, object]:
         """A group deployment's model info (None when it fails), whether the catalog maps it, and its

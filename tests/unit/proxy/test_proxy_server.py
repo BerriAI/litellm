@@ -3679,18 +3679,20 @@ def test_model_info_reads_unprefixed_base_model_under_the_deployment_provider(
 
 
 @pytest.mark.parametrize(
-    ("sibling", "expected_keys", "expected_max_input_tokens"),
+    ("sibling", "expected_keys", "expected_max_input_tokens", "expected_input_prices"),
     [
         pytest.param(
             {"litellm_params": {"model": "openai/base-model-60121"}, "model_info": {"base_model": "base-model-60121"}},
             ("base-model-60121",),
             2000,
+            {("github_copilot", 1e-06), ("openai", 3e-06)},
             id="another provider's deployment keeps the group on the row both providers serve",
         ),
         pytest.param(
             {"litellm_params": {"model": "base-model-60121", "custom_llm_provider": "openai"}, "model_info": {}},
             ("base-model-60121",),
             2000,
+            {("github_copilot", 1e-06), ("openai", 3e-06)},
             id="another provider's deployment without a base_model keeps the group on the bare row",
         ),
         pytest.param(
@@ -3700,6 +3702,7 @@ def test_model_info_reads_unprefixed_base_model_under_the_deployment_provider(
             },
             ("github_copilot/base-model-60121",),
             5000,
+            {("github_copilot", 1e-06)},
             id="a second deployment of the same provider reads the provider row",
         ),
     ],
@@ -3709,6 +3712,7 @@ def test_group_reads_the_provider_row_only_when_one_provider_serves_every_deploy
     sibling: Mapping[str, Mapping[str, object]],
     expected_keys: tuple[str, ...],
     expected_max_input_tokens: int,
+    expected_input_prices: set[tuple[str, float]],
 ) -> None:
     from litellm.proxy.proxy_server import get_model_group_info
     from litellm.proxy.utils import create_model_info_response
@@ -3739,6 +3743,9 @@ def test_group_reads_the_provider_row_only_when_one_provider_serves_every_deploy
         expected_keys,
         expected_max_input_tokens,
     )
+    assert {
+        (pricing.provider, pricing.costs["input_cost_per_token"]) for pricing in group.deployment_pricing or ()
+    } == expected_input_prices, "each deployment is priced under its own provider's row"
 
 
 def test_live_session_accept_failure_releases_reservations(
