@@ -1,4 +1,5 @@
 # stdlib imports
+import functools
 import inspect
 import re
 from collections import defaultdict
@@ -14,7 +15,6 @@ import yaml
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
-import litellm
 from litellm.litellm_core_utils.core_helpers import (
     SupportsGet,
     as_object_list,
@@ -25,7 +25,6 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
     subscript,
 )
-from litellm.types.router import updateLiteLLMParams
 
 # local imports
 from ... import Client
@@ -347,12 +346,19 @@ def _scalar_type(annotation: object) -> type[int] | type[float] | type[bool] | N
     return kinds[0] if len(kinds) == 1 and kinds[0] in (int, float, bool) else None
 
 
-_CHAT_PARAMS: Final = {
-    name: TypeAdapter[int | float | bool](kind, config=ConfigDict(allow_inf_nan=False))
-    if (kind := _scalar_type(parameter.annotation)) is not None
-    else None
-    for name, parameter in inspect.signature(litellm.completion).parameters.items()
-}
+@functools.cache
+def _chat_params() -> Mapping[str, TypeAdapter[int | float | bool] | None]:
+    """Read on first use, since importing litellm.completion starts the whole SDK"""
+    import litellm
+
+    return {
+        name: TypeAdapter[int | float | bool](kind, config=ConfigDict(allow_inf_nan=False))
+        if (kind := _scalar_type(parameter.annotation)) is not None
+        else None
+        for name, parameter in inspect.signature(litellm.completion).parameters.items()
+    }
+
+
 _ROUTER_TEXT_PARAMS: Final = frozenset(
     {
         "vertex_ai_project",
@@ -379,15 +385,18 @@ def _typed_param_value(name: str, value: str) -> str | int | float | bool:
     """The proxy converts the params it declares and stores the rest as sent, so those need their type here"""
     if len(value) > 1 and value.startswith('"') and value.endswith('"'):
         return value[1:-1]
+    from litellm.types.router import updateLiteLLMParams
+
     if name in updateLiteLLMParams.model_fields or name in _ROUTER_TEXT_PARAMS:
         return value
-    if name not in _CHAT_PARAMS:
+    chat_params: Final = _chat_params()
+    if name not in chat_params:
         if value in ("true", "false"):
             return value == "true"
         if _INTEGER.fullmatch(value):
             return int(value)
         return float(value) if _DECIMAL.fullmatch(value) else value
-    adapter: Final = _CHAT_PARAMS[name]
+    adapter: Final = chat_params[name]
     if adapter is None:
         return value
     try:
