@@ -700,11 +700,15 @@ def _batches(pairs: Sequence[tuple[str, str]]) -> tuple[Sequence[tuple[str, str]
 
 
 async def _picked_sessions(
-    reader: SpendLogReader, sessions: SessionFilter, pairs: Sequence[tuple[str, str]]
+    reader: SpendLogReader,
+    sessions: SessionFilter,
+    pairs: Sequence[tuple[str, str]],
+    requests: frozenset[str] = frozenset(),
 ) -> Sequence[Mapping[str, object]]:
     """The named ``(session, api key)`` sessions read whole over the window of ``sessions``, in the order named.
-    ``session_total_count`` counts every request of a session inside the window, and every other total adds up
-    the requests the filter keeps. A session with no such request left is left out."""
+    ``requests`` are the names that hold requests without a ``session_id``. ``session_total_count`` counts every
+    request of a session inside the window, and every other total adds up the requests the filter keeps. A
+    session with no such request left is left out."""
     runs: Final = _batches(pairs)
     if sum(map(len, runs)) < len(pairs):
         verbose_proxy_logger.warning("A session id too long to read from ClickHouse by name was left off the Logs page")
@@ -715,6 +719,7 @@ async def _picked_sessions(
                     **sessions,
                     picked_sessions=tuple(session for session, _ in run),
                     picked_api_keys=tuple(api_key for _, api_key in run),
+                    picked_requests=tuple(dict.fromkeys(session for session, _ in run if session in requests)),
                 )
             )
         )
@@ -821,8 +826,11 @@ async def _read_sessions(
                 len(found), 0 if cursor else (request.page - 1) * request.page_size, request.page_size + 1
             ),
         )
-        shown: Final = tuple(_pick_pair(found) for found in picks[: request.page_size])
-        return SessionPage(picks=picks, rows=await _picked_sessions(reader, sessions, shown))
+        shown: Final = picks[: request.page_size]
+        blank: Final = frozenset(str(found.get("session_key")) for found in shown if _integer(found.get("blank")))
+        return SessionPage(
+            picks=picks, rows=await _picked_sessions(reader, sessions, tuple(map(_pick_pair, shown)), blank)
+        )
 
     async def count(slice_start_ms: int, slice_end_ms: int) -> int | None:
         return _counted(

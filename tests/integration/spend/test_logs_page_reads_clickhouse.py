@@ -374,6 +374,7 @@ class _FakeClickHouse:
                     "session_key": _session(row)[0],
                     "session_api_key": _session(row)[1],
                     "last_activity_ms": str(_started(row)),
+                    "blank": int(not row["session_id"]),
                 }
                 for row in _session_page(ordered, parameters, newest_first=" DESC" in sql.upper())
             ]
@@ -393,6 +394,7 @@ class _FakeClickHouse:
             }
             for row in ordered
             if _session(row) in _picked(parameters)
+            and (row["session_id"] or row["request_id"] in _ARRAY_ITEM.findall(parameters["picked_requests"]))
         ]
 
     def mark(self) -> int:

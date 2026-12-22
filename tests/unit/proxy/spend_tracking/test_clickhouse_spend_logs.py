@@ -148,6 +148,7 @@ class FakeClickHouse:
                 "session_key": row["session_id"] or row["request_id"],
                 "session_api_key": row["api_key"],
                 "last_activity_ms": row["last_activity_ms"],
+                "blank": int(not row["session_id"]),
             }
             for row in self.session_rows
         ]
@@ -992,8 +993,9 @@ def test_grouped_logs_page_picks_sessions_one_past_the_page_and_reads_the_shown_
     ]
     assert clickhouse.calls == 2
     assert [
-        (picked["picked_sessions"], picked["picked_api_keys"], picked["start_ms"]) for picked in clickhouse.picked
-    ] == [(("chat", "req-lone", "other"), ("key-hash", "key-hash", "key-2"), _WINDOW_MS["start_ms"])]
+        (picked["picked_sessions"], picked["picked_api_keys"], picked["picked_requests"], picked["start_ms"])
+        for picked in clickhouse.picked
+    ] == [(("chat", "req-lone", "other"), ("key-hash", "key-hash", "key-2"), ("req-lone",), _WINDOW_MS["start_ms"])]
     body: Final = response.json()
     assert [row["request_id"] for row in body["data"]] == ["req-chat", "req-lone", "req-other"]
     assert [row["session_total_count"] for row in body["data"]] == [4, 1, 2]
@@ -1445,6 +1447,7 @@ def _pick(session: Mapping[str, object]) -> Mapping[str, object]:
         "session_api_key": api_key,
         "last_activity_ms": session["last_activity_ms"],
         "session_total_spend": session["session_total_spend"],
+        "blank": int(not session["session_id"]),
     }
 
 
@@ -1507,11 +1510,15 @@ class StoredLogs:
         picked: Final = tuple(zip(sessions, api_keys, strict=True))
         self.picked_reads.append((_window(params), picked))
         self.picked_models.append(str(params["model"]))
+        requests: Final = params["picked_requests"]
+        assert isinstance(requests, tuple)
         in_window: Final = self._in_window(params)
         return [
             {**session, "session_total_count": sum(_pair(log) == _pair(session) for log in in_window)}
             for session in reversed(self._sessions(params))
-            if _pair(session) in picked and _pair(session) not in self.vanished
+            if _pair(session) in picked
+            and _pair(session) not in self.vanished
+            and (session["session_id"] or session["request_id"] in requests)
         ]
 
     async def count_spend_log_sessions(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
