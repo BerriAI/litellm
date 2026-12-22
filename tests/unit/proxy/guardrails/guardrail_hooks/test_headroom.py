@@ -377,7 +377,7 @@ async def test_apply_guardrail_injects_retrieve_tool_when_hashes_present(
 
 
 @pytest.mark.asyncio
-async def test_apply_guardrail_no_tool_injected_when_no_hashes(
+async def test_apply_guardrail_tool_still_injected_when_no_hashes_and_ccr_enabled(
     guardrail: HeadroomGuardrail,
 ):
     inputs = GenericGuardrailAPIInputs(
@@ -385,6 +385,7 @@ async def test_apply_guardrail_no_tool_injected_when_no_hashes(
         structured_messages=ORIGINAL_MESSAGES,
     )
     mock_response = _make_compress_response(COMPRESSED_MESSAGES)
+    request_data: dict[str, object] = {"model": "gpt-4o"}
 
     with patch.object(
         guardrail.async_handler,
@@ -394,12 +395,13 @@ async def test_apply_guardrail_no_tool_injected_when_no_hashes(
     ):
         result = await guardrail.apply_guardrail(
             inputs=inputs,
-            request_data={"model": "gpt-4o"},
+            request_data=request_data,
             input_type="request",
         )
 
     tools = result.get("tools")
-    assert not has_headroom_retrieve_tool(tools or [])
+    assert has_headroom_retrieve_tool(tools or [])
+    assert HEADROOM_REQUEST_CONTEXT_KEY not in request_data
 
 
 @pytest.mark.asyncio
@@ -1052,7 +1054,7 @@ async def test_hash_shaped_text_in_history_never_injects_retrieve_tool(guardrail
         request_data: Final[dict[str, object]] = {}
         result = await _apply(guardrail, HASH_SHAPED_HISTORY, ccr_hashes=ccr_hashes, request_data=request_data)
 
-        assert not has_headroom_retrieve_tool(result.get("tools") or [])
+        assert has_headroom_retrieve_tool(result.get("tools") or [])
         assert HEADROOM_REQUEST_CONTEXT_KEY not in request_data
 
 
@@ -1766,7 +1768,6 @@ async def test_apply_guardrail_fail_open_does_not_register_hashes_from_original_
         )
 
     assert result["structured_messages"] == messages_with_fake_hash
-    assert not has_headroom_retrieve_tool(result.get("tools") or [])
     assert HEADROOM_REQUEST_CONTEXT_KEY not in request_data
 
 
@@ -3202,9 +3203,10 @@ def test_raw_retrieve_call_ids_covers_both_shapes_and_ignores_others():
 
 
 @pytest.mark.asyncio
-async def test_nothing_compressible_returns_inputs_untouched(guardrail: HeadroomGuardrail):
-    """A single-turn request is all protected, so there is nothing to send and
-    the caller's own inputs object comes back."""
+async def test_nothing_compressible_returns_inputs_untouched():
+    """A single-turn request is all protected, so there is nothing to send;
+    with ccr_retrieval disabled the caller's own inputs object comes back."""
+    guardrail = _make_guardrail(ccr_retrieval=False)
     inputs = GenericGuardrailAPIInputs(
         texts=["A" * 5000],
         structured_messages=[
@@ -4052,3 +4054,86 @@ async def test_configured_guardrail_sends_the_gateway_turn_only_when_turned_on(
     await _compress_conversation(configured_guardrail)
 
     assert [sent["config"]["mode"] for sent in received] == modes
+
+
+@pytest.mark.asyncio
+async def test_ccr_retrieval_keeps_tools_stable_across_turns_for_prompt_cache(
+    guardrail: HeadroomGuardrail,
+):
+    """Regression for #60516: include headroom_retrieve on every request while
+    ccr_retrieval is enabled so the tools prefix never changes between turns."""
+    existing_tool = {"type": "function", "function": {"name": "my_tool", "parameters": {}}}
+
+    # Turn 1: single-turn request (nothing compressible)
+    turn1_inputs = GenericGuardrailAPIInputs(
+        texts=["hello"],
+        structured_messages=[
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hello"},
+        ],
+        tools=[existing_tool],
+    )
+    turn1_req: dict[str, object] = {"model": "claude-sonnet-4-20250514"}
+    turn1_res = await guardrail.apply_guardrail(inputs=turn1_inputs, request_data=turn1_req, input_type="request")
+    assert has_headroom_retrieve_tool(turn1_res.get("tools"))
+    assert HEADROOM_REQUEST_CONTEXT_KEY not in turn1_req
+
+    # Turn 2: compressed with no CCR hashes
+    turn2_req: dict[str, object] = {"model": "claude-sonnet-4-20250514"}
+    with patch.object(
+        guardrail.async_handler,
+        "post",
+        new_callable=AsyncMock,
+        return_value=_make_compress_response(COMPRESSED_MESSAGES),
+    ):
+        turn2_res = await guardrail.apply_guardrail(
+            inputs=GenericGuardrailAPIInputs(
+                texts=["A" * 5000],
+                structured_messages=ORIGINAL_MESSAGES,
+                tools=[existing_tool],
+            ),
+            request_data=turn2_req,
+            input_type="request",
+        )
+    assert turn2_res.get("tools") == turn1_res.get("tools")
+    assert HEADROOM_REQUEST_CONTEXT_KEY not in turn2_req
+
+    # Turn 3: compressed with CCR hashes
+    turn3_req: dict[str, object] = {"model": "claude-sonnet-4-20250514"}
+    with patch.object(
+        guardrail.async_handler,
+        "post",
+        new_callable=AsyncMock,
+        return_value=_make_compress_response(COMPRESSED_MESSAGES_WITH_HASH, ccr_hashes=["b573993006976af767214fac"]),
+    ):
+        turn3_res = await guardrail.apply_guardrail(
+            inputs=GenericGuardrailAPIInputs(
+                texts=["A" * 5000],
+                structured_messages=ORIGINAL_MESSAGES,
+                tools=[existing_tool],
+            ),
+            request_data=turn3_req,
+            input_type="request",
+        )
+    assert turn3_res.get("tools") == turn1_res.get("tools")
+    assert HEADROOM_REQUEST_CONTEXT_KEY in turn3_req
+
+    # Turn 4: compressed again with no CCR hashes — tools must stay identical
+    turn4_req: dict[str, object] = {"model": "claude-sonnet-4-20250514"}
+    with patch.object(
+        guardrail.async_handler,
+        "post",
+        new_callable=AsyncMock,
+        return_value=_make_compress_response(COMPRESSED_MESSAGES),
+    ):
+        turn4_res = await guardrail.apply_guardrail(
+            inputs=GenericGuardrailAPIInputs(
+                texts=["A" * 5000],
+                structured_messages=ORIGINAL_MESSAGES,
+                tools=[existing_tool],
+            ),
+            request_data=turn4_req,
+            input_type="request",
+        )
+    assert turn4_res.get("tools") == turn1_res.get("tools")
+    assert HEADROOM_REQUEST_CONTEXT_KEY not in turn4_req
