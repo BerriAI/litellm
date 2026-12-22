@@ -2550,7 +2550,7 @@ class LiteLLMProxyRequestSetup:
             return user_api_key_dict
         header_value: Final = LiteLLMProxyRequestSetup._get_case_insensitive_header(headers, header_name)
         if header_value:
-            user_api_key_dict.user_id = header_value
+            user_api_key_dict.apply_user_attribution(header_value)
             return user_api_key_dict
         return user_api_key_dict
 
@@ -5562,6 +5562,24 @@ def _policy_match_tags(request_data: Mapping[str, object], metadata_variable_nam
     return list(tags) if tags else None
 
 
+def policy_match_context(
+    data: Mapping[str, object], metadata_variable_name: str, user_api_key_dict: UserAPIKeyAuth
+) -> "PolicyMatchContext":
+    """The team, key, model and tags of a request that policy attachments are matched against."""
+    from litellm.types.proxy.policy_engine import PolicyMatchContext
+
+    _team_alias: Final = user_api_key_dict.team_alias
+    _key_alias: Final = user_api_key_dict.key_alias
+    return PolicyMatchContext.model_validate(
+        {
+            "team_alias": _team_alias if isinstance(_team_alias, str) else None,
+            "key_alias": _key_alias if isinstance(_key_alias, str) else None,
+            "model": data.get("model"),
+            "tags": _policy_match_tags(data, metadata_variable_name),
+        }
+    )
+
+
 async def add_guardrails_from_policy_engine(
     data: dict[str, object],  # mutable-ok: pops the request's policies and records the resolved guardrails in place
     metadata_variable_name: str,
@@ -5587,7 +5605,6 @@ async def add_guardrails_from_policy_engine(
     """
     from litellm._logging import verbose_proxy_logger
     from litellm.proxy.policy_engine.policy_registry import get_policy_registry
-    from litellm.types.proxy.policy_engine import PolicyMatchContext
 
     # Extract dynamic policies from request body (if present)
     request_body_policies_raw: Final = data.pop("policies", None)
@@ -5602,18 +5619,7 @@ async def add_guardrails_from_policy_engine(
         verbose_proxy_logger.debug("Policy engine not initialized, skipping policy matching")
         return
 
-    # Extract tags and build context
-    all_tags: Final = _policy_match_tags(data, metadata_variable_name)
-    _team_alias: Final = user_api_key_dict.team_alias
-    _key_alias: Final = user_api_key_dict.key_alias
-    context: Final = PolicyMatchContext.model_validate(
-        {
-            "team_alias": _team_alias if isinstance(_team_alias, str) else None,
-            "key_alias": _key_alias if isinstance(_key_alias, str) else None,
-            "model": data.get("model"),
-            "tags": all_tags,
-        }
-    )
+    context: Final = policy_match_context(data, metadata_variable_name, user_api_key_dict)
 
     verbose_proxy_logger.debug(
         "Policy engine: matching policies for context team_alias=%s, key_alias=%s, model=%s, tags=%s",

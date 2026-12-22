@@ -185,6 +185,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "HostedVLLMRerankConfig": (".llms.hosted_vllm.rerank.transformation", "HostedVLLMRerankConfig"),
                 "PerplexityDecisionsConfig": (".llms.perplexity.decisions.transformation", "PerplexityDecisionsConfig"),
                 "GeminiDecisionsConfig": (".llms.gemini.decisions.transformation", "GeminiDecisionsConfig"),
+                "VertexAIDecisionsConfig": (".llms.vertex_ai.decisions.transformation", "VertexAIDecisionsConfig"),
                 "NaceDecisionsConfig": (".llms.nace.decisions.transformation", "NaceDecisionsConfig"),
                 "TypeSafeDecisionsConfig": (".llms.typesafe.decisions.transformation", "TypeSafeDecisionsConfig"),
                 "ParallelAIDecisionsConfig": (
@@ -218,6 +219,8 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "OllamaDecisionsConfig": (".llms.ollama.decisions.transformation", "OllamaDecisionsConfig"),
                 "LayaDecisionsConfig": (".llms.laya.decisions.transformation", "LayaDecisionsConfig"),
                 "BespokeDecisionsConfig": (".llms.bespoke.decisions.transformation", "BespokeDecisionsConfig"),
+                "EevoDecisionsConfig": (".llms.eevo.decisions.transformation", "EevoDecisionsConfig"),
+                "BiviaDecisionsConfig": (".llms.bivia.decisions.transformation", "BiviaDecisionsConfig"),
                 "EmpirioLabsDecisionsConfig": (
                     ".llms.empiriolabs.decisions.transformation",
                     "EmpirioLabsDecisionsConfig",

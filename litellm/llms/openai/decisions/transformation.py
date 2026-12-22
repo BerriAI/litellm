@@ -261,7 +261,7 @@ def _ir_answer(question: DecisionsIRQuestion, answer: OpenAIDecisionAnswer | Non
                 ),
             )
         case DecisionsIRBoxQuestion(), OpenAIBoxAnswer():
-            return DecisionsIRBoxAnswer(box=answer.box, confidence=answer.confidence)
+            return DecisionsIRBoxAnswer(box=answer.box, confidence=answer.confidence, found=answer.found)
         case _:
             return DecisionsIRRefusal()
 
@@ -349,7 +349,7 @@ def _openai_answer(question: DecisionsIRQuestion, answer: DecisionsIRAnswer) -> 
         case DecisionsIRScoreQuestion(), DecisionsIRScoreAnswer():
             return _openai_score_answer(question, answer)
         case DecisionsIRBoxQuestion(), DecisionsIRBoxAnswer():
-            return OpenAIBoxAnswer(name=question.name, box=answer.box, confidence=answer.confidence)
+            return OpenAIBoxAnswer(name=question.name, box=answer.box, confidence=answer.confidence, found=answer.found)
         case _:
             return OpenAIRefusalAnswer(name=question.name)
 

@@ -733,6 +733,9 @@ def _cache_bucket(turns: int, hits: int) -> AutoRouterCacheBucket:
     return AutoRouterCacheBucket(turns=turns, hits=hits, hit_rate_pct=_pct(hits, turns))
 
 
+_SAVINGS_COMPARED_ROUTER_TYPES: Final = frozenset({"complexity", "switchyard"})
+
+
 def _savings_cohort(
     turns: int, estimated_turns: int, spend: float, saved_spend: float
 ) -> tuple[float | None, float | None]:
@@ -743,7 +746,7 @@ def _savings_cohort(
 
 def _compared_row(row: _SessionAggRow) -> _SessionAggRow:
     _, baseline_spend = _savings_cohort(row.turns, row.savings_estimated_turns, row.spend, row.saved_spend)
-    compared: Final = row.router_type == "complexity" and baseline_spend is not None
+    compared: Final = row.router_type in _SAVINGS_COMPARED_ROUTER_TYPES and baseline_spend is not None
     return row.model_copy(
         update={
             "savings_estimated_turns": row.turns if compared else 0,
