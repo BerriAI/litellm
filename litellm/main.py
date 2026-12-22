@@ -1209,6 +1209,10 @@ class _AsyncTextCompletionStream:
     def __aiter__(self) -> "_AsyncTextCompletionStream":
         return self
 
+    @property
+    def source_stream(self) -> object | None:
+        return self._resolved if self._resolved is not None else self._response
+
     async def _resolve_source(self, source: object) -> object:
         if not asyncio.iscoroutine(source):
             return source
