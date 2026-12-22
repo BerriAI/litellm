@@ -1858,7 +1858,8 @@ class AmazonConverseConfig(BaseConfig):
     ):
         optional_params = self._add_tools_to_optional_params(optional_params=optional_params, tools=tools)
 
-        if non_default_params.get("stream", False) is True and bedrock_converse_rejects_streamed_tools(model):
+        streams_tools: Final = non_default_params.get("stream", False) is True and len(tools) > 0
+        if streams_tools and bedrock_converse_rejects_streamed_tools(model):
             optional_params["fake_stream"] = True
 
     def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:

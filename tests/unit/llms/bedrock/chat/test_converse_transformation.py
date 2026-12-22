@@ -1815,6 +1815,8 @@ _WEATHER_TOOL: Final = {
     ("model", "tools"),
     [
         pytest.param("us.meta.llama4-maverick-17b-instruct-v1:0", None, id="no_tools_on_model_without_tool_streaming"),
+        pytest.param("us.meta.llama4-maverick-17b-instruct-v1:0", [], id="empty_tools_on_model_without_tool_streaming"),
+        pytest.param("us.meta.llama3-3-70b-instruct-v1:0", [], id="empty_tools_on_llama_3_3"),
         pytest.param("us.amazon.nova-pro-v1:0", [_WEATHER_TOOL], id="tools_on_model_with_tool_streaming"),
     ],
 )
