@@ -120,20 +120,22 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
     @cached_property
     def deployment_url(self) -> str:
         with httpx.Client(timeout=30) as client:
-            response: Final = self._get_from_ai_core(client, "lm/deployments")
-            if response.is_error:
-                raise GenAIHubOrchestrationError(status_code=response.status_code, message=response.text)
-            deployments: Final = require_get(_DECODED_JSON.validate_python(response.json()))
-            candidates: Final = tuple(
-                (
-                    str(subscript(deployment, "deploymentUrl")),
-                    str(subscript(deployment, "createdAt")),
-                    self._get_from_ai_core(client, f"lm/configurations/{subscript(deployment, 'configurationId')}"),
-                )
-                for deployment in iter_items(deployments.get("resources", []))
-                if subscript(deployment, "scenarioId") == "orchestration"
+            valid_deployments: Final = []
+            deployments: Final = require_get(
+                _DECODED_JSON.validate_python(self._get_from_ai_core(client, "lm/deployments").json())
             )
-            return newest_orchestration_deployment_url(candidates)
+            for deployment in iter_items(deployments.get("resources", [])):
+                if subscript(deployment, "scenarioId") == "orchestration":
+                    config_details = _DECODED_JSON.validate_python(
+                        self._get_from_ai_core(
+                            client, f"lm/configurations/{subscript(deployment, 'configurationId')}"
+                        ).json()
+                    )
+                    if subscript(config_details, "executableId") == "orchestration":
+                        valid_deployments.append(
+                            (subscript(deployment, "deploymentUrl"), subscript(deployment, "createdAt"))
+                        )
+            return newest_orchestration_deployment_url(valid_deployments)
 
     def get_error_class(self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers):
         if status_code == 401 and self._request_authorization is not None:

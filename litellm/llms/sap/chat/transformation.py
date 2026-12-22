@@ -11,6 +11,7 @@ import httpx
 from pydantic import BaseModel, TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import require_get
 from litellm.litellm_core_utils.prompt_templates.common_utils import message_with_file_parts_as_image_urls
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -206,22 +207,21 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
             raise GenAIHubOrchestrationError(status_code=401, message=response.text)
         return response
 
+    def _is_orchestration_configuration(self, configuration_id: str) -> bool:
+        configuration: Final = _DECODED_JSON.validate_python(
+            self._get_from_ai_core(f"lm/configurations/{configuration_id}").json()
+        )
+        return require_get(configuration).get("executableId") == "orchestration"
+
     @cached_property
     def deployment_url(self) -> str:
-        response: Final = self._get_from_ai_core("lm/deployments")
-        if response.is_error:
-            raise GenAIHubOrchestrationError(status_code=response.status_code, message=response.text)
-        deployments: Final[AICoreDeploymentList] = response.json()
-        candidates: Final = tuple(
-            (
-                dep["deploymentUrl"],
-                dep["createdAt"],
-                self._get_from_ai_core(f"lm/configurations/{dep['configurationId']}"),
-            )
+        deployments: Final[AICoreDeploymentList] = self._get_from_ai_core("lm/deployments").json()
+        orchestration_deployments: Final = tuple(
+            (dep["deploymentUrl"], dep["createdAt"])
             for dep in deployments.get("resources", [])
-            if dep.get("scenarioId") == "orchestration"
+            if dep.get("scenarioId") == "orchestration" and self._is_orchestration_configuration(dep["configurationId"])
         )
-        return newest_orchestration_deployment_url(candidates)
+        return newest_orchestration_deployment_url(orchestration_deployments)
 
     def get_error_class(
         self, error_message: str, status_code: int, headers: dict[str, str] | httpx.Headers
