@@ -359,6 +359,30 @@ async fn the_reply_names_the_base_the_call_was_sent_to(mut call: DecisionsReques
 
 #[rstest]
 #[tokio::test]
+async fn eevo_reads_its_key_and_base_from_the_environment(mut call: DecisionsRequest) {
+    let server = upstream(systemone_answers(
+        json!({"urgent": {"type": "noul", "noul": 0.9}}),
+    ))
+    .await;
+    call.model = "eevo/eevo-1".to_owned();
+    call.api_key = None;
+    call.api_base = None;
+
+    route(RecordingSecrets::new([
+        ("EEVO_API_KEY", "env-key"),
+        ("EEVO_API_BASE", server.uri().as_str()),
+    ]))
+    .execute(call, &(), None)
+    .await
+    .unwrap();
+
+    let [request] = <[Request; 1]>::try_from(sent(&server).await).unwrap();
+    assert_eq!(request.url.path(), "/v1/systemone");
+    assert_eq!(request.headers["authorization"], "Bearer env-key");
+}
+
+#[rstest]
+#[tokio::test]
 async fn the_key_comes_from_the_environment_and_is_required(mut call: DecisionsRequest) {
     call.model = "eu_jev/judge-1".to_owned();
     call.api_key = None;
@@ -1113,6 +1137,20 @@ fn without_nulls(value: Value) -> Value {
 #[case::provider_options_through_an_openai_hop("bivia_options_through_a_proxy_openai")]
 #[case::strands_decider_with_a_key("strands_plain")]
 #[case::strands_decider_without_a_key("strands_keyless")]
+#[case::eevo_boxes_multi_select_and_assets("eevo_systemone")]
+#[case::eevo_images_named_and_padded("eevo_images_beside_a_state")]
+#[case::eevo_images_beside_an_object("eevo_images_beside_an_object")]
+#[case::eevo_images_beside_a_list("eevo_images_beside_a_list")]
+#[case::eevo_names_beside_the_callers_assets("eevo_names_beside_the_callers_assets")]
+#[case::eevo_ten_images("eevo_ten_images")]
+#[case::eevo_name_the_caller_took("eevo_taken_name")]
+#[case::eevo_dropped_images_keep_their_number("eevo_dropped_images")]
+#[case::eevo_openai("eevo_openai")]
+#[case::eevo_openai_dropped_images("eevo_openai_dropped_images")]
+#[case::typesafe_dropped_image("typesafe_dropped_image")]
+#[case::nulls_for_dropped_images_through_a_system_one_hop("proxy_systemone_dropped_images")]
+#[case::parts_for_dropped_images_through_an_openai_hop("proxy_openai_dropped_images")]
+#[case::null_boxes_through_an_openai_hop("proxy_openai_boxes")]
 #[tokio::test]
 async fn a_provider_call_is_sent_and_answered_as_python_does(#[case] name: &str) {
     let python = python_call(name);

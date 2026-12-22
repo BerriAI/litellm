@@ -8,6 +8,7 @@ use litellm_llms::{
     bivia::decisions::transformation::BIVIA_DECISIONS_CONFIG,
     cloudflare::decisions::transformation::CLOUDFLARE_DECISIONS_CONFIG,
     databricks::decisions::transformation::DATABRICKS_DECISIONS_CONFIG,
+    eevo::decisions::transformation::EEVO_DECISIONS_CONFIG,
     empiriolabs::decisions::transformation::EMPIRIOLABS_DECISIONS_CONFIG,
     eu_jev::decisions::transformation::EU_JEV_DECISIONS_CONFIG,
     fireworks_ai::decisions::transformation::FIREWORKS_AI_DECISIONS_CONFIG,
@@ -44,6 +45,8 @@ pub enum DecisionsProvider {
     Cloudflare,
     #[strum(serialize = "databricks")]
     Databricks,
+    #[strum(serialize = "eevo")]
+    Eevo,
     #[strum(serialize = "empiriolabs")]
     EmpirioLabs,
     #[strum(serialize = "eu_jev")]
@@ -117,6 +120,7 @@ impl DecisionsProvider {
             Self::Bivia => &BIVIA_DECISIONS_CONFIG,
             Self::Cloudflare => &CLOUDFLARE_DECISIONS_CONFIG,
             Self::Databricks => &DATABRICKS_DECISIONS_CONFIG,
+            Self::Eevo => &EEVO_DECISIONS_CONFIG,
             Self::EmpirioLabs => &EMPIRIOLABS_DECISIONS_CONFIG,
             Self::EuJev => &EU_JEV_DECISIONS_CONFIG,
             Self::FireworksAi => &FIREWORKS_AI_DECISIONS_CONFIG,

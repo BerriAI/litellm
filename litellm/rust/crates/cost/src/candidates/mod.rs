@@ -43,6 +43,8 @@ pub enum CostProvider {
     Cloudflare,
     #[strum(serialize = "databricks")]
     Databricks,
+    #[strum(serialize = "eevo")]
+    Eevo,
     #[strum(serialize = "empiriolabs")]
     EmpirioLabs,
     #[strum(serialize = "eu_jev")]

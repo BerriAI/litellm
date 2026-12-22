@@ -12,7 +12,8 @@ use litellm_http::media::{DownloadPolicy, MediaFetcher};
 use litellm_llms::base_llm::decisions::{
     error::{DecisionsRefusal, ImageFetchFault},
     transformation::{
-        image_media_type, input_images, remote_image_urls, with_images_where, with_inlined_images,
+        image_media_type, input_images, remote_image_urls, with_inlined_images,
+        with_request_images_where,
     },
 };
 use litellm_llms_types::formats::decisions::DecisionsMedia;
@@ -23,7 +24,7 @@ use crate::{
     prepare::{PreparedCall, leaves_no_input},
     provider::DecisionsProvider,
     refuse,
-    validate::BASE64_MARKER,
+    validate::{BASE64_MARKER, is_padded_base64},
 };
 
 const MAX_DOWNLOAD_BYTES: u64 = 50 * 1024 * 1024;
@@ -35,7 +36,7 @@ pub(crate) async fn checked(
     call: PreparedCall,
     fetcher: &MediaFetcher,
 ) -> Result<PreparedCall, Error> {
-    let call = checked_count(checked_types(call)?)?;
+    let call = checked_count(checked_encoding(checked_types(call)?)?)?;
     let call = checked_types(inlined(call, fetcher).await?)?;
     checked_sizes(call)
 }
@@ -52,11 +53,11 @@ fn checked_types(mut call: PreparedCall) -> Result<PreparedCall, Error> {
     if unsupported.is_empty() {
         return Ok(call);
     }
-    let supported = with_images_where(&call.request.input, |image| {
+    let supported = with_request_images_where(&call.request, |image| {
         image_media_type(image).is_none_or(|media_type| allowed.contains(&media_type.as_str()))
     });
-    if call.drop_params && !leaves_no_input(&supported) {
-        call.request.input = supported;
+    if call.drop_params && !leaves_no_input(&supported.input) {
+        call.request = supported;
         return Ok(call);
     }
     let mut allowed = allowed.to_vec();
@@ -65,6 +66,33 @@ fn checked_types(mut call: PreparedCall) -> Result<PreparedCall, Error> {
         provider: call.provider_name().to_owned(),
         allowed,
         got: unsupported.into_iter().collect(),
+    }))
+}
+
+/// An image given as base64 text goes into an asset as it is, so the text has to be plain base64
+fn checked_encoding(mut call: PreparedCall) -> Result<PreparedCall, Error> {
+    if !call.config.sends_images_as_assets() {
+        return Ok(call);
+    }
+    let fits = |image: &DecisionsMedia| match image {
+        DecisionsMedia::Base64(media) => is_padded_base64(&media.base64, true),
+        DecisionsMedia::Url(_) => true,
+    };
+    let unfit = input_images(&call.request.input)
+        .iter()
+        .filter(|image| !fits(image))
+        .count();
+    if unfit == 0 {
+        return Ok(call);
+    }
+    let fitting = with_request_images_where(&call.request, fits);
+    if call.drop_params && !leaves_no_input(&fitting.input) {
+        call.request = fitting;
+        return Ok(call);
+    }
+    Err(refuse(DecisionsRefusal::ImageEncoding {
+        provider: call.provider_name().to_owned(),
+        count: unfit,
     }))
 }
 
@@ -341,6 +369,44 @@ mod tests {
                 got: 5,
             }
         );
+    }
+
+    fn eevo_call(drop_params: bool, base64: &[&str]) -> PreparedCall {
+        let images: Vec<_> = base64
+            .iter()
+            .map(|base64| json!({"content_type": "image/png", "base64": base64}))
+            .collect();
+        PreparedCall {
+            drop_params,
+            ..prepared(request(
+                "eevo/eevo-1",
+                systemone(json!({
+                    "model": "judge",
+                    "state": "s",
+                    "images": images,
+                    "questions": {"urgent": {"type": "noul", "instructions": "Is it urgent?"}},
+                })),
+            ))
+            .unwrap()
+        }
+    }
+
+    #[rstest]
+    fn image_base64_an_asset_cannot_hold_is_refused() {
+        let call = eevo_call(false, &["iVBORw0KGgo=\n", "iVBO", "!!"]);
+
+        assert_eq!(
+            refusal(checked_encoding(call)).to_string(),
+            "eevo takes image base64 only in the base64 alphabet, and 2 image(s) have other characters, such as a line break"
+        );
+    }
+
+    #[rstest]
+    fn drop_params_leaves_out_image_base64_an_asset_cannot_hold() {
+        let call = checked_encoding(eevo_call(true, &["iVBO\n", "iVBO"])).unwrap();
+
+        assert_eq!(input_images(&call.request.input).len(), 1);
+        assert_eq!(call.request.dropped_image_positions, [1].into());
     }
 
     fn bivia_call(images: usize, assets: Vec<String>) -> PreparedCall {

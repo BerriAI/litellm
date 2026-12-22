@@ -259,7 +259,7 @@ fn is_clip_data_url(url: &str, kind: &str) -> bool {
         && !data.is_empty()
 }
 
-fn is_padded_base64(data: &str, url_safe: bool) -> bool {
+pub(crate) fn is_padded_base64(data: &str, url_safe: bool) -> bool {
     let body = data.trim_end_matches('=');
     let padding = data.len() - body.len();
     let is_alphabet = |char: char| {

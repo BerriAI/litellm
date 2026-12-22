@@ -12,7 +12,8 @@ use litellm_llms::base_llm::decisions::{
     error::{DecisionsRefusal, RequestFault},
     transformation::{
         BaseDecisionsConfig, has_json_input, image_param, input_images, systemone_request_to_ir,
-        with_images_where, without_json_input, without_prompt_cache_breakpoints,
+        with_images_where, with_request_images_where, without_json_input,
+        without_prompt_cache_breakpoints,
     },
 };
 use litellm_llms::openai::decisions::transformation::openai_request_to_ir;
@@ -438,14 +439,11 @@ fn without_malformed_images(
     if malformed == 0 {
         return Ok(request);
     }
-    let well_formed = with_images_where(&request.input, validate::is_well_formed_image);
-    if !drop_params || leaves_no_input(&well_formed) {
+    let well_formed = with_request_images_where(&request, validate::is_well_formed_image);
+    if !drop_params || leaves_no_input(&well_formed.input) {
         return Err(RequestFault::MalformedImages { count: malformed });
     }
-    Ok(DecisionsIRRequest {
-        input: well_formed,
-        ..request
-    })
+    Ok(well_formed)
 }
 
 pub(crate) fn leaves_no_input(input: &DecisionsIRInput) -> bool {

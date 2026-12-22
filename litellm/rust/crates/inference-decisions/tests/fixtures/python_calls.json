@@ -241,43 +241,43 @@
     },
     "sent": {
       "body": {
-        "assets": {
-          "image-53f01d18fd6a95d0d6c5890b5f790ef5": {
-            "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-            "format": "png",
-            "type": "image"
-          }
-        },
         "model": "jev-latest",
+        "state": "Does the photo show water damage?\n\nlitellm_image_1\n\nSecond note: device was left outside.",
         "questions": {
           "water_damage": {
-            "instructions": "Is water damage visible?",
-            "type": "noul"
+            "type": "noul",
+            "instructions": "Is water damage visible?"
           }
         },
-        "state": "Does the photo show water damage?\n\nimage-53f01d18fd6a95d0d6c5890b5f790ef5\n\nSecond note: device was left outside."
+        "assets": {
+          "litellm_image_1": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+          }
+        }
       },
       "headers": {
+        "typesafe-danger-zone-images": "True",
         "authorization": "Bearer ts-fake-key-0001",
-        "content-type": "application/json",
-        "typesafe-danger-zone-images": "True"
+        "content-type": "application/json"
       },
       "path": "/v1/systemone"
     },
     "response": {
+      "model": "jev-latest",
       "answers": [
         {
+          "type": "predicate",
           "name": "water_damage",
-          "probability": 0.12,
-          "type": "predicate"
+          "probability": 0.12
         }
       ],
-      "model": "jev-latest",
       "usage": {
         "input_tokens": 900,
         "input_tokens_details": {
-          "cache_write_tokens": 0,
-          "cached_tokens": 0
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
         },
         "output_tokens": 0,
         "output_tokens_details": {
@@ -338,43 +338,43 @@
     },
     "sent": {
       "body": {
-        "assets": {
-          "image-53f01d18fd6a95d0d6c5890b5f790ef5": {
-            "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-            "format": "png",
-            "type": "image"
-          }
-        },
         "model": "jev-latest",
+        "state": "Damaged?\n\nlitellm_image_1",
         "questions": {
           "damaged": {
-            "instructions": "Damaged?",
-            "type": "noul"
+            "type": "noul",
+            "instructions": "Damaged?"
           }
         },
-        "state": "Damaged?\n\nimage-53f01d18fd6a95d0d6c5890b5f790ef5"
+        "assets": {
+          "litellm_image_1": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+          }
+        }
       },
       "headers": {
+        "typesafe-danger-zone-images": "true",
         "authorization": "Bearer ts-fake-key-0001",
-        "content-type": "application/json",
-        "typesafe-danger-zone-images": "true"
+        "content-type": "application/json"
       },
       "path": "/v1/systemone"
     },
     "response": {
+      "model": "jev-latest",
       "answers": [
         {
+          "type": "predicate",
           "name": "damaged",
-          "probability": 0.5,
-          "type": "predicate"
+          "probability": 0.5
         }
       ],
-      "model": "jev-latest",
       "usage": {
         "input_tokens": 10,
         "input_tokens_details": {
-          "cache_write_tokens": 0,
-          "cached_tokens": 0
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
         },
         "output_tokens": 0,
         "output_tokens_details": {
@@ -2769,6 +2769,1735 @@
       },
       "prompt_feedback": {
         "block_reason": "SAFETY"
+      }
+    }
+  },
+  "eevo_systemone": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "eevo/eevo-1",
+      "api_key": "fake-key-0001",
+      "api_base": "{base}/api",
+      "state": {
+        "ticket": "t",
+        "photo": "photo"
+      },
+      "questions": {
+        "actions": {
+          "type": "choice",
+          "instructions": "Which?",
+          "criteria": {
+            "refuse": "Refuse",
+            "refund": null,
+            "escalate": "Up"
+          },
+          "multiple": true
+        },
+        "one": {
+          "type": "choice",
+          "criteria": {
+            "a": null,
+            "b": null
+          },
+          "multiple": false
+        },
+        "urgency": {
+          "type": "score",
+          "criteria": [
+            "low",
+            "high"
+          ]
+        },
+        "damaged": {
+          "type": "noul",
+          "instructions": "damaged in `photo`?"
+        },
+        "label": {
+          "type": "box",
+          "instructions": "the label in `photo`"
+        },
+        "form": {
+          "type": "box",
+          "instructions": "the form in litellm_image_1"
+        },
+        "seal": {
+          "type": "box",
+          "instructions": "the seal"
+        }
+      },
+      "assets": {
+        "photo": {
+          "type": "image",
+          "format": "jpg",
+          "data_base64": "/9j/AA=="
+        }
+      }
+    },
+    "reply": {
+      "model": "eevo-1.3",
+      "answers": {
+        "actions": {
+          "type": "choice",
+          "multiple": true,
+          "choices": [
+            "refund",
+            "escalate"
+          ],
+          "probabilities": {
+            "refuse": 0.07,
+            "refund": 0.81,
+            "escalate": 0.64
+          },
+          "note": "x"
+        },
+        "one": {
+          "type": "choice",
+          "multiple": false,
+          "choice": "a",
+          "confidence": 0.7,
+          "probabilities": {
+            "a": 0.7,
+            "b": 0.3
+          }
+        },
+        "urgency": {
+          "type": "score",
+          "score": 1,
+          "confidence": 0.58,
+          "legend": {
+            "0": "low",
+            "1": "high"
+          },
+          "probabilities": {
+            "0": 0.4,
+            "1": 0.6
+          }
+        },
+        "damaged": {
+          "type": "noul",
+          "noul": 0.04
+        },
+        "label": {
+          "type": "box",
+          "box": {
+            "top": 0.1,
+            "bottom": 0.4,
+            "left": 0.2,
+            "right": 0.6
+          },
+          "confidence": 0.84,
+          "found": 0.9,
+          "why": "y"
+        },
+        "form": {
+          "type": "box",
+          "found": 0.03,
+          "box": null
+        },
+        "seal": {
+          "type": "box",
+          "box": null,
+          "confidence": null
+        }
+      },
+      "usage": {
+        "input_tokens": 412,
+        "output_tokens": 0
+      },
+      "meta": {
+        "orderings": 2
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "eevo-1",
+        "state": {
+          "ticket": "t",
+          "photo": "photo"
+        },
+        "questions": {
+          "actions": {
+            "type": "choice",
+            "instructions": "Which?",
+            "criteria": {
+              "refuse": "Refuse",
+              "refund": null,
+              "escalate": "Up"
+            },
+            "multiple": true
+          },
+          "one": {
+            "type": "choice",
+            "criteria": {
+              "a": null,
+              "b": null
+            },
+            "multiple": false
+          },
+          "urgency": {
+            "type": "score",
+            "criteria": [
+              "low",
+              "high"
+            ]
+          },
+          "damaged": {
+            "type": "noul",
+            "instructions": "damaged in `photo`?"
+          },
+          "label": {
+            "type": "box",
+            "instructions": "the label in `photo`"
+          },
+          "form": {
+            "type": "box",
+            "instructions": "the form in litellm_image_1"
+          },
+          "seal": {
+            "type": "box",
+            "instructions": "the seal"
+          }
+        },
+        "assets": {
+          "photo": {
+            "type": "image",
+            "format": "jpg",
+            "data_base64": "/9j/AA=="
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/api/v1/systemone"
+    },
+    "response": {
+      "model": "eevo-1.3",
+      "answers": {
+        "actions": {
+          "type": "choice",
+          "multiple": true,
+          "choices": [
+            "refund",
+            "escalate"
+          ],
+          "probabilities": {
+            "refuse": 0.07,
+            "refund": 0.81,
+            "escalate": 0.64
+          },
+          "note": "x"
+        },
+        "one": {
+          "type": "choice",
+          "choice": "a",
+          "confidence": 0.7,
+          "probabilities": {
+            "a": 0.7,
+            "b": 0.3
+          },
+          "multiple": false
+        },
+        "urgency": {
+          "type": "score",
+          "score": 1.0,
+          "confidence": 0.58,
+          "legend": {
+            "0": "low",
+            "1": "high"
+          },
+          "probabilities": {
+            "0": 0.4,
+            "1": 0.6
+          }
+        },
+        "damaged": {
+          "type": "noul",
+          "noul": 0.04
+        },
+        "label": {
+          "type": "box",
+          "box": {
+            "top": 0.1,
+            "bottom": 0.4,
+            "left": 0.2,
+            "right": 0.6
+          },
+          "confidence": 0.84,
+          "found": 0.9,
+          "why": "y"
+        },
+        "form": {
+          "type": "box",
+          "found": 0.03
+        },
+        "seal": {
+          "type": "box"
+        }
+      },
+      "usage": {
+        "input_tokens": 412,
+        "output_tokens": 0
+      },
+      "meta": {
+        "orderings": 2
+      }
+    }
+  },
+  "eevo_images_beside_a_state": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "eevo/eevo-1",
+      "api_key": "fake-key-0001",
+      "api_base": "{base}/api",
+      "state": "s",
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "?"
+        }
+      },
+      "images": [
+        "data:image/png;base64,iVBO",
+        {
+          "content_type": "image/JPEG;a,b",
+          "base64": "_9j-AA"
+        },
+        {
+          "content_type": "image/png",
+          "base64": "iVBORw"
+        },
+        "data:image/png;base64,iVBO",
+        "data:image/png;base64,iVBO==",
+        {
+          "content_type": "image/png",
+          "base64": "AAAAA="
+        }
+      ]
+    },
+    "reply": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "eevo-1",
+        "state": "s\n\nlitellm_image_1\n\nlitellm_image_2\n\nlitellm_image_3\n\nlitellm_image_1\n\nlitellm_image_1\n\nlitellm_image_6",
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        },
+        "assets": {
+          "litellm_image_1": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO"
+          },
+          "litellm_image_2": {
+            "type": "image",
+            "format": "jpg",
+            "data_base64": "/9j+AA=="
+          },
+          "litellm_image_3": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBORw=="
+          },
+          "litellm_image_6": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "AAAAA"
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/api/v1/systemone"
+    },
+    "response": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    }
+  },
+  "eevo_images_beside_an_object": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "eevo/eevo-1",
+      "api_key": "fake-key-0001",
+      "api_base": "{base}/api",
+      "state": {
+        "ticket": "t",
+        "images": 2
+      },
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "?"
+        }
+      },
+      "images": [
+        "data:image/png;base64,iVBO"
+      ]
+    },
+    "reply": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "eevo-1",
+        "state": {
+          "ticket": "t",
+          "images": 2,
+          "images_1": "litellm_image_1"
+        },
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        },
+        "assets": {
+          "litellm_image_1": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO"
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/api/v1/systemone"
+    },
+    "response": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    }
+  },
+  "eevo_images_beside_a_list": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "eevo/eevo-1",
+      "api_key": "fake-key-0001",
+      "api_base": "{base}/api",
+      "state": [
+        "t"
+      ],
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "?"
+        }
+      },
+      "images": [
+        "data:image/png;base64,iVBO",
+        "data:image/jpeg;base64,/9j/AA=="
+      ]
+    },
+    "reply": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "eevo-1",
+        "state": [
+          "t",
+          "litellm_image_1\n\nlitellm_image_2"
+        ],
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        },
+        "assets": {
+          "litellm_image_1": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO"
+          },
+          "litellm_image_2": {
+            "type": "image",
+            "format": "jpg",
+            "data_base64": "/9j/AA=="
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/api/v1/systemone"
+    },
+    "response": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    }
+  },
+  "eevo_names_beside_the_callers_assets": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "eevo/eevo-1",
+      "api_key": "fake-key-0001",
+      "api_base": "{base}/api",
+      "state": "see litellm_image_10",
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "?"
+        }
+      },
+      "images": [
+        "data:image/png;base64,iVBO0",
+        "data:image/png;base64,iVBO1",
+        "data:image/png;base64,iVBO2",
+        "data:image/png;base64,iVBO3",
+        "data:image/png;base64,iVBO4",
+        "data:image/png;base64,iVBO5",
+        "data:image/png;base64,iVBO6",
+        "data:image/png;base64,iVBO7",
+        "data:image/png;base64,iVBO8"
+      ],
+      "assets": {
+        "litellm_image_10": {
+          "type": "image",
+          "format": "jpg",
+          "data_base64": "/9j/AA=="
+        }
+      }
+    },
+    "reply": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "eevo-1",
+        "state": "see litellm_image_10\n\nlitellm_image_01\n\nlitellm_image_02\n\nlitellm_image_03\n\nlitellm_image_04\n\nlitellm_image_05\n\nlitellm_image_06\n\nlitellm_image_07\n\nlitellm_image_08\n\nlitellm_image_09",
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        },
+        "assets": {
+          "litellm_image_10": {
+            "type": "image",
+            "format": "jpg",
+            "data_base64": "/9j/AA=="
+          },
+          "litellm_image_01": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO0"
+          },
+          "litellm_image_02": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO1"
+          },
+          "litellm_image_03": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO2"
+          },
+          "litellm_image_04": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO3"
+          },
+          "litellm_image_05": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO4"
+          },
+          "litellm_image_06": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO5"
+          },
+          "litellm_image_07": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO6"
+          },
+          "litellm_image_08": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO7"
+          },
+          "litellm_image_09": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO8"
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/api/v1/systemone"
+    },
+    "response": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    }
+  },
+  "eevo_ten_images": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "eevo/eevo-1",
+      "api_key": "fake-key-0001",
+      "api_base": "{base}/api",
+      "state": "s",
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "?"
+        }
+      },
+      "images": [
+        "data:image/png;base64,iVBO0",
+        "data:image/png;base64,iVBO1",
+        "data:image/png;base64,iVBO2",
+        "data:image/png;base64,iVBO3",
+        "data:image/png;base64,iVBO4",
+        "data:image/png;base64,iVBO5",
+        "data:image/png;base64,iVBO6",
+        "data:image/png;base64,iVBO7",
+        "data:image/png;base64,iVBO8",
+        "data:image/png;base64,iVBO9"
+      ]
+    },
+    "reply": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "eevo-1",
+        "state": "s\n\nlitellm_image_01\n\nlitellm_image_02\n\nlitellm_image_03\n\nlitellm_image_04\n\nlitellm_image_05\n\nlitellm_image_06\n\nlitellm_image_07\n\nlitellm_image_08\n\nlitellm_image_09\n\nlitellm_image_10",
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        },
+        "assets": {
+          "litellm_image_01": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO0"
+          },
+          "litellm_image_02": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO1"
+          },
+          "litellm_image_03": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO2"
+          },
+          "litellm_image_04": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO3"
+          },
+          "litellm_image_05": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO4"
+          },
+          "litellm_image_06": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO5"
+          },
+          "litellm_image_07": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO6"
+          },
+          "litellm_image_08": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO7"
+          },
+          "litellm_image_09": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO8"
+          },
+          "litellm_image_10": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO9"
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/api/v1/systemone"
+    },
+    "response": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    }
+  },
+  "eevo_taken_name": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "eevo/eevo-1",
+      "api_key": "fake-key-0001",
+      "api_base": "{base}/api",
+      "state": "s",
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "?"
+        }
+      },
+      "images": [
+        "data:image/png;base64,iVBO"
+      ],
+      "assets": {
+        "litellm_image_1": {
+          "type": "image",
+          "format": "jpg",
+          "data_base64": "/9j/AA=="
+        }
+      }
+    },
+    "reply": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "eevo-1",
+        "state": "s\n\nlitellm_image_2",
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        },
+        "assets": {
+          "litellm_image_1": {
+            "type": "image",
+            "format": "jpg",
+            "data_base64": "/9j/AA=="
+          },
+          "litellm_image_2": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO"
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/api/v1/systemone"
+    },
+    "response": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    }
+  },
+  "eevo_dropped_images": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "eevo/eevo-1",
+      "api_key": "fake-key-0001",
+      "api_base": "{base}/api",
+      "state": "s",
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "?"
+        }
+      },
+      "images": [
+        "not-an-image",
+        {
+          "content_type": "image/png",
+          "base64": "iVBORw0KGgo=\n"
+        },
+        "data:image/png;base64,iVBO",
+        "data:image/gif;base64,R0lGODlh",
+        "data:image/jpeg;base64,/9j/AA=="
+      ],
+      "drop_params": true
+    },
+    "reply": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "eevo-1",
+        "state": "s\n\nlitellm_image_3\n\nlitellm_image_5",
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        },
+        "assets": {
+          "litellm_image_3": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO"
+          },
+          "litellm_image_5": {
+            "type": "image",
+            "format": "jpg",
+            "data_base64": "/9j/AA=="
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/api/v1/systemone"
+    },
+    "response": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    }
+  },
+  "eevo_openai": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "eevo/eevo-1",
+      "api_key": "fake-key-0001",
+      "api_base": "{base}/api/v1",
+      "input": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Front:"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/jpeg;base64,/9j/AA=="
+            },
+            {
+              "type": "input_text",
+              "text": "Back:"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/png;base64,iVBO"
+            },
+            {
+              "type": "input_text",
+              "text": "Front again:"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/jpeg;base64,/9j/AA=="
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/png;base64,iVBO1"
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "type": "box",
+          "name": "dent",
+          "instructions": "the dent in litellm_image_2"
+        },
+        {
+          "type": "box",
+          "name": "form",
+          "instructions": "the form"
+        },
+        {
+          "type": "choice",
+          "name": "c",
+          "instructions": "?",
+          "choices": [
+            {
+              "value": true
+            },
+            {
+              "value": "b"
+            }
+          ]
+        }
+      ]
+    },
+    "reply": {
+      "answers": {
+        "dent": {
+          "type": "box",
+          "found": 0.53,
+          "box": {
+            "top": 0.1,
+            "bottom": 0.4,
+            "left": 0.2,
+            "right": 0.6
+          },
+          "confidence": 0.3
+        },
+        "form": {
+          "type": "box",
+          "found": 0.03,
+          "box": null
+        },
+        "c": {
+          "type": "choice",
+          "multiple": true,
+          "choices": [
+            "true"
+          ],
+          "probabilities": {
+            "true": 0.9,
+            "b": 0.2
+          }
+        }
+      },
+      "usage": {
+        "input_tokens": 300
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "eevo-1",
+        "state": "Front:\n\nlitellm_image_1\n\nBack:\n\nlitellm_image_2\n\nFront again:\n\nlitellm_image_1\n\nlitellm_image_4",
+        "questions": {
+          "dent": {
+            "type": "box",
+            "instructions": "the dent in litellm_image_2"
+          },
+          "form": {
+            "type": "box",
+            "instructions": "the form"
+          },
+          "c": {
+            "type": "choice",
+            "instructions": "?",
+            "criteria": {
+              "true": null,
+              "b": null
+            }
+          }
+        },
+        "assets": {
+          "litellm_image_1": {
+            "type": "image",
+            "format": "jpg",
+            "data_base64": "/9j/AA=="
+          },
+          "litellm_image_2": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO"
+          },
+          "litellm_image_4": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO1"
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/api/v1/systemone"
+    },
+    "response": {
+      "model": "eevo/eevo-1",
+      "answers": [
+        {
+          "type": "box",
+          "name": "dent",
+          "box": {
+            "top": 0.1,
+            "bottom": 0.4,
+            "left": 0.2,
+            "right": 0.6
+          },
+          "confidence": 0.3,
+          "found": 0.53
+        },
+        {
+          "type": "box",
+          "name": "form",
+          "found": 0.03
+        },
+        {
+          "type": "refusal",
+          "name": "c"
+        }
+      ],
+      "usage": {
+        "input_tokens": 300,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 300
+      }
+    }
+  },
+  "eevo_openai_dropped_images": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "eevo/eevo-1",
+      "api_key": "fake-key-0001",
+      "api_base": "{base}/api/v1",
+      "input": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_image",
+              "image_url": "data:image/gif;base64,R0lGODlh"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_image",
+              "image_url": ""
+            },
+            {
+              "type": "input_text",
+              "text": "x"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/png;base64,iVBO"
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "instructions": "?"
+        }
+      ],
+      "drop_params": true
+    },
+    "reply": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "eevo-1",
+        "state": "x\n\nlitellm_image_3",
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        },
+        "assets": {
+          "litellm_image_3": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO"
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/api/v1/systemone"
+    },
+    "response": {
+      "model": "eevo-1.4",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 5
+      }
+    }
+  },
+  "typesafe_dropped_image": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "typesafe/jev-latest",
+      "api_key": "fake-key-0001",
+      "api_base": "{base}/api/v1",
+      "input": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_image",
+              "image_url": "bad"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/gif;base64,R0lGODlh"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/png;base64,iVBO"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/jpeg;base64,/9j/AA=="
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/png;base64,iVBO"
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "instructions": "?"
+        }
+      ],
+      "drop_params": true,
+      "extra_headers": {
+        "typesafe-danger-zone-images": "true"
+      }
+    },
+    "reply": {
+      "model": "eevo-1.4",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "jev-latest",
+        "state": "litellm_image_3\n\nlitellm_image_4\n\nlitellm_image_3",
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        },
+        "assets": {
+          "litellm_image_3": {
+            "type": "image",
+            "format": "png",
+            "data_base64": "iVBO"
+          },
+          "litellm_image_4": {
+            "type": "image",
+            "format": "jpg",
+            "data_base64": "/9j/AA=="
+          }
+        }
+      },
+      "headers": {
+        "typesafe-danger-zone-images": "true",
+        "authorization": "Bearer fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/api/v1/systemone"
+    },
+    "response": {
+      "model": "eevo-1.4",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 5
+      }
+    }
+  },
+  "proxy_systemone_dropped_images": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "litellm_proxy/judge",
+      "api_key": "fake-key-0001",
+      "api_base": "{base}",
+      "state": "s",
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "?"
+        }
+      },
+      "images": [
+        "bad",
+        "data:image/png;base64,iVBO",
+        "bad",
+        "bad",
+        {
+          "content_type": "image/png;x",
+          "base64": "a\nb"
+        },
+        "bad"
+      ],
+      "drop_params": true
+    },
+    "reply": {
+      "model": "eevo-1.3",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 412,
+        "output_tokens": 0
+      },
+      "meta": {
+        "orderings": 2
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "judge",
+        "state": "s",
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        },
+        "images": [
+          null,
+          "data:image/png;base64,iVBO",
+          null,
+          null,
+          {
+            "content_type": "image/png",
+            "base64": "a\nb"
+          },
+          null
+        ],
+        "drop_params": true
+      },
+      "headers": {
+        "authorization": "Bearer fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/v1/systemone"
+    },
+    "response": {
+      "model": "eevo-1.3",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 412,
+        "output_tokens": 0
+      },
+      "meta": {
+        "orderings": 2
+      }
+    }
+  },
+  "proxy_openai_dropped_images": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "litellm_proxy/judge",
+      "api_key": "fake-key-0001",
+      "api_base": "{base}",
+      "input": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_image",
+              "image_url": "bad"
+            },
+            {
+              "type": "input_text",
+              "text": "one"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/png;base64,iVBO"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/gif;base64,R0lGODlh\n"
+            },
+            {
+              "type": "input_text",
+              "text": "two"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": "three"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_image",
+              "image_url": "bad"
+            },
+            {
+              "type": "input_text",
+              "text": "four"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/jpeg;base64,/9j/AA=="
+            },
+            {
+              "type": "input_text",
+              "text": "five"
+            },
+            {
+              "type": "input_image",
+              "image_url": "bad"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_image",
+              "image_url": "bad"
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "instructions": "?"
+        }
+      ],
+      "drop_params": true
+    },
+    "reply": {
+      "model": "judge",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 1,
+        "total_tokens": 6
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "judge",
+        "input": [
+          {
+            "role": "user",
+            "type": "message",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "one"
+              },
+              {
+                "type": "input_image",
+                "image_url": ""
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBO"
+              },
+              {
+                "type": "input_text",
+                "text": "two"
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "type": "message",
+            "content": "three"
+          },
+          {
+            "role": "user",
+            "type": "message",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "four"
+              },
+              {
+                "type": "input_image",
+                "image_url": ""
+              },
+              {
+                "type": "input_image",
+                "image_url": ""
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/jpeg;base64,/9j/AA=="
+              },
+              {
+                "type": "input_image",
+                "image_url": ""
+              },
+              {
+                "type": "input_image",
+                "image_url": ""
+              },
+              {
+                "type": "input_text",
+                "text": "five"
+              }
+            ]
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "q",
+            "instructions": "?"
+          }
+        ],
+        "drop_params": true
+      },
+      "headers": {
+        "authorization": "Bearer fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/v1/decisions"
+    },
+    "response": {
+      "model": "judge",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 1,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 6
+      }
+    }
+  },
+  "proxy_openai_boxes": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "litellm_proxy/judge",
+      "api_key": "fake-key-0001",
+      "api_base": "{base}",
+      "input": "s",
+      "questions": [
+        {
+          "type": "box",
+          "name": "dent",
+          "instructions": "the dent in litellm_image_2"
+        },
+        {
+          "type": "box",
+          "name": "form",
+          "instructions": "the form"
+        }
+      ]
+    },
+    "reply": {
+      "model": "judge",
+      "answers": [
+        {
+          "type": "box",
+          "name": "dent",
+          "box": {
+            "top": 0.1,
+            "bottom": 0.4,
+            "left": 0.2,
+            "right": 0.6
+          },
+          "confidence": 0.3,
+          "found": 0.53
+        },
+        {
+          "type": "box",
+          "name": "form",
+          "box": null,
+          "confidence": null,
+          "found": 0.03
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 1,
+        "total_tokens": 6
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "judge",
+        "input": "s",
+        "questions": [
+          {
+            "type": "box",
+            "name": "dent",
+            "instructions": "the dent in litellm_image_2"
+          },
+          {
+            "type": "box",
+            "name": "form",
+            "instructions": "the form"
+          }
+        ]
+      },
+      "headers": {
+        "authorization": "Bearer fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/v1/decisions"
+    },
+    "response": {
+      "model": "judge",
+      "answers": [
+        {
+          "type": "box",
+          "name": "dent",
+          "box": {
+            "top": 0.1,
+            "bottom": 0.4,
+            "left": 0.2,
+            "right": 0.6
+          },
+          "confidence": 0.3,
+          "found": 0.53
+        },
+        {
+          "type": "box",
+          "name": "form",
+          "found": 0.03
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 1,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 6
       }
     }
   }
