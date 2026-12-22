@@ -50,6 +50,7 @@ mod model_info;
 mod pricing;
 mod register;
 mod resolve;
+mod row_configs;
 mod store;
 #[cfg(test)]
 mod test_support;
@@ -68,6 +69,7 @@ pub use model::*;
 pub use model_info::*;
 pub use register::*;
 pub use resolve::*;
+pub use row_configs::with_row_configs;
 pub use store::*;
 pub use view::*;
 pub use vocabulary::*;
