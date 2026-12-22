@@ -103,6 +103,75 @@ impl RustUserRepository {
         )
     }
 
+    /// The Lens privacy settings of the user as JSON text, or `None` when no row has that id.
+    fn lens_privacy<'py>(&self, py: Python<'py>, user_id: String) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let privacy = repository.lens_privacy(&user_id).await.map_err(map_error)?;
+                super::json(privacy.as_ref())
+            })?,
+        )
+    }
+
+    /// The settings as stored after setting those given, as JSON text, or `None` when no row has that id.
+    #[pyo3(signature = (user_id, *, opted_out=None, excluded=None))]
+    fn set_lens_privacy<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        opted_out: Option<bool>,
+        excluded: Option<bool>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let privacy = repository
+                    .set_lens_privacy(&user_id, opted_out, excluded)
+                    .await
+                    .map_err(map_error)?;
+                super::json(privacy.as_ref())
+            })?,
+        )
+    }
+
+    fn lens_exclusions<'py>(
+        &self,
+        py: Python<'py>,
+        cursor: Option<String>,
+        limit: i64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                repository
+                    .lens_exclusions(cursor.as_deref(), limit)
+                    .await
+                    .map_err(map_error)
+            })?,
+        )
+    }
+
+    fn blocked_lens_owners<'py>(
+        &self,
+        py: Python<'py>,
+        user_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                repository
+                    .blocked_lens_owners(&user_ids)
+                    .await
+                    .map_err(map_error)
+            })?,
+        )
+    }
+
     /// The user with its role set to `user_role`, or `None` when no row has that id.
     fn set_role<'py>(
         &self,
