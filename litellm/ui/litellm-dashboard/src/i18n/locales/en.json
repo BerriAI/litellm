@@ -9683,11 +9683,6 @@
         "trigger": "Notifications",
         "triggerUnread": "Notifications, {{unread}} unread",
         "title": "Notifications"
-      },
-      "lensSpendInsights": {
-        "title": "Lens Spend Insights",
-        "description": "See where your AI spend goes by task and team, what it returns in merged PRs, and how to cut it.",
-        "link": "Open Lens Spend Insights"
       }
     },
     "dashboardCommunityLinks": {
@@ -23074,14 +23069,45 @@
       "traces": "Traces"
     },
     "tracesUnconfigured": "Traces needs the Lens service, which is not configured on this proxy",
-    "actions": {
-      "reviewBudget": "Review budget",
-      "exportReport": "Export report",
-      "allTeams": "All teams",
-      "viewWork": "View work",
-      "findSavings": "Find savings",
-      "openTraces": "Open traces",
-      "showAllTeams": "Show all teams"
+    "demo": {
+      "badge": "Demo data",
+      "notice": "Real numbers appear once Lens spend labeling is enabled on the proxy."
+    },
+    "loadFailed": "Could not load spend insights",
+    "filters": {
+      "label": "Filters",
+      "facets": {
+        "organization": "Organization",
+        "team": "Team",
+        "project": "Project",
+        "user": "User",
+        "client": "Client",
+        "model": "Model"
+      },
+      "search": "Search {{label}}",
+      "noOptions": "Nothing matches",
+      "count_one": "{{count}} selected",
+      "count_other": "{{count}} selected",
+      "activeLabel": "{{label}}: {{names}}",
+      "otherClient": "Other clients",
+      "outsideGateway": "Runs outside the gateway, so its use is not measured",
+      "copilotExcluded": "GitHub Copilot runs outside the gateway, so its use is not in these numbers.",
+      "ignored": "Only the date filter works with live data so far. The other filters in this link are not applied.",
+      "clear": "Clear",
+      "share": "Share",
+      "shareHint": "Copy a link to this view. It only opens for people who can sign in and see this data.",
+      "linkCopied": "Link copied. It opens for people who can sign in and see this data."
+    },
+    "noMatches": {
+      "title": "Nothing matches these filters",
+      "detail": "Try a wider date range or remove a filter."
+    },
+    "unavailable": {
+      "title": "Not available",
+      "notConnected": "Not connected yet",
+      "notByClientOrModel": "Not tracked by client or model",
+      "notByPerson": "Not tracked per person",
+      "noData": "No data in this selection"
     },
     "kpis": {
       "aiSpend": "AI spend",
@@ -23090,11 +23116,10 @@
       "costPerMillionTokens": "Cost per 1M tokens",
       "mergedPrs": "Merged PRs",
       "cycleTime": "Median cycle time",
-      "cycleTimeHours": "Median cycle time (hours)",
       "defects": "Post-release defects",
       "costPerPr": "Cost per PR",
       "gatewayOnly": "Gateway only",
-      "costsGatewayOnly": "Costs count gateway spend only"
+      "viaGateway": "{{spend}} via gateway"
     },
     "units": {
       "hours": "{{value}}h",
@@ -23103,21 +23128,25 @@
     },
     "outcomes": {
       "title": "Engineering outcomes",
+      "compared": "{{current}} vs {{previous}}",
+      "sources": "GitHub, Jira, and billing data",
+      "gatewaySource": "Gateway data",
       "chartTitle": "AI usage and delivery",
       "sameDays": "Days {{from}}–{{to}} of each month",
+      "month": "Month",
       "spendByTask": "Spend by task",
       "classified": "{{spend}} classified gateway spend",
       "classifiedAndSubscriptions": "{{spend}} classified gateway spend · {{subscriptions}} in subscriptions",
-      "connectGithub": "Connect GitHub to see merged PRs",
-      "teamOnly": "{{name}} only",
-      "description": "What the AI spend delivered"
+      "noDelivery": "Outcomes cover teams with linked GitHub and Jira data. None of them match these filters."
     },
     "takeaway": {
+      "selection": "The selected people",
+      "noPrs": "Merged PRs: {{reason}}.",
       "prs": {
-        "up_one": "Engineering merged {{count}} more PR.",
-        "up_other": "Engineering merged {{count}} more PRs.",
-        "down_one": "Engineering merged {{count}} fewer PR.",
-        "down_other": "Engineering merged {{count}} fewer PRs."
+        "up_one": "{{name}} merged {{count}} more PR.",
+        "up_other": "{{name}} merged {{count}} more PRs.",
+        "down_one": "{{name}} merged {{count}} fewer PR.",
+        "down_other": "{{name}} merged {{count}} fewer PRs."
       },
       "cycle": {
         "up_one": "Median cycle time rose by {{count}} hour.",
@@ -23126,10 +23155,12 @@
         "down_other": "Median cycle time fell by {{count}} hours."
       },
       "cost": {
-        "up": "Spend rose faster than output, adding {{amount}} per PR.",
-        "down": "Each PR cost {{amount}} less."
+        "outpaced": "Spend rose faster than output, adding {{amount}} per PR.",
+        "up": "Cost per PR rose by {{amount}}.",
+        "down": "Cost per PR fell by {{amount}}."
       },
-      "caveat": "Cost per PR includes subscriptions. These trends do not establish cause."
+      "caveat": "Cost per PR includes subscriptions. These trends do not establish cause.",
+      "caveatGateway": "Cost per PR counts gateway spend only. These trends do not establish cause."
     },
     "delivery": {
       "title": "Delivery health",
@@ -23139,41 +23170,43 @@
       "recoveryTime": "Median recovery time"
     },
     "cache": {
-      "share": "{{share}}% of input tokens across all teams came from cache",
-      "detail_one": "{{count}} session could reuse more input. Compare cache and model changes.",
-      "detail_other": "{{count}} sessions could reuse more input. Compare cache and model changes.",
-      "unknown": "Look for savings",
-      "compare": "Compare cache and model changes."
+      "share": "{{share}} of input tokens came from cache",
+      "improvable_one": "{{count}} session could reuse more input",
+      "improvable_other": "{{count}} sessions could reuse more input",
+      "unavailable": "Cache use"
     },
     "teams": {
       "title": "AI spend by team",
-      "subtitle": "Gateway and subscriptions. Select a team or person to see their work below.",
+      "sources": "Gateway and subscriptions",
       "tableTitle": "AI spend vs merged PRs",
-      "heatHint": "Deeper color means a higher total",
+      "darkerHint": "Darker cells show higher totals",
+      "brighterHint": "Brighter cells show higher totals",
       "teamOrPerson": "Team / person",
       "costPerPr": "Cost / PR",
       "sessions": "Sessions",
-      "spend": "Spend",
       "noPrData": "No PR data",
-      "footnote": "Expand a team to see its people. Teams without linked GitHub data show no PRs. Reviews, support, and research can deliver value without a merge.",
+      "footnote": "Expand a team to see its people. Only Engineering has linked GitHub data. Reviews, support, and research can deliver value without a merge.",
       "gatewayByTask": "Gateway spend by task",
       "spent": "{{spend}} spent",
-      "prCount_one": "{{count}} merged PR",
-      "prCount_other": "{{count}} merged PRs",
-      "sources": "{{gateway}} via LiteLLM · {{subscriptions}} in direct subscriptions",
-      "empty": "No team has AI spend in this range yet",
-      "loadingPeople": "Loading people…",
-      "peopleError": "Could not load people",
-      "noPeople": "No people with labeled spend",
-      "subtitleGateway": "Gateway spend. Select a team or person to see their work below.",
-      "allTeams": "All teams"
-    },
-    "work": {
-      "title": "Gateway activity",
-      "subtitle": "{{sessions}} through the gateway, by UTC day",
-      "metric": "Show activity by",
       "sessionCount_one": "{{total}} session",
       "sessionCount_other": "{{total}} sessions",
+      "prCount_one": "{{count}} merged PR",
+      "prCount_other": "{{count}} merged PRs",
+      "viaGateway": "{{gateway}} via LiteLLM",
+      "viaGatewayAndSubscriptions": "{{gateway}} via LiteLLM · {{subscriptions}} in direct subscriptions",
+      "people": {
+        "loading": "Loading people…",
+        "error": "Could not load people",
+        "empty": "No people with labeled spend"
+      }
+    },
+    "activity": {
+      "title": "Gateway activity",
+      "subtitle": "{{name}} · {{period}} · UTC",
+      "metric": "Show activity by",
+      "sessions": "Sessions",
+      "spend": "Spend",
+      "day": "Day",
       "byTask": {
         "sessions": "Agent work by session",
         "spend": "Agent work by spend"
@@ -23182,29 +23215,7 @@
         "sessions": "Model usage by session",
         "spend": "Model usage by spend"
       },
-      "focus": "{{task}} is {{value}} of {{total}} for {{name}}",
-      "focusHint": "Select a category to single it out, or open Traces to inspect the sessions behind it.",
-      "unavailable": "Daily activity by task and model is not available from this proxy yet.",
-      "subtitleUnavailable": "By UTC day",
-      "scopedTotal": "{{name}} · {{total}}",
-      "person": "{{name}}, {{team}}"
-    },
-    "export": {
-      "scope": "Scope",
-      "metric": "Metric",
-      "current": "Current period",
-      "previous": "Previous period"
-    },
-    "optimize": {
-      "title": "Ways to save",
-      "save": "Save ~{{amount}}/mo",
-      "routerSettings": "Open router settings",
-      "viewLogs": "View logs"
-    },
-    "teaser": {
-      "question": "What is this {{spend}} doing?",
-      "share": "{{share}}% {{task}}",
-      "open": "Open Lens Spend Insights ->"
+      "notConnected": "Daily work by task and model is not connected yet."
     },
     "tasks": {
       "feature": "Implementation",
@@ -23220,15 +23231,6 @@
       "unlabeled": "Unlabeled",
       "other": "Other",
       "empty": "No labeled spend in this range yet"
-    },
-    "demo": {
-      "badge": "Demo data",
-      "notice": "Real numbers appear once Lens spend labeling is enabled on the proxy."
-    },
-    "period": {
-      "compared": "{{current}} vs {{previous}}",
-      "sources": "GitHub, Jira, and billing data",
-      "gateway": "Gateway spend"
     }
   }
 }

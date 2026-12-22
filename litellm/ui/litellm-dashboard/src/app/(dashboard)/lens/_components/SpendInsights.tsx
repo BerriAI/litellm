@@ -1,109 +1,116 @@
 "use client";
 
-import { type RefObject, useRef } from "react";
+import { useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { ChartSkeleton } from "@/app/(dashboard)/usage/_components/components/overview/Primitives";
-import { isAdminRole } from "@/utils/roles";
-import { ExportButton, ReviewBudgetButton, SavingsStrip } from "./InsightsFrame";
-import { ALL_TEAMS, type InsightScope, useInsightScope } from "./insightsRoute";
-import { OutcomesSection } from "./OutcomesSection";
-import { SavingsPanel } from "./SavingsPanel";
-import type { InsightsPeriod, InsightsRange, SpendInsights as Insights } from "./spendInsightsApi";
-import { outcomesModel, periodLabel } from "./spendInsightsData";
-import { downloadReport, insightsReport } from "./spendInsightsExport";
-import { TeamsSection } from "./TeamsSection";
-import { type ResolvedScope, useResolvedScope } from "./useResolvedScope";
-import { WorkSection } from "./WorkSection";
+import { ErrorState } from "@/components/shared/ErrorState";
+import { Button } from "@/components/ui/button";
+import { ActivityCards } from "./ActivityCards";
+import { OUTSIDE_GATEWAY_CLIENT } from "./clientCatalog";
+import { FilterBar } from "./FilterBar";
+import { hasFacets, type InsightsFilters, type InsightsSelection } from "./insightsFilters";
+import type { InsightsSource, RowSelection, TeamRow } from "./insightsTypes";
+import { OutcomesCard } from "./OutcomesCard";
+import { type ResolvedRow, TeamsCard } from "./TeamsCard";
+import type { InsightsState } from "./useInsightsSource";
 
-interface InsightsProps {
-  data: Insights;
-  range: InsightsRange;
-  userRole: string;
-  isDemo: boolean;
-}
-
-export function SpendInsights({
-  data,
-  loading,
-  ...rest
-}: Omit<InsightsProps, "data"> & { data: Insights | undefined; loading: boolean }) {
-  if (loading || !data) return <ChartSkeleton className="h-[36rem] rounded-xl" />;
-  return <InsightsReport data={data} {...rest} />;
-}
-
-const scrollToSection = ({ current }: RefObject<HTMLElement | null>) => {
-  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  current?.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "start" });
-  current?.focus({ preventScroll: true });
+const findRow = (teams: readonly TeamRow[], selection: RowSelection | null): ResolvedRow | null => {
+  const team = teams.find(({ id }) => id === selection?.teamId);
+  if (!team) return null;
+  const person = team.people.rows.find(({ id }) => id === selection?.personId) ?? null;
+  return selection?.personId && !person && team.people.status === "ready" ? null : { team, person };
 };
 
-function InsightsReport({ data, range, userRole, isDemo }: InsightsProps) {
-  const [location, select] = useInsightScope();
-  const teamsRef = useRef<HTMLElement>(null);
-  const workRef = useRef<HTMLElement>(null);
-  const scope = useResolvedScope({ data, range, isDemo }, location);
-  const period = data.period ?? { start: range.start_date, end: range.end_date };
-  const outcomesTeam = outcomesModel(data).teamId ?? ALL_TEAMS;
-
-  const viewWork = (next: Partial<InsightScope> & { teamId: string }) => {
-    select(next);
-    scrollToSection(workRef);
-  };
-  const viewSelectedWork = (task?: string) =>
-    viewWork({ teamId: scope.team?.id ?? ALL_TEAMS, personId: scope.person?.id, task });
-
+const resolveRow = (
+  { report, defaultSelection }: InsightsSource,
+  selected: RowSelection | null,
+): ResolvedRow | null => {
+  const [topTeam] = report.teams;
   return (
-    <div className="grid gap-5">
-      <ReportToolbar data={data} period={period} scope={scope} userRole={userRole} isDemo={isDemo} />
-      <OutcomesSection
-        data={data}
-        period={period}
-        onOpenTask={(task) => viewWork({ teamId: outcomesTeam, task })}
-        onViewWork={() => viewWork({ teamId: outcomesTeam })}
-        onViewTeams={() => scrollToSection(teamsRef)}
-      />
-      <TeamsSection data={data} scope={scope} sectionRef={teamsRef} onSelect={select} onViewWork={viewSelectedWork} />
-      <WorkSection scope={scope} task={location.task} isDemo={isDemo} sectionRef={workRef} onSelect={select} />
-      <SavingsStrip cache={data.cache ?? null} />
-      <SavingsPanel items={data.optimize ?? []} />
-    </div>
+    findRow(report.teams, selected) ??
+    findRow(report.teams, defaultSelection) ??
+    (topTeam ? { team: topTeam, person: null } : null)
   );
+};
+
+export function SpendInsights({
+  state,
+  filters,
+  selection,
+}: {
+  state: InsightsState;
+  filters: InsightsFilters;
+  selection: InsightsSelection;
+}) {
+  const { t } = useTranslation();
+  if (state.status === "loading") return <ChartSkeleton className="h-[36rem] rounded-xl" />;
+  if (state.status === "error") {
+    return <ErrorState title={t("lensSpendInsights.loadFailed")} onRetry={state.retry} />;
+  }
+  return <InsightsPage source={state.source} filters={filters} selection={selection} />;
 }
 
-function ReportToolbar({
-  data,
-  period,
-  scope,
-  userRole,
-  isDemo,
+function InsightsPage({
+  source,
+  filters,
+  selection,
 }: {
-  data: Insights;
-  period: InsightsPeriod;
-  scope: ResolvedScope;
-  userRole: string;
-  isDemo: boolean;
+  source: InsightsSource;
+  filters: InsightsFilters;
+  selection: InsightsSelection;
 }) {
-  const { t, i18n } = useTranslation();
-  const current = periodLabel(period.start, period.end, i18n.language);
-  const { previous_start: from, previous_end: to } = period;
-  const compared =
-    from && to
-      ? t("lensSpendInsights.period.compared", { current, previous: periodLabel(from, to, i18n.language, false) })
-      : current;
+  const { t } = useTranslation();
+  const activityRef = useRef<HTMLElement>(null);
+  const { report } = source;
+  const row = resolveRow(source, selection.row);
+  const outsideGateway = filters.facets.client.includes(OUTSIDE_GATEWAY_CLIENT);
+  const ignoresFacets = source.facetOptions === null && hasFacets(filters.facets);
+  const toggleTask = (task: string) => selection.selectTask(task === selection.task ? null : task);
+  const showTask = (task: string) => {
+    toggleTask(task);
+    activityRef.current?.scrollIntoView({ block: "nearest" });
+  };
   return (
-    <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
-      <p className="text-sm font-medium">
-        {compared}
-        <span className="ml-2 font-normal text-muted-foreground">
-          {t(data.outcomes ? "lensSpendInsights.period.sources" : "lensSpendInsights.period.gateway")}
-        </span>
-      </p>
-      <div className="flex flex-wrap items-center gap-2">
-        {isAdminRole(userRole) && <ReviewBudgetButton />}
-        <ExportButton
-          onExport={() => downloadReport(insightsReport(data, [scope.company, ...scope.teams], t), isDemo)}
-        />
+    <div className="grid gap-5">
+      <div className="grid gap-2">
+        <FilterBar source={source} filters={filters} />
+        {outsideGateway && (
+          <p className="text-sm text-muted-foreground">{t("lensSpendInsights.filters.copilotExcluded")}</p>
+        )}
+        {ignoresFacets && (
+          <p role="status" className="text-sm text-muted-foreground">
+            {t("lensSpendInsights.filters.ignored")}
+          </p>
+        )}
       </div>
+      {row ? (
+        <>
+          <OutcomesCard report={report} isDemo={source.isDemo} selectedTask={selection.task} onSelectTask={showTask} />
+          <TeamsCard
+            report={report}
+            row={row}
+            selectedTask={selection.task}
+            onSelectRow={selection.selectRow}
+            onSelectTask={showTask}
+          />
+          <ActivityCards
+            name={(row.person ?? row.team).name}
+            period={report.period}
+            days={source.activity({ teamId: row.team.id, personId: row.person?.id ?? null })}
+            selectedTask={selection.task}
+            onSelectTask={toggleTask}
+            sectionRef={activityRef}
+          />
+        </>
+      ) : (
+        <div className="flex flex-col items-center gap-3 rounded-xl border bg-card px-5 py-16 text-center">
+          <p className="text-lg font-bold">{t("lensSpendInsights.noMatches.title")}</p>
+          <p className="text-sm text-muted-foreground">{t("lensSpendInsights.noMatches.detail")}</p>
+          <Button variant="outline" onClick={filters.clear}>
+            {t("lensSpendInsights.filters.clear")}
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

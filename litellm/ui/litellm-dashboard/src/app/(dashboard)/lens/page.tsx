@@ -1,6 +1,5 @@
 "use client";
 
-import { useState } from "react";
 import { Aperture } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
@@ -10,21 +9,26 @@ import { type LensView, useLensView } from "@/components/lens/lensView";
 import { sessionAuthHeaderName } from "@/components/lens/sessionAuthHeader";
 import { PageHeader, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
 import { Badge } from "@/components/ui/badge";
+import { cn } from "@/lib/cva.config";
 import { decodeToken } from "@/utils/jwtUtils";
+import { insightsFont } from "./_components/font";
+import styles from "./_components/insights.module.css";
+import { useInsightsFilters, useInsightsSelection } from "./_components/insightsFilters";
 import { SpendInsights } from "./_components/SpendInsights";
-import { useSpendInsights } from "./_components/spendInsightsApi";
-import { insightsWindow } from "./_components/spendInsightsData";
+import { useInsightsSource } from "./_components/useInsightsSource";
 
 function Notice({ children }: { children: React.ReactNode }) {
   return <p className="rounded-lg border bg-card px-4 py-3 text-sm text-muted-foreground">{children}</p>;
 }
 
-function InsightsPage({ userRole, viewSwitch }: { userRole: string; viewSwitch: React.ReactNode }) {
+function InsightsView({ viewSwitch }: { viewSwitch: React.ReactNode }) {
   const { t } = useTranslation();
-  const [range] = useState(() => insightsWindow(new Date()));
-  const { data, isLoading, isDemo } = useSpendInsights(range);
+  const filters = useInsightsFilters();
+  const selection = useInsightsSelection();
+  const state = useInsightsSource(filters.period, filters.facets, selection.row);
+  const isDemo = state.status === "ready" && state.source.isDemo;
   return (
-    <>
+    <div className={cn(insightsFont.className, styles.theme, "tabular-nums")}>
       <LensHeader viewSwitch={viewSwitch}>
         <PageHeaderDescription className="flex flex-wrap items-center gap-x-2 gap-y-1">
           {isDemo && <Badge variant="outline">{t("lensSpendInsights.demo.badge")}</Badge>}
@@ -32,9 +36,9 @@ function InsightsPage({ userRole, viewSwitch }: { userRole: string; viewSwitch: 
         </PageHeaderDescription>
       </LensHeader>
       <div className="px-4 pb-8 sm:px-8">
-        <SpendInsights data={data} loading={isLoading} range={range} userRole={userRole} isDemo={isDemo} />
+        <SpendInsights state={state} filters={filters} selection={selection} />
       </div>
-    </>
+    </div>
   );
 }
 
@@ -63,7 +67,7 @@ function TracesView({ accessToken, headerName }: { accessToken: string; headerNa
 
 export default function LensPage() {
   const { t } = useTranslation();
-  const { token, isLoading, isAuthorized, userRole } = useAuthorized();
+  const { token, isLoading, isAuthorized } = useAuthorized();
   const [view, setView] = useLensView();
   if (isLoading || !isAuthorized) return null;
   const session: Record<string, unknown> | null = decodeToken(token);
@@ -85,7 +89,7 @@ export default function LensPage() {
           <TracesView accessToken={accessToken} headerName={headerName} />
         </>
       ) : (
-        <InsightsPage userRole={userRole} viewSwitch={viewSwitch} />
+        <InsightsView viewSwitch={viewSwitch} />
       )}
     </div>
   );

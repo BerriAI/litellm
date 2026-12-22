@@ -5,7 +5,6 @@ import { useQuery, type UseQueryOptions } from "@tanstack/react-query";
 import type { ColumnFiltersState, OnChangeFn, PaginationState, SortingState } from "@tanstack/react-table";
 import moment from "moment";
 import { Download, Loader2 } from "lucide-react";
-import { parseAsString, useQueryState } from "nuqs";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -60,14 +59,7 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
   const resetDetailState = useResetDetailState();
   const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: PAGE_SIZE });
   const [sorting, setSorting] = useState<SortingState>(DEFAULT_LOGS_SORTING);
-  const [arrivalTeamId, setArrivalTeamId] = useQueryState("team_id", parseAsString);
-  const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>(() =>
-    arrivalTeamId ? [{ id: LOG_FILTER_IDS.TEAM_ID, value: arrivalTeamId }] : [],
-  );
-  useEffect(() => {
-    if (arrivalTeamId) void setArrivalTeamId(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- consumed once on arrival
-  }, []);
+  const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([]);
   const [sessionCursors, setSessionCursors] = useState<Record<number, string>>({});
 
   const [timeZone, setTimeZone] = useState<DateCellTimeZone>("local");

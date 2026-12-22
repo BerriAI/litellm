@@ -128,7 +128,6 @@ import SubscriptionCosts from "./SubscriptionCost/SubscriptionCosts";
 import { useTagSummary } from "@/app/(dashboard)/hooks/tags/useTagSummary";
 import { Panel, Segmented } from "./overview/Primitives";
 import UsageOverview from "./overview/UsageOverview";
-import { LensSpendTeaser } from "@/app/(dashboard)/lens/_components/LensSpendTeaser";
 import PromptCachingTab from "./promptCaching/PromptCachingTab";
 import { computePromptCachingAnalytics } from "./promptCaching/promptCachingData";
 
@@ -619,11 +618,6 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
             {/* Your Usage / Global Usage Panel */}
             {(usageView === "global" || usageView === "my-usage") && (
               <>
-                {usageView === "global" && effectiveUserId === null && (
-                  <div className="mb-3">
-                    <LensSpendTeaser startTime={startTime} endTime={endTime} />
-                  </div>
-                )}
                 <Tabs
                   value={selectedTab}
                   onValueChange={(tab: string) => void setUrlParams(usageTabPatch(tab))}

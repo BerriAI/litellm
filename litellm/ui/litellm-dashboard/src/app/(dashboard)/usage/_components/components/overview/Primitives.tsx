@@ -133,8 +133,6 @@ export function Segmented<T extends string>({
   );
 }
 
-const STAT_SIZES = { md: "text-xl leading-7", strip: "text-2xl leading-8", lg: "text-3xl leading-9" } as const;
-
 export function Stat({
   label,
   value,
@@ -149,7 +147,7 @@ export function Stat({
   pending?: boolean;
   hint?: ReactNode;
   tone?: "success" | "destructive";
-  size?: keyof typeof STAT_SIZES;
+  size?: "md" | "lg";
   /** Full-precision value shown on hover when `value` is abbreviated (41.7M -> 41,719,305). */
   exact?: string;
 }) {
@@ -163,7 +161,7 @@ export function Stat({
           title={exact}
           className={cn(
             "mt-1 truncate font-semibold tracking-tight tabular-nums",
-            STAT_SIZES[size],
+            size === "lg" ? "text-3xl leading-9" : "text-xl leading-7",
             tone === "success" && "text-success",
             tone === "destructive" && "text-destructive",
           )}

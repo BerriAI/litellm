@@ -62,7 +62,7 @@ export function BarLineChart<TDatum extends Record<string, unknown>>({
       </figcaption>
       <ChartContainer config={config} className={cn("mt-3 aspect-auto h-64 w-full", className)}>
         <ComposedChart data={[...data]} margin={{ top: 8, right: line ? 0 : 8, bottom: 0, left: 0 }}>
-          <CartesianGrid yAxisId="bar" vertical={false} />
+          <CartesianGrid yAxisId="bar" vertical={false} strokeDasharray="4 4" />
           <XAxis dataKey={xKey} tickLine={false} axisLine={false} tickMargin={8} />
           <YAxis
             yAxisId="bar"

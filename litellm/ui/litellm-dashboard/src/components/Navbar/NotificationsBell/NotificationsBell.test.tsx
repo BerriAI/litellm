@@ -44,13 +44,9 @@ const bell = (unread: number) =>
 
 const announcement = (title: string) => screen.getByRole("article", { name: title });
 
-const LENS_READ_KEY = "litellm:announcement:lensSpendInsights";
-const LENS_TITLE = "Lens Spend Insights";
-
 describe("NotificationsBellView", () => {
   beforeEach(() => {
     localStorage.clear();
-    localStorage.setItem(LENS_READ_KEY, "true");
   });
 
   afterEach(() => {
@@ -63,7 +59,7 @@ describe("NotificationsBellView", () => {
     await user.click(bell(2));
 
     const titles = screen.getAllByRole("article").map((item) => item.getAttribute("aria-label"));
-    expect(titles).toEqual(["LiteLLM v1.103.0 is available", LENS_TITLE, "LiteLLM Auto Router"]);
+    expect(titles).toEqual(["LiteLLM v1.103.0 is available", "LiteLLM Auto Router"]);
     const upgrade = announcement("LiteLLM v1.103.0 is available");
     expect(upgrade).toHaveTextContent("12 new features, 30 fixes, and 8 other updates");
     expect(upgrade).toHaveTextContent("Your current version is v1.102.0");
@@ -73,17 +69,6 @@ describe("NotificationsBellView", () => {
     const docs = screen.getByRole("link", { name: /^read the docs$/i });
     expect(docs).toHaveAttribute("href", AUTO_ROUTER_DOCS_URL);
     expect(docs).toHaveAttribute("target", "_blank");
-  });
-
-  it("announces Lens Spend Insights as unread and opens it in the same tab", async () => {
-    localStorage.removeItem(LENS_READ_KEY);
-    const user = userEvent.setup();
-    renderWithProviders(<NotificationsBellView currentVersion="1.103.0" latestRelease={RELEASE} />);
-    await user.click(bell(2));
-    const link = screen.getByRole("link", { name: /^open lens spend insights$/i });
-    expect(announcement(LENS_TITLE)).toContainElement(link);
-    expect(link).toHaveAttribute("href", "/ui/lens");
-    expect(link).not.toHaveAttribute("target");
   });
 
   it("uses singular wording for counts of one", async () => {
@@ -118,12 +103,11 @@ describe("NotificationsBellView", () => {
     ["the latest release is unavailable", "1.102.0", null],
     ["the proxy is up to date", "1.103.0", RELEASE],
     ["the proxy is ahead of the latest release", "1.104.0-dev.1", RELEASE],
-  ])("lists no version notice when %s", async (_case, currentVersion, latestRelease) => {
+  ])("lists only Auto Router when %s", async (_case, currentVersion, latestRelease) => {
     const user = userEvent.setup();
     renderWithProviders(<NotificationsBellView currentVersion={currentVersion} latestRelease={latestRelease} />);
     await user.click(bell(1));
     expect(screen.getAllByRole("article").map((item) => item.getAttribute("aria-label"))).toEqual([
-      LENS_TITLE,
       "LiteLLM Auto Router",
     ]);
   });
@@ -142,7 +126,7 @@ describe("NotificationsBellView", () => {
     await user.click(screen.getByRole("button", { name: /^mark as read$/i }));
 
     expect(bell(0).querySelector("[data-slot=badge]")).toBeNull();
-    expect(screen.getAllByRole("article")).toHaveLength(3);
+    expect(screen.getAllByRole("article")).toHaveLength(2);
     expect(screen.queryByRole("button", { name: /^mark as read$/i })).not.toBeInTheDocument();
   });
 
@@ -207,7 +191,6 @@ describe("NotificationsBellView", () => {
 describe("NotificationsBell", () => {
   beforeEach(() => {
     localStorage.clear();
-    localStorage.setItem(LENS_READ_KEY, "true");
   });
 
   it("builds the new version notice from the proxy version and the latest release", async () => {
@@ -239,10 +222,7 @@ const DEPRECATION = {
 };
 
 describe("model deprecation notifications", () => {
-  beforeEach(() => {
-    localStorage.clear();
-    localStorage.setItem(LENS_READ_KEY, "true");
-  });
+  beforeEach(() => localStorage.clear());
   afterEach(() => localStorage.clear());
   it("links a concise deprecation summary to its detail and the unified inbox", async () => {
     const user = userEvent.setup();

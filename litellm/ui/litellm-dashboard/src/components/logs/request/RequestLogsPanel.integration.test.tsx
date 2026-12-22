@@ -174,13 +174,6 @@ describe("RequestLogsPanel", () => {
     debounce.settled = null;
   });
 
-  it("filters by the team in a ?team_id= deep link and then drops it from the URL", async () => {
-    renderPanel("?team_id=team-eng");
-
-    await waitFor(() => expect(lastCall()?.params?.team_id).toBe("team-eng"));
-    await waitFor(() => expect(urlParams().has("team_id")).toBe(false));
-  });
-
   it("disables export for empty results and enables it when logs arrive", async () => {
     const view = renderPanel();
     expect(screen.getByRole("button", { name: "Export" })).toBeDisabled();

@@ -49,14 +49,6 @@ const autoRouterAnnouncement = (): Announcement => ({
   href: AUTO_ROUTER_DOCS_URL,
 });
 
-const lensSpendInsightsAnnouncement = (): Announcement => ({
-  readKey: "litellm:announcement:lensSpendInsights",
-  title: i18n.t("shell.notifications.lensSpendInsights.title"),
-  description: i18n.t("shell.notifications.lensSpendInsights.description"),
-  linkLabel: i18n.t("shell.notifications.lensSpendInsights.link"),
-  href: uiHref("lens"),
-});
-
 const describeUpgrade = (
   currentVersion: string,
   { new_features, bug_fixes, other_updates }: LatestReleaseInfo,
@@ -93,7 +85,6 @@ const upgradeAnnouncement = (
 const AnnouncementItem: React.FC<{ announcement: Announcement }> = ({ announcement }) => {
   const { t } = useTranslation();
   const read = useAnnouncementRead(announcement.readKey);
-  const external = announcement.href.startsWith("http");
   return (
     <article aria-label={announcement.title} className="flex flex-col gap-2">
       <p className="text-sm font-medium">{announcement.title}</p>
@@ -105,8 +96,8 @@ const AnnouncementItem: React.FC<{ announcement: Announcement }> = ({ announceme
             "h-auto gap-1 p-0 text-xs font-normal text-muted-foreground hover:text-foreground",
           )}
           href={announcement.href}
-          target={external ? "_blank" : undefined}
-          rel={external ? "noopener noreferrer" : undefined}
+          target="_blank"
+          rel="noopener noreferrer"
         >
           {announcement.linkLabel}
           <ArrowUpRight className="size-3" aria-hidden />
@@ -147,9 +138,7 @@ export const NotificationsBellView: React.FC<NotificationsBellViewProps> = ({
 }) => {
   const { t } = useTranslation();
   const upgrade = upgradeAnnouncement(currentVersion, latestRelease);
-  const announcements = [upgrade, lensSpendInsightsAnnouncement(), autoRouterAnnouncement()].filter(
-    (announcement): announcement is Announcement => announcement !== null,
-  );
+  const announcements = upgrade ? [upgrade, autoRouterAnnouncement()] : [autoRouterAnnouncement()];
   const unreadCount = useUnreadAnnouncementCount(announcements.map((announcement) => announcement.readKey));
 
   const items: AlertItem[] = [
