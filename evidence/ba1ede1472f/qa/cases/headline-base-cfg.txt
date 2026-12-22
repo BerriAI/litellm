@@ -1,0 +1,56 @@
+$ grep -A1 -E '^environment_variables' cfg/base-cfg.yaml || echo '(no environment_variables in config)'
+environment_variables:
+  OTEL_IGNORE_CONTEXT_PROPAGATION: 'true'
+
+$ tr '\0' '\n' < /proc/$(cat base-cfg.pid)/environ | grep -E '^(LITELLM_OTEL_V2|OTEL_IGNORE_CONTEXT_PROPAGATION)=' 
+LITELLM_OTEL_V2=true
+
+$ cvenv/bin/python client_app.py http://127.0.0.1:24161 dbf366b8 | tee out/headline-base-cfg.app
+app trace id:       f5e9624bc1bba6576ded6c7bbaa79c7b
+sent traceparent:   00-f5e9624bc1bba6576ded6c7bbaa79c7b-f007c9cfdafe2eb6-03
+sent baggage:       litellm.team.id=team-from-caller,user.id=user-from-caller,session.id=sess-from-caller-dbf366b8
+status:             200
+traceresponse:      00-f5e9624bc1bba6576ded6c7bbaa79c7b-f2d841b6c5ebccd2-03
+x-litellm-call-id:  eaa9f7c6-c9b3-4b0b-b614-330b1c65e1d5
+answer:             Ok.
+
+$ curl -s http://127.0.0.1:24121/api/traces/f5e9624bc1bba6576ded6c7bbaa79c7b | python3 -c 'import json,sys; d=json.load(sys.stdin); sp=[(s, t["processes"][s["processID"]]["serviceName"]) for t in (d.get("data") or []) for s in t["spans"]]; print(len(sp), "spans"); [print(" ", s["operationName"], "| parent:", next((r["spanID"] for r in s.get("references",[]) if r["refType"]=="CHILD_OF"), "none (root)"), "| litellm.team.id:", next((x["value"] for x in s.get("tags",[]) if x["key"]=="litellm.team.id"), "-"), "| session.id:", next((x["value"] for x in s.get("tags",[]) if x["key"]=="session.id"), "-")) for s,svc in sorted(sp, key=lambda p: p[0]["startTime"]) if svc.startswith("qa87-")]'   # Jaeger: the app's own trace
+14 spans
+  POST /v1/chat/completions | parent: f007c9cfdafe2eb6 | litellm.team.id: qa87-team-base | session.id: sess-from-caller-dbf366b8
+  auth /v1/chat/completions | parent: f2d841b6c5ebccd2 | litellm.team.id: team-from-caller | session.id: -
+  postgres.select LiteLLM_EndUserTable | parent: 0d1be81112bda003 | litellm.team.id: team-from-caller | session.id: -
+  postgres.select LiteLLM_VerificationToken | parent: 0d1be81112bda003 | litellm.team.id: team-from-caller | session.id: -
+  postgres.select auth_objects | parent: 0d1be81112bda003 | litellm.team.id: team-from-caller | session.id: -
+  postgres.select LiteLLM_Config | parent: 0d1be81112bda003 | litellm.team.id: team-from-caller | session.id: -
+  postgres.select LiteLLM_TagTable | parent: 0d1be81112bda003 | litellm.team.id: team-from-caller | session.id: -
+  postgres.select LiteLLM_ModelAccessGroupBudgetTable | parent: 0d1be81112bda003 | litellm.team.id: team-from-caller | session.id: -
+  redis.get sensitive_route_pins | parent: f2d841b6c5ebccd2 | litellm.team.id: qa87-team-base | session.id: -
+  route gpt-nano | parent: f2d841b6c5ebccd2 | litellm.team.id: qa87-team-base | session.id: -
+  redis.pipeline router_cooldowns | parent: 1938ad7881045a82 | litellm.team.id: qa87-team-base | session.id: -
+  cache.get llm_response | parent: f2d841b6c5ebccd2 | litellm.team.id: qa87-team-base | session.id: -
+  redis.get llm_response | parent: ebf34569365c197b | litellm.team.id: qa87-team-base | session.id: -
+  chat gpt-nano | parent: f2d841b6c5ebccd2 | litellm.team.id: qa87-team-base | session.id: -
+
+$ curl -s http://127.0.0.1:24121/api/traces/f5e9624bc1bba6576ded6c7bbaa79c7b | python3 -c 'import json,sys; d=json.load(sys.stdin); sp=[(s, t["processes"][s["processID"]]["serviceName"]) for t in (d.get("data") or []) for s in t["spans"]]; print(len(sp), "spans"); [print(" ", s["operationName"], "| parent:", next((r["spanID"] for r in s.get("references",[]) if r["refType"]=="CHILD_OF"), "none (root)"), "| litellm.team.id:", next((x["value"] for x in s.get("tags",[]) if x["key"]=="litellm.team.id"), "-"), "| session.id:", next((x["value"] for x in s.get("tags",[]) if x["key"]=="session.id"), "-")) for s,svc in sorted(sp, key=lambda p: p[0]["startTime"]) if svc.startswith("qa87-")]'   # Jaeger: the trace the traceresponse names
+14 spans
+  POST /v1/chat/completions | parent: f007c9cfdafe2eb6 | litellm.team.id: qa87-team-base | session.id: sess-from-caller-dbf366b8
+  auth /v1/chat/completions | parent: f2d841b6c5ebccd2 | litellm.team.id: team-from-caller | session.id: -
+  postgres.select LiteLLM_EndUserTable | parent: 0d1be81112bda003 | litellm.team.id: team-from-caller | session.id: -
+  postgres.select LiteLLM_VerificationToken | parent: 0d1be81112bda003 | litellm.team.id: team-from-caller | session.id: -
+  postgres.select auth_objects | parent: 0d1be81112bda003 | litellm.team.id: team-from-caller | session.id: -
+  postgres.select LiteLLM_Config | parent: 0d1be81112bda003 | litellm.team.id: team-from-caller | session.id: -
+  postgres.select LiteLLM_TagTable | parent: 0d1be81112bda003 | litellm.team.id: team-from-caller | session.id: -
+  postgres.select LiteLLM_ModelAccessGroupBudgetTable | parent: 0d1be81112bda003 | litellm.team.id: team-from-caller | session.id: -
+  redis.get sensitive_route_pins | parent: f2d841b6c5ebccd2 | litellm.team.id: qa87-team-base | session.id: -
+  route gpt-nano | parent: f2d841b6c5ebccd2 | litellm.team.id: qa87-team-base | session.id: -
+  redis.pipeline router_cooldowns | parent: 1938ad7881045a82 | litellm.team.id: qa87-team-base | session.id: -
+  cache.get llm_response | parent: f2d841b6c5ebccd2 | litellm.team.id: qa87-team-base | session.id: -
+  redis.get llm_response | parent: ebf34569365c197b | litellm.team.id: qa87-team-base | session.id: -
+  chat gpt-nano | parent: f2d841b6c5ebccd2 | litellm.team.id: qa87-team-base | session.id: -
+
+$ curl -s 'http://127.0.0.1:24161/spend/logs?request_id=eaa9f7c6-c9b3-4b0b-b614-330b1c65e1d5' -H "Authorization: Bearer $MK" | python3 -c 'import json,sys; r=json.load(sys.stdin)[0]; print({k: r[k] for k in ("session_id", "end_user", "team_id")})'
+{'session_id': 'sess-from-caller-dbf366b8', 'end_user': 'enduser-dbf366b8', 'team_id': 'qa87-team-base'}
+
+$ grep -h 'eaa9f7c6-c9b3-4b0b-b614-330b1c65e1d5' logs/mixpanel_sink.jsonl | python3 -c 'import json,sys; print(sorted({json.loads(l)["user.id"] for l in sys.stdin if json.loads(l)["user.id"]}))'   # Mixpanel OTLP sink: user.id
+['user-from-caller']
+

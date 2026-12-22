@@ -1,0 +1,59 @@
+{
+ "label": "steady-base",
+ "mode": "steady",
+ "seconds": 120.7,
+ "concurrency": 16,
+ "total": 3022,
+ "rps": 25.0,
+ "routes": {
+  "models": {
+   "n": 756,
+   "ok": 756,
+   "statuses": {
+    "200": 756
+   },
+   "p50_ms": 25.1,
+   "p99_ms": 141.3
+  },
+  "chat": {
+   "n": 756,
+   "ok": 756,
+   "statuses": {
+    "200": 756
+   },
+   "p50_ms": 833.3,
+   "p99_ms": 2586.9
+  },
+  "relay_forward": {
+   "n": 755,
+   "ok": 755,
+   "statuses": {
+    "200": 755
+   },
+   "p50_ms": 805.7,
+   "p99_ms": 1520.2,
+   "upstream": {
+    "tp caller trace; baggage caller; tracestate vendor=caller": 755
+   }
+  },
+  "relay_preserve": {
+   "n": 755,
+   "ok": 755,
+   "statuses": {
+    "200": 755
+   },
+   "p50_ms": 802.3,
+   "p99_ms": 1700.5,
+   "upstream": {
+    "tp caller exact; baggage caller; tracestate vendor=caller": 755
+   }
+  }
+ },
+ "jaeger_sample": {
+  "n": 40,
+  "spans_in_caller_traces": 151,
+  "server_span_of_traceresponse": {
+   "child of caller": 40
+  }
+ }
+}

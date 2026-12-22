@@ -1,0 +1,41 @@
+{
+ "label": "head",
+ "ports": [
+  24180,
+  24181
+ ],
+ "phase0_flag_unset": {
+  "24180": {
+   "continues caller": 10
+  },
+  "24181": {
+   "continues caller": 10
+  }
+ },
+ "set_true": [
+  200,
+  "{\"message\":\"Config updated successfully\"}"
+ ],
+ "converge_true_s": 23.7,
+ "phase1_after_true": {
+  "24180": {
+   "new trace": 10
+  },
+  "24181": {
+   "new trace": 10
+  }
+ },
+ "set_false": [
+  200,
+  "{\"message\":\"Config updated successfully\"}"
+ ],
+ "converge_false_s": 29.8,
+ "phase2_after_false": {
+  "24180": {
+   "continues caller": 10
+  },
+  "24181": {
+   "continues caller": 10
+  }
+ }
+}

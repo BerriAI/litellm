@@ -1,0 +1,22 @@
+==> /home/yucheng_berri_ai/rig-qa87/logs/start-base-cfg.out <==
+base-cfg up pid=1420875 port=24161 after 50s tree=/home/yucheng_berri_ai/w/st87-base-5cf6def3 flag=cfg
+base-cfg env OTEL_IGNORE_CONTEXT_PROPAGATION count in proxy environ: 0 value= LITELLM_OTEL_V2=1 TIMEOUT_WORKER_HEALTHCHECK=1
+environment_variables:
+
+==> /home/yucheng_berri_ai/rig-qa87/logs/start-head-cfg.out <==
+head-cfg up pid=1420872 port=24171 after 50s tree=/home/yucheng_berri_ai/w/st87-471710ae flag=cfg
+head-cfg env OTEL_IGNORE_CONTEXT_PROPAGATION count in proxy environ: 0 value= LITELLM_OTEL_V2=1 TIMEOUT_WORKER_HEALTHCHECK=1
+environment_variables:
+drive rc=0
+collect rc=0
+drive rc=0
+collect rc=0
+-- non-2xx or retried in drive logs:
+chat_401: [('chat_401', 401, None)] 0.0s
+chat_bad_model: [('chat_bad_model', 400, None)] 0.0s
+chat_401: [('chat_401', 401, None)] 0.0s
+chat_bad_model: [('chat_bad_model', 400, None)] 0.0s
+base-cfg.log []
+head-cfg.log []
+base-cfg stopped
+head-cfg stopped

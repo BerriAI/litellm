@@ -1,0 +1,59 @@
+{
+ "label": "spike-head",
+ "mode": "spike",
+ "seconds": 39.8,
+ "concurrency": 200,
+ "total": 200,
+ "rps": 5.0,
+ "routes": {
+  "models": {
+   "n": 50,
+   "ok": 50,
+   "statuses": {
+    "200": 50
+   },
+   "p50_ms": 1796.8,
+   "p99_ms": 2830.6
+  },
+  "chat": {
+   "n": 50,
+   "ok": 50,
+   "statuses": {
+    "200": 50
+   },
+   "p50_ms": 10899.9,
+   "p99_ms": 39683.2
+  },
+  "relay_forward": {
+   "n": 50,
+   "ok": 50,
+   "statuses": {
+    "200": 50
+   },
+   "p50_ms": 3196.2,
+   "p99_ms": 39438.7,
+   "upstream": {
+    "tp proxy trace (=traceresponse); baggage none; tracestate none": 50
+   }
+  },
+  "relay_preserve": {
+   "n": 50,
+   "ok": 50,
+   "statuses": {
+    "200": 50
+   },
+   "p50_ms": 10834.2,
+   "p99_ms": 39752.8,
+   "upstream": {
+    "tp caller exact; baggage none; tracestate vendor=caller": 50
+   }
+  }
+ },
+ "jaeger_sample": {
+  "n": 40,
+  "spans_in_caller_traces": 0,
+  "server_span_of_traceresponse": {
+   "root": 40
+  }
+ }
+}

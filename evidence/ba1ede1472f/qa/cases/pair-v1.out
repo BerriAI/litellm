@@ -1,0 +1,18 @@
+==> /home/yucheng_berri_ai/rig-qa87/logs/start-base-v1.out <==
+base-v1 up pid=1607771 port=24167 after 50s tree=/home/yucheng_berri_ai/w/st87-base-5cf6def3 flag=env
+base-v1 env OTEL_IGNORE_CONTEXT_PROPAGATION count in proxy environ: 1 value=true LITELLM_OTEL_V2=0 TIMEOUT_WORKER_HEALTHCHECK=1
+(no environment_variables in config)
+
+==> /home/yucheng_berri_ai/rig-qa87/logs/start-head-v1.out <==
+head-v1 up pid=1607775 port=24177 after 48s tree=/home/yucheng_berri_ai/w/st87-471710ae flag=env
+head-v1 env OTEL_IGNORE_CONTEXT_PROPAGATION count in proxy environ: 1 value=true LITELLM_OTEL_V2=0 TIMEOUT_WORKER_HEALTHCHECK=1
+(no environment_variables in config)
+drive rc=0
+collect rc=0
+drive rc=0
+collect rc=0
+-- non-2xx or retried in drive logs:
+base-v1.log []
+head-v1.log []
+base-v1 stopped
+head-v1 stopped

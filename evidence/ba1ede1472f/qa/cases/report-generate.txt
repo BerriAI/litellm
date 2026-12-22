@@ -1,0 +1,26 @@
+base-gen   sdk_openai_chat        200 spend_session=baggage session LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 200} callback: headers.traceparent=None slo.trace_id=baggage session
+base-gen   sdk_openai_stream      200 spend_session=baggage session LF={} callback: headers.traceparent=None slo.trace_id=baggage session
+base-gen   sdk_anthropic_messages 200 spend_session=baggage session LF={} callback: headers.traceparent=None slo.trace_id=baggage session
+base-gen   chat                   200 spend_session=baggage session LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 200} callback: headers.traceparent=None slo.trace_id=baggage session
+base-gen   chat_no_traceparent    200 spend_session=proxy trace (=traceresponse) LF={} callback: headers.traceparent=None slo.trace_id=proxy trace (=traceresponse)
+base-gen   langfuse_named         200 spend_session=baggage session LF={'langfuse_proxy_trace': 404, 'langfuse_caller_trace': 404, 'langfuse_named_trace': 200} callback: headers.traceparent=None slo.trace_id=baggage session
+base-gen   chat_session_header    200 spend_session=header session LF={'langfuse_proxy_trace': 404, 'langfuse_caller_trace': 404} callback: headers.traceparent=None slo.trace_id=header session
+head-gen   sdk_openai_chat        200 spend_session=proxy trace (=traceresponse) LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 404} callback: headers.traceparent=None slo.trace_id=proxy trace (=traceresponse)
+head-gen   sdk_openai_stream      200 spend_session=proxy trace (=traceresponse) LF={} callback: headers.traceparent=None slo.trace_id=proxy trace (=traceresponse)
+head-gen   sdk_anthropic_messages 200 spend_session=proxy trace (=traceresponse) LF={} callback: headers.traceparent=None slo.trace_id=proxy trace (=traceresponse)
+head-gen   chat                   200 spend_session=proxy trace (=traceresponse) LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 404} callback: headers.traceparent=None slo.trace_id=proxy trace (=traceresponse)
+head-gen   chat_no_traceparent    200 spend_session=proxy trace (=traceresponse) LF={} callback: headers.traceparent=None slo.trace_id=proxy trace (=traceresponse)
+head-gen   langfuse_named         200 spend_session=metadata trace_id LF={'langfuse_proxy_trace': 404, 'langfuse_caller_trace': 404, 'langfuse_named_trace': 200} callback: headers.traceparent=None slo.trace_id=metadata trace_id
+head-gen   chat_session_header    200 spend_session=header session LF={'langfuse_proxy_trace': 404, 'langfuse_caller_trace': 404} callback: headers.traceparent=None slo.trace_id=header session
+base-genoff sdk_openai_chat        200 spend_session=baggage session LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 200} callback: headers.traceparent=None slo.trace_id=baggage session
+base-genoff sdk_openai_stream      200 spend_session=baggage session LF={} callback: headers.traceparent=None slo.trace_id=baggage session
+base-genoff sdk_anthropic_messages 200 spend_session=baggage session LF={} callback: headers.traceparent=None slo.trace_id=baggage session
+base-genoff chat                   200 spend_session=baggage session LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 200} callback: headers.traceparent=None slo.trace_id=baggage session
+base-genoff chat_no_traceparent    200 spend_session=proxy trace (=traceresponse) LF={} callback: headers.traceparent=None slo.trace_id=proxy trace (=traceresponse)
+base-genoff chat_session_header    200 spend_session=header session LF={'langfuse_proxy_trace': 404, 'langfuse_caller_trace': 404} callback: headers.traceparent=None slo.trace_id=header session
+head-genoff sdk_openai_chat        200 spend_session=baggage session LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 200} callback: headers.traceparent=None slo.trace_id=baggage session
+head-genoff sdk_openai_stream      200 spend_session=baggage session LF={} callback: headers.traceparent=None slo.trace_id=baggage session
+head-genoff sdk_anthropic_messages 200 spend_session=baggage session LF={} callback: headers.traceparent=None slo.trace_id=baggage session
+head-genoff chat                   200 spend_session=baggage session LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 200} callback: headers.traceparent=None slo.trace_id=baggage session
+head-genoff chat_no_traceparent    200 spend_session=proxy trace (=traceresponse) LF={} callback: headers.traceparent=None slo.trace_id=proxy trace (=traceresponse)
+head-genoff chat_session_header    200 spend_session=header session LF={'langfuse_proxy_trace': 404, 'langfuse_caller_trace': 404} callback: headers.traceparent=None slo.trace_id=header session

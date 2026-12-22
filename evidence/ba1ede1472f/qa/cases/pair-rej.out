@@ -1,0 +1,24 @@
+==> /home/yucheng_berri_ai/rig-qa87/logs/start-base-rej.out <==
+base-rej up pid=1541415 port=24164 after 56s tree=/home/yucheng_berri_ai/w/st87-base-5cf6def3 flag=cfg
+base-rej env OTEL_IGNORE_CONTEXT_PROPAGATION count in proxy environ: 0 value= LITELLM_OTEL_V2=1 TIMEOUT_WORKER_HEALTHCHECK=1
+environment_variables:
+
+==> /home/yucheng_berri_ai/rig-qa87/logs/start-head-rej.out <==
+head-rej up pid=1541410 port=24174 after 56s tree=/home/yucheng_berri_ai/w/st87-471710ae flag=cfg
+head-rej env OTEL_IGNORE_CONTEXT_PROPAGATION count in proxy environ: 0 value= LITELLM_OTEL_V2=1 TIMEOUT_WORKER_HEALTHCHECK=1
+environment_variables:
+drive rc=0
+collect rc=0
+drive rc=0
+collect rc=0
+-- non-2xx or retried in drive logs:
+chat_no_traceparent: [('chat_no_traceparent', 400, None)] 0.1s
+sdk: [('sdk', None, "BadRequestError('Error code: 400 - Request has no session id. Send an `x-litellm-session-id` header or `metadata.session_id`. Required by `general_settings.missing_session_id: reject`.')")] 3.3s
+chat: [('chat', 400, None)] 0.1s
+messages: [('messages', 400, None)] 0.1s
+responses: [('responses', 400, None)] 0.1s
+chat_no_traceparent: [('chat_no_traceparent', 400, None)] 0.0s
+base-rej.log []
+head-rej.log []
+base-rej stopped
+head-rej stopped

@@ -1,0 +1,18 @@
+==> /home/yucheng_berri_ai/rig-qa87/logs/start-base-gen.out <==
+base-gen up pid=1519516 port=24163 after 52s tree=/home/yucheng_berri_ai/w/st87-base-5cf6def3 flag=cfg
+base-gen env OTEL_IGNORE_CONTEXT_PROPAGATION count in proxy environ: 0 value= LITELLM_OTEL_V2=1 TIMEOUT_WORKER_HEALTHCHECK=1
+environment_variables:
+
+==> /home/yucheng_berri_ai/rig-qa87/logs/start-head-gen.out <==
+head-gen up pid=1519514 port=24173 after 52s tree=/home/yucheng_berri_ai/w/st87-471710ae flag=cfg
+head-gen env OTEL_IGNORE_CONTEXT_PROPAGATION count in proxy environ: 0 value= LITELLM_OTEL_V2=1 TIMEOUT_WORKER_HEALTHCHECK=1
+environment_variables:
+drive rc=0
+collect rc=0
+drive rc=0
+collect rc=0
+-- non-2xx or retried in drive logs:
+base-gen.log []
+head-gen.log []
+base-gen stopped
+head-gen stopped

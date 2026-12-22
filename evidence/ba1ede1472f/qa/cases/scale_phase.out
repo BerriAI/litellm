@@ -1,0 +1,11 @@
+head-sc1 up pid=1739120 port=24180 after 52s tree=/home/yucheng_berri_ai/w/st87-471710ae flag=unset
+head-sc2 up pid=1743203 port=24181 after 50s tree=/home/yucheng_berri_ai/w/st87-471710ae flag=unset
+scale head rc=0
+head-sc1 stopped
+head-sc2 stopped
+base-sc1 up pid=1751604 port=24182 after 52s tree=/home/yucheng_berri_ai/w/st87-base-5cf6def3 flag=unset
+base-sc2 up pid=1755425 port=24183 after 50s tree=/home/yucheng_berri_ai/w/st87-base-5cf6def3 flag=unset
+scale base rc=0
+base-sc1 stopped
+base-sc2 stopped
+SCALE_DONE

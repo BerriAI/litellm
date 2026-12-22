@@ -1,0 +1,109 @@
+{
+ "label": "base",
+ "events": [
+  {
+   "t": 15.1,
+   "event": "SIGKILL worker 1687373 of 2"
+  },
+  {
+   "t": 35.1,
+   "event": "docker pause qa87-jaeger"
+  },
+  {
+   "t": 50.1,
+   "event": "docker unpause qa87-jaeger"
+  },
+  {
+   "t": 60.1,
+   "event": "upstream answers 503"
+  },
+  {
+   "t": 72.1,
+   "event": "upstream back"
+  },
+  {
+   "t": 72.2,
+   "event": "workers alive now: 2"
+  }
+ ],
+ "phases": {
+  "0-15s steady": {
+   "requests": 209,
+   "statuses": {
+    "models:200": 69,
+    "chat:200": 69,
+    "relay:200": 69,
+    "relay:RemoteProtocolError": 1,
+    "chat:RemoteProtocolError": 1
+   },
+   "200s naming": {
+    "caller trace": 207
+   }
+  },
+  "15-35s worker killed at 15s": {
+   "requests": 282,
+   "statuses": {
+    "models:ReadError": 1,
+    "models:200": 93,
+    "chat:200": 94,
+    "relay:200": 94
+   },
+   "200s naming": {
+    "caller trace": 281
+   }
+  },
+  "35-50s tracing backend paused": {
+   "requests": 206,
+   "statuses": {
+    "models:200": 69,
+    "relay:200": 68,
+    "chat:200": 69
+   },
+   "200s naming": {
+    "caller trace": 206
+   }
+  },
+  "50-60s tracing back": {
+   "requests": 146,
+   "statuses": {
+    "models:200": 49,
+    "relay:200": 49,
+    "chat:200": 48
+   },
+   "200s naming": {
+    "caller trace": 146
+   }
+  },
+  "60-72s upstream 503": {
+   "requests": 73,
+   "statuses": {
+    "models:200": 24,
+    "relay:503": 23,
+    "relay:200": 1,
+    "chat:200": 9,
+    "chat:503": 16
+   },
+   "200s naming": {
+    "caller trace": 34
+   }
+  },
+  "72-90s upstream back": {
+   "requests": 234,
+   "statuses": {
+    "models:200": 78,
+    "relay:200": 78,
+    "chat:200": 78
+   },
+   "200s naming": {
+    "caller trace": 234
+   }
+  }
+ },
+ "relay_upstream": {
+  "caller traceparent+caller baggage": 359
+ },
+ "after_recovery_jaeger_sample": {
+  "child span": 20,
+  "caller trace has spans": 20
+ }
+}

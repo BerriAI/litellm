@@ -1,0 +1,101 @@
+## sdk_openai_chat
+  before: 200; server caller span; inCaller 14; tr=caller; tp none; ts none; bag none; callerTeam 7 ownTeam 7 callerAlias 0; session.id ['sess-qa-1fd99d56a3e5'] conv ['sess-qa-1fd99d56a3e5']; mixpanel ['user-from-caller']; spend session baggage session, end_user enduser-qa-1fd99d56a3e5, team qa87-team-base, tags []; LF proxy_trace 200 session sess-qa-1fd99d56a3e5; LF caller_trace 200 session sess-qa-1fd99d56a3e5
+  after:  200; server caller span; inCaller 14; tr=caller; tp none; ts none; bag none; callerTeam 7 ownTeam 7 callerAlias 0; session.id ['sess-qa-7d5d708ca28f'] conv ['sess-qa-7d5d708ca28f']; mixpanel ['user-from-caller']; spend session baggage session, end_user enduser-qa-7d5d708ca28f, team qa87-team-head, tags []; LF proxy_trace 200 session sess-qa-7d5d708ca28f; LF caller_trace 200 session sess-qa-7d5d708ca28f
+## sdk_openai_stream
+  before: 200; server caller span; inCaller 14; tr=caller; tp none; ts none; bag none; callerTeam 7 ownTeam 7 callerAlias 0; session.id ['sess-qa-5a9a2249b7a5'] conv ['sess-qa-5a9a2249b7a5']; mixpanel ['user-from-caller']; spend session baggage session, end_user enduser-qa-5a9a2249b7a5, team qa87-team-base, tags []
+  after:  200; server caller span; inCaller 14; tr=caller; tp none; ts none; bag none; callerTeam 7 ownTeam 7 callerAlias 0; session.id ['sess-qa-91c721522799'] conv ['sess-qa-91c721522799']; mixpanel ['user-from-caller']; spend session baggage session, end_user enduser-qa-91c721522799, team qa87-team-head, tags []
+## sdk_anthropic_messages
+  before: 200; server caller span; inCaller 8; tr=caller; tp none; ts none; bag none; callerTeam 1 ownTeam 7 callerAlias 0; session.id ['sess-qa-8efd294e344e'] conv ['sess-qa-8efd294e344e']; mixpanel ['user-from-caller']; spend session baggage session, end_user , team qa87-team-base, tags []
+  after:  200; server caller span; inCaller 8; tr=caller; tp none; ts none; bag none; callerTeam 1 ownTeam 7 callerAlias 0; session.id ['sess-qa-c304aa9a9e6b'] conv ['sess-qa-c304aa9a9e6b']; mixpanel ['user-from-caller']; spend session baggage session, end_user , team qa87-team-head, tags []
+## chat
+  before: 200; server caller span; inCaller 8; tr=caller; tp none; ts none; bag none; callerTeam 1 ownTeam 7 callerAlias 1; session.id ['sess-qa-e6756df11830'] conv ['sess-qa-e6756df11830']; mixpanel ['user-from-caller']; spend session baggage session, end_user enduser-qa-e6756df11830, team qa87-team-base, tags ['tenant:acme']; LF proxy_trace 200 session sess-qa-e6756df11830; LF caller_trace 200 session sess-qa-e6756df11830
+  after:  200; server caller span; inCaller 8; tr=caller; tp none; ts none; bag none; callerTeam 1 ownTeam 7 callerAlias 1; session.id ['sess-qa-c9dd5a60bd45'] conv ['sess-qa-c9dd5a60bd45']; mixpanel ['user-from-caller']; spend session baggage session, end_user enduser-qa-c9dd5a60bd45, team qa87-team-head, tags ['tenant:acme']; LF proxy_trace 200 session sess-qa-c9dd5a60bd45; LF caller_trace 200 session sess-qa-c9dd5a60bd45
+## chat_stream
+  before: 200; server caller span; inCaller 7; tr=caller; tp none; ts none; bag none; callerTeam 1 ownTeam 6 callerAlias 1; session.id ['sess-qa-4f2126b3d247'] conv ['sess-qa-4f2126b3d247']; mixpanel ['user-from-caller']; spend session baggage session, end_user enduser-qa-4f2126b3d247, team qa87-team-base, tags ['tenant:acme']
+  after:  200; server caller span; inCaller 7; tr=caller; tp none; ts none; bag none; callerTeam 1 ownTeam 6 callerAlias 1; session.id ['sess-qa-4c73a8ca5cc5'] conv ['sess-qa-4c73a8ca5cc5']; mixpanel ['user-from-caller']; spend session baggage session, end_user enduser-qa-4c73a8ca5cc5, team qa87-team-head, tags ['tenant:acme']
+## messages
+  before: 200; server caller span; inCaller 8; tr=caller; tp none; ts none; bag none; callerTeam 1 ownTeam 7 callerAlias 1; session.id ['sess-qa-1d82c6338f9f'] conv ['sess-qa-1d82c6338f9f']; mixpanel ['user-from-caller']; spend session baggage session, end_user , team qa87-team-base, tags ['tenant:acme']; LF proxy_trace 200 session sess-qa-1d82c6338f9f; LF caller_trace 200 session sess-qa-1d82c6338f9f
+  after:  200; server caller span; inCaller 8; tr=caller; tp none; ts none; bag none; callerTeam 1 ownTeam 7 callerAlias 1; session.id ['sess-qa-550080309ff9'] conv ['sess-qa-550080309ff9']; mixpanel ['user-from-caller']; spend session baggage session, end_user , team qa87-team-head, tags ['tenant:acme']; LF proxy_trace 200 session sess-qa-550080309ff9; LF caller_trace 200 session sess-qa-550080309ff9
+## messages_stream
+  before: 200; server caller span; inCaller 7; tr=caller; tp none; ts none; bag none; callerTeam 1 ownTeam 6 callerAlias 1; session.id ['sess-qa-ef54f14c36d9'] conv ['sess-qa-ef54f14c36d9']; mixpanel ['user-from-caller']; spend session baggage session, end_user , team qa87-team-base, tags ['tenant:acme']
+  after:  200; server caller span; inCaller 7; tr=caller; tp none; ts none; bag none; callerTeam 1 ownTeam 6 callerAlias 1; session.id ['sess-qa-f299744a6bbd'] conv ['sess-qa-f299744a6bbd']; mixpanel ['user-from-caller']; spend session baggage session, end_user , team qa87-team-head, tags ['tenant:acme']
+## responses
+  before: 200; server caller span; inCaller 8; tr=caller; tp none; ts none; bag none; callerTeam 1 ownTeam 7 callerAlias 1; session.id ['sess-qa-516134a6c42f'] conv ['sess-qa-516134a6c42f']; mixpanel ['user-from-caller']; spend session baggage session, end_user enduser-qa-516134a6c42f, team qa87-team-base, tags ['tenant:acme']
+  after:  200; server caller span; inCaller 8; tr=caller; tp none; ts none; bag none; callerTeam 1 ownTeam 7 callerAlias 1; session.id ['sess-qa-1b88bd63e70f'] conv ['sess-qa-1b88bd63e70f']; mixpanel ['user-from-caller']; spend session baggage session, end_user enduser-qa-1b88bd63e70f, team qa87-team-head, tags ['tenant:acme']
+## embeddings
+  before: 200; server caller span; inCaller 8; tr=caller; tp none; ts none; bag none; callerTeam 1 ownTeam 7 callerAlias 1; session.id ['sess-qa-645f216691f6'] conv ['sess-qa-645f216691f6']; mixpanel ['user-from-caller']; spend session baggage session, end_user , team qa87-team-base, tags ['tenant:acme']
+  after:  200; server caller span; inCaller 8; tr=caller; tp none; ts none; bag none; callerTeam 1 ownTeam 7 callerAlias 1; session.id ['sess-qa-bc6af6d0e316'] conv ['sess-qa-bc6af6d0e316']; mixpanel ['user-from-caller']; spend session baggage session, end_user , team qa87-team-head, tags ['tenant:acme']
+## models
+  before: 200; server caller span; inCaller 2; tr=caller; callerTeam 1 ownTeam 1 callerAlias 1
+  after:  200; server caller span; inCaller 2; tr=caller; callerTeam 1 ownTeam 1 callerAlias 1
+## chat_no_traceparent
+  before: 200; server root; inCaller 0; tr=new; tp none; ts none; bag none; callerTeam 0 ownTeam 6 callerAlias 0; mixpanel ['enduser-qa-ae005dddf3c9']; spend session proxy trace, end_user enduser-qa-ae005dddf3c9, team qa87-team-base, tags []
+  after:  200; server root; inCaller 0; tr=new; tp none; ts none; bag none; callerTeam 0 ownTeam 6 callerAlias 0; mixpanel ['enduser-qa-dae8adebd077']; spend session proxy trace, end_user enduser-qa-dae8adebd077, team qa87-team-head, tags []
+## chat_unsampled
+  before: 200; server not recorded; inCaller 0; tr=none; tp none; ts none; bag none; callerTeam 0 ownTeam 0 callerAlias 0; spend session baggage session, end_user enduser-qa-c73201272091, team qa87-team-base, tags ['tenant:acme']
+  after:  200; server not recorded; inCaller 0; tr=none; tp none; ts none; bag none; callerTeam 0 ownTeam 0 callerAlias 0; spend session baggage session, end_user enduser-qa-b49057c09e0d, team qa87-team-head, tags ['tenant:acme']
+## chat_malformed
+  before: 200; server root; inCaller 0; tr=new; tp none; ts none; bag none; callerTeam 0 ownTeam 6 callerAlias 0; mixpanel ['enduser-qa-c61e8acf533e']; spend session proxy trace, end_user enduser-qa-c61e8acf533e, team qa87-team-base, tags []
+  after:  200; server root; inCaller 0; tr=new; tp none; ts none; bag none; callerTeam 0 ownTeam 6 callerAlias 0; mixpanel ['enduser-qa-948f45f20873']; spend session proxy trace, end_user enduser-qa-948f45f20873, team qa87-team-head, tags []
+## chat_401
+  before: 401; server caller span; inCaller 3; tr=caller; callerTeam 3 ownTeam 0 callerAlias 3
+  after:  401; server caller span; inCaller 3; tr=caller; callerTeam 3 ownTeam 0 callerAlias 3
+## chat_bad_model
+  before: 400; server caller span; inCaller 5; tr=caller; callerTeam 1 ownTeam 4 callerAlias 1; session.id ['sess-qa-50e67f25e7d7'] conv []
+  after:  400; server caller span; inCaller 5; tr=caller; callerTeam 1 ownTeam 4 callerAlias 1; session.id ['sess-qa-f6476c768ba7'] conv []
+## langfuse_named
+  before: 200; server caller span; inCaller 7; tr=caller; tp none; ts none; bag none; callerTeam 1 ownTeam 6 callerAlias 1; session.id ['sess-qa-5e1b0f84b847'] conv ['sess-qa-5e1b0f84b847']; mixpanel ['user-from-caller']; spend session baggage session, end_user enduser-qa-5e1b0f84b847, team qa87-team-base, tags ['tenant:acme']; LF proxy_trace 200 session sess-qa-5e1b0f84b847; LF caller_trace 200 session sess-qa-5e1b0f84b847; LF named_trace 404
+  after:  200; server caller span; inCaller 8; tr=caller; tp none; ts none; bag none; callerTeam 1 ownTeam 7 callerAlias 1; session.id ['sess-qa-3f2395f6b4d9'] conv ['sess-qa-3f2395f6b4d9']; mixpanel ['user-from-caller']; spend session baggage session, end_user enduser-qa-3f2395f6b4d9, team qa87-team-head, tags ['tenant:acme']; LF proxy_trace 200 session sess-qa-3f2395f6b4d9; LF caller_trace 200 session sess-qa-3f2395f6b4d9; LF named_trace 404
+## chat_session_header
+  before: 200; server caller span; inCaller 8; tr=caller; tp none; ts none; bag none; callerTeam 1 ownTeam 7 callerAlias 1; session.id ['hdr-qa-8bc37389989d'] conv ['hdr-qa-8bc37389989d']; mixpanel ['user-from-caller']; spend session hdr-qa-8bc37389989d, end_user enduser-qa-8bc37389989d, team qa87-team-base, tags ['tenant:acme']; LF proxy_trace 200 session hdr-qa-8bc37389989d; LF caller_trace 200 session hdr-qa-8bc37389989d
+  after:  200; server caller span; inCaller 7; tr=caller; tp none; ts none; bag none; callerTeam 1 ownTeam 6 callerAlias 1; session.id ['hdr-qa-617b1e1a8fa7'] conv ['hdr-qa-617b1e1a8fa7']; mixpanel ['user-from-caller']; spend session hdr-qa-617b1e1a8fa7, end_user enduser-qa-617b1e1a8fa7, team qa87-team-head, tags ['tenant:acme']; LF proxy_trace 200 session hdr-qa-617b1e1a8fa7; LF caller_trace 200 session hdr-qa-617b1e1a8fa7
+## relay_forward
+  before: 200; server caller span; inCaller 3; tr=caller; tp caller; ts vendor=caller; bag caller's; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+  after:  200; server caller span; inCaller 3; tr=caller; tp caller; ts vendor=caller; bag caller's; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+## relay_plain
+  before: 200; server caller span; inCaller 3; tr=caller; tp caller; ts vendor=caller; bag none; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+  after:  200; server caller span; inCaller 3; tr=caller; tp caller; ts vendor=caller; bag none; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+## relay_preserve
+  before: 200; server caller span; inCaller 3; tr=caller; tp caller exact; ts vendor=caller; bag caller's; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+  after:  200; server caller span; inCaller 3; tr=caller; tp caller exact; ts vendor=caller; bag caller's; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+## relay_cfgbag
+  before: 200; server caller span; inCaller 3; tr=caller; tp caller; ts vendor=caller; bag route.cfg=qa-route-baggage; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+  after:  200; server caller span; inCaller 3; tr=caller; tp caller; ts vendor=caller; bag route.cfg=qa-route-baggage; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+## relay_cfgtp
+  before: 200; server caller span; inCaller 3; tr=caller; tp other 4bf92f35; ts vendor=route; bag route.cfg=qa-route-tp; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+  after:  200; server caller span; inCaller 3; tr=caller; tp other 4bf92f35; ts vendor=route; bag route.cfg=qa-route-tp; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+## relay_xpass_tp
+  before: 200; server caller span; inCaller 3; tr=caller; tp other 5eb9c0de; ts vendor=explicit; bag caller's; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+  after:  200; server caller span; inCaller 3; tr=caller; tp other 5eb9c0de; ts vendor=explicit; bag caller's; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+## relay_xpass_bag
+  before: 200; server caller span; inCaller 3; tr=caller; tp caller; ts vendor=caller; bag xpass.k=explicit; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+  after:  200; server caller span; inCaller 3; tr=caller; tp caller; ts vendor=caller; bag xpass.k=explicit; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+## relay_forward_b3
+  before: 200; server caller span; inCaller 3; tr=caller; tp caller; ts vendor=caller; bag caller's; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+  after:  200; server caller span; inCaller 3; tr=caller; tp caller; ts vendor=caller; bag caller's; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+## openai_builtin
+  before: 200; server caller span; inCaller 3; tr=caller; tp caller; ts vendor=caller; bag none; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+  after:  200; server caller span; inCaller 3; tr=caller; tp caller; ts vendor=caller; bag none; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+## anthropic_builtin
+  before: 200; server caller span; inCaller 3; tr=new; tp caller; ts vendor=caller; bag caller's; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+  after:  200; server caller span; inCaller 3; tr=new; tp caller; ts vendor=caller; bag caller's; callerTeam 1 ownTeam 2 callerAlias 1; mixpanel ['user-from-caller']
+## plugin_tp
+  before: 200; server caller span; inCaller 3; tr=caller; tp caller exact; ts vendor=caller; bag caller's; callerTeam 3 ownTeam 0 callerAlias 3
+  after:  200; server caller span; inCaller 3; tr=caller; tp caller exact; ts vendor=caller; bag caller's; callerTeam 3 ownTeam 0 callerAlias 3
+## plugin_no_tp
+  before: 200; server root; inCaller 0; tr=new; tp none; ts vendor=caller; bag caller's; callerTeam 2 ownTeam 0 callerAlias 2
+  after:  200; server root; inCaller 0; tr=new; tp none; ts vendor=caller; bag caller's; callerTeam 2 ownTeam 0 callerAlias 2
+## mcp_call
+  before: 200; server caller span; inCaller 9; tr=caller; metaTrace 2 ['postgres.select LiteLLM_Config', 'tools/call qa_math-add']; sdk []; metaBaggageOnSpans 1; callerTeam 2 ownTeam 5 callerAlias 2 | MCP server http tp caller, ts vendor=caller, bag none; _meta tp proxy, _meta baggage caller entries
+  after:  200; server caller span; inCaller 9; tr=caller; metaTrace 2 ['postgres.select LiteLLM_Config', 'tools/call qa_math-add']; sdk []; metaBaggageOnSpans 1; callerTeam 2 ownTeam 5 callerAlias 2 | MCP server http tp caller, ts vendor=caller, bag none; _meta tp proxy, _meta baggage caller entries
+## mcp_call_xh
+  before: 200; server caller span; inCaller 9; tr=caller; metaTrace 2 ['postgres.select LiteLLM_Config', 'tools/call qa_math_xh-add']; sdk []; metaBaggageOnSpans 1; callerTeam 2 ownTeam 5 callerAlias 2 | MCP server http tp caller, ts vendor=caller, bag caller's; _meta tp proxy, _meta baggage caller entries
+  after:  200; server caller span; inCaller 9; tr=caller; metaTrace 2 ['postgres.select LiteLLM_Config', 'tools/call qa_math_xh-add']; sdk []; metaBaggageOnSpans 1; callerTeam 2 ownTeam 5 callerAlias 2 | MCP server http tp caller, ts vendor=caller, bag caller's; _meta tp proxy, _meta baggage caller entries
+## admin_mcp_call
+  before: 200; server not recorded; inCaller 5; tr=none; metaTrace 21 ['GET /key/list', 'GET /user/info', 'auth /key/list', 'auth /user/info', 'postgres.select LiteLLM_UserTable', 'postgres.select LiteLLM_VerificationToken']; sdk []; metaBaggageOnSpans 1; callerTeam 5 ownTeam 0 callerAlias 3
+  after:  200; server not recorded; inCaller 5; tr=none; metaTrace 21 ['GET /key/list', 'GET /user/info', 'auth /key/list', 'auth /user/info', 'postgres.select LiteLLM_UserTable', 'postgres.select LiteLLM_VerificationToken']; sdk []; metaBaggageOnSpans 1; callerTeam 5 ownTeam 0 callerAlias 3
+## realtime_ws
+  before: 101; server not recorded; inCaller 6; tr=none; callerTeam 1 ownTeam 5 callerAlias 1; session.id ['sess-qa-863c5a8d8daf'] conv ['sess-qa-863c5a8d8daf']
+  after:  101; server not recorded; inCaller 6; tr=none; callerTeam 1 ownTeam 5 callerAlias 1; session.id ['sess-qa-cda2a34e38a1'] conv ['sess-qa-cda2a34e38a1']
+## burst base-unset: n=20 statuses {200: 20} server {'caller span': 20} spansInCallerTraces 144 distinctProxyTraces 20 callerTeamSpans 20 mixpanel {('user-from-caller',): 20}
+## burst head-unset: n=20 statuses {200: 20} server {'caller span': 20} spansInCallerTraces 144 distinctProxyTraces 20 callerTeamSpans 20 mixpanel {('user-from-caller',): 20}

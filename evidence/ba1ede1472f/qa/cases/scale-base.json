@@ -1,0 +1,41 @@
+{
+ "label": "base",
+ "ports": [
+  24182,
+  24183
+ ],
+ "phase0_flag_unset": {
+  "24182": {
+   "continues caller": 10
+  },
+  "24183": {
+   "continues caller": 10
+  }
+ },
+ "set_true": [
+  200,
+  "{\"message\":\"Config updated successfully\"}"
+ ],
+ "converge_true_s": null,
+ "phase1_after_true": {
+  "24182": {
+   "continues caller": 10
+  },
+  "24183": {
+   "continues caller": 10
+  }
+ },
+ "set_false": [
+  200,
+  "{\"message\":\"Config updated successfully\"}"
+ ],
+ "converge_false_s": 7.3,
+ "phase2_after_false": {
+  "24182": {
+   "continues caller": 10
+  },
+  "24183": {
+   "continues caller": 10
+  }
+ }
+}

@@ -1,0 +1,26 @@
+base-rej   sdk_openai_chat        200 spend_session=baggage session LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 200} callback: headers.traceparent=None slo.trace_id=None
+base-rej   sdk_openai_stream      200 spend_session=baggage session LF={} callback: headers.traceparent=None slo.trace_id=None
+base-rej   sdk_anthropic_messages 200 spend_session=baggage session LF={} callback: headers.traceparent=None slo.trace_id=None
+base-rej   chat                   200 spend_session=baggage session LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 200} callback: headers.traceparent=None slo.trace_id=None
+base-rej   messages               200 spend_session=baggage session LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 200} callback: headers.traceparent=None slo.trace_id=None
+base-rej   responses              200 spend_session=baggage session LF={} callback: headers.traceparent=None slo.trace_id=None
+base-rej   chat_no_traceparent    400 spend_session=None LF={} callback: headers.traceparent=None slo.trace_id=None
+base-rej   chat_session_header    200 spend_session=header session LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 200} callback: headers.traceparent=None slo.trace_id=None
+head-rej   sdk                    None spend_session=None LF={} callback: headers.traceparent=None slo.trace_id=None
+head-rej   chat                   400 spend_session=None LF={'langfuse_proxy_trace': 404, 'langfuse_caller_trace': 404} callback: headers.traceparent=None slo.trace_id=None
+head-rej   messages               400 spend_session=None LF={'langfuse_proxy_trace': 404, 'langfuse_caller_trace': 404} callback: headers.traceparent=None slo.trace_id=None
+head-rej   responses              400 spend_session=None LF={} callback: headers.traceparent=None slo.trace_id=None
+head-rej   chat_no_traceparent    400 spend_session=None LF={} callback: headers.traceparent=None slo.trace_id=None
+head-rej   chat_session_header    200 spend_session=header session LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 404} callback: headers.traceparent=None slo.trace_id=None
+base-rejoff sdk_openai_chat        200 spend_session=baggage session LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 200} callback: headers.traceparent=None slo.trace_id=None
+base-rejoff sdk_openai_stream      200 spend_session=baggage session LF={} callback: headers.traceparent=None slo.trace_id=None
+base-rejoff sdk_anthropic_messages 200 spend_session=baggage session LF={} callback: headers.traceparent=None slo.trace_id=None
+base-rejoff chat                   200 spend_session=baggage session LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 200} callback: headers.traceparent=None slo.trace_id=None
+base-rejoff chat_no_traceparent    400 spend_session=None LF={} callback: headers.traceparent=None slo.trace_id=None
+base-rejoff chat_session_header    200 spend_session=header session LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 200} callback: headers.traceparent=None slo.trace_id=None
+head-rejoff sdk_openai_chat        200 spend_session=baggage session LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 200} callback: headers.traceparent=None slo.trace_id=None
+head-rejoff sdk_openai_stream      200 spend_session=baggage session LF={} callback: headers.traceparent=None slo.trace_id=None
+head-rejoff sdk_anthropic_messages 200 spend_session=baggage session LF={} callback: headers.traceparent=None slo.trace_id=None
+head-rejoff chat                   200 spend_session=baggage session LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 200} callback: headers.traceparent=None slo.trace_id=None
+head-rejoff chat_no_traceparent    400 spend_session=None LF={} callback: headers.traceparent=None slo.trace_id=None
+head-rejoff chat_session_header    200 spend_session=header session LF={'langfuse_proxy_trace': 200, 'langfuse_caller_trace': 200} callback: headers.traceparent=None slo.trace_id=None

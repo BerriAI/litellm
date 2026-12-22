@@ -1,0 +1,22 @@
+==> /home/yucheng_berri_ai/rig-qa87/logs/start-base-unset.out <==
+base-unset up pid=1456162 port=24162 after 56s tree=/home/yucheng_berri_ai/w/st87-base-5cf6def3 flag=unset
+base-unset env OTEL_IGNORE_CONTEXT_PROPAGATION count in proxy environ: 0 value= LITELLM_OTEL_V2=1 TIMEOUT_WORKER_HEALTHCHECK=1
+(no environment_variables in config)
+
+==> /home/yucheng_berri_ai/rig-qa87/logs/start-head-unset.out <==
+head-unset up pid=1456171 port=24172 after 54s tree=/home/yucheng_berri_ai/w/st87-471710ae flag=unset
+head-unset env OTEL_IGNORE_CONTEXT_PROPAGATION count in proxy environ: 0 value= LITELLM_OTEL_V2=1 TIMEOUT_WORKER_HEALTHCHECK=1
+(no environment_variables in config)
+drive rc=0
+collect rc=0
+drive rc=0
+collect rc=0
+-- non-2xx or retried in drive logs:
+chat_401: [('chat_401', 401, None)] 0.0s
+chat_bad_model: [('chat_bad_model', 400, None)] 0.0s
+chat_401: [('chat_401', 401, None)] 0.0s
+chat_bad_model: [('chat_bad_model', 400, None)] 0.1s
+base-unset.log []
+head-unset.log []
+base-unset stopped
+head-unset stopped

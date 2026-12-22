@@ -1,0 +1,24 @@
+== tests at ba1ede1472f, -n 4 (VM load average ~38)
+FAILED tests/unit/proxy/test_litellm_pre_call_utils.py::test_caller_without_a_key_or_user_never_reads_or_writes_the_exact_cache[role-only-/v1/messages]
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_tool_calls_and_headers.py::TestGatewayCreateInitializationOptions::test_initialize_with_no_granted_scoped_servers_returns_scoped_denial
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_tool_calls_and_headers.py::test_mcp_origin_admission_precedes_authentication[allowed_origins0-origin_headers0-403-GET-/mcp-session_headers1]
+FAILED tests/unit/integrations/otel/test_otel_v2_logger.py::test_every_prisma_crud_call_site_names_a_known_table_so_no_half_named_postgres_span_ships
+FAILED tests/unit/integrations/otel/test_otel_v2_destinations.py::test_shared_exclusion_scope_routes_the_same_list[all-clears-null-arize]
+FAILED tests/unit/proxy/mcp_server/test_mcp_server_tool_calls_and_headers.py::test_stateful_cancellation_does_not_wait_for_call_or_change_its_auth[\xff-False]
+FAILED tests/unit/proxy/test_litellm_pre_call_utils.py::test_get_enforced_params[general_settings2-user_api_key_dict2-expected_enforced_params2]
+FAILED tests/unit/proxy/test_litellm_pre_call_utils.py::TestResolveUserProviderCredentials::test_unconnected_user_gets_empty_map_not_an_error
+FAILED tests/unit/proxy/pass_through_endpoints/test_pass_through_endpoints.py::test_langfuse_route_checks_redirect_hops_only_for_a_key_or_team_host[key-allowlisted-internal-target]
+FAILED tests/unit/proxy/test_litellm_pre_call_utils.py::TestResolveUserProviderCredentials::test_wildcard_targets_expand_once_not_per_group
+10 failed, 4945 passed, 1 skipped, 574 warnings in 187.64s (0:03:07)
+
+== the 10 failures rerun serially at ba1ede1472f
+FAILED tests/unit/integrations/otel/test_otel_v2_destinations.py::test_shared_exclusion_scope_routes_the_same_list[all-clears-null-arize]
+1 failed, 9 passed, 46 warnings in 28.42s
+
+== the same 10 rerun serially at e7a5ed113ae
+FAILED tests/unit/integrations/otel/test_otel_v2_destinations.py::test_shared_exclusion_scope_routes_the_same_list[all-clears-null-arize]
+1 failed, 9 passed, 46 warnings in 28.06s
+
+== test_shared_exclusion_scope_routes_the_same_list alone
+e7a5ed113ae: 45 passed, 70 warnings in 18.13s
+ba1ede1472f: 45 passed, 70 warnings in 18.93s

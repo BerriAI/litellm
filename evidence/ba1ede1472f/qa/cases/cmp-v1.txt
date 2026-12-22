@@ -1,0 +1,63 @@
+## sdk_openai_chat
+  before: 200; server not recorded; inCaller 19; tr=none; tp none; ts none; bag none; callerTeam 0 ownTeam 0 callerAlias 0; spend session baggage session, end_user enduser-qa-f938a730bf89, team qa87-team-base, tags []; LF proxy_trace 404; LF caller_trace 404
+  after:  200; server not recorded; inCaller 19; tr=none; tp none; ts none; bag none; callerTeam 0 ownTeam 0 callerAlias 0; spend session baggage session, end_user enduser-qa-10ff80b5fa0e, team qa87-team-head, tags []; LF proxy_trace 404; LF caller_trace 404
+## sdk_openai_stream
+  before: 200; server not recorded; inCaller 18; tr=none; tp none; ts none; bag none; callerTeam 0 ownTeam 0 callerAlias 0; spend session baggage session, end_user enduser-qa-c3e7e6006874, team qa87-team-base, tags []
+  after:  200; server not recorded; inCaller 18; tr=none; tp none; ts none; bag none; callerTeam 0 ownTeam 0 callerAlias 0; spend session baggage session, end_user enduser-qa-87eff176f0bb, team qa87-team-head, tags []
+## sdk_anthropic_messages
+  before: 200; server not recorded; inCaller 8; tr=none; tp none; ts none; bag none; callerTeam 0 ownTeam 0 callerAlias 0; spend session baggage session, end_user , team qa87-team-base, tags []
+  after:  200; server not recorded; inCaller 8; tr=none; tp none; ts none; bag none; callerTeam 0 ownTeam 0 callerAlias 0; spend session baggage session, end_user , team qa87-team-head, tags []
+## chat
+  before: 200; server not recorded; inCaller 12; tr=none; tp none; ts none; bag none; callerTeam 0 ownTeam 0 callerAlias 0; spend session baggage session, end_user enduser-qa-e8330fb6e6b8, team qa87-team-base, tags ['tenant:acme']; LF proxy_trace 404; LF caller_trace 404
+  after:  200; server not recorded; inCaller 12; tr=none; tp none; ts none; bag none; callerTeam 0 ownTeam 0 callerAlias 0; spend session baggage session, end_user enduser-qa-41b70e4faa2d, team qa87-team-head, tags ['tenant:acme']; LF proxy_trace 404; LF caller_trace 404
+## chat_stream
+  before: 200; server not recorded; inCaller 12; tr=none; tp none; ts none; bag none; callerTeam 0 ownTeam 0 callerAlias 0; spend session baggage session, end_user enduser-qa-db626d4a2bdd, team qa87-team-base, tags ['tenant:acme']
+  after:  200; server not recorded; inCaller 12; tr=none; tp none; ts none; bag none; callerTeam 0 ownTeam 0 callerAlias 0; spend session baggage session, end_user enduser-qa-47b1104e9565, team qa87-team-head, tags ['tenant:acme']
+## messages
+  before: 200; server not recorded; inCaller 8; tr=none; tp none; ts none; bag none; callerTeam 0 ownTeam 0 callerAlias 0; spend session baggage session, end_user , team qa87-team-base, tags ['tenant:acme']; LF proxy_trace 404; LF caller_trace 404
+  after:  200; server not recorded; inCaller 8; tr=none; tp none; ts none; bag none; callerTeam 0 ownTeam 0 callerAlias 0; spend session baggage session, end_user , team qa87-team-head, tags ['tenant:acme']; LF proxy_trace 404; LF caller_trace 404
+## relay_forward
+  before: 200; server not recorded; inCaller 2; tr=none; tp caller; ts vendor=caller; bag caller's; callerTeam 0 ownTeam 0 callerAlias 0
+  after:  200; server not recorded; inCaller 2; tr=none; tp caller; ts vendor=caller; bag caller's; callerTeam 0 ownTeam 0 callerAlias 0
+## relay_plain
+  before: 200; server not recorded; inCaller 2; tr=none; tp caller; ts vendor=caller; bag none; callerTeam 0 ownTeam 0 callerAlias 0
+  after:  200; server not recorded; inCaller 2; tr=none; tp caller; ts vendor=caller; bag none; callerTeam 0 ownTeam 0 callerAlias 0
+## relay_preserve
+  before: 200; server not recorded; inCaller 2; tr=none; tp caller exact; ts vendor=caller; bag caller's; callerTeam 0 ownTeam 0 callerAlias 0
+  after:  200; server not recorded; inCaller 2; tr=none; tp caller exact; ts vendor=caller; bag caller's; callerTeam 0 ownTeam 0 callerAlias 0
+## relay_cfgbag
+  before: 200; server not recorded; inCaller 2; tr=none; tp caller; ts vendor=caller; bag route.cfg=qa-route-baggage; callerTeam 0 ownTeam 0 callerAlias 0
+  after:  200; server not recorded; inCaller 2; tr=none; tp caller; ts vendor=caller; bag route.cfg=qa-route-baggage; callerTeam 0 ownTeam 0 callerAlias 0
+## relay_cfgtp
+  before: 200; server not recorded; inCaller 2; tr=none; tp other 4bf92f35; ts vendor=route; bag route.cfg=qa-route-tp; callerTeam 0 ownTeam 0 callerAlias 0
+  after:  200; server not recorded; inCaller 2; tr=none; tp other 4bf92f35; ts vendor=route; bag route.cfg=qa-route-tp; callerTeam 0 ownTeam 0 callerAlias 0
+## relay_xpass_tp
+  before: 200; server not recorded; inCaller 2; tr=none; tp other 5eb9c0de; ts vendor=explicit; bag caller's; callerTeam 0 ownTeam 0 callerAlias 0
+  after:  200; server not recorded; inCaller 2; tr=none; tp other 5eb9c0de; ts vendor=explicit; bag caller's; callerTeam 0 ownTeam 0 callerAlias 0
+## relay_xpass_bag
+  before: 200; server not recorded; inCaller 2; tr=none; tp caller; ts vendor=caller; bag xpass.k=explicit; callerTeam 0 ownTeam 0 callerAlias 0
+  after:  200; server not recorded; inCaller 2; tr=none; tp caller; ts vendor=caller; bag xpass.k=explicit; callerTeam 0 ownTeam 0 callerAlias 0
+## relay_forward_b3
+  before: 200; server not recorded; inCaller 2; tr=none; tp caller; ts vendor=caller; bag caller's; callerTeam 0 ownTeam 0 callerAlias 0
+  after:  200; server not recorded; inCaller 2; tr=none; tp caller; ts vendor=caller; bag caller's; callerTeam 0 ownTeam 0 callerAlias 0
+## openai_builtin
+  before: 200; server not recorded; inCaller 2; tr=none; tp caller; ts vendor=caller; bag none; callerTeam 0 ownTeam 0 callerAlias 0
+  after:  200; server not recorded; inCaller 2; tr=none; tp caller; ts vendor=caller; bag none; callerTeam 0 ownTeam 0 callerAlias 0
+## anthropic_builtin
+  before: 200; server not recorded; inCaller 4; tr=new; tp caller; ts vendor=caller; bag caller's; callerTeam 0 ownTeam 0 callerAlias 0
+  after:  200; server not recorded; inCaller 4; tr=new; tp caller; ts vendor=caller; bag caller's; callerTeam 0 ownTeam 0 callerAlias 0
+## plugin_tp
+  before: 200; server not recorded; inCaller 2; tr=none; tp caller exact; ts vendor=caller; bag caller's; callerTeam 0 ownTeam 0 callerAlias 0
+  after:  200; server not recorded; inCaller 2; tr=none; tp caller exact; ts vendor=caller; bag caller's; callerTeam 0 ownTeam 0 callerAlias 0
+## plugin_no_tp
+  before: 200; server not recorded; inCaller 0; tr=none; tp none; ts vendor=caller; bag caller's; callerTeam 0 ownTeam 0 callerAlias 0
+  after:  200; server not recorded; inCaller 0; tr=none; tp none; ts vendor=caller; bag caller's; callerTeam 0 ownTeam 0 callerAlias 0
+## mcp_call
+  before: 200; server not recorded; inCaller 3; tr=none; metaTrace 6 ['MCP send initialize', 'MCP send tools/call add', 'MCP send tools/list', 'litellm_request', 'raw_gen_ai_request', 'tools/call qa_math-add']; sdk []; metaBaggageOnSpans 0; callerTeam 0 ownTeam 0 callerAlias 0 | MCP server http tp other, ts none, bag none; _meta tp other, _meta baggage none
+  after:  200; server not recorded; inCaller 3; tr=none; metaTrace 6 ['MCP send initialize', 'MCP send tools/call add', 'MCP send tools/list', 'litellm_request', 'raw_gen_ai_request', 'tools/call qa_math-add']; sdk []; metaBaggageOnSpans 0; callerTeam 0 ownTeam 0 callerAlias 0 | MCP server http tp other, ts none, bag none; _meta tp other, _meta baggage none
+## mcp_call_xh
+  before: 200; server not recorded; inCaller 3; tr=none; metaTrace 6 ['MCP send initialize', 'MCP send tools/call add', 'MCP send tools/list', 'litellm_request', 'raw_gen_ai_request', 'tools/call qa_math_xh-add']; sdk []; metaBaggageOnSpans 0; callerTeam 0 ownTeam 0 callerAlias 0 | MCP server http tp caller, ts none, bag caller's; _meta tp other, _meta baggage none
+  after:  200; server not recorded; inCaller 3; tr=none; metaTrace 6 ['MCP send initialize', 'MCP send tools/call add', 'MCP send tools/list', 'litellm_request', 'raw_gen_ai_request', 'tools/call qa_math_xh-add']; sdk []; metaBaggageOnSpans 0; callerTeam 0 ownTeam 0 callerAlias 0 | MCP server http tp caller, ts none, bag caller's; _meta tp other, _meta baggage none
+## admin_mcp_call
+  before: 200; server not recorded; inCaller 18; tr=none; metaTrace 1 ['tools/call list_keys']; sdk []; metaBaggageOnSpans 0; callerTeam 0 ownTeam 0 callerAlias 0
+  after:  200; server not recorded; inCaller 18; tr=none; metaTrace 1 ['tools/call list_keys']; sdk []; metaBaggageOnSpans 0; callerTeam 0 ownTeam 0 callerAlias 0

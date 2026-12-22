@@ -1,0 +1,41 @@
+$ grep -A1 -E '^environment_variables' cfg/head-cfg.yaml || echo '(no environment_variables in config)'
+environment_variables:
+  OTEL_IGNORE_CONTEXT_PROPAGATION: 'true'
+
+$ tr '\0' '\n' < /proc/$(cat head-cfg.pid)/environ | grep -E '^(LITELLM_OTEL_V2|OTEL_IGNORE_CONTEXT_PROPAGATION)=' 
+LITELLM_OTEL_V2=true
+
+$ cvenv/bin/python client_app.py http://127.0.0.1:24171 f9857f3a | tee out/headline-head-cfg.app
+app trace id:       6edb8c4c7f6bc15f6c5ef73db8297810
+sent traceparent:   00-6edb8c4c7f6bc15f6c5ef73db8297810-8740e372536d68e4-03
+sent baggage:       litellm.team.id=team-from-caller,user.id=user-from-caller,session.id=sess-from-caller-f9857f3a
+status:             200
+traceresponse:      00-a5fdeb41c2b9f629be4067b0ed183f7a-910e7dde4349bc73-03
+x-litellm-call-id:  9ba37cc9-50d8-4ea4-83e4-bfbb39ba38ff
+answer:             Ok
+
+$ curl -s http://127.0.0.1:24121/api/traces/6edb8c4c7f6bc15f6c5ef73db8297810 | python3 -c 'import json,sys; d=json.load(sys.stdin); sp=[(s, t["processes"][s["processID"]]["serviceName"]) for t in (d.get("data") or []) for s in t["spans"]]; print(len(sp), "spans"); [print(" ", s["operationName"], "| parent:", next((r["spanID"] for r in s.get("references",[]) if r["refType"]=="CHILD_OF"), "none (root)"), "| litellm.team.id:", next((x["value"] for x in s.get("tags",[]) if x["key"]=="litellm.team.id"), "-"), "| session.id:", next((x["value"] for x in s.get("tags",[]) if x["key"]=="session.id"), "-")) for s,svc in sorted(sp, key=lambda p: p[0]["startTime"]) if svc.startswith("qa87-")]'   # Jaeger: the app's own trace
+0 spans
+
+$ curl -s http://127.0.0.1:24121/api/traces/a5fdeb41c2b9f629be4067b0ed183f7a | python3 -c 'import json,sys; d=json.load(sys.stdin); sp=[(s, t["processes"][s["processID"]]["serviceName"]) for t in (d.get("data") or []) for s in t["spans"]]; print(len(sp), "spans"); [print(" ", s["operationName"], "| parent:", next((r["spanID"] for r in s.get("references",[]) if r["refType"]=="CHILD_OF"), "none (root)"), "| litellm.team.id:", next((x["value"] for x in s.get("tags",[]) if x["key"]=="litellm.team.id"), "-"), "| session.id:", next((x["value"] for x in s.get("tags",[]) if x["key"]=="session.id"), "-")) for s,svc in sorted(sp, key=lambda p: p[0]["startTime"]) if svc.startswith("qa87-")]'   # Jaeger: the trace the traceresponse names
+13 spans
+  POST /v1/chat/completions | parent: none (root) | litellm.team.id: qa87-team-head | session.id: -
+  auth /v1/chat/completions | parent: 910e7dde4349bc73 | litellm.team.id: - | session.id: -
+  postgres.select LiteLLM_EndUserTable | parent: 1f3cec1efb57b35a | litellm.team.id: - | session.id: -
+  postgres.select LiteLLM_VerificationToken | parent: 1f3cec1efb57b35a | litellm.team.id: - | session.id: -
+  postgres.select auth_objects | parent: 1f3cec1efb57b35a | litellm.team.id: - | session.id: -
+  postgres.select LiteLLM_Config | parent: 1f3cec1efb57b35a | litellm.team.id: - | session.id: -
+  postgres.select LiteLLM_TagTable | parent: 1f3cec1efb57b35a | litellm.team.id: - | session.id: -
+  postgres.select LiteLLM_ModelAccessGroupBudgetTable | parent: 1f3cec1efb57b35a | litellm.team.id: - | session.id: -
+  route gpt-nano | parent: 910e7dde4349bc73 | litellm.team.id: qa87-team-head | session.id: -
+  redis.pipeline router_cooldowns | parent: 526f9a8d2edac409 | litellm.team.id: qa87-team-head | session.id: -
+  cache.get llm_response | parent: 910e7dde4349bc73 | litellm.team.id: qa87-team-head | session.id: -
+  redis.get llm_response | parent: beabfbf51d169436 | litellm.team.id: qa87-team-head | session.id: -
+  chat gpt-nano | parent: 910e7dde4349bc73 | litellm.team.id: qa87-team-head | session.id: -
+
+$ curl -s 'http://127.0.0.1:24171/spend/logs?request_id=9ba37cc9-50d8-4ea4-83e4-bfbb39ba38ff' -H "Authorization: Bearer $MK" | python3 -c 'import json,sys; r=json.load(sys.stdin)[0]; print({k: r[k] for k in ("session_id", "end_user", "team_id")})'
+{'session_id': 'a5fdeb41c2b9f629be4067b0ed183f7a', 'end_user': 'enduser-f9857f3a', 'team_id': 'qa87-team-head'}
+
+$ grep -h '9ba37cc9-50d8-4ea4-83e4-bfbb39ba38ff' logs/mixpanel_sink.jsonl | python3 -c 'import json,sys; print(sorted({json.loads(l)["user.id"] for l in sys.stdin if json.loads(l)["user.id"]}))'   # Mixpanel OTLP sink: user.id
+['enduser-f9857f3a']
+
