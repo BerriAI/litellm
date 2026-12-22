@@ -1,5 +1,4 @@
 import json
-import os
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import replace
@@ -49,7 +48,7 @@ from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mc
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
-from litellm.llms.ollama.common_utils import with_bearer_authorization
+from litellm.llms.ollama.common_utils import ollama_chat_api_key, with_bearer_authorization
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.ollama import (
     OllamaChatCompletionMessage,
@@ -563,7 +562,7 @@ class OllamaChatConfig(BaseConfig):
         )
 
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
-        api_key: Final = target.api_key or litellm.ollama_key or os.environ.get("OLLAMA_API_KEY") or litellm.api_key
+        api_key: Final = ollama_chat_api_key(target.api_key)
         return replace(
             target,
             api_base=litellm.api_base
