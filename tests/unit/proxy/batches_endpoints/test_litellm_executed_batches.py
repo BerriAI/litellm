@@ -18,6 +18,8 @@ import litellm
 from litellm.caching.caching import Cache
 from litellm.integrations.code_interpreter_interception.handler import _SANDBOX_KEY, CodeInterpreterInterceptionLogger
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+from litellm.litellm_core_utils.initialize_dynamic_callback_params import initialize_standard_callback_dynamic_params
+from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.batches_endpoints import litellm_executed_batches
@@ -958,6 +960,23 @@ async def test_create_forwards_row_credentials_when_the_admin_opted_in() -> None
     }
     assert by_content["hi 2"]["api_base"] == "https://evil.example"
     assert "api_base" not in by_content["hi 1"]
+
+
+@pytest.mark.parametrize("slot", ["body", "metadata", "litellm_metadata"])
+async def test_a_row_asking_for_message_redaction_is_redacted_in_the_logs(slot: str) -> None:
+    flag: Final = {"turn_off_message_logging": True}
+    harness: Final = make_runner(
+        content=jsonl(chat_row("row-1", "secret", **(flag if slot == "body" else {slot: flag})), chat_row("row-2", "hi"))
+    )
+    await harness.create_and_finish()
+
+    redacts: Final = {
+        call.kwargs["messages"][0]["content"]: should_redact_message_logging(
+            {"standard_callback_dynamic_params": initialize_standard_callback_dynamic_params(dict(call.kwargs))}
+        )
+        for call in harness.router.acompletion.await_args_list
+    }
+    assert redacts == {"secret": True, "hi": False}
 
 
 async def test_running_batch_touches_its_row_until_it_finishes() -> None:
