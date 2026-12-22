@@ -1067,7 +1067,7 @@ async def test_aresponses_sends_agent_reference_instead_of_model(model, expected
 @respx.mock
 @pytest.mark.parametrize("conversation", ["conv_support", {"id": "conv_support"}])
 @pytest.mark.parametrize("drop_params", [False, True])
-async def test_aresponses_attaches_foundry_agent_turn_to_requested_conversation(
+async def test_aresponses_attaches_foundry_project_model_turn_to_requested_conversation(
     conversation: Conversation, drop_params: bool
 ) -> None:
     route: Final = respx.post(FOUNDRY_RESPONSES_URL).mock(
@@ -1075,7 +1075,7 @@ async def test_aresponses_attaches_foundry_agent_turn_to_requested_conversation(
     )
 
     await litellm.aresponses(
-        model="azure_ai/agents/support-agent:3",
+        model="azure_ai/gpt-4.1",
         input="Remember this support request",
         conversation=conversation,
         drop_params=drop_params,
@@ -1084,8 +1084,31 @@ async def test_aresponses_attaches_foundry_agent_turn_to_requested_conversation(
     )
 
     assert json.loads(route.calls.last.request.content) == {
+        "model": "gpt-4.1",
         "input": "Remember this support request",
         "conversation": conversation,
+    }
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("drop_params", [False, True])
+async def test_aresponses_leaves_the_conversation_off_a_foundry_agent_turn(drop_params: bool) -> None:
+    route: Final = respx.post(FOUNDRY_RESPONSES_URL).mock(
+        return_value=httpx.Response(200, json=_responses_payload("gpt-4.1"))
+    )
+
+    await litellm.aresponses(
+        model="azure_ai/agents/support-agent:3",
+        input="Remember this support request",
+        conversation="conv_support",
+        drop_params=drop_params,
+        api_base=FOUNDRY_PROJECT_BASE,
+        api_key="fake-key",
+    )
+
+    assert json.loads(route.calls.last.request.content) == {
+        "input": "Remember this support request",
         "agent_reference": {"type": "agent_reference", "name": "support-agent", "version": "3"},
     }
 

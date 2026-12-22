@@ -605,19 +605,24 @@ class ResponsesAPIRequestUtils:
     @staticmethod
     def get_requested_response_api_optional_param(
         params: dict[str, object],
+        forward_conversation: bool = False,
     ) -> ResponsesAPIOptionalRequestParams:
         """
         Filter parameters to only include those defined in ResponsesAPIOptionalRequestParams.
 
         Args:
             params: Dictionary of parameters to filter
+            forward_conversation: Whether a top-level ``conversation`` is kept for the provider
 
         Returns:
             ResponsesAPIOptionalRequestParams instance with only the valid parameters
         """
         from litellm.utils import PreProcessNonDefaultParams
 
-        valid_keys: Final = get_type_hints(ResponsesAPIOptionalRequestParams).keys()
+        valid_keys: Final[tuple[str, ...]] = (
+            *get_type_hints(ResponsesAPIOptionalRequestParams),
+            *(("conversation",) if forward_conversation else ()),
+        )
         custom_llm_provider: Final = params.pop("custom_llm_provider", None)
         special_params: Final = params.pop("kwargs", {})
 

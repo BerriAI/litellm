@@ -220,7 +220,7 @@ def _messages_history(history: tuple[tuple[str, str], ...]) -> tuple[dict[str, s
         ({"extra_body": {"store": False}}, {"store": False}, False),
         ({"store": False, "extra_body": {"store": True}}, {"store": True}, False),
         ({"store": True, "extra_body": {"store": False}}, {"store": False}, False),
-        ({"store": False, "conversation": "conv_prior"}, {"store": False, "conversation": "conv_prior"}, True),
+        ({"store": False, "conversation": "conv_prior"}, {"store": False}, True),
         (
             {"store": False, "previous_response_id": "resp_prior", "additional_drop_params": ["previous_response_id"]},
             {"store": False},

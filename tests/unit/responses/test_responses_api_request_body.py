@@ -215,6 +215,42 @@ async def test_aresponses_azure_shell_tool_400_maps_to_bad_request_error():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "api_base", "reaches_the_provider"),
+    [
+        ("openai/gpt-5.5", None, True),
+        ("azure/gpt-5.5", "https://res.openai.azure.com", False),
+        ("xai/grok-4", None, False),
+        ("openrouter/openai/gpt-5.5", None, False),
+        ("perplexity/sonar", None, False),
+        ("hosted_vllm/qwen", "https://vllm.example.com/v1", False),
+        ("volcengine/doubao-seed", None, False),
+        ("databricks/databricks-gpt-5", "https://dbc.example.com/serving-endpoints", False),
+    ],
+)
+async def test_aresponses_sends_a_top_level_conversation_only_to_providers_proven_to_take_it(
+    model: str, api_base: str | None, reaches_the_provider: bool
+) -> None:
+    with patch(
+        "litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post",
+        new_callable=AsyncMock,
+    ) as mock_post:
+        mock_post.return_value = MockResponse(_minimal_responses_api_payload("resp_conversation_test", "gpt-5.5"), 200)
+
+        await litellm.aresponses(
+            model=model,
+            api_key="fake-api-key",
+            api_base=api_base,
+            input="hi",
+            conversation="conv_support",
+        )
+
+        post_kwargs = mock_post.call_args.kwargs
+        request_body = post_kwargs["json"] if "json" in post_kwargs else json.loads(post_kwargs["data"])
+        assert request_body.get("conversation") == ("conv_support" if reaches_the_provider else None), request_body
+
+
+@pytest.mark.asyncio
 async def test_aresponses_drops_stream_options():
     """The Responses API rejects include_usage, so include_usage-only stream_options must never reach the wire."""
     with patch(

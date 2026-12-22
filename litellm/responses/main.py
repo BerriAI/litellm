@@ -87,6 +87,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     without_dropped_reasoning_fields,
 )
 from litellm.llms.azure_ai.common_utils import is_foundry_v1_model_router
+from litellm.llms.azure_ai.responses.transformation import AzureAIAgentResponsesAPIConfig
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.openai.common_utils import get_openai_credentials
@@ -723,6 +724,24 @@ def _bridges_to_chat_completions(
 ) -> bool:
     """Whether the request reaches its provider as a chat completion, not a Responses call."""
     return responses_api_provider_config is None or use_chat_completions_api is True
+
+
+_PROVIDERS_TAKING_A_TOP_LEVEL_CONVERSATION: Final = frozenset(
+    {litellm.LlmProviders.OPENAI.value, litellm.LlmProviders.AZURE_AI.value}
+)
+
+
+def _forwards_top_level_conversation(
+    responses_api_provider_config: BaseResponsesAPIConfig | None,
+    use_chat_completions_api: bool,
+    custom_llm_provider: str | None,
+) -> bool:
+    """Whether the route is one where a top-level ``conversation`` is known to reach the provider's Responses API."""
+    return (
+        custom_llm_provider in _PROVIDERS_TAKING_A_TOP_LEVEL_CONVERSATION
+        and not _bridges_to_chat_completions(responses_api_provider_config, use_chat_completions_api)
+        and not isinstance(responses_api_provider_config, AzureAIAgentResponsesAPIConfig)
+    )
 
 
 _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED: Final = frozenset({"client_metadata"})
@@ -2175,8 +2194,12 @@ def responses(
                 or normalize_drop_params(request_kwargs.get("drop_params")) is True,
             ).value,
         )
+        forwards_conversation: Final = _forwards_top_level_conversation(
+            responses_api_provider_config, use_chat_completions_api, custom_llm_provider
+        )
         requested_optional_params: Final = ResponsesAPIRequestUtils.get_requested_response_api_optional_param(
-            {k: v for k, v in {**local_vars, "reasoning": deployment_reasoning}.items() if k != "reasoning_effort"}
+            {k: v for k, v in {**local_vars, "reasoning": deployment_reasoning}.items() if k != "reasoning_effort"},
+            forward_conversation=forwards_conversation,
         )
         checked_optional_params, checked_extra_body = (
             _with_sent_reasoning_checked(
@@ -2276,7 +2299,9 @@ def responses(
             model=model,
             responses_api_provider_config=responses_api_provider_config,
             response_api_optional_params=response_api_optional_params,
-            allowed_openai_params=allowed_openai_params,
+            allowed_openai_params=[*(allowed_openai_params or ()), "conversation"]
+            if forwards_conversation
+            else allowed_openai_params,
             drop_params=normalize_drop_params(request_drop_params),
             declared_reasoning_efforts=deployment_reasoning_effort_levels(deployment_model_info) or (),
             base_model=_deployment_base_model(request_kwargs, deployment_model_info),
