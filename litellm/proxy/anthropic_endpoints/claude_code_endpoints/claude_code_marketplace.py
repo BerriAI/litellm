@@ -62,6 +62,7 @@ from litellm.proxy.common_utils.claude_code_marketplace_auth import (
 from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
 from litellm.proxy.deps.repositories import PluginUploadRepositoryDep
 from litellm.proxy.discovery_endpoints.skill_import import read_import_source
+from litellm.proxy.discovery_endpoints.skill_scope import read_skill_scope
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.plugin_publication import read_plugin_publisher, read_plugin_review
 from litellm.repositories.table_repositories import ClaudeCodePluginRepository
@@ -748,6 +749,7 @@ async def list_visible_plugins(enabled_only: bool, user_api_key_dict: UserAPIKey
                     namespace=manifest.get("namespace"),
                     installation_preference=get_installation_preference(validated_manifest),
                     enabled=p.enabled,
+                    scope=read_skill_scope(validated_manifest, enabled=p.enabled),
                     created_at=p.created_at.isoformat() if p.created_at else None,
                     updated_at=p.updated_at.isoformat() if p.updated_at else None,
                 )

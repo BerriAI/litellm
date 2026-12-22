@@ -60,6 +60,7 @@ class PluginPublication:
     created_by: str | None
     content: bytes | None = None
     review: PluginReview | None = None
+    enabled: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

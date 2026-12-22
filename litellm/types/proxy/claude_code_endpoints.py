@@ -153,6 +153,7 @@ class PluginListItem(LiteLLMBaseModel):
     namespace: str | None = None
     installation_preference: InstallationPreference | None = None
     enabled: bool
+    scope: Literal["personal", "team", "org"] | None = None
     created_at: str | None
     updated_at: str | None
     created_by: str | None = None
