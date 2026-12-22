@@ -209,6 +209,7 @@ class MCPServer(LiteLLMBaseModel):
     authentication_token: str | None = None
     instructions: str | None = None
     mcp_info: MCPInfo | None = None
+    description: str | None = None
     extra_headers: list[str] | None = (
         None  # allow admin to specify which headers to forward from client to the MCP server
     )
@@ -606,3 +607,9 @@ class MCPServer(LiteLLMBaseModel):
         if self.oauth_passthrough is not True:
             return False
         return any(h.lower() == "authorization" for h in self.extra_headers)
+
+
+class BuiltinToolServer(MCPServer):
+    """A gateway-hosted, tools-only server with no upstream connection."""
+
+    model_config = ConfigDict(frozen=True)

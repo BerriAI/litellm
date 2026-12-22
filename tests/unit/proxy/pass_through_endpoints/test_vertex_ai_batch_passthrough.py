@@ -2,7 +2,6 @@
 Test cases for Vertex AI passthrough batch prediction functionality
 """
 
-import base64
 import json
 import pytest
 from unittest.mock import Mock, patch, MagicMock
@@ -12,7 +11,6 @@ from typing import Dict, Any
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrough_logging_handler import (
     VertexPassthroughLoggingHandler,
 )
-from litellm.types.utils import SpecialEnums
 from litellm.types.llms.openai import BatchJobStatus
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
@@ -205,30 +203,6 @@ class TestVertexAIBatchPassthroughHandler:
 
                 # Verify result - should fallback to extracted model name
                 assert result == "gemini-1.5-flash"
-
-    def test_unified_object_id_generation(self):
-        """Test unified object ID generation for batch tracking"""
-        model_id = "vertex_ai/gemini-1.5-flash"
-        batch_id = "123456789"
-
-        # Generate the expected unified ID
-        unified_id_string = (
-            SpecialEnums.LITELLM_MANAGED_BATCH_COMPLETE_STR.value.format(
-                model_id, batch_id
-            )
-        )
-        expected_unified_id = (
-            base64.urlsafe_b64encode(unified_id_string.encode()).decode().rstrip("=")
-        )
-
-        # Test the generation
-        actual_unified_id = (
-            base64.urlsafe_b64encode(unified_id_string.encode()).decode().rstrip("=")
-        )
-
-        assert actual_unified_id == expected_unified_id
-        assert isinstance(actual_unified_id, str)
-        assert len(actual_unified_id) > 0
 
     def test_store_batch_managed_object(
         self, mock_logging_obj, mock_managed_files_hook

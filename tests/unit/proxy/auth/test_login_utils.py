@@ -450,26 +450,6 @@ async def test_authenticate_user_admin_login_with_non_ascii_characters():
                     assert result.user_role == LitellmUserRoles.PROXY_ADMIN
 
 
-def test_authenticate_user_non_ascii_direct_comparison():
-    """Test that non-ASCII characters can be compared directly (unit test for fix)"""
-    import secrets
-
-    # This test verifies the fix handles non-ASCII by encoding to bytes
-    username = "admin£test"
-    password = "pass£word"
-
-    # This would fail without encoding:
-    # secrets.compare_digest(username, username)  # TypeError!
-
-    # But works with the fix:
-    result = secrets.compare_digest(username.encode("utf-8"), username.encode("utf-8"))
-    assert result is True
-
-    # And correctly returns False for different passwords
-    result = secrets.compare_digest(password.encode("utf-8"), "different£pass".encode("utf-8"))
-    assert result is False
-
-
 @pytest.mark.asyncio
 async def test_authenticate_user_multiple_logins_generate_unique_tokens():
     """Test that multiple logins for the same user each generate unique tokens.

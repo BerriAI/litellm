@@ -100,6 +100,8 @@ pub struct ModelInfoFields {
     pub regional_processing_uplift_multiplier_eu: Option<f64>,
     pub regional_processing_uplift_multiplier_us: Option<f64>,
     pub fedramp_uplift_multiplier: Option<f64>,
+    pub background_completion_window_discount_multiplier_2h: Option<f64>,
+    pub background_completion_window_discount_multiplier_8h: Option<f64>,
     pub regional_endpoint_uplift_multiplier: Option<f64>,
     pub output_cost_per_audio_token: Option<f64>,
     pub output_cost_per_character: Option<f64>,
