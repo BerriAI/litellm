@@ -8,6 +8,7 @@ from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, iter_items, require_attributes, require_get
 from litellm.litellm_core_utils.logging_utils import logged_request_messages
+from litellm.types.utils import CallTypes
 
 
 class _ChoiceWithMessage(Protocol):
@@ -322,7 +323,7 @@ class MlflowLogger(CustomLogger):
 
         if call_type in ["completion", "acompletion"]:
             return SpanType.LLM
-        elif call_type == "embeddings":
+        elif call_type in [CallTypes.embedding.value, CallTypes.aembedding.value]:
             return SpanType.EMBEDDING
         else:
             return SpanType.LLM

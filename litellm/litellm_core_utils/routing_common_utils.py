@@ -236,9 +236,14 @@ ROUTER_OUTCOME_LEAD: Final = "\n\nLiteLLM: model group '"
 FALLBACK_ALSO_FAILED: Final = " also failed: "
 
 
-def carries_fallback_failure(message: str) -> bool:
+def extract_fallback_failure_detail(message: str) -> str | None:
     _, lead, outcome = message.partition(ROUTER_OUTCOME_LEAD)
-    return bool(lead) and FALLBACK_ALSO_FAILED in outcome
+    _, also_failed, detail = outcome.rpartition(FALLBACK_ALSO_FAILED)
+    return detail if lead and also_failed else None
+
+
+def carries_fallback_failure(message: str) -> bool:
+    return extract_fallback_failure_detail(message) is not None
 
 
 def format_no_fallback_group_message(lookup_groups: Sequence[str], fallbacks: Sequence[Mapping[str, object]]) -> str:
@@ -643,6 +648,18 @@ def warn_on_ignored_model_capability_flags(model_name: str, litellm_params: Mapp
     warning: Final = (
         f"Deployment '{model_name}' sets {flags} under litellm_params, where litellm ignores them and never "
         "sends them to the provider. Move them under model_info for litellm to use them."
+    )
+    verbose_router_logger.warning(warning)
+    return warning
+
+
+def warn_on_ignored_nested_model_info(model_name: str, litellm_params: Mapping[str, object]) -> str | None:
+    nested: Final = as_str_mapping(litellm_params.get("model_info"))
+    if not nested:
+        return None
+    warning: Final = (
+        f"Deployment '{model_name}' sets model_info under litellm_params, where litellm ignores its {sorted(map(str, nested))}. "
+        "Move model_info out of litellm_params, to the same level as model_name, for litellm to use it."
     )
     verbose_router_logger.warning(warning)
     return warning

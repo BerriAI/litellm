@@ -20,6 +20,7 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.anthropic_interface import messages
+from litellm.constants import DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, on
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -1863,6 +1864,109 @@ async def test_messages_passthrough_keeps_clear_thinking_edits_for_an_always_on_
         expected_thinking,
         context_management if keeps_edit else None,
     )
+
+
+_CLAUDE_CODE_EFFORT_REQUEST: Final = {
+    "thinking": {"type": "adaptive"},
+    "output_config": {"effort": "low"},
+    "temperature": 0.2,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("declared_flags", "called_group", "request_fields", "expected"),
+    [
+        pytest.param(
+            {"supports_adaptive_thinking": True},
+            "declared",
+            _CLAUDE_CODE_EFFORT_REQUEST,
+            ({"type": "adaptive"}, {"effort": "low"}, 0.2),
+            id="adaptive-forwards-effort-and-temperature",
+        ),
+        pytest.param(
+            {"supports_adaptive_thinking": True},
+            "declared",
+            {"reasoning_effort": "high", "temperature": 0},
+            ({"type": "enabled", "budget_tokens": min(DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET, 4095)}, None, None),
+            id="adaptive-drops-temperature-under-legacy-thinking-from-reasoning-effort",
+        ),
+        pytest.param(
+            {"supports_reasoning": True},
+            "declared",
+            _CLAUDE_CODE_EFFORT_REQUEST,
+            (None, None, 0.2),
+            id="reasoning-only-strips-like-base",
+        ),
+        pytest.param(
+            {"supports_reasoning": True},
+            "declared",
+            {"thinking": {"type": "adaptive"}, "temperature": 0.2},
+            (None, None, 0.2),
+            id="reasoning-only-drops-effortless-adaptive-thinking-like-base",
+        ),
+        pytest.param(
+            {"supports_adaptive_thinking": True},
+            "undeclared-twin",
+            _CLAUDE_CODE_EFFORT_REQUEST,
+            (None, None, 0.2),
+            id="undeclared-twin-strips",
+        ),
+        pytest.param(
+            {"supports_adaptive_thinking": False},
+            "declared",
+            _CLAUDE_CODE_EFFORT_REQUEST,
+            (None, None, 0.2),
+            id="explicitly-unsupported-strips",
+        ),
+    ],
+)
+async def test_messages_passthrough_reads_reasoning_flags_from_the_called_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    declared_flags: dict[str, bool],
+    called_group: str,
+    request_fields: dict[str, object],
+    expected: tuple[object, object, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    wire_model: Final = f"vllm-reasoning-{uuid.uuid4().hex}"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {
+                    "model": f"hosted_vllm/{wire_model}",
+                    "api_base": f"https://{group}.example.invalid/v1",
+                    "api_key": "test-api-key",
+                },
+                "model_info": {"supported_endpoints": ["/v1/messages"], **flags},
+            }
+            for group, flags in (("declared", declared_flags), ("undeclared-twin", {}))
+        ],
+    )
+    with respx.mock(assert_all_called=True) as upstream:
+        endpoint: Final = upstream.post(f"https://{called_group}.example.invalid/v1/messages").respond(
+            200,
+            json={
+                "id": "msg_reasoning_flags",
+                "type": "message",
+                "role": "assistant",
+                "model": wire_model,
+                "content": [{"type": "text", "text": "hello"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+        await router.aanthropic_messages(
+            model=called_group,
+            max_tokens=4096,
+            messages=[{"role": "user", "content": "hello"}],
+            **request_fields,
+        )
+
+    sent: Final = _JSON_BODY.validate_json(endpoint.calls.last.request.content)
+    assert (sent.get("thinking"), sent.get("output_config"), sent.get("temperature")) == expected
 
 
 def test_first_party_claude_4_8_plus_cost_map_entries_carry_mid_conversation_system_flag():
@@ -4884,3 +4988,56 @@ async def test_bridged_messages_with_drop_params_still_answer_400_for_a_message_
     assert rejected.status_code == 400
     assert rejected.message == f"litellm.BadRequestError: {error}"
     assert provider_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_messages_passthrough_keeps_dropping_disabled_thinking_when_only_between_tools_is_declared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    always_on_model: Final = f"always-on-thinking-{uuid.uuid4().hex}"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            always_on_model: {"litellm_provider": "anthropic", "mode": "chat", "thinking_always_on": True},
+        },
+    )
+    publish(litellm.model_cost)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "between-tools-only",
+                "litellm_params": {
+                    "model": f"openai/{always_on_model}",
+                    "api_base": "https://between-tools-only.example.invalid/v1",
+                    "api_key": "test-api-key",
+                },
+                "model_info": {"supported_endpoints": ["/v1/messages"], "supports_between_tools_thinking": True},
+            },
+        ],
+    )
+    with respx.mock(assert_all_called=True) as upstream:
+        endpoint: Final = upstream.post("https://between-tools-only.example.invalid/v1/messages").respond(
+            200,
+            json={
+                "id": "msg_between_tools_only",
+                "type": "message",
+                "role": "assistant",
+                "model": always_on_model,
+                "content": [{"type": "text", "text": "hello"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+        await router.aanthropic_messages(
+            model="between-tools-only",
+            max_tokens=2048,
+            messages=[{"role": "user", "content": "hello"}],
+            thinking={"type": "disabled"},
+        )
+
+    sent: Final = _JSON_BODY.validate_json(endpoint.calls.last.request.content)
+    assert "thinking" not in sent, sent
