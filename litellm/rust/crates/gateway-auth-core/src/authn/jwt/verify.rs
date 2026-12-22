@@ -35,6 +35,8 @@ const JWT_SVID_ALGORITHMS: [Algorithm; 8] = [
     Algorithm::PS384,
     Algorithm::PS512,
 ];
+/// JWT-SVID 2.3: the only values `typ` may have when the header sets it.
+const JWT_SVID_TYPES: [&str; 2] = ["JWT", "JOSE"];
 
 /// The JWK members the verifier reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
@@ -695,9 +697,15 @@ fn decode(
         },
         None => validation,
     };
-    let payload = jsonwebtoken::decode::<Map<String, Value>>(token, &key, &validation)?.claims;
-    validate_claims(&payload, checks)?;
-    Ok(payload)
+    let decoded = jsonwebtoken::decode::<Map<String, Value>>(token, &key, &validation)?;
+    if checks.spiffe.is_some()
+        && let Some(typ) = decoded.header.typ
+        && !JWT_SVID_TYPES.contains(&typ.as_str())
+    {
+        return Err(TokenError::NotAnSvidType(typ));
+    }
+    validate_claims(&decoded.claims, checks)?;
+    Ok(decoded.claims)
 }
 
 /// `PyJWT._validate_claims`, in its order. Not `Validation`, which never checks `iat`, and counts an empty `aud` or a
@@ -2628,6 +2636,36 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
         let as_plain_jwt = verify_svid(issuer_config(), jwk, &token).await;
 
         assert_eq!(as_svid, rejection.map_or(Ok(()), invalid));
+        assert_eq!(as_plain_jwt, Ok(()));
+    }
+
+    #[rstest]
+    #[case::jwt(json!({"typ": "JWT"}), None)]
+    #[case::jose(json!({"typ": "JOSE"}), None)]
+    #[case::unset(json!({}), None)]
+    #[case::access_token(json!({"typ": "at+jwt"}), Some("at+jwt"))]
+    #[case::logout_token(json!({"typ": "logout+jwt"}), Some("logout+jwt"))]
+    #[tokio::test]
+    async fn a_spiffe_issuer_refuses_a_token_typed_as_something_other_than_a_jwt_svid(
+        #[case] typ: Value,
+        #[case] refused: Option<&str>,
+    ) {
+        let header = object(json!({"alg": "ES256", "kid": "k"}))
+            .into_iter()
+            .chain(object(typ))
+            .collect();
+        let claims = json!({"iss": ISSUER, "sub": WORKLOAD, "aud": "proxy", "exp": NOW + 60.0});
+        let token = signed(Algorithm::ES256, Signer::Ec, Value::Object(header), claims);
+
+        let as_svid = verify_svid(spiffe_issuer(), ec_jwk("k"), &token).await;
+        let as_plain_jwt = verify_svid(issuer_config(), ec_jwk("k"), &token).await;
+
+        assert_eq!(
+            as_svid,
+            refused.map_or(Ok(()), |typ| invalid(TokenError::NotAnSvidType(
+                typ.to_owned()
+            )))
+        );
         assert_eq!(as_plain_jwt, Ok(()));
     }
 

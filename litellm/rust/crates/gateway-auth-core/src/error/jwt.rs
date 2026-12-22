@@ -156,6 +156,8 @@ pub enum TokenError {
     SubjectNotString,
     #[error("JWT ID must be a string")]
     JtiNotString,
+    #[error("Token type (typ) {0:?} is not a JWT-SVID's, which is JWT or JOSE")]
+    NotAnSvidType(String),
     #[error("Subject (sub) is not a SPIFFE ID")]
     SubjectNotSpiffeId,
     #[error("Subject (sub) is not in the issuer's SPIFFE trust domain")]
