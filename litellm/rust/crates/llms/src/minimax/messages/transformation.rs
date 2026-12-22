@@ -59,6 +59,10 @@ impl MessagesEndpoint for MinimaxMessagesConfig {
 }
 
 impl MessagesAuth for MinimaxMessagesConfig {
+    fn reads_module_api_key(&self) -> bool {
+        true
+    }
+
     fn secret_names(&self) -> &'static [&'static str] {
         &[API_KEY_ENV, API_BASE_ENV]
     }
