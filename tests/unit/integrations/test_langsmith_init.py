@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import respx
 
 import litellm
 from litellm.integrations.langsmith import LangsmithLogger
@@ -714,17 +715,20 @@ class TestLangsmithRequestCredentials:
 
 
 @pytest.mark.parametrize("inside_running_loop", [False, True])
-def test_sync_logging_sends_each_event_once(monkeypatch: pytest.MonkeyPatch, inside_running_loop: bool) -> None:
+def test_sync_logging_sends_each_event_once(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, inside_running_loop: bool
+) -> None:
     batches: Final[list[list[str]]] = []
 
     def record(request: httpx.Request) -> httpx.Response:
         batches.append([run["name"] for run in json.loads(request.content)["post"]])
         return httpx.Response(200, json={})
 
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(side_effect=record)
     logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
-    logger.batch_size = 2
     logger.async_httpx_client = AsyncHTTPHandler()
-    logger.async_httpx_client.client = httpx.AsyncClient(transport=httpx.MockTransport(record))
+    logger.batch_size = 2
 
     def log(name: str) -> None:
         logger.log_success_event(_sync_event(name), None, datetime.now(), datetime.now())
@@ -760,17 +764,20 @@ def _sync_event(name: str) -> dict[str, object]:
     }
 
 
-def test_threads_logging_together_send_each_event_once() -> None:
+def test_threads_logging_together_send_each_event_once(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
     sent: Final[list[str]] = []
 
     def record(request: httpx.Request) -> httpx.Response:
         sent.extend(run["name"] for run in json.loads(request.content)["post"])
         return httpx.Response(200, json={})
 
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(side_effect=record)
     logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
-    logger.batch_size = 3
     logger.async_httpx_client = AsyncHTTPHandler()
-    logger.async_httpx_client.client = httpx.AsyncClient(transport=httpx.MockTransport(record))
+    logger.batch_size = 3
     names: Final = [f"run-{number}" for number in range(300)]
 
     with ThreadPoolExecutor(max_workers=8) as pool:
