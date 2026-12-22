@@ -233,6 +233,10 @@ class StreamAttempt:
             "params": self.params,
         }
 
+    def pending_targets(self) -> Sequence[object]:
+        """The fallback targets the chains above this attempt's level had left, which a take-over runs too."""
+        return [entry.get("target") for entry in self.pending if isinstance(entry, Mapping)]  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # the core's pending entries
+
     def _continuation_origin(self) -> Mapping[str, object]:
         """The origin for a continuation after text, which is sent without the params dict targets merged."""
         return {**self.origin(), "params": None}
@@ -988,10 +992,13 @@ def _mid_stream_continuation_eligible(
     lookup_groups: Final = fallback_lookup_groups(
         request, requested_group if isinstance(requested_group, str) else None
     )
-    targets: Final = continuation_fallback_targets(
-        request.get("fallbacks", core.settings().fallbacks),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the request's list replaces the router's
-        lookup_groups,
-    )
+    targets: Final = [
+        *continuation_fallback_targets(
+            request.get("fallbacks", core.settings().fallbacks),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the request's list replaces the router's
+            lookup_groups,
+        ),
+        *attempt.pending_targets(),
+    ]
     if any(fallback_target_overrides_request_params(target) for target in targets):
         return False
     if any(_names_deployment_that_cannot_continue(core, target) for target in targets):

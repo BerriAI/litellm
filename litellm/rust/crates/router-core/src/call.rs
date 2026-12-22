@@ -150,8 +150,16 @@ enum Next {
     Failover(String, Arc<[String]>),
 }
 
-/// A fallback target a chain has not reached yet, with the order level it pins.
-pub type Pending = (FallbackTarget, Option<i64>);
+/// A fallback target a chain has not reached yet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pending {
+    /// The target, naming the group whose chain holds it when the entry names none.
+    pub target: FallbackTarget,
+    /// The order level the target pins.
+    pub order: Option<i64>,
+    /// The entry as its chain wrote it, when it named no group: the attempt the chain counts.
+    pub written: Option<FallbackTarget>,
+}
 
 /// An attempt the chain already made (`fallback_attempt_key`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -558,17 +566,25 @@ impl<H: RouterHost> Call<'_, H> {
         let resumed = std::mem::take(&mut level.chain.resumed);
         let targets = match resumed.is_empty() {
             true => targets,
-            false => Some(
-                targets
-                    .into_iter()
-                    .flatten()
-                    .chain(
-                        resumed
-                            .into_iter()
-                            .map(|(target, order)| Next::Fallback(target, order)),
-                    )
-                    .collect(),
-            ),
+            false => {
+                level.chain.attempted.extend(
+                    resumed
+                        .iter()
+                        .filter_map(|pending| pending.written.as_ref())
+                        .map(|written| Tried::Target(written.identity())),
+                );
+                Some(
+                    targets
+                        .into_iter()
+                        .flatten()
+                        .chain(
+                            resumed
+                                .into_iter()
+                                .map(|pending| Next::Fallback(pending.target, pending.order)),
+                        )
+                        .collect(),
+                )
+            }
         };
         if !order_path {
             self.host.observe(&RouterEvent::FallingBack {
@@ -793,7 +809,14 @@ impl<H: RouterHost> Call<'_, H> {
                     .as_slice()
                     .iter()
                     .filter_map(|later| match later {
-                        Next::Fallback(target, order) => Some((target.clone(), *order)),
+                        Next::Fallback(later, order) => {
+                            let bound = later.bound_to(&target.group);
+                            Some(Pending {
+                                written: (bound != *later).then(|| later.clone()),
+                                target: bound,
+                                order: *order,
+                            })
+                        }
                         _ => None,
                     })
                     .chain(enclosing.iter().cloned())

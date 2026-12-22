@@ -244,7 +244,7 @@ impl StreamOrigin {
             .walked
             .pending
             .iter()
-            .map(|(target, _)| target.clone())
+            .map(|pending| pending.target.clone())
             .collect();
         self.has_untried(request, &pending)
     }

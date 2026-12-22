@@ -4237,6 +4237,10 @@ async fn served_while_every_stream_overflows(
     ]),
     &["p1", "b1", "p1", "c1"]
 )]
+#[case::a_dict_target_without_a_model_left_in_the_chain_above_runs_on_that_chains_group(
+    json!([{"primary": ["backup"]}, {"backup": ["context", {"temperature": 0.5}]}]),
+    &["p1", "b1", "c1", "b1"]
+)]
 #[case::a_fallback_with_a_chain_of_its_own_ahead_of_another_group(
     json!([{"primary": ["backup", "context"]}, {"backup": ["primary"]}]),
     &["p1", "b1", "c1"]

@@ -111,6 +111,19 @@ impl FallbackTarget {
         self.params()?.get("_target_order")?.as_i64()
     }
 
+    /// The target as a level of another group runs it: a dict target with no `model` names the
+    /// group whose chain holds it.
+    pub fn bound_to(&self, group: &str) -> FallbackTarget {
+        match self {
+            Self::Params(dict) if !dict.contains_key("model") => {
+                let mut bound = dict.clone();
+                bound.insert("model".to_owned(), Value::String(group.to_owned()));
+                Self::Params(bound)
+            }
+            _ => self.clone(),
+        }
+    }
+
     pub fn params(&self) -> Option<&Map<String, Value>> {
         match self {
             Self::Params(dict) => Some(dict),
