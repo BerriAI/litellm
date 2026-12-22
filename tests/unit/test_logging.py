@@ -17,7 +17,9 @@ from pathlib import Path
 from types import TracebackType
 from typing import Final, List
 
+import httpx
 import pytest
+from openai import OpenAI
 from pydantic import BaseModel, computed_field
 
 import litellm
@@ -2681,3 +2683,39 @@ def test_plain_formatter_keeps_a_logged_value_on_one_line_and_the_traceback_belo
     assert lines[0].endswith("model=ok\\r\\nFORGED-LOG-LINE\\u2028FORGED-LOG-LINE\\x85FORGED-LOG-LINE?]0;title??2J")
     assert [line for line in lines if line.startswith("FORGED-LOG-LINE")] == []
     assert (lines[1], lines[-1]) == ("Traceback (most recent call last):", "ValueError: boom")
+
+
+def _chat_completion_reply(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-4o",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    )
+
+
+def test_a_verbose_completion_with_an_input_callback_never_prints_the_api_key(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(litellm, "set_verbose", True)
+    monkeypatch.setattr(litellm, "input_callback", [lambda model_call_details: None])
+    monkeypatch.setattr("litellm.utils.callback_list", [])
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+    api_key: Final = _secret_shaped_key()
+    client: Final = OpenAI(
+        api_key=api_key, http_client=httpx.Client(transport=httpx.MockTransport(_chat_completion_reply))
+    )
+
+    litellm.completion(
+        model="openai/gpt-4o", messages=[{"role": "user", "content": "hi"}], api_key=api_key, client=client
+    )
+
+    out: Final = capsys.readouterr().out
+    assert "model call details" in out
+    assert api_key not in out
+    assert base64.b64encode(api_key.encode()).decode() not in out
