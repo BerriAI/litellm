@@ -528,3 +528,32 @@ def test_strict_bulk_create_into_an_org_team_adds_the_org_membership(
         assert result["success"] is True, result
         assert user_id in _team_member_ids(team)
         assert user_id in _org_member_ids(organization)
+
+
+@_STRICT_GROUP
+def test_strict_bulk_create_skips_the_team_when_the_org_add_fails(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        standalone_team: Final = scenario.team()
+        user_id: Final = f"integration-{uuid.uuid4().hex}"
+        scenario.cleanups.callback(scenario.delete_user, user_id)
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/management/v1/users/bulk",
+            {
+                "users": [
+                    {
+                        "user_id": user_id,
+                        "user_role": "internal_user",
+                        "auto_create_key": False,
+                        "teams": [standalone_team],
+                        "organizations": [f"org-does-not-exist-{uuid.uuid4().hex}"],
+                    }
+                ]
+            },
+        )
+        assert response.status_code == 200, response.text
+        result: Final = object_value(response.json()["data"][0])
+        assert "organization" in string_value(result.get("error") or "").lower(), result
+        assert user_id not in _team_member_ids(standalone_team)

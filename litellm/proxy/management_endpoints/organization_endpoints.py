@@ -1841,9 +1841,7 @@ async def _remove_user_from_team_unless_already_gone(
         return
 
 
-async def _other_organization_ids(
-    prisma_client: PrismaClient, user_id: str, organization_id: str
-) -> frozenset[str]:
+async def _other_organization_ids(prisma_client: PrismaClient, user_id: str, organization_id: str) -> frozenset[str]:
     """Organization ids the user already belongs to besides ``organization_id``, read from the writer."""
     memberships: Final = await _table(OrganizationMembershipRepository(prisma_client, use_writer=True)).find_many(
         where={"user_id": user_id}

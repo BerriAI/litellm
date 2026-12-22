@@ -562,9 +562,7 @@ async def caller_org_admin_scope(
     memberships: Final = await OrganizationMembershipRepository(prisma_client, use_writer=True).table.find_many(
         where={"user_id": user_api_key_dict.user_id, "user_role": LitellmUserRoles.ORG_ADMIN.value}
     )
-    return frozenset(
-        membership.organization_id for membership in memberships if membership.organization_id is not None
-    )
+    return frozenset(membership.organization_id for membership in memberships if membership.organization_id is not None)
 
 
 async def _team_admin_can_invite_user(
