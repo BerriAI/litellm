@@ -67,8 +67,8 @@ pub struct SearchContextCostPerQuery {
     pub search_context_size_high: Option<UnitPrice>,
 }
 
-/// One `scheduled_pricing` entry as written. The JSON schema checks its date and price keys, and the Python host
-/// applies it to the row once its time has passed.
+/// One `scheduled_pricing` entry as written. The JSON schema checks its date and price keys. The Python host applies it
+/// to its live table once its time has passed, and the Rust host through `ScheduledCostMap`.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct ScheduledChange {
     pub effective_at: String,
