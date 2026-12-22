@@ -4,6 +4,7 @@ OpenAI Passthrough Logging Handler
 Handles cost tracking and logging for OpenAI passthrough endpoints, specifically /chat/completions.
 """
 
+import copy
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Final, Literal, TypeAlias
@@ -46,7 +47,6 @@ from litellm.types.utils import (
     EmbeddingResponse,
     ImageResponse,
     LlmProviders,
-    ModelInfo,
     ModelResponseStream,
     PassthroughCallTypes,
     StandardPassThroughResponseObject,
@@ -166,6 +166,7 @@ def _finishes_at_create(method: str, url_route: str, response_body: Mapping[str,
 
 
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
+_IMAGE_RESPONSE: Final = TypeAdapter(ImageResponse)
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -246,15 +247,6 @@ def pricing_deployment_id(model: str | None, declared_provider: object, url_rout
     from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
 
     return PassthroughEndpointRouter().get_openai_pricing_deployment_id(model=model, called_url=url_route)
-
-
-def _registered_deployment_prices(router_model_id: str | None) -> ModelInfo | None:
-    if router_model_id is None:
-        return None
-    try:
-        return litellm.get_model_info(model=router_model_id)
-    except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for ids it cannot resolve
-        return None
 
 
 def count_relayed_prompt_tokens(model: str, messages: Sequence[Mapping[str, object]] | None) -> int:
@@ -458,76 +450,39 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
         return None
 
     @staticmethod
-    def _calculate_image_generation_cost(
+    def _image_response_and_cost(
         model: str,
-        response_body: Mapping[str, object],
-        request_body: dict,
-        router_model_id: str | None = None,
-    ) -> float:
-        """Calculate cost for OpenAI image generation."""
+        response_body: dict[str, object],
+        request_body: dict[str, object],
+        call_type: Literal["image_generation", "image_edit"],
+        custom_llm_provider: str,
+        router_model_id: str | None,
+    ) -> tuple[ImageResponse, float]:
         try:
-            # Extract parameters from request
-            n = request_body.get("n", 1)
-            try:
-                n = int(n)
-            except Exception:
-                n = 1
-            size: Final = request_body.get("size", "1024x1024")
-            quality: Final = request_body.get("quality", None)
-
-            # Use LiteLLM's default image cost calculator
-            from litellm.cost.shared.image_pricing import default_image_cost_calculator
-
-            cost: Final = default_image_cost_calculator(
-                model=model,
-                custom_llm_provider="openai",
-                quality=quality,
-                n=n,
-                size=size,
-                optional_params=request_body,
-                model_info=_registered_deployment_prices(router_model_id),
+            image_response: Final = _IMAGE_RESPONSE.validate_python(
+                convert_to_model_response_object(
+                    response_object=copy.deepcopy(response_body),
+                    model_response_object=ImageResponse(),
+                    response_type="image_generation",
+                )
             )
-
-            return cost
-        except Exception as e:
-            verbose_proxy_logger.warning("Error calculating image generation cost: %s", e)
-            return 0.0
-
-    @staticmethod
-    def _calculate_image_editing_cost(
-        model: str,
-        response_body: Mapping[str, object],
-        request_body: dict,
-        router_model_id: str | None = None,
-    ) -> float:
-        """Calculate cost for OpenAI image editing."""
+        except Exception as e:  # noqa: BLE001  # an unexpected provider body must never drop the spend log
+            verbose_proxy_logger.warning("Error parsing OpenAI pass-through %s response: %s", call_type, e)
+            return ImageResponse(), 0.0
         try:
-            # Extract parameters from request
-            n = request_body.get("n", 1)
-            # Image edit typically uses multipart/form-data (because of files), so all fields arrive as strings (e.g., n = "1").
-            try:
-                n = int(n)
-            except Exception:
-                n = 1
-            size: Final = request_body.get("size", "1024x1024")
-
-            # Use LiteLLM's default image cost calculator
-            from litellm.cost.shared.image_pricing import default_image_cost_calculator
-
-            cost: Final = default_image_cost_calculator(
+            cost: Final = litellm.completion_cost(
+                completion_response=image_response,
                 model=model,
-                custom_llm_provider="openai",
-                quality=None,  # Image editing doesn't have quality parameter
-                n=n,
-                size=size,
+                custom_llm_provider=custom_llm_provider,
+                call_type=call_type,
                 optional_params=request_body,
-                model_info=_registered_deployment_prices(router_model_id),
+                custom_pricing=router_model_id is not None,
+                router_model_id=router_model_id,
             )
-
-            return cost
-        except Exception as e:
-            verbose_proxy_logger.warning("Error calculating image editing cost: %s", e)
-            return 0.0
+        except Exception as e:  # noqa: BLE001  # completion_cost raises bare Exception for unmapped models; cost failure must never drop the spend log
+            verbose_proxy_logger.warning("Error calculating OpenAI pass-through %s cost: %s", call_type, e)
+            return image_response, 0.0
+        return image_response, cost
 
     @staticmethod
     def _calculate_embeddings_cost(
@@ -570,9 +525,7 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
 
         Returns (litellm_model_response, response_cost) — symmetric with the
         chat-completions branch which produces the same two values inline,
-        and analogous to the image branches' `_calculate_image_*_cost` helpers
-        (which return cost only because the image-response object is trivial
-        to build inline; the Responses payload needs a real transformer).
+        and with `_image_response_and_cost` for the image branches.
         """
         responses_config: Final = OpenAIResponsesAPIConfig()
         litellm_model_response: Final = responses_config.transform_response_api_response(
@@ -719,37 +672,18 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
                     router_model_id=router_model_id,
                 )
                 set_hidden_param(litellm_model_response, "response_cost", response_cost)
-            elif is_image_generation:
-                # Handle image generation cost calculation
-                response_cost = OpenAIPassthroughLoggingHandler._calculate_image_generation_cost(
-                    model=model,
-                    response_body=response_body,
-                    request_body=request_body,
-                    router_model_id=router_model_id,
+            elif is_image_generation or is_image_editing:
+                litellm_model_response, response_cost = (  # rebind-ok: elif-chain
+                    OpenAIPassthroughLoggingHandler._image_response_and_cost(
+                        model=model,
+                        response_body=response_body,
+                        request_body=request_body,
+                        call_type="image_generation" if is_image_generation else "image_edit",
+                        custom_llm_provider=custom_llm_provider,
+                        router_model_id=router_model_id,
+                    )
                 )
                 logging_obj.call_type = PassthroughCallTypes.passthrough_image_generation.value
-                # Create a simple response object for logging
-                litellm_model_response = ImageResponse(
-                    data=response_body.get("data", []),
-                    model=model,
-                )
-                # Set the calculated cost in _hidden_params to prevent recalculation
-                set_hidden_param(litellm_model_response, "response_cost", response_cost)
-            elif is_image_editing:
-                # Handle image editing cost calculation
-                response_cost = OpenAIPassthroughLoggingHandler._calculate_image_editing_cost(
-                    model=model,
-                    response_body=response_body,
-                    request_body=request_body,
-                    router_model_id=router_model_id,
-                )
-                logging_obj.call_type = PassthroughCallTypes.passthrough_image_generation.value
-                # Create a simple response object for logging
-                litellm_model_response = ImageResponse(
-                    data=response_body.get("data", []),
-                    model=model,
-                )
-                # Set the calculated cost in _hidden_params to prevent recalculation
                 set_hidden_param(litellm_model_response, "response_cost", response_cost)
             elif is_responses:
                 # Responses-API cost tracking — see

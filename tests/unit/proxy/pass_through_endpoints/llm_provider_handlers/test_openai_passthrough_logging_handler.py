@@ -25,7 +25,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.token_counter import high_detail_image_token_upper_bound
 from litellm.proxy import proxy_server
-from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
+from litellm.proxy._types import PassThroughEndpointLoggingTypedDict, SpendLogsPayload, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
@@ -1637,87 +1637,6 @@ class TestOpenAIPassthroughIntegration:
         # Assert - Should call the base handler, not our OpenAI handler
         self.handler.handle_logging.assert_called_once()
 
-    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
-    def test_calculate_image_generation_cost(self, mock_image_cost_calculator):
-        """Test image generation cost calculation"""
-        # Arrange
-        mock_image_cost_calculator.return_value = 0.040
-        model = "dall-e-3"
-        response_body = {
-            "data": [
-                {
-                    "url": "https://example.com/image1.png",
-                    "revised_prompt": "A beautiful sunset over the ocean",
-                }
-            ]
-        }
-        request_body = {
-            "model": "dall-e-3",
-            "prompt": "A beautiful sunset over the ocean",
-            "n": 1,
-            "size": "1024x1024",
-            "quality": "standard",
-        }
-
-        # Act
-        cost = OpenAIPassthroughLoggingHandler._calculate_image_generation_cost(
-            model=model,
-            response_body=response_body,
-            request_body=request_body,
-        )
-
-        # Assert
-        assert cost == 0.040
-        mock_image_cost_calculator.assert_called_once_with(
-            model=model,
-            custom_llm_provider="openai",
-            quality="standard",
-            n=1,
-            size="1024x1024",
-            optional_params=request_body,
-            model_info=None,
-        )
-
-    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
-    def test_calculate_image_editing_cost(self, mock_image_cost_calculator):
-        """Test image editing cost calculation"""
-        # Arrange
-        mock_image_cost_calculator.return_value = 0.020
-        model = "dall-e-2"
-        response_body = {
-            "data": [
-                {
-                    "url": "https://example.com/edited_image.png",
-                    "revised_prompt": "A beautiful sunset over the ocean with added clouds",
-                }
-            ]
-        }
-        request_body = {
-            "model": "dall-e-2",
-            "prompt": "Add clouds to the sky",
-            "n": 1,
-            "size": "1024x1024",
-        }
-
-        # Act
-        cost = OpenAIPassthroughLoggingHandler._calculate_image_editing_cost(
-            model=model,
-            response_body=response_body,
-            request_body=request_body,
-        )
-
-        # Assert
-        assert cost == 0.020
-        mock_image_cost_calculator.assert_called_once_with(
-            model=model,
-            custom_llm_provider="openai",
-            quality=None,  # Image editing doesn't have quality parameter
-            n=1,
-            size="1024x1024",
-            optional_params=request_body,
-            model_info=None,
-        )
-
     def test_cost_calculation_preservation(self):
         """Test that manually calculated costs are preserved and not overridden."""
         # Create a logging object
@@ -1750,132 +1669,6 @@ class TestOpenAIPassthroughIntegration:
         calculated_cost = logging_obj.response_cost_calculator(result=image_response)
 
         assert calculated_cost == test_cost, f"Expected {test_cost}, got {calculated_cost}"
-
-    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
-    def test_openai_passthrough_handler_image_generation(self, mock_image_cost_calculator):
-        """Test successful cost tracking for OpenAI image generation"""
-        # Arrange
-        mock_image_cost_calculator.return_value = 0.040
-
-        mock_image_response = {
-            "data": [
-                {
-                    "url": "https://example.com/image1.png",
-                    "revised_prompt": "A beautiful sunset over the ocean",
-                }
-            ]
-        }
-
-        mock_httpx_response = self._create_mock_httpx_response(mock_image_response)
-        mock_logging_obj = self._create_mock_logging_obj()
-        passthrough_payload = self._create_passthrough_logging_payload()
-
-        kwargs = {
-            "passthrough_logging_payload": passthrough_payload,
-            "model": "dall-e-3",
-        }
-
-        request_body = {
-            "model": "dall-e-3",
-            "prompt": "A beautiful sunset over the ocean",
-            "n": 1,
-            "size": "1024x1024",
-            "quality": "standard",
-        }
-
-        # Act
-        result = OpenAIPassthroughLoggingHandler.openai_passthrough_handler(
-            httpx_response=mock_httpx_response,
-            response_body=mock_image_response,
-            logging_obj=mock_logging_obj,
-            url_route="https://api.openai.com/v1/images/generations",
-            result="",
-            start_time=self.start_time,
-            end_time=self.end_time,
-            cache_hit=False,
-            request_body=request_body,
-            **kwargs,
-        )
-
-        # Assert
-        assert result is not None
-        assert "result" in result
-        assert "kwargs" in result
-        assert result["kwargs"]["response_cost"] == 0.040
-        assert result["kwargs"]["model"] == "dall-e-3"
-        assert result["kwargs"]["custom_llm_provider"] == "openai"
-        assert result["result"].hidden_params["response_cost"] == 0.040
-
-        # Verify cost calculation was called
-        mock_image_cost_calculator.assert_called_once()
-
-        # Verify logging object was updated
-        assert mock_logging_obj.model_call_details["response_cost"] == 0.040
-        assert mock_logging_obj.model_call_details["model"] == "dall-e-3"
-        assert mock_logging_obj.model_call_details["custom_llm_provider"] == "openai"
-
-    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
-    def test_openai_passthrough_handler_image_editing(self, mock_image_cost_calculator):
-        """Test successful cost tracking for OpenAI image editing"""
-        # Arrange
-        mock_image_cost_calculator.return_value = 0.020
-
-        mock_image_response = {
-            "data": [
-                {
-                    "url": "https://example.com/edited_image.png",
-                    "revised_prompt": "A beautiful sunset over the ocean with added clouds",
-                }
-            ]
-        }
-
-        mock_httpx_response = self._create_mock_httpx_response(mock_image_response)
-        mock_logging_obj = self._create_mock_logging_obj()
-        passthrough_payload = self._create_passthrough_logging_payload()
-
-        kwargs = {
-            "passthrough_logging_payload": passthrough_payload,
-            "model": "dall-e-2",
-        }
-
-        request_body = {
-            "model": "dall-e-2",
-            "prompt": "Add clouds to the sky",
-            "n": 1,
-            "size": "1024x1024",
-        }
-
-        # Act
-        result = OpenAIPassthroughLoggingHandler.openai_passthrough_handler(
-            httpx_response=mock_httpx_response,
-            response_body=mock_image_response,
-            logging_obj=mock_logging_obj,
-            url_route="https://api.openai.com/v1/images/edits",
-            result="",
-            start_time=self.start_time,
-            end_time=self.end_time,
-            cache_hit=False,
-            request_body=request_body,
-            **kwargs,
-        )
-
-        # Assert
-        assert result is not None
-        assert "result" in result
-        assert "kwargs" in result
-        assert result["kwargs"]["response_cost"] == 0.020
-        assert result["kwargs"]["model"] == "dall-e-2"
-        assert result["kwargs"]["custom_llm_provider"] == "openai"
-        assert result["result"].hidden_params["response_cost"] == 0.020
-
-        # Verify cost calculation was called
-        mock_image_cost_calculator.assert_called_once()
-
-        # Verify logging object was updated
-        assert mock_logging_obj.model_call_details["response_cost"] == 0.020
-        assert mock_logging_obj.model_call_details["model"] == "dall-e-2"
-        assert mock_logging_obj.model_call_details["custom_llm_provider"] == "openai"
-
 
 class TestOpenAIPassthroughResponsesStreamingSpendLog:
     """A streamed OpenAI-passthrough `/v1/responses` call must write a priced spend
@@ -5608,3 +5401,71 @@ class TestFalAIJobSettlement:
             [FAL_MODEL, rows.spend_rows()[0]["model"]]
         )
         assert creators.rows == {}
+
+
+GPT_IMAGE_USAGE: Final = {
+    "input_tokens": 84,
+    "input_tokens_details": {"text_tokens": 20, "image_tokens": 64},
+    "output_tokens": 1056,
+    "total_tokens": 1140,
+}
+
+
+def _image_pass_through(
+    path: str, model: str, response_body: dict[str, object]
+) -> PassThroughEndpointLoggingTypedDict:
+    return OpenAIPassthroughLoggingHandler.openai_passthrough_handler(
+        httpx_response=httpx.Response(200, json=response_body, request=httpx.Request("POST", OPENAI_URL + path)),
+        response_body=response_body,
+        logging_obj=_pass_through_logging_obj(stream=False, declared_provider="openai"),
+        url_route=OPENAI_URL + path,
+        result="success",
+        start_time=DISPATCH_TIME,
+        end_time=DISPATCH_TIME,
+        cache_hit=False,
+        request_body={"model": model, "prompt": "a cat", "quality": "high"},
+        litellm_params={},
+    )
+
+
+@pytest.mark.parametrize("model", ["gpt-image-2", "gpt-image-1.5", "gpt-image-1", "gpt-image-1-mini"])
+@pytest.mark.parametrize("path", ["/v1/images/generations", "/v1/images/edits"])
+def test_a_token_priced_gpt_image_call_is_billed_from_its_usage(model: str, path: str) -> None:
+    prices: Final = litellm.model_cost[model]
+    response_body: Final = {
+        "created": 1,
+        "data": [{"b64_json": "aW1n"}],
+        "size": "1024x1024",
+        "quality": "high",
+        "usage": json.loads(json.dumps(GPT_IMAGE_USAGE)),
+    }
+
+    result: Final = _image_pass_through(path, model, response_body)
+
+    assert result["kwargs"]["response_cost"] == pytest.approx(
+        20 * prices["input_cost_per_token"]
+        + 64 * prices["input_cost_per_image_token"]
+        + 1056 * prices["output_cost_per_image_token"]
+    )
+    assert result["result"].usage.output_tokens == 1056
+    assert response_body["usage"] == GPT_IMAGE_USAGE
+
+
+@pytest.mark.parametrize("path", ["/v1/images/generations", "/v1/images/edits"])
+def test_an_image_call_for_a_model_without_a_price_is_logged_at_zero_with_its_usage(path: str) -> None:
+    result: Final = _image_pass_through(
+        path, "gpt-image-unlisted", {"created": 1, "data": [{"b64_json": "aW1n"}], "usage": GPT_IMAGE_USAGE}
+    )
+
+    assert result["kwargs"]["response_cost"] == 0.0
+    assert result["result"].usage.output_tokens == 1056
+
+
+@pytest.mark.parametrize("path", ["/v1/images/generations", "/v1/images/edits"])
+def test_an_image_call_with_an_unreadable_body_is_still_logged_at_zero(path: str) -> None:
+    result: Final = _image_pass_through(
+        path, "gpt-image-2", {"created": 1, "data": [{"b64_json": "aW1n"}], "usage": "not-a-usage-object"}
+    )
+
+    assert result["result"] is not None
+    assert result["kwargs"]["response_cost"] == 0.0
