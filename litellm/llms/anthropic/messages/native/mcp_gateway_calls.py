@@ -57,17 +57,20 @@ def _is_answer(block: Mapping[str, object], answered: frozenset[object]) -> bool
     return block.get("type") == "mcp_tool_result" and block.get("tool_use_id") in answered
 
 
-def _fits_in_u64(digits: str) -> bool:
+def _u64_round(digits: str) -> int | None:
     significant: Final = digits.lstrip("0")
-    return (len(significant), significant) <= (len(_U64_MAX), _U64_MAX)
+    if (len(significant), significant) > (len(_U64_MAX), _U64_MAX):
+        return None
+    return int(significant or "0")
 
 
 def _round_and_model_id(surfaced_id: object) -> tuple[int, str]:
     tagged: Final = str(surfaced_id).removeprefix(_SURFACED_ID_PREFIX)
     match: Final = _ROUND_TAGGED_ID.fullmatch(tagged)
-    if match is None or not _fits_in_u64(match.group(1)):
+    round_: Final = None if match is None else _u64_round(match.group(1))
+    if match is None or round_ is None:
         return (0, tagged)
-    return (int(match.group(1)), match.group(2))
+    return (round_, match.group(2))
 
 
 def _model_id(surfaced_id: object) -> str:

@@ -813,30 +813,48 @@ async def test_a_replayed_turn_leaves_mcp_blocks_the_gateway_did_not_run_untouch
     assert await _history_the_model_gets([MCP_REFERENCE, READ_TOOL], history) == list(history)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("round_digits", [str(2**64), "9" * 5000])
-async def test_a_round_too_big_for_u64_replays_as_round_zero_like_the_rust_path(round_digits: str) -> None:
-    tagged: Final = f"{round_digits}_toolu_add"
-    history: Final = (
+def _mixed_turn_with_surfaced_add_id(surfaced_id: str) -> tuple[dict[str, object], ...]:
+    return (
         {"role": "user", "content": "hi"},
         {
             "role": "assistant",
             "content": [
-                {**SURFACED_ADD_CALL, "id": f"litellm_mcp_{tagged}"},
-                {**SURFACED_ADD_RESULT, "tool_use_id": f"litellm_mcp_{tagged}"},
+                {**SURFACED_ADD_CALL, "id": surfaced_id},
+                {**SURFACED_ADD_RESULT, "tool_use_id": surfaced_id},
                 CLIENT_READ_CALL,
             ],
         },
         {"role": "user", "content": [CLIENT_READ_RESULT]},
     )
 
-    sent: Final = await _history_the_model_gets([MCP_REFERENCE, READ_TOOL], history)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("round_digits", [str(2**64), "9" * 5000])
+async def test_a_round_too_big_for_u64_replays_as_round_zero_like_the_rust_path(round_digits: str) -> None:
+    tagged: Final = f"{round_digits}_toolu_add"
+
+    sent: Final = await _history_the_model_gets(
+        [MCP_REFERENCE, READ_TOOL], _mixed_turn_with_surfaced_add_id(f"litellm_mcp_{tagged}")
+    )
 
     assert isinstance(sent, list)
     assert sent[1:] == [
         {"role": "assistant", "content": [{**GATEWAY_ADD_CALL, "id": tagged}, CLIENT_READ_CALL]},
         {"role": "user", "content": [_result_for_the_model(tagged, "5"), CLIENT_READ_RESULT]},
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("round_", ["0", "1"])
+async def test_a_zero_padded_round_replays_like_the_round_it_names(round_: str) -> None:
+    padded: Final = await _history_the_model_gets(
+        [MCP_REFERENCE, READ_TOOL], _mixed_turn_with_surfaced_add_id(f"litellm_mcp_{'0' * 5000}{round_}_toolu_add")
+    )
+    plain: Final = await _history_the_model_gets(
+        [MCP_REFERENCE, READ_TOOL], _mixed_turn_with_surfaced_add_id(f"litellm_mcp_{round_}_toolu_add")
+    )
+
+    assert padded == plain
 
 
 @pytest.mark.asyncio
