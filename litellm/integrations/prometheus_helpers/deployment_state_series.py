@@ -68,16 +68,16 @@ class DeploymentStateSeriesTracker:
     """
     A cooldown writes 2 on the series it is reported on, the deployment's model group line, and the deployment holds
     that line there until it recovers: its first success after the cooldown's known end whose provider call started
-    after the latest cooldown report, which writes 0 on it. A success with no provider call, as a cache hit, or sent
-    before the report does not recover it. A cooldown with no known length ends at once. A deployment cooled down
-    again under another line, as after its model group or api_base changed, holds both. A cooldown reported again
-    ends no later than the earlier ones still running, as the router's in-memory cooldown keeps its first deadline,
-    unless its length replaces the earlier ones, as the latest cooldown written to Redis does. Requests write their
-    own series, 0 on a success and 1 on a failure. On a held line, a request writes nothing while a holder is inside
-    its known cooldown; after that, a failure writes 1 and only a success that recovers every holder writes 0. Series
-    are told apart by ``exported_line``, the line the metric exports each one on: under a label filter several
-    deployments can hold one line, and a recovered deployment keeps holding it while another holder is inside its
-    known cooldown.
+    after the latest report of every deployment holding the line, which writes 0 on it. A success with no provider
+    call, as a cache hit, or sent before a report does not recover it. A cooldown with no known length ends at once. A
+    deployment cooled down again under another line, as after its model group or api_base changed, holds both. A
+    cooldown reported again ends no later than the earlier ones still running, as the router's in-memory cooldown
+    keeps its first deadline, unless its length replaces the earlier ones, as the latest cooldown written to Redis
+    does. Requests write their own series, 0 on a success and 1 on a failure. A request whose series is a held line
+    writes nothing on it while a holder is inside its known cooldown, and after that writes as with no cooldown, a
+    success clearing the line whenever it was sent. Series are told apart by ``exported_line``, the line the metric
+    exports each one on: under a label filter several deployments can hold one line, and a recovered deployment keeps
+    holding it while another holder is inside its known cooldown.
     """
 
     def __init__(
@@ -100,12 +100,12 @@ class DeploymentStateSeriesTracker:
         with self._lock:
             cooling: Final = self._cooling.get(series.model_id)
             if cooling is not None and self._recovered(cooling, sent_at):
-                self._recover(series.model_id, cooling)
-            self._write_request(DeploymentState.HEALTHY, series, sent_at)
+                self._recover(cooling, sent_at)
+            self._write_request(DeploymentState.HEALTHY, series)
 
     def partial_outage(self, series: DeploymentStateSeries) -> None:
         with self._lock:
-            self._write_request(DeploymentState.PARTIAL_OUTAGE, series, None)
+            self._write_request(DeploymentState.PARTIAL_OUTAGE, series)
 
     def complete_outage(self, derived_from_config: DeploymentStateSeries) -> None:
         with self._lock:
@@ -134,38 +134,41 @@ class DeploymentStateSeriesTracker:
     def _recovered(self, cooling: CoolingDeployment, sent_at: float | None) -> bool:
         return not cooling.running(self._clock()) and cooling.sent_after_report(sent_at)
 
-    def _recover(self, model_id: object, cooling: CoolingDeployment) -> None:
-        now: Final = self._clock()
-        still_held: Final = frozenset(
-            line
-            for line in cooling.lines
-            if any(self._cooling[holder].running(now) for holder in self._held[line].holders - {model_id})
+    def _recover(self, cooling: CoolingDeployment, sent_at: float | None) -> None:
+        for line in cooling.lines:
+            if self._clears(line, sent_at):
+                self._clear(line)
+
+    def _clears(self, line: Hashable, sent_at: float | None) -> bool:
+        """Whether a success sent at ``sent_at`` clears the line: every holder's known end has passed and the request
+        was sent after every holder's latest report."""
+        holders: Final = tuple(self._cooling[holder] for holder in self._held[line].holders)
+        return not any(holder.running(self._clock()) for holder in holders) and all(
+            holder.sent_after_report(sent_at) for holder in holders
         )
-        for line in cooling.lines - still_held:
-            self._clear(line)
 
     def _clear(self, line: Hashable) -> None:
         held: Final = self._held.pop(line)
         for holder in held.holders:
-            still_held = self._cooling[holder].lines - {line}
-            if still_held:
-                self._cooling[holder] = replace(self._cooling[holder], lines=still_held)
-            else:
-                del self._cooling[holder]
+            self._stop_holding(holder, line)
         self._write_series(DeploymentState.HEALTHY, held.series)
 
-    def _write_request(self, state: DeploymentState, series: DeploymentStateSeries, sent_at: float | None) -> None:
+    def _stop_holding(self, model_id: object, line: Hashable) -> None:
+        still_held: Final = self._cooling[model_id].lines - {line}
+        if still_held:
+            self._cooling[model_id] = replace(self._cooling[model_id], lines=still_held)
+        else:
+            del self._cooling[model_id]
+
+    def _write_request(self, state: DeploymentState, series: DeploymentStateSeries) -> None:
         line: Final = self._line(series) if self._held else None
         held: Final = None if line is None else self._held.get(line)
         if held is None:
             self._write_series(state, series)
             return
-        holders: Final = tuple(self._cooling[holder] for holder in held.holders)
-        if any(holder.running(self._clock()) for holder in holders):
+        if any(self._cooling[holder].running(self._clock()) for holder in held.holders):
             return
         if state == DeploymentState.HEALTHY:
-            if not all(holder.sent_after_report(sent_at) for holder in holders):
-                return
             self._clear(line)
         self._write_series(state, series)
 

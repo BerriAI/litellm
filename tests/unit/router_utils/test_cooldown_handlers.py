@@ -5,17 +5,15 @@ import importlib
 import itertools
 import json
 import random
-import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 import respx
-from fakeredis import TcpFakeServer
 from prometheus_client.samples import Sample
 
 import litellm
@@ -2463,6 +2461,72 @@ async def test_only_a_success_the_provider_answered_to_a_request_sent_after_the_
     assert deployment_states_by_name("dep-1") == {"gpt-5.4-mini": 0.0, "prod-chat": 0.0}
 
 
+@pytest.mark.parametrize("success_after_the_end", ["sent_before_the_report", "cache_hit"])
+@pytest.mark.usefixtures(
+    "_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry", "proxy_server_imported"
+)
+@pytest.mark.asyncio
+async def test_a_success_after_the_known_end_on_a_group_named_like_its_model_reads_zero_whenever_it_was_sent(
+    success_after_the_end: str,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment_state_values: Callable[[str], list[float]],
+) -> None:
+    clock: Final = ManualClock()
+    monkeypatch.setattr(deployment_state_series, "monotonic_seconds", clock)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [PrometheusLogger()])
+    monkeypatch.setattr(litellm, "cache", Cache())
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-5.4-mini",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "fake", "api_base": PROD_CHAT_BASE},
+                "model_info": {"id": "dep-1"},
+            }
+        ],
+        num_retries=0,
+    )
+    chat: Final = respx_mock.post(f"{PROD_CHAT_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, json=CHAT_COMPLETION)
+    )
+    await router.acompletion(model="gpt-5.4-mini", messages=[{"role": "user", "content": "cached"}], caching=True)
+    await await_scheduled_success_logging()
+    reached: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def held_at_the_upstream(request: httpx.Request) -> httpx.Response:
+        reached.set()
+        await release.wait()
+        return httpx.Response(200, json=CHAT_COMPLETION)
+
+    chat.mock(side_effect=held_at_the_upstream)
+    held: Final = asyncio.create_task(
+        router.acompletion(model="gpt-5.4-mini", messages=[{"role": "user", "content": "held"}])
+    )
+    await asyncio.wait_for(reached.wait(), 10)
+    started: Final = time.time()
+    monkeypatch.setattr(cooldown_callbacks, "wall_seconds", lambda: started + clock.now)
+    await report_router_cooldowns(router, clock, started, ((0.0, 5.0),))
+
+    clock.now = 6.0
+    held_by_the_cooldown: Final = deployment_state_values("dep-1")
+    if success_after_the_end == "cache_hit":
+        RoutingContext(router).health().cooldowns.cooldown_store.evict_local("dep-1")
+        await router.acompletion(model="gpt-5.4-mini", messages=[{"role": "user", "content": "cached"}], caching=True)
+    else:
+        release.set()
+        await held
+    await await_scheduled_success_logging()
+    after_the_success: Final = deployment_state_values("dep-1")
+    release.set()
+    await held
+
+    assert chat.call_count == 2
+    assert held_by_the_cooldown == [2.0]
+    assert after_the_success == [0.0]
+
+
 def deployment_limit_model_ids(name: str) -> set[str]:
     from prometheus_client import REGISTRY
 
@@ -2527,31 +2591,11 @@ def exported_deployment_states() -> dict[str, float]:
     }
 
 
-@pytest.fixture
-def fake_redis_port() -> Iterator[int]:
-    server: Final = TcpFakeServer(("127.0.0.1", 0), server_type="redis")
-    thread: Final = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield server.server_address[1]
-    server.shutdown()
-    server.server_close()
-
-
-@pytest.mark.parametrize(
-    ("shared_through_redis", "group_line"),
-    [
-        pytest.param(True, 2.0, id="redis_keeps_the_later_cooldown"),
-        pytest.param(False, 0.0, id="memory_keeps_the_first_deadline"),
-    ],
-)
 @pytest.mark.usefixtures(
     "_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry", "proxy_server_imported"
 )
 @pytest.mark.asyncio
-async def test_a_cooldown_written_again_with_a_later_end_holds_the_group_line_as_long_as_the_router_holds_it(
-    shared_through_redis: bool,
-    group_line: float,
-    fake_redis_port: int,
+async def test_a_cooldown_written_again_with_a_later_end_in_memory_ends_with_the_routers_first_deadline(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     deployment_states_by_name: Callable[[str], dict[str, float]],
@@ -2569,7 +2613,6 @@ async def test_a_cooldown_written_again_with_a_later_end_holds_the_group_line_as
             }
         ],
         num_retries=0,
-        **({"redis_host": "127.0.0.1", "redis_port": fake_redis_port} if shared_through_redis else {}),
     )
     respx_mock.post(url__regex=r".*/chat/completions$").mock(return_value=httpx.Response(200, json=CHAT_COMPLETION))
     started: Final = time.time()
@@ -2577,19 +2620,12 @@ async def test_a_cooldown_written_again_with_a_later_end_holds_the_group_line_as
     await report_router_cooldowns(router, clock, started, ((0.0, 5.0), (2.0, 10.0)))
 
     clock.now = 6.0
-    # The first deadline passed: the router's memory lets the cooldown go, and its first read after that, with no
-    # Redis read of the cooldown yet, goes to Redis
     RoutingContext(router).health().cooldowns.cooldown_store.evict_local("dep-1")
-    try:
-        await router.acompletion(model="prod-chat", messages=[{"role": "user", "content": "hi"}])
-        router_serves_the_group = True
-    except litellm.RouterRateLimitError:
-        router_serves_the_group = False
+    await router.acompletion(model="prod-chat", messages=[{"role": "user", "content": "hi"}])
     await complete_naming_the_deployment_by_id(router)
     await await_scheduled_success_logging()
 
-    assert router_serves_the_group is not shared_through_redis
-    assert deployment_states_by_name("dep-1") == {"gpt-5.4-mini": 0.0, "prod-chat": group_line}
+    assert deployment_states_by_name("dep-1") == {"gpt-5.4-mini": 0.0, "prod-chat": 0.0}
 
 
 TEAM_OPENAI_BASE: Final = "https://team-openai.example/v1"

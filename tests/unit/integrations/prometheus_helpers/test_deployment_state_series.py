@@ -524,38 +524,57 @@ def test_a_failure_labeled_like_the_group_line_reads_one_on_it_once_the_known_en
 
 
 @pytest.mark.parametrize(
-    ("sent_at", "group_line"),
+    "sent_at",
     [
-        pytest.param(None, COMPLETE_OUTAGE, id="no_provider_call"),
-        pytest.param(-1.0, COMPLETE_OUTAGE, id="sent_before_the_report"),
-        pytest.param(5.0, HEALTHY, id="sent_after_the_report"),
+        pytest.param(None, id="no_provider_call"),
+        pytest.param(-1.0, id="sent_before_the_report"),
+        pytest.param(5.0, id="sent_after_the_report"),
     ],
 )
-def test_a_success_labeled_like_the_group_line_after_the_known_end_writes_zero_only_when_it_recovers_the_deployment(
-    sent_at: float | None, group_line: DeploymentState
+def test_a_success_labeled_like_the_group_line_after_the_known_end_clears_it_whenever_it_was_sent(
+    sent_at: float | None,
 ) -> None:
     tracker, gauge, clock, chat = cooled_down(cooldown_seconds=5.0)
     clock.now = 5.0
 
     tracker.healthy(group_series("dep-1"), sent_at=sent_at)
+    tracker.partial_outage(chat)
 
-    assert gauge == {chat: HEALTHY, group_series("dep-1"): group_line}
+    assert gauge == {chat: PARTIAL_OUTAGE, group_series("dep-1"): HEALTHY}
 
 
-def test_a_success_of_another_deployment_after_every_holders_end_and_report_clears_a_shared_line() -> None:
+def test_a_success_of_another_deployment_after_every_holders_end_clears_a_shared_line_whenever_it_was_sent() -> None:
     tracker, gauge, clock = tracker_exporting_without_model_id()
     tracker.complete_outage(group_series("dep-a"))
     tracker.cooldown_lasts("dep-a", 5.0)
-    clock.now = 5.0
-
-    tracker.healthy(group_series("dep-b"), sent_at=None)
+    clock.now = 4.9
+    tracker.healthy(group_series("dep-b"), sent_at=clock.now)
 
     assert gauge == {SHARED_GROUP_LINE: COMPLETE_OUTAGE}
 
-    tracker.healthy(group_series("dep-b"), sent_at=clock.now)
+    clock.now = 5.0
+    tracker.healthy(group_series("dep-b"), sent_at=None)
 
     assert gauge == {SHARED_GROUP_LINE: HEALTHY}
 
     tracker.partial_outage(group_series("dep-a"))
 
     assert gauge == {SHARED_GROUP_LINE: PARTIAL_OUTAGE}
+
+
+def test_a_success_sent_before_another_holders_latest_report_leaves_their_shared_line_at_two() -> None:
+    tracker, gauge, clock = tracker_exporting_without_model_id()
+    tracker.complete_outage(group_series("dep-a"))
+    tracker.cooldown_lasts("dep-a", 5.0)
+    clock.now = 2.0
+    tracker.complete_outage(group_series("dep-b"))
+    tracker.cooldown_lasts("dep-b", 5.0)
+    clock.now = 7.0
+
+    tracker.healthy(request_series("dep-a"), sent_at=1.0)
+
+    assert gauge == {SHARED_GROUP_LINE: COMPLETE_OUTAGE, SHARED_REQUEST_LINE: HEALTHY}
+
+    tracker.healthy(request_series("dep-a"), sent_at=clock.now)
+
+    assert gauge == {SHARED_GROUP_LINE: HEALTHY, SHARED_REQUEST_LINE: HEALTHY}
