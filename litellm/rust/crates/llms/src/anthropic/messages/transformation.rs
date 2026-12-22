@@ -147,6 +147,10 @@ impl MessagesDialect for AnthropicMessagesConfig {
         false
     }
 
+    fn supports_message_threads(&self) -> bool {
+        true
+    }
+
     fn without_dropped_thinking(
         &self,
         request: MessagesRequest,
@@ -539,7 +543,7 @@ fn mapped_host_betas(params: &MessagesOptionalParams) -> BetaSet {
         .collect()
 }
 
-fn continues_message_thread(params: &MessagesOptionalParams) -> bool {
+pub fn continues_message_thread(params: &MessagesOptionalParams) -> bool {
     let Some(Value::Object(thread)) = &params.thread else {
         return false;
     };

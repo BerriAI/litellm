@@ -154,6 +154,10 @@ impl MessagesDialect for BedrockClaudePlatformMessagesConfig {
         false
     }
 
+    fn supports_message_threads(&self) -> bool {
+        true
+    }
+
     fn without_dropped_thinking(
         &self,
         request: MessagesRequest,

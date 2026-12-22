@@ -3643,68 +3643,6 @@ def test_a_vertex_login_failure_class_outside_the_allowlist_keeps_the_rust_mappi
 
 
 @pytest.mark.parametrize(
-    ("thread", "error_class", "status", "text"),
-    [
-        (
-            {"type": "create"},
-            litellm.BadRequestError,
-            400,
-            'litellm.BadRequestError: BedrockException - {"type": "error", "error": {"type": "invalid_request_error", '
-            '"message": "message threads are not supported for provider bedrock. Send the request without thread, '
-            'or set drop_params to serve it without a server-side thread", '
-            '"details": {"error_code": "thread_unsupported_request"}}}',
-        ),
-        (
-            {"type": "continue", "previous_message_id": "msg_1"},
-            litellm.NotFoundError,
-            404,
-            'litellm.NotFoundError: BedrockException - {"type": "error", "error": {"type": "not_found_error", '
-            '"message": "message threads are not supported for provider bedrock, so this thread cannot be continued. '
-            'Send the full conversation to start over", "details": {"error_code": "thread_not_found"}}}',
-        ),
-    ],
-    ids=("create", "continue"),
-)
-def test_settings_refuse_a_thread_bedrock_cannot_serve_as_the_python_handler_does(
-    monkeypatch: pytest.MonkeyPatch,
-    thread: Mapping[str, str],
-    error_class: type[Exception],
-    status: int,
-    text: str,
-) -> None:
-    monkeypatch.setattr(litellm, "drop_params", False)
-    request: Final = {**_CALL, "model": _BEDROCK_INVOKE, "thread": dict(thread), **_AWS}
-
-    with pytest.raises(error_class) as raised:
-        messages_host.settings({}, request, asynchronous=True)
-
-    assert str(raised.value) == text
-    assert raised.value.status_code == status  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # the public error's status
-    assert raised.value.llm_provider == "bedrock"  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # the public error's provider
-
-
-def test_a_thread_bedrock_cannot_serve_is_dropped_under_drop_params() -> None:
-    request: Final = {**_CALL, "model": _BEDROCK_INVOKE, "thread": {"type": "create"}, "drop_params": True, **_AWS}
-
-    messages_host.settings({}, request, asynchronous=True)
-
-    assert "thread" not in messages_host.body_params(request, asynchronous=True)
-
-
-def test_a_bedrock_thread_continue_is_not_found_even_under_drop_params() -> None:
-    request: Final = {
-        **_CALL,
-        "model": _BEDROCK_INVOKE,
-        "thread": {"type": "continue", "previous_message_id": "msg_1"},
-        "drop_params": True,
-        **_AWS,
-    }
-
-    with pytest.raises(litellm.NotFoundError):
-        messages_host.settings({}, request, asynchronous=True)
-
-
-@pytest.mark.parametrize(
     ("api_base", "native", "sent"),
     [
         (
@@ -4110,6 +4048,74 @@ def recording_upstream() -> Iterator[tuple[str, list[dict[str, object]]]]:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_port}", bodies
     server.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("thread", "settings", "error_class", "status", "code"),
+    (
+        ({"type": "create"}, {}, litellm.BadRequestError, 400, "thread_unsupported_request"),
+        ({"type": "continue", "previous_message_id": "msg_1"}, {}, litellm.NotFoundError, 404, "thread_not_found"),
+        (
+            {"type": "continue", "previous_message_id": "msg_1"},
+            {"drop_params": True},
+            litellm.NotFoundError,
+            404,
+            "thread_not_found",
+        ),
+        (
+            {"type": "create"},
+            {"additional_drop_params": ["thread"]},
+            litellm.BadRequestError,
+            400,
+            "thread_unsupported_request",
+        ),
+    ),
+    ids=("create", "continue", "continue_under_drop_params", "create_under_additional_drop_params"),
+)
+async def test_anthropic_messages_refuses_a_thread_a_provider_does_not_keep(
+    recording_upstream: tuple[str, list[dict[str, object]]],
+    monkeypatch: pytest.MonkeyPatch,
+    thread: dict[str, str],
+    settings: Mapping[str, object],
+    error_class: type[Exception],
+    status: int,
+    code: str,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    api_base, bodies = recording_upstream
+
+    with pytest.raises(error_class, match=code) as refused:
+        await litellm.anthropic_messages(
+            **_CALL,
+            model=_BEDROCK_INVOKE,
+            api_base=api_base,
+            thread=thread,
+            **settings,
+            **_AWS_TEST_CREDENTIALS,
+        )
+
+    assert refused.value.status_code == status  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # the public error's status
+    assert refused.value.llm_provider == "bedrock"  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # the public error's provider
+    assert bodies == []
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_drops_a_thread_a_provider_does_not_keep_under_drop_params(
+    recording_upstream: tuple[str, list[dict[str, object]]],
+) -> None:
+    api_base, bodies = recording_upstream
+
+    await litellm.anthropic_messages(
+        **_CALL,
+        model=_BEDROCK_INVOKE,
+        api_base=api_base,
+        thread={"type": "create"},
+        drop_params=True,
+        **_AWS_TEST_CREDENTIALS,
+    )
+
+    assert "thread" not in bodies[0]
 
 
 @pytest.mark.asyncio
