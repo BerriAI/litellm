@@ -28,7 +28,7 @@ _NO_PARAM: Final[Mapping[str, object]] = MappingProxyType({})
 def _accepts_reasoning_effort(model: str) -> bool:
     """Reads the catalog row itself, never a deployment's model_info, which the router copies onto the shared map key
     and would otherwise refuse reasoning_effort on every sibling deployment of the model"""
-    row: Final = catalog_with_runtime_registrations().get(f"nebius/{model}")
+    row: Final = catalog_with_runtime_registrations().get(f"nebius/{model.removeprefix('nebius/')}")
     return row is None or row.get("supports_reasoning") is True
 
 

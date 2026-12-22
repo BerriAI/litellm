@@ -407,7 +407,7 @@ def _get_llm_provider(
                         "api.studio.nebius.ai/v1",
                     ) and _is_default_https_origin(api_base):
                         custom_llm_provider = "nebius"  # rebind-ok: endpoint inference, like every branch
-                        dynamic_api_key = litellm.NebiusConfig.get_api_key()
+                        dynamic_api_key = litellm.NebiusConfig.get_api_key(api_key)
                     elif endpoint == litellm.NscaleConfig.API_BASE_URL:
                         custom_llm_provider = "nscale"
                         dynamic_api_key = litellm.NscaleConfig.get_api_key()

@@ -207,6 +207,15 @@ def test_a_nebius_api_base_selects_the_nebius_provider(monkeypatch: pytest.Monke
     assert (model, provider, api_key, resolved_base) == ("moonshotai/Kimi-K3", "nebius", "nebius-env-key", api_base)
 
 
+def test_a_nebius_api_base_keeps_the_callers_key_over_the_server_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NEBIUS_API_KEY", "nebius-env-key")
+    _, provider, api_key, _ = litellm.get_llm_provider(
+        model="moonshotai/Kimi-K3", api_base="https://api.tokenfactory.nebius.com/v1", api_key="callers-own-key"
+    )
+
+    assert (provider, api_key) == ("nebius", "callers-own-key")
+
+
 def test_a_plain_http_nebius_api_base_gets_no_server_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NEBIUS_API_KEY", "nebius-env-key")
     _, provider, api_key, _ = litellm.get_llm_provider(
@@ -302,6 +311,16 @@ def test_nebius_rounds_onto_the_levels_register_model_declares() -> None:
 @pytest.mark.usefixtures("local_model_cost_map")
 def test_nebius_sends_no_reasoning_effort_for_the_provider_default() -> None:
     assert "reasoning_effort" not in _sent_body(_first_model(reasoning=True), reasoning_effort="default")
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("reasoning", [True, False])
+def test_a_nebius_prefixed_model_name_reports_the_same_reasoning_effort_support(reasoning: bool) -> None:
+    model: Final = _first_model(reasoning=reasoning)
+    supported: Final = litellm.get_supported_openai_params(model=f"nebius/{model}")
+
+    assert supported is not None
+    assert ("reasoning_effort" in supported) is reasoning
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
