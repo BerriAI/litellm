@@ -118,7 +118,16 @@ def test_a_price_is_read_from_the_flat_field_and_never_from_the_config_object() 
         pytest.param("anthropic_provider_config", "supports_fast_mode", True, "supports_fast_mode"),
         pytest.param("anthropic_provider_config", "supports_compaction", True, "supports_anthropic_compaction"),
         pytest.param(
-            "anthropic_chat_model_config", "computer_use_tool_type", "computer_20250124", "computer_use_tool_type"
+            "anthropic_chat_model_config",
+            "computer_use_tool_type",
+            "computer_20250124",
+            "anthropic_computer_use_tool_type",
+        ),
+        pytest.param(
+            "anthropic_chat_model_config",
+            "computer_use_tool_type",
+            "computer_20251124",
+            "anthropic_computer_use_tool_type",
         ),
         pytest.param("gemini_realtime_model_config", "native_audio", True, "gemini_native_audio"),
         pytest.param("gemini_chat_model_config", "supports_image_size", True, "supports_image_size"),

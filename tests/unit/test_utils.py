@@ -1012,7 +1012,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
         "properties": {
             **dict.fromkeys(ROW_CONFIG_TYPES, {"type": "object"}),
             "supports_computer_use": {"type": "boolean"},
-            "computer_use_tool_type": {"type": "string"},
+            "anthropic_computer_use_tool_type": {"type": "string", "enum": ["computer_20251124", "computer_20250124"]},
             "cache_creation_input_audio_token_cost": {"type": "number"},
             "cache_creation_input_token_cost": {"type": "number"},
             "cache_creation_input_token_cost_above_1hr": {"type": "number"},
