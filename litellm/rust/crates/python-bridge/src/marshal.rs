@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use litellm_auth::InputSource;
@@ -56,13 +56,10 @@ fn optional_object(
 }
 
 pub(crate) fn optional_timeout(timeout_seconds: Option<f64>) -> Option<Duration> {
-    timeout_seconds.and_then(|secs| {
-        if secs.is_finite() && secs > 0.0 {
-            Some(Duration::from_secs_f64(secs))
-        } else {
-            None
-        }
-    })
+    timeout_seconds
+        .filter(|secs| *secs > 0.0)
+        .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+        .filter(|timeout| Instant::now().checked_add(*timeout).is_some())
 }
 
 pub(crate) fn python_timeout_seconds(py: Python<'_>, timeout: Py<PyAny>) -> PyResult<Option<f64>> {
@@ -229,6 +226,20 @@ mod tests {
         let locals = PyDict::new(py);
         py.run(source, Some(&locals), Some(&locals)).unwrap();
         locals
+    }
+
+    #[rstest]
+    #[case::seconds(Some(1.5), Some(Duration::from_millis(1500)))]
+    #[case::unset(None, None)]
+    #[case::zero(Some(0.0), None)]
+    #[case::infinite(Some(f64::INFINITY), None)]
+    #[case::past_what_a_duration_holds(Some(1e30), None)]
+    #[case::past_what_the_clock_holds(Some(1e19), None)]
+    fn a_timeout_too_long_to_wait_out_is_no_timeout(
+        #[case] seconds: Option<f64>,
+        #[case] expected: Option<Duration>,
+    ) {
+        assert_eq!(optional_timeout(seconds), expected);
     }
 
     #[rstest]
