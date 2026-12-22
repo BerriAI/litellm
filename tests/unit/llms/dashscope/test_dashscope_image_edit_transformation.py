@@ -8,6 +8,7 @@ import pytest
 
 import litellm
 from litellm.cost.image.dispatch import CostCalculatorUtils
+from litellm.cost.shared.image_pricing import default_image_cost_calculator
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.dashscope.image_edit.transformation import DashScopeImageEditConfig
 from litellm.llms.dashscope.text_to_speech.transformation import DashScopeTextToSpeechConfig
@@ -18,6 +19,7 @@ PNG: Final = base64.b64decode(
 )
 PNG_DATA_URI: Final = f"data:image/png;base64,{base64.b64encode(PNG).decode()}"
 INTL_ENDPOINT: Final = "https://dashscope-intl.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+US_ENDPOINT: Final = "https://dashscope-us.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
 EDITED_URL: Final = "https://dashscope-result.example.com/edited.png"
 EDITED: Final = {
     "output": {"choices": [{"message": {"role": "assistant", "content": [{"image": EDITED_URL}]}}]},
@@ -170,6 +172,50 @@ def test_an_edit_goes_to_the_image_endpoint_on_the_host_its_dashscope_base_names
     assert str(seen[0].url) == endpoint
 
 
+@pytest.mark.parametrize(
+    ("provider", "env_prefix", "default_endpoint"),
+    (("qwencloud", "QWENCLOUD", INTL_ENDPOINT), ("qwen_ai_platform", "QWEN_AI_PLATFORM", CHINA_ENDPOINT)),
+)
+@pytest.mark.parametrize(
+    ("chat_base", "image_base", "endpoint"),
+    (
+        (None, None, None),
+        ("https://dashscope-us.aliyuncs.com/compatible-mode/v1", None, US_ENDPOINT),
+        ("https://dashscope-us.aliyuncs.com/compatible-mode/v1", "https://images.example.com/edit", None),
+    ),
+)
+def test_a_qwen_alias_edit_uses_its_own_provider_key_and_image_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    env_prefix: str,
+    default_endpoint: str,
+    chat_base: str | None,
+    image_base: str | None,
+    endpoint: str | None,
+) -> None:
+    for name in ("API_BASE", "API_BASE_IMAGE"):
+        monkeypatch.delenv(f"{env_prefix}_{name}", raising=False)
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "dashscope-key")
+    monkeypatch.setenv("DASHSCOPE_API_BASE", "https://ignored.example.com/compatible-mode/v1")
+    monkeypatch.setenv("DASHSCOPE_API_BASE_IMAGE", "https://ignored.example.com/edit")
+    monkeypatch.setenv(f"{env_prefix}_API_KEY", "alias-key")
+    if chat_base is not None:
+        monkeypatch.setenv(f"{env_prefix}_API_BASE", chat_base)
+    if image_base is not None:
+        monkeypatch.setenv(f"{env_prefix}_API_BASE_IMAGE", image_base)
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+
+    response: Final = litellm.image_edit(
+        model=f"{provider}/qwen-image-2.0", image=PNG, prompt="p", client=_sync_client(seen)
+    )
+
+    assert [image.url for image in response.data or []] == [EDITED_URL]
+    (request,) = seen
+    assert str(request.url) == (image_base or endpoint or default_endpoint)
+    assert request.headers["authorization"] == "Bearer alias-key"
+    assert json.loads(request.content)["input"]["messages"][0]["content"] == [{"image": PNG_DATA_URI}, {"text": "p"}]
+
+
 @pytest.mark.parametrize("api_base", ("https://dashscope.aliyuncs.com/compatible-mode/v1", None))
 def test_an_edit_and_a_speech_call_with_the_same_dashscope_base_reach_the_same_host(
     monkeypatch: pytest.MonkeyPatch, api_base: str | None
@@ -212,6 +258,85 @@ def test_three_images_are_accepted() -> None:
 
     content: Final = json.loads(seen[0].content)["input"]["messages"][0]["content"]
     assert content == [{"image": PNG_DATA_URI}] * 3 + [{"text": "p"}]
+
+
+@pytest.mark.parametrize("provider", ("dashscope", "qwencloud", "qwen_ai_platform"))
+def test_json_image_references_reach_dashscope_as_input_images_and_stay_out_of_parameters(provider: str) -> None:
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+    hosted: Final = "https://images.example.com/circle.png"
+
+    litellm.image_edit(
+        model=f"{provider}/qwen-image-2.0",
+        image=None,
+        images=[{"image_url": PNG_DATA_URI}, {"image_url": hosted}],
+        prompt="p",
+        seed=7,
+        api_key="k",
+        client=_sync_client(seen),
+    )
+
+    (request,) = seen
+    body: Final = json.loads(request.content)
+    assert body["input"]["messages"][0]["content"] == [{"image": PNG_DATA_URI}, {"image": hosted}, {"text": "p"}]
+    assert body["parameters"] == {"seed": 7}
+
+
+def test_uploaded_images_come_before_json_image_references_and_share_the_three_image_limit() -> None:
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+    client: Final = _sync_client(seen)
+    reference: Final = {"image_url": "https://images.example.com/circle.png"}
+
+    litellm.image_edit(
+        model="dashscope/qwen-image-2.0", image=PNG, images=[reference], prompt="p", api_key="k", client=client
+    )
+    with pytest.raises(litellm.BadRequestError) as refused:
+        litellm.image_edit(
+            model="dashscope/qwen-image-2.0",
+            image=[PNG, PNG],
+            images=[reference, reference],
+            prompt="p",
+            api_key="k",
+            client=client,
+        )
+
+    (request,) = seen
+    assert json.loads(request.content)["input"]["messages"][0]["content"] == [
+        {"image": PNG_DATA_URI},
+        {"image": reference["image_url"]},
+        {"text": "p"},
+    ]
+    assert "at most 3 input images, got 4" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "images",
+    (
+        [{"file_id": "file-abc"}],
+        [{"image_url": ""}],
+        [{"image_url": 7}],
+        ["https://images.example.com/circle.png"],
+        {"image_url": "https://images.example.com/circle.png"},
+    ),
+)
+def test_a_json_image_reference_dashscope_cannot_load_is_refused_with_a_400_even_under_drop_params(
+    images: object,
+) -> None:
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+
+    with pytest.raises(litellm.BadRequestError) as refused:
+        litellm.image_edit(
+            model="dashscope/qwen-image-2.0",
+            image=None,
+            images=images,
+            prompt="p",
+            api_key="k",
+            drop_params=True,
+            client=_sync_client(seen),
+        )
+
+    assert refused.value.status_code == 400
+    assert "image_url" in str(refused.value)
+    assert seen == []
 
 
 def test_an_unsupported_openai_param_answers_400_and_is_dropped_under_drop_params() -> None:
@@ -330,17 +455,40 @@ def test_a_deployment_image_price_bills_the_edit_the_way_it_bills_any_image_call
     assert cost == pytest.approx(expected_cost)
 
 
+@pytest.mark.parametrize("provider", ("dashscope", "qwencloud", "qwen_ai_platform"))
 @pytest.mark.usefixtures("local_model_cost_map")
-def test_a_deployment_that_copies_both_image_prices_bills_edited_and_input_images_at_its_own_prices() -> None:
+def test_a_deployment_that_copies_both_image_prices_bills_edited_and_input_images_at_its_own_prices(
+    provider: str,
+) -> None:
     cost: Final = CostCalculatorUtils.route_image_generation_cost_calculator(
         model="qwen-image-3.0",
         completion_response=_edited_images(count=2, input_images=3),
-        custom_llm_provider="dashscope",
+        custom_llm_provider=provider,
         call_type="aimage_edit",
         model_info=ModelInfo(input_cost_per_image=0.004, output_cost_per_image=0.04),
     )
 
     assert cost == pytest.approx(2 * 0.04 + 3 * 0.004)
+
+
+@pytest.mark.parametrize("provider", ("qwencloud", "qwen_ai_platform"))
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_routing_alias_edits_leaves_alias_image_generation_billing_on_the_default_calculator(provider: str) -> None:
+    prices: Final = ModelInfo(input_cost_per_image=0.004, output_cost_per_image=0.04)
+
+    cost: Final = CostCalculatorUtils.route_image_generation_cost_calculator(
+        model="qwen-image-3.0",
+        completion_response=litellm.ImageResponse(data=[{"url": "https://a.example/1.png"}] * 2),
+        custom_llm_provider=provider,
+        call_type="aimage_generation",
+        model_info=prices,
+    )
+
+    assert cost == pytest.approx(
+        default_image_cost_calculator(
+            model="qwen-image-3.0", custom_llm_provider=provider, n=2, size="1024-x-1024", model_info=prices
+        )
+    )
 
 
 @pytest.mark.usefixtures("local_model_cost_map")

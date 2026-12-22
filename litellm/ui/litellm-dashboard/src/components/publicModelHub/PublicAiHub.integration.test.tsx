@@ -409,6 +409,17 @@ describe("PublicAiHub", () => {
     );
   });
 
+  it("drops the blog destination from the overflow menu when the deployment hides blog posts", async () => {
+    uiSettings.mockReturnValue({ isEnabled: true, data: { values: { disable_blog_posts: true } } });
+    const user = userEvent.setup();
+    renderWithProviders(<PublicAiHub accessToken={null} />);
+
+    await user.click(screen.getByRole("button", { name: "More navigation" }));
+
+    expect(await screen.findByRole("menuitem", { name: "Docs" })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: "Blog" })).not.toBeInTheDocument();
+  });
+
   it("lists the admin's links and the gateway version", async () => {
     const user = userEvent.setup();
     renderWithProviders(<PublicAiHub accessToken={null} />);

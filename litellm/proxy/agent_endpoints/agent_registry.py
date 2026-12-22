@@ -23,6 +23,8 @@ from litellm.proxy.agent_endpoints.managed_identity import (
     raise_identity_failure,
 )
 from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
+from litellm.proxy.management_helpers.access_group_member_sync import drop_agent_from_access_groups
+from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
 from litellm.proxy.management_helpers.object_permission_utils import (
     prepare_object_permission_upsert,
 )
@@ -559,6 +561,9 @@ class AgentRegistry:
     def stable_agent_id(self, agent_id: str) -> str:
         return self.config_agent_legacy_ids.get(agent_id, agent_id)
 
+    def is_config_agent(self, agent_id: str) -> bool:
+        return agent_id in self.config_agent_legacy_ids.values()
+
     def load_agents_from_config(self, agent_config: Sequence[AgentConfig] | None = None):
         """
         Register the agents declared in config.yaml and remember them for later rebuilds.
@@ -793,6 +798,11 @@ class AgentRegistry:
             deleted_agent: Final = await tx.litellm_agentstable.delete(where=where)
             if deleted_agent is None:
                 raise ValueError(f"Agent not found, passed agent_id={agent_id}")
+            touched_access_group_ids: Final = await drop_agent_from_access_groups(
+                tx,  # pyright: ignore[reportArgumentType]  # untyped Prisma client behind the pin
+                agent_id,
+            )
+        await invalidate_access_group_caches(touched_access_group_ids)
         await _evict_cached_bindings(existing.identity)
         return deleted_agent.model_dump()
 

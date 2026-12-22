@@ -44,6 +44,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
+    CANCEL_BATCH_SUPPORTED_PROVIDERS,
     LIST_BATCHES_SUPPORTED_PROVIDERS,
     OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS,
     CallTypes,
@@ -869,7 +870,7 @@ def list_batches(
             )
         else:
             raise litellm.exceptions.BadRequestError(
-                message="LiteLLM doesn't support {} for 'list_batch'. Supported providers: {}.".format(
+                message="LiteLLM doesn't support {} for 'list_batches'. Supported providers: {}.".format(
                     custom_llm_provider,
                     ", ".join(sorted(LIST_BATCHES_SUPPORTED_PROVIDERS)),
                 ),
@@ -878,7 +879,7 @@ def list_batches(
                 response=httpx.Response(
                     status_code=400,
                     content="Unsupported provider",
-                    request=httpx.Request(method="create_thread", url="https://github.com/BerriAI/litellm"),
+                    request=httpx.Request(method="list_batches", url="https://github.com/BerriAI/litellm"),
                 ),
             )
         return response
@@ -1068,7 +1069,10 @@ def cancel_batch(
             )
         else:
             raise litellm.exceptions.BadRequestError(
-                message=f"LiteLLM doesn't support {custom_llm_provider} for 'cancel_batch'. Only 'openai', 'azure', 'vertex_ai', and 'bedrock' are supported.",
+                message="LiteLLM doesn't support {} for 'cancel_batch'. Supported providers: {}.".format(
+                    custom_llm_provider,
+                    ", ".join(sorted(CANCEL_BATCH_SUPPORTED_PROVIDERS)),
+                ),
                 model="n/a",
                 llm_provider=custom_llm_provider,
                 response=httpx.Response(

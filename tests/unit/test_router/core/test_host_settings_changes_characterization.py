@@ -175,18 +175,19 @@ async def test_a_default_max_parallel_requests_assigned_later_limits_the_next_re
     assert await collect_texts(first) == "x"
 
 
-async def test_a_deployment_keeps_the_slot_limit_it_was_given_before_a_change(
+async def test_a_default_max_parallel_requests_changed_later_applies_to_a_deployment_that_already_served(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
-    """The limit is cached per deployment on first use: a later default does not replace it."""
     host.answer("openai/a", chat_stream("x"))
     core: Final = make_core(model_list=[deployment("a", "a")], num_retries=0, default_max_parallel_requests=1)
     assert await collect_texts(await _open_stream(core)) == "x"
-    _ = core.apply(ChangeSet(assign={"default_max_parallel_requests": 5}))
+    _ = core.apply(ChangeSet(assign={"default_max_parallel_requests": 2}))
     first: Final = await _open_stream(core)
+    second: Final = await _open_stream(core)
     with pytest.raises(litellm.RateLimitError):
         await asyncio.wait_for(_open_stream(core), 5)
     assert await collect_texts(first) == "x"
+    assert await collect_texts(second) == "x"
 
 
 async def test_a_budget_config_assigned_beside_the_budget_check_builds_the_limiter_with_it(make_core: MakeCore) -> None:

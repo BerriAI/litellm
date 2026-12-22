@@ -241,6 +241,9 @@ export const getProxyBaseUrl = (): string => {
   return browserLocation?.origin ?? "";
 };
 
+export const getServingProxyBaseUrl = (): string =>
+  controlPlaneProxyOrigin() ?? discoveredProxyBaseUrl ?? getWindowLocation()?.origin ?? "";
+
 export const getRuntimeBackendBaseUrl = (): string | null => runtimeBackendBaseUrl;
 
 export const getUiPageUrl = (url: string, relativePath = false): string => {
@@ -1197,6 +1200,7 @@ export interface UserInfoV2Response {
   effective_max_budget?: number | null;
   tpm_limit?: number | null;
   rpm_limit?: number | null;
+  max_parallel_requests?: number | null;
   models: string[];
   budget_duration: string | null;
   budget_reset_at: string | null;
@@ -1704,7 +1708,7 @@ export const modelInfoCall = async (
   accessGroup?: string,
   wildcardOnly?: boolean,
   blocked?: boolean,
-  options: { useStoredParams?: boolean } = {},
+  options: { useStoredParams?: boolean; includeTeamModels?: boolean; suppressToast?: boolean } = {},
 ) => {
   /**
    * Get all models on proxy
@@ -1712,14 +1716,14 @@ export const modelInfoCall = async (
   try {
     let url = proxyBaseUrl ? `${proxyBaseUrl}/v2/model/info` : `/v2/model/info`;
     const params = new URLSearchParams();
-    params.append("include_team_models", "true");
+    params.append("include_team_models", options.includeTeamModels === false ? "false" : "true");
     params.append("page", page.toString());
     params.append("size", size.toString());
     if (search && search.trim()) {
       params.append("search", search.trim());
     }
     if (modelName && modelName.trim()) {
-      params.append("model", modelName.trim());
+      params.append("model", modelName);
     }
     if (modelId && modelId.trim()) {
       params.append("modelId", modelId.trim());
@@ -1740,7 +1744,7 @@ export const modelInfoCall = async (
       params.append("exclude_auto_routers", "true");
     }
     if (accessGroup && accessGroup.trim()) {
-      params.append("access_group", accessGroup.trim());
+      params.append("access_group", accessGroup);
     }
     if (wildcardOnly) {
       params.append("wildcard_only", "true");
@@ -1763,7 +1767,7 @@ export const modelInfoCall = async (
     if (!response.ok) {
       let errorData = await response.text();
       errorData += `error shown=${ModelListerrorShown}`;
-      if (!ModelListerrorShown) {
+      if (!options.suppressToast && !ModelListerrorShown) {
         if (errorData.includes("No model list passed")) {
           errorData = i18n.t("networking.noModelsExist");
         }
@@ -2466,12 +2470,14 @@ export const credentialListCall = async (accessToken: string) => {
   }
 };
 
+const credentialNamePath = (credentialName: string) => credentialName.split("/").map(encodeURIComponent).join("/");
+
 export const credentialGetCall = async (accessToken: string, credentialName: string | null, modelId: string | null) => {
   try {
     let path = `/credentials`;
 
     if (credentialName) {
-      path += `/by_name/${credentialName}`;
+      path += `/by_name/${credentialNamePath(credentialName)}`;
     } else if (modelId) {
       path += `/by_model/${modelId}`;
     }
@@ -2487,7 +2493,7 @@ export const credentialGetCall = async (accessToken: string, credentialName: str
 
 export const credentialDeleteCall = async (accessToken: string, credentialName: string) => {
   try {
-    const data = await apiClient.delete(`/credentials/${credentialName}`, { accessToken });
+    const data = await apiClient.delete(`/credentials/${credentialNamePath(credentialName)}`, { accessToken });
     return data;
     // Handle success - you might want to update some state or UI based on the created key
   } catch (error) {
@@ -2564,7 +2570,7 @@ export const credentialUpdateCall = async (
       }
     }
 
-    const data = await apiClient.patch(`/credentials/${credentialName}`, {
+    const data = await apiClient.patch(`/credentials/${credentialNamePath(credentialName)}`, {
       accessToken,
       body: {
         ...formValues, // Include formValues in the request body
