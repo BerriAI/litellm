@@ -1,7 +1,7 @@
 """MCP JWT Signer guardrail for zero trust MCP and A2A authentication."""
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, TypeVar
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -22,9 +22,13 @@ if TYPE_CHECKING:
     from litellm.types.guardrails import Guardrail, LitellmParams
 
 _SUPPORTED_MODES: Final = frozenset({GuardrailEventHooks.pre_mcp_call.value})
-_STR_LIST_ADAPTER: Final = TypeAdapter(tuple[str, ...])
-_STR_OR_STR_LIST_ADAPTER: Final = TypeAdapter(str | tuple[str, ...])
+_STR_ADAPTER: Final = TypeAdapter(str)
+_INT_ADAPTER: Final = TypeAdapter(int)
+_BOOL_ADAPTER: Final = TypeAdapter(bool)
+_STR_OR_STR_LIST_ADAPTER: Final[TypeAdapter[str | tuple[str, ...]]] = TypeAdapter(str | tuple[str, ...])
 _CLAIM_MAP_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+
+_T = TypeVar("_T")
 
 
 def _get_raw_param(litellm_params: "LitellmParams", optional_params: object, key: str) -> object:
@@ -35,66 +39,60 @@ def _get_raw_param(litellm_params: "LitellmParams", optional_params: object, key
     return getattr(litellm_params, key, None)
 
 
-def _get_optional_str(litellm_params: "LitellmParams", optional_params: object, key: str) -> str | None:
+def _get_validated_param(
+    litellm_params: "LitellmParams", optional_params: object, key: str, adapter: TypeAdapter[_T], expected: str
+) -> _T | None:
     value: Final = _get_raw_param(litellm_params, optional_params, key)
-    return value if isinstance(value, str) else None
+    if value is None:
+        return None
+    try:
+        return adapter.validate_python(value)
+    except ValidationError as exc:
+        raise ValueError(f"MCPJWTSigner: '{key}' must be {expected}") from exc
+
+
+def _get_optional_str(litellm_params: "LitellmParams", optional_params: object, key: str) -> str | None:
+    return _get_validated_param(litellm_params, optional_params, key, _STR_ADAPTER, "a string")
 
 
 def _get_optional_int(litellm_params: "LitellmParams", optional_params: object, key: str) -> int | None:
-    value: Final = _get_raw_param(litellm_params, optional_params, key)
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
-    if isinstance(value, str) and value.strip():
-        return int(value)
-    return None
+    return _get_validated_param(litellm_params, optional_params, key, _INT_ADAPTER, "a whole number")
 
 
 def _get_optional_bool(litellm_params: "LitellmParams", optional_params: object, key: str) -> bool:
-    value: Final = _get_raw_param(litellm_params, optional_params, key)
-    return value if isinstance(value, bool) else False
+    return _get_validated_param(litellm_params, optional_params, key, _BOOL_ADAPTER, "true or false") or False
 
 
 def _get_optional_str_list(
     litellm_params: "LitellmParams", optional_params: object, key: str
 ) -> list[str] | None:  # mutable-ok: MCPJWTSigner.__init__ accepts list[str] | None for existing params
-    value: Final = _get_raw_param(litellm_params, optional_params, key)
-    if value is None:
+    validated: Final = _get_validated_param(
+        litellm_params, optional_params, key, _STR_OR_STR_LIST_ADAPTER, "a string or a list of strings"
+    )
+    if validated is None:
         return None
-    if isinstance(value, str):
-        raise ValueError(f"MCPJWTSigner: '{key}' must be a list of strings, got a string")
-    try:
-        return list(_STR_LIST_ADAPTER.validate_python(value))
-    except ValidationError as exc:
-        raise ValueError(f"MCPJWTSigner: '{key}' must be a list of strings") from exc
+    return [validated] if isinstance(validated, str) else list(validated)
 
 
 def _get_optional_str_or_str_list(
     litellm_params: "LitellmParams", optional_params: object, key: str
-) -> str | list[str] | None:  # mutable-ok: MCPJWTSigner.__init__ accepts str | list[str] | None
-    value: Final = _get_raw_param(litellm_params, optional_params, key)
-    if value is None:
-        return None
-    try:
-        validated: Final = _STR_OR_STR_LIST_ADAPTER.validate_python(value)
-    except ValidationError as exc:
-        raise ValueError(f"MCPJWTSigner: '{key}' must be a string or a list of strings") from exc
-    if isinstance(validated, str):
+) -> str | tuple[str, ...] | None:
+    validated: Final = _get_validated_param(
+        litellm_params, optional_params, key, _STR_OR_STR_LIST_ADAPTER, "a string or a list of strings"
+    )
+    if validated is None or isinstance(validated, str):
         return validated
     if not validated:
         raise ValueError(f"MCPJWTSigner: '{key}' must not be an empty list")
-    return list(validated)
+    return validated
 
 
 def _get_optional_claim_map(
     litellm_params: "LitellmParams", optional_params: object, key: str
 ) -> Mapping[str, object] | None:
-    value: Final = _get_raw_param(litellm_params, optional_params, key)
-    if value is None:
-        return None
-    try:
-        return _CLAIM_MAP_ADAPTER.validate_python(value)
-    except ValidationError:
-        return None
+    return _get_validated_param(
+        litellm_params, optional_params, key, _CLAIM_MAP_ADAPTER, "a mapping of claim names to values"
+    )
 
 
 def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail") -> MCPJWTSigner:
@@ -124,7 +122,7 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
         event_hook=resolved_event_hook,
         default_on=bool(litellm_params.default_on),
         issuer=_get_optional_str(litellm_params, optional_params, "issuer"),
-        audience=_get_optional_str(litellm_params, optional_params, "audience"),
+        audience=_get_optional_str_or_str_list(litellm_params, optional_params, "audience"),
         ttl_seconds=_get_optional_int(litellm_params, optional_params, "ttl_seconds"),
         access_token_discovery_uri=_get_optional_str(litellm_params, optional_params, "access_token_discovery_uri"),
         token_introspection_endpoint=_get_optional_str(litellm_params, optional_params, "token_introspection_endpoint"),

@@ -125,8 +125,8 @@ class _OIDCDiscoveryDocument(TypedDict, total=False):
 class _JWTDecodeKwargs(TypedDict):
     algorithms: Sequence[str]
     options: "Options"
-    audience: NotRequired[str | list[str]]  # mutable-ok: PyJWT accepts str | Iterable[str]
-    issuer: NotRequired[str | list[str]]  # mutable-ok: PyJWT accepts str | Container[str]
+    audience: NotRequired[str | Sequence[str]]
+    issuer: NotRequired[str | Sequence[str]]
 
 
 class _DebugHeaderClaims(TypedDict, total=False):
@@ -281,6 +281,14 @@ def peek_unverified_jwt_issuer(raw_token: str) -> str | None:
 
 def _non_empty_str(value: object) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _non_empty_strs(value: object) -> frozenset[str]:
+    if isinstance(value, (list, tuple)):
+        items: Final = _OBJECT_LIST_ADAPTER.validate_python(value)
+        return frozenset(item for item in map(_non_empty_str, items) if item is not None)
+    single: Final = _non_empty_str(value)
+    return frozenset() if single is None else frozenset({single})
 
 
 def _resolve_clamped_exp(now: int, effective_ttl: int, raw_incoming_exp: object) -> int:
@@ -476,13 +484,13 @@ class MCPJWTSigner(CustomGuardrail):
         self,
         # Core signing config
         issuer: str | None = None,
-        audience: str | None = None,
+        audience: str | Sequence[str] | None = None,
         ttl_seconds: int | None = None,
         # FR-5: Verify + re-sign
         access_token_discovery_uri: str | None = None,
         token_introspection_endpoint: str | None = None,
-        verify_issuer: str | list[str] | None = None,
-        verify_audience: str | list[str] | None = None,
+        verify_issuer: str | Sequence[str] | None = None,
+        verify_audience: str | Sequence[str] | None = None,
         # FR-12: End-user identity mapping
         end_user_claim_sources: list[str] | None = None,
         # FR-13: Claim operations
@@ -530,7 +538,7 @@ class MCPJWTSigner(CustomGuardrail):
         self.issuer: str = (
             issuer or os.environ.get("MCP_JWT_ISSUER") or os.environ.get("LITELLM_EXTERNAL_URL") or "litellm"
         )
-        self.audience: str = audience or os.environ.get("MCP_JWT_AUDIENCE") or self.DEFAULT_AUDIENCE
+        self.audience: str | Sequence[str] = audience or os.environ.get("MCP_JWT_AUDIENCE") or self.DEFAULT_AUDIENCE
         resolved_ttl: Final = int(
             ttl_seconds if ttl_seconds is not None else os.environ.get("MCP_JWT_TTL_SECONDS", str(self.DEFAULT_TTL))
         )
@@ -541,8 +549,8 @@ class MCPJWTSigner(CustomGuardrail):
         # --- FR-5: Verify + re-sign ---
         self.access_token_discovery_uri: str | None = access_token_discovery_uri
         self.token_introspection_endpoint: str | None = token_introspection_endpoint
-        self.verify_issuer: str | list[str] | None = verify_issuer
-        self.verify_audience: str | list[str] | None = verify_audience
+        self.verify_issuer: str | Sequence[str] | None = verify_issuer
+        self.verify_audience: str | Sequence[str] | None = verify_audience
         # Cached OIDC discovery document (fetched lazily, TTL = 24 h)
         self._oidc_discovery_doc: _OIDCDiscoveryDocument | None = None
         self._oidc_discovery_fetched_at: float = 0.0
@@ -1064,6 +1072,20 @@ class MCPJWTSigner(CustomGuardrail):
             headers=headers,
         )
 
+    def _mcp_audiences(self) -> frozenset[str]:
+        return _non_empty_strs(self.audience) | _non_empty_strs(self.channel_token_audience)
+
+    def _find_gateway_signer(self, kid: object) -> Optional["MCPJWTSigner"]:
+        if kid == self._kid:
+            return self
+        return next((signer for signer in get_active_mcp_jwt_signers() if signer._kid == kid), None)
+
+    def _check_introspected_audience_and_issuer(self, claims: Mapping[str, object]) -> None:
+        if _non_empty_strs(claims.get("aud")).isdisjoint(_non_empty_strs(self.verify_audience)):
+            raise jwt.InvalidAudienceError("Introspected token audience is not in verify_audience")
+        if _non_empty_str(claims.get("iss")) not in _non_empty_strs(self.verify_issuer):
+            raise jwt.InvalidIssuerError("Introspected token issuer is not in verify_issuer")
+
     def _verify_self_issued_jwt(
         self,
         raw_token: str,
@@ -1076,7 +1098,8 @@ class MCPJWTSigner(CustomGuardrail):
         if unverified_header.get("typ") != A2A_JWT_TYP:
             raise jwt.InvalidTokenError("Gateway-issued JWT is not an A2A token")
         header_kid: Final = unverified_header.get("kid")
-        if header_kid is not None and header_kid != self._kid:
+        verifier: Final = self if header_kid is None else self._find_gateway_signer(header_kid)
+        if verifier is None:
             raise jwt.InvalidTokenError("Unknown kid on gateway-issued JWT")
 
         decode_options: Final[Options] = {
@@ -1088,8 +1111,8 @@ class MCPJWTSigner(CustomGuardrail):
         }
         decoded: Final[object] = jwt.decode(
             raw_token,
-            self._public_key,
-            algorithms=[self.signing_algorithm],
+            verifier._public_key,
+            algorithms=[verifier.signing_algorithm],
             issuer=self.issuer,
             options=decode_options,
         )
@@ -1100,7 +1123,7 @@ class MCPJWTSigner(CustomGuardrail):
         incoming_aud: Final = _non_empty_str(payload.get("aud"))
         if incoming_aud is None:
             raise jwt.InvalidAudienceError("Gateway-issued JWT requires a non-empty string 'aud'")
-        if incoming_aud in {self.audience, self.channel_token_audience}:
+        if incoming_aud in self._mcp_audiences() | verifier._mcp_audiences():
             raise jwt.InvalidAudienceError("Gateway-issued MCP audience cannot be used for A2A authentication")
         if incoming_aud == target_audience:
             raise jwt.InvalidAudienceError("Direct self-replay of gateway-issued A2A JWT is not permitted")
@@ -1167,8 +1190,14 @@ class MCPJWTSigner(CustomGuardrail):
                 status_code=401,
                 detail={"error": "A2A opaque token verification requires token_introspection_endpoint"},
             )
+        if not (self.verify_audience and self.verify_issuer):
+            raise HTTPException(
+                status_code=401,
+                detail={"error": "A2A opaque token verification requires verify_audience and verify_issuer"},
+            )
         try:
             introspected_claims: Final = await self._introspect_opaque_token(token)
+            self._check_introspected_audience_and_issuer(introspected_claims)
         except (jwt.PyJWTError, ValueError, TypeError, httpx.HTTPError) as exc:
             verbose_proxy_logger.warning(
                 "MCPJWTSigner: A2A opaque token introspection failed (%s)",
