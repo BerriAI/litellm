@@ -131,18 +131,20 @@ def _requests_stream(kwargs: Mapping[str, object]) -> bool:
     return bool(kwargs.get("stream", False))
 
 
+def _tool_result_block(result: Mapping[str, object]) -> AnthropicMessagesToolResultParam:
+    block: Final = AnthropicMessagesToolResultParam(
+        type="tool_result",
+        tool_use_id=str(result.get("tool_call_id") or ""),
+        content=str(result.get("result") or ""),
+    )
+    return {**block, "is_error": True} if result.get("is_error") is True else block
+
+
 def _build_tool_result_message(tool_results: Sequence[Mapping[str, object]]) -> AnthropicMessagesUserMessageParam:
     """Turn executed tool results into the user message Anthropic expects."""
     return AnthropicMessagesUserMessageParam(
         role="user",
-        content=[
-            AnthropicMessagesToolResultParam(
-                type="tool_result",
-                tool_use_id=str(result.get("tool_call_id") or ""),
-                content=str(result.get("result") or ""),
-            )
-            for result in tool_results
-        ],
+        content=[_tool_result_block(result) for result in tool_results],
     )
 
 

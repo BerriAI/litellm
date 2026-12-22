@@ -43,7 +43,7 @@ def surfaced_result(tool_result: Mapping[str, object], rounds_before_turn: int) 
     return AnthropicResponseMCPToolResultBlock(
         type="mcp_tool_result",
         tool_use_id=f"{_SURFACED_ID_PREFIX}{rounds_before_turn}_{tool_result.get('tool_use_id') or ''}",
-        is_error=False,
+        is_error=tool_result.get("is_error") is True,
         content=[{"type": "text", "text": str(tool_result.get("content") or "")}],
     )
 

@@ -152,6 +152,16 @@ def test_build_tool_result_message_uses_anthropic_tool_result_blocks():
     assert message["content"] == [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "9 sections"}]
 
 
+def test_build_tool_result_message_tells_the_model_a_failed_call_failed():
+    message: Final = _build_tool_result_message(
+        [{"tool_call_id": "toolu_1", "result": "Tool call failed: disk full", "name": "save", "is_error": True}]
+    )
+
+    assert message["content"] == [
+        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Tool call failed: disk full", "is_error": True}
+    ]
+
+
 def test_build_tool_result_message_survives_the_chat_completions_bridge():
     """
     Regression test (LIT-8474): a non-Anthropic model behind /v1/messages must see
@@ -513,6 +523,7 @@ SURFACED_ADD_RESULT_FROM_AN_EARLIER_ROUND: Final = {**SURFACED_ADD_RESULT, "tool
 CLIENT_READ_RESULT: Final = {"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}
 ADD_RAN: Final = {"tool_call_id": "toolu_add", "result": "5", "name": "add"}
 ADD_MORE_RAN: Final = {"tool_call_id": "toolu_add_more", "result": "9", "name": "add"}
+ADD_FAILED: Final = {"tool_call_id": "toolu_add", "result": "Tool call failed: overflow", "name": "add", "is_error": True}
 END_TURN: Final = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "5"}]}
 END_TURN_MESSAGE: Final = {
     **END_TURN,
@@ -591,6 +602,21 @@ async def test_anthropic_messages_with_mcp_runs_its_own_call_in_a_mixed_turn_and
     assert backend.await_count == 1, "The turn still waits on the client's Read, so the model is not called again"
     assert result["content"] == [text, CLIENT_READ_CALL, SURFACED_ADD_CALL, SURFACED_ADD_RESULT]
     assert result["stop_reason"] == "tool_use"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_with_mcp_shows_the_client_a_failed_call_it_ran_as_an_error() -> None:
+    turn: Final = {"stop_reason": "tool_use", "content": [CLIENT_READ_CALL, GATEWAY_ADD_CALL]}
+
+    result, _, _ = await _run_gateway_turn(
+        [MCP_REFERENCE, READ_TOOL], {"add": "math"}, turn, executed=(ADD_FAILED,)
+    )
+
+    assert result["content"][-1] == {
+        **SURFACED_ADD_RESULT,
+        "is_error": True,
+        "content": [{"type": "text", "text": "Tool call failed: overflow"}],
+    }
 
 
 @pytest.mark.asyncio
@@ -733,6 +759,24 @@ def _as_claude_code_stores_it(content: Sequence[dict[str, object]]) -> list[dict
                 },
             ),
             id="calls-made-together-beside-the-clients-call",
+        ),
+        pytest.param(
+            ({"stop_reason": "tool_use", "content": [CLIENT_READ_CALL, GATEWAY_ADD_CALL]},),
+            (ADD_FAILED,),
+            (
+                {"role": "assistant", "content": [CLIENT_READ_CALL, GATEWAY_ADD_CALL]},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            **_result_for_the_model("toolu_add", "Tool call failed: overflow"),
+                            "is_error": True,
+                        },
+                        CLIENT_READ_RESULT,
+                    ],
+                },
+            ),
+            id="failed-call-beside-the-clients-call",
         ),
     ],
 )
