@@ -1091,10 +1091,8 @@ class HeadroomGuardrail(CustomGuardrail):
             return base_result
         return as_converted_stream(effective, HEADROOM_INTERCEPTION_PREFIX)
 
-    def _owns_retrieve_context(self, kwargs: Mapping[str, object]) -> bool:
-        if not kwargs:
-            return True
-        context: Final = _REQUEST_DATA_ADAPTER.validate_python(kwargs).get(HEADROOM_REQUEST_CONTEXT_KEY)
+    def _owns_retrieve_context(self, kwargs: object) -> bool:
+        context: Final = kwargs.get(HEADROOM_REQUEST_CONTEXT_KEY) if _is_str_object_dict(kwargs) else None
         if not isinstance(context, HeadroomRequestContext) or context.owner is None:
             return True
         return context.owner == self._request_context_owner
