@@ -125,6 +125,19 @@ pub fn anthropic_model_capabilities(
     }
 }
 
+/// The model map keys `anthropic_model_capabilities` reads for `model`, so a host can tell when one of their rows changed.
+pub fn capability_row_names(model: &str, custom_llm_provider: Option<&str>) -> Vec<String> {
+    let (name, provider) = get_custom_llm_provider(model, custom_llm_provider)
+        .map_or((model, "anthropic"), |resolved| {
+            (resolved.model, resolved.custom_llm_provider)
+        });
+    candidate_names(name, provider)
+        .into_iter()
+        .chain(backstop_candidates(model))
+        .chain(backstop_candidates(name))
+        .collect()
+}
+
 /// `bedrock` with the flags the Bedrock Invoke helpers read off `invoke`, the capabilities probed
 /// under `bedrock` for the model the Invoke transform receives.
 pub fn with_invoke_flags(

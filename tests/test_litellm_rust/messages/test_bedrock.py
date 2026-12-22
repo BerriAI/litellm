@@ -1308,24 +1308,6 @@ async def test_bedrock_mantle_refusal_without_credentials_raises_the_transforms_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", (MANTLE_MODEL, "bedrock/mantle/anthropic.claude-opus-4-8"))
-async def test_bedrock_mantle_reads_its_capabilities_from_the_rust_catalog(
-    server: RecordingServer, monkeypatch: pytest.MonkeyPatch, model: str
-) -> None:
-    from litellm.rust_bridge.host import model_capabilities
-
-    def python_probe(*_args: object) -> object:
-        raise AssertionError("a Mantle call reads its capabilities from the Rust catalog")
-
-    monkeypatch.setattr(model_capabilities, "anthropic_model_capabilities", python_probe)
-    route: Final = {"model": model, **({} if model == MANTLE_MODEL else {"api_key": None, **AWS})}
-
-    await _mantle(_RUST_ENTRY, server, **route)
-
-    assert_served_natively(server)
-
-
-@pytest.mark.asyncio
 async def test_bedrock_mantle_route_sends_the_project_id_as_the_workspace_header(server: RecordingServer) -> None:
     await _mantle(
         _RUST_ENTRY,

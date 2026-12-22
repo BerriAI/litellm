@@ -811,7 +811,11 @@ impl MessagesPythonHost {
                 argument("model_info")?,
             )?,
             None if bedrock => {
-                let requested = self.capabilities(py, &model, custom_llm_provider.as_deref())?;
+                let requested = super::model_catalog::mapped_capabilities(
+                    py,
+                    &model,
+                    custom_llm_provider.as_deref(),
+                )?;
                 MessagesModelCapabilities {
                     bedrock: with_invoke_flags(
                         super::model_catalog::bedrock_capabilities(
@@ -825,7 +829,11 @@ impl MessagesPythonHost {
                     ..requested
                 }
             }
-            None => self.capabilities(py, &model, custom_llm_provider.as_deref())?,
+            None => super::model_catalog::mapped_capabilities(
+                py,
+                &model,
+                custom_llm_provider.as_deref(),
+            )?,
         };
         let capabilities = MessagesModelCapabilities {
             supports_per_turn_effort: super::model_catalog::declared_per_turn_effort(argument(
@@ -949,19 +957,6 @@ impl MessagesPythonHost {
             ascii_headers(&scoped, unencodable, settled)?;
         }
         from_py(&ascii_scoped_headers(&value, settled)?).map(Some)
-    }
-
-    fn capabilities(
-        &self,
-        py: Python<'_>,
-        model: &str,
-        custom_llm_provider: Option<&str>,
-    ) -> PyResult<MessagesModelCapabilities> {
-        from_py(
-            &py.import(MODEL_CAPABILITIES_MODULE)?
-                .getattr("anthropic_model_capabilities")?
-                .call1((model, custom_llm_provider))?,
-        )
     }
 
     /// The model Python's handler logs a refused `bedrock/claude_platform/` call under.
