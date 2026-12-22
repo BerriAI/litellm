@@ -131,6 +131,7 @@ async def test_prompt_check_scans_text_of_responses_input_items(
                 },
                 {"type": "tool_result", "tool_use_id": "call_4", "content": "tool result"},
                 {"role": "user", "content": [{"type": "input_image", "image_url": "https://example.com/cat.png"}]},
+                {"role": "user", "content": [{"type": "input_json", "data": {"note": "json note"}}]},
             ]
         },
         user_api_key_dict=UserAPIKeyAuth(),
@@ -150,6 +151,7 @@ async def test_prompt_check_scans_text_of_responses_input_items(
         "function output",
         "computer output",
         "tool result",
+        '{"note": "json note"}',
     ]
 
 

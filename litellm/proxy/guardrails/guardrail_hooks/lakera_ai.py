@@ -27,6 +27,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
+from litellm.llms.base_llm.guardrail_translation.utils import speech_style
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -52,20 +53,21 @@ _INPUT_TEXT_FIELDS: Final = ("text", "content", "output", "arguments", "input", 
 
 
 def _iter_input_text(value: object) -> Iterator[str]:
-    if isinstance(value, str):
-        if value:
-            yield value
-        return
-    for item in object_items(value):
-        yield from _iter_input_text(item)
-    fields: Final = object_mapping(value)
-    if fields is None:
-        return
-    summary: Final = compaction_summary(fields)
-    if summary:
-        yield summary
-    for field in _INPUT_TEXT_FIELDS:
-        yield from _iter_input_text(fields.get(field))
+    pending = [value]  # rebind-ok: explicit stack, the recursive detector bans recursion
+    while pending:
+        current = pending.pop()
+        if isinstance(current, str):
+            if current:
+                yield current
+            continue
+        fields = object_mapping(current)
+        if fields is None:
+            pending.extend(reversed(object_items(current)))
+        elif fields.get("type") == "input_json" and "data" in fields:
+            yield json.dumps(fields["data"], ensure_ascii=False)
+        else:
+            pending.extend(fields.get(field) for field in reversed(_INPUT_TEXT_FIELDS))
+            yield from filter(None, (compaction_summary(fields), speech_style(fields)))
 
 
 def _category_score(scores: Mapping[str, object], category: str) -> float | None:
