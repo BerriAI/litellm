@@ -49,7 +49,8 @@ def video_poll_cost(request: CostRequest, resolved: ResolvedCandidate) -> float:
                 usage=usage,
                 model_info=deployment_model_info(
                     request.litellm_logging_obj, request.custom_pricing, request.router_model_id
-                ),
+                )
+                or request.model_info_override,
                 requested_model=request.requested_model,
             )
         )

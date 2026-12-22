@@ -11,6 +11,7 @@ from httpx._types import FileContent, RequestFiles
 from pydantic import TypeAdapter
 
 from litellm.cost.image.providers.fal_ai import FAL_BILLABLE_UNITS_HEADER
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.videos.async_task_utils import unsupported_video_fields
@@ -26,6 +27,7 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 from litellm.types.videos.main import (
     CharacterObject,
+    DecodedVideoId,
     VideoCreateOptionalRequestParams,
     VideoObject,
 )
@@ -233,6 +235,18 @@ def _billed_video_count(model: str, request_params: Mapping[str, object]) -> int
     return num_samples if type(num_samples) is int and num_samples > 1 else None
 
 
+def _polled_video(logging_obj: object) -> DecodedVideoId | None:
+    """The job the client polled, so the status keeps the id and model the create call gave it.
+
+    fal's status URL names only the queue path, which drops an endpoint's later segments, and a job that answered under
+    a second id would be charged under each.
+    """
+    call_details: Final = as_str_mapping(attribute_or_none(logging_obj, "model_call_details")) or {}
+    polled: Final = (as_str_mapping(call_details.get("litellm_params")) or {}).get("video_id")
+    decoded: Final = decode_video_id_with_provider(polled) if isinstance(polled, str) and polled else None
+    return decoded if decoded is not None and decoded.get("model_id") else None
+
+
 def _billable_units(result_response: httpx.Response | None) -> float | None:
     """What fal billed the finished request, in the endpoint's own billing unit."""
     if result_response is None or not result_response.is_success:
@@ -340,6 +354,7 @@ def _status_video_object(
     raw_response: httpx.Response,
     custom_llm_provider: str | None,
     result_response: httpx.Response | None,
+    polled_video: DecodedVideoId | None,
 ) -> VideoObject:
     result_error: Final[str | None] = _terminal_result_error(result_response) if result_response is not None else None
     raw_status: Final[str] = _response_string(response_data, "status", "IN_QUEUE")
@@ -347,22 +362,24 @@ def _status_video_object(
     status_error: Final[str | None] = _error_text(response_data)
     error: Final[str | None] = result_error if result_error is not None else status_error
     provider: Final[str] = custom_llm_provider or _FAL_AI_PROVIDER
-    model_path: Final[str | None] = _model_path_from_request_url(raw_response)
-    request_id: Final[str] = _response_string(response_data, "request_id") or (
-        _request_id_from_request_url(raw_response) or ""
+    model_path: Final[str | None] = (
+        polled_video.get("model_id") if polled_video is not None else None
+    ) or _model_path_from_request_url(raw_response)
+    request_id: Final[str] = (
+        (polled_video.get("video_id", "") if polled_video is not None else "")
+        or _response_string(response_data, "request_id")
+        or (_request_id_from_request_url(raw_response) or "")
     )
-    video_object: Final[VideoObject] = VideoObject(
+    billable_units: Final[float | None] = None if error else _billable_units(result_response)
+    return VideoObject(
         id=encode_video_id_with_provider(request_id, provider, model_path),
         object="video",
         status="failed" if error else status,
         created_at=0,
         model=model_path,
         error=({"code": "fal_error", "message": error} if error else None),
+        usage=({"billable_units": billable_units} if billable_units is not None else None),
     )
-    billable_units: Final[float | None] = None if error else _billable_units(result_response)
-    if billable_units is not None:
-        video_object.usage = {"billable_units": billable_units}
-    return video_object
 
 
 class FalAIVideoConfig(BaseVideoConfig):
@@ -560,6 +577,7 @@ class FalAIVideoConfig(BaseVideoConfig):
             raw_response=raw_response,
             custom_llm_provider=custom_llm_provider,
             result_response=self._fetch_result(raw_response, response_data, client),
+            polled_video=_polled_video(logging_obj),
         )
 
     def _fetch_result(
@@ -591,6 +609,7 @@ class FalAIVideoConfig(BaseVideoConfig):
             raw_response=raw_response,
             custom_llm_provider=custom_llm_provider,
             result_response=await self._fetch_result_async(raw_response, response_data, client),
+            polled_video=_polled_video(logging_obj),
         )
 
     async def _fetch_result_async(

@@ -21,7 +21,7 @@ from litellm.llms.fal_ai.videos.transformation import (
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 from litellm.types.videos.main import VideoObject
-from litellm.types.videos.utils import decode_video_id_with_provider
+from litellm.types.videos.utils import decode_video_id_with_provider, encode_video_id_with_provider
 from litellm.utils import ProviderConfigManager
 
 UNIT_PRICED_MODEL: Final = "acme/unit-priced-video"
@@ -29,10 +29,14 @@ MODEL = "bytedance/seedance-2.5/text-to-video"
 
 
 def _completed_poll(model: str, billable_units: float | None) -> VideoObject:
-    polled: Final = VideoObject(id="video_abc", object="video", status="completed", created_at=0, model=model)
-    if billable_units is not None:
-        polled.usage = {"billable_units": billable_units}
-    return polled
+    return VideoObject(
+        id="video_abc",
+        object="video",
+        status="completed",
+        created_at=0,
+        model=model,
+        usage=({"billable_units": billable_units} if billable_units is not None else None),
+    )
 
 
 def _completed_status_with_result(result_response: httpx.Response) -> VideoObject:
@@ -144,15 +148,58 @@ def test_completed_poll_without_billed_units_charges_nothing(unit_priced_model: 
 
 
 def test_completed_poll_of_a_row_priced_per_second_charges_nothing(local_model_cost_map: None) -> None:
+    litellm.register_model(
+        {
+            "fal_ai/acme/per-second-video": {
+                "litellm_provider": "fal_ai",
+                "mode": "video_generation",
+                "output_cost_per_second": 0.2,
+            }
+        }
+    )
+
     cost: Final = litellm.completion_cost(
-        completion_response=_completed_poll(MODEL, 8),
-        model=f"fal_ai/{MODEL}",
+        completion_response=_completed_poll("acme/per-second-video", 8),
+        model="fal_ai/acme/per-second-video",
         custom_llm_provider="fal_ai",
         call_type="avideo_status",
     )
 
-    assert "output_cost_per_billable_unit" not in litellm.model_cost[f"fal_ai/{MODEL}"]
     assert cost == 0
+
+
+def test_completed_poll_charges_the_units_at_a_price_passed_for_the_call(local_model_cost_map: None) -> None:
+    cost: Final = litellm.completion_cost(
+        completion_response=_completed_poll("acme/unpriced-video", 8),
+        model="fal_ai/acme/unpriced-video",
+        custom_llm_provider="fal_ai",
+        call_type="avideo_status",
+        requested_model_info_override={
+            "output_cost_per_billable_unit": 0.08,
+            "litellm_provider": "fal_ai",
+            "mode": "video_generation",
+        },
+    )
+
+    assert cost == pytest.approx(8 * 0.08)
+
+
+def test_completed_status_keeps_the_id_and_model_the_client_polled() -> None:
+    polled_id: Final = encode_video_id_with_provider("abc", "fal_ai", "veed/fabric-1.0/fast")
+    status_url: Final = "https://queue.fal.run/veed/fabric-1.0/requests/abc/status"
+    client: Final = Mock()
+    client.get.return_value = _result_response(200, {"x-fal-billable-units": "4"})
+    logging_obj: Final = Mock(model_call_details={"litellm_params": {"video_id": polled_id}})
+
+    video: Final = FalAIVideoConfig(sync_client_factory=lambda: client).transform_video_status_retrieve_response(
+        raw_response=httpx.Response(
+            200, json={"request_id": "abc", "status": "COMPLETED"}, request=httpx.Request("GET", status_url)
+        ),
+        logging_obj=logging_obj,
+        custom_llm_provider="fal_ai",
+    )
+
+    assert (video.id, video.model) == (polled_id, "veed/fabric-1.0/fast")
 
 
 def test_unit_priced_row_charges_nothing_at_create_even_with_seconds(unit_priced_model: tuple[str, float]) -> None:
