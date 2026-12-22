@@ -394,10 +394,15 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
                     msg.get("tool_calls") if isinstance(msg, dict) else getattr(msg, "tool_calls", None)
                 )
                 thinking_blocks = _signed_thinking_blocks(msg)
+                text_blocks: list[object] = (  # mutable-ok: JSON wire blocks
+                    [*copy.deepcopy(content)]
+                    if isinstance(content, list)
+                    else [{"type": "text", "text": content}]
+                    if content
+                    else []
+                )
                 if tool_calls:
-                    content_blocks: list[dict[str, object]] = list(thinking_blocks)  # mutable-ok: JSON wire blocks
-                    if content:
-                        content_blocks.append({"type": "text", "text": content})
+                    tool_use_blocks: list[dict[str, object]] = []  # mutable-ok: JSON wire blocks
                     for tc in iter_items(tool_calls):
                         func = tc.get("function", {}) if isinstance(tc, dict) else getattr(tc, "function", {})
                         tc_id = tc.get("id", "") if isinstance(tc, dict) else getattr(tc, "id", "")
@@ -409,7 +414,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
                             input_data = json.loads(func_args) if isinstance(func_args, str) else func_args
                         except (json.JSONDecodeError, TypeError):
                             input_data = {}
-                        content_blocks.append(
+                        tool_use_blocks.append(
                             {
                                 "type": "tool_use",
                                 "id": tc_id,
@@ -417,17 +422,11 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
                                 "input": input_data,
                             }
                         )
-                    conversation.append({"role": "assistant", "content": content_blocks})
-                elif thinking_blocks:
-                    thinking_content = (
-                        [
-                            *thinking_blocks,
-                            *copy.deepcopy(content),
-                        ]
-                        if isinstance(content, list)
-                        else [*thinking_blocks, *([{"type": "text", "text": content}] if content else [])]
+                    conversation.append(
+                        {"role": "assistant", "content": [*thinking_blocks, *text_blocks, *tool_use_blocks]}
                     )
-                    conversation.append({"role": "assistant", "content": thinking_content})
+                elif thinking_blocks:
+                    conversation.append({"role": "assistant", "content": [*thinking_blocks, *text_blocks]})
                 else:
                     conversation.append({"role": "assistant", "content": content})
             elif role == "tool":
