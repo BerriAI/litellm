@@ -16,6 +16,7 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.secret_managers.cache_write_guard import CacheWriteGuard
+from litellm.secret_managers.main import configured_key_management_settings
 from litellm.types.secret_managers.main import KeyManagementSystem
 
 from .base_secret_manager import BaseSecretManager, raise_if_unsafe_secret_name
@@ -379,6 +380,17 @@ class HashicorpSecretManager(BaseSecretManager):
             "secret_name": secret_name,
         }
 
+    def _read_target(
+        self, secret_name: str, optional_params: Mapping[str, object] | None, primary_secret_name: str | None
+    ) -> _VaultSecretTarget:
+        if not primary_secret_name:
+            return self._build_secret_target(secret_name, optional_params)
+        return {
+            "url": self._build_secret_target(primary_secret_name, None)["url"],
+            "data_key": secret_name,
+            "secret_name": primary_secret_name,
+        }
+
     def _get_request_headers(self) -> dict[str, str]:
         """
         Get the headers for Vault API requests.
@@ -404,6 +416,7 @@ class HashicorpSecretManager(BaseSecretManager):
         secret_name: str,
         optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
+        primary_secret_name: str | None = None,
     ) -> str | None:
         """
         Reads a secret from Vault KV v2 using an async HTTPX client.
@@ -414,7 +427,7 @@ class HashicorpSecretManager(BaseSecretManager):
             llm_provider=httpxSpecialProvider.SecretManager,
         )
         try:
-            target: Final = self._build_secret_target(secret_name, optional_params)
+            target: Final = self._read_target(secret_name, optional_params, primary_secret_name)
             epoch: Final = self._cache_guard.read_started(target["url"])
             cached_body: Final = self.cache.get_cache(target["url"])
             if cached_body is not None:
@@ -432,13 +445,16 @@ class HashicorpSecretManager(BaseSecretManager):
             return None
 
     def forget_cached_secret(self, secret_name: str) -> None:
-        self._cache_guard.forget(self.cache, self._build_secret_target(secret_name, None)["url"])
+        settings: Final = configured_key_management_settings()
+        primary_secret_name: Final = settings.primary_secret_name if settings is not None else None
+        self._cache_guard.forget(self.cache, self._read_target(secret_name, None, primary_secret_name)["url"])
 
     def sync_read_secret(
         self,
         secret_name: str,
         optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
+        primary_secret_name: str | None = None,
     ) -> str | None:
         """
         Reads a secret from Vault KV v2 using a sync HTTPX client.
@@ -447,7 +463,7 @@ class HashicorpSecretManager(BaseSecretManager):
         """
         sync_client: Final = get_httpx_client()
         try:
-            target: Final = self._build_secret_target(secret_name, optional_params)
+            target: Final = self._read_target(secret_name, optional_params, primary_secret_name)
             epoch: Final = self._cache_guard.read_started(target["url"])
             cached_body: Final = self.cache.get_cache(target["url"])
             if cached_body is not None:
