@@ -37,6 +37,7 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 import litellm
 from litellm import verbose_logger
 from litellm.constants import DROP_UNSUPPORTED_PARAMS_HINT
+from litellm.cost.row_configs import with_row_configs
 from litellm.litellm_core_utils.aws_partition import (
     get_aws_dns_suffix,
     get_bedrock_arn_region,
@@ -2732,12 +2733,17 @@ def _bedrock_cost_map_flag(
 def bedrock_converse_rejects_streamed_tools(
     model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None] = _model_cost_entry
 ) -> bool:
-    """Whether the model's cost map row sets ``bedrock_supports_tool_call_streaming: false``.
+    """Whether the model's cost map row sets ``bedrock_supports_tool_call_streaming: false``, flat or in its config object.
 
     ConverseStream answers these models with ``This model doesn't support tool use in streaming mode`` when the
     request carries ``toolConfig``, while Converse accepts the same request.
     """
-    return _bedrock_cost_map_flag(model, "bedrock_supports_tool_call_streaming", model_cost_entry) is False
+
+    def row_with_configs(key: str) -> Mapping[str, object] | None:
+        row: Final = model_cost_entry(key)
+        return None if row is None else with_row_configs(row)
+
+    return _bedrock_cost_map_flag(model, "bedrock_supports_tool_call_streaming", row_with_configs) is False
 
 
 def bedrock_refuses_logit_bias(

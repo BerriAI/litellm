@@ -2894,6 +2894,11 @@ _NO_TOOL_STREAMING: Final = {"bedrock_supports_tool_call_streaming": False}
         ("acme.unlisted-v1:0", {"acme.unlisted-v1:0": _NO_TOOL_STREAMING}, True),
         ("us.acme.unlisted-v1:0", {"acme.unlisted-v1:0": _NO_TOOL_STREAMING}, True),
         ("acme.unlisted-v1:0", {"bedrock/acme.unlisted-v1:0": _NO_TOOL_STREAMING}, True),
+        (
+            "acme.unlisted-v1:0",
+            {"acme.unlisted-v1:0": {"bedrock_provider_config": {"supports_tool_call_streaming": False}}},
+            True,
+        ),
         ("acme.unlisted-v1:0", {"acme.unlisted-v1:0": {"bedrock_supports_tool_call_streaming": True}}, False),
         ("acme.unlisted-v1:0", {"acme.unlisted-v1:0": {"supports_function_calling": True}}, False),
         ("acme.unlisted-v1:0", {}, False),

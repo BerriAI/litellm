@@ -1793,7 +1793,7 @@ def test_streamed_tool_request_to_model_without_tool_streaming_is_replayed_from_
         aws_region_name="us-west-2",
         client=HTTPHandler(),
     )
-    tool_calls: Final = [call for chunk in stream for call in chunk.choices[0].delta.tool_calls or []]
+    tool_calls: Final = list(chain.from_iterable(chunk.choices[0].delta.tool_calls or [] for chunk in stream))
 
     assert [(call.function.name, call.function.arguments) for call in tool_calls] == [
         ("get_weather", '{"city": "Paris"}')
