@@ -712,7 +712,7 @@ fn translate_adaptive_effort_for_non_adaptive_model(
     context: &ThinkingContext,
 ) -> Result<MessagesRequest, Error> {
     let capabilities = &context.capabilities;
-    if capabilities.supports_adaptive_thinking {
+    if capabilities.supports_adaptive_thinking || context.takes_effort_as_sent {
         return Ok(request);
     }
     let effort = known_effort(&request).cloned();
@@ -812,7 +812,7 @@ fn drop_incompatible_temperature_for_thinking(
     } else {
         thinking_on || known_effort(&request).is_some()
     };
-    if !pinned || !droppable {
+    if !pinned || !droppable || context.takes_effort_as_sent {
         return request;
     }
     MessagesRequest {

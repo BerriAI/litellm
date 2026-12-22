@@ -196,6 +196,12 @@ pub enum ErrorDetail {
         "Invalid reasoning_effort: {actual}. Must be one of: 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'none'"
     )]
     InvalidReasoningEffort { actual: String },
+    #[error("Invalid {field}: {actual}. DeepSeek accepts one of: {levels}")]
+    InvalidDeepSeekEffort {
+        field: &'static str,
+        actual: String,
+        levels: String,
+    },
     #[error("{field}='{value}' is not supported by this model. Got model: {model}")]
     UnsupportedValue {
         field: &'static str,

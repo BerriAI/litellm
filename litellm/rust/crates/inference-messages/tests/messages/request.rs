@@ -404,7 +404,6 @@ async fn azure_username_and_password_come_from_the_process_environment(
 
 #[rstest]
 #[case::anthropic("anthropic")]
-#[case::deepseek("deepseek")]
 #[case::minimax("minimax")]
 #[tokio::test]
 async fn a_call_without_credentials_fails_before_sending(
@@ -424,6 +423,25 @@ async fn a_call_without_credentials_fails_before_sending(
 
     assert!(error.is_missing_credential(), "{error:?}");
     assert!(received(&upstream).await.is_empty());
+}
+
+/// Python's DeepSeek config adds a key only when it has one, so a keyless proxy can take the call.
+#[rstest]
+#[tokio::test]
+async fn deepseek_without_a_key_is_called_unauthenticated(call: MessagesCall) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(MessagesCall {
+        custom_llm_provider: Some("deepseek".into()),
+        litellm_params: Default::default(),
+        api_base: Some(upstream.uri()),
+        ..call
+    })
+    .await;
+
+    let request = only_request(&upstream).await;
+    assert_eq!(request.header("x-api-key"), None);
+    assert_eq!(request.header("authorization"), None);
 }
 
 #[rstest]
@@ -835,7 +853,7 @@ async fn feature_betas_join_the_callers_betas_in_one_sorted_header(
 
 #[rstest]
 #[case::anthropic("anthropic", &[AnthropicBeta::DangerousToolUse20260903])]
-#[case::deepseek("deepseek", &[])]
+#[case::edenai("edenai", &[])]
 #[tokio::test]
 async fn safeguards_add_the_dangerous_tool_use_beta_only_where_the_beta_map_has_a_column(
     call: MessagesCall,
@@ -878,7 +896,7 @@ async fn safeguards_add_the_dangerous_tool_use_beta_only_where_the_beta_map_has_
 #[tokio::test]
 async fn a_provider_without_a_beta_column_is_sent_no_beta(
     call: MessagesCall,
-    #[values("minimax", "tencent")] provider: &str,
+    #[values("deepseek", "minimax", "tencent")] provider: &str,
     #[case] fields: Value,
     #[case] extra_headers: &[(&str, &str)],
 ) {
@@ -905,13 +923,13 @@ async fn a_provider_without_a_beta_column_is_sent_no_beta(
 
 /// Python reads the provider's own variable before `litellm.api_key`.
 #[rstest]
-#[case::the_calls_key(Some("call-key"), &[("MINIMAX_API_KEY", "env-key"), ("TENCENT_API_KEY", "env-key")], "call-key")]
-#[case::the_environments(None, &[("MINIMAX_API_KEY", "env-key"), ("TENCENT_API_KEY", "env-key")], "env-key")]
+#[case::the_calls_key(Some("call-key"), &[("MINIMAX_API_KEY", "env-key"), ("TENCENT_API_KEY", "env-key"), ("DEEPSEEK_API_KEY", "env-key")], "call-key")]
+#[case::the_environments(None, &[("MINIMAX_API_KEY", "env-key"), ("TENCENT_API_KEY", "env-key"), ("DEEPSEEK_API_KEY", "env-key")], "env-key")]
 #[case::the_modules(None, &[], "module-key")]
 #[tokio::test]
 async fn the_module_key_is_the_last_one_a_provider_is_sent(
     call: MessagesCall,
-    #[values("minimax", "tencent")] provider: &str,
+    #[values("deepseek", "minimax", "tencent")] provider: &str,
     #[case] api_key: Option<&str>,
     #[case] secrets: &[(&str, &str)],
     #[case] expected: &str,
@@ -948,7 +966,7 @@ async fn the_module_key_is_the_last_one_a_provider_is_sent(
 #[tokio::test]
 async fn null_safeguards_are_dropped_instead_of_sent_without_their_beta(
     call: MessagesCall,
-    #[values("anthropic", "azure_ai", "bedrock_mantle", "deepseek")] provider: &str,
+    #[values("anthropic", "azure_ai", "bedrock_mantle")] provider: &str,
 ) {
     let upstream = upstream([message_response()]).await;
 
