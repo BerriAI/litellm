@@ -53,6 +53,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
     require_get,
     response_cost_in_hidden_params,
+    safe_deep_copy,
     set_item,
     set_provider_response_headers_in_hidden_params,
     spread,
@@ -1344,3 +1345,18 @@ class TestAgentAttributionSurvivesASecondMetadataBucket:
         resolved: Final = self._resolve(stamped, {"_panw_pre_call_scanned_c2": True})
 
         assert "agent_actor_chain" not in resolved
+
+
+def test_safe_deep_copy_keeps_each_metadata_bucket_s_own_otel_span():
+    span_a, span_b = object(), object()
+    data = {
+        "metadata": {"litellm_parent_otel_span": span_a},
+        "litellm_metadata": {"litellm_parent_otel_span": span_b},
+    }
+
+    copied = safe_deep_copy(data)
+
+    assert copied["metadata"]["litellm_parent_otel_span"] is span_a
+    assert copied["litellm_metadata"]["litellm_parent_otel_span"] is span_b
+    assert data["metadata"]["litellm_parent_otel_span"] is span_a
+    assert data["litellm_metadata"]["litellm_parent_otel_span"] is span_b

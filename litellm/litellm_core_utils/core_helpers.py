@@ -1081,6 +1081,50 @@ def _assign_attributes(target: BaseModel, values: Iterable[tuple[str, object]]) 
         set_extra_attribute(target, key, value)
 
 
+_METADATA_BUCKETS: Final = ("metadata", "litellm_metadata")
+_OTEL_SPAN_PLACEHOLDER: Final = "placeholder"
+
+
+def _hold_otel_spans_for_copy(data: object) -> dict[str, object]:  # mutable-ok: caller reads the originals by bucket
+    """Swap each metadata bucket's OTEL span for a placeholder so the payload can be deep-copied,
+    returning the originals by bucket."""
+    if not isinstance(data, dict):
+        return {}
+    payload: Final = cast("dict[object, object]", data)  # cast-ok: a request payload is a JSON-ish map
+    spans: Final[dict[str, object]] = {}  # mutable-ok: collected while walking the buckets
+    for bucket in _METADATA_BUCKETS:
+        _hold_otel_span(payload, bucket, spans)
+    return spans
+
+
+def _hold_otel_span(
+    payload: Mapping[object, object],
+    bucket: str,
+    spans: dict[str, object],  # mutable-ok: collects the original spans
+) -> None:
+    params: Final = payload.get(bucket)
+    if isinstance(params, dict):
+        bucket_params: Final = cast("dict[str, object]", params)  # cast-ok: metadata bucket
+        if "litellm_parent_otel_span" in bucket_params:
+            spans[bucket] = bucket_params.pop("litellm_parent_otel_span")
+            bucket_params["litellm_parent_otel_span"] = _OTEL_SPAN_PLACEHOLDER
+
+
+def _restore_otel_spans(data: object, spans: Mapping[str, object]) -> None:
+    if not isinstance(data, dict):
+        return
+    payload: Final = cast("dict[object, object]", data)  # cast-ok: a request payload is a JSON-ish map
+    for bucket, span in spans.items():
+        _restore_otel_span(payload, bucket, span)
+
+
+def _restore_otel_span(payload: Mapping[object, object], bucket: str, span: object) -> None:
+    params: Final = payload.get(bucket)
+    if isinstance(params, dict):
+        bucket_params: Final = cast("dict[str, object]", params)  # cast-ok: metadata bucket
+        bucket_params["litellm_parent_otel_span"] = span
+
+
 def safe_deep_copy(data):
     """
     Safe Deep Copy
@@ -1098,17 +1142,8 @@ def safe_deep_copy(data):
     if litellm.safe_memory_mode is True:
         return data
 
-    litellm_parent_otel_span: object | None = None
-    # Step 1: Remove the litellm_parent_otel_span
-    litellm_parent_otel_span = None
-    if isinstance(data, dict):
-        # remove litellm_parent_otel_span since this is not picklable
-        if "metadata" in data and "litellm_parent_otel_span" in data["metadata"]:
-            litellm_parent_otel_span = data["metadata"].pop("litellm_parent_otel_span")
-            data["metadata"]["litellm_parent_otel_span"] = "placeholder"
-        if "litellm_metadata" in data and "litellm_parent_otel_span" in data["litellm_metadata"]:
-            litellm_parent_otel_span = data["litellm_metadata"].pop("litellm_parent_otel_span")
-            data["litellm_metadata"]["litellm_parent_otel_span"] = "placeholder"
+    # Step 1: Hold each bucket's litellm_parent_otel_span, since it is not picklable
+    otel_spans: Final = _hold_otel_spans_for_copy(data)  # pyright: ignore[reportUnknownArgumentType]  # untyped request payload
 
     # Step 2: Per-key deepcopy with fallback
     if isinstance(data, dict):
@@ -1124,12 +1159,9 @@ def safe_deep_copy(data):
         except Exception:
             new_data = data
 
-    # Step 3: re-add the litellm_parent_otel_span after doing a deep copy
-    if isinstance(data, dict) and litellm_parent_otel_span is not None:
-        if "metadata" in data and "litellm_parent_otel_span" in data["metadata"]:
-            data["metadata"]["litellm_parent_otel_span"] = litellm_parent_otel_span
-        if "litellm_metadata" in data and "litellm_parent_otel_span" in data["litellm_metadata"]:
-            data["litellm_metadata"]["litellm_parent_otel_span"] = litellm_parent_otel_span
+    # Step 3: re-add the litellm_parent_otel_span to the copy and to the caller's payload
+    _restore_otel_spans(new_data, otel_spans)  # pyright: ignore[reportUnknownArgumentType]  # untyped request payload
+    _restore_otel_spans(data, otel_spans)  # pyright: ignore[reportUnknownArgumentType]  # untyped request payload
     return new_data
 
 
