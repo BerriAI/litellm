@@ -39,6 +39,12 @@ BEDROCK_ANY_MODEL_ROUTES: Final = frozenset({"converse", "invoke"})
 EXTRACTION_HEALTH_CHECK_FIELDS: Final[Mapping[str, Mapping[str, str]]] = MappingProxyType(
     {"reachable": MappingProxyType({"type": "text", "instructions": "Any word from the text"})}
 )
+_NOUL_HEALTH_CHECK_QUESTION: Final[Mapping[str, object]] = MappingProxyType(
+    {"type": "noul", "instructions": "Is the service reachable?"}
+)
+_CHOICE_HEALTH_CHECK_QUESTION: Final[Mapping[str, object]] = MappingProxyType(
+    {"type": "choice", "instructions": "Is the service reachable?", "criteria": {"yes": None, "no": None}}
+)
 
 
 def responses_health_check_params(model_params: Mapping[str, object]) -> Mapping[str, object]:
@@ -92,19 +98,11 @@ def get_image_file_for_health_check() -> bytes:
     return base64.b64decode(TEST_IMAGE_BASE64)
 
 
-def _decisions_health_check_questions(model: str, custom_llm_provider: str) -> Mapping[str, Mapping[str, object]]:
-    import litellm
-    from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
-    from litellm.utils import ProviderConfigManager
-
-    provider: Final = next((member for member in litellm.LlmProviders if member.value == custom_llm_provider), None)
-    config: Final = (
-        None
-        if provider is None
-        else ProviderConfigManager.get_provider_decisions_config(model=model, provider=provider)
+def _decisions_health_check_questions(custom_llm_provider: str) -> Mapping[str, Mapping[str, object]]:
+    question: Final = (
+        _CHOICE_HEALTH_CHECK_QUESTION if custom_llm_provider == "hosted_vllm" else _NOUL_HEALTH_CHECK_QUESTION
     )
-    questions: Final = BaseDecisionsConfig.health_check_questions if config is None else config.health_check_questions
-    return {name: dict(question) for name, question in questions.items()}
+    return {"reachable": dict(question)}
 
 
 def _ocr_health_check_document(model: str, custom_llm_provider: str) -> DocumentType:
@@ -425,9 +423,7 @@ class HealthCheckHelpers:
                 **DECISIONS_CALL_PARAMS.validate_python(
                     {
                         "state": prompt or "health check",
-                        "questions": _decisions_health_check_questions(
-                            model=model, custom_llm_provider=custom_llm_provider
-                        ),
+                        "questions": _decisions_health_check_questions(custom_llm_provider),
                         **_filter_model_params(model_params=model_params),
                     }
                 )

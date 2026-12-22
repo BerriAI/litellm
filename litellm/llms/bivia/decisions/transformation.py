@@ -6,7 +6,7 @@ from typing import Final
 from pydantic import TypeAdapter
 
 from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
-from litellm.types.decisions import DecisionsIRRequest, UnsupportedDecisionsRequest
+from litellm.types.decisions import BIVIA_REQUEST_FIELDS, DecisionsIRRequest, UnsupportedDecisionsRequest
 
 _DATA_URL_PREFIX: Final = "data:"
 _DEFAULT_API_BASE: Final = "https://api.articul8.ai/bivia"
@@ -122,7 +122,7 @@ class BiviaDecisionsConfig(BaseDecisionsConfig):
     supports_images = True
     max_images = _MAX_IMAGES
     max_image_bytes = _MAX_IMAGE_BYTES
-    provider_request_fields = ("mode", "documents", "signals")
+    provider_request_fields = BIVIA_REQUEST_FIELDS
 
     def get_default_api_base(self) -> str | None:
         return _DEFAULT_API_BASE

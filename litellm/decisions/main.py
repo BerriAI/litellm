@@ -18,11 +18,11 @@ from litellm.decisions.call import (
     SystemOneQuestions,
     SystemOneRequestFields,
     asend,
-    log_caller_request,
     prepare_call,
     reject_images_next_to_input,
     send,
 )
+from litellm.decisions.request_logging import log_caller_request
 from litellm.types.decisions import DecisionsJSON, DecisionsResponse, OpenAIDecisionInput, OpenAIDecisionResponse
 from litellm.utils import client
 

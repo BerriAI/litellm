@@ -10,7 +10,7 @@ from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_router_logger
-from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
+from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY, TYPESAFE_DANGER_ZONE_HEADER_PREFIX
 from litellm.litellm_core_utils.classifier_logging import masked_originating_request
 from litellm.litellm_core_utils.internal_call_metadata import (
     effective_turn_off_message_logging,
@@ -20,7 +20,11 @@ from litellm.litellm_core_utils.internal_call_metadata import (
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.llms.databricks.decisions.transformation import DATABRICKS_DECISIONS_CONFIG, is_ai_decide_model
+from litellm.llms.databricks.decisions_endpoint import (
+    ai_decide_response,
+    databricks_decisions_url,
+    is_ai_decide_model,
+)
 from litellm.llms.laya.common_utils import laya_response_model
 from litellm.llms.pass_through.typesafe_logging_handler import TypeSafePassthroughLoggingHandler
 from litellm.router_deprecated import renamed_router_param
@@ -38,6 +42,9 @@ JevProbability: TypeAlias = Annotated[float, Field(ge=0.0, le=1.0)]
 ClassifierProvider: TypeAlias = Literal["typesafe", "laya", "bespoke", "databricks"]
 DEFAULT_JEV_INSTRUCTIONS: Final = _DEFAULT_JEV_INSTRUCTIONS
 _WITHOUT_MODEL: Final = MappingProxyType({"model": True})
+_TYPESAFE_LONG_CONTEXT_HEADER: Final = f"{TYPESAFE_DANGER_ZONE_HEADER_PREFIX}long-context"
+_TYPESAFE_MAX_QUESTION_TOKENS: Final = 32768
+_TYPESAFE_LONG_CONTEXT_MAX_QUESTION_TOKENS: Final = 262144
 
 
 class JevChoiceQuestion(LiteLLMBaseModel):
@@ -87,8 +94,40 @@ def _jev_deployment_input_target(context: "RoutingContext", deployment: "Deploym
     return _jev_input_target(params, explicit_limit)
 
 
+def _catalog_input_limit(model: str, custom_llm_provider: str) -> int | None:
+    try:
+        limit: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider).get(
+            "max_input_tokens"
+        )
+    except Exception:  # noqa: BLE001  # get_model_info raises bare Exception for an unmapped model
+        return None
+    return limit if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0 else None
+
+
+def _typesafe_input_limit(headers: Mapping[str, str]) -> int:
+    long_context_values: Final = tuple(
+        value.strip().lower() for name, value in headers.items() if name.lower() == _TYPESAFE_LONG_CONTEXT_HEADER
+    )
+    if long_context_values and all(value == "true" for value in long_context_values):
+        return _TYPESAFE_LONG_CONTEXT_MAX_QUESTION_TOKENS
+    return _TYPESAFE_MAX_QUESTION_TOKENS
+
+
+def _provider_input_limit(model: str, custom_llm_provider: str, headers: Mapping[str, str]) -> int | None:
+    match custom_llm_provider:
+        case "typesafe":
+            return _typesafe_input_limit(headers)
+        case "azure_ai":
+            return _catalog_input_limit(model, custom_llm_provider) or _catalog_input_limit(
+                "Microsoft-Decision-1", custom_llm_provider
+            )
+        case _:
+            return _catalog_input_limit(model, custom_llm_provider)
+
+
 def _jev_input_target(params: Mapping[str, object], explicit_limit: object) -> JevInputTarget:
-    from litellm.decisions.call import decisions_outbound_headers, get_decisions_provider_config
+    from litellm.decisions.call import get_decisions_provider_config
+    from litellm.decisions.request_fields import decisions_outbound_headers
     from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 
     qualified_model: Final = str(params.get("model") or "")
@@ -98,10 +137,10 @@ def _jev_input_target(params: Mapping[str, object], explicit_limit: object) -> J
             qualified_model, override if isinstance(override, str) else None
         )
         headers: Final = decisions_outbound_headers(params.get("extra_headers"), provider, params)
-        limits: Final = get_decisions_provider_config(model, provider).get_input_limits(model, provider, headers)
+        _ = get_decisions_provider_config(model, provider)
         candidates: Final = tuple(
             value
-            for value in (limits.max_request_tokens, limits.max_question_tokens, explicit_limit)
+            for value in (_provider_input_limit(model, provider, headers), explicit_limit)
             if isinstance(value, int) and not isinstance(value, bool) and value > 0
         )
         return JevInputTarget(f"{provider}/{model}", min(candidates) if candidates else None)
@@ -329,7 +368,7 @@ class HttpJevClassifierClient:
 
     def _request_url(self, model: str) -> str:
         if self._provider == "databricks":
-            return DATABRICKS_DECISIONS_CONFIG.get_complete_url(self._api_base, model)
+            return databricks_decisions_url(self._api_base, model)
         return f"{self._api_base}/v1/systemone"
 
     def _normalized_body(self, body: Mapping[str, object], requested_model: str) -> Mapping[str, object]:
@@ -337,7 +376,7 @@ class HttpJevClassifierClient:
             case "laya":
                 return MappingProxyType({**body, "model": laya_response_model(body, requested_model)})
             case "databricks":
-                return DATABRICKS_DECISIONS_CONFIG.classifier_response(body, requested_model)
+                return MappingProxyType({**ai_decide_response(body), "model": requested_model})
             case "typesafe" | "bespoke":
                 return body
 
