@@ -13,7 +13,7 @@ from typing_extensions import assert_never
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import single_log_line
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.mcp_server.auth.auth_profile_grants import caller_auth_profile_grants
+from litellm.proxy.mcp_server.auth.auth_profile_grants import caller_auth_profile_grants, is_non_tool_operation
 from litellm.proxy.mcp_server.auth_profiles import profile_credentials_error
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.auth_profile import (
@@ -23,7 +23,7 @@ from litellm.types.mcp_server.auth_profile import (
     StaticAuthProfile,
     profile_id_key,
 )
-from litellm.types.mcp_server.auth_profile_grants import ProfileGrants, UnreadableGrants
+from litellm.types.mcp_server.auth_profile_grants import ConflictingProfileGrant, ProfileGrants, UnreadableGrants
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 _CLEARED_BY_PROFILE: Final = MappingProxyType(
@@ -150,6 +150,8 @@ def _takes_profiles(server: MCPServer) -> bool:
 
 def select_auth_profile(server: MCPServer, carriers: Sequence[ProfileGrants]) -> MCPAuthProfile | ProfileRefusal | None:
     granted: Final = next((carrier[server.server_id] for carrier in carriers if server.server_id in carrier), None)
+    if isinstance(granted, ConflictingProfileGrant):
+        return AmbiguousProfile(server.server_id, ", ".join(granted.profile_ids))
     if granted is None or profile_id_key(granted) == RESERVED_PROFILE_ID:
         return None
     if not _takes_profiles(server):
@@ -276,13 +278,13 @@ def _consume_task_exception(task: asyncio.Task[GrantOutcome]) -> None:
 
 class _GrantMemo:
     def __init__(self) -> None:
-        self.reads: dict[tuple[int, int], _PendingRead] = {}  # mutable-ok: the memo fills as reads start
+        self.reads: dict[tuple[int, int, bool], _PendingRead] = {}  # mutable-ok: the memo fills as reads start
         self.is_open = True
 
     async def read(self, caller: UserAPIKeyAuth | None, source: GrantSource) -> GrantOutcome:
         if not self.is_open:
             return await source(caller)
-        key: Final = (id(caller), id(source))
+        key: Final = (id(caller), id(source), is_non_tool_operation())
         held: Final = self.reads.get(key)
         if held is not None:
             return await asyncio.shield(held.task)
