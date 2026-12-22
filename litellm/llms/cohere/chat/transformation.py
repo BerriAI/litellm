@@ -191,8 +191,11 @@ class CohereChatConfig(BaseConfig):
         drop_params: bool,
         allowed_openai_params: Collection[str] = (),
     ) -> dict[str, object]:
-        tool_choice_is_dropped_or_forwarded: Final = (
-            drop_params or litellm.drop_params is True or "tool_choice" in allowed_openai_params
+        tool_choice_has_no_effect_to_lose: Final = (
+            not (non_default_params.get("tools") or non_default_params.get("functions"))
+            or drop_params
+            or litellm.drop_params is True
+            or "tool_choice" in allowed_openai_params
         )
         for param, value in non_default_params.items():
             if param == "stream":
@@ -217,7 +220,7 @@ class CohereChatConfig(BaseConfig):
                 optional_params["tools"] = value
             if param == "seed":
                 optional_params["seed"] = value
-            if param == "tool_choice" and value != "auto" and not tool_choice_is_dropped_or_forwarded:
+            if param == "tool_choice" and value != "auto" and not tool_choice_has_no_effect_to_lose:
                 raise litellm.utils.UnsupportedParamsError(
                     status_code=400,
                     message=(

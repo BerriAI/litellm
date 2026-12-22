@@ -1360,7 +1360,8 @@ def test_cohere_v2_responses_function_tool_reaches_cohere_without_strict(
         model=f"cohere_chat/{TOOL_CHOICE_MODEL}",
         input="What is the weather in Paris?",
         tools=[
-            {"type": "function", "name": name, "parameters": CITY_PARAMETERS, **flag} for name, flag in zip(names, flags)
+            {"type": "function", "name": name, "parameters": CITY_PARAMETERS, **flag}
+            for name, flag in zip(names, flags)
         ],
         api_key="cohere-test-key",
     )
@@ -1762,7 +1763,9 @@ def test_cohere_v2_callers_non_boolean_strict_tools_is_a_400_without_drop_params
     ("tools", "cohere_fields"),
     [
         pytest.param(
-            _tools_without_strict(CITY_PARAMETERS), {"tools": _tools_without_strict(CITY_PARAMETERS)}, id="no-tool-strict"
+            _tools_without_strict(CITY_PARAMETERS),
+            {"tools": _tools_without_strict(CITY_PARAMETERS)},
+            id="no-tool-strict",
         ),
         pytest.param(
             _strict_tools(CITY_PARAMETERS),
@@ -2295,3 +2298,17 @@ def test_cohere_v1_tool_choice_named_in_allowed_openai_params_is_sent_as_is(mode
     )
 
     assert mapped.get("tool_choice") == "required"
+
+
+@pytest.mark.parametrize(("model", "provider"), _COHERE_V1_ROUTES)
+@pytest.mark.parametrize("tool_choice", ["none", "required"])
+def test_cohere_v1_tool_choice_without_tools_is_accepted_and_not_sent(
+    model: str, provider: str, tool_choice: str
+) -> None:
+    mapped: Final = litellm.utils.get_optional_params(
+        model=model,
+        custom_llm_provider=provider,
+        tool_choice=tool_choice,
+    )
+
+    assert "tool_choice" not in mapped
