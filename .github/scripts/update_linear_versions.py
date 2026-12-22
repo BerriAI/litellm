@@ -18,11 +18,13 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
+from http.client import HTTPException
 from typing import Any, Final
 
 LINEAR_URL: Final = "https://api.linear.app/graphql"
 RECENT_VERSIONS: Final = 4
 MAIN: Final = "main"
+NO_REPLY: Final = (OSError, HTTPException, ValueError)
 
 Json = dict[str, Any]
 Version = tuple[int, int]
@@ -75,8 +77,8 @@ class Linear:
             reply: Final = self.http(LINEAR_URL, {"Authorization": self.key}, {"query": query, "variables": variables})
         except urllib.error.HTTPError as error:
             return Failure(f"Linear refused '{step}' with HTTP {error.code}")
-        except OSError:
-            return Failure(f"Linear could not be reached for '{step}'")
+        except NO_REPLY:
+            return Failure(f"Linear could not be reached or its reply was cut short for '{step}'")
         if reply.get("errors"):
             codes: Final = {str((error.get("extensions") or {}).get("code")) for error in reply["errors"]}
             return Failure(f"Linear rejected '{step}': {', '.join(sorted(codes))}")
