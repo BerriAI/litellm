@@ -1084,11 +1084,20 @@ class TestLangfuseOtelResponsesAPI:
             assert output_data[0]["arguments"]["unit"] == "celsius"
 
     @pytest.mark.parametrize(
-        ("namespace", "expected_namespace"),
-        [("diagnostics", {"namespace": "diagnostics"}), ("", {"namespace": ""}), (None, {})],
+        ("namespace", "arguments", "expected_arguments", "expected_namespace"),
+        [
+            ("diagnostics", '{"value": "hello"}', {"value": "hello"}, {"namespace": "diagnostics"}),
+            ("", '{"value": "hello"}', {"value": "hello"}, {"namespace": ""}),
+            (None, '{"value": "hello"}', {"value": "hello"}, {}),
+            ("diagnostics", REDACTED_BY_LITELLM, {}, {}),
+        ],
     )
     def test_responses_api_function_call_keeps_its_namespace(
-        self, namespace: str | None, expected_namespace: dict[str, str]
+        self,
+        namespace: str | None,
+        arguments: str,
+        expected_arguments: dict[str, str],
+        expected_namespace: dict[str, str],
     ) -> None:
         from litellm.types.integrations.langfuse_otel import LangfuseSpanAttributes
 
@@ -1102,7 +1111,7 @@ class TestLangfuseOtelResponsesAPI:
                     name="echo",
                     namespace=namespace,
                     call_id="call-abc",
-                    arguments='{"value": "hello"}',
+                    arguments=arguments,
                     status="completed",
                 )
             ],
@@ -1126,7 +1135,7 @@ class TestLangfuseOtelResponsesAPI:
                 "name": "echo",
                 "call_id": "call-abc",
                 "type": "function_call",
-                "arguments": {"value": "hello"},
+                "arguments": expected_arguments,
                 **expected_namespace,
             }
         ]

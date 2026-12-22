@@ -901,6 +901,6 @@ def _output_items(item: object) -> tuple[dict[str, object], ...]:
                 "type": "function_call",
                 "arguments": safe_json_loads(arguments, default={}) if isinstance(arguments, str) else arguments,
             }
-            | ({} if namespace is None else {"namespace": namespace}),
+            | ({} if namespace is None or arguments == REDACTED_BY_LITELLM else {"namespace": namespace}),
         )
     return ()
