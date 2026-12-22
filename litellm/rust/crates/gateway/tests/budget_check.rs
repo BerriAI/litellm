@@ -777,6 +777,61 @@ async fn a_streamed_call_dropped_before_it_was_read_or_after_its_failure_charges
     assert_eq!(charged(streamed, reading).await, Probed::Served);
 }
 
+/// A call its client leaves before the provider answers is charged what the answer costs, as
+/// Python charges it, so a client that gives up early cannot spend past the key's budget.
+#[rstest]
+#[case::a_complete_answer(false)]
+#[case::a_stream(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_its_client_leaves_before_the_answer_spends_the_keys_budget(#[case] stream: bool) {
+    let gateway = Gateway::start(
+        json!({"max_budget": 1e-9, "spend": 0.0}),
+        PRICED,
+        json!({"input_tokens": 1, "output_tokens": 1}),
+        true,
+    )
+    .await;
+    gateway.upstream.reset().await;
+    let answer = match stream {
+        true => ResponseTemplate::new(200)
+            .set_body_raw(whole(CUT_TEXT_TOKENS).concat(), "text/event-stream"),
+        false => ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+            "content": text(), "stop_reason": "end_turn",
+            "usage": {"input_tokens": INPUT_TOKENS, "output_tokens": CUT_TEXT_TOKENS}
+        })),
+    };
+    Mock::given(method("POST"))
+        .respond_with(answer.set_delay(std::time::Duration::from_millis(500)))
+        .up_to_n_times(1)
+        .mount(&gateway.upstream)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_2", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+            "content": text(), "stop_reason": "end_turn",
+            "usage": {"input_tokens": 0, "output_tokens": 0}
+        })))
+        .mount(&gateway.upstream)
+        .await;
+
+    tokio::select! {
+        answered = gateway.send_with(json!({"stream": stream})) => {
+            panic!("answered before the client left: {answered:?}")
+        }
+        () = async {
+            while gateway.upstream.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        } => {}
+    }
+    let spent = whole_response_cost();
+    let charged = spend_once_charged(&gateway, &json!({}), None, spent).await;
+    gateway.close().await;
+
+    assert!((charged - spent).abs() < 1e-12, "{charged} is not {spent}");
+}
+
 /// The spend a Rust refusal says the key holds.
 fn current_cost(outcome: &Outcome) -> Option<f64> {
     let Outcome::Rust(_, body) = outcome else {
