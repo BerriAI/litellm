@@ -154,7 +154,7 @@ class GenerateContentToCompletionHandler:
                 )
                 if transformed_stream is not None:
                     bridged: Final = fireworks_provider_headers_hidden_params(completion_response)
-                    return GoogleGenAISSEStream(transformed_stream, bridged) if bridged else transformed_stream
+                    return GoogleGenAISSEStream(transformed_stream, bridged)
                 raise ValueError("Failed to transform streaming response")
         else:
             # Transform completion response back to generate_content format
