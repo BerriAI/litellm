@@ -5901,6 +5901,32 @@ def test_body_aws_credentials_and_region_pass_under_proxy_wide_opt_in() -> None:
     )
 
 
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize(
+    "placement",
+    [
+        lambda param: {"metadata": {param: "us-west-2"}},
+        lambda param: {"litellm_metadata": {param: "us-west-2"}},
+        lambda param: {f"metadata[{param}]": "us-west-2"},
+    ],
+    ids=["metadata", "litellm_metadata", "form_metadata"],
+)
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/key/generate", "/team/update"])
+def test_aws_credentials_and_region_stay_allowed_as_metadata_tags(
+    param: str, placement: Callable[[str], dict[str, object]], route: str
+) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "pinned-bedrock", **placement(param)},
+            general_settings={},
+            llm_router=_pinned_bedrock_router(()),
+            model="pinned-bedrock",
+            route=route,
+        )
+        is True
+    )
+
+
 @pytest.mark.parametrize("route", ["/v1/rag/ingest", "/rag/ingest"])
 def test_rag_ingest_vector_store_keeps_accepting_the_callers_aws_region(route: str) -> None:
     assert (
