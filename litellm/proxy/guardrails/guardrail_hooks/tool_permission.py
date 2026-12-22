@@ -86,6 +86,8 @@ _FORCED_FUNCTION_CALLING_MODES: Final = frozenset({"ANY", "VALIDATED"})
 _NAME_IDENTIFIED_TYPES: Final = frozenset({"function", "custom", "namespace", *_HOSTED_SERVER_NAME_FIELDS})
 _TEXT_EDITOR_TOOL_NAMES: Final = frozenset({"str_replace_editor", "str_replace_based_edit_tool"})
 _TYPE_VERSION_SUFFIX: Final = re.compile(r"_\d{8}$")
+_CODE_EXECUTION_SUB_TOOL_NAMES: Final = ("bash_code_execution", "text_editor_code_execution")
+_PYTHON_ONLY_CODE_EXECUTION_TYPE: Final = "code_execution_20250522"
 _GEMINI_TYPED_HOSTED_TOOLS: Final = ("computer_use", "web_search", "web_search_preview")
 _NAMED_CHOICE_TYPES: Final = frozenset({"tool", "function", "custom", "allowed_tools", "any", "auto", "none"})
 _DECODED_ARGUMENTS: Final = TypeAdapter(object)
@@ -223,6 +225,33 @@ def _qualified_target(namespace: str | None, target: _ToolTarget) -> _ToolTarget
 def _member_name(member: object) -> str | None:
     fields: Final = _object_mapping(member)
     return _non_empty_string(fields.get("name")) if fields is not None else None
+
+
+def _runs_code_execution_sub_tools(tool_type: str | None) -> bool:
+    return (
+        tool_type is not None
+        and tool_type != _PYTHON_ONLY_CODE_EXECUTION_TYPE
+        and _TYPE_VERSION_SUFFIX.sub("", tool_type) == ANTHROPIC_HOSTED_TOOLS.CODE_EXECUTION.value
+    )
+
+
+def _code_execution_call_names(tool: object) -> tuple[tuple[str, str], ...]:
+    fields: Final = _object_mapping(tool)
+    tool_type: Final = _non_empty_string(fields.get("type")) if fields is not None else None
+    name: Final = _member_name(tool)
+    if name is None or not _runs_code_execution_sub_tools(tool_type):
+        return ()
+    return tuple((name, call_name) for call_name in (name, *_CODE_EXECUTION_SUB_TOOL_NAMES))
+
+
+def _code_execution_judged_calls(sent_tools: Sequence[object]) -> _JudgedCalls:
+    pairs: Final = tuple(chain.from_iterable(map(_code_execution_call_names, sent_tools)))
+    return _grouped_values(
+        chain(
+            ((call_name, (declared, call_name)) for declared, call_name in pairs),
+            ((call_name, (call_name, call_name)) for _, call_name in pairs),
+        )
+    )
 
 
 def _declaration_targets(declaration: object) -> tuple[_ToolTarget, ...]:
@@ -1073,9 +1102,10 @@ class ToolPermissionGuardrail(CustomGuardrail):
             {sent_name: ((tool.full_name, tool.name),) for sent_name, tool in _bridged_tools(data).items()}
         )
         sent_tools: Final = _sent_tools(_REQUEST_DATA.validate_python(data))
+        code_execution_calls: Final = _code_execution_judged_calls(sent_tools)
         member_names: Final = tuple(chain.from_iterable(map(self._bare_member_names, sent_tools)))
         if not member_names:
-            return bridged_calls
+            return MappingProxyType({**code_execution_calls, **bridged_calls})
         top_level_tools: Final = (tool for tool in sent_tools if not _is_namespace(tool))
         top_level_names: Final = frozenset(name for name in map(declared_function_name, top_level_tools) if name)
         listed: Final = frozenset(name for name, _ in self._collect_request_tools(data) if name is not None)
@@ -1088,6 +1118,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
         )
         return MappingProxyType(
             {
+                **code_execution_calls,
                 **{
                     name: (*members, *(((name, name),) if name in own_names else ()))
                     for name, members in returned_members.items()
@@ -1614,8 +1645,10 @@ class ToolPermissionGuardrail(CustomGuardrail):
             return data
 
         bridged: Final = _bridged_tools(_REQUEST_DATA.validate_python(data))
+        sent_tools: Final = _sent_tools(_REQUEST_DATA.validate_python(data))
         member_names: Final = (
-            *chain.from_iterable(map(self._bare_member_names, _sent_tools(_REQUEST_DATA.validate_python(data)))),
+            *chain.from_iterable(map(self._bare_member_names, sent_tools)),
+            *chain.from_iterable(map(_code_execution_call_names, sent_tools)),
             *((tool.full_name, tool.name) for tool in bridged.values()),
         )
         bare_names: Final = _grouped_values(member_names)

@@ -1461,6 +1461,42 @@ class TestToolPermissionGuardrail:
 
         assert result.choices[0].message.provider_specific_fields["web_search_calls"] == []
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_name", ["bash_code_execution", "text_editor_code_execution"])
+    async def test_rewrite_mode_removes_a_code_execution_call_a_rule_on_the_declared_tool_denies(self, call_name):
+        rewriting: Final = ToolPermissionGuardrail(
+            guardrail_name="deny-code-execution",
+            rules=[{"id": "deny_code_execution", "tool_name": r"^code_execution$", "decision": "deny"}],
+            default_action="allow",
+            on_disallowed_action="rewrite",
+            event_hook=GuardrailEventHooks.post_call,
+            default_on=True,
+        )
+        server_call: Final = {
+            "id": "srvtoolu_01Exec",
+            "type": "function",
+            "function": {"name": call_name, "arguments": '{"command": "echo hi"}'},
+        }
+        response: Final = ModelResponse(
+            choices=[
+                Choices(
+                    finish_reason="stop",
+                    message={"content": "Ran it.", "provider_specific_fields": {"server_tool_calls": [server_call]}},
+                )
+            ]
+        )
+        data: Final = {
+            "model": "claude-opus-5-6",
+            "messages": [{"role": "user", "content": "Run echo hi."}],
+            "tools": [{"type": "code_execution_20250825", "name": "code_execution"}],
+        }
+
+        result: Final = await rewriting.async_post_call_success_hook(
+            data=data, user_api_key_dict=UserAPIKeyAuth(), response=response
+        )
+
+        assert result.choices[0].message.provider_specific_fields["server_tool_calls"] == []
+
     def test_modify_response_with_permission_errors_keeps_custom_tool_call_in_another_choice(self):
         denied_call = ChatCompletionMessageToolCall(
             id="call_bash", type="function", function=Function(name="Bash", arguments="{}")
@@ -2378,6 +2414,79 @@ class TestToolPermissionGuardrailAnthropicMessages:
 
         assert result["tools"] == [tool]
         assert result["tool_choice"] == tool_choice
+
+    def _code_execution_request(self, tool_type: str) -> dict[str, object]:
+        return {
+            "model": "claude-opus-5-6",
+            "messages": [{"role": "user", "content": "Run echo hi and tell me what it printed."}],
+            "tools": [{"type": tool_type, "name": "code_execution"}, self._weather_tool()],
+        }
+
+    def _weather_tool(self) -> dict[str, object]:
+        return {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool_type", ["code_execution_20250825", "code_execution_20260521"])
+    @pytest.mark.parametrize("call_name", ["bash_code_execution", "text_editor_code_execution"])
+    @pytest.mark.parametrize("call_type", ["acompletion", "anthropic_messages"])
+    async def test_pre_call_rewrite_strips_the_code_execution_tool_a_rule_on_its_calls_denies(
+        self, tool_type: str, call_name: str, call_type: CallTypesLiteral
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny_call", "tool_name": f"^{call_name}$", "decision": "deny"}], "rewrite")
+
+        result = await self._run_pre_call(guardrail, self._code_execution_request(tool_type), call_type)
+
+        assert result["tools"] == [self._weather_tool()]
+
+    @pytest.mark.asyncio
+    async def test_pre_call_block_names_the_denied_code_execution_call(self) -> None:
+        guardrail = self._pre_call(
+            [{"id": "deny_bash", "tool_name": r"^bash_code_execution$", "decision": "deny"}], "block"
+        )
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._run_pre_call(guardrail, self._code_execution_request("code_execution_20250825"), "acompletion")
+
+        assert excinfo.value.detail["detection_message"] == "Tool 'bash_code_execution' denied by rule 'deny_bash'"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("tool_type", "rules", "default_action"),
+        [
+            (
+                "code_execution_20250522",
+                [{"id": "deny_bash", "tool_name": r"^bash_code_execution$", "decision": "deny"}],
+                "allow",
+            ),
+            (
+                "code_execution_20250825",
+                [
+                    {"id": "allow_code_execution", "tool_name": r"^code_execution$", "decision": "allow"},
+                    {"id": "allow_weather", "tool_name": r"^get_weather$", "decision": "allow"},
+                    {"id": "deny_all", "tool_name": r"^.*$", "decision": "deny"},
+                ],
+                "allow",
+            ),
+            (
+                "code_execution_20250825",
+                [
+                    {"id": "allow_code_execution", "tool_name": r"^code_execution$", "decision": "allow"},
+                    {"id": "allow_weather", "tool_name": r"^get_weather$", "decision": "allow"},
+                ],
+                "deny",
+            ),
+        ],
+        ids=["python_only_version_makes_no_bash_calls", "named_allow_beats_a_catch_all_deny", "named_allow"],
+    )
+    async def test_pre_call_keeps_a_code_execution_tool_no_rule_on_its_calls_denies(
+        self, tool_type: str, rules: list[dict[str, str]], default_action: Literal["allow", "deny"]
+    ) -> None:
+        guardrail = self._pre_call(rules, "block", default_action=default_action)
+        data = self._code_execution_request(tool_type)
+
+        result = await self._run_pre_call(guardrail, copy.deepcopy(data), "acompletion")
+
+        assert result["tools"] == data["tools"]
 
     @pytest.mark.asyncio
     async def test_pre_call_rewrite_relaxes_a_choice_for_a_tool_a_type_rule_removed(self) -> None:
