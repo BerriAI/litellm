@@ -4271,6 +4271,52 @@ async def test_async_streamed_text_completion_is_cached_only_with_text(text: str
     assert (litellm.cache.get_cache(**kwargs) is not None) is cached
 
 
+_STREAMED_TEXT_COMPLETION_FRAMES: Final = (
+    '{"id":"cmpl-1","object":"text_completion","created":1,"model":"m","choices":[{"index":0,"text":"hello"}]}',
+    '{"id":"cmpl-1","object":"text_completion","created":1,"model":"m",'
+    '"choices":[{"index":0,"text":"","finish_reason":"stop"}]}',
+    "[DONE]",
+)
+
+
+@pytest.mark.asyncio
+async def test_a_cached_atext_completion_stream_replays_text_completion_chunks(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    route: Final = respx_mock.post("http://upstream.test/v1/completions").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="".join(f"data: {frame}\n\n" for frame in _STREAMED_TEXT_COMPLETION_FRAMES),
+        )
+    )
+
+    async def streamed() -> tuple[object, list[object]]:
+        stream: Final = await litellm.atext_completion(
+            model="text-completion-openai/gpt-3.5-turbo-instruct",
+            prompt="hi",
+            stream=True,
+            api_base="http://upstream.test/v1",
+            api_key="<API_KEY>",
+        )
+        return stream, [chunk async for chunk in stream]
+
+    _, fresh_chunks = await streamed()
+    for _ in range(100):
+        if litellm.cache.cache.cache_dict:
+            break
+        await asyncio.sleep(0)
+    replay, replayed_chunks = await streamed()
+
+    assert route.call_count == 1
+    assert served_from_cache(replay)
+    assert {type(chunk) for chunk in fresh_chunks} == {TextCompletionResponse}
+    assert {type(chunk) for chunk in replayed_chunks} == {TextCompletionResponse}
+    assert "".join(chunk.choices[0].text or "" for chunk in replayed_chunks) == "hello"
+    assert replayed_chunks[-1].choices[0].finish_reason == "stop"
+
+
 def test_sync_streamed_answer_without_output_is_never_cached():
     setup_cache()
     kwargs = {"model": "gpt-4o", "messages": _unique_messages()}

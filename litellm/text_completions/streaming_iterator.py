@@ -53,6 +53,7 @@ class TextCompletionStreamWrapper:
         stream_options: Mapping[str, object] | None = None,
         custom_llm_provider: str | None = None,
         usage_injected_by_proxy: bool = False,
+        hidden_params: dict[str, object] | None = None,  # mutable-ok: the cache-hit path stamps cache_key in here
     ):
         self.completion_stream = completion_stream
         self.model = model
@@ -67,6 +68,8 @@ class TextCompletionStreamWrapper:
         self.on_close: Callable[[], None] | None = None
         self.on_aclose: Callable[[], Awaitable[None]] | None = None
         self._closer: Final = AsyncStreamCloser()
+        if hidden_params is not None:
+            self._hidden_params: dict[str, object] = hidden_params  # mutable-ok: shared with the wrapped stream
 
     def set_close_callback(self, callback: Callable[[], None]) -> None:
         self.on_close = callback

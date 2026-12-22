@@ -95,6 +95,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
 )
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
 
 EmbeddingCacheInputElement = str | list[int] | ChatCompletionFileObject
 
@@ -318,7 +319,8 @@ def _should_defer_streaming_cache_hit_callbacks(*, cached_result: object) -> boo
     """
     When the cache hit is replayed as a stream, do not run success callbacks at cache-hit time.
 
-    Cached chat/text completion replay uses CustomStreamWrapper; cached Responses
+    Cached chat completion replay uses CustomStreamWrapper, which cached text completion
+    replay wraps in TextCompletionStreamWrapper; cached Responses
     replay uses CachedResponsesAPIStreamingIterator; cached Anthropic Messages
     replay uses CachedAnthropicMessagesStreamIterator. All invoke logging success
     handlers when the stream finishes; firing them here too would double-count
@@ -331,7 +333,27 @@ def _should_defer_streaming_cache_hit_callbacks(*, cached_result: object) -> boo
     from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 
     return isinstance(
-        cached_result, (CustomStreamWrapper, BaseResponsesAPIStreamingIterator, CachedAnthropicMessagesStreamIterator)
+        cached_result,
+        (
+            CustomStreamWrapper,
+            TextCompletionStreamWrapper,
+            BaseResponsesAPIStreamingIterator,
+            CachedAnthropicMessagesStreamIterator,
+        ),
+    )
+
+
+def _text_completion_stream(
+    chat_stream: CustomStreamWrapper, model: str, kwargs: Mapping[str, object]
+) -> TextCompletionStreamWrapper:
+    custom_llm_provider: Final = kwargs.get("custom_llm_provider")
+    return TextCompletionStreamWrapper(
+        completion_stream=chat_stream,
+        model=model,
+        stream_options=as_str_mapping(kwargs.get("stream_options")),
+        custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
+        usage_injected_by_proxy=kwargs.get("_litellm_strip_stream_usage") is True,
+        hidden_params=chat_stream.hidden_params,
     )
 
 
@@ -1333,12 +1355,16 @@ class LLMCachingHandler:
             call_type == CallTypes.atext_completion.value or call_type == CallTypes.text_completion.value
         ) and isinstance(cached_result, dict):
             if _stream_replay_requested(kwargs):
-                cached_result = self._convert_cached_stream_response(
-                    cached_result=cached_result,
-                    call_type=call_type,
-                    logging_obj=logging_obj,
+                cached_result = _text_completion_stream(
+                    self._convert_cached_stream_response(
+                        cached_result=cached_result,
+                        call_type=call_type,
+                        logging_obj=logging_obj,
+                        model=model,
+                        stored_model_prefix=stored_model_prefix,
+                    ),
                     model=model,
-                    stored_model_prefix=stored_model_prefix,
+                    kwargs=kwargs,
                 )
             else:
                 cached_result = TextCompletionResponse(**cached_result)
