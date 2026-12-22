@@ -896,6 +896,47 @@ def test_streaming_thinking_blocks_are_replayable_after_signature_delta():
     }
 
 
+def test_streamed_interleaved_thinking_text_segments_reach_terminal_response():
+    """Streamed thinking/text/thinking/text keeps its segment order.
+
+    The terminal response built from the chunks must carry
+    thinking_text_segments (like the non-streaming transform), otherwise the
+    Responses output falls back to one reasoning item plus the joined message
+    and replay moves every signed block before the text.
+    """
+    from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
+
+    iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
+    events: Final = (
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "cot1"}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig1"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Erster "}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Teil."}},
+        {"type": "content_block_stop", "index": 1},
+        {"type": "content_block_start", "index": 2, "content_block": {"type": "thinking", "thinking": ""}},
+        {"type": "content_block_delta", "index": 2, "delta": {"type": "thinking_delta", "thinking": "cot2"}},
+        {"type": "content_block_delta", "index": 2, "delta": {"type": "signature_delta", "signature": "sig2"}},
+        {"type": "content_block_stop", "index": 2},
+        {"type": "content_block_start", "index": 3, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 3, "delta": {"type": "text_delta", "text": "Zweiter Teil."}},
+        {"type": "content_block_stop", "index": 3},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 10}},
+    )
+    chunks: Final = [iterator.chunk_parser(chunk=dict(event)) for event in events]
+    response: Final = stream_chunk_builder(chunks=[chunk.model_dump() for chunk in chunks])
+    message: Final = response.choices[0].message
+    assert message.content == "Erster Teil.Zweiter Teil."
+    assert (message.provider_specific_fields or {})["thinking_text_segments"] == (
+        {"type": "thinking", "index": 0},
+        {"type": "text", "text": "Erster Teil."},
+        {"type": "thinking", "index": 1},
+        {"type": "text", "text": "Zweiter Teil."},
+    )
+
+
 def test_streamed_signed_thinking_round_trips_to_the_next_turn_once():
     iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
     thinking_parts: Final = ("Paris needs both tools. ", "Call weather first.")
