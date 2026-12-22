@@ -193,6 +193,16 @@ mod tests {
         r#"{"model":"judge","input":"s","questions":[],"stream":true}"#,
         Some("unread_key")
     )]
+    #[case::provider_options_in_an_openai_body(
+        Api::Decisions,
+        r#"{"model":"judge","input":"s","questions":[],"mode":"fast","documents":[],"signals":{}}"#,
+        None
+    )]
+    #[case::provider_options_in_a_system_one_body(
+        Api::SystemOne,
+        r#"{"model":"judge","state":"s","questions":{},"mode":"fast","documents":[],"signals":{}}"#,
+        None
+    )]
     #[case::a_safety_identifier_that_is_no_text(
         Api::Decisions,
         r#"{"model":"judge","input":"s","questions":[],"safety_identifier":7}"#,

@@ -1803,5 +1803,696 @@
       },
       "model": "support-triage"
     }
+  },
+  "bivia_systemone": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "bivia/dec-1",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}/bivia",
+      "state": {
+        "ticket": "écran cassé",
+        "n": 4411,
+        "tags": [
+          "a",
+          null
+        ]
+      },
+      "questions": {
+        "noul_text": {
+          "type": "noul",
+          "instructions": "Is it a defect?",
+          "criteria": {
+            "true": "broken on arrival",
+            "false": {
+              "reasons": [
+                "wear",
+                "été"
+              ]
+            }
+          }
+        },
+        "noul_json": {
+          "type": "noul",
+          "instructions": {
+            "ask": "Déçu ?"
+          },
+          "criteria": {
+            "true": "angry",
+            "false": null
+          }
+        },
+        "noul_blank": {
+          "type": "noul",
+          "instructions": " ",
+          "criteria": {
+            "true": "has photo"
+          }
+        },
+        "urgency": {
+          "type": "score",
+          "instructions": "How urgent?",
+          "criteria": [
+            "low",
+            "mid",
+            "high"
+          ]
+        },
+        "team": {
+          "type": "choice",
+          "instructions": "Which team?",
+          "criteria": {
+            "returns": "sends back",
+            "billing": null
+          }
+        }
+      },
+      "images": [
+        "data:image/PNG;base64,-_8=",
+        "https://example.com/a.png",
+        {
+          "content_type": "image/jpeg",
+          "base64": "-_9A"
+        }
+      ],
+      "audio": [
+        "data:audio/wav;base64,AA-_"
+      ],
+      "assets": {
+        "photo": {
+          "format": "png",
+          "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        }
+      },
+      "mode": "fast",
+      "documents": [
+        {
+          "id": "d1",
+          "text": "refund policy"
+        }
+      ],
+      "signals": {
+        "tier": "gold"
+      }
+    },
+    "reply": {
+      "model": "dec-1",
+      "answers": {
+        "noul_text": {
+          "type": "noul",
+          "noul": 0.9
+        },
+        "noul_json": {
+          "type": "noul",
+          "noul": 0.1,
+          "abstain": true
+        },
+        "noul_blank": {
+          "type": "noul",
+          "noul": null
+        },
+        "urgency": {
+          "type": "score",
+          "score": 1.5,
+          "confidence": 0.8,
+          "legend": [
+            "low",
+            "mid",
+            "high"
+          ],
+          "probabilities": {
+            "0": 0.1,
+            "1": 0.3,
+            "2": 0.6
+          }
+        },
+        "team": {
+          "type": "choice",
+          "choice": null,
+          "confidence": null,
+          "probabilities": {}
+        }
+      },
+      "usage": {
+        "input_tokens": 120,
+        "output_tokens": 0,
+        "billable_tokens": 1000
+      }
+    },
+    "sent": {
+      "body": {
+        "mode": "fast",
+        "documents": [
+          {
+            "id": "d1",
+            "text": "refund policy"
+          }
+        ],
+        "signals": {
+          "tier": "gold"
+        },
+        "model": "dec-1",
+        "state": "{\"ticket\":\"écran cassé\",\"n\":4411,\"tags\":[\"a\",null]}",
+        "audio": [
+          {
+            "b64": "AA+/",
+            "mime": "audio/wav"
+          }
+        ],
+        "questions": {
+          "noul_text": {
+            "type": "noul",
+            "instructions": "Is it a defect?\ntrue: broken on arrival; false: {\"reasons\":[\"wear\",\"été\"]}",
+            "criteria": {
+              "true": "broken on arrival",
+              "false": {
+                "reasons": [
+                  "wear",
+                  "été"
+                ]
+              }
+            }
+          },
+          "noul_json": {
+            "type": "noul",
+            "instructions": "{\"ask\":\"Déçu ?\"}\ntrue: angry",
+            "criteria": {
+              "true": "angry",
+              "false": null
+            }
+          },
+          "noul_blank": {
+            "type": "noul",
+            "instructions": "true: has photo",
+            "criteria": {
+              "true": "has photo"
+            }
+          },
+          "urgency": {
+            "type": "score",
+            "instructions": "How urgent?",
+            "levels": [
+              "low",
+              "mid",
+              "high"
+            ]
+          },
+          "team": {
+            "type": "choice",
+            "instructions": "Which team?",
+            "criteria": {
+              "returns": "sends back",
+              "billing": null
+            }
+          }
+        },
+        "images": [
+          {
+            "b64": "+/8=",
+            "mime": "image/png"
+          },
+          {
+            "url": "https://example.com/a.png"
+          },
+          {
+            "b64": "+/9A",
+            "mime": "image/jpeg"
+          }
+        ],
+        "assets": {
+          "photo": {
+            "format": "png",
+            "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/bivia/v1/systemone"
+    },
+    "response": {
+      "model": "dec-1",
+      "answers": {
+        "noul_text": {
+          "type": "noul",
+          "noul": 0.9
+        },
+        "urgency": {
+          "type": "score",
+          "score": 1.5,
+          "confidence": 0.8,
+          "legend": {
+            "0": "low",
+            "1": "mid",
+            "2": "high"
+          },
+          "probabilities": {
+            "0": 0.1,
+            "1": 0.3,
+            "2": 0.6
+          }
+        }
+      },
+      "usage": {
+        "input_tokens": 1000,
+        "output_tokens": 0,
+        "billable_tokens": 1000
+      }
+    }
+  },
+  "bivia_openai": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "bivia/dec-1",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}/bivia/v1",
+      "input": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "cracked"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "defect",
+          "instructions": "Defect?"
+        },
+        {
+          "type": "choice",
+          "name": "team",
+          "instructions": "Team?",
+          "choices": [
+            {
+              "value": "returns"
+            },
+            {
+              "value": "billing"
+            }
+          ]
+        },
+        {
+          "type": "score",
+          "name": "urgency",
+          "instructions": "Urgent?",
+          "levels": [
+            {
+              "label": "low"
+            },
+            {
+              "label": "high",
+              "description": "today"
+            }
+          ]
+        }
+      ],
+      "mode": "fast",
+      "documents": [
+        {
+          "id": "d1",
+          "text": "refund policy"
+        }
+      ],
+      "signals": {
+        "tier": "gold"
+      }
+    },
+    "reply": {
+      "model": "dec-1",
+      "answers": {
+        "defect": {
+          "type": "noul",
+          "noul": 0.9
+        },
+        "team": {
+          "type": "choice",
+          "abstained": true,
+          "choice": "returns",
+          "confidence": 0.2,
+          "probabilities": {
+            "returns": 0.5,
+            "billing": 0.5
+          }
+        },
+        "urgency": {
+          "type": "score",
+          "score": 0.7,
+          "confidence": 0.8,
+          "legend": [
+            "low",
+            "high: today"
+          ],
+          "probabilities": {
+            "0": 0.3,
+            "1": 0.7
+          }
+        }
+      },
+      "usage": {
+        "input_tokens": 120,
+        "output_tokens": 0,
+        "billable_tokens": 1000
+      }
+    },
+    "sent": {
+      "body": {
+        "mode": "fast",
+        "documents": [
+          {
+            "id": "d1",
+            "text": "refund policy"
+          }
+        ],
+        "signals": {
+          "tier": "gold"
+        },
+        "model": "dec-1",
+        "state": "cracked",
+        "questions": {
+          "defect": {
+            "type": "noul",
+            "instructions": "Defect?"
+          },
+          "team": {
+            "type": "choice",
+            "instructions": "Team?",
+            "criteria": {
+              "returns": null,
+              "billing": null
+            }
+          },
+          "urgency": {
+            "type": "score",
+            "instructions": "Urgent?",
+            "levels": [
+              "low",
+              "high: today"
+            ]
+          }
+        },
+        "images": [
+          {
+            "b64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+            "mime": "image/png"
+          }
+        ]
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/bivia/v1/systemone"
+    },
+    "response": {
+      "model": "dec-1",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "defect",
+          "probability": 0.9
+        },
+        {
+          "type": "refusal",
+          "name": "team"
+        },
+        {
+          "type": "score",
+          "name": "urgency",
+          "score": 0.7,
+          "probabilities": [
+            {
+              "value": 0,
+              "label": "low",
+              "probability": 0.3
+            },
+            {
+              "value": 1,
+              "label": "high",
+              "probability": 0.7
+            }
+          ],
+          "confidence": 0.8
+        }
+      ],
+      "usage": {
+        "input_tokens": 1000,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 1000
+      }
+    }
+  },
+  "bivia_options_ignored_by_typesafe": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "typesafe/jev-latest",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}",
+      "state": "s",
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "?"
+        }
+      },
+      "mode": "fast",
+      "documents": [
+        {
+          "id": "d1",
+          "text": "refund policy"
+        }
+      ],
+      "signals": {
+        "tier": "gold"
+      }
+    },
+    "reply": {
+      "model": "m",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 1
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "jev-latest",
+        "state": "s",
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/v1/systemone"
+    },
+    "response": {
+      "model": "m",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 1
+      }
+    }
+  },
+  "bivia_options_through_a_proxy_systemone": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "litellm_proxy/judge",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}",
+      "state": "s",
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "?"
+        }
+      },
+      "mode": null,
+      "documents": [
+        {
+          "id": "d1",
+          "text": "refund policy"
+        }
+      ],
+      "signals": {
+        "tier": "gold"
+      }
+    },
+    "reply": {
+      "model": "m",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 1
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "judge",
+        "state": "s",
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        },
+        "documents": [
+          {
+            "id": "d1",
+            "text": "refund policy"
+          }
+        ],
+        "signals": {
+          "tier": "gold"
+        }
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/v1/systemone"
+    },
+    "response": {
+      "model": "m",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 1
+      }
+    }
+  },
+  "bivia_options_through_a_proxy_openai": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "litellm_proxy/judge",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}",
+      "input": "s",
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "instructions": "?"
+        }
+      ],
+      "mode": "fast",
+      "documents": [
+        {
+          "id": "d1",
+          "text": "refund policy"
+        }
+      ],
+      "signals": {
+        "tier": "gold"
+      }
+    },
+    "reply": {
+      "model": "judge",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 1,
+        "total_tokens": 6
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "judge",
+        "input": "s",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "q",
+            "instructions": "?"
+          }
+        ],
+        "mode": "fast",
+        "documents": [
+          {
+            "id": "d1",
+            "text": "refund policy"
+          }
+        ],
+        "signals": {
+          "tier": "gold"
+        }
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/v1/decisions"
+    },
+    "response": {
+      "model": "judge",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 1,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 6
+      }
+    }
   }
 }
