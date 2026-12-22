@@ -38,9 +38,13 @@ from litellm.llms.bedrock.count_tokens.handler import (
     BedrockCountTokensCredentialsError,
     BedrockCountTokensHandler,
     BedrockCountTokensRequestError,
+    cannot_count_model,
     is_caller_refusal,
 )
-from litellm.llms.bedrock.count_tokens.mantle_handler import BedrockMantleCountTokensHandler
+from litellm.llms.bedrock.count_tokens.mantle_handler import (
+    BedrockMantleCountTokensHandler,
+    BedrockMantleUnreachableError,
+)
 from litellm.llms.bedrock_mantle.common_utils import is_mantle_claude_model
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.utils import (
@@ -80,6 +84,7 @@ class CountTokensFailure:
     tokenizer_type: str
     rejected_before_provider_call: bool = False
     invalid_request: bool = False
+    provider_unreachable: bool = False
 
 
 CountTokensOutcome = CountedTokens | CountTokensFailure
@@ -159,14 +164,25 @@ def _runtime_rejected_claude_model(outcome: CountTokensOutcome, resolved_model: 
     )
 
 
-def _mantle_retry_outcome(
-    runtime: CountTokensOutcome, mantle: CountTokensOutcome, carried_edits: bool
-) -> CountTokensOutcome:
+def _mantle_answered_for_a_model_only_it_counts(runtime: CountTokensFailure, mantle: CountTokensFailure) -> bool:
+    return cannot_count_model(runtime.message) and mantle.status_code != 404 and not mantle.provider_unreachable
+
+
+def _mantle_retry_outcome(runtime: CountTokensOutcome, mantle: CountTokensOutcome) -> CountTokensOutcome:
     match runtime, mantle:
-        case CountTokensFailure(status_code=400), CountTokensFailure(status_code=404) if carried_edits:
+        case CountTokensFailure() as refused, CountTokensFailure() as retried if (
+            not _mantle_answered_for_a_model_only_it_counts(refused, retried)
+        ):
             return runtime
         case _:
             return mantle
+
+
+def _warn_of_a_hidden_mantle_outage(mantle: CountTokensOutcome | None, reported: CountTokensOutcome) -> None:
+    if isinstance(mantle, CountTokensFailure) and mantle is not reported and mantle.status_code >= 500:
+        verbose_logger.warning(
+            "%s CountTokens API error: status=%s, message=%s", mantle.tokenizer_type, mantle.status_code, mantle.message
+        )
 
 
 def _request_data(
@@ -266,7 +282,12 @@ class BedrockTokenCounter(BaseTokenCounter):
             verbose_logger.debug(
                 "%s CountTokens API error: status=%s, message=%s", tokenizer_type, e.status_code, e.message
             )
-            return CountTokensFailure(status_code=e.status_code, message=e.message, tokenizer_type=tokenizer_type)
+            return CountTokensFailure(
+                status_code=e.status_code,
+                message=e.message,
+                tokenizer_type=tokenizer_type,
+                provider_unreachable=isinstance(e, BedrockMantleUnreachableError),
+            )
         except Exception as e:
             verbose_logger.debug("Error calling %s CountTokens API: %s", tokenizer_type, e)
             return CountTokensFailure(status_code=500, message=str(e), tokenizer_type=tokenizer_type)
@@ -381,17 +402,15 @@ class BedrockTokenCounter(BaseTokenCounter):
                 resolved_model,
             )
         )
-        outcome: Final = (
-            _mantle_retry_outcome(
-                primary,
-                await self._count_with(
-                    self._mantle_handler, MANTLE_TOKENIZER_TYPE, mantle_request, litellm_params, resolved_model
-                ),
-                carried_edits=bool(native_context_management),
+        mantle_retry: Final = (
+            await self._count_with(
+                self._mantle_handler, MANTLE_TOKENIZER_TYPE, mantle_request, litellm_params, resolved_model
             )
             if not use_mantle and _runtime_rejected_claude_model(primary, resolved_model)
-            else primary
+            else None
         )
+        outcome: Final = primary if mantle_retry is None else _mantle_retry_outcome(primary, mantle_retry)
+        _warn_of_a_hidden_mantle_outage(mantle_retry, outcome)
         match outcome:
             case CountedTokens():
                 return TokenCountResponse(

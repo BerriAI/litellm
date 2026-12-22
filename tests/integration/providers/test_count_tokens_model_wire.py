@@ -516,7 +516,7 @@ def test_configured_token_count_model_error_stands_with_framing(
         wire_server(_mantle, port=mantle_port) as mantle,
         gateway.scenario() as scenario,
     ):
-        with pytest.raises(anthropic.NotFoundError, match=re.escape(f"scripted mantle 404 for {count_model}")):
+        with pytest.raises(anthropic.BadRequestError, match=re.escape(_UNSUPPORTED)):
             _count(
                 gateway, _deployment(scenario, runtime_port, _RUNTIME_ROUTED, model_info), 400, count_model_status=404
             )
