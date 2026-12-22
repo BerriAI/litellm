@@ -6086,7 +6086,10 @@ def remove_additional_properties(schema: _SchemaT) -> _SchemaT:
 _remove_additional_properties = remove_additional_properties
 
 
-_SCHEMA_NAME_MAPS: Final = frozenset({"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"})
+_SCHEMA_NAME_MAPS: Final = frozenset(
+    {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"}
+)
+_SCHEMA_LITERAL_KEYWORDS: Final = frozenset({"enum", "const", "default", "examples"})
 
 
 def remove_strict_from_schema(schema: _SchemaT) -> _SchemaT:
@@ -6096,6 +6099,8 @@ def remove_strict_from_schema(schema: _SchemaT) -> _SchemaT:
     if isinstance(schema, dict):
         schema.pop("strict", None)
         for key, value in schema.items():
+            if key in _SCHEMA_LITERAL_KEYWORDS:
+                continue
             if key in _SCHEMA_NAME_MAPS and isinstance(value, dict):
                 for named_schema in value.values():
                     remove_strict_from_schema(named_schema)
