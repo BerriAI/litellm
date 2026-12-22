@@ -4,6 +4,7 @@ OpenAI Passthrough Logging Handler
 Handles cost tracking and logging for OpenAI passthrough endpoints, specifically /chat/completions.
 """
 
+import os
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Final, Literal, TypeAlias
@@ -81,17 +82,13 @@ def _hostname_matches(hostname: str, suffixes: tuple[str, ...]) -> bool:
     return any(hostname == suffix or hostname.endswith("." + suffix) for suffix in suffixes)
 
 
-def _is_openai_compatible_host(hostname: str | None) -> bool:
-    """True if the hostname is OpenAI proper or one of the Azure OpenAI domains.
-
-    Hostname-only check, kept for the route-level helpers that additionally
-    require a specific OpenAI path (e.g. `/v1/chat/completions`). When only the
-    hostname would otherwise gate dispatch, use `_is_openai_compatible_url` so
-    non-OpenAI Azure Cognitive Services on the shared domains are excluded.
-    """
-    if not hostname:
+def _is_configured_openai_base(url_route: str) -> bool:
+    configured_base: Final = os.getenv("OPENAI_API_BASE")
+    if not configured_base:
         return False
-    return _hostname_matches(hostname, _OPENAI_HOSTNAMES) or _hostname_matches(hostname, _AZURE_OPENAI_HOSTNAMES)
+    from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import is_under_api_base
+
+    return is_under_api_base(url_route, configured_base)
 
 
 def is_openai_compatible_url(url_route: str | None) -> bool:
@@ -100,7 +97,7 @@ def is_openai_compatible_url(url_route: str | None) -> bool:
     For the shared Azure Cognitive Services domains we additionally require an
     OpenAI-style path segment (`/openai/` or `/v1/`) so non-OpenAI Azure services
     (Speech, Vision, Language, ...) on the same domain are not misclassified as
-    OpenAI routes.
+    OpenAI routes. A URL under the operator's own `OPENAI_API_BASE` counts too.
     """
     if not url_route:
         return False
@@ -114,7 +111,7 @@ def is_openai_compatible_url(url_route: str | None) -> bool:
         return True
     if _hostname_matches(hostname, _AZURE_OPENAI_HOSTNAMES):
         return any(marker in parsed_url.path for marker in _AZURE_OPENAI_PATH_MARKERS)
-    return False
+    return _is_configured_openai_base(url_route)
 
 
 _is_openai_compatible_url: Final = is_openai_compatible_url
@@ -122,7 +119,9 @@ _is_openai_compatible_url: Final = is_openai_compatible_url
 
 def targets_openai_api(url_route: str) -> bool:
     hostname: Final = urlparse(url_route).hostname
-    return hostname is not None and _hostname_matches(hostname, _OPENAI_HOSTNAMES)
+    return hostname is not None and (
+        _hostname_matches(hostname, _OPENAI_HOSTNAMES) or _is_configured_openai_base(url_route)
+    )
 
 
 ResponsesCallBilling: TypeAlias = Literal["unbilled", "billed", "background_settlement"]
@@ -289,7 +288,7 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
         if not url_route:
             return False
         parsed_url: Final = urlparse(url_route)
-        return _is_openai_compatible_host(parsed_url.hostname) and "/v1/chat/completions" in parsed_url.path
+        return is_openai_compatible_url(url_route) and "/v1/chat/completions" in parsed_url.path
 
     @staticmethod
     def is_openai_image_generation_route(url_route: str) -> bool:
@@ -297,7 +296,7 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
         if not url_route:
             return False
         parsed_url: Final = urlparse(url_route)
-        return _is_openai_compatible_host(parsed_url.hostname) and "/v1/images/generations" in parsed_url.path
+        return is_openai_compatible_url(url_route) and "/v1/images/generations" in parsed_url.path
 
     @staticmethod
     def is_openai_image_editing_route(url_route: str) -> bool:
@@ -305,7 +304,7 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
         if not url_route:
             return False
         parsed_url: Final = urlparse(url_route)
-        return _is_openai_compatible_host(parsed_url.hostname) and "/v1/images/edits" in parsed_url.path
+        return is_openai_compatible_url(url_route) and "/v1/images/edits" in parsed_url.path
 
     @staticmethod
     def is_openai_responses_route(url_route: str) -> bool:
@@ -445,7 +444,7 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
         if not url_route:
             return False
         parsed_url: Final = urlparse(url_route)
-        return _is_openai_compatible_host(parsed_url.hostname) and "/v1/embeddings" in parsed_url.path
+        return is_openai_compatible_url(url_route) and "/v1/embeddings" in parsed_url.path
 
     def _get_user_from_metadata(
         self,

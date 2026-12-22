@@ -228,6 +228,7 @@ from litellm.types.proxy.carried_budget_state import CommittedBudgetSpend
 from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, CallTypes, Usage
 
 from .llm_provider_handlers.gemini_passthrough_logging_handler import is_code_assist_generation
+from .llm_provider_handlers.openai_passthrough_logging_handler import targets_openai_api
 from .llm_provider_handlers.tinyfish_passthrough_logging_handler import (
     is_tinyfish_agent_url,
 )
@@ -622,6 +623,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
             parsed_url.hostname == "api.openai.com"
             or parsed_url.hostname == "openai.azure.com"
             or (parsed_url.hostname and "openai.com" in parsed_url.hostname)
+            or (custom_llm_provider == litellm.LlmProviders.OPENAI.value and targets_openai_api(url))
         ):
             return EndpointType.OPENAI
         elif is_tinyfish_agent_url(url):

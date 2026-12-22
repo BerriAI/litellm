@@ -70,7 +70,7 @@ def _deployment_id(deployment: Mapping[str, object]) -> str | None:
     return model_id if isinstance(model_id, str) else None
 
 
-def _is_under_api_base(called_url: str, api_base: str) -> bool:
+def is_under_api_base(called_url: str, api_base: str) -> bool:
     called: Final = urlparse(called_url)
     base: Final = urlparse(api_base)
     return (called.scheme, called.netloc.lower()) == (base.scheme, base.netloc.lower()) and (
@@ -283,7 +283,7 @@ class PassthroughEndpointRouter:
             and self._get_deployment_provider_model(deployment["litellm_params"]) == (provider, model)
             and (credentials := self._get_deployment_api_key_and_base(deployment["litellm_params"]))
             and _locally_resolved(credentials[0] or default_api_key or "") == pass_through_api_key
-            and _is_under_api_base(called_url, credentials[1] or default_api_base)
+            and is_under_api_base(called_url, credentials[1] or default_api_base)
         )
         prices: Final = frozenset(_declared_pricing(deployment) for deployment in candidates)
         if len(prices) != 1 or not next(iter(prices)):

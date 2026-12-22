@@ -50,7 +50,10 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.openai_passthrou
     count_relayed_prompt_tokens,
 )
 from litellm.proxy.pass_through_endpoints.managed_id_codec import new_managed_id
-from litellm.proxy.pass_through_endpoints.pass_through_endpoints import TeamCallbackWiring
+from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+    HttpPassThroughEndpointHelpers,
+    TeamCallbackWiring,
+)
 from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamContext, PassThroughStreamingHandler
 from litellm.proxy.pass_through_endpoints.success_handler import (
     CreatorLoggingWiring,
@@ -5104,6 +5107,81 @@ class TestOpenAIPassthroughDeploymentPricing:
         register_deployments(_priced_deployment("priced", api_key=key_reference))
 
         assert _chat_pass_through_cost() == pytest.approx(DEPLOYMENT_COST)
+
+
+CUSTOM_OPENAI_BASE: Final = "https://openai-gateway.example.test:8443/tenant/v1"
+
+
+async def _spend_row_through(url_route: str, stream: bool) -> SpendLogsPayload:
+    recorder: Final = _SpendRowRecorder()
+    logging_obj: Final = _pass_through_logging_obj(stream=stream, declared_provider="openai")
+    logging_obj.dynamic_async_success_callbacks = [recorder]
+    request_body: Final[dict[str, object]] = {"model": PRICED_MODEL, "stream": stream}
+    if stream:
+        await PassThroughStreamingHandler.route_streaming_logging_to_handler(
+            litellm_logging_obj=logging_obj,
+            passthrough_success_handler_obj=PassThroughEndpointLogging(),
+            url_route=url_route,
+            request_body=request_body,
+            endpoint_type=HttpPassThroughEndpointHelpers.get_endpoint_type(url_route, "openai"),
+            start_time=DISPATCH_TIME,
+            raw_bytes=[f"data: {json.dumps(event)}\n\n".encode() for event in _streamed_chat_events()],
+            end_time=DISPATCH_TIME,
+        )
+    else:
+        reply: Final = {
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": PRICED_MODEL,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            "usage": _chat_usage(),
+        }
+        await PassThroughEndpointLogging().pass_through_async_success_handler(
+            httpx_response=httpx.Response(200, json=reply, request=httpx.Request("POST", url_route)),
+            response_body=reply,
+            logging_obj=logging_obj,
+            url_route=url_route,
+            result="",
+            start_time=DISPATCH_TIME,
+            end_time=DISPATCH_TIME,
+            cache_hit=False,
+            request_body=request_body,
+            passthrough_logging_payload=PassthroughStandardLoggingPayload(url=url_route, request_body=request_body),
+            custom_llm_provider="openai",
+            litellm_params={},
+        )
+    return (await asyncio.wait_for(recorder.call, timeout=5)).spend_row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+async def test_a_call_through_a_custom_openai_base_is_billed_like_one_to_openai(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    monkeypatch.setenv("OPENAI_API_BASE", CUSTOM_OPENAI_BASE)
+
+    direct: Final = await _spend_row_through(f"{OPENAI_URL}/v1/chat/completions", stream)
+    custom: Final = await _spend_row_through(f"{CUSTOM_OPENAI_BASE}/chat/completions", stream)
+
+    assert direct["spend"] > 0
+    assert custom["spend"] == pytest.approx(direct["spend"])
+    assert custom["prompt_tokens"] == direct["prompt_tokens"] == PRICED_TOKENS
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://openai-gateway.example.test:8443/other/v1/chat/completions",
+        "https://openai-gateway.example.test/tenant/v1/chat/completions",
+        "https://openai-gateway.example.test.attacker.example:8443/tenant/v1/chat/completions",
+    ],
+)
+def test_a_url_outside_the_custom_openai_base_is_not_an_openai_route(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    monkeypatch.setenv("OPENAI_API_BASE", CUSTOM_OPENAI_BASE)
+
+    assert not OpenAIPassthroughLoggingHandler.handles_route(url)
+    assert OpenAIPassthroughLoggingHandler.handles_route(f"{CUSTOM_OPENAI_BASE}/chat/completions")
 
 
 def test_the_sdk_stream_logging_handler_loads_on_an_install_without_fastapi(monkeypatch: pytest.MonkeyPatch) -> None:
