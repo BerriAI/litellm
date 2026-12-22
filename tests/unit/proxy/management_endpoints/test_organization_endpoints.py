@@ -1371,7 +1371,7 @@ async def test_find_member_if_email_missing_row_raises_documented_400():
     prisma_client.writer_db.litellm_usertable.find_many = AsyncMock(return_value=[])
 
     with pytest.raises(HTTPException) as exc_info:
-        await find_member_if_email("missing@example.com", prisma_client)
+        await find_member_if_email("missing@example.com", "org-1", prisma_client)
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == {
@@ -2433,7 +2433,7 @@ class _OrgMemberTables:
         self.writer_db = SimpleNamespace(
             litellm_usertable=SimpleNamespace(find_unique=self._user_by_id, find_many=self._users_by_email),
             litellm_organizationmembership=SimpleNamespace(
-                create=self._create_membership, find_unique=self._membership
+                create=self._create_membership, find_unique=self._membership, find_many=self._memberships
             ),
         )
 
@@ -2458,6 +2458,18 @@ class _OrgMemberTables:
         membership: Final = LiteLLM_OrganizationMembershipTable(**data, created_at=now, updated_at=now)
         self.memberships = (*self.memberships, membership)
         return membership
+
+    async def _memberships(self, where: dict[str, object]) -> list[LiteLLM_OrganizationMembershipTable]:
+        wanted: Final = cast(dict[str, list[str]], where["user_id"])["in"]
+        return [
+            row for row in self.memberships if row.user_id in wanted and row.organization_id == where["organization_id"]
+        ]
+
+    async def join(self, *user_ids: str) -> None:
+        for user_id in user_ids:
+            await self._create_membership(
+                {"user_id": user_id, "organization_id": "org-1", "user_role": "internal_user"}
+            )
 
     async def _membership(self, where: dict[str, dict[str, str]]) -> LiteLLM_OrganizationMembershipTable | None:
         user_id: Final = where["user_id_organization_id"]["user_id"]
@@ -2609,7 +2621,7 @@ async def test_a_blank_email_never_picks_the_user_who_has_none(monkeypatch: pyte
 
     assert [membership.user_id for membership in response.updated_organization_memberships] == ["newcomer"]
     with pytest.raises(HTTPException) as exc_info:
-        await find_member_if_email("", tables)
+        await find_member_if_email("", "org-1", tables)
     assert exc_info.value.status_code == 400
 
 
@@ -2670,11 +2682,26 @@ async def test_find_member_if_email_returns_the_only_match_and_refuses_a_shared_
 
     only: Final = LiteLLM_UserTable(user_id="u3", user_email="only@example.com")
     tables: Final = _OrgMemberTables(users=(*_TWO_USERS_ONE_EMAIL, only))
+    await tables.join("u1", "u2", "u3")
 
-    assert (await find_member_if_email("only@example.com", tables)).user_id == "u3"
+    assert (await find_member_if_email("only@example.com", "org-1", tables)).user_id == "u3"
     with pytest.raises(HTTPException) as exc_info:
-        await find_member_if_email("shared@example.com", tables)
+        await find_member_if_email("shared@example.com", "org-1", tables)
     assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_find_member_if_email_answers_an_outsider_like_an_unknown_email() -> None:
+    from litellm.proxy.management_endpoints.organization_endpoints import find_member_if_email
+
+    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u4", user_email="outsider@example.com"),))
+
+    async def answer(email: str) -> tuple[int, str]:
+        with pytest.raises(HTTPException) as exc_info:
+            await find_member_if_email(email, "org-1", tables)
+        return exc_info.value.status_code, str(exc_info.value.detail).replace(email, "EMAIL")
+
+    assert await answer("outsider@example.com") == await answer("unknown@example.com")
 
 
 @pytest.mark.asyncio
@@ -2687,7 +2714,8 @@ async def test_find_member_if_email_prefers_the_exact_letter_case() -> None:
             LiteLLM_UserTable(user_id="upper", user_email="Sam@example.com"),
         )
     )
+    await tables.join("lower", "upper")
 
-    assert (await find_member_if_email("Sam@example.com", tables)).user_id == "upper"
+    assert (await find_member_if_email("Sam@example.com", "org-1", tables)).user_id == "upper"
     with pytest.raises(HTTPException):
-        await find_member_if_email("SAM@example.com", tables)
+        await find_member_if_email("SAM@example.com", "org-1", tables)

@@ -1550,9 +1550,11 @@ async def _find_users_by_email(user_email: str, prisma_client: PrismaClient) -> 
     return [user for user in users if user.user_email == email] or users
 
 
-async def find_member_if_email(user_email: str, prisma_client: PrismaClient) -> LiteLLM_UserTable:
+async def find_member_if_email(user_email: str, organization_id: str, prisma_client: PrismaClient) -> LiteLLM_UserTable:
     """
-    Find a member if the user_email is in LiteLLM_UserTable
+    Find the one member of the organization with this email
+
+    Somebody outside the organization gets the same answer as an unknown email
     """
 
     not_unique_user_email_error: Final = HTTPException(
@@ -1562,9 +1564,18 @@ async def find_member_if_email(user_email: str, prisma_client: PrismaClient) -> 
         },
     )
     users: Final = await _find_users_by_email(user_email, prisma_client)
-    if len(users) != 1:
+    memberships: Final = (
+        await _table(OrganizationMembershipRepository(prisma_client, use_writer=True)).find_many(
+            where={"organization_id": organization_id, "user_id": {"in": [user.user_id for user in users]}}
+        )
+        if users
+        else ()
+    )
+    member_ids: Final = frozenset(membership.user_id for membership in memberships)
+    members: Final = tuple(user for user in users if user.user_id in member_ids)
+    if len(members) != 1:
         raise not_unique_user_email_error
-    return LiteLLM_UserTable.model_validate(users[0].model_dump())
+    return LiteLLM_UserTable.model_validate(members[0].model_dump())
 
 
 @router.patch(
@@ -1614,7 +1625,9 @@ async def organization_member_update(
 
         # Check if member exists in organization
         if data.user_email is not None and data.user_id is None:
-            existing_user_email_row: Final = await find_member_if_email(data.user_email, prisma_client)
+            existing_user_email_row: Final = await find_member_if_email(
+                data.user_email, data.organization_id, prisma_client
+            )
             data.user_id = existing_user_email_row.user_id
 
         try:
@@ -1777,7 +1790,7 @@ async def _member_delete_user_id(data: OrganizationMemberDeleteRequest, prisma_c
     if data.user_id is not None:
         return data.user_id
     assert data.user_email is not None, "MemberDeleteRequest.check_user_info requires user_id or user_email"
-    return (await find_member_if_email(data.user_email, prisma_client)).user_id
+    return (await find_member_if_email(data.user_email, data.organization_id, prisma_client)).user_id
 
 
 async def _remove_user_from_organization_teams(
