@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Final, NoReturn, ParamSpec, Protocol, Typ
 
 import anyio
 import httpx
+import openai
 from openai.types.chat import ChatCompletionChunk
 from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice
 from openai.types.chat.chat_completion_chunk import ChoiceDelta
@@ -519,6 +520,16 @@ class _UpstreamChunkLike(Protocol):
 class _TextCompletionChoiceLike(Protocol):
     text: str
     finish_reason: str | None
+
+
+def _openai_error_event_with_status(error: openai.APIError) -> Exception:
+    from litellm.llms.openai.common_utils import OpenAIError as ProviderOpenAIError
+    from litellm.responses.streaming_iterator import stream_error_status_and_message
+
+    status_code, _ = stream_error_status_and_message(error.body)
+    if status_code != 429 and status_code <= 500:
+        return error
+    return ProviderOpenAIError(status_code=status_code, message=error.message, body=error.body)
 
 
 def _raise_on_text_completion_abort(choices: Sequence[_TextCompletionChoiceLike]) -> None:
@@ -1291,6 +1302,8 @@ class CustomStreamWrapper:
             raise e
 
     def _surfaced_error(self, error: Exception) -> Exception:
+        if type(error) is openai.APIError:
+            return _openai_error_event_with_status(error)
         if not isinstance(error, UpstreamAbortError):
             return error
         return litellm.InternalServerError(

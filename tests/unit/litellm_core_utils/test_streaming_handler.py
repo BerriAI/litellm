@@ -3185,6 +3185,53 @@ async def test_stream_that_sends_no_chunks_keeps_the_default_stop(
     assert [c.choices[0].finish_reason for c in received if c.choices and c.choices[0].finish_reason] == ["stop"]
 
 
+@pytest.mark.parametrize(
+    ("model", "extra"), [("openai/gpt-5.6", {}), ("azure/gpt-5.6", {"api_version": "2025-04-01-preview"})]
+)
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        ({"message": "slow down", "type": "requests", "code": "rate_limit_exceeded"}, litellm.RateLimitError),
+        ({"message": "slow down", "type": "rate_limit_error", "code": None}, litellm.RateLimitError),
+        ({"message": "slow down", "type": None, "code": "429"}, litellm.RateLimitError),
+        ({"message": "busy", "type": "overloaded", "code": 503}, litellm.ServiceUnavailableError),
+        ({"message": "broken", "type": "server_error", "code": None}, litellm.APIConnectionError),
+        ({"message": "bad", "type": "invalid_request_error", "code": None}, litellm.APIConnectionError),
+    ],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_an_error_event_in_an_openai_sdk_stream_keeps_its_retryable_status(
+    model: str,
+    extra: Mapping[str, str],
+    error: Mapping[str, object],
+    expected: type[Exception],
+    sync_mode: bool,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post(url__startswith="https://busy.example").respond(
+        200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps({'error': error})}\n\n"
+    )
+    request: Final = {
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+        "api_base": "https://busy.example",
+        "api_key": "unused",
+        **extra,
+    }
+    stream: Final = litellm.completion(**request) if sync_mode else await litellm.acompletion(**request)
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        await _collect(stream, sync_mode)
+
+    assert type(excinfo.value.original_exception) is expected
+    assert str(error["message"]) in str(excinfo.value)
+
+
 _ANTHROPIC_PARTIAL_EVENTS: Final[tuple[dict[str, object], ...]] = (
     {
         "type": "message_start",
