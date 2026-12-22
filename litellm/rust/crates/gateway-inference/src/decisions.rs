@@ -23,11 +23,12 @@ use litellm_llms_types::formats::decisions::{
 };
 use litellm_llms_types::headers::{ProviderSpecificHeader, ProviderSpecificHeaders};
 use litellm_model_catalog::Catalog;
-use litellm_router_core::{Attempt, Deployment, Op};
+use litellm_router_core::{Attempt, Deployment, FailureKind, Op};
 use serde_json::{Map, Value};
 
 use crate::{
     CallType, Checked, Error, Gateway,
+    decisions_error::DecisionsFailure,
     error::ErrorFormat,
     headers,
     messages::ANTHROPIC_API_HEADERS,
@@ -357,21 +358,17 @@ fn reported_api_base(provider: &str, api_base: &str, model: &str) -> Option<Stri
     }
 }
 
-/// The counts as Python's success log reads a Decisions `usage`, the Responses API way: the whole
-/// input, cache reads and writes included, as `prompt_tokens`, with the cache reads and writes also
-/// named beside it
-fn logged_usage(counts: Counts) -> ChatCompletionsUsage {
-    let input = counts.input_tokens.unwrap_or(0)
-        + counts.cache_read_input_tokens.unwrap_or(0)
-        + counts.cache_creation_input_tokens.unwrap_or(0);
-    let output = counts.output_tokens.unwrap_or(0);
+/// A Decisions `usage` as Python's success log reads it, the Responses API way: the reported input
+/// as `prompt_tokens`, with the cache reads and writes named beside it as the provider reported
+/// them, even past the input they are part of
+fn logged_usage(usage: &DecisionsIRUsage) -> ChatCompletionsUsage {
     ChatCompletionsUsage {
-        prompt_tokens: input,
-        completion_tokens: output,
-        total_tokens: input + output,
+        prompt_tokens: usage.input_tokens,
+        completion_tokens: usage.output_tokens,
+        total_tokens: usage.input_tokens.saturating_add(usage.output_tokens),
         prompt_tokens_details: Some(PromptTokensDetails {
-            cached_tokens: counts.cache_read_input_tokens,
-            cache_write_tokens: counts.cache_creation_input_tokens,
+            cached_tokens: Some(usage.cached_tokens),
+            cache_write_tokens: Some(usage.cache_write_tokens),
             ..PromptTokensDetails::default()
         }),
         ..ChatCompletionsUsage::default()
@@ -452,19 +449,23 @@ impl<H: Host, F: Format> Endpoint for DecisionsAttempt<'_, H, F> {
     const PATH: &'static str = F::PATH;
     const ERRORS: ErrorFormat = ErrorFormat::Decisions;
 
-    fn usage(counts: Counts) -> Option<ChatCompletionsUsage> {
-        Some(logged_usage(counts))
+    fn usage(_counts: Counts) -> Option<ChatCompletionsUsage> {
+        None
     }
 
-    fn usage_extra(output: &DecisionsReply) -> Map<String, Value> {
-        match &output.body {
+    fn output_usage(output: &DecisionsReply) -> Option<ChatCompletionsUsage> {
+        let extra = match &output.body {
             DecisionsResponseBody::SystemOne(body) => body
                 .usage
                 .as_ref()
                 .map(|usage| usage.extra.clone())
                 .unwrap_or_default(),
             DecisionsResponseBody::OpenAi(_) => Map::new(),
-        }
+        };
+        Some(ChatCompletionsUsage {
+            extra,
+            ..logged_usage(output.usage.as_ref()?)
+        })
     }
 
     fn api_base(output: &DecisionsReply) -> Option<String> {
@@ -517,20 +518,26 @@ impl<H: Host, F: Format> RouteAttempt for DecisionsAttempt<'_, H, F> {
             .await?)
     }
 
+    fn failure_kind(status: u16, body: &str, provider: &str) -> Option<(FailureKind, u16)> {
+        DecisionsFailure::fallback_kind(status, body, provider)
+    }
+
     fn counts(output: &DecisionsReply) -> Option<Counts> {
         output.usage.as_ref().map(usage_counts)
     }
 }
 
 /// A Decisions `usage` as the gateway counts tokens, the Anthropic way: the cache reads and writes
-/// taken out of the input they are part of, so the router's total counts each token once
+/// taken out of the input they are part of and held to it, so the router's total is the reported
+/// input and output
 fn usage_counts(usage: &DecisionsIRUsage) -> Counts {
-    let cache = usage.cached_tokens + usage.cache_write_tokens;
+    let read = usage.cached_tokens.min(usage.input_tokens);
+    let written = usage.cache_write_tokens.min(usage.input_tokens - read);
     Counts {
-        input_tokens: Some(usage.input_tokens.saturating_sub(cache)),
+        input_tokens: Some(usage.input_tokens - read - written),
         output_tokens: Some(usage.output_tokens),
-        cache_creation_input_tokens: Some(usage.cache_write_tokens),
-        cache_read_input_tokens: Some(usage.cached_tokens),
+        cache_creation_input_tokens: Some(written),
+        cache_read_input_tokens: Some(read),
     }
 }
 
@@ -679,24 +686,25 @@ mod tests {
     }
 
     #[rstest]
-    #[case::uncached(9, 2, 0, 0)]
-    #[case::cached(40, 3, 30, 5)]
+    #[case::uncached(9, 0, 0)]
+    #[case::cached(40, 30, 5)]
+    #[case::cached_past_the_input(9, 40, 3)]
+    #[case::written_past_the_input(9, 4, 30)]
     fn the_reported_usage_is_counted_once_and_logged_with_the_input_as_the_prompt(
         #[case] input_tokens: u64,
-        #[case] output_tokens: u64,
         #[case] cached_tokens: u64,
         #[case] cache_write_tokens: u64,
     ) {
-        let counts = usage_counts(&DecisionsIRUsage {
+        let reported = DecisionsIRUsage {
             input_tokens,
-            output_tokens,
+            output_tokens: 2,
             cached_tokens,
             cache_write_tokens,
             ..DecisionsIRUsage::default()
-        });
-        let usage = logged_usage(counts);
+        };
+        let usage = logged_usage(&reported);
 
-        assert_eq!(counts.total(), input_tokens + output_tokens);
+        assert_eq!(usage_counts(&reported).total(), input_tokens + 2);
         let details = usage.prompt_tokens_details.unwrap();
         assert_eq!(
             (
@@ -708,8 +716,8 @@ mod tests {
             ),
             (
                 input_tokens,
-                output_tokens,
-                input_tokens + output_tokens,
+                2,
+                input_tokens + 2,
                 Some(cached_tokens),
                 Some(cache_write_tokens),
             )
