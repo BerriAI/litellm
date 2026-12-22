@@ -1,0 +1,25 @@
+
+== M1 Streamable HTTP tool call, post_mcp_call guardrail reads the result, caller forges post_decision [head mcp2-unset] trace=1ba3b0c8a3492f2df45a9f4fdc77c474
+$ /tmp/qa93b-venv/bin/python ~/rig-qa93b/mcp_call.py http://127.0.0.1:24640/mcp/ "$VK" 00-1ba3b0c8a3492f2df45a9f4fdc77c474-bbeb4df1d43cbd18-01 '{"cost_center": "cc-de5e84-m1", "post_decision": "forged-post"}' qa_echo-echo 'hello-de5e84'
+{"isError": false, "content": ["echo: hello-de5e84"]}
+$ curl -s http://127.0.0.1:24621/api/traces/1ba3b0c8a3492f2df45a9f4fdc77c474 | jq -c "$F"
+[]
+
+== M2 Streamable HTTP tool call, post_mcp_call guardrail blocks the result [head mcp2-unset] trace=2bad6b277f0123979753d3dfb84c870b
+$ /tmp/qa93b-venv/bin/python ~/rig-qa93b/mcp_call.py http://127.0.0.1:24640/mcp/ "$VK" 00-2bad6b277f0123979753d3dfb84c870b-a36303c7aecfc5cc-01 '{"cost_center": "cc-de5e84-m2", "post_decision": "forged-post"}' qa_echo-echo 'BLOCKRESULT-de5e84'
+{"isError": true, "content": ["Error: blocked by qa-mcp-result"]}
+$ curl -s http://127.0.0.1:24621/api/traces/2bad6b277f0123979753d3dfb84c870b | jq -c "$F"
+[]
+
+== M3 POST /mcp-rest/tools/call [head mcp2-unset] trace=1e878e0fa971ecaff790da2d72721b34
+$ curl -sS http://127.0.0.1:24640/mcp-rest/tools/call -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-1e878e0fa971ecaff790da2d72721b34-d0c3f9e20342f2bd-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-de5e84-m3", "guardrail_decision": "forged-rest"}' -o ~/rig-qa93b/out-head-mcp2-unset/m3_mcp_rest.body -w 'HTTP %{http_code}\n' -d '{"server_id": "qa_echo", "name": "echo", "arguments": {"text": "rest-de5e84"}}'
+HTTP 200
+{"_meta":null,"content":[{"type":"text","text":"echo: rest-de5e84","annotations":null,"_meta":null}],"structuredContent":{"result":"echo: rest-de5e84"},"isError":false,"resultType":"complete"}
+$ curl -s http://127.0.0.1:24621/api/traces/1e878e0fa971ecaff790da2d72721b34 | jq -c "$F"
+[]
+
+== M4 gateway-native litellm_list_artifacts over Streamable HTTP [head mcp2-unset] trace=7593c04606c4d6f08ac390a09db9ba9c
+$ /tmp/qa93b-venv/bin/python ~/rig-qa93b/mcp_call.py http://127.0.0.1:24640/mcp/ "$VK" 00-7593c04606c4d6f08ac390a09db9ba9c-9caa4a2a0571b441-01 '{"cost_center": "cc-de5e84-m4", "guardrail_decision": "forged-native"}' litellm_list_artifacts 'x'
+{"isError": true, "content": ["Error: User not allowed to call this tool."]}
+$ curl -s http://127.0.0.1:24621/api/traces/7593c04606c4d6f08ac390a09db9ba9c | jq -c "$F"
+[]

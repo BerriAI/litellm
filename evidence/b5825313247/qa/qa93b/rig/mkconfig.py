@@ -44,6 +44,7 @@ config = {
         "master_key": "os.environ/LITELLM_MASTER_KEY",
         "database_url": "os.environ/DATABASE_URL",
         "store_model_in_db": True,
+        "artifacts_enabled": True,
         "pass_through_endpoints": [
             {
                 "path": "/qa-pt/chat",
@@ -61,6 +62,7 @@ config = {
         {"guardrail_name": "qa-decision", "litellm_params": {"guardrail": "qa_guardrails.DecisionGuardrail", "mode": "pre_call", "default_on": True}},
         {"guardrail_name": "qa-post", "litellm_params": {"guardrail": "qa_guardrails.PostDecisionGuardrail", "mode": "post_call", "default_on": True}},
         {"guardrail_name": "qa-stream-end", "litellm_params": {"guardrail": "qa_guardrails.StreamEndGuardrail", "mode": "post_call"}},
+        {"guardrail_name": "qa-mcp-result", "litellm_params": {"guardrail": "qa_guardrails.McpResultGuardrail", "mode": "post_mcp_call", "default_on": True}},
         {"guardrail_name": "qa-mcp", "litellm_params": {"guardrail": "qa_guardrails.McpDecisionGuardrail", "mode": "pre_mcp_call", "default_on": True}},
     ],
 }

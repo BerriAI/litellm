@@ -1,0 +1,25 @@
+
+== M1 Streamable HTTP tool call, post_mcp_call guardrail reads the result, caller forges post_decision [head mcp2-set] trace=de96fb9ae23b788ba617623220f106f2
+$ /tmp/qa93b-venv/bin/python ~/rig-qa93b/mcp_call.py http://127.0.0.1:24640/mcp/ "$VK" 00-de96fb9ae23b788ba617623220f106f2-aa1096d6c7f21185-01 '{"cost_center": "cc-aab059-m1", "post_decision": "forged-post"}' qa_echo-echo 'hello-aab059'
+{"isError": false, "content": ["echo: hello-aab059"]}
+$ curl -s http://127.0.0.1:24621/api/traces/de96fb9ae23b788ba617623220f106f2 | jq -c "$F"
+[{"name":"POST /mcp","values":{"cost_center":"cc-aab059-m1","guardrail_decision":"mcp-allow","key_tag":"from-key","post_decision":"mcp-result:ok"}}]
+
+== M2 Streamable HTTP tool call, post_mcp_call guardrail blocks the result [head mcp2-set] trace=9462bd3e8b8363b90428d81cde3ae6f5
+$ /tmp/qa93b-venv/bin/python ~/rig-qa93b/mcp_call.py http://127.0.0.1:24640/mcp/ "$VK" 00-9462bd3e8b8363b90428d81cde3ae6f5-9a77c16e4cc4ccf2-01 '{"cost_center": "cc-aab059-m2", "post_decision": "forged-post"}' qa_echo-echo 'BLOCKRESULT-aab059'
+{"isError": true, "content": ["Error: blocked by qa-mcp-result"]}
+$ curl -s http://127.0.0.1:24621/api/traces/9462bd3e8b8363b90428d81cde3ae6f5 | jq -c "$F"
+[{"name":"POST /mcp","values":{"cost_center":"cc-aab059-m2","guardrail_decision":"mcp-allow","key_tag":"from-key","post_decision":"mcp-result:blocked"}}]
+
+== M3 POST /mcp-rest/tools/call [head mcp2-set] trace=416219cf0a60ce6c5c089c6b1b472df1
+$ curl -sS http://127.0.0.1:24640/mcp-rest/tools/call -H "Authorization: Bearer $VK" -H 'content-type: application/json' -H 'traceparent: 00-416219cf0a60ce6c5c089c6b1b472df1-38c001f3f647b407-01' -H 'x-litellm-spend-logs-metadata: {"cost_center": "cc-aab059-m3", "guardrail_decision": "forged-rest"}' -o ~/rig-qa93b/out-head-mcp2-set/m3_mcp_rest.body -w 'HTTP %{http_code}\n' -d '{"server_id": "qa_echo", "name": "echo", "arguments": {"text": "rest-aab059"}}'
+HTTP 200
+{"_meta":null,"content":[{"type":"text","text":"echo: rest-aab059","annotations":null,"_meta":null}],"structuredContent":{"result":"echo: rest-aab059"},"isError":false,"resultType":"complete"}
+$ curl -s http://127.0.0.1:24621/api/traces/416219cf0a60ce6c5c089c6b1b472df1 | jq -c "$F"
+[{"name":"POST","values":{"cost_center":"cc-aab059-m3","guardrail_decision":"mcp-allow","key_tag":"from-key","post_decision":"mcp-result:ok"}}]
+
+== M4 gateway-native litellm_list_artifacts over Streamable HTTP [head mcp2-set] trace=c6a9032e2471f4e4a47b45e5879d6275
+$ /tmp/qa93b-venv/bin/python ~/rig-qa93b/mcp_call.py http://127.0.0.1:24640/mcp/ "$VK" 00-c6a9032e2471f4e4a47b45e5879d6275-20d604299a7c6057-01 '{"cost_center": "cc-aab059-m4", "guardrail_decision": "forged-native"}' litellm_list_artifacts 'x'
+{"isError": true, "content": ["Error: User not allowed to call this tool."]}
+$ curl -s http://127.0.0.1:24621/api/traces/c6a9032e2471f4e4a47b45e5879d6275 | jq -c "$F"
+[{"name":"POST /mcp","values":{"cost_center":"cc-aab059-m4","guardrail_decision":"forged-native","key_tag":"from-key"}}]

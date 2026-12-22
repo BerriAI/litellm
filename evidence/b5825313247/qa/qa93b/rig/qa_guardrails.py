@@ -68,3 +68,13 @@ class McpDecisionGuardrail(CustomGuardrail):
         if blocked:
             raise HTTPException(status_code=400, detail={"error": "blocked by qa-mcp"})
         return data
+
+
+class McpResultGuardrail(CustomGuardrail):
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        texts = [str(text) for text in inputs.get("texts") or []]
+        blocked = any("BLOCKRESULT" in text for text in texts)
+        _slm(request_data)["post_decision"] = "mcp-result:" + ("blocked" if blocked else "ok")
+        if blocked:
+            raise HTTPException(status_code=400, detail={"error": "blocked by qa-mcp-result"})
+        return inputs

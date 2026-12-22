@@ -1,0 +1,5 @@
+== M4 gateway-native litellm_list_artifacts [base set] trace=ed64573c0fc2b8c49cc590b9ab7c1b8c
+$ /tmp/qa93b-venv/bin/python ~/rig-qa93b/native_call.py http://127.0.0.1:24630/mcp/ "$VK" 00-ed64573c0fc2b8c49cc590b9ab7c1b8c-2c5b7007e7b1cb68-01 '{"cost_center": "cc-d8b59f-m4", "guardrail_decision": "forged-native"}'
+{"isError": false, "content": ["{\"artifacts\":[],\"has_more\":false,\"next_offset\":null}"]}
+$ curl -s http://127.0.0.1:24611/api/traces/ed64573c0fc2b8c49cc590b9ab7c1b8c | jq -c "$F"
+[]
