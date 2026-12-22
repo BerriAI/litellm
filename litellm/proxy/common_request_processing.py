@@ -134,7 +134,7 @@ from litellm.litellm_core_utils.get_supported_openai_params import (
 )
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
-from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
+from litellm.litellm_core_utils.litellm_logging import COMPLETED_PROVIDER_RESPONSE_OBSERVED, BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     get_response_headers,
@@ -3045,19 +3045,30 @@ def _failed_request_response_cost(
         return failure_row_response_cost(request_data)
     if logging_obj is not None and logging_obj.finalized_cost is not None:
         return logging_obj.finalized_cost.amount
+    if (
+        logging_obj is not None
+        and not logging_obj.async_success_log_enqueued
+        and logging_obj.model_call_details.get(COMPLETED_PROVIDER_RESPONSE_OBSERVED) is True
+    ):
+        stored_cost: Final[object] = logging_obj.model_call_details.get("response_cost")
+        if isinstance(stored_cost, (int, float)) and not isinstance(stored_cost, bool) and math.isfinite(stored_cost):
+            return float(stored_cost)
     return (failure_row_response_cost(request_data) or 0) if request_data.get("call_type") in IMAGE_CALL_TYPES else 0
 
 
 def cost_headers(
     response_cost: float | str | None, litellm_logging_obj: LiteLLMLoggingObj | None
 ) -> Mapping[str, str | None]:
-    if (
-        response_cost == 0
-        and litellm_logging_obj is not None
-        and litellm_logging_obj.prepared_cost is not None
-        and not litellm_logging_obj.prepared_cost.price_known
-    ):
-        return {}
+    if response_cost == 0 and litellm_logging_obj is not None:
+        if litellm_logging_obj.prepared_cost is not None and not litellm_logging_obj.prepared_cost.price_known:
+            return {}
+        details: Final = litellm_logging_obj.model_call_details
+        if (
+            litellm_logging_obj.finalized_cost is None
+            and details.get(COMPLETED_PROVIDER_RESPONSE_OBSERVED) is True
+            and finite_cost(details.get("response_cost")) is None
+        ):
+            return {}
     cost_breakdown: Final = _get_cost_breakdown_from_logging_obj(
         litellm_logging_obj=litellm_logging_obj, response_cost=response_cost
     )
@@ -6126,6 +6137,13 @@ class ProxyBaseLLMRequestProcessing:
         answered: Final = with_openai_overload_status(e) if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES else e
         log_llm_api_exception(answered, self.litellm_call_id)
         billing_logging_obj: Final = _REQUEST_FIELDS.validate_python(self.data).get("litellm_logging_obj")
+        if (
+            isinstance(billing_logging_obj, LiteLLMLoggingObj)
+            and finite_cost(billing_logging_obj.model_call_details.get("response_cost")) is None
+        ):
+            previous: Final[object] = billing_logging_obj.model_call_details.get("standard_logging_object")
+            if is_str_keyed_dict(previous) and previous.get("status") == "success":
+                billing_logging_obj.model_call_details["response_cost"] = None
         failed_in_agentic_follow_up: Final = is_agentic_followup_failure(e)
         # Allow callbacks to transform the error response
         transformed_exception: Final = await proxy_logging_obj.post_call_failure_hook(
