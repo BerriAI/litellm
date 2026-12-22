@@ -68,7 +68,7 @@ impl KeyRepository {
         }
         let cached = match side {
             Side::Read => self.deprecated_keys().active_token(token, now),
-            Side::Writer => None,
+            Side::Writer | Side::PreferWriter => None,
         };
         let active_token = match cached {
             Some(active_token) => active_token,

@@ -14,7 +14,6 @@ from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.models.credentials import CredentialItem
 from litellm.proxy.common_utils.credential_hydration import decrypted_credential, resolved_credential
 from litellm.proxy.common_utils.fips import fips_mode_active
-from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient, writer_wrapper
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.credentials_repository import CredentialsRepository
 
@@ -52,8 +51,7 @@ def credential_lookup(prisma: Callable[[], PrismaClient | None]) -> Lookup:
         client: Final = prisma()
         if client is not None:
             # The writer's row before this replica's copy, so a rotation or delete made elsewhere counts at once.
-            writer: Final = WriterPinnedClient(writer_wrapper(client.db))
-            stored: Final = await CredentialsRepository(writer).find_by_name(name)
+            stored: Final = await CredentialsRepository().find_by_name(name, use_writer=True)
             if stored is not None:
                 return await asyncio.to_thread(resolved_credential, decrypted_credential(stored))
         local: Final = CredentialAccessor.find_credential(name)

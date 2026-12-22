@@ -6,10 +6,11 @@ use litellm_db::{Call, Checkout, ErrorKind, Observer, Pools, Statements};
 use sqlx::{PgConnection, Postgres};
 
 /// Which side of the database a read goes to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::VariantArray)]
 pub enum Side {
     /// The read replica when one is configured, else the writer.
     Read,
+    PreferWriter,
     /// The writer alone, for reads that must see the latest commit. Fails while the writer is down rather
     /// than reading a replica that may lag.
     Writer,
@@ -95,6 +96,7 @@ impl Database {
         let connection = match side {
             Side::Read => self.pools.read().await?,
             Side::Writer => self.pools.writer_only().await?,
+            Side::PreferWriter => self.pools.read_after_write().await?,
         };
         Ok(Session::new(connection, self.names_statements))
     }
@@ -102,10 +104,7 @@ impl Database {
     /// A connection from the writer, or from the read replica while the writer is marked down, for a read that must
     /// see the latest commit yet keep working through a writer outage, as Python's `WriterPinnedClient` does.
     pub(crate) async fn writer_preferred_session(&self) -> Result<Session<'_>, litellm_db::Error> {
-        Ok(Session::new(
-            self.pools.read_after_write().await?,
-            self.names_statements,
-        ))
+        self.open_session(Side::PreferWriter).await
     }
 }
 
