@@ -13301,7 +13301,7 @@ async def model_list(
         http_request is None
         or team_id is not None
         or client_version is not None
-        or auth_core.team_header(client_headers) is not None
+        or bool(auth_core.team_header(client_headers))
     )
     own_listing: Final = await list_models(user_api_key_dict, caller_aliases, team_id=team_id)
     other_teams: Final = () if lists_one_team else await _model_selected_team_listings(user_api_key_dict, list_models)

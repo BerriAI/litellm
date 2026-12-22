@@ -814,6 +814,18 @@ async def test_v1_models_lists_one_team_when_the_request_names_it_or_carries_no_
 
 
 @pytest.mark.asyncio
+async def test_v1_models_lists_every_team_when_the_team_header_is_empty_as_auth_ignores_it(
+    team_rows: UserApiKeyCache,
+) -> None:
+    await _store_teams(team_rows, _team_a(), _team_b())
+    caller: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b"]})
+
+    listed: Final = await _v1_models(caller, request=_models_request((b"x-litellm-team-id", b"")))
+
+    assert listed == _BOTH_TEAMS_LISTING
+
+
+@pytest.mark.asyncio
 async def test_codex_catalog_lists_one_team_for_a_jwt_that_names_two(team_rows: UserApiKeyCache) -> None:
     await _store_teams(team_rows, _team_a(), _team_b())
     caller: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b"]})
