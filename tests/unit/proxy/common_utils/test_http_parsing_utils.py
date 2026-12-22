@@ -473,6 +473,48 @@ async def test_form_data_fallbacks_that_are_not_a_json_array_stay_as_sent(raw: s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "raw", "expected"),
+    [
+        ("num_retries", "1", 1),
+        ("num_retries", "0", 0),
+        ("max_retries", "2", 2),
+        ("cooldown_time", "0", 0.0),
+        ("cooldown_time", "1.5", 1.5),
+    ],
+)
+async def test_form_data_numeric_routing_fields_are_decoded_to_numbers(
+    field: str, raw: str, expected: float
+) -> None:
+    result: Final = await read_request_body(_multipart_request({"model": "primary", "prompt": "1", field: raw}))
+    assert result == {"model": "primary", "prompt": "1", field: expected}, result
+    assert type(result[field]) is type(expected), result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "raw"),
+    [
+        ("num_retries", "soon"),
+        ("num_retries", "1.5"),
+        ("num_retries", ""),
+        ("max_retries", "soon"),
+        ("cooldown_time", "soon"),
+        ("cooldown_time", "nan"),
+        ("cooldown_time", "inf"),
+    ],
+)
+async def test_form_data_numeric_routing_field_that_is_not_a_number_is_a_400_naming_the_field(
+    field: str, raw: str
+) -> None:
+    with pytest.raises(ProxyException) as exc_info:
+        await read_request_body(_multipart_request({"model": "primary", field: raw}))
+    assert exc_info.value.code == "400"
+    assert exc_info.value.param == field
+    assert field in exc_info.value.message
+
+
+@pytest.mark.asyncio
 async def test_form_data_without_metadata():
     """
     Test that form data without metadata field works correctly.
