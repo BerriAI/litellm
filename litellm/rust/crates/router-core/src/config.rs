@@ -35,6 +35,8 @@ impl Op {
     pub const RESPONSES: Self = Self::from_static("aresponses");
     pub const TRANSCRIPTION: Self = Self::from_static("atranscription");
     pub const OCR: Self = Self::from_static("aocr");
+    pub const DECISIONS: Self = Self::from_static("adecisions");
+    pub const SYSTEMONE: Self = Self::from_static("asystemone");
 
     pub fn new(name: impl Into<String>) -> Self {
         Self(Cow::Owned(name.into()))
