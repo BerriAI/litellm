@@ -469,6 +469,30 @@ def _carry_provider_error(source: object, mapped: Exception, custom_llm_provider
     _keep_logged_error_code(source=source, mapped=mapped, custom_llm_provider=custom_llm_provider)
 
 
+_REQUEST_BODY_SIZE_ERROR_MARKERS: Final = (
+    "request bodies must be at most",
+    "request body must be at most",
+    "request body is too large",
+    "request body too large",
+    "request entity too large",
+    "payload too large",
+    "content too large",
+)
+
+
+def _is_http_413_request_body_size_error(original_exception: object, error_str: str) -> bool:
+    """
+    Some OpenAI-compatible providers reject an oversized request body with HTTP 413 and
+    still put "code": "context_length_exceeded" in the body, even though the token window
+    was not exceeded (litellm#60584). Such a byte-size rejection must not be mapped to
+    ContextWindowExceededError, which would trigger context_window_fallbacks.
+    """
+    if getattr(original_exception, "status_code", None) != 413:
+        return False
+    lowered: Final = error_str.lower()
+    return any(marker in lowered for marker in _REQUEST_BODY_SIZE_ERROR_MARKERS)
+
+
 def _map_openai_exception(
     *,
     model: str,
@@ -548,7 +572,9 @@ def _map_openai_exception(
             response=response,
             body=body,
         )
-    elif ExceptionCheckers.is_error_str_context_window_exceeded(error_str):
+    elif ExceptionCheckers.is_error_str_context_window_exceeded(error_str) and not _is_http_413_request_body_size_error(
+        original_exception, error_str
+    ):
         raise ContextWindowExceededError(
             message=f"ContextWindowExceededError: {exception_provider} - {message}",
             llm_provider=custom_llm_provider,
@@ -1059,7 +1085,9 @@ def _map_openai_like_exception(
             response=getattr(original_exception, "response", None),
             litellm_debug_info=extra_information,
         )
-    elif ExceptionCheckers.is_error_str_context_window_exceeded(error_str):
+    elif ExceptionCheckers.is_error_str_context_window_exceeded(error_str) and not _is_http_413_request_body_size_error(
+        original_exception, error_str
+    ):
         raise ContextWindowExceededError(
             message=f"{custom_llm_provider.capitalize()}Exception: Context Window Error - {error_str}",
             model=model,

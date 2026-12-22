@@ -986,6 +986,73 @@ def test_lemonade_context_window_error_mapping():
     assert excinfo.value.model == model
 
 
+_OPENCODE_GO_BODY_SIZE_ERROR: Final = json.dumps(
+    {
+        "error": {
+            "type": "invalid_request_error",
+            "code": "context_length_exceeded",
+            "message": (
+                "Request bodies must be at most 64 MiB. Please reduce the length of the messages or "
+                "attachments, or run compaction."
+            ),
+        }
+    }
+)
+
+
+def _openai_style_error(status_code: int, message: str) -> OpenAIError:
+    request: Final = httpx.Request("POST", "https://opencode.ai/inference/go/openai/v1/responses")
+    return OpenAIError(
+        status_code=status_code,
+        message=message,
+        request=request,
+        response=httpx.Response(status_code, request=request, text=message),
+    )
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["openai", "groq"])
+def test_http_413_body_size_error_with_context_length_code_is_not_context_window(custom_llm_provider: str) -> None:
+    """HTTP 413 for a request body over the provider's byte limit must keep 413 and not be a context window error."""
+    with pytest.raises(openai.APIError) as excinfo:
+        exception_type(
+            model="deepseek-v4.1-flash",
+            original_exception=_openai_style_error(413, _OPENCODE_GO_BODY_SIZE_ERROR),
+            custom_llm_provider=custom_llm_provider,
+        )
+
+    assert not isinstance(excinfo.value, litellm.ContextWindowExceededError)
+    assert excinfo.value.status_code == 413
+    assert "Request bodies must be at most 64 MiB" in str(excinfo.value)
+
+
+def test_http_413_with_genuine_context_length_error_still_maps_to_context_window() -> None:
+    error_message: Final = json.dumps(
+        {
+            "error": {
+                "message": "This model's maximum context length is 8192 tokens. However, you requested 9000 tokens.",
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded",
+            }
+        }
+    )
+    with pytest.raises(litellm.ContextWindowExceededError):
+        exception_type(
+            model="llama-3.1-8b-instant",
+            original_exception=_openai_style_error(413, error_message),
+            custom_llm_provider="groq",
+        )
+
+
+def test_http_400_with_body_size_wording_and_context_length_code_still_maps_to_context_window() -> None:
+    """The byte-size exception only applies to HTTP 413."""
+    with pytest.raises(litellm.ContextWindowExceededError):
+        exception_type(
+            model="deepseek-v4.1-flash",
+            original_exception=_openai_style_error(400, _OPENCODE_GO_BODY_SIZE_ERROR),
+            custom_llm_provider="openai",
+        )
+
+
 def test_openai_compatible_400_with_bare_429_in_body_maps_to_bad_request():
     """A provider 400 whose echoed body contains a 429 must stay a 400.
 
