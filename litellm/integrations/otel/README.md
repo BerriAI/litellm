@@ -205,9 +205,9 @@ matching the FastAPI server span); only a genuine error sets `ERROR`.
   The caller's sampling flag is ignored too, so the SDK's sampler (`OTEL_TRACES_SAMPLER`) decides
   whether a request is recorded. LiteLLM's
   request trace ID takes the proxy's new trace ID, not the `traceparent` one, and so do the spend log's fallback
-  session, the `missing_session_id: generate` session, the `langfuse` callback's trace ID, New Relic events and A2A's
-  `X-LiteLLM-Trace-Id`. The ClickHouse spend log still reads `trace_id` and `span_id` from the caller's `traceparent`
-  header, as it does with the flag off. This package does **not** create
+  session, the `missing_session_id: generate` session, the `langfuse` callback's trace ID and A2A's
+  `X-LiteLLM-Trace-Id`. The ClickHouse spend log's `trace_id` and `span_id` and New Relic events still read the
+  caller's `traceparent` header, as they do with the flag off. This package does **not** create
   server spans. It renames passthrough server spans, sets `litellm.call_id` on
   them, and returns each sampled server span to the client in a `traceresponse`
   response header (`trace_response.py`). A relayed upstream `traceresponse` is
