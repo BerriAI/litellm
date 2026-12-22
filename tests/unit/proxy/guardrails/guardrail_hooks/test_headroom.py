@@ -509,7 +509,12 @@ async def test_async_should_run_agentic_loop_declines_retrieve_issued_by_another
     )
     kwargs: Final = dict(request_data)
 
-    assert not await _claims(guardrail_a, response, tools, kwargs), "must not claim a hash another guardrail issued"
+    litellm.logging_callback_manager.add_litellm_callback(guardrail_b)
+    try:
+        a_claims: Final = await _claims(guardrail_a, response, tools, kwargs)
+    finally:
+        litellm.logging_callback_manager.remove_callback_from_all_lists(guardrail_b)
+    assert not a_claims, "must not claim a hash another live guardrail issued"
     assert await _claims(guardrail_b, response, tools, kwargs), "the issuing guardrail must claim the retrieve call"
     plan: Final = await _retrieve_plan(guardrail_b, (issued_hash,), response, kwargs)
     assert _tool_results(plan) == [original_content]
@@ -611,18 +616,20 @@ async def test_guardrails_stacked_on_one_request_each_answer_the_hashes_they_iss
         )
 
     kwargs: Final = dict(request_data)
-    claims_for_a: Final = [await _claims(g, _asks_for(hash_a), tools, kwargs) for g in (guardrail_a, guardrail_b)]
-    claims_for_b: Final = [await _claims(g, _asks_for(hash_b), tools, kwargs) for g in (guardrail_a, guardrail_b)]
-    assert claims_for_a == [True, False]
-    assert claims_for_b == [False, True]
-
+    litellm.logging_callback_manager.add_litellm_callback(guardrail_a)
     litellm.logging_callback_manager.add_litellm_callback(guardrail_b)
     try:
-        assert await _claims(guardrail_a, _asks_for(hash_a, hash_b), tools, kwargs)
+        claims_for_a: Final = [await _claims(g, _asks_for(hash_a), tools, kwargs) for g in (guardrail_a, guardrail_b)]
+        claims_for_b: Final = [await _claims(g, _asks_for(hash_b), tools, kwargs) for g in (guardrail_a, guardrail_b)]
+        a_claims_both: Final = await _claims(guardrail_a, _asks_for(hash_a, hash_b), tools, kwargs)
         plan: Final = await _retrieve_plan(guardrail_a, (hash_a, hash_b), _asks_for(hash_a, hash_b), kwargs)
     finally:
+        litellm.logging_callback_manager.remove_callback_from_all_lists(guardrail_a)
         litellm.logging_callback_manager.remove_callback_from_all_lists(guardrail_b)
 
+    assert claims_for_a == [True, False]
+    assert claims_for_b == [False, True]
+    assert a_claims_both
     assert _tool_results(plan) == ["rows only headroom-a stored", "rows only headroom-b stored"]
     assert plan.request_patch is not None
     follow_up_kwargs: Final = dict(plan.request_patch.kwargs)
@@ -718,6 +725,118 @@ async def test_retrieve_after_an_edit_goes_to_the_service_that_compressed_the_ro
     assert _tool_results(plan) == [rows]
     assert [(c.kwargs["url"], c.kwargs["headers"]["Authorization"]) for c in handler.get.await_args_list] == [
         (f"{old_base}/v1/retrieve/{issued_hash}", f"Bearer {expected_key}")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_address_failure", [httpx.ConnectError("connection refused"), 502])
+async def test_retrieve_after_an_edit_falls_back_to_the_new_address_once_the_old_one_stops_answering(
+    old_address_failure: httpx.ConnectError | int,
+):
+    issued_hash: Final = "b573993006976af767214fac"
+    old_base: Final = "https://headroom-b.example.com"
+    new_base: Final = "https://headroom-b-new.example.com"
+    rows: Final = "rows the new address still reaches"
+
+    async def retrieve(url: str, **_: object) -> MagicMock:
+        if url.startswith(new_base):
+            return _make_retrieve_response(rows)
+        if isinstance(old_address_failure, int):
+            return _make_retrieve_response("", status=old_address_failure)
+        raise old_address_failure
+
+    handler: Final = MagicMock(
+        post=AsyncMock(return_value=_make_compress_response(COMPRESSED_MESSAGES_WITH_HASH, ccr_hashes=[issued_hash])),
+        get=AsyncMock(side_effect=retrieve),
+    )
+    before_edit: Final = _make_guardrail(
+        guardrail_id="headroom-b-row", api_base=old_base, api_key="key-before-the-edit", async_handler=handler
+    )
+    request_data: Final[dict[str, object]] = {"model": "gpt-4o"}
+    tools: Final = (
+        await before_edit.apply_guardrail(
+            inputs=GenericGuardrailAPIInputs(texts=["A" * 5000], structured_messages=ORIGINAL_MESSAGES, tools=[]),
+            request_data=request_data,
+            input_type="request",
+        )
+    ).get("tools")
+    after_edit: Final = _make_guardrail(
+        guardrail_id="headroom-b-row", api_base=new_base, api_key="key-after-the-edit", async_handler=handler
+    )
+    response: Final = _make_openai_response_with_tool_call(
+        tool_name=HEADROOM_RETRIEVE_TOOL_NAME, arguments={"hash": issued_hash}
+    )
+    kwargs: Final = dict(request_data)
+
+    assert await _claims(after_edit, response, tools, kwargs)
+    plan: Final = await _retrieve_plan(after_edit, (issued_hash,), response, kwargs)
+    assert _tool_results(plan) == [rows]
+    assert [(c.kwargs["url"], c.kwargs["headers"]["Authorization"]) for c in handler.get.await_args_list] == [
+        (f"{old_base}/v1/retrieve/{issued_hash}", "Bearer key-before-the-edit"),
+        (f"{new_base}/v1/retrieve/{issued_hash}", "Bearer key-after-the-edit"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "survivor_base, survivor_compressed, expected_key",
+    [
+        ("https://headroom-b.example.com", True, "key-a"),
+        ("https://headroom-a.example.com", True, "key-b"),
+        ("https://headroom-a.example.com", False, "key-b"),
+    ],
+)
+async def test_retrieve_issued_by_a_deleted_guardrail_is_answered_by_the_headroom_guardrail_left_on_the_request(
+    survivor_base: str, survivor_compressed: bool, expected_key: str
+):
+    hash_a: Final = "aaaaaaaaaaaaaaaaaaaaaaaa"
+    base_a: Final = "https://headroom-a.example.com"
+    rows: Final = "rows only headroom-a stored"
+
+    async def retrieve(url: str, **_: object) -> MagicMock:
+        return _make_retrieve_response(rows) if url.startswith(base_a) else _make_retrieve_response("", status=404)
+
+    deleted: Final = _make_guardrail(
+        guardrail_id="headroom-a-row",
+        api_base=base_a,
+        api_key="key-a",
+        async_handler=MagicMock(
+            post=AsyncMock(return_value=_make_compress_response(COMPRESSED_MESSAGES_WITH_HASH, ccr_hashes=[hash_a]))
+        ),
+    )
+    survivor_handler: Final = MagicMock(
+        post=AsyncMock(
+            return_value=_make_compress_response(COMPRESSED_MESSAGES_WITH_HASH, ccr_hashes=["b" * 24])
+        ),
+        get=AsyncMock(side_effect=retrieve),
+    )
+    survivor: Final = _make_guardrail(
+        guardrail_id="headroom-b-row", api_base=survivor_base, api_key="key-b", async_handler=survivor_handler
+    )
+    request_data: Final[dict[str, object]] = {"model": "gpt-4o"}
+    compressed_by_deleted: Final = await deleted.apply_guardrail(
+        inputs=GenericGuardrailAPIInputs(texts=["A" * 5000], structured_messages=ORIGINAL_MESSAGES, tools=[]),
+        request_data=request_data,
+        input_type="request",
+    )
+    if survivor_compressed:
+        await survivor.apply_guardrail(inputs=compressed_by_deleted, request_data=request_data, input_type="request")
+    response: Final = _make_openai_response_with_tool_call(
+        tool_name=HEADROOM_RETRIEVE_TOOL_NAME, arguments={"hash": hash_a}
+    )
+    kwargs: Final = dict(request_data)
+
+    litellm.logging_callback_manager.add_litellm_callback(survivor)
+    try:
+        survivor_claims: Final = await _claims(survivor, response, compressed_by_deleted.get("tools"), kwargs)
+        plan: Final = await _retrieve_plan(survivor, (hash_a,), response, kwargs)
+    finally:
+        litellm.logging_callback_manager.remove_callback_from_all_lists(survivor)
+
+    assert survivor_claims
+    assert _tool_results(plan) == [rows]
+    assert [(c.kwargs["url"], c.kwargs["headers"]["Authorization"]) for c in survivor_handler.get.await_args_list] == [
+        (f"{base_a}/v1/retrieve/{hash_a}", f"Bearer {expected_key}")
     ]
 
 
@@ -878,7 +997,7 @@ async def test_async_build_agentic_loop_plan_handles_retrieve_404(
         "get",
         new_callable=AsyncMock,
         return_value=mock_retrieve,
-    ):
+    ) as get:
         plan = await guardrail.async_build_agentic_loop_plan(
             tools={"tool_calls": tool_calls},
             model="gpt-4o",
@@ -895,6 +1014,7 @@ async def test_async_build_agentic_loop_plan_handles_retrieve_404(
     tool_result = next((m for m in follow_up if m.get("role") == "tool"), None)
     assert tool_result is not None
     assert "not found" in tool_result["content"] or "expired" in tool_result["content"]
+    get.assert_awaited_once()
 
 
 @pytest.mark.asyncio

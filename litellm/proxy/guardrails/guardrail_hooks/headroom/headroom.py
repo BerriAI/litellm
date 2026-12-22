@@ -386,6 +386,16 @@ class _GatewayTurnFailed:
     end_time: float
 
 
+@dataclass(frozen=True, slots=True)
+class _Retrieved:
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class _RetrieveFailed:
+    text: str
+
+
 def _build_headroom_retrieve_tool() -> dict[str, object]:
     return {
         "type": "function",
@@ -961,19 +971,32 @@ class HeadroomGuardrail(CustomGuardrail):
         return context.api_key.get_secret_value() if context.api_key is not None else None
 
     async def _call_retrieve(self, hash_value: str, context: HeadroomRequestContext, query: str | None = None) -> str:
+        at_compress_address: Final = await self._fetch_retrieve(
+            context.api_base, self._retrieve_key(context), context.affinity, hash_value, query
+        )
+        if isinstance(at_compress_address, _RetrieveFailed) and context.api_base != self.headroom_api_base:
+            at_current_address: Final = await self._fetch_retrieve(
+                self.headroom_api_base, self.headroom_api_key, context.affinity, hash_value, query
+            )
+            return at_current_address.text
+        return at_compress_address.text
+
+    async def _fetch_retrieve(
+        self, api_base: str, api_key: str | None, affinity: str | None, hash_value: str, query: str | None
+    ) -> _Retrieved | _RetrieveFailed:
         try:
             raw_response: HttpxResponse = await self.async_handler.get(  # pyright: ignore[reportUnknownMemberType]  # AsyncHTTPHandler.get is untyped
-                url=f"{context.api_base}/v1/retrieve/{hash_value}",
+                url=f"{api_base}/v1/retrieve/{hash_value}",
                 params={"query": query} if query else {},
-                headers=self._request_headers(context.affinity, self._retrieve_key(context)),
+                headers=self._request_headers(affinity, api_key),
                 timeout=self.timeout,
             )
         except (httpx.ConnectError, httpx.TimeoutException, httpx.TransportError, litellm.Timeout) as e:
             verbose_proxy_logger.warning("Headroom: retrieve failed for hash=%s: %s", hash_value, e)
-            return f"[Headroom: retrieval failed for hash={hash_value}]"
+            return _RetrieveFailed(f"[Headroom: retrieval failed for hash={hash_value}]")
 
         if raw_response.status_code == 404:
-            return f"[Headroom: hash={hash_value} not found or expired]"
+            return _RetrieveFailed(f"[Headroom: hash={hash_value} not found or expired]")
 
         if raw_response.status_code != 200:
             verbose_proxy_logger.warning(
@@ -981,19 +1004,19 @@ class HeadroomGuardrail(CustomGuardrail):
                 raw_response.status_code,
                 hash_value,
             )
-            return f"[Headroom: retrieval error {raw_response.status_code} for hash={hash_value}]"
+            return _RetrieveFailed(f"[Headroom: retrieval error {raw_response.status_code} for hash={hash_value}]")
 
         try:
             body: Final = _json_body(raw_response)
         except ValueError:
-            return raw_response.text
+            return _Retrieved(raw_response.text)
 
         if _is_str_object_dict(body):
             original_content: Final = body.get("original_content")
             if isinstance(original_content, str):
-                return original_content
+                return _Retrieved(original_content)
 
-        return str(body)
+        return _Retrieved(str(body))
 
     @log_guardrail_information
     async def apply_guardrail(
@@ -1152,8 +1175,7 @@ class HeadroomGuardrail(CustomGuardrail):
     ) -> str:
         hash_value: Final = _retrieve_hash(tool_call)
         context: Final = next((c for c in live_contexts if hash_value in c.issued_hashes), None)
-        issuer: Final = self._issuer_of(context) if context is not None else None
-        if context is None or issuer is None:
+        if context is None:
             verbose_proxy_logger.warning(
                 "Headroom CCR: rejecting hash=%s not produced by current request compression",
                 hash_value,
@@ -1161,19 +1183,18 @@ class HeadroomGuardrail(CustomGuardrail):
             return f"[Headroom: hash={hash_value} was not produced by the current request]"
         arguments: Final = tool_call.get("arguments", {})
         query: Final = arguments.get("query") if _is_str_object_dict(arguments) else None
-        content: Final = await issuer._call_retrieve(
+        answerer: Final = self._issuer_of(context) or self
+        content: Final = await answerer._call_retrieve(
             hash_value=hash_value, context=context, query=str(query) if query else None
         )
         verbose_proxy_logger.debug("Headroom CCR: retrieved hash=%s (%d chars)", hash_value, len(content))
         return content
 
     def _claims_retrieve(self, contexts: tuple[HeadroomRequestContext, ...], called_hashes: frozenset[str]) -> bool:
-        if not contexts:
-            return True
         own: Final = self._own_context(contexts)
         if own is not None and own.issued_hashes & called_hashes:
             return True
-        return own is not None and not any(c.issued_hashes & called_hashes for c in contexts)
+        return not any(c.issued_hashes & called_hashes and self._issuer_of(c) is not None for c in contexts)
 
     async def async_should_run_agentic_loop(
         self,
