@@ -802,6 +802,7 @@ class VertexPassthroughLoggingHandler:
         if not (isinstance(model, str) and model and isinstance(input_tokens, int) and isinstance(output_tokens, int)):
             return {"result": None, "kwargs": kwargs}
         litellm_model_response: Final = ModelResponse(
+            id=logging_obj.litellm_call_id,
             model=model,
             usage=Usage(
                 prompt_tokens=input_tokens,

@@ -176,6 +176,7 @@ def test_vertex_decisions_passthrough_logs_the_tokens_google_reported_and_their_
 
     assert isinstance(response, ModelResponse), route
     assert (response.usage.prompt_tokens, response.usage.completion_tokens, response.usage.total_tokens) == (85, 3, 88)
+    assert response.id == "call-1"
     assert kwargs["model"] == _DECISIONS_MODEL
     assert kwargs["custom_llm_provider"] == "vertex_ai"
     assert kwargs["response_cost"] == pytest.approx(
