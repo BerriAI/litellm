@@ -3901,7 +3901,7 @@
         "default_value": null
       }
     ],
-    "default_model_placeholder": "doubleword/deepseek-ai/DeepSeek-V4.1-Flash"
+    "default_model_placeholder": "doubleword/deepseek-ai/DeepSeek-V4.1-Flash-1017"
   },
   {
     "provider": "Sail",

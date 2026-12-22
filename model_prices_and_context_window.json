@@ -133315,7 +133315,7 @@
         "output_vector_size": 4096,
         "source": "https://lyceum.technology/models/"
     },
-    "doubleword/deepseek-ai/DeepSeek-V4.1-Flash": {
+    "doubleword/deepseek-ai/DeepSeek-V4.1-Flash-1017": {
         "cache_read_input_token_cost": 1e-08,
         "cache_read_input_token_cost_batches": 1e-08,
         "cache_read_input_token_cost_flex": 1e-08,
@@ -133328,7 +133328,7 @@
         "output_cost_per_token": 6e-07,
         "output_cost_per_token_batches": 3e-07,
         "output_cost_per_token_flex": 4.8e-07,
-        "source": "https://docs.doubleword.ai/inference-api/models/deepseek-ai-deepseek-v4-1-flash",
+        "source": "https://docs.doubleword.ai/inference-api/models/deepseek-ai-deepseek-v4-1-flash-1017",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,

@@ -11,7 +11,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 _DEFAULT_API_BASE: Final = "https://api.doubleword.ai/v1"
 _CHAT_COMPLETIONS_URL: Final = f"{_DEFAULT_API_BASE}/chat/completions"
 _EMBEDDINGS_URL: Final = f"{_DEFAULT_API_BASE}/embeddings"
-_CHAT_MODEL: Final = "doubleword/deepseek-ai/DeepSeek-V4.1-Flash"
+_CHAT_MODEL: Final = "doubleword/deepseek-ai/DeepSeek-V4.1-Flash-1017"
 _EMBEDDING_MODEL: Final = "doubleword/Qwen/Qwen3-Embedding-8B"
 _USAGE: Final = {
     "prompt_tokens": 10,
@@ -26,7 +26,7 @@ def _chat_completion(service_tier: str | None = None) -> dict[str, object]:
         "id": "chatcmpl_doubleword",
         "object": "chat.completion",
         "created": 1_790_000_000,
-        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
         "choices": [
             {
                 "index": 0,
@@ -57,7 +57,7 @@ def test_doubleword_model_uses_the_default_api_base_and_env_key(monkeypatch: pyt
 
     model, provider, api_key, api_base = get_llm_provider(model=_CHAT_MODEL)
 
-    assert (model, provider, api_key) == ("deepseek-ai/DeepSeek-V4.1-Flash", "doubleword", "doubleword-test-key")
+    assert (model, provider, api_key) == ("deepseek-ai/DeepSeek-V4.1-Flash-1017", "doubleword", "doubleword-test-key")
     assert api_base == _DEFAULT_API_BASE
 
 
@@ -93,9 +93,11 @@ def test_doubleword_credentials_prefer_explicit_values_then_env(
 def test_doubleword_api_base_routes_an_unprefixed_model_to_doubleword(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("DOUBLEWORD_API_KEY", "doubleword-env-key")
 
-    model, provider, api_key, _ = get_llm_provider(model="deepseek-ai/DeepSeek-V4.1-Flash", api_base=_DEFAULT_API_BASE)
+    model, provider, api_key, _ = get_llm_provider(
+        model="deepseek-ai/DeepSeek-V4.1-Flash-1017", api_base=_DEFAULT_API_BASE
+    )
 
-    assert (model, provider, api_key) == ("deepseek-ai/DeepSeek-V4.1-Flash", "doubleword", "doubleword-env-key")
+    assert (model, provider, api_key) == ("deepseek-ai/DeepSeek-V4.1-Flash-1017", "doubleword", "doubleword-env-key")
 
 
 def test_doubleword_chat_completion_request_passes_service_tier_through():
@@ -114,7 +116,7 @@ def test_doubleword_chat_completion_request_passes_service_tier_through():
     body: Final = json.loads(request.content)
     assert route.call_count == 1
     assert request.headers["authorization"] == "Bearer doubleword-test-key"
-    assert body["model"] == "deepseek-ai/DeepSeek-V4.1-Flash"
+    assert body["model"] == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     assert body["max_completion_tokens"] == 64
     assert body["reasoning_effort"] == "high"
