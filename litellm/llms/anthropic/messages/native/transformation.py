@@ -67,6 +67,7 @@ from ...common_utils import (
     strip_unsignable_thinking_blocks_for_claude,
     supports_per_turn_effort,
     tools_without_custom_field,
+    with_resolved_native_advisor_models,
 )
 from .mid_conversation_system import (
     as_system_content_blocks,
@@ -941,8 +942,10 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         # Auto-strip advisor blocks from history if advisor tool is absent.
         # Prevents Anthropic 400: advisor_tool_result in history requires advisor tool.
         # A thread continue turn omits tools by contract and the stored tools still apply, so it keeps them.
-        tools: Final = anthropic_messages_optional_request_params.get("tools")
-        _tools: Final = tools or []
+        tools: Final = with_resolved_native_advisor_models(
+            anthropic_messages_optional_request_params.get("tools")  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the request params arrive as a bare dict
+        )
+        _tools: Final = tools if isinstance(tools, list) else []
         _has_advisor: Final = any(isinstance(t, dict) and t.get("type") == ANTHROPIC_ADVISOR_TOOL_TYPE for t in _tools)
         if not _has_advisor and not continues_message_thread(
             anthropic_messages_optional_request_params.get("thread")  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the request params arrive as a bare dict

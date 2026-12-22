@@ -331,3 +331,21 @@ def test_mlflow_trace_inputs_drop_attachments_only_when_strip_base64_files_from_
     assert mlflow_logger._client.start_trace.call_args.kwargs["inputs"] == {"messages": logged_messages}
     chat_messages: Final = modules["mlflow.tracing.utils"].set_span_chat_messages.call_args.args[1]
     assert chat_messages == logged_messages
+
+
+def test_mlflow_reads_optional_params_without_removing_them_for_the_next_logger() -> None:
+    optional_params = {"tools": [{"type": "function"}], "tool_choice": "auto", "user": "u1", "temperature": 0.2}
+    kwargs = {"messages": [{"role": "user", "content": "hi"}], "optional_params": dict(optional_params)}
+
+    with patch.dict("sys.modules", _mock_mlflow_modules()):
+        from litellm.integrations.mlflow import MlflowLogger
+
+        inputs = MlflowLogger()._construct_input(kwargs)
+
+    assert inputs == {
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function"}],
+        "tool_choice": "auto",
+        "user": "u1",
+    }
+    assert kwargs["optional_params"] == optional_params
