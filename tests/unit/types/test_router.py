@@ -12,6 +12,8 @@ from litellm.types.router import (
     Deployment,
     GenericLiteLLMParams,
     LiteLLM_Params,
+    LlmApiHeaderMapping,
+    LlmApiHeaderValue,
     ModelGroupSettings,
     ModelInfo,
     holds_secret_pointer,
@@ -435,9 +437,17 @@ def test_model_group_settings_load_llm_api_header_mappings_from_a_config_file():
         }
     )
 
-    assert settings.llm_api_header_mappings is not None
-    assert [mapping.header for mapping in settings.llm_api_header_mappings] == ["X-Client-Tool"]
-    assert [entry.value for entry in settings.llm_api_header_mappings[0].mappings] == ["claude"]
+    assert settings == ModelGroupSettings(
+        forward_client_headers_to_llm_api=["gateway/*"],
+        llm_api_header_mappings=(
+            LlmApiHeaderMapping(
+                header="X-Client-Tool",
+                source_header="User-Agent",
+                override=False,
+                mappings=(LlmApiHeaderValue(match="claude-cli/*", value="claude"),),
+            ),
+        ),
+    )
 
 
 _VALID_HEADER_MAPPING: Final = {
@@ -486,6 +496,11 @@ def test_model_group_settings_reject_two_mappings_for_one_header():
         pytest.param({"header": "Not A Header"}, id="header-has-spaces"),
         pytest.param({"header": ""}, id="header-is-empty"),
         pytest.param({"source_header": "User Agent"}, id="source-header-has-spaces"),
+        pytest.param({"source_header": "Authorization"}, id="source-header-is-authorization"),
+        pytest.param({"source_header": "X-Api-Key"}, id="source-header-is-a-provider-credential"),
+        pytest.param({"source_header": "x-litellm-api-key"}, id="source-header-is-the-proxy-key"),
+        pytest.param({"source_header": "x-mcp-servers"}, id="source-header-is-an-mcp-header"),
+        pytest.param({"source_header": "X-MCP-Auth"}, id="source-header-is-an-mcp-credential"),
         pytest.param({"models": ["gateway/*"]}, id="models-is-not-a-key"),
         pytest.param({"override": "maybe"}, id="override-is-not-a-flag"),
     ],

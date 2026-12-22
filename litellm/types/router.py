@@ -1482,6 +1482,9 @@ _RESERVED_LLM_API_HEADERS: Final = (
 )
 
 
+_REMOVED_FROM_CLIENT_HEADERS: Final = frozenset(header.value.lower() for header in SpecialHeaders)
+
+
 def _checked_header_name(value: str, *, field: str, reserved_allowed: bool) -> str:
     if _HEADER_NAME.fullmatch(value) is None:
         raise ValueError(f"{field} must be an HTTP header name, got {value!r}")
@@ -1525,6 +1528,13 @@ class LlmApiHeaderMapping(LiteLLMBaseModel):
     A request that sets ``headers`` in its body keeps them as sent and gets no derived header, unless the proxy
     forwards client headers for it, which replace them as they always did.
 
+    ``source_header`` cannot be a header the proxy treats specially as a credential or an MCP selector
+    (``SpecialHeaders``): the proxy removes them from the request headers unless
+    ``general_settings.forward_llm_provider_auth_headers`` is on, and a mapping must not read a provider key or
+    token. Other headers the proxy removes before a mapping reads them are not checked, and a mapping on one never
+    matches: the header named by ``general_settings.litellm_key_header_name``, ``litellm-disable-message-redaction``
+    when the key or team has no opt-in, and cookies on IAP-authenticated requests.
+
     The mapping applies to the model groups ``model_group_settings.forward_client_headers_to_llm_api`` covers, for
     the group the request names. A router fallback keeps or drops the derived header as it does any forwarded
     client header. The value is a label the client chooses by what it sends, not an identity: the backend must not
@@ -1545,8 +1555,14 @@ class LlmApiHeaderMapping(LiteLLMBaseModel):
 
     @field_validator("source_header")
     @classmethod
-    def _source_header_is_a_header(cls, source_header: str) -> str:
-        return _checked_header_name(source_header, field="source_header", reserved_allowed=True)
+    def _source_header_is_readable(cls, source_header: str) -> str:
+        checked: Final = _checked_header_name(source_header, field="source_header", reserved_allowed=True)
+        if checked.lower() in _REMOVED_FROM_CLIENT_HEADERS:
+            raise ValueError(
+                f"source_header cannot be {checked!r}: it is a credential or MCP header the proxy treats "
+                f"specially, and a mapping does not read those"
+            )
+        return checked
 
 
 class ModelGroupSettings(LiteLLMBaseModel):

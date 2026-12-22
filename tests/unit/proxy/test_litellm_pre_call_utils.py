@@ -15420,7 +15420,7 @@ def test_llm_api_header_mapping_override_applies_only_to_the_groups_it_covers(us
 @pytest.mark.parametrize("override", [False, True])
 @pytest.mark.parametrize(
     "body_headers",
-    [{"Authorization": "Bearer body-supplied", "x-client-tool": "body-value"}, {}],
+    [{"Authorization": "<API_KEY>", "x-client-tool": "body-value"}, {}],
     ids=["with-headers", "empty"],
 )
 def test_llm_api_header_mapping_leaves_the_headers_the_request_body_set_alone(
@@ -15443,7 +15443,7 @@ def test_llm_api_header_mapping_replaces_the_request_bodys_headers_only_when_the
     forwarded: Final = _mapped_headers_for(
         "gateway/auto",
         {"User-Agent": _TOOL_USER_AGENTS["claude"], "X-App": "cli"},
-        body_headers={"Authorization": "Bearer body-supplied"},
+        body_headers={"Authorization": "<API_KEY>"},
     )
 
     assert forwarded == {"X-App": "cli", "X-Client-Tool": "claude"}
@@ -15558,8 +15558,8 @@ def test_without_a_mapping_that_header_is_a_caller_header(use_header_mapping_set
             False,
             {},
             {"User-Agent": _TOOL_USER_AGENTS["claude"]},
-            {"Authorization": "Bearer body-supplied"},
-            {"Authorization": "Bearer body-supplied"},
+            {"Authorization": "<API_KEY>"},
+            {"Authorization": "<API_KEY>"},
             id="body-headers-are-left-alone",
         ),
         pytest.param(
@@ -15598,7 +15598,7 @@ def test_without_a_mapping_that_header_is_a_caller_header(use_header_mapping_set
             False,
             {},
             {"User-Agent": _TOOL_USER_AGENTS["claude"], "x-app": "cli"},
-            {"Authorization": "Bearer body-supplied"},
+            {"Authorization": "<API_KEY>"},
             {"x-app": "cli", "X-Client-Tool": "claude"},
             id="forwarded-headers-replace-body-headers-as-before",
         ),
@@ -15612,6 +15612,8 @@ async def test_add_litellm_data_to_request_applies_llm_api_header_mappings(
     body_headers: dict[str, str] | None,
     expected_headers: dict[str, str] | None,
 ):
+    from litellm.proxy.proxy_server import ProxyConfig
+
     use_header_mapping_settings(_header_mapping_settings(override=override))
     data: Final[dict[str, object]] = {"model": "gateway/auto", "messages": [{"role": "user", "content": "hello"}]}
     if body_headers is not None:
@@ -15621,7 +15623,7 @@ async def test_add_litellm_data_to_request_applies_llm_api_header_mappings(
         data=data,
         request=_make_request_mock("/v1/chat/completions", {"Content-Type": "application/json", **client_headers}),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
-        proxy_config=MagicMock(),
+        proxy_config=ProxyConfig(),
         general_settings=general_settings,
         version="test-version",
     )
@@ -15633,23 +15635,25 @@ async def test_add_litellm_data_to_request_applies_llm_api_header_mappings(
 async def test_add_litellm_data_to_request_stamps_nothing_for_headers_the_request_body_set(
     use_header_mapping_settings,
 ):
+    from litellm.proxy.proxy_server import ProxyConfig
+
     use_header_mapping_settings(_header_mapping_settings())
 
     updated = await add_litellm_data_to_request(
         data={
             "model": "gateway/auto",
             "messages": [{"role": "user", "content": "hello"}],
-            "headers": {"x-api-key": "body-key"},
+            "headers": {"x-api-key": "<API_KEY>"},
         },
         request=_make_request_mock(
             "/v1/chat/completions",
             {"Content-Type": "application/json", "User-Agent": _TOOL_USER_AGENTS["claude"]},
         ),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
-        proxy_config=MagicMock(),
+        proxy_config=ProxyConfig(),
         general_settings={},
         version="test-version",
     )
 
-    assert updated["headers"] == {"x-api-key": "body-key"}
+    assert updated["headers"] == {"x-api-key": "<API_KEY>"}
     assert updated["proxy_server_request"].get("forwarded_client_headers") is None
