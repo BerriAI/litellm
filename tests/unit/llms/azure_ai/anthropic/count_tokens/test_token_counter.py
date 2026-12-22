@@ -271,7 +271,7 @@ async def test_undecodable_count_body_becomes_a_500_error_response_carrying_the_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("set_base", ("env", "global"), ids=("AZURE_API_BASE", "litellm.api_base"))
+@pytest.mark.parametrize("set_base", ("env", "global", "both"))
 async def test_count_uses_the_shared_api_base_chat_would_use(monkeypatch: pytest.MonkeyPatch, set_base: str) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.delenv("AZURE_AI_API_BASE", raising=False)
@@ -280,6 +280,8 @@ async def test_count_uses_the_shared_api_base_chat_would_use(monkeypatch: pytest
         monkeypatch.setenv("AZURE_API_BASE", API_BASE)
     else:
         monkeypatch.setattr(litellm, "api_base", API_BASE)
+        if set_base == "both":
+            monkeypatch.setenv("AZURE_API_BASE", "https://other.example.com")
     with respx.mock:
         route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 6}))
         result: Final = await AzureAIAnthropicTokenCounter().count_tokens(

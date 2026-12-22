@@ -1433,6 +1433,37 @@ async def test_transcript_triggers_response_create_only_when_a_transcript_guardr
     assert [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list] == [json.loads(completed)]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("through_provider_config", [False, True], ids=["raw", "provider_config"])
+async def test_voice_session_keeps_answering_after_callback_refresh(
+    monkeypatch: pytest.MonkeyPatch, through_provider_config: bool
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_transcription_guardrail()])
+    frames = iter([json.dumps({"type": "session.created", "session": {}}), _make_transcript_event("hello")])
+
+    async def receive() -> str | bytes:
+        frame = next(frames, None)
+        if frame is None:
+            raise ConnectionClosed(None, None)
+        if isinstance(frame, bytes):
+            monkeypatch.setattr(litellm, "callbacks", [])
+        return frame
+
+    backend = MagicMock(recv=receive, send=AsyncMock())
+    streaming = RealTimeStreaming(
+        MagicMock(send_text=AsyncMock()),
+        backend,
+        _mock_logging(),
+        provider_config=_PassthroughRealtimeConfig() if through_provider_config else None,
+    )
+    await streaming.backend_to_client_send_messages()
+
+    assert [json.loads(call.args[0])["type"] for call in backend.send.await_args_list] == [
+        "session.update",
+        "response.create",
+    ]
+
+
 def test_client_session_update_does_not_mark_transcription_session():
     streaming = RealTimeStreaming(MagicMock(), MagicMock(), MagicMock())
     assert streaming._is_transcription_session is False

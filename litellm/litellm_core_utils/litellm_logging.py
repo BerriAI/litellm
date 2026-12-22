@@ -7659,7 +7659,7 @@ class Logging(LiteLLMLoggingBaseClass):
             )
             model_response.model = self.model
             usage: Final = result.usage
-            if usage is not None and ResponseAPILoggingUtils.is_response_api_usage(usage):
+            if usage is not None:
                 setattr(
                     model_response,
                     "usage",

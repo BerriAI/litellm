@@ -2200,6 +2200,21 @@ def _bridged_chat_logging_obj(callbacks: tuple[CustomLogger, ...]) -> LiteLLMLog
     return logging_obj
 
 
+@pytest.mark.asyncio
+async def test_bridged_chat_stream_logs_reported_usage_for_empty_output() -> None:
+    recorder: Final = _SuccessRecordingLogger()
+    await _stream_terminal_event(
+        {"input_tokens": 15, "output_tokens": 6, "total_tokens": 21},
+        _bridged_chat_logging_obj((recorder,)),
+        response_fields={"output": []},
+    )
+
+    await _wait_until(lambda: len(recorder.logged_payloads) == 1)
+    payload: Final = recorder.logged_payloads[0]
+    assert isinstance(payload, dict)
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (15, 6, 21)
+
+
 _MAX_OUTPUT_TOKENS: Final = {"incomplete_details": {"reason": "max_output_tokens"}}
 
 
