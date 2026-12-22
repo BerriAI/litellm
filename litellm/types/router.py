@@ -50,6 +50,7 @@ from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias, normalize_drop_params
 from litellm.litellm_core_utils.provider_affinity import validate_provider_affinity_header_name
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.proxy.auth.special_headers import SpecialHeaders
 from litellm.types.router_weights import RouterWeights
 
 if TYPE_CHECKING:
@@ -1449,8 +1450,120 @@ class MockRouterTestingParams:
         )
 
 
+_HEADER_NAME: Final = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+# Printable ASCII with no leading or trailing space: what HTTP clients and servers accept as a header value.
+_HEADER_VALUE: Final = re.compile(r"^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$")
+# A header the proxy, the HTTP client or the provider's integration owns: a mapping cannot set one.
+_RESERVED_LLM_API_HEADER_PREFIXES: Final = ("x-litellm-", "x-amz-", "x-mcp-", "x-pass-", "typesafe-danger-zone-")
+_RESERVED_LLM_API_HEADERS: Final = (
+    frozenset(
+        {
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "host",
+            "content-length",
+            "content-type",
+            "transfer-encoding",
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "te",
+            "trailer",
+            "upgrade",
+            "expect",
+            "content-encoding",
+            "accept-encoding",
+            # forwarded to the provider on their own path, which `override` does not reach
+            "anthropic-beta",
+            "anthropic-version",
+            "chatgpt-account-id",
+            "openai-organization",
+        }
+    )
+    | SpecialHeaders.litellm_credential_header_names()
+)
+
+
+def _checked_header_name(value: str, *, field: str, reserved_allowed: bool) -> str:
+    if _HEADER_NAME.fullmatch(value) is None:
+        raise ValueError(f"{field} must be an HTTP header name, got {value!r}")
+    lowered: Final = value.lower()
+    if not reserved_allowed and (
+        lowered in _RESERVED_LLM_API_HEADERS or lowered.startswith(_RESERVED_LLM_API_HEADER_PREFIXES)
+    ):
+        raise ValueError(
+            f"{field} cannot be {value!r}: the proxy, the HTTP client or the provider's integration owns it"
+        )
+    return value
+
+
+class LlmApiHeaderValue(LiteLLMBaseModel):
+    """One ordered entry of an ``LlmApiHeaderMapping``: the first ``match`` that fits the source header sets the
+    header to ``value``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    match: Annotated[str, Field(min_length=1)]
+    value: str
+
+    @field_validator("value")
+    @classmethod
+    def _value_is_a_header_value(cls, value: str) -> str:
+        if _HEADER_VALUE.fullmatch(value) is None:
+            raise ValueError("value must be non-empty printable ASCII, with no line break and no edge space")
+        return value
+
+
+class LlmApiHeaderMapping(LiteLLMBaseModel):
+    """Sets ``header`` on the call to a model group's LLM API from a header of the client request, so a client
+    names itself to a backend by a header it already sends (its ``User-Agent``), and the proxy admin decides what
+    the backend is told.
+
+    The first entry of ``mappings`` whose ``match`` fits ``source_header`` picks ``value``, which the admin wrote:
+    the source header's text is never copied. ``match`` is a case-sensitive shell-style wildcard (``claude-cli/*``)
+    tested against the first characters of the source header. No source header, or no match, sets nothing. A
+    ``header`` the client sent itself (as a request header) is kept unless ``override`` is true, which never
+    forwards the client's own request header of that name to a group the mapping applies to, matched or not.
+
+    The mapping applies to the model groups ``model_group_settings.forward_client_headers_to_llm_api`` covers, for
+    the group the request names. A router fallback keeps or drops the derived header as it does any forwarded
+    client header. The value is a label the client chooses by what it sends, not an identity: the backend must not
+    use it to authorise or to bill.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    header: str
+    source_header: str
+    mappings: Annotated[tuple[LlmApiHeaderValue, ...], Field(min_length=1)]
+    override: bool = False
+
+    @field_validator("header")
+    @classmethod
+    def _header_is_settable(cls, header: str) -> str:
+        return _checked_header_name(header, field="header", reserved_allowed=False)
+
+    @field_validator("source_header")
+    @classmethod
+    def _source_header_is_a_header(cls, source_header: str) -> str:
+        return _checked_header_name(source_header, field="source_header", reserved_allowed=True)
+
+
 class ModelGroupSettings(LiteLLMBaseModel):
     forward_client_headers_to_llm_api: list[str] | None = None
+    llm_api_header_mappings: tuple[LlmApiHeaderMapping, ...] | None = None
+
+    @field_validator("llm_api_header_mappings")
+    @classmethod
+    def _one_mapping_per_header(
+        cls, mappings: tuple[LlmApiHeaderMapping, ...] | None
+    ) -> tuple[LlmApiHeaderMapping, ...] | None:
+        headers: Final = [mapping.header.lower() for mapping in mappings or ()]
+        duplicates: Final = sorted({header for header in headers if headers.count(header) > 1})
+        if duplicates:
+            raise ValueError(f"llm_api_header_mappings has more than one mapping for {', '.join(duplicates)}")
+        return mappings
 
 
 class PreRoutingHookResponse(LiteLLMBaseModel):

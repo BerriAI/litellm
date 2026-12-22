@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import fnmatch
 import hashlib
 import itertools
 import json
@@ -513,6 +514,7 @@ from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_TOOL_TYPE, ANTHROPIC_
 from litellm.types.router import (
     BaggageMappedTagsStamp,
     ForwardedClientHeaders,
+    LlmApiHeaderMapping,
     holds_api_key_secret_reference,
 )
 from litellm.types.services import ServiceTypes
@@ -541,6 +543,8 @@ _HEADERS_THAT_CANNOT_CHANGE_PROVIDER_AUTH: Final = frozenset(
 service_logger_obj: Final = ServiceLogging()  # used for tracking latency on OTEL
 # Bounded dedup for stale-alias warnings (FIFO eviction when over cap).
 _MAX_STALE_ALIAS_WARNING_KEYS: Final = 10_000
+# How much of the source header a `llm_api_header_mappings` entry is matched against.
+_MAX_MAPPED_HEADER_CHARS: Final = 1024
 _STALE_TEAM_ALIAS_WARNING_KEYS: Final[OrderedDict[str, None]] = OrderedDict()
 # Cache the stale alias bypass flag at module load to avoid hot-path secret lookups
 _ENABLE_TEAM_STALE_ALIAS_BYPASS: bool | None = None
@@ -2342,8 +2346,21 @@ def _request_entries(value: object) -> tuple[object, ...]:
         return (value,)
 
 
-def _carries_a_caller_header(headers: object) -> bool:
-    return any(name.lower() not in _HEADERS_THAT_CANNOT_CHANGE_PROVIDER_AUTH for name in _request_fields(headers))
+def _llm_api_header_mappings() -> tuple[LlmApiHeaderMapping, ...]:
+    settings: Final = litellm.model_group_settings
+    return (settings.llm_api_header_mappings or ()) if settings is not None else ()
+
+
+def _carries_a_caller_header(headers: object, *, admin_written: Mapping[str, frozenset[str]] | None = None) -> bool:
+    """Whether `headers` has one that can change how the provider authenticates. `admin_written` maps a lowercased
+    header name to the values an admin wrote for it (`llm_api_header_mappings`): those are labels the proxy derived,
+    not something the caller sent."""
+    written: Final = admin_written or {}
+    return any(
+        name.lower() not in _HEADERS_THAT_CANNOT_CHANGE_PROVIDER_AUTH
+        and not (isinstance(value, str) and value in written.get(name.lower(), frozenset[str]()))
+        for name, value in _request_fields(headers).items()
+    )
 
 
 def _caller_credential_fields(data: Mapping[str, object]) -> tuple[str, ...]:
@@ -2355,7 +2372,13 @@ def _caller_credential_fields(data: Mapping[str, object]) -> tuple[str, ...]:
     carried: Final = {
         "api_key": "api_key" in data,
         "extra_headers": _carries_a_caller_header(data.get("extra_headers")),
-        "headers": _carries_a_caller_header(data.get("headers")),
+        "headers": _carries_a_caller_header(
+            data.get("headers"),
+            admin_written={
+                mapping.header.lower(): frozenset(entry.value for entry in mapping.mappings)
+                for mapping in _llm_api_header_mappings()
+            },
+        ),
         "organization": "organization" in data,
         "provider_specific_header": any(
             _carries_a_caller_header(_request_fields(entry).get("extra_headers"))
@@ -2666,10 +2689,47 @@ class LiteLLMProxyRequestSetup:
                 team_id=user_api_key_dict.team_id,
             )  # handles aliases, wildcards, etc.
         ):
-            _headers: Final = LiteLLMProxyRequestSetup.add_headers_to_llm_call(headers, user_api_key_dict)
+            _overridden: Final = frozenset(
+                mapping.header.lower() for mapping in _llm_api_header_mappings() if mapping.override
+            )
+            _kept: Final = {
+                name: value
+                for name, value in LiteLLMProxyRequestSetup.add_headers_to_llm_call(headers, user_api_key_dict).items()
+                if name.lower() not in _overridden  # `override` never forwards the client's own request header
+            }
+            _headers: Final = {
+                **_kept,
+                **LiteLLMProxyRequestSetup.derive_llm_api_headers(headers=headers, forwarded=_kept),
+            }
             if _headers != {}:
                 data["headers"] = _headers
         return data
+
+    @staticmethod
+    def derive_llm_api_headers(
+        *, headers: Mapping[str, str], forwarded: Mapping[str, str | bytes]
+    ) -> Mapping[str, str]:
+        """
+        The headers `model_group_settings.llm_api_header_mappings` derive from the client request `headers`, for a
+        call to a model group that forwards client headers as `forwarded`. Each value is one the admin wrote: the
+        first entry that fits the source header picks it.
+        """
+        sent: Final = frozenset(name.lower() for name in forwarded)
+        picked: Final = [
+            (mapping, LiteLLMProxyRequestSetup._mapped_header_value(mapping, headers=headers, sent=sent))
+            for mapping in _llm_api_header_mappings()
+        ]
+        return {mapping.header: value for mapping, value in picked if value is not None}
+
+    @staticmethod
+    def _mapped_header_value(
+        mapping: LlmApiHeaderMapping, *, headers: Mapping[str, str], sent: frozenset[str]
+    ) -> str | None:
+        source: Final = LiteLLMProxyRequestSetup._get_case_insensitive_header(headers, mapping.source_header)
+        if source is None or mapping.header.lower() in sent:
+            return None  # nothing to map from, or the client's own header stays (`override` never forwards it)
+        window: Final = source[:_MAX_MAPPED_HEADER_CHARS]
+        return next((entry.value for entry in mapping.mappings if fnmatch.fnmatchcase(window, entry.match)), None)
 
     @staticmethod
     def get_internal_user_header_from_mapping(user_header_mapping: object) -> str | None:
