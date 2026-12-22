@@ -56,7 +56,9 @@ class LangfuseOpenTelemetryV2(OpenTelemetryV2):
         root: Final = request_root_span()
         if root is not None and root.is_recording():
             stamped: Final = LangfuseMapper.trace_attributes(
-                caller_trace_controls(kwargs, langfuse_defaults="request"),
+                caller_trace_controls(
+                    kwargs, langfuse_defaults="request" if internal_call_origin(None, kwargs) is None else None
+                ),
                 as_str(kwargs.get("call_type")) if self._derives_trace_name(root, kwargs) else None,
             )
             room: Final = attribute_budget(root, 0)

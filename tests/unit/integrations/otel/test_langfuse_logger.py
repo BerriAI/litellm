@@ -793,8 +793,8 @@ def test_body_metadata_user_session_and_tags_land_on_the_root_and_the_generation
     ("caller_tags", "cache_hit"), [([], False), (["caller-tag", "user_api_key_alias:team-a"], True)]
 )
 def test_langfuse_default_tags_are_added_to_the_request_and_generation(
-    monkeypatch, metadata_key, caller_tags, cache_hit
-):
+    monkeypatch: pytest.MonkeyPatch, metadata_key: str, caller_tags: list[str], cache_hit: bool
+) -> None:
     monkeypatch.setattr(litellm, "langfuse_default_tags", ["user_api_key_alias", "cache_hit", "missing"])
     logger, exporter = _logger(capture="no_content")
 
@@ -805,12 +805,62 @@ def test_langfuse_default_tags_are_added_to_the_request_and_generation(
         cache_hit=cache_hit,
     )
 
-    request_tags = tuple(dict.fromkeys([*caller_tags, "user_api_key_alias:team-a"]))
+    request_tags: Final = tuple(dict.fromkeys([*caller_tags, "user_api_key_alias:team-a"]))
     assert tuple(root_attrs["langfuse.trace.tags"]) == request_tags
     assert tuple(generation_attrs["langfuse.trace.tags"]) == (*request_tags, f"cache_hit:{cache_hit}")
 
 
-def test_caller_metadata_cannot_override_proxy_values_in_langfuse_default_tags(monkeypatch):
+def test_langfuse_default_tags_respect_redact_user_api_key_info(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "langfuse_default_tags", ["user_api_key_alias", "environment"])
+    monkeypatch.setattr(litellm, "redact_user_api_key_info", True)
+    logger, exporter = _logger(capture="no_content")
+
+    root_attrs, generation_attrs = _run_named_request(
+        logger, exporter, {"metadata": {"user_api_key_alias": "team-a", "environment": "prod"}}
+    )
+
+    for attrs in (root_attrs, generation_attrs):
+        assert tuple(attrs["langfuse.trace.tags"]) == ("environment:prod",)
+
+
+def test_a_key_scoped_langfuse_destination_gets_default_tags_from_a_logger_without_the_langfuse_mapper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "langfuse_default_tags", ["environment"])
+    logger, exporter = _logger(mappers=("genai",))
+    destination: Final = OtelDestination(
+        endpoint="https://team.example.com/api/public/otel", callback_name="langfuse_otel"
+    )
+    token: Final = otel_context.set_request_destinations((destination,))
+    try:
+        _, generation_attrs = _run_named_request(logger, exporter, {"metadata": {"environment": "prod"}})
+    finally:
+        otel_context.reset_request_destinations(token)
+
+    assert tuple(generation_attrs["langfuse.trace.tags"]) == ("environment:prod",)
+
+
+def test_a_litellm_sub_call_keeps_the_caller_tags_on_the_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "langfuse_default_tags", ["proxy_base_url"])
+    monkeypatch.setenv("PROXY_BASE_URL", "http://proxy.test")
+    logger, _ = _logger()
+    root: Final = _start_root(logger)
+
+    for index, litellm_params in enumerate(({"metadata": {"tags": ["caller-tag"]}}, JUDGE_PARAMS)):
+        logger.log_pre_api_call(
+            model="gpt-5.4-mini",
+            messages=[],
+            kwargs={"litellm_call_id": f"call_{index}", "litellm_params": litellm_params, "call_type": "acompletion"},
+        )
+    root.end()
+
+    assert tuple(dict(root.attributes or {})["langfuse.trace.tags"]) == (
+        "caller-tag",
+        "proxy_base_url:http://proxy.test",
+    )
+
+
+def test_caller_metadata_cannot_override_proxy_values_in_langfuse_default_tags(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "langfuse_default_tags", ["model_group", "environment"])
     logger, exporter = _logger(capture="no_content")
 
