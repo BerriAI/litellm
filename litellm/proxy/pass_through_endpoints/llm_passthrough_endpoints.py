@@ -2874,7 +2874,7 @@ async def assemblyai_proxy_route(
         region_name=assembly_region,
     )
 
-    is_upload: Final = is_assemblyai_upload(get_request_route(request))
+    is_upload: Final = is_assemblyai_upload(get_request_route(request), request.headers.get("content-type", ""))
     upload_content_type: Final = request.headers.get("content-type") if is_upload else None
 
     ## check for streaming

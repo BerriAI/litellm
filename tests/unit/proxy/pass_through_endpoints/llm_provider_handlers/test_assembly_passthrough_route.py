@@ -13,7 +13,7 @@ from starlette.types import Message
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy import proxy_server
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import assemblyai_proxy_route
 from litellm.types.utils import StandardLoggingPayload
@@ -223,6 +223,30 @@ async def test_assemblyai_upload_forwards_binary_body_unchanged(
     assert upstream.content == audio
     assert upstream.headers.get("content-type") == content_type
     assert upstream.headers["authorization"] == _KEY
+
+
+@pytest.mark.asyncio
+async def test_assemblyai_multipart_upload_is_refused_instead_of_storing_the_form_wrapper(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", _KEY)
+    upload_route: Final = respx_mock.post("https://api.assemblyai.com/v2/upload").mock(
+        return_value=httpx.Response(200, json={"upload_url": "https://cdn.assemblyai.com/upload/form"})
+    )
+    form: Final = b'--b\r\nContent-Disposition: form-data; name="file"; filename="tone.wav"\r\n\r\nRIFF\r\n--b--\r\n'
+
+    request: Final = _request("POST", "/assemblyai/v2/upload", form, "multipart/form-data; boundary=b")
+
+    with pytest.raises(ProxyException) as refused:
+        _ = await assemblyai_proxy_route(
+            endpoint="v2/upload",
+            request=request,
+            fastapi_response=Response(),
+            user_api_key_dict=await _authenticated(request, monkeypatch),
+        )
+
+    assert str(refused.value.code) == "415", refused.value.message
+    assert upload_route.call_count == 0
 
 
 @pytest.mark.asyncio
