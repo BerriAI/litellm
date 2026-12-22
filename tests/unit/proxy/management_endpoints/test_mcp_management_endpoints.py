@@ -12292,3 +12292,65 @@ def test_deleted_server_names_shared_with_another_server_stay_in_access_groups(m
 
     assert only_answered_by(server("deleted-id", "deleted-alias", "shared-name")) == ("deleted-id", "deleted-alias")
     assert only_answered_by(server("shadowing-id", "shadowing-alias", "config-name")) == ("shadowing-alias",)
+
+
+@pytest.mark.asyncio
+async def test_a_toolset_audit_attributes_only_the_current_writers_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_helpers import audit_logs
+    from litellm.types.mcp_server.mcp_toolset import UpdateMCPToolsetRequest
+
+    client: Final = MagicMock()
+    old: Final = {"toolset_id": "old", "toolset_name": "search", "tools": [], "description": "original"}
+    current: Final = {**old, "description": "another administrator's change"}
+    replica: Final = client.db.litellm_mcptoolsettable
+    replica.find_unique = AsyncMock(return_value=SimpleNamespace(model_dump=lambda: old))
+    tx: Final = client.tx.return_value.__aenter__.return_value
+    tx.execute_raw = AsyncMock()
+    writer: Final = tx.litellm_mcptoolsettable
+    writer.find_unique = AsyncMock(return_value=SimpleNamespace(model_dump=lambda: current))
+    for table in (replica, writer):
+        table.update = AsyncMock(
+            side_effect=lambda where, data: SimpleNamespace(model_dump=lambda: {**current, **data})
+        )
+    logs: Final = AsyncMock()
+    monkeypatch.setattr(audit_logs, "create_audit_log_for_update", logs)
+    monkeypatch.setattr(proxy_server, "prisma_client", client)
+    monkeypatch.setattr(litellm, "store_audit_logs", True)
+
+    await mgmt_endpoints.edit_mcp_toolset(
+        payload=UpdateMCPToolsetRequest(toolset_id="old", toolset_name="lookup"),
+        user_api_key_dict=generate_mock_user_api_key_auth(),
+        litellm_changed_by=None,
+    )
+
+    row: Final = logs.await_args.kwargs["request_data"]
+    assert json.loads(row.before_value) == current
+    assert json.loads(row.updated_values)["changed_fields"] == ["toolset_name"]
+
+
+@pytest.mark.asyncio
+async def test_a_toolset_write_failure_is_not_retried_as_a_snapshot_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.types.mcp_server.mcp_toolset import UpdateMCPToolsetRequest
+
+    client: Final = MagicMock()
+    tx: Final = client.tx.return_value.__aenter__.return_value
+    tx.execute_raw = AsyncMock()
+    row: Final = {"toolset_id": "old", "toolset_name": "search", "tools": []}
+    table: Final = tx.litellm_mcptoolsettable
+    table.find_unique = AsyncMock(return_value=SimpleNamespace(model_dump=lambda: row))
+    table.update = AsyncMock(side_effect=RuntimeError("write failed"))
+    client.db.litellm_mcptoolsettable.update = AsyncMock()
+    monkeypatch.setattr(proxy_server, "prisma_client", client)
+    monkeypatch.setattr(litellm, "store_audit_logs", True)
+
+    with pytest.raises(RuntimeError, match="write failed"):
+        await mgmt_endpoints.edit_mcp_toolset(
+            payload=UpdateMCPToolsetRequest(toolset_id="old", tools=[]),
+            user_api_key_dict=generate_mock_user_api_key_auth(),
+            litellm_changed_by=None,
+        )
+
+    assert table.update.await_count == 1
+    client.db.litellm_mcptoolsettable.update.assert_not_awaited()

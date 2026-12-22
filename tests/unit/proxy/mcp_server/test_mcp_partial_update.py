@@ -907,6 +907,43 @@ def _mock_toolset_prisma():
     return mock_prisma
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["lock", "read", "write", "commit"])
+async def test_toolset_audit_falls_back_only_after_a_failed_snapshot(failure: str) -> None:
+    from typing import Final
+
+    from litellm.proxy.mcp_server.toolset_db import update_mcp_toolset
+    from litellm.types.mcp_server.mcp_toolset import UpdateMCPToolsetRequest
+
+    client: Final = _mock_toolset_prisma()
+    fallback: Final = client.db.litellm_mcptoolsettable.update
+    transaction: Final = client.tx.return_value
+    tx: Final = transaction.__aenter__.return_value
+    tx.execute_raw = AsyncMock()
+    table: Final = tx.litellm_mcptoolsettable
+    table.find_unique = AsyncMock(return_value=None)
+    table.update = AsyncMock(return_value=fallback.return_value)
+    point: Final = {
+        "lock": tx.execute_raw,
+        "read": table.find_unique,
+        "write": table.update,
+        "commit": transaction.__aexit__,
+    }
+    point[failure].side_effect = RuntimeError(failure)
+    request: Final = UpdateMCPToolsetRequest(toolset_id="ts-1", description="updated")
+    if failure in ("lock", "read"):
+        saved: Final = await update_mcp_toolset(client, request, "user", snapshot_before=lambda _: None)
+        assert saved is not None
+        assert transaction.__aexit__.await_args.args[0] is RuntimeError
+        table.update.assert_not_awaited()
+        fallback.assert_awaited_once()
+    else:
+        with pytest.raises(RuntimeError, match=failure):
+            await update_mcp_toolset(client, request, "user", snapshot_before=lambda _: None)
+        table.update.assert_awaited_once()
+        fallback.assert_not_awaited()
+
+
 async def _run_toolset_update(payload: dict) -> dict:
     """The columns PUT /v1/mcp/toolset writes for this payload, minus the audit stamp
     every write carries. The prisma double is injected, so nothing is patched."""
