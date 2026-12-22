@@ -16,11 +16,12 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from itertools import accumulate, chain, count, product, takewhile
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, runtime_checkable
 
+import anyio
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._internal_context import service_target
@@ -38,6 +39,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.internal_call_metadata import without_budget_reservation
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id, without_router_only_kwargs
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported
 from litellm.responses.input_items_query import INPUT_ITEMS_QUERY_KEYS
 from litellm.responses.retrieve_stream_query import without_retrieve_stream_defaults
 from litellm.router_api import RoutingContext
@@ -1670,7 +1672,7 @@ def _generic_silent_snapshot(
         ),
         **({"extra_headers": safe_headers} if safe_headers else {}),
         "litellm_metadata": metadata,
-        "stream": False,
+        "stream": bool(kwargs.get("stream", False)),
     }
 
 
@@ -1698,6 +1700,20 @@ def _adds_guardrails(shadow: Mapping[str, object], ran: Sequence[object]) -> boo
     return any(guardrail not in ran for guardrail in _guardrail_names(shadow.get("guardrails")))
 
 
+@runtime_checkable
+class _AsyncStream(Protocol):
+    def __aiter__(self) -> AsyncIterator[object]: ...
+
+
+async def _drain_silent_stream(stream: _AsyncStream) -> None:
+    try:
+        async for _ in stream:
+            pass
+    finally:
+        with anyio.CancelScope(shield=True):
+            await aclose_if_supported(stream)
+
+
 async def _run_generic_silent(core: EndpointCore, plan: Plan, target: str, kwargs: Mapping[str, object]) -> None:
     from litellm._internal_context import mirrored_call
 
@@ -1706,7 +1722,9 @@ async def _run_generic_silent(core: EndpointCore, plan: Plan, target: str, kwarg
             verbose_router_logger.debug("Silent experiment skipped for model %s: not admitted for this caller", target)
             return
         with mirrored_call():
-            await core.drive(plan, {**kwargs, "model": target})
+            response: Final = await core.drive(plan, {**kwargs, "model": target})
+            if isinstance(response, _AsyncStream):
+                await _drain_silent_stream(response)
     except Exception as error:  # noqa: BLE001  # a background mirror must not fail the primary request
         verbose_router_logger.error("Silent experiment failed for model %s: %s", target, type(error).__name__)
 
