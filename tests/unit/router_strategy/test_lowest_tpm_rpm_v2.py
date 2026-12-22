@@ -792,10 +792,8 @@ def test_return_potential_deployments():
             },
         ],
         "all_deployments": {
-            "dd8e67fce56963bae6a60206b48d3f03faeb43be20cf0fd96a5f39b1a2bbd11d": None,
-            "e13a56981607e1749b1433e6968ffc7df5552540ad3faa44b0b44ba4f3443bfe": None,
-            "dd8e67fce56963bae6a60206b48d3f03faeb43be20cf0fd96a5f39b1a2bbd11d:tpm:02-17": 0,
-            "e13a56981607e1749b1433e6968ffc7df5552540ad3faa44b0b44ba4f3443bfe:tpm:02-17": 0,
+            "dd8e67fce56963bae6a60206b48d3f03faeb43be20cf0fd96a5f39b1a2bbd11d": 0,
+            "e13a56981607e1749b1433e6968ffc7df5552540ad3faa44b0b44ba4f3443bfe": 0,
         },
         "rpm_dict": {
             "dd8e67fce56963bae6a60206b48d3f03faeb43be20cf0fd96a5f39b1a2bbd11d": 1,
@@ -811,6 +809,41 @@ def test_return_potential_deployments():
     )
 
     assert len(potential_deployments) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_a_deployment_id_with_a_colon_is_routed_to_until_its_own_tpm_is_used(sync_mode: bool) -> None:
+    full_id: Final = "anthropic.claude-sonnet-4-5-v1:0"
+    free_id: Final = "anthropic.claude-sonnet-4-5-v1:1"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude",
+                "litellm_params": {
+                    "model": "openai/gpt-4o",
+                    "api_key": "<API_KEY>",
+                    "mock_response": deployment_id,
+                    "tpm": 1000,
+                },
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in (full_id, free_id)
+        ],
+        routing_strategy="usage-based-routing-v2",
+        num_retries=0,
+    )
+    counters, _ = router.lowesttpm_logger_v2.usage_counters(router.model_list)
+    router.lowesttpm_logger_v2.usage.increment_sync(counters[0], 1000, 60)
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    response: Final = (
+        router.completion(model="claude", messages=messages)
+        if sync_mode
+        else await router.acompletion(model="claude", messages=messages)
+    )
+
+    assert response.choices[0].message.content == free_id
 
 
 @pytest.mark.asyncio

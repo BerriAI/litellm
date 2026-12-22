@@ -461,8 +461,6 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             deployment.get("model_info", {}).get("id"): deployment for deployment in healthy_deployments
         }
         for item, item_tpm in all_deployments.items():
-            ## get the item from model list
-            item = item.split(":")[0]
             _deployment = deployment_lookup.get(item)
             if _deployment is None:
                 continue  # skip to next one
@@ -513,10 +511,10 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             return None
 
         tpm_dict = {
-            counter.deployment_id.split(":")[0]: value for counter, value in zip(tpm_counters, tpm_values)
+            counter.deployment_id: value for counter, value in zip(tpm_counters, tpm_values)
         }  # {model_id: 1, ..}
         rpm_dict: Final = {
-            counter.deployment_id.split(":")[0]: value for counter, value in zip(rpm_counters, rpm_values)
+            counter.deployment_id: value for counter, value in zip(rpm_counters, rpm_values)
         }  # {model_id: 1, ..}
 
         if tpm_dict is None:  # base case - none of the deployments have been used
