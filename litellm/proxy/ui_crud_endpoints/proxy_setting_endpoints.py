@@ -822,9 +822,11 @@ class _AllowedIpRemoval:
     after: tuple[JsonValue, ...]
 
 
-def _allowed_ip_removal(ip: str) -> Callable[[object], tuple[object, _AllowedIpRemoval]]:
-    def remove(stored: object) -> tuple[object, _AllowedIpRemoval]:
-        row: Final = _SETTINGS_ROW.validate_python(stored) if isinstance(stored, Mapping) else {}
+def _allowed_ip_removal(ip: str) -> Callable[[object], tuple[object, _AllowedIpRemoval | None]]:
+    def remove(stored: object) -> tuple[object, _AllowedIpRemoval | None]:
+        if not isinstance(stored, Mapping):
+            return None, None
+        row: Final = _SETTINGS_ROW.validate_python(stored)
         before: Final = _ALLOWED_IPS.validate_python(row.get("allowed_ips") or ())
         after: Final = tuple(address for address in before if address != ip)
         kept: Final = {key: value for key, value in row.items() if key != "allowed_ips"}
@@ -931,6 +933,12 @@ async def delete_allowed_ip(
         if stores_settings
         else _allowed_ip_removal(ip_address.ip)({"allowed_ips": list(_allowed_ips)})[1]
     )
+    if removal is None:
+        raise HTTPException(
+            status_code=409,
+            detail="general_settings is missing from the database or is not a JSON object there, "
+            "so the allowed IP was not deleted. Fix that row and try again.",
+        )
     if stores_settings:
         proxy_config.settings.apply_db_row("general_settings", removal.row)
     if "allowed_ips" in removal.row:

@@ -341,6 +341,12 @@ const AdminPanel: React.FC<AdminPanelProps> = ({ proxySettings }) => {
                 <span className="text-sm text-foreground">
                   <Trans i18nKey="adminPanel.page.deleteIp.message" components={{ ip: <>{ipToDelete}</> }} />
                 </span>
+                {allowedIPs.length === 1 && allowedIPs[0] === ipToDelete && (
+                  <Alert variant="warning">
+                    <TriangleAlert />
+                    <AlertDescription>{t("adminPanel.page.deleteIp.lastIpWarning")}</AlertDescription>
+                  </Alert>
+                )}
                 <DialogFooter>
                   <Button className="mx-1" onClick={() => confirmDeleteIP()}>
                     {t("adminPanel.page.deleteIp.confirm")}

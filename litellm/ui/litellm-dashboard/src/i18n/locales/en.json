@@ -6141,7 +6141,8 @@
         "title": "Confirm Delete",
         "message": "Are you sure you want to delete the IP address: <ip/>?",
         "confirm": "Yes",
-        "close": "Close"
+        "close": "Close",
+        "lastIpWarning": "This is the last allowed IP address. Deleting it lets every IP address reach the proxy."
       },
       "uiAccessControlModal": {
         "title": "UI Access Control Settings"

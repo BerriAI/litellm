@@ -278,12 +278,21 @@ describe("AdminPanel", () => {
       mockGetAllowedIPs.mockResolvedValueOnce(["192.168.1.1"]).mockResolvedValue(null);
       await user.click(screen.getByRole("button", { name: /allowed ips/i }));
       await user.click(await screen.findByRole("button", { name: /delete/i }));
-      await user.click(await screen.findByRole("button", { name: "Yes" }));
-      await waitFor(() => {
-        expect(mockDeleteAllowedIP).toHaveBeenCalledWith("test-token", "192.168.1.1");
-        expect(screen.getByText("All IP Addresses Allowed")).toBeInTheDocument();
-      });
+      expect(await screen.findByText(/deleting it lets every ip address reach the proxy/i)).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Yes" }));
+      expect(await screen.findByText("All IP Addresses Allowed")).toBeInTheDocument();
+      expect(mockDeleteAllowedIP).toHaveBeenCalledWith("test-token", "192.168.1.1");
       expect(screen.queryByText("192.168.1.1")).not.toBeInTheDocument();
+    });
+
+    it("should not warn that every address will be allowed when other allowed IPs remain", async () => {
+      const user = userEvent.setup();
+      mockGetAllowedIPs.mockResolvedValue(["192.168.1.1", "10.0.0.1"]);
+      await user.click(screen.getByRole("button", { name: /allowed ips/i }));
+      const [firstDelete] = await screen.findAllByRole("button", { name: /delete/i });
+      await user.click(firstDelete);
+      expect(await screen.findByRole("button", { name: "Yes" })).toBeInTheDocument();
+      expect(screen.queryByText(/deleting it lets every ip address reach the proxy/i)).not.toBeInTheDocument();
     });
 
     it("should handle error when fetching allowed IPs fails", async () => {

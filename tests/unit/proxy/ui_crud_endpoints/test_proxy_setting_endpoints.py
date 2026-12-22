@@ -3627,6 +3627,63 @@ def test_delete_allowed_ip_keeps_other_addresses_blocked_when_the_last_delete_ca
         app.dependency_overrides.pop(user_api_key_auth, None)
 
 
+@pytest.mark.parametrize(
+    "stored_rows",
+    [{}, {"general_settings": ["198.51.100.9"]}, {"general_settings": json.dumps("198.51.100.9")}],
+    ids=["row-missing", "row-is-a-list", "row-is-a-string"],
+)
+def test_delete_allowed_ip_keeps_every_live_setting_when_the_stored_settings_row_is_not_an_object(
+    stored_rows: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    import litellm
+    import litellm.proxy.proxy_server as proxy_server_module
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.auth_utils import _check_valid_ip
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.config_resolvers.settings_store import SettingsStore
+
+    store = SettingsStore("general_settings")
+    store.apply_db_row("general_settings", {"allowed_ips": ["203.0.113.77", "198.51.100.1"], "proxy_batch_write_at": 30})
+    table = _StoredConfigRows(dict(stored_rows))
+    audit_create = AsyncMock()
+    fake_prisma = MagicMock()
+    fake_prisma.db.litellm_auditlog.create = audit_create
+    fake_prisma.writer_db = table
+
+    monkeypatch.setattr(proxy_server_module, "prisma_client", fake_prisma)
+    monkeypatch.setattr(proxy_server_module, "store_model_in_db", True)
+    monkeypatch.setattr(proxy_server_module, "premium_user", True)
+    monkeypatch.setattr(proxy_server_module, "general_settings", store)
+    monkeypatch.setattr(litellm, "store_audit_logs", True)
+    monkeypatch.setattr(proxy_server_module.proxy_config, "settings", store)
+
+    async def _admin_auth():
+        return UserAPIKeyAuth(
+            user_id="config-admin",
+            api_key="hashed-admin-key",
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+        )
+
+    unlisted_caller = MagicMock()
+    unlisted_caller.client.host = "192.0.2.200"
+
+    app.dependency_overrides[user_api_key_auth] = _admin_auth
+    try:
+        resp = client.post("/delete/allowed_ip", json={"ip": "203.0.113.77"})
+        assert resp.status_code == 409, resp.text
+
+        assert store.get("allowed_ips") == ["203.0.113.77", "198.51.100.1"]
+        assert store.get("proxy_batch_write_at") == 30
+        assert _check_valid_ip(store.get("allowed_ips"), unlisted_caller) == (False, "192.0.2.200")
+        assert table.rows == stored_rows
+        audit_create.assert_not_awaited()
+    finally:
+        app.dependency_overrides.pop(user_api_key_auth, None)
+
+
 @pytest.mark.parametrize("route", ["/add/allowed_ip", "/delete/allowed_ip"])
 def test_allowed_ip_routes_refuse_a_config_owned_list_with_a_clear_400(route, monkeypatch):
     from unittest.mock import AsyncMock, MagicMock

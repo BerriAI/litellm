@@ -5842,7 +5842,8 @@
         "title": "确认删除",
         "message": "确定要删除 IP 地址 <ip/> 吗？",
         "confirm": "是",
-        "close": "关闭"
+        "close": "关闭",
+        "lastIpWarning": "这是最后一个允许的 IP 地址。删除后，所有 IP 地址都可以访问代理。"
       },
       "uiAccessControlModal": {
         "title": "UI 访问控制设置"
