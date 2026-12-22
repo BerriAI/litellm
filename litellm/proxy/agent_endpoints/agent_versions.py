@@ -12,18 +12,15 @@ from fastapi import HTTPException
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
-from litellm.proxy.agent_endpoints.agent_registry import announce_committed_save
+from litellm.proxy.agent_endpoints.agent_registry import announced_when_committed
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, seal, unseal
 from litellm.proxy.agent_endpoints.agent_transaction import transaction
 from litellm.proxy.agent_endpoints.change_refusal import Refused, UnreadableRevision
 from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
 from litellm.proxy.utils import PrismaClient
-from litellm.repositories.table_repositories import AgentIdentityRepository
 from litellm.types.agents import AgentResponse
 
 if TYPE_CHECKING:
-    from prisma import models as prisma_models
-
     from litellm.proxy.db.prisma_client import PrismaTransaction
 
 T = TypeVar("T", bound="AgentResponse | Mapping[str, object]")
@@ -166,26 +163,20 @@ async def save_version(
     if not change_requests_enabled():
         return await write(client)
 
-    async def save(tx: PrismaTransaction) -> tuple[T, prisma_models.LiteLLM_AgentIdentity | None]:
+    async def save(tx: PrismaTransaction) -> T:
         bound: Final = cast("PrismaClient", _InTransaction(tx))  # cast-ok: the saves use only db, writer_db and tx
         before: Final = None if agent_id is None else await _read_in_turn(tx, agent_id)
         version: Final = 0 if before is None else await _recorded_version(tx, before)
-        identity: Final = (
-            await AgentIdentityRepository(bound, use_writer=True).table.find_unique(where={"agent_id": agent_id})
-            if before is not None and before.identity_managed
-            else None
-        )
         result: Final = await write(bound)
         saved_id: Final = result.agent_id if isinstance(result, AgentResponse) else str(result["agent_id"])
         await tx.execute_raw(_SET_VERSION, saved_id, version + 1)
         after: Final = await _read(tx, saved_id)
         kind: Final[_Kind] = "delete" if after is None else "admin_create" if before is None else "admin_edit"
         await _append(tx, saved_id, version + 1, kind, actor, None if after is None else after.snapshot())
-        return result, identity
+        return result
 
-    outcome: Final = await transaction(client, save)
+    async with announced_when_committed():
+        outcome: Final = await transaction(client, save)
     if isinstance(outcome, Refused):
         raise HTTPException(status_code=outcome.status, detail=outcome.detail)
-    result, identity = outcome
-    await announce_committed_save(identity, result.identity if isinstance(result, AgentResponse) else None)
-    return result
+    return outcome

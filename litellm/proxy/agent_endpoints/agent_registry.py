@@ -1,10 +1,12 @@
 import asyncio
+import contextlib
 import hashlib
 import json
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict, runtime_checkable
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypeAlias, TypedDict, runtime_checkable
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
@@ -260,13 +262,37 @@ async def _evict_cached_bindings(*identities: _BoundIdentity | None) -> None:
     keys: Final = tuple(
         chain.from_iterable(_binding_cache_keys(identity) for identity in identities if identity is not None)
     )
-    await evict_cached_bindings(user_api_key_cache, keys)
+    await _once_committed(lambda: evict_cached_bindings(user_api_key_cache, keys))
 
 
-async def announce_committed_save(*identities: _BoundIdentity | None) -> None:
-    """Repeats what a save tells the other servers, for one whose transaction has only now committed."""
+_CacheClear: TypeAlias = Callable[[], Awaitable[None]]
+_hold_until_committed: Final[ContextVar[Callable[[_CacheClear], None] | None]] = ContextVar(
+    "hold_until_committed", default=None
+)
+
+
+async def _once_committed(clear: _CacheClear) -> None:
+    hold: Final = _hold_until_committed.get()
+    if hold is None:
+        await clear()
+    else:
+        hold(clear)
+
+
+@contextlib.asynccontextmanager
+async def announced_when_committed() -> AsyncGenerator[None]:
+    """Around a transaction that this module's saves run in: other servers hear of a save, and caches drop what it
+    changed, after the transaction and not inside it. A refused one is announced too, since a commit whose answer was
+    lost may have been stored."""
+    held: Final[list[_CacheClear]] = []  # mutable-ok: the saves inside add to it
+    token: Final = _hold_until_committed.set(held.append)
+    try:
+        yield
+    finally:
+        _hold_until_committed.reset(token)
     await publish_config_change_for_object_type(AgentsRepository.table_name)
-    await _evict_cached_bindings(*identities)
+    for clear in held:
+        await clear()
 
 
 def _registration_conflict(agent: Mapping[str, object], existing_identity: object = None) -> HTTPException:
@@ -809,7 +835,7 @@ class AgentRegistry:
                 tx,  # pyright: ignore[reportArgumentType]  # untyped Prisma client behind the pin
                 agent_id,
             )
-        await invalidate_access_group_caches(touched_access_group_ids)
+        await _once_committed(lambda: invalidate_access_group_caches(touched_access_group_ids))
         await _evict_cached_bindings(existing.identity)
         return deleted_agent.model_dump()
 

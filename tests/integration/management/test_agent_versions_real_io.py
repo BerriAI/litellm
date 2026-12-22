@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Final
+from typing import Final
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -16,7 +16,7 @@ from psycopg.types.json import Jsonb
 from litellm.caching.redis_cache import RedisCache
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_JWTAuth
-from litellm.proxy.agent_endpoints import agent_versions
+from litellm.proxy.agent_endpoints import agent_registry
 from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, unseal
 from litellm.proxy.agent_endpoints.agent_versions import save_version
@@ -26,13 +26,6 @@ from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.database_relay import NthStatementDropRelay, plaintext_database_url
 from tests.integration._support.ports import allocate_port
 from tests.integration._support.prisma_clients import connected_proxy_prisma
-
-if TYPE_CHECKING:
-    from prisma import models as prisma_models
-
-    from litellm.types.proxy.agent_identity import AgentIdentityBinding
-
-    _Identity = prisma_models.LiteLLM_AgentIdentity | AgentIdentityBinding | None
 
 _ISSUER: Final = "https://acme.okta.com/oauth2/default"
 _REGISTRY: Final = AgentRegistry()
@@ -280,12 +273,16 @@ async def test_a_permission_edit_is_saved_with_its_version(client: PrismaClient,
 async def test_a_managed_agent_is_created_rebound_and_deleted(
     client: PrismaClient, agent_database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    announced: Final[list[set[str]]] = []
+    dropped: Final[list[tuple[set[str], object]]] = []
 
-    async def announce(*identities: _Identity) -> None:
-        announced.append({identity.client_id for identity in identities if identity is not None})
+    async def evict(_: object, keys: tuple[tuple[str, str, str], ...]) -> None:
+        stored: Final = _sql(
+            agent_database,
+            'SELECT kind FROM "LiteLLM_AgentRevision" ORDER BY decided_at DESC LIMIT 1',
+        )
+        dropped.append(({key[2] for key in keys if not key[2].startswith("wlp")}, stored[0][0]))
 
-    monkeypatch.setattr(agent_versions, "announce_committed_save", announce)
+    monkeypatch.setattr(agent_registry, "evict_cached_bindings", evict)
     client_id: Final = uuid4().hex
     identity: Final = {
         "provider": "okta",
@@ -305,8 +302,12 @@ async def test_a_managed_agent_is_created_rebound_and_deleted(
         saved.agent_id,
     )
     await _delete(client, saved.agent_id)
-    # cached sign-ins of the identity before and after each save are dropped once it is committed
-    assert announced == [{client_id}, {client_id, f"{client_id}b"}, {f"{client_id}b"}]
+    # cached sign-ins of the identity before and after each save are dropped once another connection sees the save
+    assert dropped == [
+        ({client_id}, "admin_create"),
+        ({client_id, f"{client_id}b"}, "admin_edit"),
+        ({f"{client_id}b"}, "delete"),
+    ]
     assert [row[:2] for row in _history(agent_database, saved.agent_id)] == [
         (1, "admin_create"),
         (2, "admin_edit"),
@@ -316,6 +317,31 @@ async def test_a_managed_agent_is_created_rebound_and_deleted(
     tombstone: Final = 'SELECT count(*) FROM "LiteLLM_RetiredAgent" WHERE original_agent_id = %s'
     assert _sql(agent_database, keys, saved.agent_id) == [(0,)]
     assert _sql(agent_database, tombstone, saved.agent_id) == [(1,)]
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_agents_groups_leave_the_cache_after_the_commit(
+    client: PrismaClient, agent_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saved: Final = await _create(client, AgentConfig(agent_name=_name(), agent_card_params={}))
+    group: Final = f"group-{uuid4().hex[:12]}"
+    _sql(
+        agent_database,
+        'INSERT INTO "LiteLLM_AccessGroupTable" (access_group_id, access_group_name, access_agent_ids, updated_at) '
+        "VALUES (%s, %s, %s, NOW())",
+        group,
+        group,
+        [saved.agent_id, "another"],
+    )
+    members: Final = 'SELECT access_agent_ids FROM "LiteLLM_AccessGroupTable" WHERE access_group_id = %s'
+    seen: Final[list[tuple[tuple[str, ...], object]]] = []
+
+    async def invalidate(group_ids: tuple[str, ...]) -> None:
+        seen.append((tuple(group_ids), _sql(agent_database, members, group)[0][0]))
+
+    monkeypatch.setattr(agent_registry, "invalidate_access_group_caches", invalidate)
+    await _delete(client, saved.agent_id)
+    assert seen == [((group,), ["another"])]
 
 
 def _state(url: str) -> tuple[list[tuple[object, ...]], ...]:

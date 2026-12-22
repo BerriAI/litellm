@@ -87,11 +87,11 @@ async def test_a_fifth_save_waits_for_one_of_four_to_finish(monkeypatch: pytest.
 
 
 class _SlowPrimary:
-    """A primary that records how each transaction ended, and takes ``commit_seconds`` to commit."""
+    """A primary that records how each transaction ended, and commits once ``may_commit`` is set."""
 
-    def __init__(self, commit_seconds: float = 0) -> None:
+    def __init__(self) -> None:
         self.ended: Final[list[str]] = []
-        self.commit_seconds: Final = commit_seconds
+        self.may_commit: Final = asyncio.Event()
         self.writer_db: Final = SimpleNamespace(tx=self.tx)
 
     @contextlib.asynccontextmanager
@@ -105,29 +105,35 @@ class _SlowPrimary:
             await asyncio.sleep(0)
             self.ended.append("rolled back")
             raise
-        await asyncio.sleep(self.commit_seconds)
+        await self.may_commit.wait()
         self.ended.append("committed")
 
 
 @pytest.fixture
-def short_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(agent_transaction, "_DEADLINE_SECONDS", 0.05)
+def no_time_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The deadline passes as soon as everything that can run without waiting has run."""
+    monkeypatch.setattr(agent_transaction, "_DEADLINE_SECONDS", 0)
     monkeypatch.setattr(agent_transaction, "_SLOTS", asyncio.Semaphore(1))
 
 
 @pytest.mark.asyncio
-async def test_a_commit_that_outlasts_the_deadline_is_reported_as_saved(short_deadline: None) -> None:
-    primary: Final = _SlowPrimary(commit_seconds=0.2)
+async def test_a_commit_that_outlasts_the_deadline_is_reported_as_saved(no_time_left: None) -> None:
+    primary: Final = _SlowPrimary()
 
     async def work(_: PrismaTransaction) -> str:
         return "saved"
 
-    assert await transaction(cast("PrismaClient", primary), work) == "saved"
+    save: Final = asyncio.create_task(transaction(cast("PrismaClient", primary), work))
+    for _ in range(50):
+        await asyncio.sleep(0)
+    assert not save.done()
+    primary.may_commit.set()
+    assert await save == "saved"
     assert primary.ended == ["committed"]
 
 
 @pytest.mark.asyncio
-async def test_work_that_outlasts_the_deadline_is_refused_once_it_is_rolled_back(short_deadline: None) -> None:
+async def test_work_that_outlasts_the_deadline_is_refused_once_it_is_rolled_back(no_time_left: None) -> None:
     primary: Final = _SlowPrimary()
     client: Final = cast("PrismaClient", primary)
 
@@ -140,6 +146,7 @@ async def test_work_that_outlasts_the_deadline_is_refused_once_it_is_rolled_back
     refused: Final = Refused("store_unavailable", "The database is unavailable. Try again.")
     assert await asyncio.gather(transaction(client, work), transaction(client, work)) == [refused, refused]
     assert primary.ended == ["rolled back"]
+    primary.may_commit.set()
     assert await transaction(client, quick) == "saved"
 
 
