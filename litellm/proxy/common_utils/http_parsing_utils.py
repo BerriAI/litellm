@@ -67,9 +67,9 @@ _FORM_FALLBACK_FIELDS: Final[frozenset[str]] = frozenset(
 _FORM_FALLBACK_LIST: Final = TypeAdapter(list[object])
 _FORM_ROUTING_NUMBERS: Final[Mapping[str, TypeAdapter[int] | TypeAdapter[float]]] = MappingProxyType(
     {
-        "num_retries": TypeAdapter(int),
-        "max_retries": TypeAdapter(int),
-        "cooldown_time": TypeAdapter(Annotated[float, Field(allow_inf_nan=False)]),
+        "num_retries": TypeAdapter(Annotated[int, Field(ge=0)]),
+        "max_retries": TypeAdapter(Annotated[int, Field(ge=0)]),
+        "cooldown_time": TypeAdapter(Annotated[float, Field(ge=0, allow_inf_nan=False)]),
     }
 )
 _URL_MODEL_DISPATCH_MARKER: Final = "__litellm_url_model_dispatch__"
@@ -627,12 +627,12 @@ def parse_form_fallbacks(raw_fallbacks: str) -> Sequence[object] | str:
 
 def parse_form_routing_number(field: str, raw_value: str) -> int | float:
     """A form field the router reads as a number. A form carries it as text, and text reaching the
-    router fails the request with a 500, so text that is not a number is a 400 naming the field."""
+    router fails the request with a 500, so text that is not a non-negative number is a 400 naming the field."""
     try:
         return _FORM_ROUTING_NUMBERS[field].validate_python(raw_value)
     except ValidationError:
         raise ProxyException(
-            message=f"Invalid form payload: {field} must be a number",
+            message=f"Invalid form payload: {field} must be a non-negative number",
             type="invalid_request_error",
             param=field,
             code=status.HTTP_400_BAD_REQUEST,
