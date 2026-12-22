@@ -200,14 +200,6 @@
    [
     "ReadError",
     null
-   ],
-   [
-    "ClientPayloadError",
-    null
-   ],
-   [
-    "ContentLengthError",
-    null
    ]
   ]
  },
