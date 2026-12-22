@@ -8,7 +8,6 @@ the same precedence and the same oddities. Nothing here reads a Python router.
 """
 
 import dataclasses
-import math
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from functools import cache, partial
 from itertools import product
@@ -45,6 +44,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     metadata_defaults_under_request,
     request_user_api_key_auth,
 )
+from litellm.litellm_core_utils.stream_ttft_timeout import stream_ttft_seconds
 from litellm.litellm_core_utils.tool_fields import TOOL_FIELDS, drop_policy
 from litellm.responses.retrieve_stream_query import requests_streamed_retrieval, without_retrieve_stream_defaults
 from litellm.router_api import deployment_id as generate_deployment_id
@@ -441,19 +441,9 @@ def stream_timeout(shaping: Shaping, kwargs: Mapping[str, object], data: Mapping
     )
 
 
-def _stream_ttft_seconds(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        return None
-    try:
-        seconds: Final = float(value)
-    except (ValueError, OverflowError):
-        return None
-    return seconds if math.isfinite(seconds) and seconds > 0 else None
-
-
 def is_requested_stream_ttft_timeout(value: object) -> bool:
     """Only a positive finite number overrides the deployment value, as a request's ``stream_timeout`` does."""
-    return _stream_ttft_seconds(value) is not None
+    return stream_ttft_seconds(value) is not None
 
 
 @cache
@@ -466,11 +456,11 @@ def _warn_unusable_deployment_stream_ttft_timeout(value: str) -> None:
 
 
 def stream_ttft_timeout(kwargs: Mapping[str, object], deployment_params: Mapping[str, object]) -> float | None:
-    requested: Final = _stream_ttft_seconds(kwargs.get("stream_ttft_timeout"))
+    requested: Final = stream_ttft_seconds(kwargs.get("stream_ttft_timeout"))
     if requested is not None:
         return requested
     configured: Final = deployment_params.get("stream_ttft_timeout")
-    seconds: Final = _stream_ttft_seconds(configured)
+    seconds: Final = stream_ttft_seconds(configured)
     if seconds is None and configured is not None:
         _warn_unusable_deployment_stream_ttft_timeout(repr(configured))
     return seconds

@@ -25,6 +25,7 @@ from litellm.cost.shared.model_resolution import (
 )
 from litellm.litellm_core_utils.aws_partition import get_bedrock_host_region
 from litellm.litellm_core_utils.call_kwargs import optional_str
+from litellm.litellm_core_utils.stream_ttft_timeout import stream_ttft_seconds
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, bedrock_bearer_token, sign_aws_request
 from litellm.llms.bedrock.common_utils import (
     BedrockModelInfo,
@@ -381,13 +382,11 @@ def _invoked_profile_arn(model: str, invoked_model_id: object) -> re.Match[str] 
 
 
 def waits_for_profile_lookup(stream: object, call_kwargs: Mapping[str, object]) -> bool:
-    first_output_due: Final = call_kwargs.get("stream_ttft_timeout")
-    has_first_output_deadline: Final = (
-        isinstance(first_output_due, int | float)
-        and not isinstance(first_output_due, bool)
-        and 0 < first_output_due < math.inf
+    configured_first_output_deadline: Final = (
+        stream_ttft_seconds(call_kwargs.get("stream_ttft_timeout")) is not None
+        and call_kwargs.get("client_side_stream_ttft_timeout") is not True
     )
-    return not (bool(stream) and has_first_output_deadline)
+    return not (bool(stream) and configured_first_output_deadline)
 
 
 def application_profile_pricing(
