@@ -63,7 +63,7 @@ class ClarifaiConfig(OpenAIGPTConfig):
     def get_models(
         self, api_key: str | None = None, api_base: str | None = None
     ) -> list[str]:  # mutable-ok: matches get_models' list[str] contract shared by every provider override
-        if not api_base:
+        if not (api_base and api_base.strip()):
             return []
         return self._fetch_model_ids(api_base=api_base, bearer_token=self.get_api_key() if api_key is None else api_key)
 

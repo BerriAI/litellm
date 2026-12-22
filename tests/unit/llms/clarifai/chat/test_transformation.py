@@ -74,9 +74,15 @@ def test_transform_response_reports_an_unparseable_body_as_an_openai_error():
     assert exc_info.value.status_code == 502
 
 
-@pytest.mark.parametrize("deployment_api_key", ["clarifai-deployment-pat", None])
+@pytest.mark.parametrize(
+    ("deployment_api_key", "deployment_api_base"),
+    [("clarifai-deployment-pat", None), (None, None), ("clarifai-deployment-pat", "   ")],
+)
 def test_live_model_listing_sends_no_request_without_an_explicit_api_base(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, deployment_api_key: str | None
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_api_key: str | None,
+    deployment_api_base: str | None,
 ):
     monkeypatch.setenv("CLARIFAI_API_KEY", "clarifai-env-pat")
     monkeypatch.setenv("OPENAI_API_KEY", "openai-env-key")
@@ -86,7 +92,7 @@ def test_live_model_listing_sends_no_request_without_an_explicit_api_base(
     models: Final = get_valid_models(
         check_provider_endpoint=True,
         custom_llm_provider="clarifai",
-        litellm_params=LiteLLM_Params(model="clarifai/*", api_key=deployment_api_key),
+        litellm_params=LiteLLM_Params(model="clarifai/*", api_key=deployment_api_key, api_base=deployment_api_base),
     )
 
     assert models == []
