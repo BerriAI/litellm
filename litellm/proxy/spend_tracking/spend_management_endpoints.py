@@ -1699,7 +1699,7 @@ async def get_global_spend_report(
                 start_date_obj, end_date_obj, team_id, customer_id, prisma_client
             )
         if group_by == "team":
-            return await get_spend_by_team(start_date_obj, end_date_obj, team_id, prisma_client)
+            return await get_spend_by_team(start_date_obj, end_date_obj, team_id, prisma_client, customer_id)
 
         elif group_by == "customer":
             sql_query = """
@@ -1717,6 +1717,8 @@ async def get_global_spend_report(
                 WHERE
                     sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
                     AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
+                    AND ($3::text IS NULL OR sl.team_id = $3)
+                    AND ($4::text IS NULL OR sl.end_user = $4)
                 GROUP BY
                     date_trunc('day', sl."startTime"),
                     customer,
@@ -1754,7 +1756,9 @@ async def get_global_spend_report(
                 group_by_day;
                 """
 
-            db_response = await _query_spend_logs(prisma_client, sql_query, start_date_obj, end_date_obj)
+            db_response = await _query_spend_logs(
+                prisma_client, sql_query, start_date_obj, end_date_obj, team_id, customer_id
+            )
             return db_response
         elif group_by == "api_key":
             sql_query = """
@@ -1770,6 +1774,8 @@ async def get_global_spend_report(
                     WHERE
                         sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
                         AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
+                        AND ($3::text IS NULL OR sl.team_id = $3)
+                        AND ($4::text IS NULL OR sl.end_user = $4)
                     GROUP BY
                         sl.api_key,
                         sl.model
@@ -1792,7 +1798,9 @@ async def get_global_spend_report(
                 ORDER BY
                     total_cost DESC;
             """
-            db_response = await _query_spend_logs(prisma_client, sql_query, start_date_obj, end_date_obj)
+            db_response = await _query_spend_logs(
+                prisma_client, sql_query, start_date_obj, end_date_obj, team_id, customer_id
+            )
             return db_response
 
     except HTTPException:
@@ -4136,7 +4144,7 @@ async def global_spend_key_internal_user(user_api_key_dict: UserAPIKeyAuth, limi
     include_in_schema=False,
 )
 async def global_spend_keys(
-    limit: int = fastapi.Query(
+    limit: int | None = fastapi.Query(
         default=None,
         description="Number of keys to get. Will return Top 'n' keys.",
     ),
@@ -4149,12 +4157,20 @@ async def global_spend_keys(
     """
     from litellm.proxy.proxy_server import prisma_client
 
+    if limit is not None and limit < 1:
+        raise HTTPException(
+            status_code=422,
+            detail={"error": f"Invalid limit: {limit}, error: Limit must be greater than 0"},
+        )
+
     response: Sequence[Mapping[str, object]]
     if (
         user_api_key_dict.user_role == LitellmUserRoles.INTERNAL_USER
         or user_api_key_dict.user_role == LitellmUserRoles.INTERNAL_USER_VIEW_ONLY
     ):
-        response = await global_spend_key_internal_user(user_api_key_dict=user_api_key_dict)
+        response = await global_spend_key_internal_user(
+            user_api_key_dict=user_api_key_dict, limit=10 if limit is None else limit
+        )
 
         return response
     if prisma_client is None:
@@ -4164,14 +4180,8 @@ async def global_spend_keys(
     if limit is None:
         response = await _query_raw(prisma_client, sql_query)
         return response
-    try:
-        limit = int(limit)
-        if limit < 1:
-            raise ValueError("Limit must be greater than 0")
-        sql_query = """SELECT * FROM "Last30dKeysBySpend" LIMIT $1 ;"""
-        response = await _query_raw(prisma_client, sql_query, limit)
-    except ValueError as e:
-        raise HTTPException(status_code=422, detail={"error": f"Invalid limit: {limit}, error: {e}"}) from e
+    sql_query = """SELECT * FROM "Last30dKeysBySpend" LIMIT $1 ;"""
+    response = await _query_raw(prisma_client, sql_query, limit)
 
     return response
 
