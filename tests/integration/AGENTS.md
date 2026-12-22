@@ -2,6 +2,28 @@
 
 Real proxy, Postgres, Redis, scripted upstream. `README.md` has shards and CI wiring
 
+## Prove with it, don't commit it
+
+Write an integration test whenever it helps prove a change. Name the file `test_scratch_<topic>.py` in the
+domain directory. Git ignores that name and `run.py` still runs it:
+
+```bash
+uv run --no-sync python tests/integration/run.py accounting tests/integration/spend/test_scratch_retry_spend.py
+```
+
+Run it red on the merge base and green on the head, then paste the test and both results into the PR body
+
+A committed test is one the whole team triages every time it breaks, and most of those breaks are a deliberate
+change making an old expectation stale. Commit one only when all three are true:
+
+- if it broke in production, someone would get in who should not, be billed wrong, lose data, or have an outage
+- the failure needs the real proxy, Postgres, or Redis, so no unit test can catch it
+- no committed test already goes red for it. If one covers the area, add a case to it instead of a new function
+
+Then put the reason on the `def` line, `# test-quality-ok: <the production failure this catches>`. TQ013 in
+`litellm/scripts/check_test_quality.py` fails a branch that adds to the count without one. Removing a test
+makes room for another
+
 ## What good looks like
 
 The root example is from here. The spend row lands async: poll, never sleep
@@ -36,7 +58,7 @@ the files in `GITHUB_FILES` in `run.py`. `test-integration.yml` runs the same gr
 and on a pull request when someone adds the `run-ci` label. These jobs do not run every pull request, so a new file here
 first runs on main after its PR merges, or earlier if the PR gets `run-ci`. Wanting a file to run before merge
 is no reason to change CI, and a new
-dedicated workflow for it is the same mistake as a shared shard. Write the file, leave `GITHUB_FILES` and
+dedicated workflow for it is the same mistake as a shared shard. When a file meets the bar above, leave `GITHUB_FILES` and
 every workflow alone, and tell the user it first runs on main. `GITHUB_FILES` is only for a file that
 needs what GitHub Actions groups cannot give it, like the images `image-scan.yml` builds. `test_roi_observed.py` previously needed a dedicated plain pytest
 job and now has no CI owner. It is listed explicitly in the coverage allowlist. Add a file to `GITHUB_FILES` only when needed,

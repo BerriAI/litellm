@@ -644,6 +644,7 @@ _VIOLATING_SNIPPETS: Final = MappingProxyType(
             "tests/integration/_support/snippet.py",
             "def port():\n    probe.bind(('127.0.0.1', 0))\n    return probe.getsockname()[1]\n",
         ),
+        "TQ013": ("tests/integration/spend/test_snippet.py", "def test_spend():\n    assert spend() == 3\n"),
     }
 )
 
@@ -688,7 +689,7 @@ _CHAOS_TEST: Final = "tests/integration/observability/test_snippet.py"
 
 
 def _chaos_codes(tmp_path, source, name=_CHAOS_TEST):
-    return [v.code for v in checker.check_file(_written(tmp_path, source, name))]
+    return [v.code for v in checker.check_file(_written(tmp_path, source, name)) if v.code != "TQ013"]
 
 
 @pytest.mark.parametrize(
@@ -827,3 +828,47 @@ def test_the_wall_clock_rule_only_applies_to_integration_tests_outside_the_harne
     source = "def test_fast():\n    elapsed = run()\n    assert elapsed < 2\n"
     assert _chaos_codes(tmp_path, source, "tests/unit/test_snippet.py") == []
     assert _chaos_codes(tmp_path, source, "tests/integration/_support/timing.py") == []
+
+
+_COMMITTED_INTEGRATION_TESTS: Final = (
+    "import pytest\n\n\n"
+    "@pytest.mark.parametrize('n', (1, 2, 3))\n"
+    "def test_first(n):\n    assert spend(n) == n\n\n\n"
+    "def _helper():\n    return 1\n\n\n"
+    "class TestSpend:\n    async def test_second(self):\n        assert await spend(2) == 2\n"
+)
+
+
+def test_each_committed_integration_test_function_counts_once(tmp_path):
+    path: Final = _written(tmp_path, _COMMITTED_INTEGRATION_TESTS, "tests/integration/spend/test_snippet.py")
+    assert [(v.code, v.line) for v in checker.check_file(path)] == [("TQ013", 5), ("TQ013", 14)]
+
+
+@pytest.mark.parametrize(
+    "name",
+    (
+        "tests/integration/spend/test_scratch_snippet.py",
+        "tests/integration/_support/test_snippet.py",
+        "tests/unit/test_snippet.py",
+        "tests/e2e/test_snippet.py",
+    ),
+)
+def test_scratch_harness_and_other_tier_tests_do_not_count_as_committed_integration_tests(tmp_path, name):
+    assert checker.check_file(_written(tmp_path, _COMMITTED_INTEGRATION_TESTS, name)) == ()
+
+
+def test_a_committed_integration_test_needs_a_written_reason(tmp_path):
+    name: Final = "tests/integration/spend/test_snippet.py"
+    reasoned: Final = "def test_spend():  # test-quality-ok: a lost row underbills and needs real Postgres\n    assert spend() == 3\n"
+    bare: Final = "def test_spend():  # test-quality-ok\n    assert spend() == 3\n"
+    assert checker.check_file(_written(tmp_path, reasoned, name)) == ()
+    assert [v.code for v in checker.check_file(_written(tmp_path, bare, name))] == ["TQ013"]
+
+
+def test_git_ignores_the_scratch_file_name_the_checker_skips():
+    scratch: Final = f"tests/integration/spend/{checker.SCRATCH_TEST_PREFIX}snippet.py"
+    ignored: Final = subprocess.run(["git", "check-ignore", "-q", "--no-index", scratch], cwd=_REPO_ROOT)
+    kept: Final = subprocess.run(
+        ["git", "check-ignore", "-q", "--no-index", "tests/integration/spend/test_snippet.py"], cwd=_REPO_ROOT
+    )
+    assert (ignored.returncode, kept.returncode) == (0, 1)

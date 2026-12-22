@@ -4,6 +4,10 @@ Nothing on the other side of the call: `tests/unit`. A proxy we start with an up
 `tests/integration`. Someone else's service with real credentials: `tests/e2e`. Tests of that harness
 itself, no proxy at all: `tests/e2e_harness`. Two fit, split it
 
+That says where a test runs, not whether it gets committed. Commit unit tests. An integration test proves
+your change from a git-ignored `test_scratch_*.py` file and stays out of the PR unless it meets the bar in
+`tests/integration/AGENTS.md`
+
 ## What good looks like
 
 Red when the claim in the name is broken. Prove it: mutate the behaviour, red. Restore, green. Put the
