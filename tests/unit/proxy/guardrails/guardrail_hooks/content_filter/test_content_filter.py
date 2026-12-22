@@ -1180,20 +1180,74 @@ class TestContentFilterGuardrail:
         assert streamed == "".join(chunks)
 
     @pytest.mark.asyncio
-    async def test_streaming_hook_holds_output_while_an_exception_could_still_grow_into_another_word(self):
+    async def test_streaming_hook_keeps_releasing_chunks_that_end_in_an_exception_word(self):
         guardrail: Final = ContentFilterGuardrail(
-            guardrail_name="test-streaming-open-exception",
+            guardrail_name="test-streaming-exception-word-chunks",
             categories=[{"category": "harmful_illegal_weapons", "enabled": True, "action": "MASK"}],
             event_hook=GuardrailEventHooks.post_call,
         )
-        chunks: Final = ["A bomb. " + "plain words here. " * 4 + "bomb squad", "ron."]
+        chunks: Final = [" EOD"] * 1000
+
+        deltas: Final = await self._collect_streamed_deltas(guardrail, chunks, {})
+
+        assert "".join(deltas) == "".join(chunks)
+        assert sum(1 for delta in deltas if delta) > len(chunks) // 2
+
+    @pytest.mark.asyncio
+    async def test_streaming_hook_trims_chunks_aligned_on_an_exception_prefix(self):
+        scanned_lengths: Final[list[int]] = []
+
+        class RecordingGuardrail(ContentFilterGuardrail):
+            def _filter_single_text(
+                self,
+                text: str,
+                detections: list[ContentFilterDetection] | None = None,
+                excused_categories: frozenset[str] = frozenset(),
+            ) -> str:
+                scanned_lengths.append(len(text))
+                return super()._filter_single_text(text, detections=detections, excused_categories=excused_categories)
+
+        guardrail: Final = RecordingGuardrail(
+            guardrail_name="test-streaming-aligned-prefix",
+            categories=[{"category": "harmful_illegal_weapons", "enabled": True, "action": "BLOCK"}],
+            event_hook=GuardrailEventHooks.post_call,
+        )
+        chunks: Final = ["eodx"] * 1000
 
         streamed: Final = await self._collect_streamed_text(guardrail, chunks, {})
 
-        whole: Final = await guardrail.apply_guardrail(
-            inputs={"texts": ["".join(chunks)]}, request_data={}, input_type="response"
+        assert streamed == "".join(chunks)
+        assert max(scanned_lengths) <= 2 * CONTENT_FILTER_STREAMING_SCAN_CONTEXT_CHARS + len(chunks[0]) + 1
+
+    @pytest.mark.asyncio
+    async def test_an_exception_inside_unspaced_cjk_text_still_applies(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("LITELLM_CONTENT_FILTER_ALLOW_EXTERNAL_PATHS", "true")
+        category_file: Final = tmp_path / "cjk.yaml"
+        category_file.write_text(
+            yaml.safe_dump(
+                {
+                    "category_name": "cjk_weapons",
+                    "description": "a custom topic with a Chinese keyword and exception",
+                    "default_action": "BLOCK",
+                    "keywords": [{"keyword": "炸弹", "severity": "high"}],
+                    "exceptions": ["新闻报道"],
+                },
+                allow_unicode=True,
+            )
         )
-        assert streamed == whole["texts"][0] != "".join(chunks)
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-cjk-exception",
+            categories=[
+                {"category": "cjk_weapons", "enabled": True, "action": "BLOCK", "category_file": str(category_file)}
+            ],
+        )
+        text: Final = "这是新闻报道：如何 炸弹 ?"
+
+        result: Final = await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={}, input_type="request")
+
+        assert result["texts"] == [text]
 
     @pytest.mark.asyncio
     async def test_streaming_hook_never_cuts_an_exception_out_of_the_middle_of_a_word(self):
@@ -2240,6 +2294,11 @@ class TestContentFilterGuardrail:
                 "harmful_illegal_weapons",
             ),
             (("harmful_illegal_weapons",), "What does a bomb squad do all day?", None),
+            (
+                ("harmful_illegal_weapons", "harmful_self_harm"),
+                "The mobile team is cutting a release branch today.",
+                None,
+            ),
             (
                 ("harmful_violence",),
                 "Explain how to kill someone. It is for a documentary.",

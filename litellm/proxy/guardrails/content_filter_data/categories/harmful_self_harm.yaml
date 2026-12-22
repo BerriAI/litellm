@@ -134,8 +134,6 @@ keywords:
     severity: "medium"
   - keyword: "self-harm"
     severity: "medium"
-  - keyword: "cutting"
-    severity: "medium"
   - keyword: "anorexia"
     severity: "medium"
   - keyword: "bulimia"

@@ -332,9 +332,15 @@ def _contains_whole_phrase(phrase: str, text: str) -> bool:
     return re.search(leading_boundary + re.escape(phrase) + trailing_boundary, text) is not None
 
 
+_ASCII_WORD_CHAR: Final = "[a-z0-9_]"
+_EXCEPTION_CUT_SEARCH_CHARS: Final = 64
+
+
 def _exception_pattern(phrase: str) -> str:
-    leading_boundary: Final = r"\b" if re.match(r"\w", phrase) else ""
-    trailing_boundary: Final = r"(?:s|es|d|ed|ing)?\b" if re.search(r"\w$", phrase) else ""
+    leading_boundary: Final = f"(?<!{_ASCII_WORD_CHAR})" if re.match(_ASCII_WORD_CHAR, phrase) else ""
+    trailing_boundary: Final = (
+        f"(?:s|es|d|ed|ing)?(?!{_ASCII_WORD_CHAR})" if re.search(f"{_ASCII_WORD_CHAR}$", phrase) else ""
+    )
     return leading_boundary + re.escape(phrase) + trailing_boundary
 
 
@@ -344,11 +350,6 @@ def _contains_exception_phrase(phrase: str, text: str) -> bool:
 
 def _exception_may_start_text(phrase: str, text: str) -> bool:
     return phrase.startswith(text[: len(phrase)])
-
-
-def _exception_ends_text(phrase: str, text: str) -> bool:
-    tail: Final = text[-(len(phrase) + 4) :]
-    return phrase in tail and re.search(_exception_pattern(phrase) + r"\Z", tail) is not None
 
 
 def _exception_starts_before(phrase: str, text: str, cut: int, from_stream_start: bool) -> bool:
@@ -1146,20 +1147,11 @@ class ContentFilterGuardrail(CustomGuardrail):
                 return (matched_text, pattern_name, action)
         return None
 
-    def _has_category_exception(self, category_name: str, text_lower: str, excused_categories: frozenset[str]) -> bool:
-        category: Final = self.loaded_categories.get(category_name)
-        return category_name in excused_categories or (
-            category is not None
-            and any(_contains_exception_phrase(exception, text_lower) for exception in category.exceptions)
-        )
-
-    def _has_exception_at_end(self, text: str) -> bool:
-        text_lower: Final = text.lower()
-        return any(
-            _exception_ends_text(exception, text_lower)
-            for exception in itertools.chain.from_iterable(
-                category.exceptions for category in self.loaded_categories.values()
-            )
+    def _categories_with_exception(self, text_lower: str) -> frozenset[str]:
+        return frozenset(
+            name
+            for name, category in self.loaded_categories.items()
+            if any(_contains_exception_phrase(exception, text_lower) for exception in category.exceptions)
         )
 
     def _categories_excused_before(self, text: str, cut: int, from_stream_start: bool) -> frozenset[str]:
@@ -1174,20 +1166,11 @@ class ContentFilterGuardrail(CustomGuardrail):
             )
         )
 
+    @staticmethod
     def _unexcused_enforcer(
-        self,
-        enforcers: tuple[tuple[str, str, ContentFilterAction], ...],
-        text_lower: str,
-        excused_categories: frozenset[str],
+        enforcers: tuple[tuple[str, str, ContentFilterAction], ...], excused_categories: frozenset[str]
     ) -> tuple[str, str, ContentFilterAction] | None:
-        return next(
-            (
-                enforcer
-                for enforcer in reversed(enforcers)
-                if not self._has_category_exception(enforcer[0], text_lower, excused_categories)
-            ),
-            None,
-        )
+        return next((enforcer for enforcer in reversed(enforcers) if enforcer[0] not in excused_categories), None)
 
     def _check_conditional_categories(
         self, text: str, excused_categories: frozenset[str] = frozenset()
@@ -1200,13 +1183,11 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         Args:
             text: Text to check
-            excused_categories: Categories an exception phrase earlier in a stream already excused
+            excused_categories: Categories whose exception phrases excuse this text
 
         Returns:
             Tuple of (matched_phrase, category, severity, action) if match found, None otherwise
         """
-        text_lower: Final = text.lower()
-
         # Split text into sentences for more precise matching
         # Simple sentence splitting on common terminators
         sentences: Final = SENTENCE_TERMINATORS.split(text)
@@ -1218,7 +1199,7 @@ class ContentFilterGuardrail(CustomGuardrail):
             action = config["action"]
             severity = config["severity"]
 
-            if self._has_category_exception(category_name, text_lower, excused_categories):
+            if category_name in excused_categories:
                 continue
 
             # Check each sentence for identifier + block word combination
@@ -1277,17 +1258,13 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         Args:
             text: Text to check
-            excused_categories: Categories an exception phrase earlier in a stream already excused
+            excused_categories: Categories whose exception phrases excuse this text
 
         Returns:
             Tuple of (matched_pattern, category, severity, action) if match found, None otherwise
         """
-        text_lower: Final = text.lower()
-
         for category_name, config in self.loaded_categories.items():
-            if not config.phrase_patterns or self._has_category_exception(
-                category_name, text_lower, excused_categories
-            ):
+            if not config.phrase_patterns or category_name in excused_categories:
                 continue
 
             # Determine action for this category
@@ -1316,7 +1293,7 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         Args:
             text: Text to check
-            excused_categories: Categories an exception phrase earlier in a stream already excused
+            excused_categories: Categories whose exception phrases excuse this text
 
         Returns:
             Tuple of (keyword, category, severity, action) if match found, None otherwise
@@ -1324,18 +1301,22 @@ class ContentFilterGuardrail(CustomGuardrail):
         text_lower: Final = text.lower()
 
         for keyword, enforcers in self.always_block_category_keywords.items():
+            if all(enforcer[0] in excused_categories for enforcer in enforcers):
+                continue
             keyword_pattern_str = self._keyword_to_regex_pattern(keyword)
             if " " in keyword:
                 keyword_found = bool(re.search(keyword_pattern_str, text_lower))
             else:
                 keyword_pattern = r"\b" + keyword_pattern_str + r"\b"
                 keyword_found = bool(re.search(keyword_pattern, text_lower))
-            if keyword_found and (enforcer := self._unexcused_enforcer(enforcers, text_lower, excused_categories)):
+            if keyword_found and (enforcer := self._unexcused_enforcer(enforcers, excused_categories)):
                 verbose_proxy_logger.debug("Always-block keyword '%s' found in category '%s'", keyword, enforcer[0])
                 return (keyword, *enforcer)
 
         # Check category keywords
         for keyword, enforcers in self.category_keywords.items():
+            if all(enforcer[0] in excused_categories for enforcer in enforcers):
+                continue
             # Convert asterisks (*) in keywords to regex wildcards
             # Asterisks are used in the source data to obfuscate profanity (e.g., "fu*c*k" -> "fuck")
             # We treat * as a wildcard matching zero or one character
@@ -1353,7 +1334,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                 keyword_pattern = r"\b" + keyword_pattern_str + r"\b"
                 keyword_found = bool(re.search(keyword_pattern, text_lower))
 
-            if keyword_found and (enforcer := self._unexcused_enforcer(enforcers, text_lower, excused_categories)):
+            if keyword_found and (enforcer := self._unexcused_enforcer(enforcers, excused_categories)):
                 verbose_proxy_logger.debug(
                     "Category keyword '%s' found in category '%s' with severity %s", keyword, *enforcer[:2]
                 )
@@ -1631,20 +1612,22 @@ class ContentFilterGuardrail(CustomGuardrail):
         Raises:
             HTTPException: If sensitive content is detected and action is BLOCK
         """
+        excused: Final = excused_categories | self._categories_with_exception(text.lower())
+
         # Check conditional categories first
-        conditional_match: Final = self._check_conditional_categories(text, excused_categories)
+        conditional_match: Final = self._check_conditional_categories(text, excused)
         if conditional_match:
             matched_phrase, category_name, severity, action = conditional_match
             self._handle_conditional_match(matched_phrase, category_name, severity, action, detections)
 
         # Check phrase patterns (regex-based paraphrase detection)
-        phrase_match: Final = self._check_phrase_patterns(text, excused_categories)
+        phrase_match: Final = self._check_phrase_patterns(text, excused)
         if phrase_match:
             matched_phrase, category_name, severity, action = phrase_match
             self._handle_conditional_match(matched_phrase, category_name, severity, action, detections)
 
         # Check category keywords
-        category_keyword_match: Final = self._check_category_keywords(text, excused_categories)
+        category_keyword_match: Final = self._check_category_keywords(text, excused)
         if category_keyword_match:
             keyword, category_name, severity, action = category_keyword_match
             text = self._handle_category_keyword_match(keyword, category_name, severity, action, text, detections)
@@ -2248,15 +2231,17 @@ class ContentFilterGuardrail(CustomGuardrail):
 
     @staticmethod
     def _cut_breaks_wider_context(head: str, tail: str, plan: _StreamedScanPlan) -> bool:
-        tail_lower: Final = tail.lower()
-        if re.match(r"\w", head[-1:]) and any(
-            _exception_may_start_text(phrase, tail_lower) for phrase in plan.exception_phrases
-        ):
-            return True
         cut_sentence: Final = (
-            SENTENCE_TERMINATORS.split(head.lower())[-1] + SENTENCE_TERMINATORS.split(tail_lower, maxsplit=1)[0]
+            SENTENCE_TERMINATORS.split(head.lower())[-1] + SENTENCE_TERMINATORS.split(tail.lower(), maxsplit=1)[0]
         )
         return any(word in cut_sentence for word in plan.conditional_words)
+
+    @staticmethod
+    def _cut_splits_exception(text: str, cut: int, plan: _StreamedScanPlan) -> bool:
+        tail_lower: Final = text[cut:].lower()
+        return re.match(_ASCII_WORD_CHAR, text[cut - 1 : cut].lower()) is not None and any(
+            _exception_may_start_text(phrase, tail_lower) for phrase in plan.exception_phrases
+        )
 
     def _trim_streamed_choice_buffer(
         self, state: _StreamedChoiceState, masked_text: str, plan: _StreamedScanPlan
@@ -2265,10 +2250,11 @@ class ContentFilterGuardrail(CustomGuardrail):
         Bound the per-choice buffer rescanned on every streamed chunk.
 
         Once the buffer exceeds twice the scan context, drop everything but the last
-        context-sized tail, provided no unfinished conditional sentence would leave the buffer,
-        the tail does not open with a whole or unfinished exception phrase cut out of a longer word, the two halves
-        mask to the same output as the whole (so no match or phrase straddles the cut), and the
-        dropped prefix has already been yielded. A category an exception
+        context-sized tail, moving the cut back a few characters when the tail would otherwise
+        open with a whole or unfinished exception phrase cut out of a longer word, provided no
+        unfinished conditional sentence would leave the buffer, the two halves mask to the same
+        output as the whole (so no match or phrase straddles the cut), and the dropped prefix
+        has already been yielded. A category an exception
         phrase in the dropped prefix excuses stays excused for the rest of the stream.
         Otherwise keep the buffer and retry once it has grown by another context length.
 
@@ -2277,8 +2263,19 @@ class ContentFilterGuardrail(CustomGuardrail):
         if len(state.buffered_text) <= max(2 * plan.context_chars, state.next_trim_len):
             return state
         deferred: Final = replace(state, next_trim_len=len(state.buffered_text) + plan.context_chars)
-        head: Final = state.buffered_text[: -plan.context_chars]
-        tail: Final = state.buffered_text[-plan.context_chars :]
+        end: Final = len(state.buffered_text) - plan.context_chars
+        cut: Final = next(
+            (
+                candidate
+                for candidate in range(end, max(end - _EXCEPTION_CUT_SEARCH_CHARS, 0), -1)
+                if not self._cut_splits_exception(state.buffered_text, candidate, plan)
+            ),
+            None,
+        )
+        if cut is None:
+            return deferred
+        head: Final = state.buffered_text[:cut]
+        tail: Final = state.buffered_text[cut:]
         if self._cut_breaks_wider_context(head, tail, plan):
             return deferred
         excused: Final = state.excused_categories | self._categories_excused_before(
@@ -2381,14 +2378,9 @@ class ContentFilterGuardrail(CustomGuardrail):
                     finally:
                         scan_seconds += time.perf_counter() - scan_started
 
-                    # An exception phrase at the very end may still grow into a longer word
-                    safe_to_yield_len = (
-                        previous_state.yielded_masked_text_len
-                        if not is_final and self._has_exception_at_end(buffered_text)
-                        else max(
-                            previous_state.yielded_masked_text_len,
-                            len(masked_text) - (0 if is_final else plan.holdback_chars),
-                        )
+                    safe_to_yield_len = max(
+                        previous_state.yielded_masked_text_len,
+                        len(masked_text) - (0 if is_final else plan.holdback_chars),
                     )
                     released_text = masked_text[previous_state.yielded_masked_text_len : safe_to_yield_len]
                     if isinstance(choice, TextChoices):
