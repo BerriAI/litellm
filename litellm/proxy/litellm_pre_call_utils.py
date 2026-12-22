@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 from starlette.datastructures import Headers
 from starlette.requests import HTTPConnection
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger
@@ -2425,6 +2425,10 @@ class TenantLoggingMetadata(TypedDict):
     user_api_key_team_metadata: ReadOnly[Mapping[str, object] | None]
 
 
+class ProxyLoggedKeyMetadata(StandardLoggingUserAPIKeyMetadata):
+    user_api_key_team_from_mcp_header: ReadOnly[NotRequired[bool]]
+
+
 class _LoggedAppMetadata(TypedDict, total=False):
     user_api_key_app_id: ReadOnly[str]
     user_api_key_app_group_id: ReadOnly[str]
@@ -2883,11 +2887,11 @@ class LiteLLMProxyRequestSetup:
     @staticmethod
     def get_sanitized_user_information_from_key(
         user_api_key_dict: UserAPIKeyAuth,
-    ) -> StandardLoggingUserAPIKeyMetadata:
+    ) -> ProxyLoggedKeyMetadata:
         stripped_metadata: Final = strip_callback_config(user_api_key_dict.metadata)
         auth_metadata: Final = cast("dict[str, str] | None", stripped_metadata)  # cast-ok: metadata is free-form JSON
         customer: Final = user_api_key_dict.customer_hierarchy
-        user_api_key_logged_metadata: Final = StandardLoggingUserAPIKeyMetadata(
+        user_api_key_logged_metadata: Final = ProxyLoggedKeyMetadata(
             user_api_key_hash=LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
             user_api_key_alias=user_api_key_dict.key_alias,
             user_api_key_spend=user_api_key_dict.spend,
