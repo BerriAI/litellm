@@ -636,6 +636,7 @@ async def _efforts_sent_to_openrouter(
     rejected: tuple[str, ...] = (),
     message: str = _EFFORT_REJECTION,
     status: int = 400,
+    **request: object,
 ) -> list[object]:
     sent_efforts: Final[list[object]] = []
     transport: Final = _openrouter_replies(sent_efforts, rejected, stream, message, status)
@@ -646,6 +647,7 @@ async def _efforts_sent_to_openrouter(
         "stream": stream,
         "api_key": "<API_KEY>",
         "num_retries": 0,
+        **request,
     }
     try:
         if use_async:
@@ -689,6 +691,7 @@ async def test_openrouter_retries_once_with_xhigh_when_the_model_rejects_max(
         ("max", ("max", "xhigh"), _EFFORT_REJECTION, ["max", "xhigh", "raised"]),
         ("high", ("high",), _EFFORT_REJECTION, ["high", "raised"]),
         ("max", ("max",), "max_tokens is too large", ["max", "raised"]),
+        ("max", ("max",), "Tool name 'effort level' is invalid", ["max", "raised"]),
     ],
 )
 async def test_openrouter_raises_a_rejection_that_lowering_max_cannot_fix(
@@ -697,6 +700,22 @@ async def test_openrouter_raises_a_rejection_that_lowering_max_cannot_fix(
     assert (
         await _efforts_sent_to_openrouter(requested, rejected=rejected, message=message, use_async=use_async) == sent
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("fallbacks", [{"models": ["openai/gpt-5"]}, {"extra_body": {"models": ["openai/gpt-5"]}}])
+@pytest.mark.parametrize(("requested", "sent"), [("max", "xhigh"), ("high", "high"), ("minimal", "minimal")])
+async def test_openrouter_lowers_only_max_when_the_request_lists_fallback_models(
+    requested: str, sent: str, fallbacks: dict[str, object], use_async: bool
+):
+    assert await _efforts_sent_to_openrouter(requested, use_async=use_async, **fallbacks) == [sent]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallbacks", [{"models": []}, {"extra_body": {"models": []}}, {"extra_body": {}}])
+async def test_openrouter_keeps_max_when_no_fallback_model_is_listed(fallbacks: dict[str, object]):
+    assert await _efforts_sent_to_openrouter("max", **fallbacks) == ["max"]
 
 
 def test_openrouter_reasoning_effort_max_does_not_mutate_caller_dict():

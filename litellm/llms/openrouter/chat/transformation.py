@@ -6,6 +6,7 @@ Calls done in OpenAI/openai.py as OpenRouter is openai-compatible.
 Docs: https://openrouter.ai/docs/parameters
 """
 
+import re
 from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import replace
 from enum import Enum
@@ -15,7 +16,7 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import finite_cost
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, finite_cost
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_class_defaults
@@ -75,10 +76,21 @@ def openrouter_model_supports_cache_control(model: str) -> bool:
     return any(supported_model.value in model_lower for supported_model in CacheControlSupportedModels)
 
 
+def _lower_max_for_fallback_lists(params: Mapping[str, object]) -> Mapping[str, object]:
+    # With a fallback list OpenRouter answers from the next model instead of returning the rejection of "max"
+    extra_body: Final = as_str_mapping(params.get("extra_body")) or {}
+    if params.get("reasoning_effort") == "max" and (params.get("models") or extra_body.get("models")):
+        return {**params, "reasoning_effort": "xhigh"}
+    return params
+
+
+_WORD: Final = re.compile(r"\w+")
+
+
 def _rejects_max_effort(e: httpx.HTTPStatusError) -> bool:
     return (
         e.response.status_code in (400, 422)
-        and "effort" in e.response.text.lower()
+        and {"effort", "max"} <= frozenset(_WORD.findall(e.response.text.lower()))
         and _JSON_OBJECT.validate_json(e.request.content or b"{}").get("reasoning_effort") == "max"
     )
 
@@ -340,7 +352,9 @@ class OpenrouterConfig(OpenAIGPTConfig):
                 **(target.headers or litellm.headers or {}),
             },
             optional_params=with_class_defaults(
-                target.optional_params, type(self).get_config(), merged_keys=frozenset({"extra_body"})
+                {**_lower_max_for_fallback_lists(target.optional_params)},
+                type(self).get_config(),
+                merged_keys=frozenset({"extra_body"}),
             ),
         )
 
