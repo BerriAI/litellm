@@ -13598,3 +13598,127 @@ def test_compacting_chunk_list_keeps_the_served_and_logged_text_and_passes_other
         expected.choices[0].message.reasoning_content,
     )
     assert all(kept_item is item for kept_item, item in zip(kept, other_items, strict=True))
+
+
+def _stamped(chunk: ModelResponseStream, created_at: float, api_base: str = "https://upstream-a") -> ModelResponseStream:
+    chunk._hidden_params = {"created_at": created_at, "api_base": api_base}
+    return chunk
+
+
+def _with_logprobs(at: float) -> tuple[ModelResponseStream, ...]:
+    logprobs: Final = ChoiceLogprobs(content=[ChatCompletionTokenLogprob(token="lp ", logprob=-0.1, top_logprobs=[])])
+    return (
+        _stamped(
+            ModelResponseStream(
+                id="chatcmpl-long-stream",
+                model="gpt-4o-mini",
+                choices=[StreamingChoices(index=0, delta=Delta(content="lp "), logprobs=logprobs)],
+            ),
+            at,
+        ),
+    )
+
+
+def _with_usage(at: float) -> tuple[ModelResponseStream, ...]:
+    return (
+        _stamped(
+            ModelResponseStream(
+                id="chatcmpl-long-stream",
+                model="gpt-4o-mini",
+                choices=[StreamingChoices(index=0, delta=Delta(content="u "))],
+                usage=Usage(prompt_tokens=3, completion_tokens=5, total_tokens=8),
+            ),
+            at,
+        ),
+    )
+
+
+def _with_finish_reason(at: float) -> tuple[ModelResponseStream, ...]:
+    return (_stamped(_long_stream_chunk(Delta(content="f "), finish_reason="length"), at),)
+
+
+def _with_two_choices(at: float) -> tuple[ModelResponseStream, ...]:
+    return (
+        _stamped(
+            ModelResponseStream(
+                id="chatcmpl-long-stream",
+                model="gpt-4o-mini",
+                choices=[
+                    StreamingChoices(index=0, delta=Delta(content="n0 ")),
+                    StreamingChoices(index=1, delta=Delta(content="n1 ")),
+                ],
+            ),
+            at,
+        ),
+    )
+
+
+def _with_extra_field(at: float) -> tuple[ModelResponseStream, ...]:
+    chunk: Final = _stamped(_long_stream_chunk(Delta(content="e ")), at)
+    setattr(chunk, "stream_marker", True)
+    return (chunk,)
+
+
+def _with_provider_fields(at: float) -> tuple[ModelResponseStream, ...]:
+    chunk: Final = _stamped(_long_stream_chunk(Delta(content="p ")), at)
+    chunk.provider_specific_fields = {"source": "upstream"}
+    return (chunk,)
+
+
+def _with_other_id(at: float) -> tuple[ModelResponseStream, ...]:
+    chunk: Final = _stamped(_long_stream_chunk(Delta(content="i ")), at)
+    chunk.id = "chatcmpl-other"
+    return (chunk,)
+
+
+def _with_other_hidden_params(at: float) -> tuple[ModelResponseStream, ...]:
+    return (_stamped(_long_stream_chunk(Delta(content="h ")), at, api_base="https://upstream-b"),)
+
+
+def _created_at_backwards(at: float) -> tuple[ModelResponseStream, ...]:
+    return (
+        _stamped(_long_stream_chunk(Delta(content="late ")), at + 0.5),
+        _stamped(_long_stream_chunk(Delta(content="early ")), at - 0.5),
+    )
+
+
+@pytest.mark.parametrize(
+    ("make_kept", "folds_around"),
+    [
+        pytest.param(_with_logprobs, True, id="logprobs"),
+        pytest.param(_with_usage, True, id="usage"),
+        pytest.param(_with_finish_reason, True, id="finish_reason"),
+        pytest.param(_with_two_choices, True, id="two_choices"),
+        pytest.param(_with_extra_field, True, id="extra_field"),
+        pytest.param(_with_provider_fields, True, id="provider_specific_fields"),
+        pytest.param(_with_other_id, True, id="other_id"),
+        pytest.param(_with_other_hidden_params, True, id="other_hidden_params"),
+        # A run whose created_at goes backwards is left whole, so nothing around it folds either.
+        pytest.param(_created_at_backwards, False, id="created_at_backwards"),
+    ],
+)
+def test_compacting_chunk_list_keeps_chunks_that_must_not_fold_and_logs_the_same_response(
+    make_kept: Callable[[float], tuple[ModelResponseStream, ...]], folds_around: bool
+) -> None:
+    from litellm.litellm_core_utils.streaming_handler import CompactingChunkList
+
+    kept_at: Final = 100
+    text_chunks: Final = tuple(_stamped(_long_stream_chunk(Delta(content=f"t{i} ")), float(i)) for i in range(300))
+    kept: Final = make_kept(float(kept_at))
+    chat_chunks: Final = (
+        *text_chunks[:kept_at],
+        *kept,
+        *text_chunks[kept_at:],
+        _stamped(_long_stream_chunk(Delta(), finish_reason="stop"), 300.0),
+    )
+    folded: Final = CompactingChunkList[ModelResponseStream]()
+    for chunk in chat_chunks:
+        folded.append(chunk)
+
+    expected: Final = litellm.stream_chunk_builder(chunks=list(chat_chunks))
+    logged: Final = litellm.stream_chunk_builder(chunks=list(folded))
+    assert all(any(held is chunk for held in folded) for chunk in kept)
+    assert (len(folded) < len(chat_chunks) // 4) is folds_around
+    assert expected is not None
+    assert logged is not None
+    assert logged.model_dump(exclude={"created"}) == expected.model_dump(exclude={"created"})
