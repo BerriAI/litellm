@@ -244,7 +244,9 @@ def runtime_pricing(
     )
     own_params: Final[Mapping[str, object]] = litellm_params if from_deployment else {}
     own_model_info: Final[Mapping[str, object]] = model_info if from_deployment else {}
-    published: Final = _own_model_cost_map_row(model_name, pricing_provider or provider) if from_deployment else None
+    published: Final = (
+        _own_model_cost_map_row(model_name, pricing_provider or provider, server) if from_deployment else None
+    )
     own_batch: Final[Mapping[str, DerivedRate]] = (
         own_batch_rates(entry, published[1] if published is not None else None) if from_deployment else {}
     )

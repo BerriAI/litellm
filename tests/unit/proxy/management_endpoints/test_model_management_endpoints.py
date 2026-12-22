@@ -4272,6 +4272,37 @@ def test_model_info_page_shows_and_does_not_pin_limits_read_from_the_provider(
     }
 
 
+def test_model_info_page_reads_lemonade_limits_from_the_server_a_named_credential_holds(
+    provider_lookups: list[httpx.Request], monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy.proxy_server import _enrich_model_info_with_litellm_data
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="own-server",
+                credential_values={"api_base": "http://own.test", "api_key": "own-server-key"},
+                credential_info={},
+            )
+        ],
+    )
+    deployment: Final = {
+        "model_name": "local",
+        "litellm_params": {"model": f"lemonade/unlisted-{uuid.uuid4().hex}", "litellm_credential_name": "own-server"},
+        "model_info": {"id": "m1"},
+    }
+
+    shown: Final = _enrich_model_info_with_litellm_data(deployment)["model_info"]
+
+    assert isinstance(shown, dict) and shown["max_input_tokens"] == _CONTEXT_LENGTH_BY_HOST["own.test"], shown
+    assert {(request.url.host, request.headers.get("authorization")) for request in provider_lookups} == {
+        ("own.test", "Bearer own-server-key")
+    }
+
+
 def _patched_max_input_tokens(db_model: Deployment, model_info: ModelInfo, router: Router) -> object:
     from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
 
