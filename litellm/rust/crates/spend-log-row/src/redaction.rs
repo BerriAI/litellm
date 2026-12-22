@@ -7,7 +7,8 @@
 //! [`REDACTED_BY_LITELLM`]. The glue hands both over as JSON, so only the dict paths of
 //! `perform_redaction` apply: a Python object that is not plain data is already a dict here.
 
-use litellm_python_compat::Value;
+use litellm_python_compat::{Value, json};
+use litellm_standard_logging::{ClassifierAudit, StandardLoggingPayload};
 
 use crate::RowConfig;
 use crate::consts::{
@@ -541,6 +542,52 @@ fn guardrail_information_without_prompt_text(information: &Value) -> Value {
     }
 }
 
+/// `_redact_standard_logging_object(payload)` over the payload the callbacks read: the prompt, the
+/// answer and the text a guardrail echoes replaced, everything else as it was logged.
+pub fn without_message_content(
+    payload: StandardLoggingPayload,
+) -> Result<StandardLoggingPayload, litellm_python_compat::Error> {
+    let call_type = payload
+        .call_type
+        .map_or(Value::None, |call_type| text(<&str>::from(call_type)));
+    let edited = |logged: serde_json::Value, edit: &dyn Fn(&Value) -> Value| {
+        json::to_json(&edit(&json::from_json(logged)))
+    };
+    let parameters = edited(payload.model_parameters.into(), &|parameters| {
+        with_redacted_request_fields(parameters, &call_type)
+    })?;
+    Ok(StandardLoggingPayload {
+        classifier_audit: ClassifierAudit::default(),
+        messages: edited(payload.messages, &|messages| match messages {
+            Value::None => Value::None,
+            _ => redacted_messages(),
+        })?,
+        response: edited(payload.response, &redacted_logged_response)?,
+        model_parameters: match parameters {
+            serde_json::Value::Object(parameters) => parameters,
+            _ => serde_json::Map::new(),
+        },
+        guardrail_information: payload
+            .guardrail_information
+            .map(|information| edited(information, &guardrail_information_without_prompt_text))
+            .transpose()?,
+        ..payload
+    })
+}
+
+/// The `response` of a logging payload, as `_redact_standard_logging_object` leaves it.
+fn redacted_logged_response(response: &Value) -> Value {
+    match response {
+        Value::None => Value::None,
+        Value::Dict(_) if has(response, "output") => {
+            without_vertex_metadata(&redacted_responses_api_response(response))
+        }
+        Value::Dict(_) if has(response, "choices") => redacted_model_response(response),
+        Value::Str(_) => redaction_marker(),
+        _ => Value::Dict(vec![(text("text"), redaction_marker())]),
+    }
+}
+
 /// `_redact_standard_logging_object(payload)`.
 fn redacted_standard_logging_object(payload: &Value) -> Value {
     edit_dict(&without_classifier_audit(payload), |source, copy| {
@@ -562,17 +609,12 @@ fn redacted_standard_logging_object(payload: &Value) -> Value {
                 with_redacted_request_fields(parameters, get_or_none(source, "call_type")),
             );
         }
-        let response = get_or_none(source, "response");
-        let stored = match response {
-            Value::None => return,
-            Value::Dict(_) if has(response, "output") => {
-                without_vertex_metadata(&redacted_responses_api_response(response))
-            }
-            Value::Dict(_) if has(response, "choices") => redacted_model_response(response),
-            Value::Str(_) => redaction_marker(),
-            _ => Value::Dict(vec![(text("text"), redaction_marker())]),
-        };
-        copy.set("response", stored);
+        if is_set(source, "response") {
+            copy.set(
+                "response",
+                redacted_logged_response(get_or_none(source, "response")),
+            );
+        }
     })
 }
 
@@ -717,7 +759,7 @@ mod tests {
     use litellm_python_compat::{Value, json};
     use rstest::rstest;
 
-    use super::{redacted_request_body, redacted_response};
+    use super::{redacted_logged_response, redacted_request_body, redacted_response};
 
     fn parsed(source: &str) -> litellm_python_compat::Value {
         json::loads(source).expect("test json parses")
@@ -830,6 +872,25 @@ mod tests {
             format!(
                 r#"{{"id":"x","choices":[{{"message":{{"content":"redacted-by-litellm"}}}}],"deep":{cut}}}"#
             )
+        );
+    }
+
+    // Expected values are _redact_standard_logging_object on CPython
+    #[rstest]
+    #[case::a_messages_answer(
+        r#"{"id":"msg_1","choices":[{"finish_reason":"tool_calls","index":0,"message":{"content":"Hi","role":"assistant","tool_calls":[{"index":1,"function":{"arguments":"{}","name":"f"},"id":"t","type":"function"}],"function_call":null,"reasoning_content":"hm","thinking_blocks":[{"type":"thinking","thinking":"hm"}],"provider_specific_fields":{"citations":[["c"]],"thinking_blocks":[{"type":"thinking"}],"stop_reason":"tool_use","container":null}}}],"usage":{"total_tokens":3}}"#,
+        r#"{"id":"msg_1","choices":[{"finish_reason":"tool_calls","index":0,"message":{"content":"redacted-by-litellm","role":"assistant","tool_calls":[{"index":1,"function":{"arguments":"redacted-by-litellm","name":"f"},"id":"t","type":"function"}],"function_call":null,"reasoning_content":"redacted-by-litellm","thinking_blocks":null,"provider_specific_fields":{"citations":null,"thinking_blocks":null,"stop_reason":"tool_use","container":null}}}],"usage":{"total_tokens":3}}"#
+    )]
+    #[case::a_failed_call("{}", r#"{"text":"redacted-by-litellm"}"#)]
+    #[case::text(r#""x""#, r#""redacted-by-litellm""#)]
+    #[case::none("null", "null")]
+    fn a_logged_response_keeps_its_shape_without_its_text(
+        #[case] response: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            json::dumps_compact(&redacted_logged_response(&parsed(response))).unwrap(),
+            expected
         );
     }
 }

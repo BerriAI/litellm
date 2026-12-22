@@ -41,6 +41,10 @@ pub struct RequestFacts {
     /// The `used_client_oauth_token` the proxy stamps from the headers, before
     /// `resolve_used_client_oauth_token` reads it against the served provider.
     pub client_sent_oauth_token: bool,
+    /// Whether the request's own header asks for its logs without prompts and answers, whatever the
+    /// proxy's setting. Python drops the header that asks to keep them, except for a key or team
+    /// whose metadata allows it, which `admit` leaves to Python.
+    pub asks_for_redaction: bool,
 }
 
 impl RequestFacts {
@@ -60,9 +64,16 @@ impl RequestFacts {
             user_agent_tags: litellm_standard_logging::user_agent_tags(&headers),
             requester_custom_headers: litellm_standard_logging::requester_custom_headers(&headers),
             client_sent_oauth_token: litellm_standard_logging::client_sent_oauth_token(&headers),
+            asks_for_redaction: headers
+                .iter()
+                .any(|(name, value)| name == ENABLE_MESSAGE_REDACTION && !value.is_empty()),
         }
     }
 }
+
+/// The header that takes a request's prompt and answer out of its logs. Its `x-` spelling is an
+/// `x-litellm-` header, which `admit` sends to Python.
+const ENABLE_MESSAGE_REDACTION: &str = "litellm-enable-message-redaction";
 
 /// The visible ASCII headers of `request` as its client sent them.
 fn sent_headers(request: &Request) -> Vec<(String, String)> {
@@ -239,5 +250,24 @@ mod tests {
         );
         let debug = format!("{facts:?}");
         assert!(!debug.contains("credential-value") && debug.contains("[REDACTED]"));
+    }
+
+    #[rstest]
+    #[case::neither(&[], false)]
+    #[case::enabled(&[("litellm-enable-message-redaction", "true")], true)]
+    #[case::any_text_enables_it(&[("Litellm-Enable-Message-Redaction", "false")], true)]
+    #[case::empty_text_does_not(&[("litellm-enable-message-redaction", "")], false)]
+    #[case::a_caller_cannot_opt_out(
+        &[("litellm-enable-message-redaction", "true"), ("litellm-disable-message-redaction", "1")],
+        true
+    )]
+    fn a_request_header_takes_its_messages_out_of_the_logs(
+        #[case] sent: &[(&str, &str)],
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            RequestFacts::of(&request(None, sent), false).asks_for_redaction,
+            expected
+        );
     }
 }
