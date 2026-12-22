@@ -1,7 +1,7 @@
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, asynccontextmanager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType, SimpleNamespace
@@ -20762,6 +20762,40 @@ async def test_check_org_team_limits_expands_org_access_groups(
         assert exc_info.value.status_code == 400
         assert team_models[0] in str(exc_info.value.detail)
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_data", "should_allow"),
+    [
+        (UpdateTeamRequest(team_id="team-1", tpm_limit=700, metadata={"tpm_limit_type": "guaranteed_throughput"}), True),
+        (UpdateTeamRequest(team_id="team-1", tpm_limit=701, metadata={"tpm_limit_type": "guaranteed_throughput"}), False),
+        (NewTeamRequest(team_id="team-3", tpm_limit=101, metadata={"tpm_limit_type": "guaranteed_throughput"}), False),
+    ],
+    ids=["update fills what the other team leaves", "update takes more than is left", "new team counts every team"],
+)
+async def test_org_throughput_check_counts_the_updated_team_once(
+    request_data: NewTeamRequest | UpdateTeamRequest, should_allow: bool
+) -> None:
+    from litellm.proxy.management_endpoints.team_endpoints import _check_org_team_limits
+
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_teamtable.find_many = AsyncMock(
+        return_value=[
+            LiteLLM_TeamTable(team_id="team-1", organization_id="org-1", tpm_limit=600),
+            LiteLLM_TeamTable(team_id="team-2", organization_id="org-1", tpm_limit=300),
+        ]
+    )
+    org_table: Final = LiteLLM_OrganizationTable(
+        organization_id="org-1",
+        budget_id="budget-1",
+        models=[],
+        created_by="admin",
+        updated_by="admin",
+        litellm_budget_table=LiteLLM_BudgetTable(tpm_limit=1000),
+    )
+
+    with nullcontext() if should_allow else pytest.raises(HTTPException, match="greater than organization TPM limit"):
+        await _check_org_team_limits(org_table=org_table, data=request_data, prisma_client=prisma_client)
 
 
 @pytest.mark.asyncio

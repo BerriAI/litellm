@@ -1482,10 +1482,10 @@ async def _check_org_team_limits(
         where={"organization_id": org_table.organization_id},
     )
 
-    # Convert teams to LiteLLM_TeamTable objects
-    team_objs: Final[list[LiteLLM_TeamTable]] = []
-    for team in teams:
-        team_objs.append(LiteLLM_TeamTable.model_validate(team.model_dump()))
+    updated_team_id: Final = data.team_id if isinstance(data, UpdateTeamRequest) else None
+    team_objs: Final = [
+        LiteLLM_TeamTable.model_validate(team.model_dump()) for team in teams if team.team_id != updated_team_id
+    ]
 
     check_org_team_model_specific_limits(
         teams=team_objs,

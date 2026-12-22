@@ -54819,6 +54819,7 @@ export interface components {
             }[] | null;
             /** Drop Params */
             drop_params?: boolean | null;
+            extra_body?: components["schemas"]["JsonValue"];
             instructions?: components["schemas"]["JsonValue"];
             /** Messages */
             messages?: {

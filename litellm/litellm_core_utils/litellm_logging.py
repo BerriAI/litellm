@@ -9,7 +9,6 @@ import itertools
 import json
 import math
 import os
-import pickle
 import re
 import subprocess
 import sys
@@ -212,6 +211,7 @@ from litellm.litellm_core_utils.per_call_pricing import without_request_price_ma
 from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
+    DEEPCOPY_REFUSALS,
     fully_redacted_response_obj_for_custom_logger,
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
@@ -240,6 +240,7 @@ from litellm.litellm_core_utils.tool_fields import (
 from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.llms.base_llm.search.transformation import SearchResponse
+from litellm.llms.custom_httpx.first_output_deadline import outside_first_output_deadline
 from litellm.llms.vertex_ai.request_labels import is_vertex_labels_header
 from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
 from litellm.types.agents import LiteLLMSendMessageResponse
@@ -1054,14 +1055,7 @@ def _isolated_copy(value: _Isolated) -> _Isolated:
 def try_deepcopy_for_retry(value: _Isolated) -> _Isolated | None:
     try:
         return copy.deepcopy(value)
-    except (
-        TypeError,
-        copy.Error,
-        pickle.PickleError,
-        AttributeError,
-        RecursionError,
-        NotImplementedError,
-    ) as exc:
+    except DEEPCOPY_REFUSALS as exc:
         verbose_logger.debug("Skipping deep copy before retry for uncopyable request value: %s", exc)
         return None
 
@@ -6668,7 +6662,12 @@ class Logging(LiteLLMLoggingBaseClass):
         ``for_async_request`` marks the sync run of a failure whose async run also logs it, so a
         CustomLogger that gets ``async_log_failure_event`` from that async run skips its sync hook."""
         try:
-            with outside_mirrored_call(), self._parent_otel_span_anchored(), self._failure_logging_context():
+            with (
+                outside_first_output_deadline(),
+                outside_mirrored_call(),
+                self._parent_otel_span_anchored(),
+                self._failure_logging_context(),
+            ):
                 return self._failure_handler_body(
                     exception=exception,
                     traceback_exception=traceback_exception,

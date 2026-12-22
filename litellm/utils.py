@@ -159,6 +159,7 @@ from litellm.litellm_core_utils.tool_fields import (
     resolve_deployment_tool_fields,
     tools_without_hosted_mcp,
 )
+from litellm.llms.custom_httpx.first_output_deadline import first_output_miss_or
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
 from litellm.rust_bridge._rust import ModelCostMap, RustPrices, RustRegistered
 from litellm.rust_bridge.catalog import decision
@@ -2763,8 +2764,11 @@ def client(original_function):
                 with retrying_call(retries_itself=retries_itself):
                     result = original_function(*args, **kwargs)
             except Exception as deployment_error:
-                report_failed_sync_fallback_attempt(kwargs, call_type, deployment_error)
-                raise
+                attempt_error: Final = first_output_miss_or(deployment_error)
+                report_failed_sync_fallback_attempt(kwargs, call_type, attempt_error)
+                if attempt_error is deployment_error:
+                    raise
+                raise attempt_error from deployment_error
             end_time = datetime.datetime.now()
             if _returns_requested_stream(kwargs, call_type, result) or _is_converted_stream_result(result):
                 if "complete_response" in kwargs and kwargs["complete_response"] is True:
@@ -8628,6 +8632,7 @@ def _look_up_model_info(
                 supports_low_reasoning_effort=_model_info.get("supports_low_reasoning_effort", None),
                 supports_xhigh_reasoning_effort=_model_info.get("supports_xhigh_reasoning_effort", None),
                 supports_max_reasoning_effort=_model_info.get("supports_max_reasoning_effort", None),
+                supports_persistent_reasoning=_model_info.get("supports_persistent_reasoning", None),
                 reasoning_effort_levels=_model_info.get("reasoning_effort_levels", None),
                 reasoning_modes=_model_info.get("reasoning_modes", None),
                 reasoning_contexts=_model_info.get("reasoning_contexts", None),
@@ -8680,6 +8685,8 @@ def _build_model_info(
     custom_llm_provider: str | None = None,
     api_base: str | None = None,
     api_key: str | None = None,
+    *,
+    catalog_only: bool = False,
 ) -> ModelInfo | FailedLookup[ModelInfo]:
     supported_openai_params = litellm.get_supported_openai_params(model=model, custom_llm_provider=custom_llm_provider)
 
@@ -8688,6 +8695,7 @@ def _build_model_info(
         custom_llm_provider=custom_llm_provider,
         api_base=api_base,
         api_key=api_key,
+        catalog_only=catalog_only,
         declared_keys=_PUBLIC_MODEL_INFO_KEYS,
     )
     _model_info: Final = looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
@@ -8746,6 +8754,15 @@ def _cached_get_model_info(
     api_key: str | None = None,
 ) -> ModelInfo | FailedLookup[ModelInfo]:
     return _build_model_info(model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, api_key=api_key)
+
+
+@VersionCached
+def get_catalog_model_info(model: str, custom_llm_provider: str | None = None) -> ModelInfo | FailedLookup[ModelInfo]:
+    """``get_model_info`` read from the cost map alone, never asking a provider's server about the model."""
+    from litellm.cost.shared.batch_rates import with_batch_rates
+
+    built: Final = _build_model_info(model=model, custom_llm_provider=custom_llm_provider, catalog_only=True)
+    return FailedLookup(with_batch_rates(built.value)) if isinstance(built, FailedLookup) else with_batch_rates(built)
 
 
 @VersionCached
