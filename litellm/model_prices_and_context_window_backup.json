@@ -133316,9 +133316,9 @@
         "source": "https://lyceum.technology/models/"
     },
     "doubleword/deepseek-ai/DeepSeek-V4.1-Flash-1017": {
-        "cache_read_input_token_cost": 1e-08,
-        "cache_read_input_token_cost_batches": 1e-08,
-        "cache_read_input_token_cost_flex": 1e-08,
+        "cache_read_input_token_cost": 3e-09,
+        "cache_read_input_token_cost_batches": 1.6e-09,
+        "cache_read_input_token_cost_flex": 2.4e-09,
         "input_cost_per_token": 1.5e-07,
         "input_cost_per_token_batches": 8e-08,
         "input_cost_per_token_flex": 1.2e-07,
