@@ -3291,7 +3291,7 @@ class MCPRequestHandler:
                 await MCPRequestHandler._key_object_permission_hydrated(user_api_key_auth),
                 requires_fresh_policy=bool(user_api_key_auth.requires_fresh_policy),
             )
-        except UnloadableEntitlementError:
+        except Exception:  # noqa: BLE001  # a key row or toolset that cannot be read refuses, as on every MCP path
             return True
         return False
 

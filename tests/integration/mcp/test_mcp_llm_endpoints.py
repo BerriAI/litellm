@@ -1112,10 +1112,11 @@ def _tools_listed_to_client(rig: Rig, response: httpx.Response) -> str:
 def test_a_key_whose_toolset_was_emptied_is_offered_no_access_group_tool_when_it_names_that_toolset(
     gateway: Gateway, surface: Surface, hold: GroupHold
 ) -> None:
-    with _rig(gateway, surface) as rig, mcp_peer() as team_peer, mcp_peer() as open_peer:
+    with _rig(gateway, surface) as rig, mcp_peer() as team_peer, mcp_peer() as open_peer, mcp_peer() as unnamed_peer:
         team_server: Final = register_mcp(rig.scenario, team_peer, "llmteam" + uuid.uuid4().hex[:6])
         open_alias: Final = "llmopen" + uuid.uuid4().hex[:6]
         register_mcp(rig.scenario, open_peer, open_alias, allow_all_keys=True)
+        register_mcp(rig.scenario, unnamed_peer, "llmunnamed" + uuid.uuid4().hex[:6], allow_all_keys=True)
         team: Final = rig.scenario.team(object_permission={"mcp_servers": [team_server]})
         dead_name: Final = "llmdead" + uuid.uuid4().hex[:8]
         live_name: Final = "llmlive" + uuid.uuid4().hex[:8]
@@ -1132,6 +1133,7 @@ def test_a_key_whose_toolset_was_emptied_is_offered_no_access_group_tool_when_it
         assert handed and all(rig.tool in names for names in handed), handed
         assert (rig.tool in _tools_listed_to_client(rig, served)) == (surface != "messages"), served.text
         assert [call["body"]["params"]["name"] for call in _peer_add_calls(rig.peer)] == ["add"]
+        unnamed_peer.drain()
 
         refused: Final = rig.send(refused_key, [{**AUTO, "server_url": f"litellm_proxy/mcp/{dead_name}"}, open_server])
         assert refused.status_code == 200, refused.text
@@ -1139,6 +1141,7 @@ def test_a_key_whose_toolset_was_emptied_is_offered_no_access_group_tool_when_it
         assert offered and all(rig.tool not in names for names in offered), offered
         assert rig.tool not in _tools_listed_to_client(rig, refused), refused.text
         assert _peer_add_calls(rig.peer) == ()
+        assert unnamed_peer.drain() == ()
 
 
 @pytest.mark.parametrize("surface", ("chat", "responses", "messages"))

@@ -1202,15 +1202,18 @@ class TestMCPRequestHandler:
         assert tools == []
 
     @pytest.mark.parametrize(
-        ("declared", "resolved", "refused"),
+        ("declared", "resolved", "read_error", "refused"),
         [
-            pytest.param(["ts-1"], {}, True, id="declared-toolsets-resolve-to-nothing"),
-            pytest.param(["ts-1"], {"server-a": ["add"]}, False, id="declared-toolsets-grant-tools"),
-            pytest.param([], {}, False, id="empty-toolset-list-declares-none"),
+            pytest.param(["ts-1"], {}, None, True, id="declared-toolsets-resolve-to-nothing"),
+            pytest.param(["ts-1"], {"server-a": ["add"]}, None, False, id="declared-toolsets-grant-tools"),
+            pytest.param([], {}, None, False, id="empty-toolset-list-declares-none"),
+            pytest.param(
+                ["ts-1"], {"server-a": ["add"]}, RuntimeError("database unavailable"), True, id="row-cannot-be-read"
+            ),
         ],
     )
     async def test_a_key_is_refused_by_its_own_toolsets_even_when_its_permission_row_was_not_loaded(
-        self, declared, resolved, refused
+        self, declared, resolved, read_error, refused
     ):
         key = UserAPIKeyAuth(api_key="test-key", object_permission_id="op-1")
         row = LiteLLM_ObjectPermissionTable(object_permission_id="op-1", mcp_toolsets=declared)
@@ -1220,7 +1223,8 @@ class TestMCPRequestHandler:
                 "litellm.proxy.proxy_server.prisma_client", MagicMock()
             ),
             patch(  # test-quality-ok: stub the DB row loader; the resolver reads module globals with no injection seam
-                "litellm.proxy.auth.auth_checks.get_object_permission", AsyncMock(return_value=row)
+                "litellm.proxy.auth.auth_checks.get_object_permission",
+                AsyncMock(return_value=row, side_effect=read_error),
             ),
             patch(
                 "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager",
