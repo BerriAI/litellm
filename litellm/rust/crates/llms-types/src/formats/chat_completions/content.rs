@@ -208,7 +208,13 @@ mod tests {
         };
         assert_eq!(text, "hello");
         assert_eq!(
-            cache_control.as_ref().unwrap().cache_type.as_deref(),
+            cache_control
+                .as_ref()
+                .unwrap()
+                .cache_type
+                .as_ref()
+                .and_then(crate::recognized::Recognized::as_known)
+                .map(String::as_str),
             Some("ephemeral")
         );
         assert_eq!(breakpoint.mode, PromptCacheMode::Explicit);

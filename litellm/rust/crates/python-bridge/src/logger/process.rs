@@ -366,10 +366,12 @@ mod tests {
     #[pyfunction]
     fn sentinel(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         crate::execution::run_async_value(py, async {
+            tokio::task::yield_now().await;
             tracing::error!(
                 target: "litellm_callbacks_parallel_request_limiter::sentinel",
                 "log sentinel"
             );
+            super::wait_until_delivered().await;
             Ok(())
         })
     }
@@ -444,6 +446,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env("LITELLM_LOGGER_TEST_PROCESS", "1")
+                .env("LITELLM_LOCAL_MODEL_COST_MAP", "True")
                 .output()
                 .unwrap();
             assert!(

@@ -13,7 +13,7 @@ import json
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
@@ -112,11 +112,16 @@ class InMemoryCache(BaseCache):
         self.cache_dict.pop(key, None)
         self.ttl_dict.pop(key, None)
 
-    def evict_cache(self):
+    def _lacks_room_for(self, incoming_key: object) -> bool:
+        cache_dict: Final[Mapping[object, object]] = self.cache_dict  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # cache_dict is untyped legacy state
+        return len(cache_dict) + (incoming_key not in cache_dict) > self.max_size_in_memory
+
+    def evict_cache(self, incoming_key: object = None):
         """
         Eviction policy:
         1. First, remove expired items from ttl_dict and cache_dict
-        2. If cache is still at or above max_size_in_memory, evict items with earliest expiration times
+        2. If the cache still has no room for incoming_key, evict items with earliest expiration times.
+           A key that is already cached takes no extra room.
 
 
         This guarantees the following:
@@ -149,16 +154,16 @@ class InMemoryCache(BaseCache):
             heapq.heapify(self.expiration_heap)
 
         # Step 2: Evict if cache is still full
-        while self.expiration_heap and len(self.cache_dict) >= self.max_size_in_memory:
+        while self.expiration_heap and self._lacks_room_for(incoming_key):
             expiration_time, key = heapq.heappop(self.expiration_heap)
             # Skip if key was removed or updated
             if self.ttl_dict.get(key) == expiration_time:
                 self._remove_key(key)
 
         if not self.expiration_heap:
-            untracked_keys: Final = self._cache_keys()
-            overflow: Final = len(untracked_keys) - self.max_size_in_memory + 1
-            for untracked_key in untracked_keys[: max(overflow, 0)]:
+            for untracked_key in self._cache_keys():
+                if not self._lacks_room_for(incoming_key):
+                    break
                 self._remove_key(untracked_key)
 
         # de-reference the removed item
@@ -187,7 +192,7 @@ class InMemoryCache(BaseCache):
             # Always prune expired/outdated heap roots before inserting.
             # This keeps expiration_heap bounded even when the live cache stays
             # below max_size_in_memory and keys are reinserted after TTL expiry.
-            self.evict_cache()
+            self.evict_cache(incoming_key=key)
             if not self.check_value_size(_UNTYPED_VALUE.validate_python(value)):
                 return
 
@@ -314,11 +319,18 @@ class InMemoryCache(BaseCache):
     def delete_cache(self, key: object) -> None:
         self._remove_key(key)
 
-    async def async_get_ttl(self, key: str) -> int | None:
+    async def async_get_ttl(self, key: str) -> float | None:
         """
-        Get the remaining TTL of a key in in-memory cache
+        Get the remaining TTL of a key in in-memory cache, in seconds
         """
-        return self.ttl_dict.get(key, None)
+        try:
+            expires_at: Final = float(
+                self.ttl_dict[key]  # pyright: ignore[reportUnknownArgumentType]  # ttl_dict is untyped legacy state
+            )
+        except KeyError:
+            return None
+        remaining: Final = expires_at - self._clock()
+        return remaining if remaining > 0 else None
 
     async def async_get_oldest_n_keys(self, n: int) -> list[str]:
         """

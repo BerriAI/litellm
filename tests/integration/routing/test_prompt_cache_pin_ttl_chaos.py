@@ -1,9 +1,12 @@
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
+import httpx
 import pytest
 from integration._support.client import Gateway, eventually
 from integration._support.process import graceful_stop_seconds, owned_proxy_process
@@ -47,6 +50,7 @@ _AFTER_GROUP: Final = "pin-chaos-after"
 _AFTER_LEFT: Final = "pin-chaos-after-left"
 _AFTER_RIGHT: Final = "pin-chaos-after-right"
 _AFTER_IDS: Final = frozenset({_AFTER_LEFT, _AFTER_RIGHT})
+_PROBE_GROUPS: Final = tuple(f"pin-chaos-probe-{index}" for index in range(32))
 _PIN_SLOTS: Final = 10_000
 _FILLERS: Final = _PIN_SLOTS - 1
 _FILLER_BATCH: Final = 250
@@ -185,12 +189,44 @@ def _first_turns(gateway: Gateway, count: int, group: str = _GROUP) -> tuple[tup
         return tuple(pool.map(lambda body: post_chat(gateway, body), bodies))
 
 
-def _probe_pin(gateway: Gateway, redis: Redis) -> Mapping[str, Pin]:
-    before: Final = frozenset(read_pins(redis))
-    _first_turns(gateway, 1)
-    return eventually(
-        lambda: pins_since(redis, before), lambda found: len(found) >= 1, seconds=10, return_last_on_timeout=True
+def _worker_pid(client: httpx.Client) -> int:
+    response: Final = client.get("/health/integration-readiness")
+    assert response.status_code == 200, response.text
+    return int(response.headers["x-integration-worker-pid"])
+
+
+def _probe(gateway: Gateway, group: str) -> tuple[int, str] | None:
+    before: Final = _worker_pid(gateway.client)
+    ((_, served),) = _first_turns(gateway, 1, group)
+    return (before, served) if _worker_pid(gateway.client) == before else None
+
+
+def _workers_writing_pins(gateway: Gateway, redis: Redis, groups: Iterator[str]) -> frozenset[int]:
+    with ExitStack() as stack:
+        clients: Final = tuple(
+            stack.enter_context(
+                httpx.Client(
+                    base_url=gateway.client.base_url,
+                    timeout=gateway.client.timeout,
+                    trust_env=False,
+                    limits=httpx.Limits(max_connections=1),
+                )
+            )
+            for _ in range(8)
+        )
+        with ThreadPoolExecutor(max_workers=len(clients)) as pool:
+            connected: Final = dict(zip(pool.map(_worker_pid, clients), clients))
+        probes: Final = tuple(
+            _probe(replace(gateway, client=client), group) for client, group in zip(connected.values(), groups)
+        )
+    served: Final = {deployment: worker for worker, deployment in filter(None, probes)}
+    pinned: Final = eventually(
+        lambda: frozenset(pin.model_id for pin in read_pins(redis).values()) & served.keys(),
+        lambda found: len(found) == len(served),
+        seconds=10,
+        return_last_on_timeout=True,
     )
+    return frozenset(served[deployment] for deployment in pinned)
 
 
 def _after_group_pins(redis: Redis) -> Mapping[str, Pin]:
@@ -211,6 +247,8 @@ def test_pins_resume_after_a_redis_outage_and_survive_a_killed_worker(gateway: G
                 anthropic_deployment(_GROUP, _RIGHT, right.url),
                 anthropic_deployment(_AFTER_GROUP, _AFTER_LEFT, left.url),
                 anthropic_deployment(_AFTER_GROUP, _AFTER_RIGHT, right.url),
+                *(anthropic_deployment(group, f"{group}-left", left.url) for group in _PROBE_GROUPS),
+                *(anthropic_deployment(group, f"{group}-right", right.url) for group in _PROBE_GROUPS),
             ],
         )
         with owned_proxy_process(
@@ -224,7 +262,12 @@ def test_pins_resume_after_a_redis_outage_and_survive_a_killed_worker(gateway: G
             cache.stop()
             during: Final = _first_turns(owned.gateway, 16)
             cache.start()
-            eventually(lambda: _probe_pin(owned.gateway, redis), lambda found: len(found) >= 1, seconds=90)
+            probes: Final = iter(_PROBE_GROUPS)
+            eventually(
+                lambda: _workers_writing_pins(owned.gateway, redis, probes),
+                lambda writing: writing >= owned.worker_pids(),
+                seconds=90,
+            )
             recovered: Final = _first_turns(owned.gateway, 8, _AFTER_GROUP)
             for response_id, _ in (*healthy, *during, *recovered):
                 spend_row_lands(response_id)

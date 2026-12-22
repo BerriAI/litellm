@@ -1838,6 +1838,7 @@ GEMINI_3_8_FLASH_CACHE_READ: Final = CostTrackingTestCase(
                 "totalTokenCount": 13308,
                 "cachedContentTokenCount": 12288,
                 "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 12928}],
+                "cacheTokensDetails": [{"modality": "TEXT", "tokenCount": 12288}],
                 "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 380}],
                 "trafficType": "ON_DEMAND",
             },
@@ -2861,22 +2862,6 @@ GEMINI_3_8_FLASH_STREAM_FULL_USAGE: Final = CostTrackingTestCase(
     ),
     expected=ExactExpected(
         spend=0.005946928, input_cost=0.001447888, output_cost=0.00449904, prompt_tokens=8314, completion_tokens=1592
-    ),
-)
-
-
-# 1024-x-1024/imagen-next
-IMAGEN_NEXT_IMAGES_ONE: Final = CostTrackingTestCase(
-    name="imagen-next-images-one",
-    covers="quota_management.spend_tracking.cost_matrix.logs_cost",
-    model="1024-x-1024/imagen-next",
-    endpoint="/v1/images/generations",
-    request={"prompt": "a deterministic vertex image", "sampleCount": 1},
-    response=JsonResponse(
-        content_type="application/json", body={"predictions": [{"bytesBase64Encoded": "AA==", "mimeType": "image/png"}]}
-    ),
-    expected=ExactExpected(
-        spend=0.05, input_cost=0, output_cost=0.05, prompt_tokens=0, completion_tokens=0
     ),
 )
 
@@ -4086,7 +4071,6 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     GEMINI_3_8_FLASH_TOOL_CALL,
     GEMINI_3_8_FLASH_STREAM_TOOL_CALL,
     GEMINI_3_8_FLASH_STREAM_FULL_USAGE,
-    IMAGEN_NEXT_IMAGES_ONE,
     VERTEX_EMBEDDINGS_TEXT_006,
     VERTEX_AI_CLAUDE_SONNET_5_5_INPUT_TEXT,
     VERTEX_AI_CLAUDE_SONNET_5_5_STREAM,

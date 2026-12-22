@@ -21,6 +21,10 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import REDACTED_BY_LITELLM, REDACTED_BY_LITELM_STRING
+from litellm.cost.shared.cache_tokens import (
+    extract_cache_creation_tokens,
+    extract_cache_read_tokens,
+)
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
 from litellm.integrations.datadog.datadog_handler import (
     get_datadog_base_url_from_env,
@@ -34,10 +38,6 @@ from litellm.integrations.datadog.datadog_mock_client import (
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
-from litellm.litellm_core_utils.llm_cost_calc.cache_tokens import (
-    extract_cache_creation_tokens,
-    extract_cache_read_tokens,
-)
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
     handle_any_messages_to_chat_completion_str_messages_conversion,
@@ -923,12 +923,6 @@ class DataDogLLMObsLogger(CustomBatchLogger):
 
         # Retrieval operations
         if call_type in [
-            CallTypes.get_assistants.value,
-            CallTypes.aget_assistants.value,
-            CallTypes.get_thread.value,
-            CallTypes.aget_thread.value,
-            CallTypes.get_messages.value,
-            CallTypes.aget_messages.value,
             CallTypes.afile_retrieve.value,
             CallTypes.file_retrieve.value,
             CallTypes.afile_list.value,
@@ -953,18 +947,6 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             CallTypes.acancel_fine_tuning_job.value,
             CallTypes.list_fine_tuning_jobs.value,
             CallTypes.alist_fine_tuning_jobs.value,
-            CallTypes.create_assistants.value,
-            CallTypes.acreate_assistants.value,
-            CallTypes.delete_assistant.value,
-            CallTypes.adelete_assistant.value,
-            CallTypes.create_thread.value,
-            CallTypes.acreate_thread.value,
-            CallTypes.add_message.value,
-            CallTypes.a_add_message.value,
-            CallTypes.run_thread.value,
-            CallTypes.arun_thread.value,
-            CallTypes.run_thread_stream.value,
-            CallTypes.arun_thread_stream.value,
             CallTypes.file_delete.value,
             CallTypes.afile_delete.value,
             CallTypes.create_file.value,

@@ -423,6 +423,30 @@ async def test_a_monthly_router_budget_ends_a_calendar_month_after_it_opens(
 
 
 @pytest.mark.asyncio
+async def test_provider_budget_without_redis_resets_when_its_window_closes(disable_budget_sync):
+    """
+    Regression for #37261: the reset was reported about 57 years ahead, because the
+    in-memory expiry timestamp was added to the current time as if it were seconds left.
+    """
+    opened_at: Final = datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
+    now: Final = {"t": opened_at.timestamp()}
+
+    def clock() -> float:
+        return now["t"]
+
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(in_memory_cache=InMemoryCache(clock=clock)),
+        provider_budget_config={"openai": {"budget_limit": 100, "time_period": "1d"}},
+        clock=clock,
+    )
+    await _log_success(limiter, _success_kwargs(provider_in_litellm_params="openai", provider_in_payload="openai"))
+
+    now["t"] += 3600
+
+    assert await limiter._get_current_provider_budget_reset_at("openai") == "2026-12-15T12:00:00+00:00"
+
+
+@pytest.mark.asyncio
 async def test_get_budget_config_for_provider():
     """
     Test the _get_budget_config_for_provider helper method
@@ -972,3 +996,188 @@ async def test_a_request_cannot_change_its_router_budget_charge_by_naming_a_bill
 
     assert honest is not None and honest > 0
     assert await limiter._get_current_provider_spend("gemini") == pytest.approx(2 * honest)
+
+
+@pytest.mark.asyncio
+async def test_a_provider_window_opened_before_redis_was_attached_gives_way_to_the_shared_one(
+    disable_budget_sync: None,
+) -> None:
+    from fakeredis import FakeRedis as FakeSyncRedis
+    from fakeredis import FakeServer
+    from fakeredis.aioredis import FakeRedis
+
+    from litellm.caching.redis_cache import RedisCache
+
+    server: Final = FakeServer()
+    client: Final = FakeRedis(server=server)
+    redis_cache: Final = RedisCache(
+        host="router-late-redis-fixture", connection_pool=FakeSyncRedis(server=server).connection_pool
+    )
+    litellm.in_memory_llm_clients_cache.set_cache(key=redis_cache._get_async_client_cache_key(), value=client)
+    await client.set("provider_budget_start_time:openai", "1000.0")
+    cache: Final = DualCache()
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=cache,
+        provider_budget_config={"openai": {"budget_limit": 100, "time_period": "1d"}},
+        clock=lambda: 5000.0,
+    )
+    await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
+    assert await cache.async_get_cache("provider_budget_start_time:openai") == 5000.0
+
+    cache.attach_redis_cache(redis_cache)
+    limiter.reopen_provider_budgets_from_shared_cache()
+    await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
+
+    assert await cache.async_get_cache("provider_budget_start_time:openai") == 1000.0
+    assert float(await client.get("provider_budget_start_time:openai")) == 1000.0
+
+
+@pytest.mark.parametrize("read_error", [ConnectionError("redis is down"), ValueError("undecodable reply")])
+@pytest.mark.asyncio
+async def test_a_provider_window_is_left_alone_when_the_attached_redis_cannot_be_read(
+    disable_budget_sync: None, monkeypatch: pytest.MonkeyPatch, read_error: Exception
+) -> None:
+    from fakeredis import FakeRedis as FakeSyncRedis
+    from fakeredis import FakeServer
+    from fakeredis.aioredis import FakeRedis
+
+    from litellm.caching.redis_cache import RedisCache
+
+    server: Final = FakeServer()
+    client: Final = FakeRedis(server=server)
+    redis_cache: Final = RedisCache(
+        host="router-unreadable-redis-fixture", connection_pool=FakeSyncRedis(server=server).connection_pool
+    )
+    litellm.in_memory_llm_clients_cache.set_cache(key=redis_cache._get_async_client_cache_key(), value=client)
+    await client.set("provider_budget_start_time:openai", "1000.0")
+    await client.set("provider_spend:openai:1d", "40.0")
+    cache: Final = DualCache()
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=cache,
+        provider_budget_config={"openai": {"budget_limit": 100, "time_period": "1d"}},
+        clock=lambda: 5000.0,
+    )
+    await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
+    cache.attach_redis_cache(redis_cache)
+
+    async def unreadable(*args: object, **kwargs: object) -> None:
+        raise read_error
+
+    with monkeypatch.context() as down:
+        down.setattr(client, "get", unreadable)
+        limiter.reopen_provider_budgets_from_shared_cache()
+        await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
+
+    assert await cache.in_memory_cache.async_get_cache("provider_budget_start_time:openai") == 5000.0
+    assert float(await client.get("provider_budget_start_time:openai")) == 1000.0
+    assert float(await client.get("provider_spend:openai:1d")) == 40.0
+
+
+@pytest.mark.asyncio
+async def test_a_provider_window_unreadable_at_attach_is_read_before_the_next_charge(
+    disable_budget_sync: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fakeredis import FakeRedis as FakeSyncRedis
+    from fakeredis import FakeServer
+    from fakeredis.aioredis import FakeRedis
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from litellm.caching.redis_cache import RedisCache
+
+    server: Final = FakeServer()
+    client: Final = FakeRedis(server=server)
+    redis_cache: Final = RedisCache(
+        host="router-recovered-redis-fixture", connection_pool=FakeSyncRedis(server=server).connection_pool
+    )
+    litellm.in_memory_llm_clients_cache.set_cache(key=redis_cache._get_async_client_cache_key(), value=client)
+    await client.set("provider_budget_start_time:openai", "1000.0")
+    await client.set("provider_spend:openai:1d", "40.0", ex=60000)
+    cache: Final = DualCache()
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=cache,
+        provider_budget_config={"openai": {"budget_limit": 100, "time_period": "1d"}},
+        clock=lambda: 5000.0,
+    )
+    await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
+    cache.attach_redis_cache(redis_cache)
+
+    async def unreadable(*args: object, **kwargs: object) -> None:
+        raise RedisConnectionError("redis is down")
+
+    with monkeypatch.context() as down:
+        down.setattr(client, "get", unreadable)
+        limiter.reopen_provider_budgets_from_shared_cache()
+        await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
+
+    await limiter._increment_spend_for_key(
+        budget_config=BudgetConfig(budget_limit=100, time_period="1d"),
+        spend_key="provider_spend:openai:1d",
+        start_time_key="provider_budget_start_time:openai",
+        response_cost=2.0,
+    )
+
+    assert await cache.in_memory_cache.async_get_cache("provider_budget_start_time:openai") == 1000.0
+    assert await cache.in_memory_cache.async_get_cache("provider_spend:openai:1d") == 42.0
+    assert float(await client.get("provider_budget_start_time:openai")) == 1000.0
+
+
+def test_a_provider_window_attached_outside_an_event_loop_is_read_before_the_next_charge() -> None:
+    from fakeredis import FakeRedis as FakeSyncRedis
+    from fakeredis import FakeServer
+    from fakeredis.aioredis import FakeRedis
+
+    from litellm.caching.redis_cache import RedisCache
+
+    server: Final = FakeServer()
+    redis_cache: Final = RedisCache(
+        host="router-loopless-redis-fixture", connection_pool=FakeSyncRedis(server=server).connection_pool
+    )
+    cache: Final = DualCache()
+
+    async def build() -> RouterBudgetLimiting:
+        return RouterBudgetLimiting(
+            dual_cache=cache,
+            provider_budget_config={"openai": {"budget_limit": 100, "time_period": "1d"}},
+            clock=lambda: 5000.0,
+        )
+
+    limiter: Final = asyncio.run(build())
+    cache.attach_redis_cache(redis_cache)
+    limiter.reopen_provider_budgets_from_shared_cache()
+
+    async def charge() -> object:
+        client: Final = FakeRedis(server=server)
+        litellm.in_memory_llm_clients_cache.set_cache(key=redis_cache._get_async_client_cache_key(), value=client)
+        await client.set("provider_budget_start_time:openai", "1000.0")
+        await limiter._increment_spend_for_key(
+            budget_config=BudgetConfig(budget_limit=100, time_period="1d"),
+            spend_key="provider_spend:openai:1d",
+            start_time_key="provider_budget_start_time:openai",
+            response_cost=2.0,
+        )
+        return await cache.in_memory_cache.async_get_cache("provider_budget_start_time:openai")
+
+    assert asyncio.run(charge()) == 1000.0
+
+
+@pytest.mark.asyncio
+async def test_over_budget_deployment_error_names_the_budget_it_crossed(disable_budget_sync: None) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "shared",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "mock_response": "spent deployment",
+                    "max_budget": 0.25,
+                    "budget_duration": "1d",
+                },
+                "model_info": {"id": "spent"},
+            }
+        ],
+        num_retries=0,
+    )
+    await router.cache.async_set_cache(key="deployment_spend:spent:1d", value=0.5)
+
+    with pytest.raises(Exception, match=r"model_id: spent: 0\.5 >= 0\.25"):
+        await router.acompletion(model="shared", messages=[{"role": "user", "content": "budget check"}])

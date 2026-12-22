@@ -449,3 +449,52 @@ async def test_counter_writes_keep_the_live_window_expiry(write: str) -> None:
     assert cache.get_cache("window") is not None
     now["t"] += 2
     assert cache.get_cache("window") is None
+
+
+@pytest.mark.asyncio
+async def test_async_get_ttl_reports_seconds_left_until_the_key_expires() -> None:
+    now: Final = {"t": 1_797_000_000.0}
+    cache: Final = InMemoryCache(clock=lambda: now["t"])
+    cache.set_cache("window", 1, ttl=60)
+    cache.set_cache("gone", 1, ttl=10)
+
+    now["t"] += 15
+
+    assert await cache.async_get_ttl("window") == 45
+    assert await cache.async_get_ttl("gone") is None
+    assert await cache.async_get_ttl("never_set") is None
+
+
+@pytest.mark.parametrize("ttl", [60, "NaN"])
+def test_rewriting_a_key_in_a_full_cache_keeps_the_other_entries(ttl: float | str) -> None:
+    cache: Final = InMemoryCache(max_size_in_memory=2, clock=lambda: 1_000.0)
+    cache.set_cache("rewritten", 1, ttl=ttl)
+    cache.set_cache("bystander", "kept", ttl=ttl)
+
+    cache.set_cache("rewritten", 99, ttl=ttl)
+    assert cache.increment_cache("rewritten", 1, ttl=ttl) == 100
+
+    assert cache.get_cache("bystander") == "kept"
+
+    cache.set_cache("new", "added", ttl=600)
+    assert len(cache.cache_dict) == 2
+    assert cache.get_cache("new") == "added"
+
+
+@pytest.mark.parametrize(
+    ("rewritten_key", "expected_keys"),
+    [("expires_first", {"expires_first", "expires_last"}), ("expires_last", {"expires_second", "expires_last"})],
+)
+def test_rewriting_a_key_after_the_cache_was_shrunk_stays_within_the_new_size(
+    rewritten_key: str, expected_keys: set[str]
+) -> None:
+    cache: Final = InMemoryCache(max_size_in_memory=3, clock=lambda: 1_000.0)
+    cache.set_cache("expires_first", "a", ttl=10)
+    cache.set_cache("expires_second", "b", ttl=20)
+    cache.set_cache("expires_last", "c", ttl=30)
+    cache.max_size_in_memory = 2
+
+    cache.set_cache(rewritten_key, "rewritten", ttl=60)
+
+    assert set(cache.cache_dict) == expected_keys
+    assert cache.get_cache(rewritten_key) == "rewritten"

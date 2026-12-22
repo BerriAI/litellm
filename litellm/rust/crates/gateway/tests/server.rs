@@ -5,7 +5,7 @@ use std::{
 
 use axum::{body::Body, http::Request};
 use litellm_config::{Config, Environment};
-use litellm_db::{Endpoint, PoolLimits, Pools, SslMode};
+use litellm_db::{ConnectOptions, PoolLimits, Pools, SslMode};
 use litellm_gateway::{AppState, Inference, RedisClients, Resources};
 use litellm_gateway_inference::Error;
 use litellm_http::ClientVariant;
@@ -83,18 +83,27 @@ fn without_stores(inference: Inference) -> AppState {
         gateway_requests: None,
         gateway_requests_flush: None,
         flushes: litellm_gateway::FlushSupervisor::default(),
-        metrics: litellm_gateway::Metrics::new(&|_: &str| None::<String>, &Environment::default())
-            .unwrap(),
+        metrics: litellm_gateway::Metrics::new(
+            &|_: &str| None::<String>,
+            &Environment::default(),
+            &Config::default(),
+        )
+        .unwrap(),
+        services: None,
         mcp_servers: litellm_gateway::McpServers::default(),
     }
 }
 
+/// What the proxy answers a key that is not its master key when it has no database to look one up.
+const NO_DATABASE_FOR_KEYS: &str = "Authentication Error, Invalid proxy server token passed. The key does not \
+    match the master key, and no database is configured to look up virtual keys. Set DATABASE_URL to use virtual keys.";
+
 #[rstest]
 #[case::authorized("/v1/messages", &[("authorization", "Bearer gateway-key")], Some("gateway-key"), 400, None)]
 #[case::x_api_key("/v1/messages", &[("x-api-key", "gateway-key")], Some("gateway-key"), 400, None)]
-#[case::wrong_x_api_key("/v1/messages", &[("x-api-key", "wrong")], Some("gateway-key"), 401, Some("missing or invalid API key"))]
+#[case::wrong_x_api_key("/v1/messages", &[("x-api-key", "wrong")], Some("gateway-key"), 401, Some(NO_DATABASE_FOR_KEYS))]
 #[case::missing_token("/v1/messages", &[], Some("gateway-key"), 401, Some("missing or invalid bearer token"))]
-#[case::wrong_token("/v1/messages", &[("authorization", "Bearer wrong")], Some("gateway-key"), 401, Some("missing or invalid bearer token"))]
+#[case::wrong_token("/v1/messages", &[("authorization", "Bearer wrong")], Some("gateway-key"), 401, Some(NO_DATABASE_FOR_KEYS))]
 #[case::ocr("/ocr", &[], Some("gateway-key"), 401, Some("missing or invalid bearer token"))]
 #[case::unknown_path("/unknown", &[], Some("gateway-key"), 404, None)]
 #[case::unknown_path_unconfigured("/unknown", &[], None, 404, None)]
@@ -157,8 +166,15 @@ async fn authenticates_before_serving_mounted_inference_routes(
         assert!(!text.contains("gateway-key"));
         assert!(!text.contains("unconfigured-model"));
         assert_eq!(unauthorized.is_some(), status == 401);
-        if let Some(message) = unauthorized {
-            assert_eq!(text, message);
+        match (unauthorized, path) {
+            (Some(message), "/v1/messages") => {
+                let body: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(body["type"], "error");
+                assert_eq!(body["error"]["type"], "authentication_error");
+                assert_eq!(body["error"]["message"], message);
+            }
+            (Some(message), _) => assert_eq!(text, message),
+            (None, _) => {}
         }
     }
 
@@ -243,7 +259,7 @@ async fn readiness_reports_a_configured_database_it_cannot_reach(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closed_port = listener.local_addr().unwrap().port();
     drop(listener);
-    let unreachable = Endpoint {
+    let unreachable = ConnectOptions {
         host: "127.0.0.1".to_owned(),
         port: closed_port,
         socket: None,
@@ -254,11 +270,13 @@ async fn readiness_reports_a_configured_database_it_cannot_reach(
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
+        schema: None,
         options: Vec::new(),
         statement_cache_capacity: 0,
         pool: PoolLimits {
             max_connections: 1,
             acquire_timeout_seconds: Some(0.2),
+            connect_timeout_seconds: Some(5.0),
             idle_timeout_seconds: None,
             socket_timeout_seconds: None,
         },
@@ -345,6 +363,107 @@ fn routing_headers(response: &axum::response::Response) -> Vec<(&str, &str)> {
         .filter(|(name, _)| ROUTING_HEADERS.contains(&name.as_str()))
         .map(|(name, value)| (name.as_str(), value.to_str().unwrap()))
         .collect()
+}
+
+#[rstest]
+#[case::none_sent(vec![], None)]
+#[case::one_sent(vec!["client-call".into()], Some("client-call".into()))]
+#[case::one_too_long_to_keep(vec!["a".repeat(257)], Some("a".repeat(257)))]
+#[case::repeated(vec!["first".into(), "last".into()], Some("last".into()))]
+#[tokio::test]
+async fn a_forwarded_call_id_is_the_last_one_the_client_sent(
+    #[case] sent: Vec<String>,
+    #[case] forwarded: Option<String>,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(served_message())
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let config = format!(
+        "model_list:\n{}general_settings:\n  master_key: gateway-key\n  forward_client_headers_to_llm_api: true\n",
+        deployment("primary", "primary-1", &upstream),
+    );
+    let mut request = messages_request(
+        &json!({"model": "primary", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    sent.iter().for_each(|call_id| {
+        request
+            .headers_mut()
+            .append("x-litellm-call-id", call_id.parse().unwrap());
+    });
+
+    let response = app(&config).await.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status().as_u16(), 200);
+    let received = &upstream.received_requests().await.unwrap()[0];
+    assert_eq!(
+        received
+            .headers
+            .get_all("x-litellm-call-id")
+            .iter()
+            .map(|value| value.to_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        Vec::from_iter(forwarded)
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_fallback_sends_the_client_headers_beside_its_own_deployments_key() {
+    let (failing, healthy) = (MockServer::start().await, MockServer::start().await);
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(json!({"error": {"message": "refused"}})),
+        )
+        .expect(1)
+        .mount(&failing)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(served_message())
+        .expect(1)
+        .mount(&healthy)
+        .await;
+    let deployment = |name: &str, upstream: &MockServer| {
+        format!(
+            "  - model_name: {name}\n    litellm_params:\n      model: anthropic/claude-unlisted-9\n      api_base: {}\n      api_key: {name}-key\n",
+            upstream.uri()
+        )
+    };
+    let config = format!(
+        "model_list:\n{}{}router_settings:\n  fallbacks:\n    - primary: [backup]\ngeneral_settings:\n  master_key: gateway-key\n  forward_client_headers_to_llm_api: true\n",
+        deployment("primary", &failing),
+        deployment("backup", &healthy),
+    );
+    let mut request = messages_request(
+        &json!({"model": "primary", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
+    );
+    request
+        .headers_mut()
+        .insert("x-app", "cli".parse().unwrap());
+
+    let response = app(&config).await.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status().as_u16(), 200);
+    let (failed, served) = (
+        &failing.received_requests().await.unwrap()[0],
+        &healthy.received_requests().await.unwrap()[0],
+    );
+    let keys_and_app = |sent: &wiremock::Request| {
+        ["x-api-key", "x-app"].map(|name| {
+            sent.headers
+                .get(name)
+                .map(|value| value.to_str().unwrap().to_owned())
+        })
+    };
+    assert_eq!(
+        [keys_and_app(failed), keys_and_app(served)],
+        [
+            [Some("primary-key".to_owned()), Some("cli".to_owned())],
+            [Some("backup-key".to_owned()), Some("cli".to_owned())],
+        ]
+    );
 }
 
 #[rstest]

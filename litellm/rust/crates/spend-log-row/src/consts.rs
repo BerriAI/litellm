@@ -6,7 +6,7 @@
 //! a pattern added to `SensitiveDataMasker`, a header added to the client IP list.
 
 /// `SpendLogsMetadata.__annotations__`, in order: the keys of the stored metadata JSON.
-pub(crate) const SPEND_LOGS_METADATA_FIELDS: [&str; 67] = [
+pub(crate) const SPEND_LOGS_METADATA_FIELDS: [&str; 68] = [
     "user_api_key_customer_org_id",
     "user_api_key_app_id",
     "user_api_key_app_group_id",
@@ -22,6 +22,7 @@ pub(crate) const SPEND_LOGS_METADATA_FIELDS: [&str; 67] = [
     "billing_agent_id",
     "agent_execution_mode",
     "verified_human_user_id",
+    "agent_actor_chain",
     "autorouter_baseline_observation",
     "additional_usage_values",
     "user_api_key",
@@ -77,7 +78,7 @@ pub(crate) const SPEND_LOGS_METADATA_FIELDS: [&str; 67] = [
 ];
 
 /// `_STAMPED_METADATA_KEYS`: metadata keys the row stamps itself instead of copying.
-pub(crate) const STAMPED_METADATA_KEYS: [&str; 23] = [
+pub(crate) const STAMPED_METADATA_KEYS: [&str; 24] = [
     "router_metadata",
     "azure_spillover",
     "autorouter_savings",
@@ -101,6 +102,7 @@ pub(crate) const STAMPED_METADATA_KEYS: [&str; 23] = [
     "user_api_key_customer_team_alias",
     "user_api_key_customer_member_id",
     "user_api_key_customer_member_alias",
+    "agent_actor_chain",
 ];
 
 /// `_CustomerIdentityMetadata.__annotations__`.
@@ -227,6 +229,23 @@ pub(crate) const REDACTED_REQUEST_FIELDS: [&str; 5] = [
     "retrieval_query",
 ];
 
+/// `_RERANK_CALL_TYPES` from `redact_messages.py`.
+pub(crate) const RERANK_CALL_TYPES: [&str; 2] = ["arerank", "rerank"];
+
+/// `_REDACTED_RERANK_REQUEST_FIELDS` from `redact_messages.py`.
+pub(crate) const REDACTED_RERANK_REQUEST_FIELDS: [&str; 10] = [
+    "query",
+    "queries",
+    "documents",
+    "texts",
+    "passages",
+    "inputs",
+    "records",
+    "sources",
+    "instruction",
+    "task",
+];
+
 /// `_NESTED_REQUEST_FIELDS` from `redact_messages.py`.
 pub(crate) const NESTED_REQUEST_FIELDS: [&str; 3] =
     ["extra_body", "additional_args", "complete_input_dict"];
@@ -339,6 +358,11 @@ mod tests {
     #[case::spend_logs_metadata_fields("SpendLogsMetadata", &SPEND_LOGS_METADATA_FIELDS)]
     #[case::customer_identity_fields("_CustomerIdentityMetadata", &CUSTOMER_IDENTITY_FIELDS)]
     #[case::redacted_request_fields("_REDACTED_REQUEST_FIELDS", &REDACTED_REQUEST_FIELDS)]
+    #[case::rerank_call_types("_RERANK_CALL_TYPES", &RERANK_CALL_TYPES)]
+    #[case::redacted_rerank_request_fields(
+        "_REDACTED_RERANK_REQUEST_FIELDS",
+        &REDACTED_RERANK_REQUEST_FIELDS
+    )]
     #[case::nested_request_fields("_NESTED_REQUEST_FIELDS", &NESTED_REQUEST_FIELDS)]
     #[case::web_action_text_fields("_WEB_ACTION_TEXT_FIELDS", &WEB_ACTION_TEXT_FIELDS)]
     #[case::web_action_list_fields("_WEB_ACTION_LIST_FIELDS", &WEB_ACTION_LIST_FIELDS)]

@@ -28,6 +28,7 @@ const BEDROCK_NATIVE_OUTPUT: &str = "supports_bedrock_native_structured_output";
 const NATIVE_OUTPUT_BY_DEFAULT: &str = "supports_bedrock_native_structured_output_by_default";
 const OUTPUT_CONFIG: &str = "supports_output_config";
 const PER_TURN_CONTROL: &str = "supports_per_turn_control";
+const PER_TURN_EFFORT: &str = "supports_per_turn_effort";
 const SERVER_SIDE_FALLBACK: &str = "supports_server_side_fallback";
 const PROMPT_CACHE_TTL_PRICE: &str = "cache_creation_input_token_cost_above_1hr";
 const BACKSTOP_PREFIXES: [&str; 4] = [
@@ -72,10 +73,14 @@ pub fn anthropic_model_capabilities(
     };
     let probe = Probe::new(catalog, model, name, provider, declared);
     let thinking_always_on = probe.supports("thinking_always_on");
+    let supports_reasoning = probe.supports("supports_reasoning");
     let capabilities = MessagesModelCapabilities {
-        supports_reasoning: probe.supports("supports_reasoning"),
+        supports_reasoning,
+        known_non_reasoning: !supports_reasoning
+            && (probe.info.is_some() || declared("supports_reasoning").is_some()),
         supports_adaptive_thinking: probe.supports("supports_adaptive_thinking"),
         thinking_always_on,
+        supports_between_tools_thinking: probe.supports("supports_between_tools_thinking"),
         thinking_on_by_default: thinking_always_on || probe.supports("thinking_on_by_default"),
         supports_legacy_thinking: probe.supports("supports_legacy_thinking"),
         supports_output_config: probe.supports("supports_output_config"),
@@ -96,6 +101,7 @@ pub fn anthropic_model_capabilities(
         supports_speed: provider == "anthropic"
             && flag(exact(catalog, name), "supports_speed") == Some(true),
         supports_mid_conversation_system: probe.supports("supports_mid_conversation_system"),
+        supports_per_turn_effort: probe.supports(PER_TURN_EFFORT),
         effort_tiers: SupportedEffortTiers {
             minimal: probe.supports("supports_minimal_reasoning_effort"),
             low: probe.supports("supports_low_reasoning_effort"),
@@ -180,6 +186,24 @@ pub fn messages_route_capabilities(
     )
 }
 
+/// The cost map row a messages call to `model` reads, found as its capabilities are.
+pub fn messages_model_info(
+    catalog: &Catalog,
+    model: &str,
+    custom_llm_provider: Option<&str>,
+) -> Option<Fields> {
+    let (name, provider) = get_custom_llm_provider(model, custom_llm_provider)
+        .map_or((model, "anthropic"), |resolved| {
+            (resolved.model, resolved.custom_llm_provider)
+        });
+    catalog.model_info(
+        &candidate_names(name, provider)
+            .each_ref()
+            .map(String::as_str),
+        provider,
+    )
+}
+
 pub fn bedrock_model_capabilities(
     catalog: &Catalog,
     model: &str,
@@ -209,6 +233,8 @@ pub fn bedrock_model_capabilities(
         supports_tool_search: probe.supports("supports_tool_search"),
         supports_per_turn_control: declared(PER_TURN_CONTROL)
             .unwrap_or_else(|| probe.supports(PER_TURN_CONTROL)),
+        supports_per_turn_effort: declared(PER_TURN_EFFORT)
+            .unwrap_or_else(|| probe.supports(PER_TURN_EFFORT)),
         supports_server_side_fallback: declared(SERVER_SIDE_FALLBACK).unwrap_or_else(|| {
             match base_model.map(strip_bedrock_routing_prefix) {
                 Some(base) if is_bedrock_application_inference_profile_arn(model) => {
@@ -612,6 +638,37 @@ mod tests {
     }
 
     #[rstest]
+    #[case::listed_without_reasoning("deepseek/deepseek-listed", None, true)]
+    #[case::listed_with_reasoning("deepseek/deepseek-thinker", None, false)]
+    #[case::unlisted("deepseek/deepseek-unlisted", None, false)]
+    #[case::unlisted_declared_off("deepseek/deepseek-unlisted", Some(false), true)]
+    #[case::listed_declared_on("deepseek/deepseek-listed", Some(true), false)]
+    fn known_non_reasoning_needs_a_listed_or_declared_model_without_reasoning(
+        #[case] model: &str,
+        #[case] declared_reasoning: Option<bool>,
+        #[case] expected: bool,
+    ) {
+        let catalog = Catalog::parse(
+            br#"{
+                "deepseek/deepseek-listed": {"litellm_provider": "deepseek", "mode": "chat"},
+                "deepseek/deepseek-thinker": {"litellm_provider": "deepseek", "mode": "chat", "supports_reasoning": true}
+            }"#,
+        )
+        .unwrap()
+        .value;
+        let declared = |capability: &str| {
+            (capability == "supports_reasoning")
+                .then_some(declared_reasoning)
+                .flatten()
+        };
+        assert_eq!(
+            anthropic_model_capabilities(&catalog, model, None, None, &declared)
+                .known_non_reasoning,
+            expected
+        );
+    }
+
+    #[rstest]
     fn effort_tiers_follow_the_row(catalog: Catalog) {
         let tiers =
             anthropic_model_capabilities(&catalog, "anthropic/claude-test-5", None, None, &|_| {
@@ -958,6 +1015,10 @@ mod tests {
                         capabilities.supports_legacy_thinking,
                     ),
                     ("thinking_always_on", capabilities.thinking_always_on),
+                    (
+                        "supports_between_tools_thinking",
+                        capabilities.supports_between_tools_thinking,
+                    ),
                     (
                         "thinking_on_by_default",
                         capabilities.thinking_on_by_default,

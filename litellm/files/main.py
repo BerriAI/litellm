@@ -15,6 +15,7 @@ from typing import Final, Literal, cast
 
 import httpx
 from openai import AsyncOpenAI, OpenAI
+from pydantic import TypeAdapter
 
 # Type aliases for provider parameters
 FileCreateProvider = Literal[
@@ -43,6 +44,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.azure.common_utils import get_azure_credentials
 from litellm.llms.azure.files.handler import AzureOpenAIFilesAPI
+from litellm.llms.base_llm.files.transformation import BaseFilesConfig
 from litellm.llms.bedrock.files.handler import BedrockFilesHandler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
@@ -73,6 +75,28 @@ from litellm.utils import (
 
 base_llm_http_handler = BaseLLMHTTPHandler()
 
+_FILE_LIST_UNSUPPORTED_PROVIDERS: Final = frozenset({LlmProviders.GEMINI.value, LlmProviders.VERTEX_AI.value})
+
+
+def _unsupported_provider_message(custom_llm_provider: str | None, operation: str) -> str:
+    routed: Final = frozenset(
+        {
+            *OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS,
+            LlmProviders.AZURE.value,
+            *(
+                provider.value
+                for provider in LlmProviders
+                if ProviderConfigManager.get_provider_files_config(model="", provider=provider) is not None
+            ),
+        }
+    )
+    supported: Final = routed - _FILE_LIST_UNSUPPORTED_PROVIDERS if operation == "file_list" else routed
+    return (
+        f"LiteLLM doesn't support {custom_llm_provider} for '{operation}'. "
+        f"Supported providers: {', '.join(sorted(supported))}."
+    )
+
+
 ####### ENVIRONMENT VARIABLES ###################
 
 
@@ -91,8 +115,20 @@ def _openai_client_of(value: object) -> OpenAI | AsyncOpenAI | None:
     return require_attributes(value, OpenAI, "files")
 
 
+def _openai_client_or_none(value: object) -> OpenAI | AsyncOpenAI | None:
+    return _openai_client_of(value) if hasattr(value, "files") else None
+
+
 def _sdk_client_of(value: object) -> OpenAI | AsyncOpenAI | HTTPHandler | AsyncHTTPHandler | None:
     return value if isinstance(value, (HTTPHandler, AsyncHTTPHandler)) else _openai_client_of(value)
+
+
+def _provider_files_config(custom_llm_provider: str | None) -> BaseFilesConfig | None:
+    try:
+        provider: Final = LlmProviders(custom_llm_provider)
+    except ValueError:
+        return None
+    return ProviderConfigManager.get_provider_files_config(model="", provider=provider)
 
 
 def _file_content_logging_obj(kwargs: dict[str, object], _is_async: bool) -> LiteLLMLoggingObj:
@@ -114,6 +150,7 @@ openai_files_instance: Final = OpenAIFilesAPI()
 azure_files_instance: Final = AzureOpenAIFilesAPI()
 bedrock_files_instance: Final = BedrockFilesHandler()
 xai_batch_results_instance: Final = XAIBatchesHandler()
+_LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
 #################################################
 
 
@@ -236,10 +273,7 @@ def create_file(
                 extra_body=extra_body,
             )
 
-        provider_config: Final = ProviderConfigManager.get_provider_files_config(
-            model="",
-            provider=LlmProviders(custom_llm_provider),
-        )
+        provider_config: Final = _provider_files_config(custom_llm_provider)
         if provider_config is not None:
             response = base_llm_http_handler.create_file(
                 provider_config=provider_config,
@@ -274,6 +308,7 @@ def create_file(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 api_version=optional_params.api_version,
+                litellm_params=litellm_params_dict,
             )
             response = azure_files_instance.create_file(
                 _is_async=_is_async,
@@ -287,7 +322,7 @@ def create_file(
             )
         else:
             raise litellm.exceptions.BadRequestError(
-                message=f"LiteLLM doesn't support {custom_llm_provider} for 'create_file'. Only ['openai', 'azure', 'vertex_ai', 'manus', 'anthropic'] are supported.",
+                message=_unsupported_provider_message(custom_llm_provider, "create_file"),
                 model="n/a",
                 llm_provider=custom_llm_provider,
                 response=httpx.Response(
@@ -382,6 +417,7 @@ def file_retrieve(
             timeout = 600.0
 
         _is_async: Final = kwargs.pop("is_async", False) is True
+        litellm_params_dict: Final = _LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs))
 
         if custom_llm_provider == LlmProviders.XAI.value and is_xai_batch_results_id(file_id):
             response = xai_batch_results_instance.batch_results_file(  # rebind-ok: shares the result slot with the provider branches below
@@ -412,6 +448,7 @@ def file_retrieve(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 api_version=optional_params.api_version,
+                litellm_params=optional_params,
             )
             response = azure_files_instance.retrieve_file(
                 _is_async=_is_async,
@@ -421,15 +458,13 @@ def file_retrieve(
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 file_id=file_id,
+                client=_openai_client_or_none(kwargs.get("client")),
+                litellm_params=litellm_params_dict,
             )
         else:
             # Try using provider config pattern (for Manus, Bedrock, etc.)
-            provider_config: Final = ProviderConfigManager.get_provider_files_config(
-                model="",
-                provider=LlmProviders(custom_llm_provider),
-            )
+            provider_config: Final = _provider_files_config(custom_llm_provider)
             if provider_config is not None:
-                litellm_params_dict: Final = get_litellm_params(**kwargs)
                 litellm_params_dict["api_key"] = optional_params.api_key
                 litellm_params_dict["api_base"] = optional_params.api_base
 
@@ -465,7 +500,7 @@ def file_retrieve(
                 )
             else:
                 raise litellm.exceptions.BadRequestError(
-                    message=f"LiteLLM doesn't support {custom_llm_provider} for 'file_retrieve'. Only 'openai', 'azure', 'manus', and 'anthropic' are supported.",
+                    message=_unsupported_provider_message(custom_llm_provider, "file_retrieve"),
                     model="n/a",
                     llm_provider=custom_llm_provider,
                     response=httpx.Response(
@@ -587,6 +622,7 @@ def file_delete(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 api_version=optional_params.api_version,
+                litellm_params=optional_params,
             )
             response = azure_files_instance.delete_file(
                 _is_async=_is_async,
@@ -601,10 +637,7 @@ def file_delete(
             )
         else:
             # Try using provider config pattern (for Manus, Bedrock, etc.)
-            provider_config: Final = ProviderConfigManager.get_provider_files_config(
-                model="",
-                provider=LlmProviders(custom_llm_provider),
-            )
+            provider_config: Final = _provider_files_config(custom_llm_provider)
             if provider_config is not None:
                 litellm_params_dict["api_key"] = optional_params.api_key
                 litellm_params_dict["api_base"] = optional_params.api_base
@@ -640,7 +673,7 @@ def file_delete(
                 )
             else:
                 raise litellm.exceptions.BadRequestError(
-                    message=f"LiteLLM doesn't support {custom_llm_provider} for 'file_delete'. Only 'openai', 'azure', 'gemini', 'manus', and 'anthropic' are supported.",
+                    message=_unsupported_provider_message(custom_llm_provider, "file_delete"),
                     model="n/a",
                     llm_provider=custom_llm_provider,
                     response=httpx.Response(
@@ -731,14 +764,11 @@ def file_list(
             timeout = 600.0
 
         _is_async: Final = kwargs.pop("is_async", False) is True
+        litellm_params_dict: Final = _LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs))
 
         # Check if provider has a custom files config (e.g., Manus, Bedrock, Vertex AI)
-        provider_config: Final = ProviderConfigManager.get_provider_files_config(
-            model="",
-            provider=LlmProviders(custom_llm_provider),
-        )
+        provider_config: Final = _provider_files_config(custom_llm_provider)
         if provider_config is not None:
-            litellm_params_dict: Final = get_litellm_params(**kwargs)
             litellm_params_dict["api_key"] = optional_params.api_key
             litellm_params_dict["api_base"] = optional_params.api_base
 
@@ -792,6 +822,7 @@ def file_list(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 api_version=optional_params.api_version,
+                litellm_params=optional_params,
             )
             response = azure_files_instance.list_files(
                 _is_async=_is_async,
@@ -801,10 +832,12 @@ def file_list(
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 purpose=purpose,
+                client=_openai_client_or_none(kwargs.get("client")),
+                litellm_params=litellm_params_dict,
             )
         else:
             raise litellm.exceptions.BadRequestError(
-                message=f"LiteLLM doesn't support {custom_llm_provider} for 'file_list'. Only 'openai', 'azure', 'manus', and 'anthropic' are supported.",
+                message=_unsupported_provider_message(custom_llm_provider, "file_list"),
                 model="n/a",
                 llm_provider=custom_llm_provider,
                 response=httpx.Response(
@@ -948,10 +981,7 @@ def file_content(
             )
 
         # Check if provider has a custom files config (e.g., Anthropic, Manus)
-        provider_config: Final = ProviderConfigManager.get_provider_files_config(
-            model="",
-            provider=LlmProviders(custom_llm_provider),
-        )
+        provider_config: Final = _provider_files_config(custom_llm_provider)
         if provider_config is not None:
             response = base_llm_http_handler.retrieve_file_content(
                 file_content_request=_file_content_request,
@@ -986,6 +1016,7 @@ def file_content(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 api_version=optional_params.api_version,
+                litellm_params=optional_params,
             )
             response = azure_files_instance.file_content(
                 _is_async=_is_async,
@@ -1009,7 +1040,7 @@ def file_content(
             )
         else:
             raise litellm.exceptions.BadRequestError(
-                message=f"LiteLLM doesn't support {custom_llm_provider} for 'file_content'. Supported providers are 'openai', 'azure', 'vertex_ai', 'bedrock', 'manus', 'anthropic'.",
+                message=_unsupported_provider_message(custom_llm_provider, "file_content"),
                 model="n/a",
                 llm_provider=custom_llm_provider,
                 response=httpx.Response(
