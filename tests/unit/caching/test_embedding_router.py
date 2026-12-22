@@ -25,6 +25,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.hooks.parallel_request_limiter_v3 import socket_turn_reservation_id
 from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
 from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+from litellm.utils import get_base_model_from_metadata
 
 AUTHENTICATED_KEY: Final = "hashed-key-a"
 FORGED_KEY: Final = "hashed-key-b"
@@ -211,6 +212,28 @@ async def test_build_metadata_leaves_the_parent_call_reservations_to_the_parent(
     assert socket_turn_reservation_id(embedding_call, SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY) is None
     assert request_kwargs == before
     assert budget_reservation_from_metadata(request_kwargs[stamped_bucket]) == reservation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "body"), HTTP_ROUTE_BODIES, ids=HTTP_ROUTE_IDS)
+async def test_build_metadata_leaves_the_parent_deployment_to_the_parent(path: str, body: Mapping[str, object]):
+    request_kwargs = await _proxied_request_kwargs(path, body)
+    stamped_bucket = "metadata" if path == "/v1/chat/completions" else "litellm_metadata"
+    parent_deployment = {
+        "model_group": "chat-model",
+        "deployment": "openai/chat-model",
+        "model_info": {"id": "chat-deployment", "base_model": "chat-base-model"},
+        "api_base": "https://chat.example",
+        "deployment_model_name": "chat-model",
+    }
+    request_kwargs[stamped_bucket] = {**request_kwargs[stamped_bucket], **parent_deployment}
+
+    md = build_router_embedding_metadata(request_kwargs)
+
+    _assert_charged_to_authenticated_key(md)
+    assert get_base_model_from_metadata({"litellm_params": {"metadata": md}}) is None
+    assert not md.keys() & parent_deployment.keys()
+    assert request_kwargs[stamped_bucket]["model_info"] == parent_deployment["model_info"]
 
 
 def test_resolve_max_input_tokens_prefers_configured_over_deployment():

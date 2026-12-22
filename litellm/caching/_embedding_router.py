@@ -32,6 +32,10 @@ _PARENT_CALL_RESERVATION_KEYS: Final = IO_TOKEN_RESERVATION_KEYS | {
     SOCKET_TURN_TPM_RESERVATION_ID_KEY,
     SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY,
 }
+_PARENT_DEPLOYMENT_KEYS: Final = frozenset(
+    {"model_group", "deployment", "model_info", "api_base", "deployment_model_name"}
+)
+_PARENT_CALL_ONLY_KEYS: Final = _PARENT_CALL_RESERVATION_KEYS | _PARENT_DEPLOYMENT_KEYS
 
 
 def resolve_embedding_router(
@@ -58,12 +62,13 @@ def _proxy_stamped_metadata(request_kwargs: Mapping[str, object]) -> Mapping[str
 
 
 def build_router_embedding_metadata(request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
-    """The proxy-stamped request metadata minus the parent call's reservations, flagged as a cache embedding.
+    """The proxy-stamped request metadata minus the parent call's reservations and deployment,
+    flagged as a cache embedding.
 
     ``/v1/messages`` and ``/v1/responses`` stamp ``litellm_metadata`` and leave ``metadata`` to the caller.
     """
     forwarded: Final = without_budget_reservation(_proxy_stamped_metadata(request_kwargs))
-    return {k: v for k, v in forwarded.items() if k not in _PARENT_CALL_RESERVATION_KEYS} | {
+    return {k: v for k, v in forwarded.items() if k not in _PARENT_CALL_ONLY_KEYS} | {
         SEMANTIC_CACHE_EMBEDDING_METADATA_KEY: True
     }
 
