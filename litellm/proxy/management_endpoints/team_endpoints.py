@@ -4527,6 +4527,24 @@ async def _roster_user_ids_for_email(
     )
 
 
+async def _email_names_another_member(
+    prisma_client: PrismaClient, roster: Sequence[Member], user_id: str, user_email: str | None
+) -> bool:
+    """Whether `/team/info` shows this email on other roster entries and not on this user_id's."""
+    if not user_email:
+        return False
+    own_entries: Final = tuple(m for m in roster if m.user_id == user_id)
+    if any(m.user_email == user_email for m in own_entries):
+        return False
+    if any(not m.user_email for m in own_entries):
+        own_user: Final = await UserRepository(prisma_client, use_writer=True).table.find_unique(
+            where={"user_id": user_id}
+        )
+        if own_user is not None and own_user.user_email == user_email:
+            return False
+    return bool(await _roster_user_ids_for_email(prisma_client, roster, user_email))
+
+
 @router.post(
     "/team/member_update",
     tags=["team management"],
@@ -4596,8 +4614,11 @@ async def team_member_update(
         )
 
     roster: Final = existing_team_row.members_with_roles
-    email_user_ids: Final = await _roster_user_ids_for_email(prisma_client, roster, data.user_email)
-    received_user_id: Final = data.user_id if data.user_id is not None else next(iter(email_user_ids), None)
+    received_user_id: Final = (
+        data.user_id
+        if data.user_id is not None
+        else next(iter(await _roster_user_ids_for_email(prisma_client, roster, data.user_email)), None)
+    )
     if received_user_id is None:
         raise HTTPException(
             status_code=400,
@@ -4607,7 +4628,9 @@ async def team_member_update(
         raise HTTPException(
             status_code=404, detail={"error": f"User {received_user_id} is not a member of team {data.team_id}"}
         )
-    if email_user_ids and received_user_id not in email_user_ids:
+    if data.user_id is not None and await _email_names_another_member(
+        prisma_client, roster, data.user_id, data.user_email
+    ):
         raise HTTPException(
             status_code=400,
             detail={"error": f"user_id={received_user_id} and user_email={data.user_email} are different team members"},

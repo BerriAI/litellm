@@ -16171,6 +16171,85 @@ async def test_team_member_update_refuses_another_members_email_the_read_replica
     upsert_budget.assert_not_awaited()
 
 
+def _writer_with_members_without_roster_emails(
+    mock_prisma_client: MagicMock, own_email_on_writer: str, *members: Member
+) -> MagicMock:
+    mock_prisma_client.db.litellm_teamtable.find_unique = AsyncMock(
+        return_value=LiteLLM_TeamTable(
+            team_id="team-roster",
+            metadata={},
+            members_with_roles=[
+                *members,
+                Member(user_id="no-roster-email-1", role="user"),
+                Member(user_id="no-roster-email-2", role="user"),
+            ],
+        )
+    )
+    mock_prisma_client.db.litellm_usertable.find_unique = AsyncMock(
+        return_value=_user_row("member", "before-the-email-change@example.com")
+    )
+    writer = MagicMock()
+    writer.litellm_teamtable = mock_prisma_client.db.litellm_teamtable
+    writer.litellm_teammembership = mock_prisma_client.db.litellm_teammembership
+    writer.litellm_usertable.find_unique = AsyncMock(return_value=_user_row("member", own_email_on_writer))
+    writer.litellm_usertable.find_many = AsyncMock(return_value=[])
+    mock_prisma_client.writer_db = writer
+    return writer
+
+
+@pytest.mark.parametrize(
+    "roster_email",
+    [
+        pytest.param("member@example.com", id="roster email"),
+        pytest.param(None, id="user row email"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_team_member_update_skips_the_team_wide_email_search_when_the_email_is_the_members_own(
+    monkeypatch, roster_email
+):
+    mock_prisma_client = _roster_team_client(monkeypatch)
+    writer = _writer_with_members_without_roster_emails(
+        mock_prisma_client, "member@example.com", Member(user_id="member", user_email=roster_email, role="user")
+    )
+    _wire_member_delete_tx(mock_prisma_client)
+
+    with _upsert_budget_patch() as upsert_budget:
+        response = await team_member_update(
+            data=TeamMemberUpdateRequest(
+                team_id="team-roster", user_id="member", user_email="member@example.com", max_budget_in_team=150.0
+            ),
+            http_request=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin-user"),
+        )
+
+    assert response.user_id == "member"
+    assert upsert_budget.await_args.kwargs["user_id"] == "member"
+    writer.litellm_usertable.find_many.assert_not_awaited()
+    mock_prisma_client.db.litellm_usertable.find_many.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_team_member_update_refuses_another_members_email_for_a_member_without_a_roster_email(monkeypatch):
+    mock_prisma_client = _roster_team_client(monkeypatch)
+    writer = _writer_with_members_without_roster_emails(
+        mock_prisma_client, "member@example.com", Member(user_id="member", role="user")
+    )
+    writer.litellm_usertable.find_many = AsyncMock(return_value=[_user_row("no-roster-email-2", "other@example.com")])
+
+    with _upsert_budget_patch() as upsert_budget, pytest.raises(HTTPException) as exc_info:
+        await team_member_update(
+            data=TeamMemberUpdateRequest(
+                team_id="team-roster", user_id="member", user_email="other@example.com", max_budget_in_team=150.0
+            ),
+            http_request=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin-user"),
+        )
+
+    assert exc_info.value.status_code == 400
+    upsert_budget.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_team_member_update_finds_a_member_and_budget_the_read_replica_has_not_seen_yet(monkeypatch):
     mock_prisma_client = _roster_team_client(monkeypatch)
