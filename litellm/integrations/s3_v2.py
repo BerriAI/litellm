@@ -308,8 +308,6 @@ def _excluding_fields(kwargs: object) -> Mapping[str, object] | None:
     logged: Final = None if details is None else mapping(details.get("standard_logging_object"))
     if details is None or logged is None or not isinstance(excluded, Collection) or not excluded:
         return None
-    if logged.get("status") == "failure":
-        return None
     return {**details, "standard_logging_object": {key: value for key, value in logged.items() if key not in excluded}}
 
 
