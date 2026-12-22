@@ -85,6 +85,13 @@ pub struct VertexLogin {
     pub project_id: String,
 }
 
+/// A login's token, and the project the call or its credentials name when either does.
+#[derive(Clone, Debug)]
+pub struct GoogleToken {
+    pub token: SecretValue,
+    pub project_id: Option<String>,
+}
+
 /// How many key file paths keep the credentials they loaded last.
 const EARLIER_KEY_FILES: u64 = 64;
 
@@ -155,6 +162,19 @@ impl VertexLoginService {
         credentials: Option<String>,
         project: Option<String>,
     ) -> Result<VertexLogin, Error> {
+        let GoogleToken { token, project_id } = self.token(credentials, project).await?;
+        let project_id = project_id.ok_or_else(|| {
+            credentials_failed(value_failure("Could not resolve project_id").into())
+        })?;
+        Ok(VertexLogin { token, project_id })
+    }
+
+    /// The same login for a route that reports a missing project itself.
+    pub async fn token(
+        &self,
+        credentials: Option<String>,
+        project: Option<String>,
+    ) -> Result<GoogleToken, Error> {
         let adc = match &credentials {
             Some(_) => None,
             None => adc::locate(&*self.environment),
@@ -201,11 +221,8 @@ impl VertexLoginService {
         })?;
         let project_id = project
             .or(source.fetch_project_id().await.ok())
-            .filter(|project| !project.is_empty())
-            .ok_or_else(|| {
-                credentials_failed(value_failure("Could not resolve project_id").into())
-            })?;
-        Ok(VertexLogin { token, project_id })
+            .filter(|project| !project.is_empty());
+        Ok(GoogleToken { token, project_id })
     }
 
     /// Python's `_load_auth_or_earlier_key_file`: credentials a key file loaded are kept for its

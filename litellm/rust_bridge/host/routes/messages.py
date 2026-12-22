@@ -1444,7 +1444,9 @@ def map_failure(
             ),
             request_provider,
         )
-    google_login_failure: Final = _google_login_failure(error) if request_provider == "vertex_ai" else None
+    google_login_failure: Final = (
+        _google_login_failure(error) if request_provider in ("anthropic_google_cloud", "vertex_ai") else None
+    )
     if google_login_failure is not None:
         return map_token_failure(_raised(google_login_failure), request, request_provider, asynchronous)
     credential_failure: Final = (
