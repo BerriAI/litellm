@@ -180,7 +180,7 @@ class TestMCPRegistryFile:
         valid_oauth_modes: Final = {"dcr", "pre_registered", "byok", "none"}
 
         for server in servers:
-            mode = server.get("deployment_mode")
+            mode: Final = server.get("deployment_mode")
             assert mode in valid_deployment_modes, f"{server['name']} has invalid deployment_mode {mode!r}"
             if server["transport"] == "stdio":
                 assert mode == "self_hosted", f"stdio server {server['name']} must be self_hosted"
