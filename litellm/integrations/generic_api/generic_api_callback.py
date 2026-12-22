@@ -24,6 +24,7 @@ from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
 from litellm.litellm_core_utils.core_helpers import require_get
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -505,7 +506,7 @@ class GenericAPILogger(CustomBatchLogger):
         # follows the same params as langfuse.py
         litellm_params: Final = require_get(kwargs.get("litellm_params", {}))
         metadata: Final = litellm_params.get("metadata", {}) or {}  # if litellm_params['metadata'] == None
-        messages: Final = kwargs.get("messages")
+        messages: Final = logged_request_messages(kwargs.get("messages"))
         cost: Final = kwargs.get("response_cost", 0.0)
         optional_params: Final = kwargs.get("optional_params", {})
         call_type: Final = kwargs.get("call_type", "litellm.completion")

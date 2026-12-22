@@ -591,6 +591,21 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "changes": {
+      "differences": "What would change",
+      "previous": "Before",
+      "notSet": "Not set",
+      "proposedValue": "Proposed",
+      "destination": "Destination",
+      "headers": "Header names",
+      "protected": "Protected values",
+      "unchanged": "No protected values changed.",
+      "protection": {
+        "added": "Added",
+        "removed": "Removed",
+        "modified": "Changed"
+      }
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "None",
@@ -11941,6 +11956,7 @@
         "percentYes": "{{percentage}}% yes",
         "yes": "Yes",
         "selectedChoice": "Selected choice",
+        "selectedChoices": "Selected choices",
         "confidence": "{{percentage}}% confidence",
         "score": "Score",
         "refused": "Model refused to answer",
@@ -13741,7 +13757,7 @@
         "blockedCount": "{{value}} blocked",
         "avgLatency": "Avg. latency added",
         "latencyValue": "{{value}}ms",
-        "perRequest": "Per request (avg)",
+        "perRequest": "Per run (avg)",
         "noData": "No data"
       }
     },
@@ -22140,6 +22156,8 @@
         "maxBudgetDescription": "Default maximum budget for new users",
         "resetBudget": "Reset Budget",
         "resetBudgetDescription": "How often the default budget resets",
+        "tpmLimitDescription": "Default tokens per minute limit for new users",
+        "rpmLimitDescription": "Default requests per minute limit for new users",
         "maxParallelRequestsDescription": "Default maximum parallel requests for new users",
         "models": "Default Models",
         "modelsDescription": "Models new users can access",

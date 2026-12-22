@@ -373,6 +373,21 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "changes": {
+      "differences": "变更内容",
+      "previous": "变更前",
+      "notSet": "未设置",
+      "proposedValue": "提案值",
+      "destination": "目标地址",
+      "headers": "请求头名称",
+      "protected": "受保护的值",
+      "unchanged": "受保护的值没有变化。",
+      "protection": {
+        "added": "已添加",
+        "removed": "已移除",
+        "modified": "已更改"
+      }
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "无",
@@ -11639,6 +11654,7 @@
         "percentYes": "{{percentage}}% 为“是”",
         "yes": "是",
         "selectedChoice": "已选选项",
+        "selectedChoices": "已选多个选项",
         "confidence": "置信度 {{percentage}}%",
         "score": "得分",
         "refused": "模型拒绝回答",
@@ -13435,7 +13451,7 @@
         "blockedCount": "已拦截 {{value}}",
         "avgLatency": "平均增加的延迟",
         "latencyValue": "{{value}}ms",
-        "perRequest": "平均每次请求",
+        "perRequest": "平均每次运行",
         "noData": "暂无数据"
       }
     },
@@ -21729,6 +21745,8 @@
         "maxBudgetDescription": "新用户的默认预算上限",
         "resetBudget": "重置预算",
         "resetBudgetDescription": "默认预算重置的频率",
+        "tpmLimitDescription": "新用户默认的每分钟 Token 上限",
+        "rpmLimitDescription": "新用户默认的每分钟请求上限",
         "maxParallelRequestsDescription": "新用户默认的最大并发请求数",
         "models": "默认模型",
         "modelsDescription": "新用户可访问的模型",

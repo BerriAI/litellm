@@ -97,6 +97,7 @@ def cost_per_token(
     deployment_row: ModelInfo | None = None,
     *,
     anthropic_auth_type: str | None = None,
+    completion_window: str | None = None,  # for OpenAI background completion window discounts ("2h", "8h")
 ) -> tuple[float, float]:
     """
     Calculates the cost per token for a given model, prompt tokens, and completion tokens.
@@ -176,6 +177,7 @@ def cost_per_token(
             response=response,
             deployment_row=deployment_row,
             completion_characters=completion_characters,
+            completion_window=completion_window,
         )
 
     if (
@@ -212,6 +214,7 @@ def cost_per_token(
         bedrock_model_info=bedrock_model_info,
         api_base=api_base,
         api_key=api_key,
+        completion_window=completion_window,
     )
 
     call_type_priced: Final = _call_type_cost(call)
@@ -261,6 +264,7 @@ class _PricedCall:
     bedrock_model_info: ModelInfo | None
     api_base: str | None
     api_key: str | None
+    completion_window: str | None
 
 
 def _caller_priced_cost(
@@ -339,6 +343,7 @@ def _override_row_cost(
     response: object | None,
     deployment_row: ModelInfo | None,
     completion_characters: int | None,
+    completion_window: str | None,
 ) -> tuple[float, float]:
     """Price the call from the row the caller passed as `requested_model_info_override`, skipping the cost map."""
     if call_type in _RERANK_CALL_TYPES:
@@ -406,6 +411,7 @@ def _override_row_cost(
         data_residency=data_residency,
         vertex_location=vertex_location,
         model_info=row,
+        completion_window=completion_window,
     )
     if custom_llm_provider == "gemini":
         return prompt_cost, completion_cost + gemini_pricing.cost_per_generated_song(response, row)
@@ -601,7 +607,11 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
             return _bedrock_cost(call)
         case "openai":
             return openai_pricing.cost_per_token(
-                model=model, usage=usage, service_tier=service_tier, data_residency=call.data_residency
+                model=model,
+                usage=usage,
+                service_tier=service_tier,
+                data_residency=call.data_residency,
+                completion_window=call.completion_window,
             )
         case "databricks":
             return databricks_pricing.cost_per_token(model=model, usage=usage, service_tier=service_tier)

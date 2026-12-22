@@ -260,6 +260,85 @@ def test_three_images_are_accepted() -> None:
     assert content == [{"image": PNG_DATA_URI}] * 3 + [{"text": "p"}]
 
 
+@pytest.mark.parametrize("provider", ("dashscope", "qwencloud", "qwen_ai_platform"))
+def test_json_image_references_reach_dashscope_as_input_images_and_stay_out_of_parameters(provider: str) -> None:
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+    hosted: Final = "https://images.example.com/circle.png"
+
+    litellm.image_edit(
+        model=f"{provider}/qwen-image-2.0",
+        image=None,
+        images=[{"image_url": PNG_DATA_URI}, {"image_url": hosted}],
+        prompt="p",
+        seed=7,
+        api_key="k",
+        client=_sync_client(seen),
+    )
+
+    (request,) = seen
+    body: Final = json.loads(request.content)
+    assert body["input"]["messages"][0]["content"] == [{"image": PNG_DATA_URI}, {"image": hosted}, {"text": "p"}]
+    assert body["parameters"] == {"seed": 7}
+
+
+def test_uploaded_images_come_before_json_image_references_and_share_the_three_image_limit() -> None:
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+    client: Final = _sync_client(seen)
+    reference: Final = {"image_url": "https://images.example.com/circle.png"}
+
+    litellm.image_edit(
+        model="dashscope/qwen-image-2.0", image=PNG, images=[reference], prompt="p", api_key="k", client=client
+    )
+    with pytest.raises(litellm.BadRequestError) as refused:
+        litellm.image_edit(
+            model="dashscope/qwen-image-2.0",
+            image=[PNG, PNG],
+            images=[reference, reference],
+            prompt="p",
+            api_key="k",
+            client=client,
+        )
+
+    (request,) = seen
+    assert json.loads(request.content)["input"]["messages"][0]["content"] == [
+        {"image": PNG_DATA_URI},
+        {"image": reference["image_url"]},
+        {"text": "p"},
+    ]
+    assert "at most 3 input images, got 4" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "images",
+    (
+        [{"file_id": "file-abc"}],
+        [{"image_url": ""}],
+        [{"image_url": 7}],
+        ["https://images.example.com/circle.png"],
+        {"image_url": "https://images.example.com/circle.png"},
+    ),
+)
+def test_a_json_image_reference_dashscope_cannot_load_is_refused_with_a_400_even_under_drop_params(
+    images: object,
+) -> None:
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+
+    with pytest.raises(litellm.BadRequestError) as refused:
+        litellm.image_edit(
+            model="dashscope/qwen-image-2.0",
+            image=None,
+            images=images,
+            prompt="p",
+            api_key="k",
+            drop_params=True,
+            client=_sync_client(seen),
+        )
+
+    assert refused.value.status_code == 400
+    assert "image_url" in str(refused.value)
+    assert seen == []
+
+
 def test_an_unsupported_openai_param_answers_400_and_is_dropped_under_drop_params() -> None:
     seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
     client: Final = _sync_client(seen)
