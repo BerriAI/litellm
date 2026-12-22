@@ -4864,6 +4864,28 @@ def test_translate_anthropic_tool_choice_none():
     assert result == "none"
 
 
+_OVERSIZED_TOOL_CHOICE_TYPE = "x" * 5000
+
+
+@pytest.mark.parametrize(
+    ("tool_choice", "expected_message"),
+    [
+        ({"name": "get_weather"}, "tool_choice.type: Field required"),
+        ({"type": "web_search"}, "Input tag 'web_search' found using 'type'"),
+        ({"type": _OVERSIZED_TOOL_CHOICE_TYPE}, "Input tag <str> found using 'type'"),
+        ({"type": ["tool"]}, "Input tag <list> found using 'type'"),
+        ("auto", "tool_choice: Input should be a valid dictionary"),
+    ],
+)
+def test_translate_anthropic_tool_choice_rejects_malformed_choice_with_400(tool_choice, expected_message):
+    with pytest.raises(litellm.MalformedRequestFieldError) as raised:
+        LiteLLMAnthropicMessagesAdapter().translate_anthropic_tool_choice_to_openai(tool_choice)
+
+    assert raised.value.status_code == 400
+    assert expected_message in raised.value.message
+    assert _OVERSIZED_TOOL_CHOICE_TYPE not in raised.value.message
+
+
 # ---------------------------------------------------------------------------
 # PolyfillResult integration tests
 # ---------------------------------------------------------------------------

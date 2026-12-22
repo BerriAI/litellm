@@ -22,7 +22,7 @@ from litellm.constants import (
     SESSION_ID_INHERITED_METADATA_KEY,
     X_LITELLM_DISABLE_CALLBACKS,
 )
-from litellm.exceptions import BadRequestError, MissingMessageRoleError
+from litellm.exceptions import BadRequestError, MalformedRequestFieldError, MissingMessageRoleError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.internal_call_metadata import minted_session_metadata, sanitize_user_api_key_auth
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -52,6 +52,34 @@ RESPONSES_API_PROVIDERS: Final = frozenset({"openai"})
 _PROVIDERS_ROUNDING_REASONING_EFFORT: Final = frozenset({"zai"})
 _LOWEST_REASONING_TIERS: Final = ("minimal", "low")
 _UNCONFIRMED_MINIMAL_LOWEST_TIERS: Final = ("low",)
+
+_ANTHROPIC_TOOL_CHOICE_TYPES: Final = ("auto", "any", "tool", "none")
+_MAX_ECHOED_TOOL_CHOICE_TYPE_LENGTH: Final = 64
+
+
+def _malformed_tool_choice(message: str) -> MalformedRequestFieldError:
+    return MalformedRequestFieldError(message=message, model="", llm_provider="anthropic")
+
+
+def reject_malformed_anthropic_tool_choice(tool_choice: object) -> None:
+    choice: Final = as_str_mapping(tool_choice)
+    if choice is None:
+        raise _malformed_tool_choice("tool_choice: Input should be a valid dictionary or object to extract fields from")
+    if "type" not in choice:
+        raise _malformed_tool_choice("tool_choice.type: Field required")
+    choice_type: Final = choice["type"]
+    if isinstance(choice_type, str) and choice_type in _ANTHROPIC_TOOL_CHOICE_TYPES:
+        return
+    echoed: Final = (
+        repr(choice_type)
+        if isinstance(choice_type, str) and len(choice_type) <= _MAX_ECHOED_TOOL_CHOICE_TYPE_LENGTH
+        else f"<{type(choice_type).__name__}>"
+    )
+    expected: Final = ", ".join(map(repr, _ANTHROPIC_TOOL_CHOICE_TYPES))
+    raise _malformed_tool_choice(
+        f"tool_choice: Input tag {echoed} found using 'type' does not match any of the expected tags: {expected}"
+    )
+
 
 ThinkingOffSwitch: TypeAlias = Literal["disabled", "between_tools"]
 
