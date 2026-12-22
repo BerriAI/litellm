@@ -281,6 +281,7 @@ from litellm.router_rust.surface.settings import (
 from litellm.router_strategy.least_busy import (
     CALL_IDENTITY,
     call_id_of,
+    is_started_attempt,
     owning_picks,
     pick_reserves,
     picks_reserve,
@@ -6053,6 +6054,14 @@ class _Driver:
                     slot,
                     None if lease is not None and is_cached_stream_response(answered) else lease,
                 )
+                reservations: Final = self._core._selectors.reservations  # pyright: ignore[reportPrivateUsage]  # see above
+                if is_started_attempt(reservations, attempt.attempt_id):
+                    stream.release_in_flight = partial(  # rebind-ok: set once, before the stream is wrapped
+                        release_started_attempt,
+                        reservations,
+                        self._core._cache,  # pyright: ignore[reportPrivateUsage]  # see above
+                        attempt.attempt_id,
+                    )
                 logs_failure = first_to_log  # rebind-ok: the stream's own failure logging, for its first chunk
                 in_call = True  # rebind-ok: see above
                 reading_stream = stream  # rebind-ok: None until the attempt opens a stream

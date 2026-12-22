@@ -563,6 +563,45 @@ async def test_router_spreads_open_text_completion_streams_across_least_busy_dep
     ]
 
 
+@pytest.mark.parametrize("endpoint", ["acompletion", "atext_completion", "aanthropic_messages", "aresponses"])
+@pytest.mark.asyncio
+async def test_a_stream_closed_before_its_end_leaves_no_in_flight_count(
+    endpoint: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_chat_stream)
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        side_effect=lambda _: _sse(
+            tuple(
+                {
+                    "type": "response.output_text.delta",
+                    "item_id": "msg_1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": word,
+                    "sequence_number": index,
+                }
+                for index, word in enumerate(("a", "poem"))
+            )
+        )
+    )
+    router: Final = _least_busy_router()
+    messages: Final = [{"role": "user", "content": "write a poem"}]
+    request: Final[dict[str, dict[str, object]]] = {
+        "acompletion": {"messages": messages},
+        "atext_completion": {"prompt": "write a poem"},
+        "aanthropic_messages": {"messages": messages, "max_tokens": 16},
+        "aresponses": {"input": "write a poem"},
+    }
+
+    stream: Final = await getattr(router, endpoint)(model=ROUTER_GROUP, stream=True, **request[endpoint])
+    assert sorted(count or 0 for count in _router_counts(router).values()) == [0, 0, 1]
+    await anext(aiter(stream))
+    await stream.aclose()
+
+    assert sorted(count or 0 for count in _router_counts(router).values()) == [0, 0, 0]
+
+
 @pytest.mark.parametrize("use_async", [True, False])
 @pytest.mark.asyncio
 async def test_router_picks_least_busy_deployment_and_completion_restores_counts(

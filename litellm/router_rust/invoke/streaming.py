@@ -185,6 +185,7 @@ class StreamAttempt:
     # picks with the failed deployment already cooled down.
     failure_recording: "asyncio.Task[None] | None" = None
     pod_lease: "PodAttemptLease | None" = None
+    release_in_flight: "Callable[[], asyncio.Task[None] | None] | None" = None
     _release_slot: Callable[[], None] | None = None
 
     def hold_stream_slot(self, owner: object) -> None:
@@ -194,6 +195,8 @@ class StreamAttempt:
     async def release_stream_resources(self) -> None:
         if self._release_slot is not None:
             self._release_slot()
+        if self.release_in_flight is not None:
+            _ = self.release_in_flight()
         await self.aclose_pod_lease()
 
     def hold_pod_lease(self) -> None:
@@ -1406,7 +1409,7 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
             await close_model_response()
         finally:
             slot.close()
-            await attempt.aclose_pod_lease()
+            await attempt.release_stream_resources()
 
     async def stream_with_fallbacks() -> AsyncGenerator[object, None]:
         fallback_response: object = None  # rebind-ok: tracked for cleanup
@@ -1678,7 +1681,7 @@ class FallbackAwareAnthropicMessagesStream:
                 if not self._iteration_started:
                     await aclose_if_supported(self._source_iterator)
             finally:
-                await self.attempt.aclose_pod_lease()
+                await self.attempt.release_stream_resources()
 
     def merge_fallback_hidden_params(
         self, fallback_hidden_params: Mapping[str, object], fallback_headers: Mapping[str, object]
@@ -2061,7 +2064,7 @@ def wrap_anthropic_stream(
                 yield item
         finally:
             await close_source(reads)
-            await attempt.aclose_pod_lease()
+            await attempt.release_stream_resources()
 
     wrapper: Final = FallbackAwareAnthropicMessagesStream(stream_with_fallbacks(), source_iterator, attempt)
     attempt.hold_pod_lease()
@@ -3227,7 +3230,9 @@ def _reported_text_completion_stream(attempt: StreamAttempt, response: object) -
     response.completion_stream = _areported(  # rebind-ok: the stream's own iterator, wrapped
         attempt, chunks, _chat_total_tokens, fails_before_first_item=False, cache_read_tokens=_chat_cache_read_tokens
     )
-    if not cached and (attempt.slot is not None or attempt.pod_lease is not None):
+    if not cached and (
+        attempt.slot is not None or attempt.pod_lease is not None or attempt.release_in_flight is not None
+    ):
         attempt.hold_stream_slot(response)
         response.set_async_close_callback(close)
         attempt.hold_pod_lease()
