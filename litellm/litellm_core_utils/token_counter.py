@@ -39,7 +39,6 @@ from litellm.constants import (
     GEMINI_2_ONE_PAGE_PDF_TOKENS,
     GEMINI_2_PDF_PAGE_TOKENS,
     GEMINI_HIGH_PDF_PAGE_TOKENS,
-    GEMINI_LOW_PDF_PAGE_TOKENS,
     GEMINI_PDF_PAGE_TOKENS,
     MAX_IMAGE_URL_DOWNLOAD_SIZE_MB,
     MAX_LONG_SIDE_FOR_IMAGE_HIGH_RES,
@@ -1020,7 +1019,7 @@ TokenCounterFunction = Callable[[str], int]
 Type for a function that counts tokens in a string.
 """
 
-PdfPagePricing: TypeAlias = Literal["openai", "claude", "text", "gemini", "gemini_low", "gemini_high", "gemini_2"]
+PdfPagePricing: TypeAlias = Literal["openai", "claude", "text", "gemini", "gemini_high", "gemini_2"]
 PdfDocumentPricing: TypeAlias = PdfPagePricing | Literal["single_image"]
 
 
@@ -2132,14 +2131,13 @@ def _pdf_page_tokens(page: _PdfPage, count_function: TokenCounterFunction, pdf_p
             return _claude_pdf_page_tokens(page, count_function)
         case "text":
             return count_function(page.extract_text() or "")
-        case "gemini" | "gemini_low" | "gemini_high" | "gemini_2":
+        case "gemini" | "gemini_high" | "gemini_2":
             return _GEMINI_PDF_PAGE_TOKENS[pdf_pricing]
 
 
 _GEMINI_PDF_PAGE_TOKENS: Final = MappingProxyType(
     {
         "gemini": GEMINI_PDF_PAGE_TOKENS,
-        "gemini_low": GEMINI_LOW_PDF_PAGE_TOKENS,
         "gemini_high": GEMINI_HIGH_PDF_PAGE_TOKENS,
         "gemini_2": GEMINI_2_PDF_PAGE_TOKENS,
     }
@@ -2158,8 +2156,6 @@ def _pdf_document_tokens(page_tokens: tuple[int, ...], pdf_pricing: PdfPagePrici
 
 def _file_pdf_pricing(pdf_pricing: PdfPagePricing, detail: str | None) -> PdfPagePricing:
     match pdf_pricing, detail:
-        case "gemini", "low":
-            return "gemini_low"
         case "gemini", "high":
             return "gemini_high"
         case _:
@@ -2242,7 +2238,7 @@ def _read_page_tokens(page: _ReadPdfPage, pdf_pricing: PdfPagePricing) -> int:
             return _read_claude_page_tokens(page)
         case "text":
             return page.text_tokens
-        case "gemini" | "gemini_low" | "gemini_high" | "gemini_2":
+        case "gemini" | "gemini_high" | "gemini_2":
             return _GEMINI_PDF_PAGE_TOKENS[pdf_pricing]
 
 

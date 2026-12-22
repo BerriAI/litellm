@@ -3789,22 +3789,24 @@ def _as_pdf_file_asking(pdf_base64: str, ask: Mapping[str, str], *, on_part: boo
     return {"type": "file", **ask, "file": file} if on_part else {"type": "file", "file": {**file, **ask}}
 
 
-@pytest.mark.parametrize(("detail", "page_tokens"), [("low", 280), ("medium", 560), ("high", 1120), ("auto", 560)])
+@pytest.mark.parametrize(("detail", "page_tokens"), [("low", 560), ("medium", 560), ("high", 1120), ("auto", 560)])
 @pytest.mark.parametrize(
     ("key", "on_part"),
     [("detail", False), ("detail", True), ("resolution", False)],
     ids=["file_detail", "part_detail", "file_resolution"],
 )
-def test_gemini_3_prices_pdf_pages_at_the_resolution_the_file_part_asks_for(
+def test_a_file_parts_detail_raises_gemini_3_pdf_pages_to_the_high_rate_and_never_lowers_them(
     detail: str, page_tokens: int, key: str, on_part: bool
 ):
-    """On 2026-12-22 gemini-3.8-flash countTokens billed a PDF page at 280, 560 and 1120 tokens for media resolution
-    low, medium and high, which LiteLLM sets from a file part's detail. Gemini 2 applies a detail to the whole request,
-    so its pages keep their default rate, which is never under what that resolution bills."""
+    """On 2026-12-22 gemini-3.8-flash billed a one-page PDF at 275, 529 and 1111 tokens for detail low, none and high
+    on the native route, and at 528 for all three on Vertex AI's OpenAI-compatible route, which gets the part as an
+    image_url without its detail. A count sees only the model name, so it takes the higher bill: high raises a page to
+    1120 and low keeps 560. Gemini 2 applies a detail to the whole request, so its pages keep their default rate."""
     two_pages: Final = _pdf_base64((_REVENUE_LINE, _HEADCOUNT_LINE))
     asking: Final = partial(_as_pdf_file_asking, ask={key: detail}, on_part=on_part)
 
     assert _pdf_cost("gemini/gemini-3.8-flash", two_pages, asking) == 2 * page_tokens
+    assert _pdf_cost("google/gemini-3.8-flash", two_pages, asking) == 2 * page_tokens
     assert _pdf_cost("vertex_ai/gemini-2.5-flash", two_pages, asking) == 2 * 258
     assert _pdf_cost("my-private-model", two_pages, asking) == _pdf_cost("my-private-model", two_pages, _as_pdf_file)
 
