@@ -11,6 +11,7 @@ from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterat
 from litellm.types.llms.openai import OutputTextDeltaEvent, ResponsesAPIResponse, ResponsesAPIStreamingResponse
 
 MOCK_TEXT: Final = "hello from the mock"
+MOCKED_MODEL: Final = "anthropic/claude-sonnet-4-5"
 
 
 @dataclass(frozen=True)
@@ -21,7 +22,7 @@ class _MockedCall:
 
 async def _mocked_call(*, sync_mode: bool, stream: bool | None, mock_delay: float | None = None) -> _MockedCall:
     kwargs: Final = {
-        "model": "openai/gpt-4.1",
+        "model": MOCKED_MODEL,
         "input": "hi",
         "mock_response": MOCK_TEXT,
         "stream": stream,
@@ -65,6 +66,7 @@ async def test_a_streamed_mock_response_yields_typed_events_that_rebuild_the_moc
     assert isinstance(plain.result, ResponsesAPIResponse)
     completed: Final = streamed.events[-1].response
     assert completed.output_text == plain.result.output_text == MOCK_TEXT
+    assert completed.model == MOCKED_MODEL, "a streamed mock is priced by the model its response names"
     assert completed.usage.total_tokens == plain.result.usage.total_tokens
 
 

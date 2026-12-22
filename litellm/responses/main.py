@@ -309,7 +309,7 @@ def _mocked_result(
     response: Final = mock_responses_api_response(mock_response=mock_response)
     result: Final = (
         MockResponsesAPIStreamingIterator(
-            response=httpx.Response(200, content=response.model_dump_json()),
+            response=httpx.Response(200, content=response.model_copy(update={"model": model}).model_dump_json()),
             model=model,
             responses_api_provider_config=OpenAIResponsesAPIConfig(),
             logging_obj=logging_obj,
