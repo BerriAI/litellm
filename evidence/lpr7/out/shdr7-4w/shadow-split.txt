@@ -1,0 +1,72 @@
+== k01  status base=[200, 200, 200, 200, 200, 200, 200, 200] head=[200, 200, 200, 200, 200, 200, 200, 200]
+   cb                         base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 8, "S:openai/gpt-4o-mini": 8}   <-- head differs from base
+   jaeger                     base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   prom:requests              base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   spend                      base={"P": 8, "S:gpt-shadow": 8}  head={"P": 8, "S:gpt-shadow": 8}
+   wire                       base={"gpt-4.1-mini": 8, "gpt-4o-mini": 8}  head={"gpt-4.1-mini": 8, "gpt-4o-mini": 8}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== k03  status base=[200, 200, 200, 200, 200, 200, 200, 200] head=[200, 200, 200, 200, 200, 200, 200, 200]
+   cb                         base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 8, "S:openai/gpt-4o-mini": 8}   <-- head differs from base
+   jaeger                     base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   prom:requests              base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   spend                      base={"P": 8, "S:gpt-shadow": 8}  head={"P": 8, "S:gpt-shadow": 8}
+   wire                       base={"gpt-4.1-mini": 8, "gpt-4o-mini": 8}  head={"gpt-4.1-mini": 8, "gpt-4o-mini": 8}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== k07  status base=[200, 200, 200, 200, 200, 200, 200, 200] head=[200, 200, 200, 200, 200, 200, 200, 200]
+   cb                         base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 8, "S:openai/gpt-4o-mini": 8}   <-- head differs from base
+   jaeger                     base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   prom:requests              base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   spend                      base={"P": 8, "S:gpt-shadow": 8}  head={"P": 8, "S:gpt-shadow": 8}
+   wire                       base={"gpt-4.1-mini": 8, "gpt-4o-mini": 8}  head={"gpt-4.1-mini": 8, "gpt-4o-mini": 8}
+   disable header seen by callback, head: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+== m05  status base=[200, 200, 200, 200, 200, 200, 200, 200] head=[200, 200, 200, 200, 200, 200, 200, 200]
+   cb                         base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 8, "S:openai/gpt-4o-mini": 8}   <-- head differs from base
+   jaeger                     base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   prom:requests              base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   spend                      base={"P": 8, "S:gpt-shadow": 8}  head={"P": 8, "S:gpt-shadow": 8}
+   wire                       base={"gpt-4.1-mini": 8, "gpt-4o-mini": 8}  head={"gpt-4.1-mini": 8, "gpt-4o-mini": 8}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m18  status base=[200, 200, 200, 200, 200, 200, 200, 200] head=[200, 200, 200, 200, 200, 200, 200, 200]
+   cb                         base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 8, "S:openai/gpt-4o-mini": 8}   <-- head differs from base
+   jaeger                     base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   prom:requests              base={}  head={"P": 8, "S:gpt-shadow": 8}   <-- head differs from base
+   spend                      base={"P": 8, "S:gpt-shadow": 8}  head={"P": 8, "S:gpt-shadow": 8}
+   wire                       base={"gpt-4.1-mini": 8, "gpt-4o-mini": 8}  head={"gpt-4.1-mini": 8, "gpt-4o-mini": 8}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m20  status base=[200, 200, 200, 200, 200, 200, 200, 200] head=[200, 200, 200, 200, 200, 200, 200, 200]
+   cb                         base={}  head={"P": 8, "S:claude-shadow": 8}   <-- head differs from base
+   langfuse                   base={}  head={"P:anthropic/claude-haiku-4-5": 8, "S:anthropic/claude-haiku-4-5": 8}   <-- head differs from base
+   jaeger                     base={}  head={"P": 8, "S:claude-shadow": 8}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 8, "S:claude-shadow": 8}   <-- head differs from base
+   prom:requests              base={}  head={"P": 8, "S:claude-shadow": 8}   <-- head differs from base
+   spend                      base={"P": 8, "S:claude-shadow": 8}  head={"P": 8, "S:claude-shadow": 8}
+   wire                       base={"claude-haiku-4-5": 16}  head={"claude-haiku-4-5": 16}
+   disable header seen by callback, head: {'P': ['"generic_api"'], 'S:claude-shadow': ['null']}
+== m23  status base=[200, 200, 200, 200, 200, 200, 200, 200] head=[200, 200, 200, 200, 200, 200, 200, 200]
+   cb                         base={}  head={"P": 8, "S:gpt-bad/fail": 8}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 8, "S:openai/gpt-4.1-mini": 8}   <-- head differs from base
+   jaeger                     base={}  head={"P": 8, "S:gpt-bad": 8}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 8}   <-- head differs from base
+   prom:requests              base={}  head={"P": 8}   <-- head differs from base
+   spend                      base={"P": 8}  head={"P": 8}
+   wire                       base={"gpt-4.1-mini": 16}  head={"gpt-4.1-mini": 16}
+   disable header seen by callback, head: {'S:gpt-bad': ['null'], 'P': ['"generic_api"']}
+== w09  status base=[200, 200, 200, 200, 200, 200, 200, 200] head=[200, 200, 200, 200, 200, 200, 200, 200]
+   cb                         base={}  head={"P": 8, "S:claude-shadow": 8}   <-- head differs from base
+   langfuse                   base={}  head={"P:anthropic/claude-haiku-4-5": 8, "S:anthropic/claude-haiku-4-5": 8}   <-- head differs from base
+   jaeger                     base={}  head={"P": 8, "S:claude-shadow": 8}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 8, "S:claude-shadow": 8}   <-- head differs from base
+   prom:requests              base={}  head={"P": 8, "S:claude-shadow": 8}   <-- head differs from base
+   spend                      base={"P": 8, "S:claude-shadow": 8}  head={"P": 8, "S:claude-shadow": 8}
+   wire                       base={"claude-haiku-4-5": 16}  head={"claude-haiku-4-5": 16}
+   disable header seen by callback, head: {'S:claude-shadow': ['null'], 'P': ['"generic_api"']}

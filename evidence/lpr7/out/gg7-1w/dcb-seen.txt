@@ -1,0 +1,92 @@
+== g01|P
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+   prev {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g01|S:gpt-shadow-gg
+   head {"dyn": ["generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+   prev {"dyn": ["generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+== g02|P
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g02|S:gpt-shadow-gg
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+== g03|P
+   base {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g03|S:gpt-shadow-gg
+   base {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": "NoneType"}
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": "NoneType"}
+== g04|P
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+   prev {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g04|S:gpt-shadow-gg
+   head {"dyn": ["generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+   prev {"dyn": ["generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+== g05|P
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g05|S:gpt-shadow-gg
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+== g06|P
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g06|S:gpt-shadow-gg
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g07|P
+   base {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g07|S:gpt-shadow-gg
+   base {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": "NoneType"}
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": "NoneType"}
+== g08|P
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": "", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g08|S:gpt-shadow-gg
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+== g09|P
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g09|S:gpt-shadow-gg
+   head {"dyn": ["generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+== g10|P
+   base {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g10|S:gpt-shadow-gg
+   base {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": "NoneType"}
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": "NoneType"}
+== g11|P
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": "generic_api, datadog", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g11|S:gpt-shadow-gg
+   head {"dyn": ["generic_api", "datadog"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+== g12|P
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g12|S:gpt-shadow-gg
+   head {"dyn": ["generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+== g13|P
+   head {"dyn": ["datadog"], "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+   prev {"dyn": ["datadog"], "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g13|S:gpt-shadow-gg
+   head {"dyn": ["datadog", "generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+   prev {"dyn": ["datadog", "generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+== g14|P
+   head {"dyn": ["datadog"], "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+   prev {"dyn": ["datadog"], "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g14|S:gpt-shadow-gg
+   head {"dyn": ["datadog", "generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+   prev {"dyn": ["generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+== g15|P
+   head {"dyn": ["datadog"], "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+   prev {"dyn": ["datadog"], "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g15|S:gpt-shadow-gg
+   head {"dyn": ["datadog", "generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+   prev {"dyn": ["generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+== g16|P
+   head {"dyn": ["datadog"], "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+   prev {"dyn": ["datadog"], "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g16|S:gpt-shadow-gg
+   head {"dyn": ["datadog", "generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+   prev {"dyn": ["generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+== g17|P
+   head {"dyn": ["datadog"], "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+   prev {"dyn": ["datadog"], "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g17|S:gpt-shadow-gg
+   head {"dyn": ["datadog", "generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+   prev {"dyn": ["generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+== h29|P
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": ", ,", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== h29|S:gpt-shadow
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}

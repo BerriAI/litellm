@@ -1,0 +1,27 @@
+F1 statuses: {'base': {'f1b': {'200': 12}, 'f1h': {'200': 12}, 'f1k': {'200': 12}, 'f1n': {'200': 12}, 'f2b': {'200': 12}, 'f2h': {'200': 12}, 'f2k': {'200': 12}, 'f2n': {'200': 12}}, 'head': {'f1b': {'200': 12}, 'f1h': {'200': 12}, 'f1k': {'200': 12}, 'f1n': {'200': 12}, 'f2b': {'200': 12}, 'f2h': {'200': 12}, 'f2k': {'200': 12}, 'f2n': {'200': 12}}}
+f1h | head: {"cb": {"P": 12, "S:gpt-shadow": 12}, "datadog": {"P": 12, "S:gpt-shadow": 12}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 12, "S:openai/gpt-4o-mini": 12}} | base datadog/generic_api: {} {}
+f1k | head: {"cb": {"P": 12, "S:gpt-shadow": 12}, "datadog": {}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 12, "S:openai/gpt-4o-mini": 12}} | base datadog/generic_api: {} {}
+f1b | head: {"cb": {"P": 12, "S:gpt-shadow": 12}, "datadog": {}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 12, "S:openai/gpt-4o-mini": 12}} | base datadog/generic_api: {} {}
+f1n | head: {"cb": {"P": 12, "S:gpt-shadow": 12}, "datadog": {"P": 12, "S:gpt-shadow": 12}, "generic_api": {"P": 12, "S:gpt-shadow": 12}, "langfuse": {"P:openai/gpt-4.1-mini": 12, "S:openai/gpt-4o-mini": 12}} | base datadog/generic_api: {} {}
+f2h | head: {"cb": {"P": 12, "S:gpt-shadow": 12}, "datadog": {"P": 12, "S:gpt-shadow": 12}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 12, "S:openai/gpt-4o-mini": 12}} | base datadog/generic_api: {} {}
+f2k | head: {"cb": {"P": 12, "S:gpt-shadow": 12}, "datadog": {}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 12, "S:openai/gpt-4o-mini": 12}} | base datadog/generic_api: {} {}
+f2b | head: {"cb": {"P": 12, "S:gpt-shadow": 12}, "datadog": {}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 12, "S:openai/gpt-4o-mini": 12}} | base datadog/generic_api: {} {}
+f2n | head: {"cb": {"P": 12, "S:gpt-shadow": 12}, "datadog": {"P": 12, "S:gpt-shadow": 12}, "generic_api": {"P": 12, "S:gpt-shadow": 12}, "langfuse": {"P:openai/gpt-4.1-mini": 12, "S:openai/gpt-4o-mini": 12}} | base datadog/generic_api: {} {}
+g1 | head: {"cb": {"P": 2, "S:gpt-shadow": 2}, "datadog": {}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 2, "S:openai/gpt-4o-mini": 2}} | base datadog/generic_api: {} {}
+g2 | head: {"cb": {"P": 2, "S:gpt-shadow": 2}, "datadog": {}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 2, "S:openai/gpt-4o-mini": 2}} | base datadog/generic_api: {} {}
+g3 | head: {"cb": {"P": 2, "S:gpt-shadow": 2}, "datadog": {}, "generic_api": {"S:gpt-shadow": 2}, "langfuse": {"P:openai/gpt-4.1-mini": 2, "S:openai/gpt-4o-mini": 2}} | base datadog/generic_api: {} {"S:gpt-shadow": 2}
+g4 | head: {"cb": {"P": 2, "S:gpt-shadow": 2}, "datadog": {}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 2, "S:openai/gpt-4o-mini": 2}} | base datadog/generic_api: {} {}
+g5 | head: {"cb": {"P": 2, "S:gpt-shadow": 2}, "datadog": {}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 2, "S:openai/gpt-4o-mini": 2}} | base datadog/generic_api: {} {}
+g6 | head: {"cb": {"P": 2, "S:gpt-shadow": 2}, "datadog": {"P": 2, "S:gpt-shadow": 2}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 2, "S:openai/gpt-4o-mini": 2}} | base datadog/generic_api: {} {}
+k1 | head: {"cb": {"P/fail": 1, "S:gpt-shadow": 1}, "datadog": {"?": 1}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}} | base datadog/generic_api: {"?": 1} {}
+k2 | head: {"cb": {"P/fail": 1, "S:gpt-shadow": 1}, "datadog": {}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}} | base datadog/generic_api: {} {}
+k3 | head: {"cb": {"P": 1, "S:slow-up/fail": 3}, "datadog": {}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4.1-mini": 3}} | base datadog/generic_api: {} {}
+k4 | head: {"cb": {"P": 1, "S:slow-up/fail": 3}, "datadog": {}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4.1-mini": 3}} | base datadog/generic_api: {} {}
+k5 | head: {"cb": {"P": 1, "S:slow-up/fail": 3}, "datadog": {}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4.1-mini": 3}} | base datadog/generic_api: {} {}
+k6 | head: {"cb": {"P/fail": 1, "S:gpt-shadow": 1}, "datadog": {}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}} | base datadog/generic_api: {} {}
+x1 | head: {"cb": {"P": 10, "S:gpt-shadow": 10}, "datadog": {}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 10, "S:openai/gpt-4o-mini": 10}} | base datadog/generic_api: {} {}
+x2 | head: {"cb": {"P": 10, "S:gpt-shadow": 10}, "datadog": {}, "generic_api": {}, "langfuse": {"P:openai/gpt-4.1-mini": 10, "S:openai/gpt-4o-mini": 10}} | base datadog/generic_api: {} {}
+x1 base statuses Counter({200: 10}) median secs 1.07
+x1 head statuses Counter({200: 10}) median secs 1.0
+x2 base statuses Counter({200: 10}) median secs 1.04
+x2 head statuses Counter({200: 10}) median secs 0.85

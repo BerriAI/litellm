@@ -1,0 +1,4 @@
+base: 1 scenarios where the shadow's destinations differ from the primary's
+  g3: primary=['cb', 'jaeger', 'langfuse'] shadow=['cb', 'generic_api', 'jaeger', 'langfuse']
+head: 1 scenarios where the shadow's destinations differ from the primary's
+  g3: primary=['cb', 'jaeger', 'langfuse'] shadow=['cb', 'generic_api', 'jaeger', 'langfuse']

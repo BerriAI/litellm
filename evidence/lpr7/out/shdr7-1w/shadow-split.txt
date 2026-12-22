@@ -1,0 +1,1230 @@
+== h00  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'P': ['null'], 'S:gpt-shadow': ['null']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['null']}
+== h01  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== h02  status base=[200] head=[200] prev=[]
+   cb                         base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   generic_api                base={"S:gpt-shadow": 1}  head={"S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   datadog                    base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   jaeger                     base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:proxy_total_requests  base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:requests              base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, base: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== h03  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== h04  status base=[200] head=[200] prev=[]
+   cb                         base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   generic_api                base={"S:gpt-shadow": 1}  head={"S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   datadog                    base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   jaeger                     base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:proxy_total_requests  base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:requests              base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, base: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== h05  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"opentelemetry"']}
+== h06  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"prometheus"']}
+== h07  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api, opentelemetry,prometheus"']}
+== h08  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"Generic_API"']}
+== h09  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['""']}
+== h10  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"<str len=5000>"']}
+== h11  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"opentelemetry"']}
+== h12  status base=[200] head=[200] prev=[200]
+   cb                         base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   generic_api                base={"S:gpt-shadow": 1}  head={"S:gpt-shadow": 1}  prev={"S:gpt-shadow": 1}
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}
+   datadog                    base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   jaeger                     base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   prom:proxy_total_requests  base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   prom:requests              base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, base: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+== h13  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== h14  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:anthropic/claude-haiku-4-5": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"claude-haiku-4-5": 1, "gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"claude-haiku-4-5": 1, "gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'S:claude-shadow': ['null'], 'P': ['"generic_api"']}
+== h15  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:anthropic/claude-haiku-4-5": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4o-mini": 1}  head={"gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+== h16  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-bad/fail": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4.1-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-bad/fail": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-bad": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1}  head={"P": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 2}  head={"gpt-4.1-mini": 2}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-bad': ['null'], 'P': ['"generic_api"']}
+== h17  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['"generic_api"'], 'P': ['"generic_api"']}
+== h18  status base=[200] head=[200] prev=[]
+   cb                         base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   datadog                    base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   jaeger                     base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:proxy_total_requests  base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:requests              base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, base: {'P': ['"generic_api"'], 'S:gpt-shadow': ['"generic_api"']}
+   disable header seen by callback, head: {'S:gpt-shadow': ['"generic_api"'], 'P': ['"generic_api"']}
+== h19  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"langfuse"']}
+== h20  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== h21  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== h22  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:slow-up/fail": 3}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4.1-mini": 3}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:slow-up/fail": 3}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:slow-up": 3}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1}  head={"P": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1}  head={"gpt-4.1-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'P': ['"generic_api"'], 'S:slow-up': ['null']}
+== h23  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-bad/fail": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4.1-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-bad/fail": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-bad": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1}  head={"P": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 2}  head={"gpt-4.1-mini": 2}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-bad': ['null'], 'P': ['"generic_api"']}
+== h24  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"otel"']}
+== h25  status base=[200] head=[200] prev=[]
+   cb                         base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   generic_api                base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   datadog                    base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   jaeger                     base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:proxy_total_requests  base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:requests              base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, base: {'S:gpt-shadow': ['null'], 'P': ['null']}
+   disable header seen by callback, head: {'P': ['null'], 'S:gpt-shadow': ['null']}
+== h26  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'P': ['",,generic_api,, ,"'], 'S:gpt-shadow': ['null']}
+== h27  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api,generic_api,GENERIC_API"']}
+== h28  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"<str len=3011>"']}
+== h29  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['", ,"']}
+== h50  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['null']}
+== k01  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+== k02  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['null']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['null']}
+== k03  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+== k04  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['null']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['null']}
+== k05  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== k06  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+== k07  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+   disable header seen by callback, prev: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+== k08  status base=[200] head=[200] prev=[200]
+   cb                         base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   generic_api                base={"S:gpt-shadow": 1}  head={"S:gpt-shadow": 1}  prev={"S:gpt-shadow": 1}
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}
+   jaeger                     base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   prom:proxy_total_requests  base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   prom:requests              base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, base: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== k09  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['""']}
+   disable header seen by callback, prev: {'P': ['""'], 'S:gpt-shadow': ['null']}
+== k10  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== k11  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'P': ['null'], 'S:gpt-shadow': ['null']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['null']}
+== k12  status base=[200] head=[200] prev=[200]
+   cb                         base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   generic_api                base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}
+   jaeger                     base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   prom:proxy_total_requests  base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   prom:requests              base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, base: {'S:gpt-shadow': ['null'], 'P': ['null']}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['null']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['null']}
+== m01  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m02  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m03  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m04  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+   disable header seen by callback, prev: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+== m05  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m06  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m07  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={}  prev={"S:openai/gpt-4o-mini": 1}   <-- head differs from prev
+   datadog                    base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m08  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={}  prev={"S:openai/gpt-4o-mini": 1}   <-- head differs from prev
+   datadog                    base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m09  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m10  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m11  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+== m12  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+   disable header seen by callback, prev: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+== m13  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['null']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['null']}
+== m14  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'P': ['""'], 'S:gpt-shadow': ['null']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['""']}
+== m15  status base=[200] head=[200] prev=[200]
+   cb                         base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   generic_api                base={"S:gpt-shadow": 1}  head={"S:gpt-shadow": 1}  prev={"S:gpt-shadow": 1}
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}
+   jaeger                     base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   prom:proxy_total_requests  base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   prom:requests              base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, base: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m16  status base=[200] head=[200] prev=[200]
+   cb                         base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   generic_api                base={"S:gpt-shadow": 1}  head={"S:gpt-shadow": 1}  prev={"S:gpt-shadow": 1}
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}
+   jaeger                     base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   prom:proxy_total_requests  base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   prom:requests              base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, base: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+== m17  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m18  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m19  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m20  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:claude-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:anthropic/claude-haiku-4-5": 1, "S:anthropic/claude-haiku-4-5": 1}  prev={"P:anthropic/claude-haiku-4-5": 1, "S:anthropic/claude-haiku-4-5": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:claude-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:claude-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:claude-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:claude-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:claude-shadow": 1}  head={"P": 1, "S:claude-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1}
+   wire                       base={"claude-haiku-4-5": 2}  head={"claude-haiku-4-5": 2}  prev={"claude-haiku-4-5": 2}
+   disable header seen by callback, head: {'S:claude-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'P': ['"generic_api"'], 'S:claude-shadow': ['null']}
+== m21  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:anthropic/claude-haiku-4-5": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:anthropic/claude-haiku-4-5": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:claude-shadow": 1, "S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}
+   wire                       base={"claude-haiku-4-5": 1, "gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"claude-haiku-4-5": 1, "gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"claude-haiku-4-5": 1, "gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:claude-shadow': ['null'], 'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:claude-shadow': ['null'], 'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m22  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gem-shadow": 1}  prev={"P": 1, "S:gem-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:gemini/gemini-2.5-flash-lite": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:gemini/gemini-2.5-flash-lite": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:gem-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gem-shadow": 1}  prev={"P": 1, "S:gem-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gem-shadow": 1}  prev={"P": 1, "S:gem-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gem-shadow": 1}  prev={"P": 1, "S:gem-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gem-shadow": 1}  head={"P": 1, "S:gem-shadow": 1}  prev={"P": 1, "S:gem-shadow": 1}
+   wire                       base={"gemini-2.5-flash-lite:generateContent": 1, "gpt-4.1-mini": 1}  head={"gemini-2.5-flash-lite:generateContent": 1, "gpt-4.1-mini": 1}  prev={"gemini-2.5-flash-lite:generateContent": 1, "gpt-4.1-mini": 1}
+   disable header seen by callback, head: {'S:gem-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gem-shadow': ['null'], 'P': ['"generic_api"']}
+== m23  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-bad/fail": 1}  prev={"P": 1, "S:gpt-bad/fail": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4.1-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4.1-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:gpt-bad/fail": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-bad": 1}  prev={"P": 1, "S:gpt-bad": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1}  prev={"P": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1}  prev={"P": 1}   <-- head differs from base
+   spend                      base={"P": 1}  head={"P": 1}  prev={"P": 1}
+   wire                       base={"gpt-4.1-mini": 2}  head={"gpt-4.1-mini": 2}  prev={"gpt-4.1-mini": 2}
+   disable header seen by callback, head: {'S:gpt-bad': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-bad': ['null'], 'P': ['"generic_api"']}
+== m24  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:anthropic/claude-haiku-4-5": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:anthropic/claude-haiku-4-5": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4o-mini": 1}  head={"gpt-4o-mini": 1}  prev={"gpt-4o-mini": 1}
+   disable header seen by callback, head: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m25  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m26  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={}  prev={"S:openai/gpt-4o-mini": 1}   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   prom:requests              base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m27  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api, otel"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api, otel"']}
+== m28  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+== m29  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={}  prev={"S:openai/gpt-4o-mini": 1}   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+   disable header seen by callback, prev: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+== m30  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:gpt-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:gpt-shadow": 1}
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+== q06  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['null']}
+== q07  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"datadog"']}
+== q08  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"datadog"']}
+== q09  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"datadog"']}
+== q10  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'P': ['"datadog"'], 'S:gpt-shadow': ['null']}
+== q11  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['"datadog"']}
+== s28  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['null']}
+== s29  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['null']}
+== s31  status base=[200] head=[200] prev=[]
+   cb                         base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   generic_api                base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   datadog                    base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   jaeger                     base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:proxy_total_requests  base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:requests              base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, base: {'S:gpt-shadow': ['null'], 'P': ['null']}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['null']}
+== s32  status base=[200] head=[200] prev=[]
+   cb                         base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   generic_api                base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   datadog                    base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   jaeger                     base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:proxy_total_requests  base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:requests              base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, base: {'S:gpt-shadow': ['null'], 'P': ['null']}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['null']}
+== s48  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['null']}
+== s49  status base=[200] head=[200] prev=[]
+   cb                         base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   generic_api                base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   datadog                    base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   jaeger                     base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:proxy_total_requests  base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:requests              base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, base: {'S:gpt-shadow': ['null'], 'P': ['null']}
+   disable header seen by callback, head: {'P': ['null'], 'S:gpt-shadow': ['null']}
+== s52  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['null']}
+== s53  status base=[200] head=[200] prev=[]
+   cb                         base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   generic_api                base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   datadog                    base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   jaeger                     base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:proxy_total_requests  base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:requests              base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, base: {'S:gpt-shadow': ['null'], 'P': ['null']}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['null']}
+== s54  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['null']}
+== s55  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-bad/fail": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-bad/fail": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4.1-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-bad/fail": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-bad": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1}  head={"P": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 2}  head={"gpt-4.1-mini": 2}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-bad': ['null'], 'P': ['null']}
+== s56  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-bad/fail": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-bad/fail": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4.1-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-bad/fail": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-bad": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1}  head={"P": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 2}  head={"gpt-4.1-mini": 2}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gpt-bad': ['null'], 'P': ['null']}
+== s57  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'P': ['null'], 'S:gpt-shadow': ['null']}
+== s58  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:anthropic/claude-haiku-4-5": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"claude-haiku-4-5": 1, "gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"claude-haiku-4-5": 1, "gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:claude-shadow': ['null'], 'S:gpt-shadow': ['null'], 'P': ['null']}
+== s59  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:anthropic/claude-haiku-4-5": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4o-mini": 1}  head={"gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'P': ['null'], 'S:gpt-shadow': ['null']}
+== s62  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:slow-up/fail": 3}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:slow-up/fail": 3}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4.1-mini": 3}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:slow-up/fail": 3}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:slow-up": 3}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1}  head={"P": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1}  head={"gpt-4.1-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'P': ['null'], 'S:slow-up': ['null']}
+== s66  status base=[200] head=[200] prev=[]
+   cb                         base={"P": 1, "S:gpt-bad/fail": 1}  head={"P": 1, "S:gpt-bad/fail": 1}  prev={}   <-- head differs from prev
+   generic_api                base={"P": 1, "S:gpt-bad/fail": 1}  head={"P": 1, "S:gpt-bad/fail": 1}  prev={}   <-- head differs from prev
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4.1-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4.1-mini": 1}  prev={}   <-- head differs from prev
+   datadog                    base={"P": 1, "S:gpt-bad/fail": 1}  head={"P": 1, "S:gpt-bad/fail": 1}  prev={}   <-- head differs from prev
+   jaeger                     base={"P": 1, "S:gpt-bad": 1}  head={"P": 1, "S:gpt-bad": 1}  prev={}   <-- head differs from prev
+   prom:proxy_total_requests  base={"P": 1}  head={"P": 1}  prev={}   <-- head differs from prev
+   prom:requests              base={"P": 1}  head={"P": 1}  prev={}   <-- head differs from prev
+   spend                      base={"P": 1}  head={"P": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 2}  head={"gpt-4.1-mini": 2}  prev={}   <-- head differs from prev
+   disable header seen by callback, base: {'S:gpt-bad': ['null'], 'P': ['null']}
+   disable header seen by callback, head: {'S:gpt-bad': ['null'], 'P': ['null']}
+== s67  status base=[200] head=[200] prev=[]
+   cb                         base={"P": 1, "S:gpt-bad/fail": 1}  head={"P": 1, "S:gpt-bad/fail": 1}  prev={}   <-- head differs from prev
+   generic_api                base={"P": 1, "S:gpt-bad/fail": 1}  head={"P": 1, "S:gpt-bad/fail": 1}  prev={}   <-- head differs from prev
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4.1-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4.1-mini": 1}  prev={}   <-- head differs from prev
+   datadog                    base={"P": 1, "S:gpt-bad/fail": 1}  head={"P": 1, "S:gpt-bad/fail": 1}  prev={}   <-- head differs from prev
+   jaeger                     base={"P": 1, "S:gpt-bad": 1}  head={"P": 1, "S:gpt-bad": 1}  prev={}   <-- head differs from prev
+   prom:proxy_total_requests  base={"P": 1}  head={"P": 1}  prev={}   <-- head differs from prev
+   prom:requests              base={"P": 1}  head={"P": 1}  prev={}   <-- head differs from prev
+   spend                      base={"P": 1}  head={"P": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 2}  head={"gpt-4.1-mini": 2}  prev={}   <-- head differs from prev
+   disable header seen by callback, base: {'S:gpt-bad': ['null'], 'P': ['null']}
+   disable header seen by callback, head: {'S:gpt-bad': ['null'], 'P': ['null']}
+== s68  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'P': ['null'], 'S:gpt-shadow': ['null']}
+== s69  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'P': ['null'], 'S:gpt-shadow': ['null']}
+== s70  status base=[200] head=[200] prev=[]
+   cb                         base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   generic_api                base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   datadog                    base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   jaeger                     base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:proxy_total_requests  base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:requests              base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, base: {'S:gpt-shadow': ['null'], 'P': ['null']}
+   disable header seen by callback, head: {'P': ['null'], 'S:gpt-shadow': ['null']}
+== s71  status base=[200] head=[200] prev=[]
+   cb                         base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   generic_api                base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   datadog                    base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   jaeger                     base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:proxy_total_requests  base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:requests              base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, base: {'S:gpt-shadow': ['null'], 'P': ['null']}
+   disable header seen by callback, head: {'S:gpt-shadow': ['null'], 'P': ['null']}
+== s72  status base=[200] head=[200] prev=[]
+   cb                         base={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   generic_api                base={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:anthropic/claude-haiku-4-5": 1, "S:openai/gpt-4o-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:anthropic/claude-haiku-4-5": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   datadog                    base={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   jaeger                     base={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:proxy_total_requests  base={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:requests              base={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   spend                      base={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"claude-haiku-4-5": 1, "gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"claude-haiku-4-5": 1, "gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, base: {'S:claude-shadow': ['null'], 'S:gpt-shadow': ['null'], 'P': ['null']}
+   disable header seen by callback, head: {'S:claude-shadow': ['null'], 'S:gpt-shadow': ['null'], 'P': ['null']}
+== s73  status base=[200] head=[200] prev=[]
+   cb                         base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   generic_api                base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   langfuse                   base={"P:anthropic/claude-haiku-4-5": 1, "S:openai/gpt-4o-mini": 1}  head={"P:anthropic/claude-haiku-4-5": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   datadog                    base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   jaeger                     base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:proxy_total_requests  base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:requests              base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4o-mini": 1}  head={"gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, base: {'P': ['null'], 'S:gpt-shadow': ['null']}
+   disable header seen by callback, head: {'P': ['null'], 'S:gpt-shadow': ['null']}
+== s74  status base=[200] head=[200] prev=[]
+   cb                         base={"P": 1, "S:slow-up/fail": 3}  head={"P": 1, "S:slow-up/fail": 3}  prev={}   <-- head differs from prev
+   generic_api                base={"P": 1, "S:slow-up/fail": 3}  head={"P": 1, "S:slow-up/fail": 3}  prev={}   <-- head differs from prev
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4.1-mini": 3}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4.1-mini": 3}  prev={}   <-- head differs from prev
+   datadog                    base={"P": 1, "S:slow-up/fail": 3}  head={"P": 1, "S:slow-up/fail": 3}  prev={}   <-- head differs from prev
+   jaeger                     base={"P": 1, "S:slow-up": 3}  head={"P": 1, "S:slow-up": 3}  prev={}   <-- head differs from prev
+   prom:proxy_total_requests  base={"P": 1}  head={"P": 1}  prev={}   <-- head differs from prev
+   prom:requests              base={"P": 1}  head={"P": 1}  prev={}   <-- head differs from prev
+   spend                      base={"P": 1}  head={"P": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1}  head={"gpt-4.1-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, base: {'P': ['null'], 'S:slow-up': ['null']}
+   disable header seen by callback, head: {'P': ['null'], 'S:slow-up': ['null']}
+== s76  status base=[200] head=[200] prev=[]
+   cb                         base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   generic_api                base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   langfuse                   base={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  head={"P:openai/gpt-4.1-mini": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   datadog                    base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   jaeger                     base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:proxy_total_requests  base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   prom:requests              base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   spend                      base={"P": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, base: {'S:gpt-shadow': ['null'], 'P': ['null']}
+   disable header seen by callback, head: {'P': ['null'], 'S:gpt-shadow': ['null']}
+== w01  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:anthropic/claude-haiku-4-5": 1, "S:openai/gpt-4o-mini": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"claude-haiku-4-5": 1, "gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"claude-haiku-4-5": 1, "gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:claude-shadow': ['null'], 'P': ['"generic_api"'], 'S:gpt-shadow': ['null']}
+== w02  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:anthropic/claude-haiku-4-5": 1, "S:anthropic/claude-haiku-4-5": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:claude-shadow": 1}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"claude-haiku-4-5": 2}  head={"claude-haiku-4-5": 2}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:claude-shadow': ['null'], 'P': ['"generic_api"']}
+== w03  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:gemini/gemini-2.5-flash-lite": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gem-shadow": 1}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gemini-2.5-flash-lite:generateContent": 1, "gpt-4.1-mini": 1}  head={"gemini-2.5-flash-lite:generateContent": 1, "gpt-4.1-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gem-shadow': ['null'], 'P': ['"generic_api"']}
+== w04  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:gemini/gemini-2.5-flash-lite": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gem-shadow": 1}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gemini-2.5-flash-lite:generateContent": 1, "gpt-4.1-mini": 1}  head={"gemini-2.5-flash-lite:generateContent": 1, "gpt-4.1-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gem-shadow': ['null'], 'P': ['"generic_api"']}
+== w05  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:anthropic/claude-haiku-4-5": 1, "S:anthropic/claude-haiku-4-5": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:claude-shadow": 1}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"claude-haiku-4-5": 2}  head={"claude-haiku-4-5": 2}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:claude-shadow': ['null'], 'P': ['null']}
+== w06  status base=[200] head=[200] prev=[]
+   cb                         base={}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   generic_api                base={}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:gemini/gemini-2.5-flash-lite": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   datadog                    base={}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   prom:requests              base={}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from base   <-- head differs from prev
+   spend                      base={"P": 1, "S:gem-shadow": 1}  head={"P": 1, "S:gem-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"gemini-2.5-flash-lite:generateContent": 1, "gpt-4.1-mini": 1}  head={"gemini-2.5-flash-lite:generateContent": 1, "gpt-4.1-mini": 1}  prev={}   <-- head differs from prev
+   disable header seen by callback, head: {'S:gem-shadow': ['null'], 'P': ['null']}
+== w07  status base=[200] head=[200] prev=[]
+   cb                         base={"P": 1, "S:claude-shadow": 1}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from prev
+   generic_api                base={"S:claude-shadow": 1}  head={"S:claude-shadow": 1}  prev={}   <-- head differs from prev
+   langfuse                   base={"P:anthropic/claude-haiku-4-5": 1, "S:anthropic/claude-haiku-4-5": 1}  head={"P:anthropic/claude-haiku-4-5": 1, "S:anthropic/claude-haiku-4-5": 1}  prev={}   <-- head differs from prev
+   datadog                    base={"P": 1, "S:claude-shadow": 1}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from prev
+   jaeger                     base={"P": 1, "S:claude-shadow": 1}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from prev
+   prom:proxy_total_requests  base={"P": 1, "S:claude-shadow": 1}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from prev
+   prom:requests              base={"P": 1, "S:claude-shadow": 1}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from prev
+   spend                      base={"P": 1, "S:claude-shadow": 1}  head={"P": 1, "S:claude-shadow": 1}  prev={}   <-- head differs from prev
+   wire                       base={"claude-haiku-4-5": 2}  head={"claude-haiku-4-5": 2}  prev={}   <-- head differs from prev
+   disable header seen by callback, base: {'S:claude-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, head: {'S:claude-shadow': ['null'], 'P': ['"generic_api"']}
+== w08  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:openai/gpt-4.1-mini": 1, "S:anthropic/claude-haiku-4-5": 1, "S:openai/gpt-4o-mini": 1}  prev={"P:openai/gpt-4.1-mini": 1, "S:anthropic/claude-haiku-4-5": 1, "S:openai/gpt-4o-mini": 1}   <-- head differs from base
+   jaeger                     base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  head={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1, "S:gpt-shadow": 1}
+   wire                       base={"claude-haiku-4-5": 1, "gpt-4.1-mini": 1, "gpt-4o-mini": 1}  head={"claude-haiku-4-5": 1, "gpt-4.1-mini": 1, "gpt-4o-mini": 1}  prev={"claude-haiku-4-5": 1, "gpt-4.1-mini": 1, "gpt-4o-mini": 1}
+   disable header seen by callback, head: {'S:claude-shadow': ['null'], 'S:gpt-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:gpt-shadow': ['null'], 'S:claude-shadow': ['null'], 'P': ['"generic_api"']}
+== w09  status base=[200] head=[200] prev=[200]
+   cb                         base={}  head={"P": 1, "S:claude-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1}   <-- head differs from base
+   langfuse                   base={}  head={"P:anthropic/claude-haiku-4-5": 1, "S:anthropic/claude-haiku-4-5": 1}  prev={"P:anthropic/claude-haiku-4-5": 1, "S:anthropic/claude-haiku-4-5": 1}   <-- head differs from base
+   datadog                    base={}  head={}  prev={"S:claude-shadow": 1}   <-- head differs from prev
+   jaeger                     base={}  head={"P": 1, "S:claude-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1}   <-- head differs from base
+   prom:proxy_total_requests  base={}  head={"P": 1, "S:claude-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1}   <-- head differs from base
+   prom:requests              base={}  head={"P": 1, "S:claude-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1}   <-- head differs from base
+   spend                      base={"P": 1, "S:claude-shadow": 1}  head={"P": 1, "S:claude-shadow": 1}  prev={"P": 1, "S:claude-shadow": 1}
+   wire                       base={"claude-haiku-4-5": 2}  head={"claude-haiku-4-5": 2}  prev={"claude-haiku-4-5": 2}
+   disable header seen by callback, head: {'S:claude-shadow': ['null'], 'P': ['"generic_api"']}
+   disable header seen by callback, prev: {'S:claude-shadow': ['null'], 'P': ['"generic_api"']}

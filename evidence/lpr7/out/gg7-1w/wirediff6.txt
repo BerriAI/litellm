@@ -1,0 +1,29 @@
+base: internal names in outbound requests: 0
+head: internal names in outbound requests: 0
+prev: internal names in outbound requests: 0
+--- base vs head
+identical (scenario, recorder, target) wire groups base vs head: 36 of 36
+--- base vs prev
+('g02', 'wire', 'gpt-4.1-mini'): count base=1 prev=0
+('g02', 'wire', 'gpt-4o-mini'): count base=1 prev=0
+('g03', 'wire', 'gpt-4.1-mini'): count base=1 prev=0
+('g03', 'wire', 'gpt-4o-mini'): count base=1 prev=0
+('g05', 'wire', 'gpt-4.1-mini'): count base=1 prev=0
+('g05', 'wire', 'gpt-4o-mini'): count base=1 prev=0
+('g06', 'wire', 'gpt-4.1-mini'): count base=1 prev=0
+('g06', 'wire', 'gpt-4o-mini'): count base=1 prev=0
+('g07', 'wire', 'gpt-4.1-mini'): count base=1 prev=0
+('g07', 'wire', 'gpt-4o-mini'): count base=1 prev=0
+('g08', 'wire', 'gpt-4.1-mini'): count base=1 prev=0
+('g08', 'wire', 'gpt-4o-mini'): count base=1 prev=0
+('g09', 'wire', 'gpt-4.1-mini'): count base=1 prev=0
+('g09', 'wire', 'gpt-4o-mini'): count base=1 prev=0
+('g10', 'wire', 'gpt-4.1-mini'): count base=1 prev=0
+('g10', 'wire', 'gpt-4o-mini'): count base=1 prev=0
+('g11', 'wire', 'gpt-4.1-mini'): count base=1 prev=0
+('g11', 'wire', 'gpt-4o-mini'): count base=1 prev=0
+('g12', 'wire', 'gpt-4.1-mini'): count base=1 prev=0
+('g12', 'wire', 'gpt-4o-mini'): count base=1 prev=0
+('h29', 'wire', 'gpt-4.1-mini'): count base=1 prev=0
+('h29', 'wire', 'gpt-4o-mini'): count base=1 prev=0
+identical (scenario, recorder, target) wire groups base vs prev: 14 of 36

@@ -1,0 +1,119 @@
+Per scenario: which roles logged to Datadog, Langfuse and generic_api (P primary, S shadow). base logs no no-log request anywhere.
+scen  dest         base                         prev 6981703eec7                   head d208bd063d2                  
+k01   datadog      {}                           {}                                 {}                                
+k01   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+k01   generic_api  {}                           {}                                 {}                                
+k03   datadog      {}                           {"S:gpt-shadow": 1}                {}                                  <-- head differs from prev
+k03   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+k03   generic_api  {}                           {}                                 {}                                
+k04   datadog      {}                           {}                                 {}                                
+k04   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+k04   generic_api  {}                           {"P": 1, "S:gpt-shadow": 1}        {"P": 1, "S:gpt-shadow": 1}       
+k07   datadog      {}                           {"S:gpt-shadow": 1}                {}                                  <-- head differs from prev
+k07   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+k07   generic_api  {}                           {}                                 {}                                
+k10   datadog      {}                           {"S:gpt-shadow": 1}                {}                                  <-- head differs from prev
+k10   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+k10   generic_api  {}                           {}                                 {}                                
+k11   datadog      {}                           {}                                 {}                                
+k11   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+k11   generic_api  {}                           {"P": 1, "S:gpt-shadow": 1}        {"P": 1, "S:gpt-shadow": 1}       
+k12   datadog      {}                           {}                                 {}                                
+k12   langfuse     {"P:openai/gpt-4.1-mini": 1, {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+k12   generic_api  {"P": 1, "S:gpt-shadow": 1}  {"P": 1, "S:gpt-shadow": 1}        {"P": 1, "S:gpt-shadow": 1}       
+w08   datadog      {}                           {}                                 {}                                
+w08   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:an {"P:openai/gpt-4.1-mini": 1, "S:an
+w08   generic_api  {}                           {}                                 {}                                
+w09   datadog      {}                           {"S:claude-shadow": 1}             {}                                  <-- head differs from prev
+w09   langfuse     {}                           {"P:anthropic/claude-haiku-4-5": 1 {"P:anthropic/claude-haiku-4-5": 1
+w09   generic_api  {}                           {}                                 {}                                
+m01   datadog      {}                           {"S:gpt-shadow": 1}                {}                                  <-- head differs from prev
+m01   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m01   generic_api  {}                           {}                                 {}                                
+m02   datadog      {}                           {"S:gpt-shadow": 1}                {}                                  <-- head differs from prev
+m02   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m02   generic_api  {}                           {}                                 {}                                
+m03   datadog      {}                           {"S:gpt-shadow": 1}                {}                                  <-- head differs from prev
+m03   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m03   generic_api  {}                           {}                                 {}                                
+m04   datadog      {}                           {"S:gpt-shadow": 1}                {}                                  <-- head differs from prev
+m04   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m04   generic_api  {}                           {}                                 {}                                
+m05   datadog      {}                           {"S:gpt-shadow": 1}                {}                                  <-- head differs from prev
+m05   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m05   generic_api  {}                           {}                                 {}                                
+m06   datadog      {}                           {"P": 1, "S:gpt-shadow": 1}        {"P": 1, "S:gpt-shadow": 1}       
+m06   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m06   generic_api  {}                           {}                                 {}                                
+m07   datadog      {}                           {"S:gpt-shadow": 1}                {}                                  <-- head differs from prev
+m07   langfuse     {}                           {"S:openai/gpt-4o-mini": 1}        {}                                  <-- head differs from prev
+m07   generic_api  {}                           {}                                 {}                                
+m08   datadog      {}                           {"S:gpt-shadow": 1}                {}                                  <-- head differs from prev
+m08   langfuse     {}                           {"S:openai/gpt-4o-mini": 1}        {}                                  <-- head differs from prev
+m08   generic_api  {}                           {}                                 {}                                
+m09   datadog      {}                           {"P": 1, "S:gpt-shadow": 1}        {"P": 1, "S:gpt-shadow": 1}       
+m09   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m09   generic_api  {}                           {}                                 {}                                
+m10   datadog      {}                           {"P": 1, "S:gpt-shadow": 1}        {"P": 1, "S:gpt-shadow": 1}       
+m10   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m10   generic_api  {}                           {}                                 {}                                
+m11   datadog      {}                           {"P": 1, "S:gpt-shadow": 1}        {"P": 1, "S:gpt-shadow": 1}       
+m11   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m11   generic_api  {}                           {}                                 {}                                
+m12   datadog      {}                           {"S:gpt-shadow": 1}                {}                                  <-- head differs from prev
+m12   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m12   generic_api  {}                           {}                                 {}                                
+m13   datadog      {}                           {}                                 {}                                
+m13   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m13   generic_api  {}                           {"P": 1, "S:gpt-shadow": 1}        {"P": 1, "S:gpt-shadow": 1}       
+m14   datadog      {}                           {}                                 {}                                
+m14   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m14   generic_api  {}                           {"P": 1, "S:gpt-shadow": 1}        {"P": 1, "S:gpt-shadow": 1}       
+m15   datadog      {}                           {}                                 {}                                
+m15   langfuse     {"P:openai/gpt-4.1-mini": 1, {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m15   generic_api  {"S:gpt-shadow": 1}          {"S:gpt-shadow": 1}                {"S:gpt-shadow": 1}               
+m16   datadog      {}                           {}                                 {}                                
+m16   langfuse     {"P:openai/gpt-4.1-mini": 1, {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m16   generic_api  {"S:gpt-shadow": 1}          {"S:gpt-shadow": 1}                {"S:gpt-shadow": 1}               
+m17   datadog      {}                           {"S:gpt-shadow": 1}                {}                                  <-- head differs from prev
+m17   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m17   generic_api  {}                           {}                                 {}                                
+m18   datadog      {}                           {"S:gpt-shadow": 1}                {}                                  <-- head differs from prev
+m18   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m18   generic_api  {}                           {}                                 {}                                
+m19   datadog      {}                           {"S:gpt-shadow": 1}                {}                                  <-- head differs from prev
+m19   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m19   generic_api  {}                           {}                                 {}                                
+m20   datadog      {}                           {"S:claude-shadow": 1}             {}                                  <-- head differs from prev
+m20   langfuse     {}                           {"P:anthropic/claude-haiku-4-5": 1 {"P:anthropic/claude-haiku-4-5": 1
+m20   generic_api  {}                           {}                                 {}                                
+m21   datadog      {}                           {"S:claude-shadow": 1, "S:gpt-shad {}                                  <-- head differs from prev
+m21   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:an {"P:openai/gpt-4.1-mini": 1, "S:an
+m21   generic_api  {}                           {}                                 {}                                
+m22   datadog      {}                           {"S:gem-shadow": 1}                {}                                  <-- head differs from prev
+m22   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:ge {"P:openai/gpt-4.1-mini": 1, "S:ge
+m22   generic_api  {}                           {}                                 {}                                
+m23   datadog      {}                           {"S:gpt-bad/fail": 1}              {}                                  <-- head differs from prev
+m23   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m23   generic_api  {}                           {}                                 {}                                
+m24   datadog      {}                           {"S:gpt-shadow": 1}                {}                                  <-- head differs from prev
+m24   langfuse     {}                           {"P:anthropic/claude-haiku-4-5": 1 {"P:anthropic/claude-haiku-4-5": 1
+m24   generic_api  {}                           {}                                 {}                                
+m25   datadog      {}                           {"P": 1, "S:gpt-shadow": 1}        {"P": 1, "S:gpt-shadow": 1}       
+m25   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m25   generic_api  {}                           {}                                 {}                                
+m26   datadog      {}                           {"P": 1, "S:gpt-shadow": 1}        {"P": 1, "S:gpt-shadow": 1}       
+m26   langfuse     {}                           {"S:openai/gpt-4o-mini": 1}        {}                                  <-- head differs from prev
+m26   generic_api  {}                           {}                                 {}                                
+m27   datadog      {}                           {"S:gpt-shadow": 1}                {}                                  <-- head differs from prev
+m27   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m27   generic_api  {}                           {}                                 {}                                
+m28   datadog      {}                           {"S:gpt-shadow": 1}                {}                                  <-- head differs from prev
+m28   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m28   generic_api  {}                           {}                                 {}                                
+m29   datadog      {}                           {"P": 1, "S:gpt-shadow": 1}        {"P": 1, "S:gpt-shadow": 1}       
+m29   langfuse     {}                           {"S:openai/gpt-4o-mini": 1}        {}                                  <-- head differs from prev
+m29   generic_api  {}                           {}                                 {}                                
+m30   datadog      {}                           {"S:gpt-shadow": 1}                {}                                  <-- head differs from prev
+m30   langfuse     {}                           {"P:openai/gpt-4.1-mini": 1, "S:op {"P:openai/gpt-4.1-mini": 1, "S:op
+m30   generic_api  {}                           {}                                 {}                                

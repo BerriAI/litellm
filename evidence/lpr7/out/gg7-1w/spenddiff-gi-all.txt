@@ -1,0 +1,108 @@
+base vs head (gg7-1w):
+g01 primary openai/gpt-4.1-mini success IDENTICAL
+g01 silent openai/gpt-4o-mini success IDENTICAL
+g02 primary openai/gpt-4.1-mini success IDENTICAL
+g02 silent openai/gpt-4o-mini success IDENTICAL
+g03 primary openai/gpt-4.1-mini success IDENTICAL
+g03 silent openai/gpt-4o-mini success IDENTICAL
+g04 primary openai/gpt-4.1-mini success IDENTICAL
+g04 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=None head=[{"guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null, "guardrail_response": null, "guardrail_status": "s
+g05 primary openai/gpt-4.1-mini success IDENTICAL
+g05 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=None head=[{"guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null, "guardrail_response": null, "guardrail_status": "s
+g06 primary openai/gpt-4.1-mini success IDENTICAL
+g06 silent openai/gpt-4o-mini success IDENTICAL
+g07 primary openai/gpt-4.1-mini success IDENTICAL
+g07 silent openai/gpt-4o-mini success IDENTICAL
+g08 primary openai/gpt-4.1-mini success IDENTICAL
+g08 silent openai/gpt-4o-mini success IDENTICAL
+g09 primary openai/gpt-4.1-mini success IDENTICAL
+g09 silent openai/gpt-4o-mini success IDENTICAL
+g10 primary openai/gpt-4.1-mini success IDENTICAL
+g10 silent openai/gpt-4o-mini success IDENTICAL
+g11 primary openai/gpt-4.1-mini success IDENTICAL
+g11 silent openai/gpt-4o-mini success IDENTICAL
+g12 primary openai/gpt-4.1-mini success IDENTICAL
+g12 silent openai/gpt-4o-mini success IDENTICAL
+g13 primary openai/gpt-4.1-mini success IDENTICAL
+g13 silent openai/gpt-4o-mini success IDENTICAL
+g14 primary openai/gpt-4.1-mini success IDENTICAL
+g14 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=None head=[{"guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null, "guardrail_response": null, "guardrail_status": "s
+g15 primary openai/gpt-4.1-mini success IDENTICAL
+g15 silent openai/gpt-4o-mini success IDENTICAL
+g16 primary openai/gpt-4.1-mini success IDENTICAL
+g16 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=None head=[{"guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null, "guardrail_response": null, "guardrail_status": "s
+g17 primary openai/gpt-4.1-mini success IDENTICAL
+g17 silent openai/gpt-4o-mini success IDENTICAL
+h29 primary openai/gpt-4.1-mini success IDENTICAL
+h29 silent openai/gpt-4o-mini success IDENTICAL
+
+base vs prev, prev vs head (gg7-1w, prev scenarios):
+g01 primary openai/gpt-4.1-mini success IDENTICAL
+g01 silent openai/gpt-4o-mini success IDENTICAL
+g04 primary openai/gpt-4.1-mini success IDENTICAL
+g04 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=None prev=[{"guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null, "guardrail_response": null, "guardrail_status": "s
+g13 primary openai/gpt-4.1-mini success IDENTICAL
+g13 silent openai/gpt-4o-mini success IDENTICAL
+g14 primary openai/gpt-4.1-mini success IDENTICAL
+g14 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=None prev=[{"guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null, "guardrail_response": null, "guardrail_status": "s
+g15 primary openai/gpt-4.1-mini success IDENTICAL
+g15 silent openai/gpt-4o-mini success IDENTICAL
+g16 primary openai/gpt-4.1-mini success IDENTICAL
+g16 silent openai/gpt-4o-mini success IDENTICAL
+g17 primary openai/gpt-4.1-mini success IDENTICAL
+g17 silent openai/gpt-4o-mini success IDENTICAL
+g01 primary openai/gpt-4.1-mini success IDENTICAL
+g01 silent openai/gpt-4o-mini success IDENTICAL
+g04 primary openai/gpt-4.1-mini success IDENTICAL
+g04 silent openai/gpt-4o-mini success IDENTICAL
+g13 primary openai/gpt-4.1-mini success IDENTICAL
+g13 silent openai/gpt-4o-mini success IDENTICAL
+g14 primary openai/gpt-4.1-mini success IDENTICAL
+g14 silent openai/gpt-4o-mini success IDENTICAL
+g15 primary openai/gpt-4.1-mini success IDENTICAL
+g15 silent openai/gpt-4o-mini success IDENTICAL
+g16 primary openai/gpt-4.1-mini success IDENTICAL
+g16 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: prev=None head=[{"guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null, "guardrail_response": null, "guardrail_status": "s
+g17 primary openai/gpt-4.1-mini success IDENTICAL
+g17 silent openai/gpt-4o-mini success IDENTICAL
+
+round 6 gg6-1w, base vs 6981703eec7, same script:
+g01 primary openai/gpt-4.1-mini success IDENTICAL
+g01 silent openai/gpt-4o-mini success IDENTICAL
+g02 primary openai/gpt-4.1-mini success IDENTICAL
+g02 silent openai/gpt-4o-mini success IDENTICAL
+g03 primary openai/gpt-4.1-mini success IDENTICAL
+g03 silent openai/gpt-4o-mini success IDENTICAL
+g04 primary openai/gpt-4.1-mini success IDENTICAL
+g04 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=[{"guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null, "guardrail_response": null, "guardrail_status": "s head=None
+g05 primary openai/gpt-4.1-mini success IDENTICAL
+g05 silent openai/gpt-4o-mini success IDENTICAL
+g06 primary openai/gpt-4.1-mini success IDENTICAL
+g06 silent openai/gpt-4o-mini success IDENTICAL
+g07 primary openai/gpt-4.1-mini success IDENTICAL
+g07 silent openai/gpt-4o-mini success IDENTICAL
+g08 primary openai/gpt-4.1-mini success IDENTICAL
+g08 silent openai/gpt-4o-mini success IDENTICAL
+g09 primary openai/gpt-4.1-mini success IDENTICAL
+g09 silent openai/gpt-4o-mini success IDENTICAL
+g10 primary openai/gpt-4.1-mini success IDENTICAL
+g10 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=None head=[{"guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null, "guardrail_response": "redacted-by-litellm", "guar
+g11 primary openai/gpt-4.1-mini success IDENTICAL
+g11 silent openai/gpt-4o-mini success IDENTICAL
+g12 primary openai/gpt-4.1-mini success IDENTICAL
+g12 silent openai/gpt-4o-mini success IDENTICAL
+g13 primary openai/gpt-4.1-mini success IDENTICAL
+g13 silent openai/gpt-4o-mini success IDENTICAL
+g14 primary openai/gpt-4.1-mini success IDENTICAL
+g14 silent openai/gpt-4o-mini success IDENTICAL
+h29 primary openai/gpt-4.1-mini success IDENTICAL
+h29 silent openai/gpt-4o-mini success IDENTICAL

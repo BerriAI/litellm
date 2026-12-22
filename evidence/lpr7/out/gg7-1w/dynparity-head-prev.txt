@@ -1,0 +1,10 @@
+head: 11 scenarios where every shadow's disable list equals the primary's plus the header; 0 where it does not; 7 not judged (no header on the primary, or not a redact-mode no-log shadow)
+  equal: g01,g04,g09,g11,g12,g13,g14,g15,g16,g17,h29
+  not judged: g02,g03,g05,g06,g07,g08,g10
+prev: 3 scenarios where every shadow's disable list equals the primary's plus the header; 4 where it does not; 0 not judged (no header on the primary, or not a redact-mode no-log shadow)
+  g14: primary+header=['datadog', 'generic_api'] shadow={'S:gpt-shadow-gg': [['generic_api']]}
+  g15: primary+header=['datadog', 'generic_api'] shadow={'S:gpt-shadow-gg': [['generic_api']]}
+  g16: primary+header=['datadog', 'generic_api'] shadow={'S:gpt-shadow-gg': [['generic_api']]}
+  g17: primary+header=['datadog', 'generic_api'] shadow={'S:gpt-shadow-gg': [['generic_api']]}
+  equal: g01,g04,g13
+  not judged: 

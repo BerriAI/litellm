@@ -1,0 +1,3 @@
+head: 63 scenarios where every shadow's disable list equals the primary's plus the header; 0 where it does not; 50 not judged (no header on the primary, or not a redact-mode no-log shadow)
+  equal: h01,h03,h05,h06,h07,h08,h11,h13,h14,h15,h16,h19,h20,h21,h22,h23,h24,h26,h27,h29,k01,k03,k05,k06,k07,k10,m01,m02,m03,m04,m05,m06,m07,m08,m09,m10,m11,m12,m17,m18,m19,m20,m21,m22,m23,m24,m25,m26,m27,m28,m29,m30,q07,q08,q09,q10,q11,w01,w02,w03,w04,w08,w09
+  not judged: h00,h02,h04,h09,h10(header over 60 chars, the callback keeps only its length),h12,h17,h18,h25,h28(header over 60 chars, the callback keeps only its length),h50,k02,k04,k08,k09,k11,k12,m13,m14,m15,m16,q06,s28,s29,s31,s32,s48,s49,s52,s53,s54,s55,s56,s57,s58,s59,s62,s66,s67,s68,s69,s70,s71,s72,s73,s74,s76,w05,w06,w07

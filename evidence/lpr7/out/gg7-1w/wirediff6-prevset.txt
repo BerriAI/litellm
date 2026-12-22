@@ -1,0 +1,7 @@
+base: internal names in outbound requests: 0
+head: internal names in outbound requests: 0
+prev: internal names in outbound requests: 0
+--- base vs head
+identical (scenario, recorder, target) wire groups base vs head: 14 of 14
+--- base vs prev
+identical (scenario, recorder, target) wire groups base vs prev: 14 of 14

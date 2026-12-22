@@ -1,0 +1,4 @@
+cwd=~/rigs/lit11195/stamp/lpr7/rig/base
+~/wt/lit11195-lpr-b3/litellm/__init__.py
+head_symbol False
+git 54648499a115df1eb7c1a8bcd01fa24456fcf2c6

@@ -1,0 +1,3 @@
+head: 19 scenarios where every shadow's disable list equals the primary's plus the header; 0 where it does not; 3 not judged (no header on the primary, or not a redact-mode no-log shadow)
+  equal: f1b,f1h,f1k,f2b,f2h,f2k,g1,g2,g4,g5,g6,k1,k2,k3,k4,k5,k6,x1,x2
+  not judged: f1n,f2n,g3

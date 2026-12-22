@@ -1,0 +1,105 @@
+queried 2026-12-22T22:47:10Z
+{"baseRefName":"main","headRefOid":"d208bd063d2fafba4a00191b09bdf9201ba054a4","mergeStateStatus":"DIRTY","mergeable":"CONFLICTING"}
+main tip: 4f64d4e6f3062a98d9eae496767469c9f0220ec6
+ahead_by: 116
+=== litellm/litellm_core_utils/litellm_logging.py +48 -21
+@@ -203,6 +203,11 @@
++    logged_call_details,
++    logged_call_input,
++    logged_request_body,
++    logged_request_messages,
++    logs_provider_request,
+@@ -1441,6 +1446,7 @@ class Logging(LiteLLMLoggingBaseClass):
++    failed_call_response: object = None
+@@ -2642,7 +2648,7 @@ def pre_call(self, input, api_key: object, model: object = None, additional_args
+-                    if should_redact_message_logging(self.model_call_details):
++                    if should_redact_message_logging(self.model_call_details) or not logs_provider_request():
+@@ -2705,9 +2711,9 @@ def _input_callbacks(self) -> tuple[str | Callable[..., object] | CustomLogger,
+-            return copy.deepcopy(self.model_call_details)
++            return logged_call_details(copy.deepcopy(self.model_call_details))
+-            return self.model_call_details
++            return logged_call_details(self.model_call_details)
+@@ -5681,7 +5687,7 @@ def _deliver_sync_success(self, run: _SyncSuccessRun, callback: object, _kwargs:
+-                messages = call_details_view["input"]  # rebind-ok: each integration branch binds its own
++                messages = logged_call_input(call_details)  # rebind-ok: each integration branch binds its own
+@@ -6022,9 +6028,11 @@ async def _async_success_handler_body(
+-        self.truncated_messages_for_logging = await truncate_base64_in_messages_async(
+-            StandardLoggingPayloadSetup.append_system_prompt_messages(
+-                kwargs=self.model_call_details, messages=self.model_call_details.get("messages")
++        self.truncated_messages_for_logging = logged_request_messages(
++            await truncate_base64_in_messages_async(
++                StandardLoggingPayloadSetup.append_system_prompt_messages(
++                    kwargs=self.model_call_details, messages=self.model_call_details.get("messages")
++                )
+@@ -6493,6 +6501,9 @@ def _failure_handler_helper_fn(
++        # A failed call that keeps its result also has it as the original response, which redaction never replaces
++        if self.failed_call_response is not None and should_redact_message_logging(self.model_call_details):
++            self.model_call_details["original_response"] = REDACTED_BY_LITELLM
+@@ -6526,7 +6537,7 @@ def _failure_handler_helper_fn(
+-            init_response_obj={},
++            init_response_obj={} if self.failed_call_response is None else self.failed_call_response,
+@@ -6542,6 +6553,20 @@ def _failure_handler_helper_fn(
++    def _failure_details_for_custom_logger(
++        self, custom_logger: CustomLogger
++    ) -> dict[str, object]:  # mutable-ok: legacy loggers take the call details as a dict
++        details: Final = redacted_model_call_details_for_custom_logger(
++            custom_logger.redact_standard_logging_payload_from_model_call_details(self.model_call_details),
++            custom_logger,
++        )
++        opted_out: Final = getattr(custom_logger, "turn_off_message_logging", False) or opted_out_of_message_logging(
++            custom_logger
++        )
++        if self.failed_call_response is None or not opted_out:
++            return details
++        return {**details, "original_response": REDACTED_BY_LITELLM}
++
+@@ -6768,7 +6793,7 @@ def _deliver_sync_failure(self, run: _FailureRun, callback: object, _kwargs: obj
+-                input: Final = self._model_call_details_view["input"]
++                input: Final = logged_call_input(self.model_call_details)
+@@ -6813,7 +6838,10 @@ def _deliver_sync_failure(self, run: _FailureRun, callback: object, _kwargs: obj
+-                    kwargs=self.model_call_details,
++                    # A failure that carries a response is redacted for this logger, as the async run does it
++                    kwargs=self.model_call_details
++                    if self.failed_call_response is None
++                    else self._failure_details_for_custom_logger(callback),
+@@ -6971,12 +6999,7 @@ async def _deliver_async_failure(
+-                    kwargs=redacted_model_call_details_for_custom_logger(
+-                        model_call_details=callback.redact_standard_logging_payload_from_model_call_details(
+-                            model_call_details=self.model_call_details
+-                        ),
+-                        custom_logger=callback,
+-                    ),
++                    kwargs=self._failure_details_for_custom_logger(callback),
+@@ -10327,8 +10350,10 @@ def get_standard_logging_object_payload(
+-                            "classifier_input": logging_obj.classifier_input,
+-                            "originating_request_masked": proxy_server_request.get("originating_request_masked"),
++                            "classifier_input": logging_obj.classifier_input if logs_provider_request() else None,
++                            "originating_request_masked": logged_request_body(
++                                proxy_server_request.get("originating_request_masked")
++                            ),
+@@ -10401,9 +10426,11 @@ def get_standard_logging_object_payload(
+-                else truncate_base64_in_messages(
+-                    StandardLoggingPayloadSetup.append_system_prompt_messages(
+-                        kwargs=kwargs, messages=kwargs.get("messages")
++                else logged_request_messages(
++                    truncate_base64_in_messages(
++                        StandardLoggingPayloadSetup.append_system_prompt_messages(
++                            kwargs=kwargs, messages=kwargs.get("messages")
++                        )
+=== litellm/proxy/litellm_pre_call_utils.py +8 -2
+@@ -2504,9 +2504,15 @@ def _get_num_retries_from_request(headers: Mapping[str, str]) -> int | None:
+-        if num_retries_header is not None:
++        if num_retries_header is None:
++            return None
++        try:
+-        return None
++        except ValueError:
++            raise HTTPException(
++                status_code=400,
++                detail=f"Invalid x-litellm-num-retries header: {num_retries_header!r}. Expected an integer.",
++            ) from None
+=== litellm/router_rust/invoke/endpoints.py +2 -1
+@@ -1802,9 +1802,10 @@ def _silent_kwargs(kwargs: Mapping[str, object]) -> dict[str, object]:  # mutabl
++        with_parent_otel_span_hidden,
+-    silent: Final = safe_deep_copy(dict(kwargs))  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
++    silent: Final = safe_deep_copy(with_parent_otel_span_hidden(kwargs))  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values

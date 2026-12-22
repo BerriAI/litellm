@@ -1,0 +1,48 @@
+base: standard_callback_dynamic_params.litellm_disabled_callbacks per scenario and role
+   ('g3', 'P') {'["datadog"]': 2}
+   ('g3', 'S') {'["datadog"]': 2}
+head: standard_callback_dynamic_params.litellm_disabled_callbacks per scenario and role
+   ('f1b', 'P') {'["datadog"]': 12}
+   ('f1b', 'S') {'["datadog", "generic_api"]': 12}
+   ('f1h', 'P') {'null': 12}
+   ('f1h', 'S') {'["generic_api"]': 12}
+   ('f1k', 'P') {'["datadog"]': 12}
+   ('f1k', 'S') {'["datadog", "generic_api"]': 12}
+   ('f1n', 'P') {'null': 12}
+   ('f1n', 'S') {'null': 12}
+   ('f2b', 'P') {'["datadog"]': 12}
+   ('f2b', 'S') {'["datadog", "generic_api"]': 12}
+   ('f2h', 'P') {'null': 12}
+   ('f2h', 'S') {'["generic_api"]': 12}
+   ('f2k', 'P') {'["datadog"]': 12}
+   ('f2k', 'S') {'["datadog", "generic_api"]': 12}
+   ('f2n', 'P') {'null': 12}
+   ('f2n', 'S') {'null': 12}
+   ('g1', 'P') {'["datadog"]': 2}
+   ('g1', 'S') {'["datadog", "generic_api"]': 2}
+   ('g2', 'P') {'["datadog"]': 2}
+   ('g2', 'S') {'["datadog", "generic_api"]': 2}
+   ('g3', 'P') {'["datadog"]': 2}
+   ('g3', 'S') {'["datadog"]': 2}
+   ('g4', 'P') {'["datadog"]': 2}
+   ('g4', 'S') {'["datadog", "generic_api"]': 2}
+   ('g5', 'P') {'["datadog"]': 2}
+   ('g5', 'S') {'["datadog", "generic_api"]': 2}
+   ('g6', 'P') {'null': 2}
+   ('g6', 'S') {'["generic_api"]': 2}
+   ('k1', 'P/fail') {'["datadog"]': 1}
+   ('k1', 'S') {'["datadog", "generic_api"]': 1}
+   ('k2', 'P/fail') {'["datadog"]': 1}
+   ('k2', 'S') {'["datadog", "generic_api"]': 1}
+   ('k3', 'P') {'["datadog"]': 1}
+   ('k3', 'S/fail') {'["datadog", "generic_api"]': 3}
+   ('k4', 'P') {'["datadog"]': 1}
+   ('k4', 'S/fail') {'["datadog", "generic_api"]': 3}
+   ('k5', 'P') {'["datadog"]': 1}
+   ('k5', 'S/fail') {'["datadog", "generic_api"]': 3}
+   ('k6', 'P/fail') {'["datadog"]': 1}
+   ('k6', 'S') {'["datadog", "generic_api"]': 1}
+   ('x1', 'P') {'["datadog"]': 10}
+   ('x1', 'S') {'["datadog", "generic_api"]': 10}
+   ('x2', 'P') {'["datadog"]': 10}
+   ('x2', 'S') {'["datadog", "generic_api"]': 10}

@@ -1,0 +1,10 @@
+base: standard_callback_dynamic_params.litellm_disabled_callbacks per scenario and role
+head: standard_callback_dynamic_params.litellm_disabled_callbacks per scenario and role
+   ('g01', 'P') {'null': 8}
+   ('g01', 'S') {'["generic_api"]': 8}
+   ('g14', 'P') {'["datadog"]': 8}
+   ('g14', 'S') {'["datadog", "generic_api"]': 8}
+   ('g15', 'P') {'["datadog"]': 8}
+   ('g15', 'S') {'["datadog", "generic_api"]': 8}
+   ('g16', 'P') {'["datadog"]': 8}
+   ('g16', 'S') {'["datadog", "generic_api"]': 8}

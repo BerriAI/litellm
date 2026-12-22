@@ -1,0 +1,69 @@
+g01 primary openai/gpt-4.1-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.006067, "end_time": 1797966952.119307, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.012538, "end_time": 1797966952.146903, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g01 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.006536, "end_time": 1797966953.637705, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.043967, "end_time": 1797966952.186287, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g02 primary openai/gpt-4.1-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.000774, "end_time": 1797966955.301025, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.002591, "end_time": 1797966953.627958, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g02 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.001083, "end_time": 1797966953.624192, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.003085, "end_time": 1797966953.625881, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g03 primary openai/gpt-4.1-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.000945, "end_time": 1797966957.29293, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null head=[{"duration": 0.008255, "end_time": 1797966956.778905, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g03 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.00155, "end_time": 1797966958.340417, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null head=[{"duration": 0.000745, "end_time": 1797966956.766539, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g04 primary openai/gpt-4.1-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.004336, "end_time": 1797966958.919379, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.00117, "end_time": 1797966958.920538, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null
+g04 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=None head=[{"duration": 0.004848, "end_time": 1797966958.919941, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g05 primary openai/gpt-4.1-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.000771, "end_time": 1797966962.535581, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.003322, "end_time": 1797966960.446292, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g05 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=None head=[{"duration": 0.001139, "end_time": 1797966960.446892, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g06 primary openai/gpt-4.1-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.000844, "end_time": 1797966964.629717, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.001188, "end_time": 1797966965.15785, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null
+g06 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.000835, "end_time": 1797966963.707479, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.000907, "end_time": 1797966964.112857, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g07 primary openai/gpt-4.1-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.001072, "end_time": 1797966966.206671, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.002724, "end_time": 1797966966.207418, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g07 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.000876, "end_time": 1797966966.728448, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.002792, "end_time": 1797966966.20981, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null
+g08 primary openai/gpt-4.1-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.000834, "end_time": 1797966967.779595, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.003538, "end_time": 1797966967.339403, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g08 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.00089, "end_time": 1797966967.253794, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null head=[{"duration": 0.00097, "end_time": 1797966967.251431, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null
+g09 primary openai/gpt-4.1-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.001659, "end_time": 1797966969.021125, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.001069, "end_time": 1797966968.963455, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g09 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.00148, "end_time": 1797966968.830674, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null head=[{"duration": 0.117977, "end_time": 1797966968.942915, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g10 primary openai/gpt-4.1-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.000828, "end_time": 1797966969.963562, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.000907, "end_time": 1797966970.475963, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g10 silent openai/gpt-4o-mini success IDENTICAL
+g11 primary openai/gpt-4.1-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.002552, "end_time": 1797966971.974786, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.002612, "end_time": 1797966971.973552, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g11 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.001922, "end_time": 1797966971.976264, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.00237, "end_time": 1797966971.97549, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null,
+g12 primary openai/gpt-4.1-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.000843, "end_time": 1797966973.03681, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null head=[{"duration": 0.000892, "end_time": 1797966973.042755, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g12 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.002063, "end_time": 1797966973.023819, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.005214, "end_time": 1797966973.029983, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g13 primary openai/gpt-4.1-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.00076, "end_time": 1797966974.686007, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null head=[{"duration": 0.000793, "end_time": 1797966974.597419, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g13 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.000884, "end_time": 1797966974.596895, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.001223, "end_time": 1797966976.69129, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null
+g14 primary openai/gpt-4.1-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.001115, "end_time": 1797966976.174654, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.001778, "end_time": 1797966976.179224, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g14 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=None head=[{"duration": 0.006282, "end_time": 1797966976.178146, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g15 primary openai/gpt-4.1-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.002646, "end_time": 1797966977.739335, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.000746, "end_time": 1797966977.318423, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g15 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.002222, "end_time": 1797966977.740876, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.000798, "end_time": 1797966977.737698, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g16 primary openai/gpt-4.1-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.000781, "end_time": 1797966978.786856, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.001771, "end_time": 1797966978.791874, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g16 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=None head=[{"duration": 0.005038, "end_time": 1797966978.791065, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+g17 primary openai/gpt-4.1-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.000936, "end_time": 1797966979.848844, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.000943, "end_time": 1797966979.84883, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": null
+g17 silent openai/gpt-4o-mini success 
+     metadata.guardrail_information: base=[{"duration": 0.001793, "end_time": 1797966979.836637, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul head=[{"duration": 0.001908, "end_time": 1797966979.836631, "guardrail_mode": "post_call", "guardrail_name": "gg-post", "guardrail_provider": nul
+h29 primary openai/gpt-4.1-mini success IDENTICAL
+h29 silent openai/gpt-4o-mini success IDENTICAL

@@ -1,0 +1,58 @@
+f1b primary openai/gpt-4.1-mini success IDENTICAL
+f1b silent openai/gpt-4o-mini success IDENTICAL
+f1h primary openai/gpt-4.1-mini success IDENTICAL
+f1h silent openai/gpt-4o-mini success IDENTICAL
+f1k primary openai/gpt-4.1-mini success IDENTICAL
+f1k silent openai/gpt-4o-mini success IDENTICAL
+f1n primary openai/gpt-4.1-mini success IDENTICAL
+f1n silent openai/gpt-4o-mini success IDENTICAL
+f2b primary openai/gpt-4.1-mini success IDENTICAL
+f2b silent openai/gpt-4o-mini success IDENTICAL
+f2h primary openai/gpt-4.1-mini success IDENTICAL
+f2h silent openai/gpt-4o-mini success IDENTICAL
+f2k primary openai/gpt-4.1-mini success IDENTICAL
+f2k silent openai/gpt-4o-mini success IDENTICAL
+f2n primary openai/gpt-4.1-mini success IDENTICAL
+f2n silent openai/gpt-4o-mini success IDENTICAL
+g1 primary openai/gpt-4.1-mini success IDENTICAL
+g1 silent openai/gpt-4o-mini success IDENTICAL
+g2 primary openai/gpt-4.1-mini success IDENTICAL
+g2 silent openai/gpt-4o-mini success IDENTICAL
+g3 primary openai/gpt-4.1-mini success IDENTICAL
+g3 silent openai/gpt-4o-mini success IDENTICAL
+g4 primary openai/gpt-4.1-mini success IDENTICAL
+g4 silent openai/gpt-4o-mini success IDENTICAL
+g5 primary openai/gpt-4.1-mini success IDENTICAL
+g5 silent openai/gpt-4o-mini success IDENTICAL
+g6 primary openai/gpt-4.1-mini success IDENTICAL
+g6 silent openai/gpt-4o-mini success IDENTICAL
+k1 primary openai/gpt-4.1-mini failure 
+     metadata.error_information.traceback: base=  File "~/wt/lit11195-lpr-b3/litellm/proxy/response_api_endpoints/endpoints.py", line 569, in responses_api
+    response: Final head=  File "~/wt/lit11195-lpr-h7/litellm/proxy/response_api_endpoints/endpoints.py", line 569, in responses_api
+    response: Final
+     proxy_server_request: base=keys:.input,.instructions,.litellm_call_id,.litellm_metadata,.litellm_metadata._pre_call_executed_guardrails,.litellm_metadata._routing_requ head={}
+k1 silent openai/gpt-4o-mini success IDENTICAL
+k2 primary openai/gpt-4.1-mini failure 
+     metadata.error_information.traceback: base=  File "~/wt/lit11195-lpr-b3/litellm/proxy/anthropic_endpoints/endpoints.py", line 192, in anthropic_response
+    result: Final head=  File "~/wt/lit11195-lpr-h7/litellm/proxy/anthropic_endpoints/endpoints.py", line 192, in anthropic_response
+    result: Final
+     proxy_server_request: base=keys:.litellm_call_id,.litellm_metadata,.litellm_metadata._pre_call_executed_guardrails,.litellm_metadata._routing_request_tags,.litellm_met head={}
+k2 silent openai/gpt-4o-mini success IDENTICAL
+k3 primary openai/gpt-4.1-mini success IDENTICAL
+k4 primary openai/gpt-4.1-mini success IDENTICAL
+k5 primary openai/gpt-4.1-mini success IDENTICAL
+k6 primary openai/gpt-4.1-mini failure 
+     metadata.error_information.error_message: base=litellm.Timeout: Timeout Error: OpenAIException - litellm.Timeout: Read timed out. Timeout passed=8.0, time taken=8.001 seconds
+
+LiteLLM: mo head=litellm.Timeout: Timeout Error: OpenAIException - litellm.Timeout: Read timed out. Timeout passed=8.0, time taken=8.002 seconds
+
+LiteLLM: mo
+     metadata.error_information.traceback: base=  File "~/wt/lit11195-lpr-b3/litellm/proxy/response_api_endpoints/endpoints.py", line 569, in responses_api
+    response: Final head=  File "~/wt/lit11195-lpr-h7/litellm/proxy/response_api_endpoints/endpoints.py", line 569, in responses_api
+    response: Final
+     proxy_server_request: base=keys:.input,.instructions,.litellm_call_id,.litellm_metadata,.litellm_metadata._pre_call_executed_guardrails,.litellm_metadata._routing_requ head={}
+k6 silent openai/gpt-4o-mini success IDENTICAL
+x1 primary openai/gpt-4.1-mini success IDENTICAL
+x1 silent openai/gpt-4o-mini success IDENTICAL
+x2 primary openai/gpt-4.1-mini success IDENTICAL
+x2 silent openai/gpt-4o-mini success IDENTICAL

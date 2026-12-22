@@ -1,0 +1,16 @@
+== g01|P
+   head {"dyn": null, "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g01|S:gpt-shadow-gg
+   head {"dyn": ["generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+== g14|P
+   head {"dyn": ["datadog"], "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g14|S:gpt-shadow-gg
+   head {"dyn": ["datadog", "generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+== g15|P
+   head {"dyn": ["datadog"], "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g15|S:gpt-shadow-gg
+   head {"dyn": ["datadog", "generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}
+== g16|P
+   head {"dyn": ["datadog"], "hook": "ok", "kwarg": null, "psr.disable": "generic_api", "psr_keys": ["arrival_time", "body", "caller_credential_fields", "credential_fields", "headers", "method", "url"]}
+== g16|S:gpt-shadow-gg
+   head {"dyn": ["datadog", "generic_api"], "hook": "ok", "kwarg": null, "psr.disable": null, "psr_keys": ["body"]}

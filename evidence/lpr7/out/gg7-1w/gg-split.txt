@@ -1,0 +1,106 @@
+== g01
+   base P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   base S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   prev P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   prev S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+== g02
+   base P                  response tenant=t1-tenant  dcb=<absent>     ua=present  n_headers=7
+   base S:gpt-shadow-gg    response tenant=t1-tenant  dcb=<absent>     ua=present  n_headers=7
+   head P                  response tenant=t1-tenant  dcb=<absent>     ua=present  n_headers=7
+   head S:gpt-shadow-gg    response tenant=t1-tenant  dcb=<absent>     ua=present  n_headers=7
+== g03
+   base P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=9
+   base S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=9
+   head P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=9
+   head S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=9
+== g04
+   base P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   base S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   prev P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   prev S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+== g05
+   base P                  response tenant=t1-tenant  dcb=<absent>     ua=present  n_headers=7
+   base S:gpt-shadow-gg    response tenant=t1-tenant  dcb=<absent>     ua=present  n_headers=7
+   head P                  response tenant=t1-tenant  dcb=<absent>     ua=present  n_headers=7
+   head S:gpt-shadow-gg    response tenant=t1-tenant  dcb=<absent>     ua=present  n_headers=7
+== g06
+   base P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   base S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+== g07
+   base P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   base S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+== g08
+   base P                  response tenant=t1-tenant  dcb=             ua=present  n_headers=8
+   base S:gpt-shadow-gg    response tenant=t1-tenant  dcb=             ua=present  n_headers=8
+   head P                  response tenant=t1-tenant  dcb=             ua=present  n_headers=8
+   head S:gpt-shadow-gg    response tenant=t1-tenant  dcb=             ua=present  n_headers=8
+== g09
+   base P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   base P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   base S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+== g10
+   base P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=9
+   base S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=9
+   head P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=9
+   head S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=9
+== g11
+   base P                  response tenant=t1-tenant  dcb=generic_api, datadog ua=present  n_headers=8
+   base S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api, datadog ua=present  n_headers=8
+   head P                  response tenant=t1-tenant  dcb=generic_api, datadog ua=present  n_headers=8
+   head S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api, datadog ua=present  n_headers=8
+== g12
+   base P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   base P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   base S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+== g13
+   base P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   base S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   prev P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   prev S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+== g14
+   base P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   base S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   prev P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   prev S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+== g15
+   base P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   base S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   prev P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   prev S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+== g16
+   base P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   base S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   prev P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   prev S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+== g17
+   base P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   base P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   base S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   head S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   prev P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   prev P                  response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8
+   prev S:gpt-shadow-gg    response tenant=t1-tenant  dcb=generic_api  ua=present  n_headers=8

@@ -1,0 +1,2 @@
+base: 0 scenarios where the shadow's destinations differ from the primary's
+head: 0 scenarios where the shadow's destinations differ from the primary's

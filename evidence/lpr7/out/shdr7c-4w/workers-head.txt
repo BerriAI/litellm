@@ -1,0 +1,11 @@
+69605 69535 ~/wt/lit11195/.venv/bin/python3 ~/wt/lit11195/.venv/bin/litellm --config ~/rigs/lit11195/stamp/lpr7/rig/conf/config-shdr7c.yaml --port 29701 --num_workers 4
+69667 69605 ~/wt/lit11195/.venv/bin/python3 -c from multiprocessing.resource_tracker import main;main(11)
+69668 69605 ~/wt/lit11195/.venv/bin/python3 -c from multiprocessing.spawn import spawn_main; spawn_main(tracker_fd=13, pipe_handle=15) --multiprocessing-fork
+69669 69605 ~/wt/lit11195/.venv/bin/python3 -c from multiprocessing.spawn import spawn_main; spawn_main(tracker_fd=13, pipe_handle=19) --multiprocessing-fork
+69670 69605 ~/wt/lit11195/.venv/bin/python3 -c from multiprocessing.spawn import spawn_main; spawn_main(tracker_fd=13, pipe_handle=23) --multiprocessing-fork
+69671 69605 ~/wt/lit11195/.venv/bin/python3 -c from multiprocessing.spawn import spawn_main; spawn_main(tracker_fd=13, pipe_handle=27) --multiprocessing-fork
+69694 69670 ~/.cache/prisma-python/binaries/5.4.2/ac9d7041ed77bcc8a8dbd2ab6616b39013829574/node_modules/prisma/query-engine-darwin-arm64 -p 0 --enable-metrics --enable-raw-queries
+69695 69671 ~/.cache/prisma-python/binaries/5.4.2/ac9d7041ed77bcc8a8dbd2ab6616b39013829574/node_modules/prisma/query-engine-darwin-arm64 -p 0 --enable-metrics --enable-raw-queries
+69696 69669 ~/.cache/prisma-python/binaries/5.4.2/ac9d7041ed77bcc8a8dbd2ab6616b39013829574/node_modules/prisma/query-engine-darwin-arm64 -p 0 --enable-metrics --enable-raw-queries
+69697 69668 ~/.cache/prisma-python/binaries/5.4.2/ac9d7041ed77bcc8a8dbd2ab6616b39013829574/node_modules/prisma/query-engine-darwin-arm64 -p 0 --enable-metrics --enable-raw-queries
+started_lines=0 spawned=4

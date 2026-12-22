@@ -1,0 +1,22 @@
+== base: Jaeger spans that name the scenario's key alias, by (role, operation)
+   h01: {('P', 'POST /v1/responses'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route gpt-shadow'): 1, ('P', 'route gpt-silent'): 1}
+   h24: {('P', 'POST /v1/responses'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route gpt-shadow'): 1, ('P', 'route gpt-silent'): 1}
+   k01: {('P', 'POST /v1/responses'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route gpt-shadow'): 1, ('P', 'route gpt-silent'): 1}
+   k03: {('P', 'POST /v1/responses'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route gpt-shadow'): 1, ('P', 'route gpt-silent'): 1}
+   m05: {('P', 'POST /v1/responses'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route gpt-shadow'): 1, ('P', 'route gpt-silent'): 1}
+   m07: {('P', 'POST /v1/responses'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route gpt-shadow'): 1, ('P', 'route gpt-silent'): 1}
+   m18: {('P', 'POST'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route gpt-shadow'): 1, ('P', 'route gpt-silent'): 1}
+   m20: {('P', 'POST /v1/messages'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route claude-shadow'): 1, ('P', 'route claude-silent-c'): 1}
+   m25: {('P', 'POST /v1/responses'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route gpt-shadow'): 1, ('P', 'route gpt-silent'): 1}
+   m27: {('P', 'POST /v1/responses'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route gpt-shadow'): 1, ('P', 'route gpt-silent'): 1}
+== head: Jaeger spans that name the scenario's key alias, by (role, operation)
+   h01: {('P', 'POST /v1/responses'): 1, ('P', 'chat gpt-silent'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route gpt-shadow'): 1, ('P', 'route gpt-silent'): 1, ('S:gpt-shadow', 'chat gpt-shadow'): 1}
+   h24: {('P', 'POST /v1/responses'): 1, ('P', 'chat gpt-silent'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route gpt-shadow'): 1, ('P', 'route gpt-silent'): 1, ('S:gpt-shadow', 'chat gpt-shadow'): 1}
+   k01: {('P', 'POST /v1/responses'): 1, ('P', 'chat gpt-silent'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route gpt-shadow'): 1, ('P', 'route gpt-silent'): 1, ('S:gpt-shadow', 'chat gpt-shadow'): 1}
+   k03: {('P', 'POST /v1/responses'): 1, ('P', 'chat gpt-silent'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route gpt-shadow'): 1, ('P', 'route gpt-silent'): 1, ('S:gpt-shadow', 'chat gpt-shadow'): 1}
+   m05: {('P', 'POST /v1/responses'): 1, ('P', 'chat gpt-silent'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route gpt-shadow'): 1, ('P', 'route gpt-silent'): 1, ('S:gpt-shadow', 'chat gpt-shadow'): 1}
+   m07: {('P', 'POST /v1/responses'): 1, ('P', 'chat gpt-silent'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route gpt-shadow'): 1, ('P', 'route gpt-silent'): 1, ('S:gpt-shadow', 'chat gpt-shadow'): 1}
+   m18: {('P', 'POST'): 1, ('P', 'chat gpt-silent'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route gpt-shadow'): 1, ('P', 'route gpt-silent'): 1, ('S:gpt-shadow', 'chat gpt-shadow'): 1}
+   m20: {('P', 'POST /v1/messages'): 1, ('P', 'chat claude-silent-c'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route claude-shadow'): 1, ('P', 'route claude-silent-c'): 1, ('S:claude-shadow', 'chat claude-shadow'): 1}
+   m25: {('P', 'POST /v1/responses'): 1, ('P', 'chat gpt-silent'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route gpt-shadow'): 1, ('P', 'route gpt-silent'): 1, ('S:gpt-shadow', 'chat gpt-shadow'): 1}
+   m27: {('P', 'POST /v1/responses'): 1, ('P', 'chat gpt-silent'): 1, ('P', 'postgres.select LiteLLM_VerificationToken'): 1, ('P', 'route gpt-shadow'): 1, ('P', 'route gpt-silent'): 1, ('S:gpt-shadow', 'chat gpt-shadow'): 1}

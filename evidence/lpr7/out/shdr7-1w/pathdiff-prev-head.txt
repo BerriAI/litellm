@@ -1,0 +1,16 @@
+== admin callback kwargs paths: 96 (scenario, role) pairs on both sides
+   only prev S .kwargs.standard_logging_object.response.choices[].message.tool_calls[]  (1 scenarios)
+   only prev S .kwargs.standard_logging_object.response.choices[].message.tool_calls[].function  (1 scenarios)
+   only prev S .kwargs.standard_logging_object.response.choices[].message.tool_calls[].function.arguments  (1 scenarios)
+   only prev S .kwargs.standard_logging_object.response.choices[].message.tool_calls[].function.name  (1 scenarios)
+   only prev S .kwargs.standard_logging_object.response.choices[].message.tool_calls[].id  (1 scenarios)
+   only prev S .kwargs.standard_logging_object.response.choices[].message.tool_calls[].index  (1 scenarios)
+   only prev S .kwargs.standard_logging_object.response.choices[].message.tool_calls[].type  (1 scenarios)
+   only prev S .response_obj.choices[].message.tool_calls[]  (1 scenarios)
+   only prev S .response_obj.choices[].message.tool_calls[].function  (1 scenarios)
+   only prev S .response_obj.choices[].message.tool_calls[].function.arguments  (1 scenarios)
+   only prev S .response_obj.choices[].message.tool_calls[].function.name  (1 scenarios)
+   only prev S .response_obj.choices[].message.tool_calls[].id  (1 scenarios)
+   only prev S .response_obj.choices[].message.tool_calls[].index  (1 scenarios)
+   only prev S .response_obj.choices[].message.tool_calls[].type  (1 scenarios)
+== generic_api payload key paths: 20 (scenario, role) pairs on both sides

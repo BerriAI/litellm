@@ -1,0 +1,13 @@
+base: 3 scenarios where the shadow's destinations differ from the primary's
+  g03: primary=['cb', 'datadog', 'jaeger', 'langfuse'] shadow=['cb', 'datadog', 'generic_api', 'jaeger', 'langfuse']
+  g07: primary=['cb', 'datadog', 'jaeger', 'langfuse'] shadow=['cb', 'datadog', 'generic_api', 'jaeger', 'langfuse']
+  g10: primary=['cb', 'datadog', 'jaeger', 'langfuse'] shadow=['cb', 'datadog', 'generic_api', 'jaeger', 'langfuse']
+head: 3 scenarios where the shadow's destinations differ from the primary's
+  g03: primary=['cb', 'datadog', 'jaeger', 'langfuse'] shadow=['cb', 'datadog', 'generic_api', 'jaeger', 'langfuse']
+  g07: primary=['cb', 'datadog', 'jaeger', 'langfuse'] shadow=['cb', 'datadog', 'generic_api', 'jaeger', 'langfuse']
+  g10: primary=['cb', 'datadog', 'jaeger', 'langfuse'] shadow=['cb', 'datadog', 'generic_api', 'jaeger', 'langfuse']
+prev: 4 scenarios where the shadow's destinations differ from the primary's
+  g14: primary=['cb', 'jaeger', 'langfuse'] shadow=['cb', 'datadog', 'jaeger', 'langfuse']
+  g15: primary=['cb', 'jaeger', 'langfuse'] shadow=['cb', 'datadog', 'jaeger', 'langfuse']
+  g16: primary=['cb', 'jaeger', 'langfuse'] shadow=['cb', 'datadog', 'jaeger', 'langfuse']
+  g17: primary=['cb', 'jaeger', 'langfuse'] shadow=['cb', 'datadog', 'jaeger', 'langfuse']

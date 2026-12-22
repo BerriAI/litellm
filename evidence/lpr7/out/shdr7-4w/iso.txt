@@ -1,0 +1,18 @@
+base: standard_callback_dynamic_params.litellm_disabled_callbacks per scenario and role
+head: standard_callback_dynamic_params.litellm_disabled_callbacks per scenario and role
+   ('k01', 'P') {'["datadog"]': 8}
+   ('k01', 'S') {'["datadog", "generic_api"]': 8}
+   ('k03', 'P') {'["datadog"]': 8}
+   ('k03', 'S') {'["datadog", "generic_api"]': 8}
+   ('k07', 'P') {'["datadog"]': 8}
+   ('k07', 'S') {'["datadog", "generic_api"]': 8}
+   ('m05', 'P') {'["datadog"]': 8}
+   ('m05', 'S') {'["datadog", "generic_api"]': 8}
+   ('m18', 'P') {'["datadog"]': 8}
+   ('m18', 'S') {'["datadog", "generic_api"]': 8}
+   ('m20', 'P') {'["datadog"]': 8}
+   ('m20', 'S') {'["datadog", "generic_api"]': 8}
+   ('m23', 'P') {'["datadog"]': 8}
+   ('m23', 'S/fail') {'["datadog", "generic_api"]': 8}
+   ('w09', 'P') {'["datadog"]': 8}
+   ('w09', 'S') {'["datadog", "generic_api"]': 8}

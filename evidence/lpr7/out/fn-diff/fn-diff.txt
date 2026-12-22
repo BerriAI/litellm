@@ -1,0 +1,35 @@
+tree head: ~/wt/lit11195-lpr-h7/litellm/__init__.py
+tree prev: ~/wt/lit11195-lpr-h6/litellm/__init__.py
+input          prev _callback_names               head _callback_names               primary dyn (head)             flag
+absent         []                                 []                                 "<unset>"                      
+str            []                                 []                                 "<unset>"                      
+comma_str      []                                 []                                 "<unset>"                      
+empty_list     []                                 []                                 []                             
+all_str        ["datadog", "langfuse"]            ["datadog", "langfuse"]            ["datadog", "langfuse"]        
+int_mix        []                                 ["datadog"]                        ["datadog"]                    CHANGED 
+float_mix      []                                 ["datadog"]                        ["datadog"]                    CHANGED 
+bool_mix       []                                 ["datadog"]                        ["datadog"]                    CHANGED 
+null_mix       []                                 ["datadog"]                        ["datadog"]                    CHANGED 
+nested_list    []                                 ["datadog"]                        ["datadog"]                    CHANGED 
+object         []                                 ["datadog"]                        ["datadog"]                    CHANGED 
+only_nonstr    []                                 []                                 []                             
+nested_only    []                                 []                                 []                             
+object_only    []                                 []                                 []                             
+ws_case        []                                 [" DataDog ", "Langfuse"]          ["datadog", "langfuse"]        CHANGED 
+big            []                                 ["datadog"]                        ["datadog"]                    CHANGED 
+long_str       []                                 ["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz ["zzzzzzzzzzzzzzzzzzzzzzzzzzzz CHANGED 
+bytes_mix      ["datadog", "langfuse"]            ["datadog"]                        ["datadog"]                    CHANGED 
+tuple          []                                 ["datadog"]                        "<unset>"                      CHANGED head!=primary
+set            ["datadog"]                        ["datadog"]                        "<unset>"                      head!=primary
+frozenset      ["datadog"]                        ["datadog"]                        "<unset>"                      head!=primary
+deque          []                                 ["datadog"]                        "<unset>"                      CHANGED head!=primary
+dict           []                                 []                                 "<unset>"                      
+int            []                                 []                                 "<unset>"                      
+bool           []                                 []                                 "<unset>"                      
+float          []                                 []                                 "<unset>"                      
+bytes          []                                 []                                 "<unset>"                      
+generator      ["datadog"]                        ["datadog"]                        "<unset>"                      head!=primary
+dict_keys      ["datadog"]                        ["datadog"]                        "<unset>"                      head!=primary
+nan_mix        []                                 ["datadog"]                        ["datadog"]                    CHANGED 
+str_subclass   []                                 ["datadog"]                        ["datadog"]                    CHANGED 
+primary dyn equal on both trees: True
