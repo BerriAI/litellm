@@ -13,7 +13,9 @@ use crate::price::{
     Band, Channel, InputUnit, Meter, OutputUnit, SearchContextSize, ServiceTier, Uplift, WallClock,
 };
 use crate::priced::Quantity;
-use crate::query::{Basis, Candidate, Kind, Provider, TokenUsage, TokensQuery};
+use crate::query::{
+    Basis, CacheWrites, Candidate, Kind, Modalities, Provider, TokenUsage, TokensQuery,
+};
 use crate::quote::Quote;
 use crate::row::{LoweredRow, Provenance, ProviderEntry, RowRef};
 
@@ -34,12 +36,15 @@ pub(super) enum Rule {
     Vertex,
     AzureAi,
     /// A Decisions call Python prices by `generic_cost_per_token`: over the row's `_decisions` rates when it has
-    /// any, whatever the provider, and otherwise for a provider `cost_per_token` has no branch of its own for, when
-    /// that provider is openai or the row has token pricing. `residency` is false on the plain rates of a
-    /// `NO_RESIDENCY` provider
+    /// any, whatever the provider, and otherwise when the provider is openai or the row has token pricing.
+    /// `residency` is false on the plain rates of a `NO_RESIDENCY` provider
     Decisions {
         residency: bool,
     },
+    /// `llms/perplexity/cost_calculator.py`, which bills cache writes as plain input
+    Perplexity,
+    /// `_cost_map_row_cost`: a row that prices no text tokens bills a Decisions call nothing
+    Free,
 }
 
 /// `vertex_ai/cost_calculator.py` `cost_router`: the models Vertex prices by token instead of by character
@@ -53,12 +58,8 @@ const VERTEX_TOKEN_PRICED: [&str; 7] = [
     "gemini-2",
 ];
 
-/// The Decisions providers `CostProvider` admits that `cost_per_token` prices by a branch of their own rather than
-/// `generic_cost_per_token`
-const OWN_BRANCH: [&str; 2] = ["fireworks_ai", "perplexity"];
-
-/// The Decisions providers whose branch is `generic_cost_per_token` over any row, with no data residency
-const NO_RESIDENCY: [&str; 3] = ["azure", "databricks", "gemini"];
+/// The Decisions providers whose branch prices as `generic_cost_per_token` over any row, with no data residency
+const NO_RESIDENCY: [&str; 4] = ["azure", "databricks", "fireworks_ai", "gemini"];
 
 /// `QUERY_PRICED_DECISIONS_PROVIDERS`: the providers a Decisions call bills per query rather than per token
 const QUERY_PRICED: [&str; 1] = ["parallel_ai"];
@@ -90,14 +91,15 @@ impl Rule {
         if bills_seconds(row) {
             return Err(Kind::Tokens);
         }
-        if decisions
-            && let Provider::Other(provider) = &candidate.provider
-            && !OWN_BRANCH.contains(&provider.as_str())
-        {
+        if decisions && let Provider::Other(provider) = &candidate.provider {
             let residency = !NO_RESIDENCY.contains(&provider.as_str());
-            if !residency || provider == "openai" || prices_tokens(row) {
-                return Ok(Self::Decisions { residency });
-            }
+            return Ok(match provider.as_str() {
+                "perplexity" => Self::Perplexity,
+                name if !residency || name == "openai" || prices_tokens(row) => {
+                    Self::Decisions { residency }
+                }
+                _ => Self::Free,
+            });
         }
         let model = &*candidate.model;
         let web_search = query.usage.web_search.is_some();
@@ -126,6 +128,22 @@ impl Rule {
             }
             Provider::AzureAi => Ok(Self::AzureAi),
             Provider::Other(_) => Err(Kind::Tokens),
+        }
+    }
+
+    /// The usage the rule charges for
+    pub(super) fn billed(self, usage: &TokenUsage) -> TokenUsage {
+        match self {
+            Self::Perplexity => TokenUsage {
+                input: Modalities {
+                    text: usage.input.text + usage.cache_write_total(),
+                    ..usage.input
+                },
+                cache_write: CacheWrites::default(),
+                ..usage.clone()
+            },
+            Self::Free => TokenUsage::default(),
+            _ => usage.clone(),
         }
     }
 
@@ -172,6 +190,10 @@ impl Rule {
                 fedramp_endpoint: residency && basis.fedramp(),
                 ..base
             }),
+            Self::Perplexity | Self::Free => Some(CallContext {
+                channel: Channel::Decisions,
+                ..base
+            }),
             Self::Vertex => Some(CallContext {
                 non_global_endpoint: basis.non_global_endpoint(),
                 ..base
@@ -193,7 +215,7 @@ impl Rule {
         };
         match self {
             // Decisions calls bill no web search fee
-            Self::Decisions { .. } => Ok(Usd::ZERO),
+            Self::Decisions { .. } | Self::Perplexity | Self::Free => Ok(Usd::ZERO),
             Self::Bedrock { .. } => {
                 let size = used.context.unwrap_or(SearchContextSize::Medium);
                 let calls = used.requests.max(1);
