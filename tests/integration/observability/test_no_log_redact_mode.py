@@ -34,7 +34,7 @@ _REJECTED_PREFIX: Final = "rejected-"
 _MARKER: Final = re.compile(r"(?:rejected-)?prompt-marker-[0-9a-f]{32}")
 _OPT_OUT_HEADER: Final = {"litellm-disable-message-redaction": "true"}
 _STORED: Final = (
-    "SELECT s.spend AS spend, row_to_json(s)::text AS stored, s.proxy_server_request::jsonb ->> 'no-log' AS client_no_log "
+    "SELECT s.spend AS spend, row_to_json(s)::text AS stored, s.proxy_server_request::jsonb = '{}'::jsonb AS stored_no_request "
     'FROM "LiteLLM_SpendLogs" s '
     'JOIN "LiteLLM_VerificationToken" k ON k.token = s.api_key WHERE k.key_alias=%s'
 )
@@ -348,7 +348,7 @@ class _Rig:
         row: Final = self.spend_row(call)
         assert float(str(row["spend"])) == pytest.approx(_COST), row
         assert call.marker not in str(row["stored"]), row
-        assert row["client_no_log"] == "true", "the stored request must still show the no-log the client sent"
+        assert row["stored_no_request"] is True, "a no-log request keeps the content-free spend row skip mode writes"
 
     def assert_logged_with_content(self, call: _Call) -> None:
         assert call.marker in json.dumps(self.only_event(call)), "an ordinary request must keep its content"

@@ -49,7 +49,7 @@ _NO_LOG: Final[Mapping[str, JsonValue]] = MappingProxyType({"no-log": True})
 _NOTHING: Final[Mapping[str, JsonValue]] = MappingProxyType({})
 _ROWS: Final = (
     "SELECT s.spend AS spend, coalesce(s.litellm_call_id, s.metadata::jsonb ->> 'litellm_call_id') AS call_id, "
-    "row_to_json(s)::text AS stored, s.proxy_server_request::jsonb ->> 'no-log' AS client_no_log "
+    "row_to_json(s)::text AS stored, s.proxy_server_request::jsonb = '{}'::jsonb AS stored_no_request "
     'FROM "LiteLLM_SpendLogs" s JOIN "LiteLLM_VerificationToken" k ON k.token = s.api_key WHERE k.key_alias=%s'
 )
 _V2_OTEL: Final = MappingProxyType(
@@ -254,7 +254,7 @@ class _Rig:
         row: Final = self.only_row(call.alias)
         assert float(str(row["spend"])) == pytest.approx(cost), row
         assert call.marker not in str(row["stored"]), row
-        assert row["client_no_log"] == "true", "the stored request must still show the no-log the client sent"
+        assert row["stored_no_request"] is True, "a no-log request keeps the content-free spend row skip mode writes"
 
 
 def _content_filter() -> Mapping[str, JsonValue]:
@@ -591,7 +591,7 @@ def test_redact_mode_redacts_a_cache_hit_served_to_a_no_log_request(redact_rig: 
     rows: Final = eventually(lambda: rig.rows(key[0]), lambda found: len(found) == 2, seconds=70)
     hit_row: Final = next(row for row in rows if row["call_id"] == cached.call_id)
     assert marker not in str(hit_row["stored"]), hit_row
-    assert hit_row["client_no_log"] == "true", hit_row
+    assert hit_row["stored_no_request"] is True, hit_row
 
 
 @pytest.mark.timeout(300)
