@@ -319,6 +319,30 @@ def test_default_fallbacks_alone_become_the_only_star_entry(make_core: MakeCore)
     assert _one(make_core, default_fallbacks=["c"]).settings().fallbacks == [{"*": ["c"]}]
 
 
+@pytest.mark.parametrize("arguments", [{"default_fallbacks": ["c"]}, {}], ids=["argument", "process"])
+@pytest.mark.parametrize(
+    ("updated", "expected"),
+    [
+        ([{"g": ["a"]}], [{"g": ["a"]}, {"*": ["c"]}]),
+        ([], [{"*": ["c"]}]),
+        ([{"g": ["a"]}, {"*": ["d"]}], [{"g": ["a"]}, {"*": ["d"]}]),
+    ],
+    ids=["other-chains", "no-chains", "own-default-chain"],
+)
+def test_default_fallbacks_survive_a_settings_update_of_the_fallbacks(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    arguments: dict[str, object],
+    updated: list[object],
+    expected: list[object],
+) -> None:
+    if not arguments:
+        host.set_dynamic(default_fallbacks=["c"])
+    core: Final = _one(make_core, fallbacks=[{"g": ["b"]}], **arguments)
+    core.apply(ChangeSet(settings={"fallbacks": updated}))
+    assert core.settings().fallbacks == expected
+
+
 def test_default_fallbacks_come_from_the_process_when_not_given(make_core: MakeCore, host: ScriptedHost) -> None:
     host.set_dynamic(default_fallbacks=["d"])
     assert _one(make_core).settings().fallbacks == [{"*": ["d"]}]

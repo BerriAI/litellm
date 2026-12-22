@@ -807,6 +807,7 @@ class Resolved:
     assigned: frozenset[str] = frozenset()
     # The `_KEPT_AS_GIVEN` settings as the Python core stores them, for reads.
     given: Mapping[str, object] = dataclasses.field(default_factory=lambda: MappingProxyType({}))
+    default_fallbacks: object = None
 
     def read(self, name: str) -> object:
         """A setting as the Python core reads it back: as given when it keeps it so."""
@@ -890,6 +891,7 @@ class Resolved:
             timeout=_lenient_float(given_timeout, None) if given_timeout else None,
             given=MappingProxyType(kept),
             fallbacks=fallbacks,
+            default_fallbacks=default_fallbacks,
             context_window_fallbacks=list(_as_list(get("context_window_fallbacks")))
             or (list(dynamic.context_window_fallbacks) if dynamic.context_window_fallbacks else None),
             content_policy_fallbacks=content_policy,
@@ -939,7 +941,12 @@ class Resolved:
         if unserved:
             raise RustCoreUnsupported(f"the Rust router core does not serve the setting(s) {', '.join(unserved)} yet")
         updates: Final[dict[str, object]] = {}  # mutable-ok: built here, then applied once
-        for name, value in values.items():
+        written: Final = (
+            {**values, "fallbacks": self._with_default_fallbacks(values["fallbacks"])}
+            if "fallbacks" in values and "fallbacks" in updated
+            else values
+        )
+        for name, value in written.items():
             if name in {"model_group_alias", "default_litellm_params"}:
                 updates[name] = MappingProxyType(dict(as_str_mapping(value) or {}))
             elif name in _NUMBER_SETTINGS:
@@ -965,7 +972,7 @@ class Resolved:
         # does); every other write is stored as given.
         kept: Final = {
             name: int(value) if name in updated and name in _UPDATE_INT_SETTINGS else value  # pyright: ignore[reportArgumentType]  # int() of the value as given, as Python casts it
-            for name, value in values.items()
+            for name, value in written.items()
             if name in _KEPT_AS_GIVEN
         }
         return dataclasses.replace(
@@ -974,6 +981,12 @@ class Resolved:
             assigned=self.assigned | frozenset(values),
             given=MappingProxyType({**self.given, **kept}),
         )  # pyright: ignore[reportArgumentType]  # each value converted to its field's type above
+
+    def _with_default_fallbacks(self, fallbacks: object) -> object:
+        entries: Final = _as_list(fallbacks)
+        if self.default_fallbacks is None or any("*" in (as_str_mapping(entry) or {}) for entry in entries):
+            return fallbacks
+        return [*entries, {"*": self.default_fallbacks}]
 
     def _number_setting(self, name: str, value: object) -> object:
         """A numeric setting as the crate reads it; the value as given is kept in ``given``."""
