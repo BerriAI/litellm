@@ -82,6 +82,7 @@ from litellm.proxy.auth.model_checks import (
     GLOBAL_ALIASES_ONLY,
     OtherDeploymentsBill,
     WildcardDeployment,
+    deployment_model_info,
     model_info_cost_map_entry,
     wildcard_deployment_priced_model,
     wildcard_row_filled_model,
@@ -1502,12 +1503,38 @@ def _live_cost_map_model(db_model: Deployment, listed_row: _ListedRow) -> str | 
     )
 
 
+def _looked_up_model(
+    db_model: Deployment, incoming_model_info: Mapping[str, object], listed_row: _ListedRow
+) -> str | None:
+    base_model: Final = incoming_model_info.get("base_model")
+    return base_model if isinstance(base_model, str) else _live_cost_map_model(db_model, listed_row)
+
+
 def _cost_map_entry(
     db_model: Deployment, incoming_model_info: Mapping[str, object], listed_row: _ListedRow = _NO_LISTED_ROW
 ) -> Mapping[str, object]:
-    base_model: Final = incoming_model_info.get("base_model")
-    lookup: Final = base_model if isinstance(base_model, str) else _live_cost_map_model(db_model, listed_row)
+    lookup: Final = _looked_up_model(db_model, incoming_model_info, listed_row)
     return MappingProxyType({}) if lookup is None else model_info_cost_map_entry(lookup)
+
+
+def _served_litellm_params(db_model: Deployment, llm_router: Router | None) -> Mapping[str, object]:
+    live: Final = llm_router.registry().deployment(db_model.model_info.id or "") if llm_router is not None else None
+    return (
+        _decrypted_litellm_params(db_model.litellm_params) if live is None else _dump_without_none(live.litellm_params)
+    )
+
+
+def _displayed_entry(
+    db_model: Deployment, incoming_model_info: Mapping[str, object], listed_row: _ListedRow
+) -> Mapping[str, object]:
+    """What ``/model/info`` showed for the deployment, when the body is that response sent back."""
+    lookup: Final = _looked_up_model(db_model, incoming_model_info, listed_row)
+    if lookup is None or COST_MAP_LOOKUP_KEY not in incoming_model_info:
+        return MappingProxyType({})
+    try:
+        return deployment_model_info(lookup, _served_litellm_params(db_model, listed_row.llm_router))
+    except Exception:  # noqa: BLE001  # the lookup raises bare Exception for unmapped models
+        return MappingProxyType({})
 
 
 def _discovered_limits(
@@ -1644,6 +1671,7 @@ def update_db_model(
         cost_map_entries: Final = (
             _cost_map_entry(db_model, incoming_model_info, listed_row),
             _routed_cost_map_entry(db_model, listed_row),
+            _displayed_entry(db_model, incoming_model_info, listed_row),
             _loaded_catalog_entry(incoming_model_info, loaded_catalog),
             *_discovered_limits(db_model, incoming_model_info, listed_row),
         )

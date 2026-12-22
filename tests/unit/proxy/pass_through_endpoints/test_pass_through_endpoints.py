@@ -1794,6 +1794,12 @@ def test_resolve_llm_passthrough_timeout_precedence():
         assert resolve_llm_passthrough_timeout() == 6.0
 
 
+@pytest.mark.parametrize("blank", ("", "   "))
+def test_resolve_llm_passthrough_timeout_skips_a_blank_timeout(blank: str):
+    assert resolve_llm_passthrough_timeout(kwargs={"timeout": blank}, litellm_params={"timeout": "300"}) == 300.0
+    assert resolve_llm_passthrough_timeout(litellm_params={"timeout": blank}, router_timeout=120) == 120.0
+
+
 def test_resolve_llm_passthrough_timeout_honors_explicit_global_request_timeout(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("litellm.request_timeout", 44.0, raising=False)
     monkeypatch.setattr("litellm.request_timeout_explicitly_set", True, raising=False)
@@ -13160,12 +13166,23 @@ _BUSY_GUARDRAIL: Final = HTTPException(
 )
 
 
+_BUSY_PROXY_REJECTION: Final = ProxyException(
+    message="busy, retry later",
+    type="throttling_error",
+    param=None,
+    code=429,
+    headers=dict(_BUSY_GUARDRAIL.headers or {}),
+)
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rejection", [_BUSY_GUARDRAIL, _BUSY_PROXY_REJECTION], ids=["http_exception", "proxy_exception"])
 async def test_chat_completion_pass_through_endpoint_keeps_a_guardrails_retry_after(
+    rejection: Exception,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     proxy_logging: Final = MagicMock()
-    proxy_logging.pre_call_hook = AsyncMock(side_effect=_BUSY_GUARDRAIL)
+    proxy_logging.pre_call_hook = AsyncMock(side_effect=rejection)
     proxy_logging.post_call_failure_hook = AsyncMock()
 
     async def fake_add_litellm_data_to_request(**kwargs: object) -> object:

@@ -596,6 +596,13 @@ def get_vertex_ai_fine_tuned_endpoint_id(model: str) -> str | None:
     return candidate if candidate.isdigit() else None
 
 
+_CONTAINING_MULTI_REGIONS: Final = (("us-", "us"), ("europe-", "eu"))
+
+
+def containing_multi_region(location: str) -> str:
+    return next((region for prefix, region in _CONTAINING_MULTI_REGIONS if location.startswith(prefix)), location)
+
+
 def validate_vertex_location(vertex_location: str | None) -> str:
     """
     Validate a Vertex AI location before interpolating it into a request host or
@@ -1169,6 +1176,63 @@ def _pin_scalar_consts(schema: JsonValue, *, pins_empty_string: bool, depth: int
         _pin_scalar_consts(subschema, pins_empty_string=pins_empty_string, depth=depth + 1)
 
 
+def _is_not_forbidden(subschema: JsonValue) -> bool:
+    return subschema is not False
+
+
+def _any_value_as_empty_schema(subschema: JsonValue) -> JsonValue:
+    return {} if subschema is True else subschema
+
+
+def _without_names(names: JsonValue, dropped: frozenset[str]) -> JsonValue:
+    if not isinstance(names, list):
+        return names
+    return [name for name in names if not (isinstance(name, str) and name in dropped)]
+
+
+def _boolean_free_properties(schema: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    properties: Final = schema.get("properties")
+    if not isinstance(properties, dict):
+        return {}
+    forbidden: Final = frozenset(name for name, subschema in properties.items() if subschema is False)
+    kept: Final = {
+        name: _any_value_as_empty_schema(subschema)
+        for name, subschema in properties.items()
+        if _is_not_forbidden(subschema)
+    }
+    names: Final = {
+        keyword: _without_names(schema[keyword], forbidden)
+        for keyword in ("required", "propertyOrdering")
+        if forbidden and keyword in schema
+    }
+    return {**names, "properties": kept}
+
+
+def _boolean_free_branches(schema: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    return {
+        keyword: [_any_value_as_empty_schema(branch) for branch in filter(_is_not_forbidden, branches)]
+        for keyword in ("anyOf", "oneOf")
+        if isinstance(branches := schema.get(keyword), list) and any(isinstance(branch, bool) for branch in branches)
+    }
+
+
+def _replace_boolean_subschemas(schema: JsonValue, depth: int = 0) -> None:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH or not isinstance(schema, dict):
+        return
+    replaced: Final = {
+        **_boolean_free_properties(schema),
+        **({"items": {}} if isinstance(schema.get("items"), bool) else {}),
+        **_boolean_free_branches(schema),
+    }
+    for keyword, value in replaced.items():
+        if value == [] and keyword in ("anyOf", "oneOf"):
+            del schema[keyword]  # rebind-ok: the schema builders edit their own copy in place
+        else:
+            schema[keyword] = value  # rebind-ok: the schema builders edit their own copy in place
+    for subschema in chain.from_iterable(starmap(_subschemas, schema.items())):
+        _replace_boolean_subschemas(subschema, depth + 1)
+
+
 def build_vertex_schema(
     parameters: dict,
     add_property_ordering: bool = False,
@@ -1216,6 +1280,9 @@ def build_vertex_schema_within(
     # with circular references (see issue #19098). unpack_defs handles nested
     # refs recursively and correctly detects/skips circular references.
     unpack_defs(parameters, defs if isinstance(defs, dict) else {})
+    _replace_boolean_subschemas(
+        cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
+    )
     if pin_consts:
         _pin_scalar_consts(
             cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data

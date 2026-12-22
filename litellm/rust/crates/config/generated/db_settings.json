@@ -429,6 +429,7 @@
       "enable_public_model_hub",
       "enforce_fallback_model_access",
       "fail_closed_rate_limit_enforcement",
+      "fail_startup_on_invalid_guardrail",
       "failed_login_block_seconds",
       "failed_login_window_seconds",
       "forward_client_headers_to_llm_api",
@@ -480,6 +481,7 @@
       "mcp_events_public_base_url",
       "mcp_internal_ip_ranges",
       "mcp_prefer_client_id_metadata_document",
+      "mcp_remove_single_server_prefix",
       "mcp_require_explicit_server_scope",
       "mcp_required_fields",
       "mcp_trusted_proxy_ranges",
@@ -565,6 +567,7 @@
       "public_model_groups",
       "public_model_groups_links",
       "responses",
+      "strip_base64_files_from_logs",
       "success_callback",
       "turn_off_message_logging"
     ],

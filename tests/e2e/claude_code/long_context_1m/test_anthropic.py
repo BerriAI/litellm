@@ -70,8 +70,8 @@ from claude_code.cli_driver import (
 # Haiku is excluded from this row. See module docstring for the
 # per-cell-aggregator rationale.
 ANTHROPIC_MODELS: Sequence[str] = (
-    "claude-sonnet-5-5",
-    "claude-opus-5-5",
+    "claude-sonnet-5-6",
+    "claude-opus-5-6",
     "claude-fable-5-2",
 )
 
