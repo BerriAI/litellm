@@ -35,6 +35,23 @@ async def test_a_blank_request_credential_keeps_the_deployments_own(key: str, bl
     assert metadata_of(call.kwargs)["model_info"]["id"] == "a"
 
 
+@pytest.mark.parametrize("blank", [None, "", "   "])
+@pytest.mark.parametrize(("configured", "sent"), [("api_base", "base_url"), ("base_url", "api_base")])
+@pytest.mark.asyncio
+async def test_a_blank_request_endpoint_keeps_the_deployments_endpoint_under_its_other_name(
+    configured: str, sent: str, blank: str | None
+) -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(host, model_list=[_deployment(**{configured: _CONFIGURED})], num_retries=0)
+
+    await complete(core, **{sent: blank})
+
+    (call,) = host.calls_to("acompletion")
+    assert call.kwargs[configured] == _CONFIGURED
+    assert call.kwargs.get(sent) in (None, _CONFIGURED)
+    assert metadata_of(call.kwargs)["model_info"]["id"] == "a"
+
+
 @pytest.mark.asyncio
 async def test_a_null_request_api_key_keeps_the_deployments_own_on_embeddings() -> None:
     host: Final = ScriptedHost()

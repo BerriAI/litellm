@@ -94,6 +94,7 @@ def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:
 
 
 _CONFIGURABLE_CREDENTIAL_KEYS: Final = (*clientside_credential_keys, "litellm_credential_name", "organization")
+_ENDPOINT_KEYS: Final = ("api_base", "base_url")
 
 
 def is_blank_credential(value: object) -> bool:
@@ -121,7 +122,12 @@ def blank_request_credentials_over_configured(
     if not blank:
         return frozenset()
     sources: Final = (*configured, _named_credential_values(request, configured))
-    return frozenset(key for key in blank if any(source.get(key) is not None for source in sources))
+    return frozenset(key for key in blank if any(_sets(source, key) for source in sources))
+
+
+def _sets(params: Mapping[str, object], key: str) -> bool:
+    names: Final = _ENDPOINT_KEYS if key in _ENDPOINT_KEYS else (key,)
+    return any(params.get(name) is not None for name in names)
 
 
 def uses_claude_subscription(params: Mapping[str, object]) -> bool:
