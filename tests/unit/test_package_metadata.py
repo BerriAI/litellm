@@ -22,6 +22,14 @@ AIOHTTP_POOL_POISONING_RELEASES: Final = ("3.14.0", "3.14.1")
 AIOHTTP_POOL_POISONING_SOURCE: Final = "aio-libs/aiohttp#12953, fixed in aiohttp 3.14.2"
 ANYIO_STRANDED_LOCK_WAITER_FIX: Final = Version("4.14.0")
 ANYIO_STRANDED_LOCK_WAITER_SOURCE: Final = "agronholm/anyio#1145, fixed in anyio 4.14.0 released 2026-06-15"
+PROTOBUF_PURE_PYTHON_RECURSION_FIX: Final = Version("6.31.1")
+PROTOBUF_PURE_PYTHON_RECURSION_SOURCE: Final = (
+    "CVE-2025-4565, unbounded recursion in the pure-Python backend, fixed in protobuf 6.31.1"
+)
+GRPCIO_STATUS_REQUIRING_PATCHED_PROTOBUF: Final = Version("1.74.0")
+GRPCIO_STATUS_PROTOBUF_SOURCE: Final = (
+    "grpcio-status 1.74.0 requires protobuf>=6.31.1. 1.71.2 requires protobuf<6.0dev and held the lock on 5.29.6"
+)
 CLI_RUNTIME_DEPENDENCIES: Final = frozenset({"rich", "pyyaml", "requests"})
 PROXY_INSTALL_PLATFORMS: Final = (
     ("linux", "Linux", "posix"),
@@ -56,7 +64,18 @@ def _requirement_names(requirements: list[str]) -> frozenset[NormalizedName]:
     return frozenset(canonicalize_name(Requirement(requirement).name) for requirement in requirements)
 
 
-def _proxy_requirements_installed_on(sys_platform: str, platform_system: str, os_name: str) -> frozenset[NormalizedName]:
+def _requirements_named(requirements: list[str], name: str) -> tuple[Requirement, ...]:
+    wanted: Final = canonicalize_name(name)
+    return tuple(
+        requirement
+        for requirement in (Requirement(raw) for raw in requirements)
+        if canonicalize_name(requirement.name) == wanted
+    )
+
+
+def _proxy_requirements_installed_on(
+    sys_platform: str, platform_system: str, os_name: str
+) -> frozenset[NormalizedName]:
     environment: Final = {
         "sys_platform": sys_platform,
         "platform_system": platform_system,
@@ -145,6 +164,39 @@ def test_declared_anyio_floor_is_at_or_above_stranded_lock_waiter_fix() -> None:
         specifier.operator == ">=" and Version(specifier.version) >= ANYIO_STRANDED_LOCK_WAITER_FIX
         for specifier in declared[0].specifier
     ), ANYIO_STRANDED_LOCK_WAITER_SOURCE
+
+
+def test_locked_protobuf_is_past_the_pure_python_recursion_fix() -> None:
+    locked: Final = _locked_package("protobuf")["version"]
+    assert isinstance(locked, str)
+    assert Version(locked) >= PROTOBUF_PURE_PYTHON_RECURSION_FIX, PROTOBUF_PURE_PYTHON_RECURSION_SOURCE
+
+
+def test_grpcio_status_pin_requires_protobuf_past_the_pure_python_recursion_fix() -> None:
+    declared: Final = (
+        *_requirements_named(OPTIONAL_DEPENDENCIES["grpc"], "grpcio-status"),
+        *_requirements_named(OPTIONAL_DEPENDENCIES["proxy-runtime"], "grpcio-status"),
+    )
+    assert len(declared) == 2, GRPCIO_STATUS_PROTOBUF_SOURCE
+    assert all(
+        any(
+            specifier.operator == "==" and Version(specifier.version) >= GRPCIO_STATUS_REQUIRING_PATCHED_PROTOBUF
+            for specifier in requirement.specifier
+        )
+        for requirement in declared
+    ), GRPCIO_STATUS_PROTOBUF_SOURCE
+
+
+def test_locked_grpcio_status_requires_protobuf_past_the_pure_python_recursion_fix() -> None:
+    locked: Final = _locked_package("grpcio-status")["version"]
+    assert isinstance(locked, str)
+    assert Version(locked) >= GRPCIO_STATUS_REQUIRING_PATCHED_PROTOBUF, GRPCIO_STATUS_PROTOBUF_SOURCE
+
+
+def test_ci_group_uses_google_genai_instead_of_the_protobuf_5_sdk() -> None:
+    ci_names: Final = _requirement_names(PYPROJECT["dependency-groups"]["ci"])
+    assert canonicalize_name("google-genai") in ci_names
+    assert canonicalize_name("google-generativeai") not in ci_names, PROTOBUF_PURE_PYTHON_RECURSION_SOURCE
 
 
 def test_semantic_cache_supported_redisvl_range_matches_the_declared_proxy_extra() -> None:
