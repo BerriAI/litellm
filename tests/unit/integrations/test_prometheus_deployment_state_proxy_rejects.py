@@ -16,13 +16,17 @@ import pytest
 from fastapi import HTTPException
 from prometheus_client import REGISTRY
 
+import litellm
+from litellm import Router
 from litellm.constants import PROXY_REJECTED_BEFORE_ROUTING_KEY
 from litellm.exceptions import GuardrailRaisedException, MalformedRequestFieldError
 from litellm.integrations.prometheus import PrometheusLogger
-from litellm.responses.litellm_completion_transformation.transformation import _redacted_history_error
 from litellm.llms.gemini.empty_image_response import ImageRefusalError, UnservedImageError
 from litellm.proxy._types import ProxyException
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+from litellm.responses.litellm_completion_transformation.transformation import _redacted_history_error
+from litellm.router_api import RoutingContext
+from litellm.router_utils.cooldown_callbacks import router_cooldown_event_callback
 from litellm.types.utils import ImageResponse
 
 
@@ -163,3 +167,53 @@ def test_image_prompt_answered_without_an_image_leaves_deployment_healthy(refusa
     assert logger.litellm_deployment_failure_responses._metrics == {}
     assert _model_id_values(logger.litellm_deployment_success_responses) == {"dep-1"}
     assert _model_id_values(logger.litellm_deployment_total_requests) == {"dep-1"}
+
+
+def _deployment_states(model_id: str) -> list[float]:
+    return [
+        sample.value
+        for family in REGISTRY.collect()
+        for sample in family.samples
+        if sample.name == "litellm_deployment_state" and sample.labels["model_id"] == model_id
+    ]
+
+
+async def test_a_cooled_down_deployment_reads_healthy_again_after_its_next_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logger: Final = PrometheusLogger()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "my-chat",
+                "litellm_params": {"model": "openai/gpt-4.1", "api_key": "<API_KEY>"},
+                "model_info": {"id": "dep-1"},
+            }
+        ]
+    )
+    served: Final = {
+        "litellm_model_name": "gpt-4.1",
+        "model_id": "dep-1",
+        "api_base": "https://api.openai.com/v1/",
+        "api_provider": "openai",
+    }
+    logger.set_deployment_healthy(**{**served, "model_id": "dep-2"})
+
+    logger.set_deployment_partial_outage(**served)
+    await router_cooldown_event_callback(
+        ctx=RoutingContext(router), deployment_id="dep-1", exception_status=429, cooldown_time=5
+    )
+    assert set(_deployment_states("dep-1")) == {2}
+
+    logger.set_deployment_healthy(**served)
+    assert set(_deployment_states("dep-1")) == {0}
+    assert _deployment_states("dep-2") == [0]
+
+
+def test_calls_without_a_deployment_id_do_not_share_a_state() -> None:
+    logger: Final = PrometheusLogger()
+    logger.set_deployment_partial_outage(litellm_model_name="a", model_id="", api_base="", api_provider="openai")
+    logger.set_deployment_healthy(litellm_model_name="b", model_id="", api_base="", api_provider="openai")
+
+    assert sorted(_deployment_states("")) == [0, 1]

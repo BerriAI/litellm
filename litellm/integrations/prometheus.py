@@ -828,6 +828,9 @@ class PrometheusLogger(CustomLogger):
             _custom_buckets: Final = litellm.prometheus_latency_buckets
             self.latency_buckets = tuple(_custom_buckets) if _custom_buckets is not None else LATENCY_BUCKETS
             self._bounded_prometheus_series_tracker = BoundedPrometheusSeriesTracker()
+            self._deployment_states: dict[  # mutable-ok: the last state written to each series of a deployment
+                str, dict[tuple[str | None, ...], int]
+            ] = {}
             _export_mode: Final = metrics_export_mode(litellm.prometheus_metrics_export_mode)
             # Pushed-only metrics write no multi-process files, so each worker caps and expires its own series
             _multiproc_dir: Final = None if _export_mode == "otlp" else os.environ.get("PROMETHEUS_MULTIPROC_DIR")
@@ -4684,11 +4687,14 @@ class PrometheusLogger(CustomLogger):
         api_provider: object,
     ):
         """
-        Set the deployment state.
+        Set the deployment state on every series of the deployment. A cooldown names the deployment by its model
+        group and configured api_base while a call names it by the provider's model and the URL it was sent to, so
+        one deployment can have several series.
         """
         ### get labels
+        labelnames: Final = self.get_labels_for_metric(metric_name="litellm_deployment_state")
         _labels: Final = prometheus_label_factory(
-            supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_deployment_state"),
+            supported_enum_labels=labelnames,
             enum_values=UserAPIKeyLabelValues(
                 litellm_model_name=litellm_model_name,
                 model_id=model_id,
@@ -4697,6 +4703,14 @@ class PrometheusLogger(CustomLogger):
             ),
         )
         self.litellm_deployment_state.labels(**_labels).set(state)
+        if not model_id:
+            return
+        states: Final = self._deployment_states.setdefault(str(model_id), {})
+        states[tuple(_labels[name] for name in labelnames)] = state
+        for label_values, last_state in tuple(states.items()):
+            if last_state != state:
+                self.litellm_deployment_state.labels(**dict(zip(labelnames, label_values))).set(state)
+                states[label_values] = state
 
     def set_deployment_healthy(
         self,
