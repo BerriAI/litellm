@@ -653,7 +653,7 @@ class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
                     tool_call["index"] = self._next_tool_call_index
                     self._next_tool_call_index += 1
                     function_args = tool_call.get("function").get("arguments")
-                    if function_args is not None and len(function_args) > 0:
+                    if function_args is not None:
                         is_function_call_complete = self._is_function_call_complete(function_args)
                         if is_function_call_complete:
                             tool_call["id"] = str(uuid.uuid4())

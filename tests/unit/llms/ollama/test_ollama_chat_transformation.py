@@ -1786,3 +1786,36 @@ def test_ollama_chat_stream_raises_the_error_ollama_sent_in_a_chunk(respx_mock: 
     assert raised.value.status_code == 500
     assert ollama_error in str(raised.value)
     assert "KeyError" not in str(raised.value)
+
+
+def test_ollama_chat_stream_keeps_a_tool_call_that_takes_no_arguments(respx_mock: respx.MockRouter) -> None:
+    stream_lines: Final = [
+        {
+            "model": "qwen3:0.6b",
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": "current_time", "arguments": {}}}],
+            },
+            "done": False,
+        },
+        {"model": "qwen3:0.6b", "message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "stop"},
+    ]
+    respx_mock.post("http://ollama.test:11434/api/chat").respond(
+        content="".join(json.dumps(line) + "\n" for line in stream_lines),
+        headers={"Content-Type": "application/x-ndjson"},
+    )
+    stream: Final = litellm.completion(
+        model="ollama_chat/qwen3:0.6b",
+        messages=[{"role": "user", "content": "what time is it?"}],
+        tools=[{"type": "function", "function": {"name": "current_time", "parameters": {"type": "object"}}}],
+        api_base="http://ollama.test:11434",
+        stream=True,
+    )
+
+    choice: Final = litellm.stream_chunk_builder(list(stream)).choices[0]
+
+    assert choice.finish_reason == "tool_calls"
+    assert [(bool(call.id), call.function.name, call.function.arguments) for call in choice.message.tool_calls] == [
+        (True, "current_time", "{}")
+    ]
