@@ -24,6 +24,7 @@ from starlette.requests import ClientDisconnect
 from starlette.types import Message
 
 from litellm import Router
+from litellm.exceptions import BadRequestError, ServiceUnavailableError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
@@ -561,6 +562,38 @@ def test_a_queued_call_answers_only_its_own_call_id_when_the_raised_error_carrie
     assert response.status_code == 429, response.text
     assert response.headers.get_list("x-litellm-call-id") == ["queue-call-3"]
     assert response.headers.get("retry-after") == "3"
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(("raised_type", "status_code"), [(ServiceUnavailableError, 503), (BadRequestError, 400)])
+def test_a_queued_call_keeps_the_safe_headers_of_a_litellm_error_a_callback_raised(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    raised_type: type[ServiceUnavailableError | BadRequestError],
+    status_code: int,
+    stream: bool,
+) -> None:
+    rejection: Final = raised_type(message="budget reached", llm_provider="", model="")
+    rejection.headers = {"Retry-After": "17", "X-Check": "kept", "Set-Cookie": "session=1", "Content-Length": "1"}
+    router: Final = MagicMock()
+    router.health.return_value.split_priority.return_value = (0, {})
+    router.health.return_value.priority_header_fields.return_value = {}
+    router.registry.return_value.deployments.return_value = []
+    router.schedule_acompletion = AsyncMock(side_effect=rejection)
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}], "stream": stream},
+            headers={"x-litellm-call-id": "queue-call-4"},
+        )
+    assert response.status_code == status_code, response.text
+    relayed: Final = {name: response.headers.get(name) for name in ("retry-after", "x-check", "set-cookie")}
+    assert relayed == {"retry-after": "17", "x-check": "kept", "set-cookie": None}, response.headers
+    assert response.headers.get_list("x-litellm-call-id") == ["queue-call-4"]
+    assert response.headers["content-length"] == str(len(response.content))
 
 
 class _QueueSuccessLogger(CustomLogger):

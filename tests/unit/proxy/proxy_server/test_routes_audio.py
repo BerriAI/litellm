@@ -39,6 +39,7 @@ import litellm
 from litellm import Router
 from litellm.caching.caching import Cache
 from litellm.constants import AUDIO_SPEECH_CHUNK_SIZE
+from litellm.exceptions import ServiceUnavailableError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.on_end_byte_stream import OnEndAsyncByteStream, StreamEnd, StreamFailed
 from litellm.proxy import proxy_server
@@ -522,6 +523,24 @@ def test_audio_transcription_keeps_the_retry_after_of_a_proxy_rejection(
     assert response.status_code == 429, response.text
     relayed = {name: response.headers.get(name) for name in ("retry-after", "x-test-reason", "authorization")}
     assert relayed == {"retry-after": "17", "x-test-reason": "capacity_limit", "authorization": None}, response.headers
+
+
+def test_audio_transcription_keeps_the_safe_headers_of_a_litellm_error_a_callback_raised(
+    client, auth_as, patched_transcription, monkeypatch
+):
+    async def _reject(data, **kwargs):
+        rejection = ServiceUnavailableError(message="budget reached", llm_provider="", model="")
+        rejection.headers = {"Retry-After": "17", "X-Check": "kept", "Set-Cookie": "session=1", "Content-Length": "1"}
+        raise rejection
+
+    monkeypatch.setattr(proxy_server, "add_litellm_data_to_request", _reject)
+    files = {"file": ("audio.mp3", b"\x00\x01\x02", "audio/mpeg")}
+    with auth_as():
+        response = client.post("/v1/audio/transcriptions", files=files, data={"model": "whisper-1"})
+    assert response.status_code == 503, response.text
+    relayed = {name: response.headers.get(name) for name in ("retry-after", "x-check", "set-cookie")}
+    assert relayed == {"retry-after": "17", "x-check": "kept", "set-cookie": None}, response.headers
+    assert response.headers["content-length"] == str(len(response.content))
 
 
 @pytest.mark.parametrize("path", ["/v1/audio/transcriptions", "/audio/transcriptions"])
