@@ -191,7 +191,7 @@
       "deployment_mode": "remote",
       "registry_url": null,
       "transport": "http",
-      "url": "https://mcp.circleci.com/mcp",
+      "url": "https://mcp.circleci.com/v1/mcp",
       "auth_type": "oauth2",
       "oauth_mode": "dcr",
       "env_vars": []
@@ -505,64 +505,6 @@
       "env_vars": []
     },
     {
-      "name": "postgresql",
-      "title": "PostgreSQL",
-      "description": "Query and manage PostgreSQL databases with read-only access",
-      "icon_url": "/ui/assets/logos/postgresql.svg",
-      "category": "Cloud & Databases",
-      "deployment_mode": "self_hosted",
-      "registry_url": "https://github.com/modelcontextprotocol/servers",
-      "transport": "stdio",
-      "command": "npx",
-      "args": [
-        "-y",
-        "@modelcontextprotocol/server-postgres@0.6.2"
-      ],
-      "env_vars": [
-        {
-          "name": "POSTGRES_CONNECTION_STRING",
-          "description": "PostgreSQL connection string (e.g., postgresql://<user>:<password>@<host>:5432/<db>)",
-          "secret": true
-        }
-      ]
-    },
-    {
-      "name": "mysql",
-      "title": "MySQL",
-      "description": "Query and manage MySQL databases",
-      "icon_url": "https://cdn.simpleicons.org/mysql",
-      "category": "Cloud & Databases",
-      "deployment_mode": "self_hosted",
-      "registry_url": "https://github.com/designcomputer/mysql_mcp_server",
-      "transport": "stdio",
-      "command": "uvx",
-      "args": [
-        "mysql-mcp-server==0.5.0"
-      ],
-      "env_vars": [
-        {
-          "name": "MYSQL_HOST",
-          "description": "MySQL host",
-          "secret": false
-        },
-        {
-          "name": "MYSQL_USER",
-          "description": "MySQL username",
-          "secret": false
-        },
-        {
-          "name": "MYSQL_PASSWORD",
-          "description": "MySQL password",
-          "secret": true
-        },
-        {
-          "name": "MYSQL_DATABASE",
-          "description": "MySQL database name",
-          "secret": false
-        }
-      ]
-    },
-    {
       "name": "mongodb",
       "title": "MongoDB",
       "description": "Query and manage MongoDB databases and collections",
@@ -648,20 +590,6 @@
       "registry_url": null,
       "transport": "http",
       "url": "https://mcp.slack.com/mcp",
-      "auth_type": "oauth2",
-      "oauth_mode": "pre_registered",
-      "env_vars": []
-    },
-    {
-      "name": "microsoft_365",
-      "title": "Microsoft 365 (Graph)",
-      "description": "Outlook mail and calendar, OneDrive and SharePoint files, and Teams through Microsoft Graph with per-user Entra ID sign-in",
-      "icon_url": "/ui/assets/logos/microsoft_365.svg",
-      "category": "Communication & Meetings",
-      "deployment_mode": "remote",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.Softeria%2Fms-365-mcp-server",
-      "transport": "http",
-      "url": "https://<ms365-mcp-host>/mcp",
       "auth_type": "oauth2",
       "oauth_mode": "pre_registered",
       "env_vars": []

@@ -138,10 +138,8 @@ class TestMCPRegistryFile:
         expected = {
             "github",
             "slack",
-            "postgresql",
             "snowflake",
             "atlassian",
-            "microsoft_365",
             "google_docs",
             "google_drive",
             "google_sheets",
@@ -151,16 +149,6 @@ class TestMCPRegistryFile:
         }
         missing = expected - names
         assert not missing, f"Missing well-known servers: {missing}"
-
-    def test_microsoft_365_is_a_streamable_http_server(self, registry_path):
-        with open(registry_path, "r") as f:
-            data = json.load(f)
-        entry: Final = next(s for s in data["servers"] if s["name"] == "microsoft_365")
-        assert entry["transport"] == "http"
-        assert entry["url"].endswith("/mcp")
-        assert entry["category"] == "Communication & Meetings"
-        assert entry["deployment_mode"] == "remote"
-        assert "ms-365-mcp-server" in entry["registry_url"]
 
     def test_no_nonexistent_anthropic_stdio_packages(self, registry_path: str) -> None:
         with open(registry_path, "r") as f:
@@ -192,9 +180,9 @@ class TestMCPRegistryFile:
 
         remote_count: Final = sum(1 for s in servers if s["deployment_mode"] == "remote")
         self_hosted_count: Final = sum(1 for s in servers if s["deployment_mode"] == "self_hosted")
-        assert len(servers) == 62
-        assert remote_count == 55
-        assert self_hosted_count == 7
+        assert len(servers) == 59
+        assert remote_count == 54
+        assert self_hosted_count == 5
 
     def test_stdio_servers_pin_package_versions_and_have_registry_url(self, registry_path: str) -> None:
         import re
