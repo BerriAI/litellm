@@ -1149,36 +1149,86 @@ fn gateway_rounds(blocks: Vec<ContentBlock>, call_ids: &HashSet<String>) -> Vec<
     rounds
 }
 
-fn with_gateway_calls_replayed(message: Message) -> Vec<Message> {
+fn results_message(results: Vec<ContentBlock>) -> Message {
+    Message {
+        role: USER.to_owned(),
+        content: MessageContent::Blocks(results),
+        extra: serde_json::Map::new(),
+    }
+}
+
+fn round_messages(
+    role: &str,
+    extra: &serde_json::Map<String, Value>,
+    round: GatewayRound,
+) -> Vec<Message> {
+    [
+        (!round.calls.is_empty()).then(|| Message {
+            role: role.to_owned(),
+            content: MessageContent::Blocks(round.calls),
+            extra: extra.clone(),
+        }),
+        (!round.results.is_empty()).then(|| results_message(round.results)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn with_gateway_calls_replayed(message: Message) -> (Vec<Message>, Vec<ContentBlock>) {
     let call_ids = surfaced_gateway_call_ids(&message);
     match message.content {
-        MessageContent::Blocks(blocks) if !call_ids.is_empty() => gateway_rounds(blocks, &call_ids)
-            .into_iter()
-            .flat_map(|round| {
-                [
-                    (!round.calls.is_empty()).then(|| Message {
-                        role: message.role.clone(),
-                        content: MessageContent::Blocks(round.calls),
-                        extra: message.extra.clone(),
-                    }),
-                    (!round.results.is_empty()).then(|| Message {
-                        role: USER.to_owned(),
-                        content: MessageContent::Blocks(round.results),
-                        extra: serde_json::Map::new(),
-                    }),
-                ]
-            })
-            .flatten()
+        MessageContent::Blocks(blocks) if !call_ids.is_empty() => {
+            let mut rounds = gateway_rounds(blocks, &call_ids);
+            let trailing_results = rounds
+                .last_mut()
+                .map(|round| std::mem::take(&mut round.results))
+                .unwrap_or_default();
+            let messages = rounds
+                .into_iter()
+                .flat_map(|round| round_messages(&message.role, &message.extra, round))
+                .collect();
+            (messages, trailing_results)
+        }
+        content => (vec![Message { content, ..message }], Vec::new()),
+    }
+}
+
+fn after_results(results: Vec<ContentBlock>, messages: Vec<Message>) -> Vec<Message> {
+    if results.is_empty() {
+        return messages;
+    }
+    let mut messages = messages.into_iter();
+    match messages.next() {
+        Some(Message {
+            role,
+            content: MessageContent::Blocks(blocks),
+            extra,
+        }) if role == USER => std::iter::once(Message {
+            role,
+            content: MessageContent::Blocks(results.into_iter().chain(blocks).collect()),
+            extra,
+        })
+        .chain(messages)
+        .collect(),
+        first => std::iter::once(results_message(results))
+            .chain(first)
+            .chain(messages)
             .collect(),
-        content => vec![Message { content, ..message }],
     }
 }
 
 pub fn replay_gateway_calls(messages: Vec<Message>) -> Vec<Message> {
-    messages
-        .into_iter()
-        .flat_map(with_gateway_calls_replayed)
-        .collect()
+    let (mut replayed, trailing_results) = messages.into_iter().fold(
+        (Vec::new(), Vec::new()),
+        |(mut replayed, carried): (Vec<Message>, Vec<ContentBlock>), message| {
+            let (messages, trailing_results) = with_gateway_calls_replayed(message);
+            replayed.extend(after_results(carried, messages));
+            (replayed, trailing_results)
+        },
+    );
+    replayed.extend(after_results(trailing_results, Vec::new()));
+    replayed
 }
 
 const CONTENT: &str = "content";

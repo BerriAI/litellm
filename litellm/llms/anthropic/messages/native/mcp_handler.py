@@ -75,10 +75,11 @@ def _surfaced_gateway_calls(
     results_by_id: Final = MappingProxyType(
         {result.get("tool_use_id"): result for result in content_blocks(tool_result_message)}
     )
-    for tool_use in tool_uses:
-        if (result := results_by_id.get(tool_use.get("id"))) is not None:
-            yield surfaced_call(tool_use, tool_server_map.get(str(tool_use.get("name")), ""))
-            yield surfaced_result(result)
+    ran: Final = tuple(
+        (tool_use, result) for tool_use in tool_uses if (result := results_by_id.get(tool_use.get("id"))) is not None
+    )
+    yield from (surfaced_call(tool_use, tool_server_map.get(str(tool_use.get("name")), "")) for tool_use, _ in ran)
+    yield from (surfaced_result(result) for _, result in ran)
 
 
 def _gateway_calls_from_earlier_rounds(
@@ -110,7 +111,7 @@ def _turn_for_the_client(
         **response,
         "content": [
             *earlier_gateway_calls,
-            *sorted(turn, key=lambda block: isinstance(block, dict) and _is_client_tool_use(block, gateway_tool_names)),
+            *sorted(turn, key=lambda block: isinstance(block, dict) and block.get("type") == "mcp_tool_result"),
         ],
     }
     return for_the_client

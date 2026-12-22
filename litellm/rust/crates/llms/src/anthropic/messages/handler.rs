@@ -286,25 +286,51 @@ mod tests {
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "functions_Bash_0", "content": "ok"}]}
         ]),
     )]
-    #[case::replayed_mcp_gateway_calls(
+    #[case::mcp_gateway_call_made_beside_a_client_call(
         json!([
-            {"role": "user", "content": "add 2 and 3, then read /etc/hostname"},
+            {"role": "user", "content": "add 2 and 3, and read /etc/hostname"},
             {"role": "assistant", "content": [
                 {"type": "text", "text": "Adding and reading."},
                 {"type": "mcp_tool_use", "id": "litellm_mcp_toolu_add", "name": "add", "server_name": "math", "input": {"a": 2, "b": 3}},
+                {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}},
+                {"type": "mcp_tool_result", "tool_use_id": "litellm_mcp_toolu_add", "is_error": false, "content": [{"type": "text", "text": "5"}]}
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}]}
+        ]),
+        json!([
+            {"role": "user", "content": "add 2 and 3, and read /etc/hostname"},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "Adding and reading."},
+                {"type": "tool_use", "id": "toolu_add", "name": "add", "input": {"a": 2, "b": 3}},
+                {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_add", "content": [{"type": "text", "text": "5"}], "is_error": false},
+                {"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}
+            ]}
+        ]),
+    )]
+    #[case::mcp_gateway_calls_from_an_earlier_round(
+        json!([
+            {"role": "user", "content": "add 2 and 3 and 4 and 5, then read /etc/hostname"},
+            {"role": "assistant", "content": [
+                {"type": "mcp_tool_use", "id": "litellm_mcp_toolu_add", "name": "add", "server_name": "math", "input": {"a": 2, "b": 3}},
+                {"type": "mcp_tool_use", "id": "litellm_mcp_toolu_add_more", "name": "add", "server_name": "math", "input": {"a": 4, "b": 5}},
                 {"type": "mcp_tool_result", "tool_use_id": "litellm_mcp_toolu_add", "is_error": false, "content": [{"type": "text", "text": "5"}]},
+                {"type": "mcp_tool_result", "tool_use_id": "litellm_mcp_toolu_add_more", "is_error": false, "content": [{"type": "text", "text": "9"}]},
                 {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}}
             ]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}]}
         ]),
         json!([
-            {"role": "user", "content": "add 2 and 3, then read /etc/hostname"},
+            {"role": "user", "content": "add 2 and 3 and 4 and 5, then read /etc/hostname"},
             {"role": "assistant", "content": [
-                {"type": "text", "text": "Adding and reading."},
-                {"type": "tool_use", "id": "toolu_add", "name": "add", "input": {"a": 2, "b": 3}}
+                {"type": "tool_use", "id": "toolu_add", "name": "add", "input": {"a": 2, "b": 3}},
+                {"type": "tool_use", "id": "toolu_add_more", "name": "add", "input": {"a": 4, "b": 5}}
             ]},
             {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "toolu_add", "content": [{"type": "text", "text": "5"}], "is_error": false}
+                {"type": "tool_result", "tool_use_id": "toolu_add", "content": [{"type": "text", "text": "5"}], "is_error": false},
+                {"type": "tool_result", "tool_use_id": "toolu_add_more", "content": [{"type": "text", "text": "9"}], "is_error": false}
             ]},
             {"role": "assistant", "content": [
                 {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}}

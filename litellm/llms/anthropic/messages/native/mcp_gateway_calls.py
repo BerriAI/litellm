@@ -1,6 +1,6 @@
 from collections.abc import Iterator, Mapping, Sequence
 from itertools import accumulate, chain, groupby
-from typing import Final
+from typing import Final, NamedTuple
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -12,6 +12,17 @@ from litellm.types.llms.anthropic_messages.anthropic_response import (
 
 _SURFACED_ID_PREFIX: Final = "litellm_mcp_"
 _CONTENT_BLOCKS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_USER_CONTENT: Final = TypeAdapter(tuple[object, ...])
+
+
+class _Round(NamedTuple):
+    calls: Sequence[Mapping[str, object]]
+    results: Sequence[Mapping[str, object]]
+
+
+class _Replay(NamedTuple):
+    messages: Sequence[object]
+    trailing_results: Sequence[Mapping[str, object]]
 
 
 def surfaced_call(tool_use: Mapping[str, object], server_name: str) -> AnthropicResponseMCPToolUseBlock:
@@ -45,35 +56,42 @@ def _model_id(surfaced_id: object) -> str:
     return str(surfaced_id).removeprefix(_SURFACED_ID_PREFIX)
 
 
-def _replayed_round(
-    message: Mapping[str, object], blocks: Sequence[Mapping[str, object]], answered: frozenset[object]
-) -> Iterator[Mapping[str, object]]:
-    calls: Final = tuple(
-        {
-            "type": "tool_use",
-            "id": _model_id(block.get("id")),
-            "name": block.get("name"),
-            "input": block.get("input", {}),
-        }
-        if _is_surfaced_call(block)
-        else block
-        for block in blocks
-        if not _is_answer(block, answered)
+def _round(blocks: Sequence[Mapping[str, object]], answered: frozenset[object]) -> _Round:
+    return _Round(
+        calls=tuple(
+            {
+                "type": "tool_use",
+                "id": _model_id(block.get("id")),
+                "name": block.get("name"),
+                "input": block.get("input", {}),
+            }
+            if _is_surfaced_call(block)
+            else block
+            for block in blocks
+            if not _is_answer(block, answered)
+        ),
+        results=tuple(
+            {
+                "type": "tool_result",
+                "tool_use_id": _model_id(block.get("tool_use_id")),
+                "content": block.get("content", []),
+                "is_error": block.get("is_error") is True,
+            }
+            for block in blocks
+            if _is_answer(block, answered)
+        ),
     )
-    results: Final = tuple(
-        {
-            "type": "tool_result",
-            "tool_use_id": _model_id(block.get("tool_use_id")),
-            "content": block.get("content", []),
-            "is_error": block.get("is_error") is True,
-        }
-        for block in blocks
-        if _is_answer(block, answered)
-    )
-    if calls:
-        yield {**message, "content": list(calls)}
-    if results:
-        yield {"role": "user", "content": list(results)}
+
+
+def _results_message(results: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
+    return {"role": "user", "content": list(results)}
+
+
+def _round_messages(message: Mapping[str, object], round_: _Round) -> Iterator[Mapping[str, object]]:
+    if round_.calls:
+        yield {**message, "content": list(round_.calls)}
+    if round_.results:
+        yield _results_message(round_.results)
 
 
 def content_blocks(message: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
@@ -89,12 +107,12 @@ def _assistant_blocks(message: Mapping[str, object]) -> Sequence[Mapping[str, ob
     return content_blocks(message)
 
 
-def _replayed(message: object) -> Sequence[object]:
+def _replayed(message: object) -> _Replay:
     mapping: Final = as_str_mapping(message)
     blocks: Final = () if mapping is None else _assistant_blocks(mapping)
     call_ids: Final = frozenset(block.get("id") for block in blocks if _is_surfaced_call(block))
     if mapping is None or not call_ids:
-        return (message,)
+        return _Replay(messages=(message,), trailing_results=())
     answered: Final = call_ids.intersection(
         block.get("tool_use_id") for block in blocks if block.get("type") == "mcp_tool_result"
     )
@@ -103,13 +121,38 @@ def _replayed(message: object) -> Sequence[object]:
     round_of_block: Final = accumulate(
         int(previous and not current) for previous, current in zip((False, *after_answers), after_answers)
     )
-    return tuple(
-        chain.from_iterable(
-            _replayed_round(mapping, tuple(block for _, block in round_blocks), answered)
-            for _, round_blocks in groupby(zip(round_of_block, kept), key=lambda numbered: numbered[0])
-        )
+    rounds: Final = tuple(
+        _round(tuple(block for _, block in round_blocks), answered)
+        for _, round_blocks in groupby(zip(round_of_block, kept), key=lambda numbered: numbered[0])
+    )
+    if not rounds:
+        return _Replay(messages=(), trailing_results=())
+    return _Replay(
+        messages=tuple(
+            chain(
+                chain.from_iterable(_round_messages(mapping, round_) for round_ in rounds[:-1]),
+                _round_messages(mapping, rounds[-1]._replace(results=())),
+            )
+        ),
+        trailing_results=rounds[-1].results,
     )
 
 
+def _after_results(results: Sequence[Mapping[str, object]], messages: Sequence[object]) -> Sequence[object]:
+    if not results:
+        return messages
+    first: Final = as_str_mapping(messages[0]) if messages else None
+    if first is None or first.get("role") != "user" or not isinstance(first.get("content"), list):
+        return (_results_message(results), *messages)
+    return ({**first, "content": [*results, *_USER_CONTENT.validate_python(first.get("content"))]}, *messages[1:])
+
+
 def with_gateway_calls_replayed(messages: Sequence[object]) -> Sequence[object]:
-    return tuple(chain.from_iterable(_replayed(message) for message in messages))
+    replays: Final = tuple(_replayed(message) for message in messages)
+    carried: Final = ((), *(replay.trailing_results for replay in replays))
+    return tuple(
+        chain(
+            chain.from_iterable(_after_results(results, replay.messages) for results, replay in zip(carried, replays)),
+            _after_results(carried[-1], ()),
+        )
+    )

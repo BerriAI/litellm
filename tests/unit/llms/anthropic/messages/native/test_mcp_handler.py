@@ -491,6 +491,7 @@ READ_TOOL: Final = {
     "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}},
 }
 GATEWAY_ADD_CALL: Final = {"type": "tool_use", "id": "toolu_add", "name": "add", "input": {"a": 2, "b": 3}}
+GATEWAY_ADD_MORE_CALL: Final = {"type": "tool_use", "id": "toolu_add_more", "name": "add", "input": {"a": 4, "b": 5}}
 CLIENT_READ_CALL: Final = {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}}
 SURFACED_ADD_CALL: Final = {
     "type": "mcp_tool_use",
@@ -506,6 +507,8 @@ SURFACED_ADD_RESULT: Final = {
     "content": [{"type": "text", "text": "5"}],
 }
 CLIENT_READ_RESULT: Final = {"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}
+ADD_RAN: Final = {"tool_call_id": "toolu_add", "result": "5", "name": "add"}
+ADD_MORE_RAN: Final = {"tool_call_id": "toolu_add_more", "result": "9", "name": "add"}
 END_TURN: Final = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "5"}]}
 END_TURN_MESSAGE: Final = {
     **END_TURN,
@@ -524,6 +527,7 @@ async def _run_gateway_turn(
     *turns: dict[str, object],  # mutable-ok: raw provider response bodies, in the order the provider returns them
     messages: tuple[dict[str, object], ...] = ({"role": "user", "content": "read /etc/hostname"},),
     stream: bool = False,
+    executed: tuple[dict[str, object], ...] = (ADD_RAN,),
 ) -> tuple[object, AsyncMock, AsyncMock]:
     from mcp.types import Tool
 
@@ -531,7 +535,7 @@ async def _run_gateway_turn(
     from litellm.responses.mcp.request_context import MCPRequestContext
 
     served: Final = [Tool(name=name, description="Add two integers", inputSchema={"type": "object"}) for name in served_map]
-    execute: Final = AsyncMock(return_value=[{"tool_call_id": "toolu_add", "result": "5", "name": "add"}])
+    execute: Final = AsyncMock(return_value=list(executed))
     backend: Final = AsyncMock(side_effect=[*turns, END_TURN])
 
     with (
@@ -581,7 +585,7 @@ async def test_anthropic_messages_with_mcp_runs_its_own_call_in_a_mixed_turn_and
 
     assert [call["name"] for call in execute.call_args.kwargs["tool_calls"]] == ["add"]
     assert backend.await_count == 1, "The turn still waits on the client's Read, so the model is not called again"
-    assert result["content"] == [text, SURFACED_ADD_CALL, SURFACED_ADD_RESULT, CLIENT_READ_CALL]
+    assert result["content"] == [text, CLIENT_READ_CALL, SURFACED_ADD_CALL, SURFACED_ADD_RESULT]
     assert result["stop_reason"] == "tool_use"
 
 
@@ -631,6 +635,10 @@ async def _history_the_model_gets(
     return sent["messages"]
 
 
+def _result_for_the_model(tool_use_id: str, text: str) -> dict[str, object]:
+    return {"type": "tool_result", "tool_use_id": tool_use_id, "content": [{"type": "text", "text": text}], "is_error": False}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "tools",
@@ -638,45 +646,67 @@ async def _history_the_model_gets(
     ids=["model-with-the-mcp-server", "model-without-the-mcp-server"],
 )
 @pytest.mark.parametrize(
-    "turns",
+    ("turns", "executed", "turns_the_model_gets"),
     [
-        (
-            {"stop_reason": "tool_use", "content": [GATEWAY_ADD_CALL]},
-            {"stop_reason": "tool_use", "content": [CLIENT_READ_CALL]},
+        pytest.param(
+            (
+                {"stop_reason": "tool_use", "content": [GATEWAY_ADD_CALL]},
+                {"stop_reason": "tool_use", "content": [CLIENT_READ_CALL]},
+            ),
+            (ADD_RAN,),
+            (
+                {"role": "assistant", "content": [GATEWAY_ADD_CALL]},
+                {"role": "user", "content": [_result_for_the_model("toolu_add", "5")]},
+                {"role": "assistant", "content": [CLIENT_READ_CALL]},
+                {"role": "user", "content": [CLIENT_READ_RESULT]},
+            ),
+            id="call-from-an-earlier-round",
         ),
-        ({"stop_reason": "tool_use", "content": [CLIENT_READ_CALL, GATEWAY_ADD_CALL]},),
+        pytest.param(
+            (
+                {"stop_reason": "tool_use", "content": [GATEWAY_ADD_CALL, GATEWAY_ADD_MORE_CALL]},
+                {"stop_reason": "tool_use", "content": [CLIENT_READ_CALL]},
+            ),
+            (ADD_RAN, ADD_MORE_RAN),
+            (
+                {"role": "assistant", "content": [GATEWAY_ADD_CALL, GATEWAY_ADD_MORE_CALL]},
+                {
+                    "role": "user",
+                    "content": [_result_for_the_model("toolu_add", "5"), _result_for_the_model("toolu_add_more", "9")],
+                },
+                {"role": "assistant", "content": [CLIENT_READ_CALL]},
+                {"role": "user", "content": [CLIENT_READ_RESULT]},
+            ),
+            id="calls-made-together-in-an-earlier-round",
+        ),
+        pytest.param(
+            ({"stop_reason": "tool_use", "content": [CLIENT_READ_CALL, GATEWAY_ADD_CALL]},),
+            (ADD_RAN,),
+            (
+                {"role": "assistant", "content": [CLIENT_READ_CALL, GATEWAY_ADD_CALL]},
+                {"role": "user", "content": [_result_for_the_model("toolu_add", "5"), CLIENT_READ_RESULT]},
+            ),
+            id="call-made-beside-the-clients-call",
+        ),
     ],
-    ids=["call-from-an-earlier-round", "call-from-the-same-turn"],
 )
-async def test_a_replayed_turn_gives_the_model_back_every_call_the_gateway_ran(
+async def test_a_replayed_turn_gives_the_model_back_every_call_the_gateway_ran_as_the_model_made_it(
     turns: tuple[dict[str, object], ...],
+    executed: tuple[dict[str, object], ...],
+    turns_the_model_gets: tuple[dict[str, object], ...],
     tools: list[dict[str, object]],  # mutable-ok: mirrors the request body's tools list
 ) -> None:
     prompt: Final = {"role": "user", "content": "add 2 and 3, then read /etc/hostname"}
-    first, _, _ = await _run_gateway_turn([MCP_REFERENCE, READ_TOOL], {"add": "math"}, *turns, messages=(prompt,))
+    first, _, _ = await _run_gateway_turn(
+        [MCP_REFERENCE, READ_TOOL], {"add": "math"}, *turns, messages=(prompt,), executed=executed
+    )
     replayed: Final = (
         prompt,
         {"role": "assistant", "content": first["content"]},
         {"role": "user", "content": [CLIENT_READ_RESULT]},
     )
 
-    assert await _history_the_model_gets(tools, replayed) == [
-        prompt,
-        {"role": "assistant", "content": [GATEWAY_ADD_CALL]},
-        {
-            "role": "user",
-            "content": [
-                {
-                    "type": "tool_result",
-                    "tool_use_id": "toolu_add",
-                    "content": [{"type": "text", "text": "5"}],
-                    "is_error": False,
-                }
-            ],
-        },
-        {"role": "assistant", "content": [CLIENT_READ_CALL]},
-        {"role": "user", "content": [CLIENT_READ_RESULT]},
-    ]
+    assert await _history_the_model_gets(tools, replayed) == [prompt, *turns_the_model_gets]
 
 
 @pytest.mark.asyncio
@@ -717,8 +747,8 @@ async def test_anthropic_messages_with_mcp_streams_each_call_it_ran_whole_in_its
     events: Final = [json.loads(chunk.decode().split("data: ", 1)[1]) async for chunk in result]
     starts: Final = {event["index"]: event["content_block"] for event in events if event["type"] == "content_block_start"}
     deltas: Final = {event["index"] for event in events if event["type"] == "content_block_delta"}
-    assert list(starts.values()) == [SURFACED_ADD_CALL, SURFACED_ADD_RESULT, {**CLIENT_READ_CALL, "input": {}}]
-    assert deltas == {2}, "Claude Code rejects the stream when an mcp_tool_use input arrives as a delta"
+    assert list(starts.values()) == [{**CLIENT_READ_CALL, "input": {}}, SURFACED_ADD_CALL, SURFACED_ADD_RESULT]
+    assert deltas == {0}, "Claude Code rejects the stream when an mcp_tool_use input arrives as a delta"
 
 
 @pytest.mark.asyncio
