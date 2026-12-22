@@ -162,7 +162,7 @@ pub(super) async fn execute(
         CallerCredentials {
             auth: &route.auth,
             workload_identity: route.workload_identity.as_deref(),
-            azure_ad_token_hosts: route.azure_ad_token_hosts.clone(),
+            hosts: route.auth_hosts.clone(),
             deferred_secrets: Some(route.secrets.as_ref()),
         },
         provider,

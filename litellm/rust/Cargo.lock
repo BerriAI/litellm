@@ -3538,7 +3538,18 @@ dependencies = [
  "litellm-auth-azure",
  "litellm-auth-gcp",
  "litellm-auth-types",
+ "litellm-env",
+ "litellm-error",
+ "litellm-http",
  "litellm-secret-value",
+ "reqwest",
+ "rstest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "wiremock",
 ]
 
 [[package]]
@@ -4847,6 +4858,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "veil",
 ]
 
 [[package]]

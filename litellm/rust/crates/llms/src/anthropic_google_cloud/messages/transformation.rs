@@ -442,6 +442,7 @@ mod tests {
             "claude-opus-5-5",
             LoggedIn {
                 project: Some("login-project".into()),
+                ..LoggedIn::default()
             },
             &[],
             &set,

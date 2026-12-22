@@ -167,7 +167,7 @@ impl fmt::Debug for PythonWorkloadIdentityError {
     }
 }
 
-fn provider_error(py: Python<'_>, error: PyErr) -> litellm_auth::Error {
+pub(super) fn provider_error(py: Python<'_>, error: PyErr) -> litellm_auth::Error {
     litellm_auth::Error::provider(PythonWorkloadIdentityError(error.into_value(py)))
 }
 
@@ -331,18 +331,18 @@ pub(crate) fn python_error(
         .map(|error| PyErr::from_value(error.0.clone_ref(py).into_bound(py).into_any()))
 }
 
+/// Held by each test that swaps in a fake Python host module.
+#[cfg(test)]
+pub(super) static HOST_MODULE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use litellm_auth_azure::{
         CertificateRejection, EntraTokenFailure, RequestsReason, TokenResponse,
     };
     use pyo3::types::PyList;
 
     use super::*;
-
-    static HOST: Mutex<()> = Mutex::new(());
 
     const FAKE_HOST: &std::ffi::CStr = c"
 import sys, types
@@ -386,7 +386,7 @@ else:
 ";
 
     fn with_fake_host(body: impl FnOnce(Python<'_>, &Bound<'_, PyDict>)) {
-        let _guard = HOST
+        let _guard = HOST_MODULE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Python::initialize();

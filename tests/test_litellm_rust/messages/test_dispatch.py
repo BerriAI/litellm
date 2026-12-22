@@ -29,6 +29,7 @@ from litellm.rust_bridge.messages.entrypoints import NATIVE_AMESSAGES, NATIVE_ME
 from litellm.rust_bridge.public_call import NativeCall
 from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_TOOL_TYPE
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
+from litellm.types.utils import CredentialItem
 from tests.test_litellm_rust.support.isolation import rebound
 from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec
 from tests.test_litellm_rust.support.routing import routed
@@ -1101,6 +1102,50 @@ async def test_azure_ai_runs_on_rust_only_where_its_claude_config_serves_the_cal
             model,
             {"api_base": "https://fuzz.services.ai.azure.com/models", "model_info": model_info},
         )
+
+    assert (shipped_native, result is python_result) == (
+        (["async" if asynchronous else "sync"], False) if native else ([], True)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", (False, True), ids=("sync", "async"))
+@pytest.mark.parametrize(
+    ("credential_base", "kwargs", "native"),
+    (
+        pytest.param("https://workspace.test/serving-endpoints", {}, True, id="workspace"),
+        pytest.param("https://relay.test/v1", {}, False, id="other-host"),
+        pytest.param(
+            "https://relay.test/v1", {"api_base": "https://workspace.test/serving-endpoints"}, True, id="own-base-wins"
+        ),
+    ),
+)
+async def test_databricks_named_credential_base_picks_the_path(
+    monkeypatch: pytest.MonkeyPatch,
+    shipped_native: list[str],
+    asynchronous: bool,
+    credential_base: str,
+    kwargs: Mapping[str, object],
+    native: bool,
+) -> None:
+    monkeypatch.delenv("DATABRICKS_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="team", credential_values={"api_base": credential_base}, credential_info={})],
+    )
+    model: Final = "databricks/databricks-claude-sonnet-4-5"
+    python_result: Final = response(model)
+
+    def python(*call_args: object, **call_kwargs: object) -> AnthropicMessagesResponse:  # kwargs-ok: stub
+        return python_result
+
+    async def apython(*call_args: object, **call_kwargs: object) -> AnthropicMessagesResponse:  # kwargs-ok: stub
+        return python_result
+
+    with rebound(dispatch, "_PYTHON_MESSAGES", python), rebound(dispatch, "_PYTHON_AMESSAGES", apython):
+        result: Final = await _public(asynchronous, model, {"litellm_credential_name": "team", **kwargs})
 
     assert (shipped_native, result is python_result) == (
         (["async" if asynchronous else "sync"], False) if native else ([], True)

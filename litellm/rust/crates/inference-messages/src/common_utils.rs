@@ -8,6 +8,9 @@ use litellm_llms::{
     base_llm::messages::transformation::BaseMessagesConfig,
     bedrock::messages::invoke::transformation::BEDROCK_INVOKE_MESSAGES_CONFIG,
     bigmodel::messages::transformation::BIGMODEL_MESSAGES_CONFIG,
+    databricks::messages::transformation::{
+        DATABRICKS_MESSAGES_CONFIG, serves_native_anthropic_messages,
+    },
     deepseek::messages::transformation::DEEPSEEK_MESSAGES_CONFIG,
     edenai::messages::transformation::EDENAI_MESSAGES_CONFIG,
     minimax::messages::transformation::MINIMAX_MESSAGES_CONFIG,
@@ -82,6 +85,9 @@ pub(crate) fn messages_provider(provider: LlmProviders, model: &str) -> Option<M
         }
         LlmProviders::BedrockMantle => return None,
         LlmProviders::Bigmodel => &BIGMODEL_MESSAGES_CONFIG,
+        LlmProviders::Databricks if serves_native_anthropic_messages(model) => {
+            &DATABRICKS_MESSAGES_CONFIG
+        }
         LlmProviders::Deepseek => &DEEPSEEK_MESSAGES_CONFIG,
         LlmProviders::Edenai => &EDENAI_MESSAGES_CONFIG,
         LlmProviders::Minimax => &MINIMAX_MESSAGES_CONFIG,
@@ -169,11 +175,21 @@ mod tests {
     #[case::vertex_gemini(LlmProviders::VertexAi, "gemini-2.5-pro")]
     #[case::bedrock_mantle_non_claude(LlmProviders::BedrockMantle, "openai.gpt-oss-120b")]
     #[case::azure_ai_non_claude(LlmProviders::AzureAi, "gpt-5.5")]
+    #[case::databricks_hosted_open_model(LlmProviders::Databricks, "databricks-gpt-oss-120b")]
+    #[case::databricks_custom_endpoint(LlmProviders::Databricks, "claude-sonnet-4-5")]
     fn provider_without_a_messages_config_is_rejected(
         #[case] provider: LlmProviders,
         #[case] model: &str,
     ) {
         assert!(messages_provider(provider, model).is_none());
+    }
+
+    #[rstest]
+    #[case::endpoint("databricks-claude-sonnet-4-5")]
+    #[case::prefixed("databricks/databricks-claude-sonnet-4-5")]
+    #[case::unity_catalog("system.ai.Claude-sonnet-4-5")]
+    fn databricks_serves_messages_for_its_own_claude_endpoints(#[case] model: &str) {
+        assert!(messages_provider(LlmProviders::Databricks, model).is_some());
     }
 
     #[rstest]

@@ -5,6 +5,7 @@ from typing import Final, TypeAlias, cast  # noqa: TID251  # native binding sele
 
 from litellm.exceptions import BadRequestError, UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias
+from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.anthropic.messages.deferred_tools import usable_deferred_tools_mode
 from litellm.llms.anthropic.messages.native import handler as main
@@ -125,8 +126,17 @@ def _route_target(
     return Target.CHAT_COMPLETIONS
 
 
+def _requested_api_base(request: NativeCall) -> object:
+    """The call's own `api_base`, or its named credential's, which both paths load only after routing."""
+    name: Final = request.kwargs.get("litellm_credential_name")
+    if "api_base" in request.kwargs or not isinstance(name, str):
+        return request.resolved.get("api_base")
+    credential: Final = CredentialAccessor.find_credential(name)
+    return None if credential is None else credential.credential_values.get("api_base")
+
+
 def _target(request: NativeCall, model: str, provider: str | None) -> Target:
-    api_base: Final = request.resolved.get("api_base")
+    api_base: Final = _requested_api_base(request)
     return _route_target(
         str(request.resolved["model"]),
         model,
