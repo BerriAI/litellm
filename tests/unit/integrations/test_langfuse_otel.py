@@ -1092,7 +1092,7 @@ class TestLangfuseOtelResponsesAPI:
     ) -> None:
         from litellm.types.integrations.langfuse_otel import LangfuseSpanAttributes
 
-        response_obj = ResponsesAPIResponse(
+        response_obj: Final = ResponsesAPIResponse(
             id="response-789",
             created_at=1625247700,
             output=[
@@ -1107,32 +1107,28 @@ class TestLangfuseOtelResponsesAPI:
                 )
             ],
         )
-        kwargs = {
+        kwargs: Final = {
             "call_type": "responses",
             "messages": [{"role": "user", "content": "Call diagnostics.echo"}],
             "model": "gpt-4o",
             "optional_params": {},
         }
+        span: Final = TracerProvider().get_tracer(__name__).start_span("litellm_request")
 
-        with patch("litellm.integrations.arize._utils.safe_set_attribute") as mock_safe_set_attribute:
-            LangfuseOtelLogger._set_langfuse_specific_attributes(MagicMock(), kwargs, response_obj)
+        LangfuseOtelLogger._set_langfuse_specific_attributes(span, kwargs, response_obj)
 
-        outputs = [
-            json.loads(call.args[2])
-            for call in mock_safe_set_attribute.call_args_list
-            if call.args[1] == LangfuseSpanAttributes.OBSERVATION_OUTPUT.value
-        ]
-        assert outputs == [
-            [
-                {
-                    "id": "fc-123",
-                    "name": "echo",
-                    "call_id": "call-abc",
-                    "type": "function_call",
-                    "arguments": {"value": "hello"},
-                    **expected_namespace,
-                }
-            ]
+        assert isinstance(span, ReadableSpan)
+        output: Final = (span.attributes or {})[LangfuseSpanAttributes.OBSERVATION_OUTPUT.value]
+        assert isinstance(output, str)
+        assert json.loads(output) == [
+            {
+                "id": "fc-123",
+                "name": "echo",
+                "call_id": "call-abc",
+                "type": "function_call",
+                "arguments": {"value": "hello"},
+                **expected_namespace,
+            }
         ]
 
     def test_responses_api_function_call_with_redacted_arguments(self):
