@@ -15,7 +15,7 @@ import { Button } from "@/components/ui/button";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Switch } from "@/components/ui/switch";
 import { getDisplayModelName } from "@/components/view_model/model_name_display";
-import { copyToClipboard, formatPerSecondCost } from "@/utils/dataUtils";
+import { copyToClipboard, formatInputPerSecondCost, formatPerSecondCost, shownCosts } from "@/utils/dataUtils";
 import i18n from "@/i18n/i18n";
 
 export const MODEL_ID_COLUMN_ID = "model_info_id";
@@ -254,12 +254,10 @@ function CostRow({ label, value }: { label: string; value: string }) {
 
 function CostsCell({ model }: { model: ModelData }) {
   const { t } = useTranslation();
-  const { input_cost: inputCost, output_cost: outputCost, output_cost_per_second: perSecond } = model;
-  const hasPerSecond = perSecond != null;
-  const showInput = inputCost != null && (!hasPerSecond || Number(inputCost) > 0);
-  const showOutput = outputCost != null && (!hasPerSecond || Number(outputCost) > 0);
+  const { inputCost, outputCost, inputPerSecond, outputPerSecond } = shownCosts(model);
+  const hasPerSecond = inputPerSecond != null || outputPerSecond != null;
 
-  if (!showInput && !showOutput && !hasPerSecond) {
+  if (inputCost == null && outputCost == null && !hasPerSecond) {
     return <span className="text-sm text-muted-foreground">-</span>;
   }
 
@@ -272,16 +270,22 @@ function CostsCell({ model }: { model: ModelData }) {
       }
       trigger={
         <div className="flex flex-col gap-0.5 whitespace-nowrap">
-          {showInput && (
+          {inputCost != null && (
             <CostRow label={t("modelsAndEndpoints.modelsTableColumns.costs.input")} value={`$${inputCost}`} />
           )}
-          {showOutput && (
+          {outputCost != null && (
             <CostRow label={t("modelsAndEndpoints.modelsTableColumns.costs.output")} value={`$${outputCost}`} />
           )}
-          {hasPerSecond && (
+          {inputPerSecond != null && (
+            <CostRow
+              label={t("modelsAndEndpoints.modelsTableColumns.costs.input")}
+              value={formatInputPerSecondCost(inputPerSecond)}
+            />
+          )}
+          {outputPerSecond != null && (
             <CostRow
               label={t("modelsAndEndpoints.modelsTableColumns.costs.output")}
-              value={formatPerSecondCost(perSecond)}
+              value={formatPerSecondCost(outputPerSecond)}
             />
           )}
         </div>

@@ -166,6 +166,7 @@ from litellm import (
 from litellm._internal_context import service_target
 from litellm._logging import redact_string, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging, ServiceTypes
+from litellm._uuid import uuid
 from litellm.caching.caching import DualCache, RedisCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items, object_mapping
@@ -3116,6 +3117,17 @@ class ProxyLogging:
         for callback in failure_callbacks:
             add_configured_callback_to_specific_event(callback, "failure")
 
+    @contextlib.asynccontextmanager
+    async def alert_if_hanging(self, model: str, user_api_key_dict: UserAPIKeyAuth | None) -> AsyncGenerator[None]:
+        call_id: Final = str(uuid.uuid4())
+        try:
+            await self.slack_alerting_instance.response_taking_too_long(
+                request_data={"litellm_call_id": call_id, "model": model}, user_api_key_dict=user_api_key_dict
+            )
+            yield
+        finally:
+            self.slack_alerting_instance.hanging_request_check.hanging_request_cache.delete_cache(key=call_id)
+
     async def update_request_status(self, litellm_call_id: object, status: Literal["success", "fail"]):
         # only use this if slack alerting is being used
         if self.alerting is None:
@@ -4175,7 +4187,9 @@ class ProxyLogging:
             raise ValueError("guardrails_only and skip_guardrails are mutually exclusive")
 
         if not guardrails_only:
-            self._init_response_taking_too_long_task(data=data, user_api_key_dict=user_api_key_dict)
+            self._init_response_taking_too_long_task(
+                data=data, user_api_key_dict=user_api_key_dict, call_type=call_type
+            )
 
         if data is None:
             return None
@@ -7133,7 +7147,10 @@ class ProxyLogging:
         await _enforce_mcp_server_rate_limits(limiter, user_api_key_dict, server)
 
     def _init_response_taking_too_long_task(
-        self, data: dict[str, object] | None = None, user_api_key_dict: UserAPIKeyAuth | None = None
+        self,
+        data: dict[str, object] | None = None,
+        user_api_key_dict: UserAPIKeyAuth | None = None,
+        call_type: str | None = None,
     ):
         """
         Initialize the response taking too long task if user is using slack alerting
@@ -7143,6 +7160,8 @@ class ProxyLogging:
         This handles checking for if a request is hanging for too long
         """
         ## ALERTING ###
+        if call_type == CallTypes.call_mcp_tool.value:
+            return
         if self.slack_alerting_instance and self.slack_alerting_instance.alerting is not None:
             asyncio.create_task(
                 self.slack_alerting_instance.response_taking_too_long(
@@ -12227,6 +12246,28 @@ def _group_token_limit(candidate_sets: tuple[tuple[ModelInfo, ...], ...], field:
     return max(limits) if limits else None
 
 
+def _declared_endpoints(info: Mapping[str, object] | None) -> tuple[str, ...] | None:
+    endpoints: Final = None if info is None else info.get("supported_endpoints")
+    if not isinstance(endpoints, (list, tuple)):
+        return None
+    return tuple(
+        endpoint
+        for endpoint in cast("Sequence[object]", endpoints)  # cast-ok: isinstance leaves the item type unknown
+        if isinstance(endpoint, str)
+    )
+
+
+def _shared_supported_endpoints(declarations: Iterable[tuple[str, ...] | None]) -> tuple[str, ...]:
+    """The endpoints every declared `supported_endpoints` list agrees on, in the first
+    declaration's order, so a listed name never advertises an endpoint that one of its
+    deployments would reject.
+    """
+    declared: Final = tuple(endpoints for endpoints in declarations if endpoints is not None)
+    if not declared:
+        return ()
+    return tuple(endpoint for endpoint in declared[0] if all(endpoint in other for other in declared[1:]))
+
+
 def create_model_info_response(
     model_id: str,
     provider: str,
@@ -12312,8 +12353,22 @@ def create_model_info_response(
     if max_output_tokens is not None:
         base["max_output_tokens"] = max_output_tokens
 
+    routable_endpoints: Final = (
+        llm_router.registry().group(lookup_model, field="supported_endpoints", team_id=team_id)
+        if llm_router is not None
+        else ()
+    )
+    supported_endpoints: Final = _shared_supported_endpoints(
+        routable_endpoints
+        if routable_endpoints
+        else (_declared_endpoints(candidates[0]) for candidates in candidate_sets if candidates)
+    )
+    listed: Final[ModelInfoResponse] = (
+        {**base, "supported_endpoints": supported_endpoints} if supported_endpoints else base
+    )
+
     if not include_metadata:
-        return base
+        return listed
 
     effective_fallback_type: Final = fallback_type if fallback_type is not None else "general"
 
@@ -12329,7 +12384,7 @@ def create_model_info_response(
         llm_router=llm_router,
         fallback_type=effective_fallback_type,
     )
-    return {**base, "metadata": {"fallbacks": fallbacks}}
+    return {**listed, "metadata": {"fallbacks": fallbacks}}
 
 
 def validate_model_access(
