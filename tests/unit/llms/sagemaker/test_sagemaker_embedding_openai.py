@@ -376,3 +376,13 @@ class TestSagemakerOpenAIEmbeddingSdkCalls:
         assert (kwargs["EndpointName"], kwargs["InferenceComponentName"]) == ("my-embed-endpoint", "my-component")
         assert json.loads(kwargs["Body"]) == EXPECTED_BODY
         assert [row["index"] for row in result.data] == [0, 1]
+
+
+@pytest.mark.parametrize("text_input", ["hello big world", ["hello big world"]])
+def test_hf_endpoint_counts_a_string_input_like_the_same_text_in_a_list(text_input: str | list[str]):
+    session, _ = fake_sagemaker_session({"embedding": [[0.1, 0.2]]})
+    with patch("boto3.Session", return_value=session):
+        result = litellm.embedding(model="sagemaker/my-embed-endpoint", input=text_input, aws_region_name="us-east-1")
+
+    assert result.usage is not None
+    assert (result.usage.prompt_tokens, result.usage.total_tokens) == (3, 3)

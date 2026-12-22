@@ -147,7 +147,7 @@ class SagemakerEmbeddingConfig(BaseEmbeddingConfig):
         # Calculate usage from request data
         input_texts: Final = request_data.get("inputs", [])
         input_tokens = 0
-        for text in input_texts:
+        for text in [input_texts] if isinstance(input_texts, str) else input_texts:
             input_tokens += len(text.split())  # Simple word count fallback
 
         model_response.usage = Usage(
