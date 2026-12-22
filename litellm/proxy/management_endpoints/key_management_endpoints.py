@@ -491,6 +491,21 @@ def _custom_key_generate_hook(
     return hooks.user_custom_key_generate
 
 
+async def _run_custom_key_generate_hook(hooks: _CustomKeyHooksModule, data: GenerateKeyRequest) -> None:
+    custom_key_generate_hook: Final[Callable[..., Awaitable[Mapping[str, object]]] | None] = _custom_key_generate_hook(
+        hooks
+    )
+    if custom_key_generate_hook is not None:
+        if inspect.iscoroutinefunction(custom_key_generate_hook):
+            result: Final = await custom_key_generate_hook(data)
+        else:
+            raise ValueError("user_custom_key_generate must be a coroutine")
+        decision: Final = result.get("decision", True)
+        message: Final = result.get("message", "Authentication Failed - Custom Auth Rule")
+        if not decision:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=message)
+
+
 def _custom_key_update_hook(
     hooks: _CustomKeyHooksModule,
 ) -> Callable[..., Awaitable[Mapping[str, object]]] | None:
@@ -972,6 +987,32 @@ def _personal_key_generation_check(user_api_key_dict: UserAPIKeyAuth, data: Gene
     )
 
     return True
+
+
+async def enforce_personal_key_request_policy(user_api_key_dict: UserAPIKeyAuth, data: GenerateKeyRequest) -> None:
+    """Asks the operator's `custom_key_generate` hook, then the personal key role gate and required params, about
+    `data` as it stands. Key generation asks them in that order about the request as the caller sent it, so a
+    caller runs this before it applies key defaults and caps."""
+    from litellm.proxy import proxy_server  # noqa: PLC0415  # proxy_server imports this module
+
+    await _run_custom_key_generate_hook(proxy_server, data)
+    _personal_key_generation_check(user_api_key_dict=user_api_key_dict, data=data)
+
+
+async def enforce_custom_key_policy_on_personal_key(data: GenerateKeyRequest, now: datetime) -> None:
+    """Asks the operator's `custom_key_policy` about the key `data` makes as it stands, so the caller applies key
+    defaults and caps first."""
+    from litellm.proxy import proxy_server  # noqa: PLC0415  # proxy_server imports this module
+
+    await _enforce_custom_key_policy(
+        hook=_custom_key_policy_hook(proxy_server),
+        build_policy_request=lambda: CustomKeyPolicyRequest(
+            operation="generate",
+            existing_key=None,
+            effective_key=_effective_key_for_generate(data=data, now=now),
+            request=data,
+        ),
+    )
 
 
 def key_generation_check(
@@ -1721,6 +1762,64 @@ def _enforce_duration_upperbound(
         raise _over_upperbound_error(key, value, upperbound_value)
 
 
+def _apply_default_key_generate_params(data: GenerateKeyRequest, user_api_key_dict: UserAPIKeyAuth) -> None:
+    # check if user set default key/generate params on config.yaml
+    if litellm.default_key_generate_params is not None:
+        for elem in _model_items(data):
+            key, value = elem
+            if (
+                value is None
+                and (key != "budget_duration" or key not in data.model_fields_set)
+                and (
+                    key not in {"user_id", "team_id"}
+                    or key not in data.model_fields_set
+                    or user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
+                )
+                and key
+                in [
+                    "max_budget",
+                    "user_id",
+                    "team_id",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "budget_duration",
+                    "duration",
+                ]
+            ):
+                default_value = litellm.default_key_generate_params.get(key)
+                if default_value is not None:
+                    setattr(data, key, default_value)
+            elif key == "models" and value == []:
+                setattr(data, key, litellm.default_key_generate_params.get(key, []))
+            elif key == "metadata" and value == {}:
+                setattr(data, key, litellm.default_key_generate_params.get(key, {}))
+
+
+def personal_key_settings(data: GenerateKeyRequest, user_api_key_dict: UserAPIKeyAuth) -> frozenset[str]:
+    """Fills `data` with the key defaults and caps as key generation does, raising its 400 for a value over a cap,
+    and names every setting a personal key made from it would then carry."""
+    _apply_default_key_generate_params(data, user_api_key_dict)
+    _enforce_upperbound_key_params(data, fill_defaults=True)
+    filled: Final = frozenset(
+        name for name, value in _model_items(data) if name in data.model_fields_set and value not in (None, [], {})
+    )
+    applied_later: Final = (
+        *(() if _default_allowed_routes_for(data, data.allowed_routes) is None else ("allowed_routes",)),
+        *(("object_permission",) if isinstance(_default_key_object_permission(), dict) else ()),
+        *(("allowed_ips",) if resolve_key_allowed_ips(data.allowed_ips, user_api_key_dict) else ()),
+    )
+    return filled | frozenset(applied_later)
+
+
+def _default_key_object_permission() -> object:
+    return (
+        litellm.default_key_generate_params.get("object_permission")
+        if litellm.default_key_generate_params is not None
+        else None
+    )
+
+
 def _enterprise_member_key_request(
     data: GenerateKeyRequest, team_table: LiteLLM_TeamTableCachedObj | None, requested_duration: str | None
 ) -> tuple[GenerateKeyRequest, datetime | None]:
@@ -1901,37 +2000,7 @@ async def _common_key_generation_helper(
     _requested_team_id: Final = data.team_id
     _requested_metadata: Final = data.metadata  # pyright: ignore[reportUnknownMemberType]  # request models declare `metadata` as bare dict
 
-    # check if user set default key/generate params on config.yaml
-    if litellm.default_key_generate_params is not None:
-        for elem in _model_items(data):
-            key, value = elem
-            if (
-                value is None
-                and (key != "budget_duration" or key not in data.model_fields_set)
-                and (
-                    key not in {"user_id", "team_id"}
-                    or key not in data.model_fields_set
-                    or user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
-                )
-                and key
-                in [
-                    "max_budget",
-                    "user_id",
-                    "team_id",
-                    "max_parallel_requests",
-                    "tpm_limit",
-                    "rpm_limit",
-                    "budget_duration",
-                    "duration",
-                ]
-            ):
-                default_value = litellm.default_key_generate_params.get(key)
-                if default_value is not None:
-                    setattr(data, key, default_value)
-            elif key == "models" and value == []:
-                setattr(data, key, litellm.default_key_generate_params.get(key, []))
-            elif key == "metadata" and value == {}:
-                setattr(data, key, litellm.default_key_generate_params.get(key, {}))
+    _apply_default_key_generate_params(data, user_api_key_dict)
 
     # check if user set upperbound key/generate params on config.yaml
     _enforce_upperbound_key_params(data, fill_defaults=True)
@@ -2092,11 +2161,7 @@ async def _common_key_generation_helper(
     # checks above, so an admin-configured default (e.g. vector_stores, search_tools)
     # is never mistaken for a caller-requested permission and rejected by those
     # non-admin/no-team checks. Only fields the caller left unset are filled in.
-    _default_object_permission: Final = (
-        litellm.default_key_generate_params.get("object_permission")
-        if litellm.default_key_generate_params is not None
-        else None
-    )
+    _default_object_permission: Final = _default_key_object_permission()
     if isinstance(_default_object_permission, dict):
         _caller_object_permission: Final = data_json.get("object_permission")
         if _caller_object_permission is None:
@@ -2942,18 +3007,7 @@ async def generate_key_fn(
             )
         _validate_soft_budget_value(data.soft_budget)
 
-        custom_key_generate_hook: Final[Callable[..., Awaitable[Mapping[str, object]]] | None] = (
-            _custom_key_generate_hook(proxy_server)
-        )
-        if custom_key_generate_hook is not None:
-            if inspect.iscoroutinefunction(custom_key_generate_hook):
-                result: Final = await custom_key_generate_hook(data)
-            else:
-                raise ValueError("user_custom_key_generate must be a coroutine")
-            decision: Final = result.get("decision", True)
-            message: Final = result.get("message", "Authentication Failed - Custom Auth Rule")
-            if not decision:
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=message)
+        await _run_custom_key_generate_hook(proxy_server, data)
 
         _check_allowed_routes_caller_permission(
             allowed_routes=data.allowed_routes,
@@ -3158,18 +3212,7 @@ async def generate_service_account_key_fn(
 
     verbose_proxy_logger.debug("entered /key/generate")
 
-    custom_key_generate_hook: Final[Callable[..., Awaitable[Mapping[str, object]]] | None] = _custom_key_generate_hook(
-        proxy_server
-    )
-    if custom_key_generate_hook is not None:
-        if inspect.iscoroutinefunction(custom_key_generate_hook):
-            result: Final = await custom_key_generate_hook(data)
-        else:
-            raise ValueError("user_custom_key_generate must be a coroutine")
-        decision: Final = result.get("decision", True)
-        message: Final = result.get("message", "Authentication Failed - Custom Auth Rule")
-        if not decision:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=message)
+    await _run_custom_key_generate_hook(proxy_server, data)
     team_table: LiteLLM_TeamTableCachedObj | None = None
     if data.team_id is not None:
         try:

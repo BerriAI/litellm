@@ -36,6 +36,7 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
     MCPRequestHandler,
     UnloadableEntitlementError,
     _agent_capped_servers,
+    _bearer_is_litellm_credential,
     is_mcp_admitted_user_subject,
 )
 from litellm.proxy.utils import InternalUsageCache
@@ -44,7 +45,11 @@ from litellm.types.mcp import MCPAuth
 from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 from litellm.types.agents import AgentCaller
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.proxy.auth.v2.token import mint as mint_personal_access_token
+from litellm.repositories.personal_access_token_repository import PersonalAccessTokenRepository
+from litellm.types.proxy.auth.user_api_key_auth import hash_token
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
+from tests.unit.repositories.personal_access_token_table import TokenDatabase
 
 
 @pytest.mark.asyncio
@@ -2987,6 +2992,90 @@ class TestMCPDelegateAuthToUpstream:
                 await MCPRequestHandler.process_mcp_request(TestMCPDelegateAuthToUpstream._bearer_scope("sk-held-key"))
 
         assert exc_info.value is refusal
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _token_table(database: TokenDatabase) -> Iterator[None]:
+        """The proxy's stores: this token table, next to the ``rust_auth_stores`` key table, which holds no key."""
+        from litellm.proxy import proxy_server
+
+        with (
+            patch.object(proxy_server, "prisma_client", database),
+            patch.object(proxy_server, "user_api_key_cache", UserApiKeyCache()),
+        ):
+            yield
+
+    @staticmethod
+    async def _stored_personal_access_token(database: TokenDatabase) -> str:
+        secret: Final = mint_personal_access_token()
+        await PersonalAccessTokenRepository(database, use_writer=True).create(
+            token_id=f"token-{os.urandom(8).hex()}",
+            token_hash=hash_token(secret),
+            name="laptop",
+            user_id="alice",
+            owner_created_at=None,
+            grants=[],
+            expires_at=None,
+        )
+        return secret
+
+    @pytest.mark.usefixtures("rust_auth_stores")
+    @pytest.mark.parametrize("token_table_fails", [False, True], ids=["token-held", "lookup-fault"])
+    async def test_delegate_personal_access_token_takes_normal_admission_and_its_refusal_propagates(
+        self, token_table_fails: bool
+    ) -> None:
+        """A token the token table holds, or one the lookup could not check, is LiteLLM's own, so it takes
+        normal admission and its refusal reaches the caller instead of the token reaching the upstream."""
+        database: Final = TokenDatabase()
+        secret: Final = await TestMCPDelegateAuthToUpstream._stored_personal_access_token(database)
+        database.table.failure = RuntimeError("token table unreachable") if token_table_fails else None
+        refusal: Final = ProxyException(
+            message="Personal access tokens cannot call POST /mcp/delegated_oauth_server",
+            type="auth_error",
+            param=None,
+            code=403,
+        )
+        with (
+            TestMCPDelegateAuthToUpstream._delegate_admission(AsyncMock(side_effect=refusal)),
+            TestMCPDelegateAuthToUpstream._token_table(database),
+        ):
+            with pytest.raises(ProxyException) as exc_info:
+                await MCPRequestHandler.process_mcp_request(TestMCPDelegateAuthToUpstream._bearer_scope(secret))
+
+        assert exc_info.value is refusal
+
+    @pytest.mark.usefixtures("rust_auth_stores")
+    async def test_delegate_forwards_a_token_shaped_bearer_no_table_holds_like_any_unknown_sk_bearer(self) -> None:
+        """Its prefix alone decides nothing: a revoked or made-up token is the upstream's to judge, as an
+        unknown sk- string is, and the token table is asked once."""
+        database: Final = TokenDatabase()
+        revoked: Final = await TestMCPDelegateAuthToUpstream._stored_personal_access_token(database)
+        await database.table.delete({"token_hash": hash_token(revoked)})
+        admission: Final = AsyncMock()
+        with (
+            TestMCPDelegateAuthToUpstream._delegate_admission(admission),
+            TestMCPDelegateAuthToUpstream._token_table(database),
+        ):
+            auth_result, _, _, _, oauth2_headers, _ = await MCPRequestHandler.process_mcp_request(
+                TestMCPDelegateAuthToUpstream._bearer_scope(revoked)
+            )
+
+        assert auth_result.api_key is None
+        assert auth_result.mcp_forwards_caller_authorization is True
+        assert oauth2_headers == {"Authorization": f"Bearer {revoked}"}
+        admission.assert_not_awaited()
+        assert database.table.finds == 1
+
+    @pytest.mark.usefixtures("rust_auth_stores")
+    async def test_the_bearer_classifier_counts_a_stored_personal_access_token_only_when_it_may_look_tables_up(
+        self,
+    ) -> None:
+        database: Final = TokenDatabase()
+        secret: Final = await TestMCPDelegateAuthToUpstream._stored_personal_access_token(database)
+        with TestMCPDelegateAuthToUpstream._token_table(database):
+            assert await _bearer_is_litellm_credential(secret) is True
+            assert await _bearer_is_litellm_credential(mint_personal_access_token()) is False
+            assert await _bearer_is_litellm_credential(secret, check_virtual_keys=False) is False
 
     async def test_delegate_master_key_is_admitted_and_never_forwarded(self) -> None:
         """The master key is not in the key table, so only recognizing it directly stops it from being

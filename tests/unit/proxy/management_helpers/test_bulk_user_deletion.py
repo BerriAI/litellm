@@ -131,7 +131,9 @@ class _Db:
         invitations: Sequence[Mapping[str, object]] = (),
         org_memberships: Sequence[Mapping[str, object]] = (),
         after_user_read: Callable[[dict[str, _UserRow]], None] = lambda _: None,
+        personal_access_tokens: Sequence[Mapping[str, object]] = (),
     ) -> None:
+        self.litellm_personalaccesstoken = _Rows(personal_access_tokens)
         self.litellm_usertable = _UserTable(users, after_user_read)
         self.litellm_teamtable = _TeamTable(teams)
         self.litellm_teammembership = _Rows([{"team_id": t, "user_id": u} for t, u in memberships])
@@ -160,6 +162,7 @@ class _Tx:
         self.litellm_deletedverificationtoken = db.litellm_deletedverificationtoken
         self.litellm_invitationlink = db.litellm_invitationlink
         self.litellm_organizationmembership = db.litellm_organizationmembership
+        self.litellm_personalaccesstoken = db.litellm_personalaccesstoken
         self._on_lock = on_lock
         self._fail_locks = fail_locks
         self.locks: list[str] = []
@@ -240,8 +243,11 @@ class _FakePrisma:
         before_key_delete: Callable[[_Db], None] = lambda _: None,
         after_user_read: Callable[[dict[str, _UserRow]], None] = lambda _: None,
         chats: Sequence[Mapping[str, str]] = (),
+        personal_access_tokens: Sequence[Mapping[str, object]] = (),
     ) -> None:
-        self.db = _Db(users, teams, memberships, tokens, invitations, org_memberships, after_user_read)
+        self.db = _Db(
+            users, teams, memberships, tokens, invitations, org_memberships, after_user_read, personal_access_tokens
+        )
         self.writer_db = _ChatDb(chats)
         self._on_lock = on_lock
         self._on_user_lock = on_user_lock
@@ -549,6 +555,28 @@ async def test_user_delete_takes_the_user_off_a_team_a_push_added_them_to_and_le
     assert prisma.db.litellm_organizationmembership.rows == []
     assert prisma.db.litellm_verificationtoken.rows == [{"token": "k1", "user_id": "u1"}]
     assert cache.get_cache(key=AuthObject.user("u1")) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_keys", ["keep", "delete"])
+async def test_deleting_a_user_deletes_their_personal_access_tokens_whether_or_not_their_keys_go(user_keys) -> None:
+    prisma: Final = _FakePrisma(
+        users=[_user("u1"), _user("keep")],
+        personal_access_tokens=[{"token_id": "p1", "user_id": "u1"}, {"token_id": "p2", "user_id": "keep"}],
+    )
+
+    deleted: Final = await delete_users_from_current_teams(
+        prisma_client=prisma,  # pyright: ignore[reportArgumentType]  # fake stands in for PrismaClient
+        user_ids=("u1",),
+        user_api_key_dict=ADMIN,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=None,
+        litellm_changed_by=None,
+        user_keys=user_keys,
+    )
+
+    assert deleted == 1
+    assert prisma.db.litellm_personalaccesstoken.rows == [{"token_id": "p2", "user_id": "keep"}]
 
 
 @pytest.mark.asyncio

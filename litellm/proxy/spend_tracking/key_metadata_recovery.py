@@ -21,10 +21,12 @@ from litellm.constants import (
     SPEND_LOG_KEY_METADATA_ROWS_PER_PROBE,
 )
 from litellm.litellm_core_utils.litellm_logging import is_valid_sha256_hash
+from litellm.proxy.auth.v2.token import key_alias
 from litellm.proxy.db.db_span import db_span, db_spanned
 from litellm.proxy.utils import PrismaClient, query_raw_rows
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.key_metadata_sql import ACTIVE_TOKEN_DIGEST_SQL, DELETED_TOKEN_DIGEST_SQL
+from litellm.repositories.personal_access_token_repository import PersonalAccessTokenRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -354,6 +356,34 @@ async def recover_cli_session_key_metadata(
             key: KeyMetadataDict(key_alias=key, user_id=user_id)
             for key, user_id in candidates.items()
             if user_id in known_users
+        }
+    )
+
+
+async def recover_personal_access_token_metadata(
+    prisma_client: PrismaClient,
+    missing_keys: AbstractSet[str],
+) -> Mapping[str, KeyMetadataDict]:
+    """A personal access token is billed under its own hash, which no key table holds. A live token is named from
+    its own row, with the alias its requests are logged under, so it is never reverse-hashed against the key tables."""
+    hashes: Final = frozenset(key for key in missing_keys if is_valid_sha256_hash(key))
+    if not hashes:
+        return _EMPTY_KEY_METADATA
+    tokens: Final = await _db_or_empty(
+        lambda: db_spanned(
+            "recover_key_metadata",
+            "LiteLLM_PersonalAccessToken",
+            lambda: PersonalAccessTokenRepository(prisma_client).find_by_hashes(hashes),
+        ),
+        "Failed personal access token recovery for %d missing keys: %s",
+        len(hashes),
+    )
+    if tokens is None:
+        return _EMPTY_KEY_METADATA
+    return MappingProxyType(
+        {
+            token.token_hash: KeyMetadataDict(key_alias=key_alias(token.token_id), user_id=token.user_id)
+            for token in tokens
         }
     )
 

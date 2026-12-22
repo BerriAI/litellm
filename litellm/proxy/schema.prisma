@@ -876,6 +876,19 @@ model LiteLLM_DeprecatedVerificationToken {
     @@index([revoke_at])
 }
 
+model LiteLLM_PersonalAccessToken {
+    token_id         String    @id @default(uuid())
+    token_hash       String    @unique
+    name             String
+    user_id          String
+    owner_created_at DateTime?
+    grants           Json      @default("[]")
+    expires_at       DateTime?
+    created_at       DateTime  @default(now())
+
+    @@index([user_id])
+}
+
 // Audit table for deleted keys - preserves spend and key information for historical tracking
 model LiteLLM_DeletedVerificationToken {
     key_id String?

@@ -302,6 +302,7 @@ _PRISMA_MODELS: Final[frozenset[str]] = frozenset(
         "LiteLLM_VerificationToken",
         "LiteLLM_JWTKeyMapping",
         "LiteLLM_DeprecatedVerificationToken",
+        "LiteLLM_PersonalAccessToken",
         "LiteLLM_DeletedVerificationToken",
         "LiteLLM_EndUserTable",
         "LiteLLM_ModelAccessGroupBudgetTable",

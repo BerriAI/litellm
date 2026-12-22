@@ -3895,6 +3895,7 @@ async def test_delete_user_cleans_up_created_by_invitation_links(mocker):
     mock_prisma_client.db.litellm_invitationlink.delete_many = mocker.AsyncMock(return_value=1)
     mock_prisma_client.db.litellm_organizationmembership.delete_many = mocker.AsyncMock(return_value=0)
     mock_prisma_client.db.litellm_teammembership.delete_many = mocker.AsyncMock(return_value=0)
+    mock_prisma_client.db.litellm_personalaccesstoken.delete_many = mocker.AsyncMock(return_value=0)
     mock_prisma_client.db.litellm_usertable.delete_many = mocker.AsyncMock(return_value=1)
     _serve_locked_user_delete(mock_prisma_client, mock_user_row)
 
@@ -3996,6 +3997,7 @@ async def test_delete_user_evicts_jwt_key_mapping_cache_of_its_keys(mocker, rust
     mock_prisma_client.db.litellm_invitationlink.delete_many = mocker.AsyncMock(return_value=0)
     mock_prisma_client.db.litellm_organizationmembership.delete_many = mocker.AsyncMock(return_value=0)
     mock_prisma_client.db.litellm_teammembership.delete_many = mocker.AsyncMock(return_value=0)
+    mock_prisma_client.db.litellm_personalaccesstoken.delete_many = mocker.AsyncMock(return_value=0)
     mock_prisma_client.db.litellm_usertable.delete_many = mocker.AsyncMock(return_value=1)
     _serve_locked_user_delete(
         mock_prisma_client, user_row, on_commit=lambda: jwt_table.cascade(("hashed-jwt-key", "hashed-issuer-key"))
@@ -4115,6 +4117,7 @@ def _org_admin_delete_db(
     prisma_client.db.litellm_invitationlink.delete_many = mocker.AsyncMock(return_value=0)
     prisma_client.db.litellm_organizationmembership.delete_many = mocker.AsyncMock(return_value=0)
     prisma_client.db.litellm_teammembership.delete_many = mocker.AsyncMock(return_value=0)
+    prisma_client.db.litellm_personalaccesstoken.delete_many = mocker.AsyncMock(return_value=0)
     prisma_client.db.litellm_usertable.delete_many = mocker.AsyncMock(return_value=len(users))
 
     async def memberships(where: Mapping[str, object]) -> Sequence[MagicMock]:
@@ -6369,6 +6372,7 @@ async def test_delete_user_evicts_cached_user_rows(mocker: MockerFixture) -> Non
     prisma_client.db.litellm_invitationlink.delete_many = mocker.AsyncMock(return_value=0)
     prisma_client.db.litellm_organizationmembership.delete_many = mocker.AsyncMock(return_value=0)
     prisma_client.db.litellm_teammembership.delete_many = mocker.AsyncMock(return_value=0)
+    prisma_client.db.litellm_personalaccesstoken.delete_many = mocker.AsyncMock(return_value=0)
     prisma_client.db.litellm_usertable.delete_many = mocker.AsyncMock(return_value=1)
     _serve_locked_user_delete(prisma_client, deleted)
     mocker.patch(
@@ -6421,6 +6425,7 @@ async def test_delete_user_drops_the_committed_spend_of_the_users_it_deleted(moc
     prisma_client.db.litellm_invitationlink.delete_many = mocker.AsyncMock(return_value=0)
     prisma_client.db.litellm_organizationmembership.delete_many = mocker.AsyncMock(return_value=0)
     prisma_client.db.litellm_teammembership.delete_many = mocker.AsyncMock(return_value=0)
+    prisma_client.db.litellm_personalaccesstoken.delete_many = mocker.AsyncMock(return_value=0)
     prisma_client.db.litellm_usertable.delete_many = mocker.AsyncMock(return_value=1)
     _serve_locked_user_delete(prisma_client, deleted)
     mocker.patch(
@@ -6602,6 +6607,7 @@ async def test_delete_user_writes_deleted_audit_log_for_user_keys(mocker):
     mock_prisma_client.db.litellm_invitationlink.delete_many = mocker.AsyncMock(return_value=0)
     mock_prisma_client.db.litellm_organizationmembership.delete_many = mocker.AsyncMock(return_value=0)
     mock_prisma_client.db.litellm_teammembership.delete_many = mocker.AsyncMock(return_value=0)
+    mock_prisma_client.db.litellm_personalaccesstoken.delete_many = mocker.AsyncMock(return_value=0)
     mock_prisma_client.db.litellm_usertable.delete_many = mocker.AsyncMock(return_value=1)
     _serve_locked_user_delete(mock_prisma_client, mock_user_row)
 

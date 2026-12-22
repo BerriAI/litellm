@@ -1096,6 +1096,60 @@ async def test_get_api_key_metadata_recovers_double_hashed_key_via_reverse_hash(
 
 
 @pytest.mark.asyncio
+async def test_get_api_key_metadata_names_a_live_personal_access_token_from_its_own_row_and_never_reverse_hashes_it():
+    from litellm.proxy.auth.v2.token import mint
+    from litellm.proxy.utils import hash_token
+
+    token_hash: Final = hash_token(mint())
+    double_hashed: Final = hash_token("c" * 64)
+    mock_prisma: Final = MagicMock()
+    mock_prisma.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
+    mock_prisma.db.litellm_deletedverificationtoken.find_many = AsyncMock(return_value=[])
+    mock_prisma.db.litellm_personalaccesstoken.find_many = AsyncMock(
+        return_value=[
+            SimpleNamespace(
+                token_id="token-1",
+                token_hash=token_hash,
+                name="laptop",
+                user_id="alice",
+                owner_created_at=None,
+                grants=[],
+                expires_at=None,
+                created_at=datetime(2026, 1, 1),
+            )
+        ]
+    )
+    mock_prisma.db.litellm_usertable.find_many = AsyncMock(
+        return_value=[SimpleNamespace(user_id="alice", user_email="alice@example.com")]
+    )
+    mock_prisma.db.query_raw = AsyncMock(
+        return_value=[{"digest": double_hashed, "key_alias": "batch-worker", "team_id": "team-1", "user_id": "alice"}]
+    )
+    recovery_query_raw: Final = _recovery_transaction(mock_prisma)
+
+    result: Final = await get_api_key_metadata(
+        prisma_client=mock_prisma,
+        api_keys={token_hash, double_hashed},
+        spend_logs_window=(datetime(2026, 1, 1), datetime(2026, 1, 2)),
+    )
+
+    assert result[token_hash] == {
+        "key_alias": "pat-token-1",
+        "team_id": None,
+        "user_id": "alice",
+        "user_email": "alice@example.com",
+        "key_exists": False,
+    }
+    assert result[double_hashed]["key_alias"] == "batch-worker"
+    (token_lookup,) = mock_prisma.db.litellm_personalaccesstoken.find_many.call_args_list
+    assert frozenset(token_lookup.kwargs["where"]["token_hash"]["in"]) == {token_hash, double_hashed}
+    ((digest_sql, digests),) = [call.args for call in mock_prisma.db.query_raw.call_args_list]
+    assert '"LiteLLM_VerificationToken"' in digest_sql
+    assert digests == [double_hashed]
+    assert recovery_query_raw.await_count == 0
+
+
+@pytest.mark.asyncio
 async def test_get_api_key_metadata_permanent_miss_never_pages_tokens_or_reads_spend_logs():
     """Without a spend-log window a dirty key no table can explain costs two digest lookups and never a token page walk."""
     from litellm.proxy.utils import hash_token

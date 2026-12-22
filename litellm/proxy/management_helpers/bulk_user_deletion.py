@@ -217,6 +217,10 @@ def _org_membership_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_O
     return tx.litellm_organizationmembership  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
 
 
+def _personal_access_token_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_PersonalAccessToken]":
+    return tx.litellm_personalaccesstoken  # pyright: ignore[reportReturnType]  # TableActions widens the generated inputs to Mapping, as the repositories do
+
+
 def _same_email(email: str | None, request: MemberDeleteRequest) -> bool:
     return request.user_email is not None and request.user_email == email
 
@@ -484,6 +488,7 @@ async def _delete_user_rows(
     )
     await _org_membership_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
     await _membership_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
+    await _personal_access_token_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
     deleted_users: Final = await _user_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
     return _DeletedUserRows(keys=deleted_keys, users=deleted_users)
 

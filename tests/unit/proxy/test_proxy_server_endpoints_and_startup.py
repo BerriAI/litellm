@@ -9121,6 +9121,31 @@ async def test_a_cache_split_from_the_auth_cache_still_follows_user_api_key_cach
 
 
 @pytest.mark.asyncio
+async def test_the_personal_access_token_cache_follows_user_api_key_cache_max_size(monkeypatch):
+    from litellm.caching.in_memory_cache import InMemoryCache
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    cache = InMemoryCache()
+    proxy_config = ProxyConfig()
+    monkeypatch.setattr(proxy_server_module, "general_settings", proxy_config.settings)
+    monkeypatch.setattr(proxy_server_module, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(proxy_server_module, "PERSONAL_ACCESS_TOKEN_CACHE", cache)
+    await proxy_config._update_general_settings(db_general_settings={"user_api_key_cache_max_size": 300})
+
+    for index in range(250):
+        cache.set_cache(f"token-{index}", index)
+    assert cache.get_cache("token-0") == 0
+
+    await proxy_config._update_general_settings(db_general_settings={"store_model_in_db": True})
+    cache.flush_cache()
+    for index in range(201):
+        cache.set_cache(f"token-{index}", index)
+    assert cache.get_cache("token-0") is None
+    assert cache.get_cache("token-200") == 200
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("name", _CACHES_SPLIT_FROM_THE_AUTH_CACHE)
 async def test_a_cache_split_from_the_auth_cache_still_follows_user_api_key_cache_ttl(name, monkeypatch, tmp_path):
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache

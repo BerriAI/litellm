@@ -378,7 +378,7 @@ from litellm._logging import (
     verbose_router_logger,
 )
 from litellm.caching.caching import DualCache, RedisCache
-from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.caching.in_memory_cache import DEFAULT_MAX_SIZE_IN_MEMORY, InMemoryCache
 from litellm.caching.redis_batch import drain_post_call_redis_batches
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError, is_redis_timeout_failure
 from litellm.caching.redis_cluster_cache import RedisClusterCache
@@ -565,6 +565,8 @@ from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401, RUF100  # lega
     user_api_key_auth_realtime_websocket,
     user_api_key_auth_websocket,
 )
+from litellm.proxy.auth.v2.bridge import TOKEN_CACHE as PERSONAL_ACCESS_TOKEN_CACHE
+from litellm.proxy.auth.v2.bridge import void_fill as void_personal_access_token_fill
 from litellm.proxy.batches_endpoints.endpoints import router as batches_router
 from litellm.proxy.bug_report_config import build_proxy_bug_report
 
@@ -3212,6 +3214,7 @@ def _resize_the_auth_cache(max_size: int | None) -> None:
     user_api_key_cache.update_in_memory_max_size(max_size)
     for split_cache in _caches_split_from_the_auth_cache():
         split_cache.update_in_memory_max_size(max_size)
+    PERSONAL_ACCESS_TOKEN_CACHE.max_size_in_memory = DEFAULT_MAX_SIZE_IN_MEMORY if max_size is None else max_size
 
 
 spend_counter_cache: Final = DualCache(default_in_memory_ttl=UserAPIKeyCacheTTLEnum.in_memory_cache_ttl.value)
@@ -9061,8 +9064,9 @@ class ProxyConfig:
                     mcp_state_cache.in_memory_cache,
                     jwks_cache.in_memory_cache,
                     ui_settings_cache.in_memory_cache,
+                    PERSONAL_ACCESS_TOKEN_CACHE,
                 ),
-                on_eviction=(user_api_key_cache.void_lease,),
+                on_eviction=(user_api_key_cache.void_lease, void_personal_access_token_fill),
             ),
         )
         if channel is None:

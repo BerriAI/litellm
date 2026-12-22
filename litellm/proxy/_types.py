@@ -906,6 +906,8 @@ class LiteLLMRoutes(enum.Enum):
             # Create/update/delete and test_connection stay admin-only.
             "/search_tools/list",
             "/search_tools/ui/available_providers",
+            "/management/v1/personal_access_tokens",
+            "/management/v1/personal_access_tokens/{token_id}",
         ]
         + spend_tracking_routes
         + key_management_routes

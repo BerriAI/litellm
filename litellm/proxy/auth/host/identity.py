@@ -169,6 +169,16 @@ async def _master_key(host: PythonAuthHost, master_hash: str, end_user: EndUserR
     return _cached_admin(host, admin, end_user)
 
 
+def end_user_stamps(end_user: EndUserRow) -> Mapping[str, object]:
+    """What the request's end user sets on a caller that is not an admin: its limits, when it has a row or the
+    proxy has a default end-user budget, and its object permission."""
+    row: Final = end_user.end_user
+    params: Final[EndUserParams] = (
+        end_user.params if row is not None or litellm.max_end_user_budget_id is not None else {}
+    )
+    return {**params, **({} if row is None else {"end_user_object_permission": row.object_permission})}
+
+
 async def _virtual_key(host: PythonAuthHost, token: UserAPIKeyAuth, context: RustKeyContext) -> UserAPIKeyAuth:
     from litellm.proxy.auth.user_api_key_auth import (  # noqa: PLC0415  # user_api_key_auth imports this module
         return_user_api_key_auth_obj,
@@ -176,18 +186,13 @@ async def _virtual_key(host: PythonAuthHost, token: UserAPIKeyAuth, context: Rus
 
     if token.token is None:
         raise RuntimeError("rust auth accepted a key with no token")
-    end_user: Final = context.end_user.end_user
     dumped: Final[Mapping[str, object]] = token.model_dump(
         exclude_none=True, exclude={"token"} if token.team_id is not None else {"token", "team_object_permission"}
-    )
-    end_user_params: Final[EndUserParams] = (
-        context.end_user.params if end_user is not None or litellm.max_end_user_budget_id is not None else {}
     )
     valid_token_dict: Final = {
         **dumped,
         **({} if token.budget_throttle_pct is None else {"budget_throttle_pct": token.budget_throttle_pct}),
-        **end_user_params,
-        **({} if end_user is None else {"end_user_object_permission": end_user.object_permission}),
+        **end_user_stamps(context.end_user),
     }
     authenticated: Final = await return_user_api_key_auth_obj(
         user_obj=context.owner,

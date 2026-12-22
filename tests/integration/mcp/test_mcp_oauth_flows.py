@@ -407,6 +407,59 @@ def test_delegated_auth_forwards_the_callers_bearer_untouched(gateway: Gateway, 
         assert _authorizations(peer) == (f"Bearer {token}".encode(),)
 
 
+def test_a_personal_access_token_sent_to_a_delegate_auth_server_is_refused_and_never_forwarded_upstream(
+    gateway: Gateway,
+) -> None:
+    with mcp_peer() as peer, oauth_server() as auth, gateway.scenario() as scenario:
+        alias: Final = "pd" + uuid.uuid4().hex[:8]
+        _register_oauth(
+            scenario,
+            peer,
+            auth,
+            alias,
+            auth_type="oauth2",
+            oauth2_flow="authorization_code",
+            delegate_auth_to_upstream=True,
+        )
+        key: Final = scenario.key(user_id=scenario.user(user_role="internal_user"))
+        minted: Final = gateway.request(
+            "POST",
+            "/management/v1/personal_access_tokens",
+            {"name": f"integration-{alias}", "scopes": ["inference.invoke"]},
+            key=key,
+        )
+        assert minted.status_code == 201, minted.text
+        scenario.cleanups.callback(
+            gateway.request, "DELETE", f"/management/v1/personal_access_tokens/{minted.json()['token_id']}"
+        )
+
+        def outcome(bearer: str) -> tuple[tuple[int, ...], bool, bool]:
+            """The statuses of an initialize and a tool call, whether either reached the upstream, and whether the
+            upstream saw no bearer but this one."""
+            peer.drain()
+            statuses: Final = tuple(
+                gateway.client.post(
+                    f"/mcp/{alias}",
+                    headers={**ACCEPT, "Authorization": f"Bearer {bearer}"},
+                    json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                ).status_code
+                for method, params in (
+                    ("initialize", dict(INITIALIZE)),
+                    ("tools/call", {"name": f"{alias}-add", "arguments": ADD}),
+                )
+            )
+            seen: Final = tuple(
+                call["headers"].get(b"authorization") for call in peer.drain() if isinstance(call["headers"], dict)
+            )
+            return statuses, bool(seen), all(value == f"Bearer {bearer}".encode() for value in seen)
+
+        assert outcome(str(minted.json()["token"])) == ((403, 403), False, True)
+        by_the_key: Final = outcome(key)
+        assert (by_the_key[0][0], by_the_key[1]) == (403, False), by_the_key
+        unknown_token: Final = outcome("sk-pat-" + secrets.token_urlsafe(32))
+        assert unknown_token == outcome("sk-" + secrets.token_urlsafe(32))
+
+
 @dataclass(frozen=True, slots=True)
 class _Pkce:
     verifier: str

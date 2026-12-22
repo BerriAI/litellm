@@ -25,6 +25,7 @@ from integration._support.client import (
 )
 from integration._support.database import read_rows
 from integration._support.mcp import (
+    ARTIFACT_TOOL_NAMES,
     JsonRpcFailure,
     McpPeer,
     ScriptedTool,
@@ -1044,6 +1045,54 @@ def test_ungranted_key_gets_no_gateway_tools_and_the_peer_is_never_reached(gatew
         requests: Final = rig.upstream_tools()
         assert requests and all(rig.tool not in names for names in requests), requests
         assert response.status_code in (200, 400, 401, 403), response.text
+
+
+@pytest.mark.parametrize(
+    ("surface", "names_the_gateway"),
+    [("chat", True), ("responses", True), ("messages", True), ("chat", False)],
+    ids=["named_in_chat_tools", "named_in_responses_tools", "named_in_messages_tools", "added_by_the_deployment"],
+)
+def test_a_personal_access_token_reaches_no_gateway_mcp_tool_where_its_owners_key_runs_one(
+    gateway: Gateway, surface: Surface, names_the_gateway: bool
+) -> None:
+    deployment_tools: Final[Mapping[str, JsonValue]] = {} if names_the_gateway else {"tools": [AUTO]}
+    with _rig(gateway, surface, prices={**PRICES, **deployment_tools}, server={"allow_all_keys": True}) as rig:
+        owner: Final = rig.scenario.user(user_role="internal_user")
+        key: Final = rig.scenario.key(user_id=owner)
+        minted: Final = gateway.request(
+            "POST",
+            "/management/v1/personal_access_tokens",
+            {"name": f"integration-{rig.alias}", "scopes": ["inference.invoke"]},
+            key=key,
+        )
+        assert minted.status_code == 201, minted.text
+        token_id: Final = str(minted.json()["token_id"])
+        rig.scenario.cleanups.callback(gateway.request, "DELETE", f"/management/v1/personal_access_tokens/{token_id}")
+
+        def ask(credential: str) -> httpx.Response:
+            if names_the_gateway:
+                return rig.send(credential, [AUTO])
+            unnamed: Final[dict[str, JsonValue]] = {
+                "model": rig.model,
+                "messages": [{"role": "user", "content": f"add {rig.alias}"}],
+            }
+            return gateway.request("POST", "/v1/chat/completions", unnamed, key=credential)
+
+        by_the_token: Final = ask(str(minted.json()["token"]))
+        assert by_the_token.status_code == 200, by_the_token.text
+        assert rig.peer.drain() == (), "the gateway reached an MCP server for a personal access token"
+        offered_to_the_token: Final = rig.upstream_tools()
+        assert offered_to_the_token and all(names == () for names in offered_to_the_token), offered_to_the_token
+
+        by_the_key: Final = ask(key)
+        assert by_the_key.status_code == 200, by_the_key.text
+        assert [call["body"]["params"]["name"] for call in _peer_add_calls(rig.peer)] == ["add"]
+        offered_to_the_key: Final = rig.upstream_tools()
+        assert len(offered_to_the_key) == 2, offered_to_the_key
+        assert all(rig.tool in names and not ARTIFACT_TOOL_NAMES.isdisjoint(names) for names in offered_to_the_key), (
+            offered_to_the_key
+        )
+        assert rig.final_text(by_the_key.json()) == ANSWER, by_the_key.text
 
 
 @pytest.mark.parametrize("surface", ("chat", "responses", "messages"))

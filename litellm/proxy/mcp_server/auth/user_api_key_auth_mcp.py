@@ -56,6 +56,7 @@ from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy modul
     run_centralized_common_checks,
     user_api_key_auth,
 )
+from litellm.proxy.auth.v2 import bridge as personal_access_tokens
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     read_request_body,
@@ -275,9 +276,9 @@ def _signed_with(token: str, secret: str) -> bool:
 
 async def _bearer_is_litellm_credential(token: str, *, check_virtual_keys: bool = True) -> bool:
     """True when ``token`` is, or may be, a credential LiteLLM issued: the master key or a JWT it signed
-    (dashboard sessions, BYOK sessions), a sealed gateway bearer, or a virtual key the key table holds (a
-    lookup fault counts as held). Only ``sk-`` tokens are looked up, because no other token can be a
-    virtual key."""
+    (dashboard sessions, BYOK sessions), a sealed gateway bearer, a personal access token the token table
+    holds, or a virtual key the key table holds (a lookup fault counts as held for both tables). Only
+    ``sk-`` tokens are looked up, because no other token can be either."""
     from litellm.proxy.mcp_server.bridge_token_flow import (  # noqa: PLC0415  # bridge flow imports this module
         is_sealed_gateway_bearer,
         virtual_key_may_exist,
@@ -285,13 +286,20 @@ async def _bearer_is_litellm_credential(token: str, *, check_virtual_keys: bool 
     from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # manager imports this module
         LITELLM_VIRTUAL_KEY_PREFIX,
     )
-    from litellm.proxy.proxy_server import master_key  # noqa: PLC0415  # startup owns the master key
+    from litellm.proxy.proxy_server import (  # noqa: PLC0415  # startup owns the master key and the stores
+        master_key,
+        prisma_client,
+        user_api_key_cache,
+    )
 
     if master_key and (secrets.compare_digest(token.encode(), master_key.encode()) or _signed_with(token, master_key)):
         return True
     if is_sealed_gateway_bearer(token):
         return True
-    return check_virtual_keys and token.startswith(LITELLM_VIRTUAL_KEY_PREFIX) and await virtual_key_may_exist(token)
+    return check_virtual_keys and (
+        await personal_access_tokens.may_be_stored(token, prisma_client, user_api_key_cache)
+        or (token.startswith(LITELLM_VIRTUAL_KEY_PREFIX) and await virtual_key_may_exist(token))
+    )
 
 
 def _identity_check(

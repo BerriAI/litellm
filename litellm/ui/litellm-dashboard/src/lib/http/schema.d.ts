@@ -11019,6 +11019,62 @@ export interface paths {
         patch: operations["update_customer_team_management_v1_customer_teams__customer_team_id__patch"];
         trace?: never;
     };
+    "/management/v1/personal_access_tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Personal Access Tokens
+         * @description List your personal access tokens, newest first. A proxy admin may pass `user_id` to list another user's.
+         */
+        get: operations["list_personal_access_tokens_management_v1_personal_access_tokens_get"];
+        put?: never;
+        /**
+         * Create Personal Access Token
+         * @description Create a personal access token for yourself.
+         *
+         *     A personal access token is a credential for a coding tool. It acts as you and can only do what its `scopes`
+         *     name, which is to call the models you can call, list them, and read your own usage. It can never manage keys,
+         *     users, or teams, and it never carries an admin role.
+         *
+         *     A token is created only where you could create a personal virtual key, under the same key policy, and
+         *     `upperbound_key_generate_params.duration` caps how long it lasts. It is also refused, with the 400 problem
+         *     `key-limits-not-supported`, when that key would carry a limit a token cannot carry. Such a limit comes from
+         *     the proxy's key defaults or caps, like a budget or a rate limit, or from your own key when it hands one to the
+         *     keys it creates, like an IP allowlist.
+         *
+         *     The response carries the token in `token`. It is shown this once and cannot be read back.
+         */
+        post: operations["create_personal_access_token_management_v1_personal_access_tokens_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/personal_access_tokens/{token_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Revoke Personal Access Token
+         * @description Revoke a personal access token. A proxy admin may revoke any user's.
+         */
+        delete: operations["revoke_personal_access_token_management_v1_personal_access_tokens__token_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/management/v1/spend_logs/end_users": {
         parameters: {
             query?: never;
@@ -35565,6 +35621,27 @@ export interface components {
         CreateSearchToolRequest: {
             search_tool: components["schemas"]["SearchTool"];
         };
+        /** CreatedPersonalAccessToken */
+        CreatedPersonalAccessToken: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Expires At */
+            expires_at: string | null;
+            /** Grants */
+            grants: components["schemas"]["Grant"][];
+            /** Name */
+            name: string;
+            /**
+             * Token
+             * @description The token itself. It is shown this once and never stored, so save it now.
+             */
+            token: string;
+            /** Token Id */
+            token_id: string;
+        };
         /** CredentialItem */
         CredentialItem: {
             /** Credential Info */
@@ -38010,6 +38087,16 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** Grant */
+        Grant: {
+            action: components["schemas"]["GrantAction"];
+            target: components["schemas"]["UserTarget"];
+        };
+        /**
+         * GrantAction
+         * @enum {string}
+         */
+        GrantAction: "inference.invoke" | "models.read" | "usage.read";
         /** Guardrail */
         Guardrail: {
             /** Created At */
@@ -46845,6 +46932,40 @@ export interface components {
              *     }
              */
             traffic: components["schemas"]["AlertThreshold"];
+        };
+        /** PersonalAccessToken */
+        PersonalAccessToken: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Expires At */
+            expires_at: string | null;
+            /** Grants */
+            grants: components["schemas"]["Grant"][];
+            /** Name */
+            name: string;
+            /** Token Id */
+            token_id: string;
+        };
+        /** PersonalAccessTokenCreate */
+        PersonalAccessTokenCreate: {
+            /**
+             * Duration
+             * @description How long the token lasts, such as `12h` or `30d`. Leave it out for a token that does not expire, unless the proxy caps how long keys may last.
+             */
+            duration?: string | null;
+            /**
+             * Name
+             * @description A label that tells this token apart from your others.
+             */
+            name: string;
+            /**
+             * Scopes
+             * @description What the token may do. `inference.invoke` calls models, `models.read` lists them, and `usage.read` reads your own usage.
+             */
+            scopes: components["schemas"]["GrantAction"][];
         };
         /**
          * PiiAction
@@ -57758,6 +57879,11 @@ export interface components {
         UserProviderConnectionsResponse: {
             /** Connections */
             connections: components["schemas"]["UserProviderConnection"][];
+        };
+        /** UserTarget */
+        UserTarget: {
+            /** User Id */
+            user_id: string;
         };
         /**
          * UserUpdateResult
@@ -76094,6 +76220,99 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["Team"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_personal_access_tokens_management_v1_personal_access_tokens_get: {
+        parameters: {
+            query?: {
+                user_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonalAccessToken"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_personal_access_token_management_v1_personal_access_tokens_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PersonalAccessTokenCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatedPersonalAccessToken"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_personal_access_token_management_v1_personal_access_tokens__token_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
