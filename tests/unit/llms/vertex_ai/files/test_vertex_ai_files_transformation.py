@@ -1696,6 +1696,52 @@ def _responses_entry(
     }
 
 
+class TestVertexTextCompletionBatchInputTranslation:
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "/v1/completions",
+            "/v1/completions/",
+            "completions",
+            "https://api.openai.com/v1/completions",
+            None,
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("prompt", "texts"),
+        [("Say hi", ["Say hi"]), (["Say hi", "twice"], ["Say hi", "twice"])],
+    )
+    def test_prompt_reaches_gemini(self, url: str | None, prompt: str | list[str], texts: list[str]) -> None:
+        (row,) = _wrap_entries(
+            [
+                {
+                    "custom_id": "text-1",
+                    "method": "POST",
+                    **({} if url is None else {"url": url}),
+                    "body": {"model": "gemini-2.5-flash", "prompt": prompt, "max_tokens": 5},
+                }
+            ]
+        )
+
+        assert [part["text"] for content in row["request"]["contents"] for part in content["parts"]] == texts
+        assert row["request"]["generationConfig"] == {"max_output_tokens": 5}
+        assert row["request"]["labels"]["litellm_custom_id"] == "text-1"
+
+    def test_messages_on_a_completions_row_are_kept(self) -> None:
+        body: Final = {"model": "gemini-2.5-flash", "messages": [{"role": "user", "content": "Say hi"}]}
+
+        (row,) = _wrap_entries([{"custom_id": "text-1", "method": "POST", "url": "/v1/completions", "body": body}])
+
+        assert row["request"]["contents"] == [{"role": "user", "parts": [{"text": "Say hi"}]}]
+
+    @pytest.mark.parametrize("body", [{}, {"prompt": ""}, {"prompt": [1, 2, 3]}])
+    def test_prompt_gemini_cannot_take_is_refused(self, body: dict[str, object]) -> None:
+        entry: Final = {"custom_id": "text-1", "method": "POST", "url": "/v1/completions", "body": body}
+
+        with pytest.raises(ValueError, match="`prompt` must be a non-empty string"):
+            _wrap_entries([entry])
+
+
 class TestVertexResponsesBatchInputTranslation:
     """
     /v1/responses batch lines carry `input`, not `messages`, so they go through the

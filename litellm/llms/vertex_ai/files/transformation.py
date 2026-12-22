@@ -43,7 +43,11 @@ from litellm.litellm_core_utils.core_helpers import (
     iter_items,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.litellm_core_utils.prompt_templates.common_utils import JSON_SCHEMA_KEPT_REF_SIBLINGS, defs_unpacked
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    JSON_SCHEMA_KEPT_REF_SIBLINGS,
+    defs_unpacked,
+    text_completion_prompt_to_messages,
+)
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     extract_file_data,
     extract_file_metadata,
@@ -725,6 +729,22 @@ def _is_embeddings_batch_entry(openai_entry: Mapping[str, object]) -> bool:
 def _is_responses_batch_entry(openai_entry: Mapping[str, object]) -> bool:
     path: Final = _batch_entry_route_path(openai_entry)
     return path == "responses" or path.endswith("/responses")
+
+
+def _is_text_completion_batch_entry(openai_entry: Mapping[str, object], body: Mapping[str, object]) -> bool:
+    if "messages" in body:
+        return False
+    path: Final = _batch_entry_route_path(openai_entry)
+    if not path:
+        return "prompt" in body
+    return path == "completions" or (path.endswith("/completions") and not path.endswith("chat/completions"))
+
+
+def _text_completion_body_to_chat_body(body: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        **{key: value for key, value in body.items() if key != "prompt"},
+        "messages": list(text_completion_prompt_to_messages(body.get("prompt"))),
+    }
 
 
 def _vertex_batch_embeddings_key(custom_id: str, index: int, total: int) -> str:
@@ -1465,6 +1485,8 @@ def _openai_batch_jsonl_entry_to_vertex_line(
             **{key: value for key, value in entry_body.items() if key == "drop_params" and value is not None},
         }
         if _is_responses_batch_entry(openai_entry)
+        else _text_completion_body_to_chat_body(entry_body)
+        if _is_text_completion_batch_entry(openai_entry, entry_body)
         else entry_body
     )
     chat_messages: Final = map_developer_role_to_system_role(chat_request_body.get("messages", []))
