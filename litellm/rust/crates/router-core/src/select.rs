@@ -482,6 +482,12 @@ impl<H: RouterHost> Call<'_, H> {
             let ids: Vec<String> = all.iter().map(|d| d.id.clone()).collect();
             self.health().cooling(&ids, !skip_batch_only).await?
         };
+        let cooling_down: Vec<Arc<Deployment>> = all
+            .iter()
+            .filter(|d| !inputs.refuse_uncertain && !d.model_info.blocked)
+            .filter(|d| cooling.iter().any(|(id, _)| *id == d.id))
+            .cloned()
+            .collect();
         // Health-check filtering runs before the cooldown filter, except for a deployment named
         // by its id and the healthy count a retry decision reads.
         let checked = if resolution.kind.is_single() || inputs.count_only {
@@ -603,6 +609,7 @@ impl<H: RouterHost> Call<'_, H> {
                         &resolution.group,
                         name,
                         &all,
+                        &cooling_down,
                         healthy,
                     )
                     .await?;
@@ -667,6 +674,7 @@ impl<H: RouterHost> Call<'_, H> {
                         &resolution.group,
                         name,
                         &all,
+                        &cooling_down,
                         healthy,
                     )
                     .await?;
@@ -848,6 +856,7 @@ impl<H: RouterHost> Call<'_, H> {
         model_group: &str,
         name: &str,
         pool: &[Arc<Deployment>],
+        cooling_down: &[Arc<Deployment>],
         healthy: Vec<Arc<Deployment>>,
     ) -> Result<(crate::precall::Filtered, PreCallFacts), Error> {
         let mut ctx = self.context(
@@ -860,7 +869,14 @@ impl<H: RouterHost> Call<'_, H> {
         );
         ctx.pool = pool;
         let facts = self.host.find_pre_call_facts(&ctx, &healthy).await?;
-        let filtered = crate::precall::filter(model_group, healthy, pool, &facts)?;
+        let filtered = match crate::precall::filter(model_group, healthy, pool, &facts) {
+            Err(Error::ContextWindowExceeded { .. })
+                if crate::precall::any_fits(cooling_down, &facts) =>
+            {
+                crate::precall::Filtered::default()
+            }
+            filtered => filtered?,
+        };
         Ok((filtered, facts))
     }
 

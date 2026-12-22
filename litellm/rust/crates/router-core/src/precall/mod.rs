@@ -145,6 +145,21 @@ pub fn filter(
     })
 }
 
+pub(crate) fn any_fits(deployments: &[Arc<Deployment>], facts: &PreCallFacts) -> bool {
+    let tokens = facts
+        .deployments
+        .values()
+        .filter_map(|found| found.input_tokens)
+        .max();
+    deployments
+        .iter()
+        .filter(|deployment| !region::outside(deployment, facts))
+        .any(|deployment| match facts.of(deployment).max_input_tokens {
+            Some(window) => tokens.is_none_or(|tokens| tokens <= window),
+            None => true,
+        })
+}
+
 pub fn settle(
     model: &str,
     healthy: Vec<Arc<Deployment>>,

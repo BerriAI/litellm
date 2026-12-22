@@ -1997,6 +1997,83 @@ async fn a_prompt_no_deployment_of_its_group_fits_falls_back_as_a_context_window
     );
 }
 
+/// A 100 token prompt for `primary`, whose `a1` has a 50 token window and whose `a2` cools down.
+#[rstest]
+#[case::nothing_is_available_when_the_cooling_one_fits(Some(1000), json!({}), None, Err(false))]
+#[case::a_window_nobody_declared_fits(None, json!({}), None, Err(false))]
+#[case::the_prompt_is_too_long_for_both(Some(50), json!({}), None, Err(true))]
+#[case::another_region_does_not_count(Some(1000), json!({}), Some("eu"), Err(true))]
+#[case::a_context_window_chain_still_serves_it(
+    Some(1000),
+    json!({"context_window_fallbacks": [{"primary": ["backup"]}]}),
+    None,
+    Ok("b1")
+)]
+#[tokio::test]
+async fn a_prompt_only_a_cooling_deployment_fits_is_no_context_window_error(
+    config: RouterConfig,
+    #[case] cooling_window: Option<i64>,
+    #[case] dynamic: Value,
+    #[case] region: Option<&str>,
+    #[case] expected: Result<&str, bool>,
+) {
+    let host = Arc::new(ScriptedHost {
+        pre_call_facts: PreCallFacts {
+            has_input: true,
+            countable: true,
+            allowed_model_region: region.map(Value::from),
+            deployments: [
+                (
+                    "a1".to_owned(),
+                    DeploymentFacts {
+                        max_input_tokens: Some(50),
+                        input_tokens: Some(100),
+                        ..DeploymentFacts::default()
+                    },
+                ),
+                (
+                    "a2".to_owned(),
+                    DeploymentFacts {
+                        max_input_tokens: cooling_window,
+                        ..DeploymentFacts::default()
+                    },
+                ),
+            ]
+            .into(),
+            ..PreCallFacts::default()
+        },
+        ..ScriptedHost::default()
+    });
+    let router = router(pre_call_checked(config), dynamic, host.clone());
+    router
+        .health()
+        .add_cooldown("a2", &rate_limited(), Duration::from_secs(60))
+        .await
+        .unwrap();
+
+    let outcome = router
+        .call(
+            Op::from("acompletion"),
+            RouterRequest {
+                num_retries: Some(0),
+                ..request()
+            },
+        )
+        .await;
+
+    assert_eq!(
+        outcome
+            .as_ref()
+            .map(|response| response.deployment_id.as_str())
+            .map_err(|error| match error {
+                Error::ContextWindowExceeded { .. } => true,
+                Error::NoHealthyDeployments { .. } => false,
+                other => panic!("unexpected {other:?}"),
+            }),
+        expected
+    );
+}
+
 #[rstest]
 #[case::context_window_keeps_its_own_error(
     context_window(),

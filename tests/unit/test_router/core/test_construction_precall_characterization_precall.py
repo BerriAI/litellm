@@ -762,6 +762,23 @@ async def test_a_capable_deployment_in_cooldown_gives_no_deployments_rather_than
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cooling_window", "error"), [(10000, RouterRateLimitError), (6, litellm.ContextWindowExceededError)]
+)
+async def test_a_prompt_is_too_long_only_when_no_cooling_deployment_fits_it(
+    make_core: MakeCore, cooling_window: int, error: type[Exception]
+) -> None:
+    core: Final = make_core(
+        model_list=[windowed("g", "small", 5), windowed("g", "cooling", cooling_window)], enable_pre_call_checks=True
+    )
+    core.health().cooldowns.add_deployment_to_cooldown(
+        "cooling", original_exception=Exception("down"), exception_status=429, cooldown_time=60
+    )
+    with pytest.raises(error):
+        await core.select("g", messages=LONG)
+
+
 # --- images --------------------------------------------------------------------------------
 
 
