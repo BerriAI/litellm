@@ -661,19 +661,33 @@ def test_openrouter_rounds_effort_only_for_a_model_whose_catalog_levels_leave_it
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("nested_in_extra_body", [False, True])
 @pytest.mark.parametrize(
-    ("fallbacks", "requested", "sent"),
+    ("model", "fallbacks", "requested", "sent"),
     [
-        (["z-ai/glm-5.4", "elorian/glimpse"], "max", "xhigh"),
-        (["z-ai/glm-5.4", "elorian/glimpse"], "high", "high"),
-        (["z-ai/glm-5.4", "openai/gpt-5"], "max", "max"),
+        ("z-ai/glm-5.4", ["z-ai/glm-5.4", "elorian/glimpse"], "max", "xhigh"),
+        ("z-ai/glm-5.4", ["z-ai/glm-5.4", "openai/gpt-5"], "max", "max"),
+        ("z-ai/glm-5.4", ["z-ai/glm-5.4", "elorian/glimpse"], "high", "high"),
+        ("elorian/glimpse", ["elorian/glimpse", "z-ai/glm-5.4"], "high", "high"),
+        ("elorian/glimpse", ["elorian/glimpse", "z-ai/glm-5.4"], "minimal", "minimal"),
     ],
 )
-def test_openrouter_fallback_models_lower_effort_but_never_raise_it(
-    fallbacks: list[str], requested: str, sent: str, nested_in_extra_body: bool, stream: bool
+def test_openrouter_changes_only_max_when_the_request_lists_fallback_models(
+    model: str, fallbacks: list[str], requested: str, sent: str, nested_in_extra_body: bool, stream: bool
 ):
     params: Final = {"extra_body": {"models": fallbacks}} if nested_in_extra_body else {"models": fallbacks}
 
-    assert _effort_sent_to_openrouter("z-ai/glm-5.4", requested, stream, **params) == sent
+    assert _effort_sent_to_openrouter(model, requested, stream, **params) == sent
+
+
+def test_openrouter_sends_an_effort_set_in_extra_body_as_is():
+    extra_body: Final = {"reasoning_effort": "max", "models": ["elorian/glimpse"]}
+
+    assert _effort_sent_to_openrouter("z-ai/glm-5.4", "high", stream=False, extra_body=extra_body) == "max"
+
+
+def test_openrouter_follows_the_configured_rounding_direction(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "reasoning_effort_rounding", "down")
+
+    assert _effort_sent_to_openrouter("elorian/glimpse", "high", stream=False) == "medium"
 
 
 def test_openrouter_lowers_max_when_the_hosted_cost_map_has_no_row_for_the_model():

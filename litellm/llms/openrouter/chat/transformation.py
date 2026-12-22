@@ -16,16 +16,14 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import finite_cost
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, finite_cost
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.reasoning_effort_capability import (
+    configured_reasoning_effort_rounding,
     declared_reasoning_efforts,
     declared_reasoning_efforts_for_map_key,
 )
-from litellm.litellm_core_utils.reasoning_effort_strength import (
-    REASONING_EFFORT_STRENGTH_RANK,
-    nearest_declared_reasoning_effort,
-)
+from litellm.litellm_core_utils.reasoning_effort_strength import nearest_declared_reasoning_effort
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_class_defaults
 from litellm.secret_managers.main import get_secret_str
@@ -98,24 +96,20 @@ def _declared_efforts(model: str) -> tuple[str, ...]:
     return next(filter(None, chain(loaded, bundled)), ())
 
 
-def _effort_every_routed_model_accepts(request: Mapping[str, object]) -> Mapping[str, object]:
-    requested: Final = request.get("reasoning_effort")
-    model: Final = request.get("model")
-    if not isinstance(requested, str) or not isinstance(model, str):
-        return {}
-    accepted: Final = nearest_declared_reasoning_effort(requested, _declared_efforts(model))
-    listed: Final = request.get("models")
+def _effort_routed_models_accept(model: str, optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    requested: Final = optional_params.get("reasoning_effort")
+    extra_body: Final = as_str_mapping(optional_params.get("extra_body")) or {}
+    listed: Final = extra_body.get("models", optional_params.get("models"))
     fallbacks: Final = _MODEL_LIST.validate_python(listed) if isinstance(listed, (list, tuple)) else ()
-    fallback_efforts: Final = (
-        nearest_declared_reasoning_effort(accepted, _declared_efforts(name))
-        for name in fallbacks
+    if not isinstance(requested, str) or (fallbacks and requested != "max"):
+        return {}
+    rounding: Final = configured_reasoning_effort_rounding()
+    efforts: Final = (
+        nearest_declared_reasoning_effort(requested, _declared_efforts(name), rounding)
+        for name in (model, *fallbacks)
         if isinstance(name, str)
     )
-    return {
-        "reasoning_effort": min(
-            (accepted, *fallback_efforts), key=lambda effort: REASONING_EFFORT_STRENGTH_RANK.get(effort, 0)
-        )
-    }
+    return {"reasoning_effort": next((effort for effort in efforts if effort != requested), requested)}
 
 
 class OpenrouterConfig(OpenAIGPTConfig):
@@ -237,16 +231,7 @@ class OpenrouterConfig(OpenAIGPTConfig):
         if "usage" not in response:
             response["usage"] = {"include": True}
 
-        return {**response, **_effort_every_routed_model_accepts(_JSON_OBJECT.validate_python(response))}
-
-    def transform_extra_body(
-        self,
-        extra_body: Mapping[str, object],
-        request: Mapping[str, object],
-        model: str,
-        litellm_params: Mapping[str, object],
-    ) -> Mapping[str, object]:
-        return {**extra_body, **_effort_every_routed_model_accepts({**request, **extra_body})}
+        return response
 
     def transform_response(
         self,
@@ -350,6 +335,7 @@ class OpenrouterConfig(OpenAIGPTConfig):
         )
 
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        target.optional_params.update(_effort_routed_models_accept(target.model, target.optional_params))
         return replace(
             target,
             api_base=target.api_base
