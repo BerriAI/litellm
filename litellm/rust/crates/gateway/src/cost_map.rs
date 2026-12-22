@@ -19,7 +19,8 @@ pub struct CostMapRefresh {
 }
 
 impl CostMapRefresh {
-    /// `None` when `LITELLM_LOCAL_MODEL_COST_MAP` or `LITELLM_OFFLINE_MODE` keeps the bundled map.
+    /// `None` when `LITELLM_LOCAL_MODEL_COST_MAP`, or `LITELLM_OFFLINE_MODE` with a URL other than `file://`,
+    /// keeps the bundled map.
     pub fn new(
         config: &Config,
         environment: &Environment,

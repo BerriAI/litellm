@@ -735,6 +735,17 @@ def test_register_model_from_a_url_fetches_nothing_in_offline_mode(
     assert "did not fetch http://127.0.0.1:9/cost.json because LITELLM_OFFLINE_MODE is set" in caplog.text
 
 
+def test_register_model_from_a_file_url_reads_the_file_in_offline_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("LITELLM_OFFLINE_MODE", "true")
+    row: Final = {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 4e-06}
+    path: Final = tmp_path / "models.json"
+    path.write_text(json.dumps({"lit-file-model": row}))
+
+    document: Final = fetch_registration_document(path.as_uri())
+
+    assert document == {"lit-file-model": row}
+
+
 @pytest.fixture
 def cost_map_url_honored(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Lets ``get_model_cost_map`` load its URL, then serves the bundled map again."""

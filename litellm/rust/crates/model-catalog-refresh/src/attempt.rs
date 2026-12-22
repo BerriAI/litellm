@@ -202,7 +202,7 @@ pub(crate) async fn gcs(
 }
 
 /// A missing or unreadable file stays that way, so no failure is retried
-pub(crate) async fn file(path: &Path) -> Result<Fetched, Rejected> {
+pub(crate) async fn file(path: &Path, timeout: Duration) -> Result<Fetched, Rejected> {
     let read = async {
         let mut body = Vec::new();
         tokio::fs::File::open(path)
@@ -212,8 +212,9 @@ pub(crate) async fn file(path: &Path) -> Result<Fetched, Rejected> {
             .await?;
         Ok::<_, std::io::Error>(body)
     };
-    let body = read
+    let body = tokio::time::timeout(timeout, read)
         .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
         .map_err(|error| Rejected::fatal(Error::file_read(error)))?;
     if body.len() as u64 > MAX_BODY_BYTES {
         return Err(Rejected::fatal(Error::body_too_large(MAX_BODY_BYTES)));

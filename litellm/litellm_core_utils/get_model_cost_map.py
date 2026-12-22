@@ -542,11 +542,12 @@ def registration_rows(body: bytes) -> dict[str, dict[str, object]]:  # mutable-o
 
 def fetch_registration_document(url: str) -> dict[str, dict[str, object]] | None:
     """The document behind ``register_model(url)``, fetched in one attempt. ``None`` when offline mode forbids the
-    fetch or it failed."""
-    if is_offline_mode():
+    fetch or it failed. Offline mode still reads a ``file://`` URL, as it does for the cost map URL."""
+    source: Final = CostMapSource.remote(url, local_only=False, offline=is_offline_mode(), use_http_settings=False)
+    if source is None:
         verbose_logger.warning("LiteLLM: register_model did not fetch %s because LITELLM_OFFLINE_MODE is set", url)
         return None
-    fetched: Final = cost_map_source(url, use_http_settings=False).fetch_blocking(fetch_policy(5, 1))
+    fetched: Final = source.fetch_blocking(fetch_policy(5, 1))
     if isinstance(fetched, RustFetchFailed):
         verbose_logger.warning("LiteLLM: register_model could not fetch %s: %s", url, fetched.reason)
         return None

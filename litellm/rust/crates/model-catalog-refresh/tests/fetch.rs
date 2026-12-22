@@ -313,6 +313,7 @@ async fn a_failure_reason_drops_url_credentials() {
 )]
 #[case::s3_without_a_key("s3://prices", "s3://prices")]
 #[case::file_on_another_host("file://fileserver/cost.json", "file://fileserver/cost.json")]
+#[case::relative_file("file:cost.json", "file:cost.json")]
 #[tokio::test]
 async fn an_unfetchable_url_fails_without_a_request(#[case] url: &str, #[case] shown: &str) {
     let failed = fetched(url, POLICY).await.unwrap_err();
@@ -817,6 +818,42 @@ async fn a_missing_file_fails_once_with_the_io_error() {
         failed.reason
     );
     assert!(!failed.reason.contains("attempts"), "{}", failed.reason);
+    assert!(!failed.retryable);
+}
+
+#[cfg(unix)]
+#[rstest]
+#[tokio::test]
+async fn a_file_read_that_never_returns_fails_at_the_fetch_timeout() {
+    let directory = tempfile::tempdir().unwrap();
+    let fifo = directory.path().join("cost.json");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let url = file_url(&fifo);
+    let policy = RetryPolicy {
+        timeout: Duration::from_millis(200),
+        ..POLICY
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(5), fetched(&url, policy)).await;
+    drop(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap(),
+    );
+    let failed = outcome
+        .expect("the read outlived the fetch timeout")
+        .unwrap_err();
+    assert_eq!(
+        failed.reason,
+        format!("error fetching {url}: could not read the cost map file: timed out")
+    );
     assert!(!failed.retryable);
 }
 

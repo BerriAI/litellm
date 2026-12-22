@@ -103,7 +103,7 @@ impl Source for RemoteSource {
                     Location::Gcs(object) => {
                         attempt::gcs(client, &access.gcs, object, policy.timeout).await
                     }
-                    Location::File(path) => attempt::file(path).await,
+                    Location::File(path) => attempt::file(path, policy.timeout).await,
                 }
             }
         };
