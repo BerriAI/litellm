@@ -291,17 +291,22 @@ class OllamaModelInfo(BaseLLMModelInfo):
 
         model_info: Final = _DECODED_JSON.validate_python(response.json())
         max_tokens: Final = self._get_max_tokens(model_info)
+        capabilities: Final = as_object_list(
+            require_attributes(model_info, _JsonLookup, "get").get("capabilities", None)
+        )
 
         return {
             "key": model,
             "litellm_provider": "ollama",
             "mode": "chat",
             "supports_function_calling": self._supports_function_calling(model_info),
+            "supports_vision": None if capabilities is None else "vision" in capabilities,
+            "supports_reasoning": None if capabilities is None else "thinking" in capabilities,
             "input_cost_per_token": 0.0,
             "output_cost_per_token": 0.0,
             "max_tokens": max_tokens,
             "max_input_tokens": max_tokens,
-            "max_output_tokens": max_tokens,
+            "max_output_tokens": None,
         }
 
     def get_model_info(
