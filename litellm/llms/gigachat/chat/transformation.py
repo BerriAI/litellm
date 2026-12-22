@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Collection, Iterator, Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol
@@ -32,6 +32,7 @@ from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mc
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
 from litellm.llms.gigachat.utils import convert_usage, get_api_base
+from litellm.llms.openai_like.dynamic_config import MapsAllowedOpenAIParams
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import Choices, Message, ModelResponse
@@ -87,7 +88,7 @@ class GigaChatError(BaseLLMException):
     """GigaChat API error."""
 
 
-class GigaChatConfig(BaseConfig):
+class GigaChatConfig(BaseConfig, MapsAllowedOpenAIParams):
     """
     Configuration class for GigaChat API.
 
@@ -195,6 +196,22 @@ class GigaChatConfig(BaseConfig):
         drop_params: bool,
     ) -> dict[str, object]:  # mutable-ok: base class contract returns dict
         """Map OpenAI parameters to GigaChat parameters."""
+        return self.map_openai_params_allowing(
+            non_default_params=dict(non_default_params),
+            optional_params=optional_params,
+            model=model,
+            drop_params=drop_params,
+            allowed_openai_params=(),
+        )
+
+    def map_openai_params_allowing(
+        self,
+        non_default_params: dict[str, object],  # mutable-ok: same caller dicts map_openai_params takes
+        optional_params: dict[str, object],  # mutable-ok: mutated in place per GigaChat mapping
+        model: str,
+        drop_params: bool,
+        allowed_openai_params: Collection[str],
+    ) -> dict[str, object]:  # mutable-ok: get_optional_params keeps building on the mapped params
         request_params: Final = tool_params_without_hosted_mcp(
             dict(non_default_params),
             model=model,
@@ -253,9 +270,18 @@ class GigaChatConfig(BaseConfig):
                     ]
                     optional_params["function_call"] = {"name": schema_name}
                     optional_params["_structured_output"] = True
-                elif not (litellm.drop_params is True or drop_params is True):
+                elif "response_format" not in allowed_openai_params:
                     unmapped_format = as_str_mapping(request_params.get("response_format"))
-                    if unmapped_format is not None and unmapped_format.get("type") != "text":
+                    if unmapped_format is None or unmapped_format.get("type") == "text":
+                        continue
+                    if litellm.drop_params is True or drop_params is True:
+                        verbose_logger.warning(
+                            "Dropping unsupported response_format=%s for model=%s (drop_params=True) "
+                            "because gigachat does not support it.",
+                            dict(unmapped_format),
+                            model,
+                        )
+                    else:
                         raise litellm.UnsupportedParamsError(
                             status_code=400,
                             message=(
@@ -403,6 +429,11 @@ class GigaChatConfig(BaseConfig):
         ]:
             if key in optional_params:
                 request_data[key] = optional_params[key]
+
+        if "stop" in optional_params:
+            request_data["stop"] = optional_params["stop"]
+        if "response_format" in optional_params and not optional_params.get("_structured_output"):
+            request_data["response_format"] = optional_params["response_format"]
 
         if "functions" in optional_params:
             request_data["functions"] = optional_params["functions"]
