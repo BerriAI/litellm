@@ -1,6 +1,6 @@
 # The providers beside Anthropic whose own Messages endpoint serves every model they sell. The Rust
 # route serves and prices them, so a key with a budget is served too, unless the cost map has no row
-# for the model. A provider without an adapter in Rust goes to Python.
+# for the model. A provider without an adapter or prices in Rust goes to Python.
 config:
   model_list:
     - model_name: minimax
@@ -21,6 +21,10 @@ config:
     - model_name: tencent
       litellm_params:
         model: tencent/glm-5.4
+        api_key: provider-key
+    - model_name: edenai
+      litellm_params:
+        model: edenai/anthropic/claude-sonnet-5-5
         api_key: provider-key
     - model_name: openai
       litellm_params:
@@ -63,6 +67,13 @@ requests:
     headers: {authorization: Bearer sk-budget}
     body: {model: tencent, max_tokens: 16, messages: []}
     expect: rust
+
+  - name: eden ai, which Python prices
+    headers: {authorization: Bearer gateway-key}
+    body: {model: edenai, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: model_list.litellm_params.model of provider edenai
 
   - name: a minimax model the cost map has no row for
     headers: {authorization: Bearer gateway-key}
