@@ -210,6 +210,7 @@ fn merge_headers(
     (!merged.is_empty()).then_some(merged)
 }
 
+const ANTHROPIC_PROVIDER: &str = "anthropic";
 const FEDERATING_PROVIDER: &str = "anthropic";
 const AZURE_AI_PROVIDER: &str = "azure_ai";
 const ENABLE_TOKEN_REFRESH: &str = "enable_azure_ad_token_refresh";
@@ -811,9 +812,10 @@ impl MessagesPythonHost {
             arguments,
             custom_llm_provider.as_deref(),
             settled_headers,
-            custom_llm_provider
-                .as_deref()
-                .is_none_or(|provider| json_loader::provider(provider).is_none()),
+            settings.settings.deployment_passthrough.is_none()
+                && custom_llm_provider
+                    .as_deref()
+                    .is_none_or(|provider| json_loader::provider(provider).is_none()),
             &mut unencodable_request_header,
         )?;
         let azure = match custom_llm_provider.as_deref() {
@@ -852,6 +854,18 @@ impl MessagesPythonHost {
                         &requested,
                     ),
                     ..requested
+                }
+            }
+            None if settings.settings.deployment_passthrough.is_some() => {
+                let provider = custom_llm_provider.as_deref();
+                let model = without_provider_prefix(&model, provider);
+                // Python's config for a deployment's own endpoint reads the model map as Anthropic,
+                // while the handler gates these two params by the provider called.
+                let called = self.capabilities(py, model, provider)?;
+                MessagesModelCapabilities {
+                    supports_speed: called.supports_speed,
+                    known_non_reasoning: called.known_non_reasoning,
+                    ..self.capabilities(py, model, Some(ANTHROPIC_PROVIDER))?
                 }
             }
             None => {

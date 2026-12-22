@@ -99,18 +99,25 @@ async def test_provider_specific_headers_scoped_to_anthropic_reach_the_wire(serv
 
 
 @pytest.mark.asyncio
-async def test_headers_scoped_to_a_native_messages_route_never_reach_a_registry_host(server: RecordingServer) -> None:
+@pytest.mark.parametrize(
+    ("provider", "extra"),
+    (("aiand", {}), ("hosted_vllm", {"model_info": {"supported_endpoints": ["/v1/messages"]}})),
+)
+async def test_headers_scoped_to_a_native_messages_route_never_reach_a_passthrough_host(
+    server: RecordingServer, provider: str, extra: dict[str, object]
+) -> None:
     await call(
         server,
-        model="aiand/any-model",
+        model=f"{provider}/any-model",
         provider_specific_header=[
-            {"custom_llm_provider": "aiand", "extra_headers": {"x-scoped": "yes"}},
+            {"custom_llm_provider": provider, "extra_headers": {"x-scoped": "yes"}},
             {
-                "custom_llm_provider": "aiand",
+                "custom_llm_provider": provider,
                 "extra_headers": {"authorization": "Bearer caller", "x-native": "no"},
                 "native_anthropic_messages_only": True,
             },
         ],
+        **extra,
     )
 
     _, headers = sent(server)

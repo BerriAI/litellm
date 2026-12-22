@@ -27,7 +27,7 @@
   - their Python request code (`AnthropicMessagesConfig`, `AzureAnthropicMessagesConfig`, `JSONProviderAnthropicMessagesConfig`) stays as the live reference the parity suite runs the Python leg through, as Vertex and Bedrock keep theirs
   - a call the rules would send to Python (a `MESSAGES_PYTHON_FEATURES` feature or a raising detector) raises `UnsupportedParamsError` from the Python fallback in `litellm/messages/dispatch.py`, which names the detected features
   - other Messages providers keep the Python fallback
-- A Messages call targets `MESSAGES` only when its provider's own Messages config serves it. A deployment with no such config that lists `/v1/messages` in `model_info.supported_endpoints`, like a non-Claude `azure_ai` model, targets `MESSAGES_PASSTHROUGH`, which Python's OpenAI-compatible config forwards untranslated and which stays on Python. An `azure_ai` call bridged to Chat Completions or Responses stays on Python the same way
+- A Messages call targets `MESSAGES` only when its provider's own Messages config serves it. A deployment with no such config that lists `/v1/messages` in `model_info.supported_endpoints`, like a non-Claude `azure_ai` model, targets `MESSAGES_PASSTHROUGH`, forwarded untranslated to the deployment's own base. Rust serves it for `DEPLOYMENT_PASSTHROUGH_PROVIDERS`, with the flags `_deployment_passthrough` reads from `model_info`, and Python's OpenAI-compatible config serves it for every other provider. An `azure_ai` call bridged to Chat Completions or Responses stays on Python the same way
 - `catalog.RULES` is rollout policy with no tests of its own. Tests pass the rules they need, so check these invariants by review whenever `RULES` changes
 
 # Public entries

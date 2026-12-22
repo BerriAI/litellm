@@ -1,7 +1,9 @@
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_llms::ErrorDetail;
 use litellm_llms::dashscope::messages::transformation::DASHSCOPE_MESSAGES_CONFIG;
-use litellm_llms::openai_like::messages::transformation::json_provider_messages_config;
+use litellm_llms::openai_like::messages::{
+    deployment::deployment_messages_config, transformation::json_provider_messages_config,
+};
 use litellm_llms::opencode::messages::transformation::OPENCODE_GO_MESSAGES_CONFIG;
 use litellm_llms::tencent::messages::transformation::TENCENT_MESSAGES_CONFIG;
 use litellm_llms::{
@@ -22,7 +24,7 @@ use litellm_llms::{
 };
 use serde_json::{Map, Value};
 
-use super::Error;
+use super::{DeploymentPassthrough, Error};
 
 #[derive(Clone, Copy)]
 pub(crate) struct MessagesProvider {
@@ -90,6 +92,21 @@ pub(crate) fn messages_provider(provider: LlmProviders, model: &str) -> Option<M
         _ => json_provider_messages_config(provider.into(), model)?,
     };
     Some(MessagesProvider { provider, config })
+}
+
+/// The provider of a deployment that serves `/v1/messages` itself. Azure AI serves Claude under any
+/// deployment name, so its tool use ids are renamed before the first send, as Python does.
+pub(crate) fn deployment_provider(
+    provider: LlmProviders,
+    passthrough: DeploymentPassthrough,
+) -> MessagesProvider {
+    MessagesProvider {
+        provider,
+        config: deployment_messages_config(
+            passthrough.cache_control_ttl,
+            provider == LlmProviders::AzureAi,
+        ),
+    }
 }
 
 fn has_route_prefix(model: &str, prefix: &str) -> bool {

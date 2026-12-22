@@ -228,7 +228,7 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.is_empty())
 }
 
-fn with_lowercase_default_names(headers: Headers) -> Headers {
+pub(super) fn with_lowercase_default_names(headers: Headers) -> Headers {
     headers
         .into_iter()
         .map(|(name, value)| {

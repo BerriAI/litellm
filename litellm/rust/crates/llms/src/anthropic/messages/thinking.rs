@@ -540,11 +540,15 @@ fn disables_thinking(request: &MessagesRequest) -> bool {
     matches!(known_thinking(request), Some(ThinkingConfig::Disabled(_)))
 }
 
-fn goes_out_thinking(request: &MessagesRequest, capabilities: &MessagesModelCapabilities) -> bool {
+fn goes_out_thinking(request: &MessagesRequest, context: &ThinkingContext) -> bool {
     match known_thinking(request) {
         Some(ThinkingConfig::Enabled(_) | ThinkingConfig::Adaptive(_)) => true,
         Some(ThinkingConfig::Disabled(_) | ThinkingConfig::BetweenTools(_)) => false,
-        None => capabilities.thinking_always_on || capabilities.thinking_on_by_default,
+        None => {
+            context.capabilities.thinking_always_on
+                || context.capabilities.thinking_on_by_default
+                || context.deployment.thinking_always_on
+        }
     }
 }
 
@@ -552,7 +556,7 @@ fn edits_after_client_disabled_thinking(
     request: MessagesRequest,
     context: &ThinkingContext,
 ) -> MessagesRequest {
-    if goes_out_thinking(&request, &context.capabilities) {
+    if goes_out_thinking(&request, context) {
         return request;
     }
     MessagesRequest {
@@ -569,10 +573,14 @@ fn edits_after_client_disabled_thinking(
 }
 
 fn map_disabled_thinking(request: MessagesRequest, context: &ThinkingContext) -> MessagesRequest {
-    if !disables_thinking(&request) || !context.capabilities.thinking_always_on {
+    let always_on =
+        context.capabilities.thinking_always_on || context.deployment.thinking_always_on;
+    if !disables_thinking(&request) || !always_on {
         return request;
     }
-    if context.capabilities.supports_between_tools_thinking {
+    if context.capabilities.supports_between_tools_thinking
+        || context.deployment.supports_between_tools_thinking
+    {
         return MessagesRequest {
             params: MessagesOptionalParams {
                 thinking: Some(Recognized::Known(ThinkingConfig::BetweenTools(
@@ -712,7 +720,7 @@ fn translate_adaptive_effort_for_non_adaptive_model(
     context: &ThinkingContext,
 ) -> Result<MessagesRequest, Error> {
     let capabilities = &context.capabilities;
-    if capabilities.supports_adaptive_thinking {
+    if capabilities.supports_adaptive_thinking || context.deployment.supports_adaptive_thinking {
         return Ok(request);
     }
     let effort = known_effort(&request).cloned();
@@ -803,6 +811,10 @@ fn drop_incompatible_temperature_for_thinking(
         .temperature
         .as_ref()
         .is_some_and(|temperature| !is_one(temperature));
+    let legacy_thinking = matches!(known_thinking(&request), Some(ThinkingConfig::Enabled(_)));
+    if context.deployment.supports_adaptive_thinking && !legacy_thinking {
+        return request;
+    }
     let thinking_on = matches!(
         known_thinking(&request),
         Some(ThinkingConfig::Enabled(_) | ThinkingConfig::Adaptive(_))
@@ -850,7 +862,7 @@ mod tests {
     use rstest::{fixture, rstest};
 
     use super::*;
-    use crate::base_llm::messages::context::SupportedEffortTiers;
+    use crate::base_llm::messages::context::{DeploymentThinking, SupportedEffortTiers};
 
     const EFFORT_CHOICES: &str = "'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'none'";
 
@@ -875,6 +887,43 @@ mod tests {
         fields: Value,
     ) -> Result<MessagesRequest, Error> {
         translate_thinking(request(fields), &context(capabilities))
+    }
+
+    #[rstest]
+    #[case::always_on(
+        DeploymentThinking { thinking_always_on: true, ..Default::default() },
+        serde_json::json!({"thinking": {"type": "disabled"}, "context_management": {"edits": [{"type": "clear_thinking_20251015"}]}}),
+        serde_json::json!({"context_management": {"edits": [{"type": "clear_thinking_20251015"}]}}),
+    )]
+    #[case::between_tools(
+        DeploymentThinking { thinking_always_on: true, supports_between_tools_thinking: true, ..Default::default() },
+        serde_json::json!({"thinking": {"type": "disabled"}}),
+        serde_json::json!({"thinking": {"type": "between_tools"}}),
+    )]
+    #[case::adaptive(
+        DeploymentThinking { supports_adaptive_thinking: true, ..Default::default() },
+        serde_json::json!({"thinking": {"type": "adaptive"}, "output_config": {"effort": "max"}, "temperature": 0.5}),
+        serde_json::json!({"thinking": {"type": "adaptive"}, "output_config": {"effort": "max"}, "temperature": 0.5}),
+    )]
+    #[case::legacy_thinking_still_loses_its_temperature(
+        DeploymentThinking { supports_adaptive_thinking: true, ..Default::default() },
+        serde_json::json!({"thinking": {"type": "enabled", "budget_tokens": 2000}, "temperature": 0.5}),
+        serde_json::json!({"thinking": {"type": "enabled", "budget_tokens": 2000}}),
+    )]
+    fn a_deployments_own_thinking_flags_keep_what_its_endpoint_takes(
+        #[case] deployment: DeploymentThinking,
+        #[case] fields: Value,
+        #[case] expected: Value,
+    ) {
+        let context = ThinkingContext {
+            deployment,
+            drop_params: true,
+            ..context(MessagesModelCapabilities::default())
+        };
+        assert_eq!(
+            translate_thinking(request(fields), &context).unwrap(),
+            request(expected)
+        );
     }
 
     fn translate_dropping_params(

@@ -29,6 +29,7 @@ from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.llms.anthropic.messages.native.handler import _execute_pre_request_hooks
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.router import Router
+from litellm.rust_bridge.host import http_transport
 from litellm.types.utils import (
     ModelResponse,
     StandardLoggingPayloadErrorInformation,
@@ -1754,6 +1755,7 @@ async def test_messages_passthrough_reads_always_on_thinking_from_the_called_pro
     expected_thinking: dict[str, object] | None,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(http_transport, "sends_through_python", lambda *_: True)
     wire_model: Final = f"prefixed-thinking-{uuid.uuid4().hex}"
     router: Final = Router(
         model_list=[
@@ -1821,6 +1823,7 @@ async def test_messages_passthrough_keeps_clear_thinking_edits_for_an_always_on_
     keeps_edit: bool,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(http_transport, "sends_through_python", lambda *_: True)
     wire_model: Final = f"prefixed-thinking-{uuid.uuid4().hex}"
     context_management: Final = {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}
     router: Final = Router(
@@ -1929,6 +1932,7 @@ async def test_messages_passthrough_reads_reasoning_flags_from_the_called_deploy
     expected: tuple[object, object, object],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(http_transport, "sends_through_python", lambda *_: True)
     wire_model: Final = f"vllm-reasoning-{uuid.uuid4().hex}"
     router: Final = Router(
         model_list=[
@@ -4995,6 +4999,7 @@ async def test_messages_passthrough_keeps_dropping_disabled_thinking_when_only_b
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(http_transport, "sends_through_python", lambda *_: True)
     always_on_model: Final = f"always-on-thinking-{uuid.uuid4().hex}"
     monkeypatch.setattr(
         litellm,

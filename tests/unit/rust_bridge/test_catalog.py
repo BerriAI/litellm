@@ -274,10 +274,13 @@ def test_dashscope_and_opencode_go_target_messages_only_on_their_messages_api(
     assert messages_target(model, None, None, api_base) is expected
 
 
-def test_vertex_ai_messages_passthrough_stays_on_python() -> None:
-    context: Final = RouteContext(Route.MESSAGES, provider="vertex_ai", target=Target.MESSAGES_PASSTHROUGH)
+@pytest.mark.parametrize("model", ("azure_ai/Phi-4", "hosted_vllm/any-model", "groq/any-model"))
+def test_a_deployment_listing_messages_targets_the_passthrough(model: str) -> None:
+    from litellm.messages.dispatch import messages_target
 
-    assert catalog.decision(context) is Decision.PYTHON
+    target: Final = messages_target(model, None, {"supported_endpoints": ["/v1/messages"]}, None)
+
+    assert target is Target.MESSAGES_PASSTHROUGH
 
 
 def test_vertex_ai_claude_messages_has_no_python_fallback(monkeypatch: pytest.MonkeyPatch) -> None:

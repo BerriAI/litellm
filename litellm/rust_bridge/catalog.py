@@ -208,6 +208,10 @@ REGISTRY_MESSAGES_PROVIDERS: Final = frozenset(
     }
 )
 
+DEPLOYMENT_PASSTHROUGH_PROVIDERS: Final = frozenset(
+    {"azure_ai", "custom_openai", "hosted_vllm", "litellm_proxy", "openai", "openai_like"}
+)
+
 RULES: Final[Rules] = (
     RouteRule(Route.CHAT_COMPLETIONS, Rollout.PYTHON_ONLY, features=CHAT_PYTHON_FEATURES),
     RouteRule(Route.CHAT_COMPLETIONS, Rollout.PYTHON_ONLY),
@@ -216,9 +220,16 @@ RULES: Final[Rules] = (
     RouteRule(
         Route.MESSAGES,
         Rollout.PYTHON_ONLY,
-        targets=frozenset({Target.CHAT_COMPLETIONS, Target.RESPONSES, Target.MESSAGES_PASSTHROUGH}),
+        targets=frozenset({Target.CHAT_COMPLETIONS, Target.RESPONSES}),
     ),
     RouteRule(Route.MESSAGES, Rollout.PYTHON_ONLY, features=MESSAGES_PYTHON_FEATURES),
+    # Every other provider's deployment that lists /v1/messages in its model_info stays on Python.
+    RouteRule(
+        Route.MESSAGES,
+        Rollout.RUST_REQUIRED,
+        providers=DEPLOYMENT_PASSTHROUGH_PROVIDERS,
+        targets=frozenset({Target.MESSAGES_PASSTHROUGH}),
+    ),
     # Outside anthropic, these providers serve native Messages only for Claude, so the target, not the provider,
     # decides: their other models translate on Python, also when `_rust_only_refusal` has no target.
     RouteRule(
