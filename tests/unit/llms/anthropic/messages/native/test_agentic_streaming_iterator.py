@@ -314,6 +314,7 @@ def _build_hold_back_iterator(
     server_fulfilled_tool_names: frozenset = frozenset({"litellm_content_retrieve"}),
     custom_llm_provider: str = "anthropic",
     model: str = "claude-sonnet-4-20250514",
+    api_base: str | None = None,
 ) -> AgenticAnthropicStreamingIterator:
     return AgenticAnthropicStreamingIterator(
         completion_stream=stream,
@@ -324,7 +325,7 @@ def _build_hold_back_iterator(
         anthropic_messages_optional_request_params={},
         logging_obj=MagicMock(),
         custom_llm_provider=custom_llm_provider,
-        kwargs={},
+        kwargs={"api_base": api_base} if api_base else {},
         hold_back=True,
         server_fulfilled_tool_names=server_fulfilled_tool_names,
         ping_interval_seconds=ping_interval_seconds,
@@ -1199,22 +1200,18 @@ class TestAgenticStreamingIteratorHoldBack:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("custom_llm_provider", "model", "live_thinks", "expected_block_starts"),
+        ("custom_llm_provider", "model"),
         [
-            ("anthropic", "claude-sonnet-4-20250514", False, [(0, "text"), (1, "thinking"), (2, "text")]),
-            ("deepseek", "deepseek-reasoner", True, [(0, "thinking"), (1, "thinking"), (2, "text")]),
+            ("anthropic", "claude-sonnet-4-20250514"),
+            ("bedrock_mantle", "anthropic.claude-haiku-4-5"),
+            ("databricks", "databricks-claude-sonnet-4-5"),
         ],
-        ids=["live-part-had-no-thinking", "target-is-not-claude"],
     )
-    async def test_a_follow_up_keeps_its_thinking_when_no_two_responses_join_on_claude(
-        self, custom_llm_provider, model, live_thinks, expected_block_starts
-    ):
-        live = _text_then_tool_use_stream()
-        if live_thinks:
-            live[1:4] = _thinking_block(0, "Live thinking.")
+    async def test_a_follow_up_on_claude_drops_its_thinking_when_the_live_part_had_none(self, custom_llm_provider, model):
+        """Claude rejects the follow-up's thinking in the client's next request even with no live thinking beside it."""
         follow_up = _follow_up_stream_thinking_first(_thinking_block(0, "Follow-up thinking."))
         iterator = _build_hold_back_iterator(
-            MockAsyncStream(live),
+            MockAsyncStream(_text_then_tool_use_stream()),
             _hooks_returning(MockAsyncStream(follow_up)),
             custom_llm_provider=custom_llm_provider,
             model=model,
@@ -1222,7 +1219,36 @@ class TestAgenticStreamingIteratorHoldBack:
 
         events = _wire_events(await _drain_without_pings(iterator))
 
-        assert _block_starts(events) == expected_block_starts
+        assert _block_starts(events) == [(0, "text"), (1, "text")]
+        assert b"Follow-up thinking." not in b"".join(_compact_sse_event(event, data) for event, data in events)
+        assert [data["index"] for event, data in events if event == "content_block_stop"] == [0, 1]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("custom_llm_provider", "model", "api_base"),
+        [
+            ("deepseek", "deepseek-reasoner", None),
+            ("anthropic", "claude-sonnet-4-5", "https://api.deepseek.com/anthropic"),
+        ],
+        ids=["target-is-not-claude", "claude-name-on-a-host-that-replays-unsigned-thinking"],
+    )
+    async def test_a_follow_up_keeps_its_thinking_when_the_target_does_not_verify_signatures(
+        self, custom_llm_provider, model, api_base
+    ):
+        live = _text_then_tool_use_stream()
+        live[1:4] = _thinking_block(0, "Live thinking.")
+        follow_up = _follow_up_stream_thinking_first(_thinking_block(0, "Follow-up thinking."))
+        iterator = _build_hold_back_iterator(
+            MockAsyncStream(live),
+            _hooks_returning(MockAsyncStream(follow_up)),
+            custom_llm_provider=custom_llm_provider,
+            model=model,
+            api_base=api_base,
+        )
+
+        events = _wire_events(await _drain_without_pings(iterator))
+
+        assert _block_starts(events) == [(0, "thinking"), (1, "thinking"), (2, "text")]
         assert "Follow-up thinking." in [
             data["delta"]["thinking"] for event, data in events if data.get("delta", {}).get("type") == "thinking_delta"
         ]

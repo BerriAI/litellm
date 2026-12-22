@@ -10,8 +10,8 @@ follow-up response is chained as Phase 2 of the same iterator.
 In hold-back mode (``hold_back=True``) frames stream live until the first tool_use
 block or the frames that end the message, which are held behind keepalive pings while
 the hooks run. A follow-up then continues the same message (without its own thinking
-blocks when a Claude client already holds live thinking), a server-fulfilled tool_use the
-hooks did not replace fails the turn with an error frame, and otherwise the held frames replay.
+blocks when the target is Claude), a server-fulfilled tool_use the hooks did not replace
+fails the turn with an error frame, and otherwise the held frames replay.
 """
 
 import asyncio
@@ -26,7 +26,7 @@ from pydantic import TypeAdapter
 from litellm._logging import verbose_logger
 from litellm.constants import STREAM_SSE_KEEPALIVE_PING_BYTES
 from litellm.litellm_core_utils.core_helpers import has_attributes, loads_json_object
-from litellm.llms.anthropic.common_utils import is_claude_model_target
+from litellm.llms.anthropic.common_utils import verifies_claude_thinking_signatures
 from litellm.llms.anthropic.messages.native.streaming_iterator import (
     SSE_FRAME_TERMINATORS,
     sse_frame_event,
@@ -126,9 +126,9 @@ async def _continuing_message(
     """
     Continue the message the client is reading with the follow-up's frames.
 
-    With drop_thinking, the follow-up's own thinking blocks are dropped. Claude rejects a later request whose last
-    assistant message holds thinking blocks from two responses ("thinking ... blocks in the latest assistant
-    message cannot be modified"), so a client already holding live thinking must not receive the follow-up's.
+    With drop_thinking, the follow-up's own thinking blocks are dropped. Their signatures cover the follow-up's
+    conversation, which the client never holds, so Claude rejects them in the client's next request ("cannot be
+    modified" beside live thinking, "bound to a different conversation" on newer models).
     """
     dropped_indices: Final[list[int]] = []  # mutable-ok: grows as the follow-up streams its thinking blocks
     async with contextlib.aclosing(sse_frames(follow_up)) as frames:
@@ -412,7 +412,7 @@ class AgenticAnthropicStreamingIterator:
     def _ending_frames(self) -> AsyncIterator[bytes]:
         if self._follow_up_iterator is not None:
             return _continuing_message(
-                self._follow_up_iterator, self._live_block_count(), self._client_holds_claude_thinking()
+                self._follow_up_iterator, self._live_block_count(), self._target_verifies_thinking_signatures()
             )
         if self._buffer_holds_server_fulfilled_tool_use():
             verbose_logger.error(
@@ -428,10 +428,10 @@ class AgenticAnthropicStreamingIterator:
     def _live_block_count(self) -> int:
         return sum(1 for frame in self._collected_bytes[: self._live_frame_count] if _is_content_block_start(frame))
 
-    def _client_holds_claude_thinking(self) -> bool:
-        live_events: Final = (_frame_event(frame) for frame in self._collected_bytes[: self._live_frame_count])
-        return is_claude_model_target(self._custom_llm_provider, self._model) and any(
-            event is not None and _starts_thinking_block(event) for event in live_events
+    def _target_verifies_thinking_signatures(self) -> bool:
+        api_base: Final = self._kwargs.get("api_base")
+        return verifies_claude_thinking_signatures(
+            self._custom_llm_provider, self._model, api_base if isinstance(api_base, str) else None
         )
 
     def _buffer_holds_server_fulfilled_tool_use(self) -> bool:
