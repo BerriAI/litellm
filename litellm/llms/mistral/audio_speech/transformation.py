@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Final
 import httpx
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -64,8 +65,9 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
         "prompt_cache_key",
         "watermarking",
     )
-    FIELDS_REJECTED_BY_FIRST_GENERATION_MODELS: Final[frozenset[str]] = frozenset({"expressiveness", "phoneme_hints"})
-    FIRST_GENERATION_MODELS: Final[frozenset[str]] = frozenset({"voxtral-mini-tts-2603", "voxtral-mini-tts-latest"})
+    COST_MAP_FLAG_BY_FIELD: Final[MappingProxyType[str, str]] = MappingProxyType(
+        {"expressiveness": "mistral_supports_expressiveness", "phoneme_hints": "mistral_supports_phoneme_hints"}
+    )
 
     def get_supported_openai_params(
         self, model: str
@@ -106,9 +108,8 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
         }
         caller_kwargs: Final = kwargs or {}
         dropped_fields: Final = (
-            self.FIELDS_REJECTED_BY_FIRST_GENERATION_MODELS
-            if model.removeprefix("mistral/") in self.FIRST_GENERATION_MODELS
-            and (drop_params or drops_unsupported_params(caller_kwargs.get("drop_params")))
+            self._fields_the_cost_map_marks_unsupported(model)
+            if drop_params or drops_unsupported_params(caller_kwargs.get("drop_params"))
             else frozenset[str]()
         )
         forwarded_params: Final = {
@@ -117,6 +118,15 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
             if key not in dropped_fields and (value := caller_kwargs.get(key)) is not None
         }
         return mapped_voice, {**mapped_params, **forwarded_params}
+
+    def _fields_the_cost_map_marks_unsupported(self, model: str) -> frozenset[str]:
+        try:
+            row: Final = _JSON_OBJECT.validate_python(
+                model_cost_table.published().get(f"mistral/{model.removeprefix('mistral/')}")
+            )
+        except ValidationError:
+            return frozenset()
+        return frozenset(field for field, flag in self.COST_MAP_FLAG_BY_FIELD.items() if row.get(flag) is False)
 
     def validate_environment(
         self,

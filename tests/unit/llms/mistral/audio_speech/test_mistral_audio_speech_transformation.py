@@ -348,7 +348,7 @@ _ALL_VOICE_OPTIONS: Final = {
 
 
 @pytest.mark.parametrize("model", ["voxtral-mini-tts-2603", "voxtral-mini-tts-latest"])
-def test_speech_with_drop_params_leaves_out_the_options_first_generation_models_reject(model: str):
+def test_speech_with_drop_params_leaves_out_the_options_the_cost_map_marks_unsupported(model: str):
     body: Final = _speech_body_sent_to_mistral(model, drop_params=True, **_ALL_VOICE_OPTIONS)
     assert {key: body.get(key) for key in _ALL_VOICE_OPTIONS} == {
         "expressiveness": None,
@@ -360,9 +360,9 @@ def test_speech_with_drop_params_leaves_out_the_options_first_generation_models_
 
 @pytest.mark.parametrize(
     ("model", "drop_params"),
-    [("voxtral-mini-tts-2603", False), ("voxtral-mini-tts-3-0", True), ("voxtral-mini-tts-4-0", True)],
+    [("voxtral-mini-tts-2603", False), ("voxtral-mini-tts-3-0", True), ("voxtral-mini-tts-not-in-the-cost-map", True)],
 )
-def test_speech_sends_every_voice_option_unless_drop_params_is_set_on_a_first_generation_model(
+def test_speech_sends_every_voice_option_unless_drop_params_is_set_and_the_cost_map_marks_it_unsupported(
     model: str, drop_params: bool
 ):
     body: Final = _speech_body_sent_to_mistral(model, drop_params=drop_params, **_ALL_VOICE_OPTIONS)
