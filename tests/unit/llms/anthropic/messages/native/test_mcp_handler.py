@@ -814,6 +814,34 @@ async def test_a_replayed_turn_leaves_mcp_blocks_the_gateway_did_not_run_untouch
 
 
 @pytest.mark.asyncio
+async def test_a_replayed_turn_keeps_the_clients_cache_breakpoints_on_the_gateway_call() -> None:
+    breakpoint: Final = {"type": "ephemeral"}
+    history: Final = (
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": [
+                {**SURFACED_ADD_CALL, "cache_control": breakpoint},
+                {**SURFACED_ADD_RESULT, "cache_control": breakpoint},
+                CLIENT_READ_CALL,
+            ],
+        },
+        {"role": "user", "content": [CLIENT_READ_RESULT]},
+    )
+
+    sent: Final = await _history_the_model_gets([MCP_REFERENCE, READ_TOOL], history)
+
+    assert isinstance(sent, list)
+    assert sent[1:] == [
+        {"role": "assistant", "content": [{**GATEWAY_ADD_CALL, "cache_control": breakpoint}, CLIENT_READ_CALL]},
+        {
+            "role": "user",
+            "content": [{**_result_for_the_model("toolu_add", "5"), "cache_control": breakpoint}, CLIENT_READ_RESULT],
+        },
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_replayed_turn_drops_a_gateway_call_that_lost_its_result() -> None:
     history: Final = (
         {"role": "user", "content": "hi"},

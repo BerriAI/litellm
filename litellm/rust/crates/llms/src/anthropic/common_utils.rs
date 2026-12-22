@@ -1088,6 +1088,7 @@ fn replayed_gateway_call(block: ContentBlock) -> ContentBlock {
         id: model_tool_use_id(block.id),
         name: block.name,
         input: Some(block.input.unwrap_or_else(|| json!({}))),
+        cache_control: block.cache_control,
         ..ContentBlock::default()
     }
 }
@@ -1098,6 +1099,7 @@ fn replayed_gateway_result(block: ContentBlock) -> ContentBlock {
         block_type: Some(Recognized::Known(ContentBlockType::ToolResult)),
         tool_use_id: model_tool_use_id(block.tool_use_id),
         content: Some(block.content.unwrap_or_else(|| json!([]))),
+        cache_control: block.cache_control,
         extra: serde_json::Map::from_iter([("is_error".to_owned(), Value::Bool(is_error))]),
         ..ContentBlock::default()
     }

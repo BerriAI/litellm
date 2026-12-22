@@ -80,6 +80,10 @@ def _blocks_of_round(
     return tuple(block for block in blocks if _round_of(block, answered) == round_)
 
 
+def _cache_breakpoint(block: Mapping[str, object]) -> Mapping[str, object]:
+    return {"cache_control": block["cache_control"]} if "cache_control" in block else {}
+
+
 def _round(blocks: Sequence[Mapping[str, object]], answered: frozenset[object]) -> _Round:
     return _Round(
         calls=tuple(
@@ -88,6 +92,7 @@ def _round(blocks: Sequence[Mapping[str, object]], answered: frozenset[object]) 
                 "id": _model_id(block.get("id")),
                 "name": block.get("name"),
                 "input": block.get("input", {}),
+                **_cache_breakpoint(block),
             }
             if _is_surfaced_call(block)
             else block
@@ -100,6 +105,7 @@ def _round(blocks: Sequence[Mapping[str, object]], answered: frozenset[object]) 
                 "tool_use_id": _model_id(block.get("tool_use_id")),
                 "content": block.get("content", []),
                 "is_error": block.get("is_error") is True,
+                **_cache_breakpoint(block),
             }
             for block in blocks
             if _is_answer(block, answered)

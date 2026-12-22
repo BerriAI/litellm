@@ -346,6 +346,26 @@ mod tests {
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}]}
         ]),
     )]
+    #[case::mcp_gateway_call_with_the_clients_cache_breakpoints(
+        json!([
+            {"role": "assistant", "content": [
+                {"type": "mcp_tool_use", "id": "litellm_mcp_0_toolu_add", "name": "add", "server_name": "math", "input": {"a": 2, "b": 3}, "cache_control": {"type": "ephemeral"}},
+                {"type": "mcp_tool_result", "tool_use_id": "litellm_mcp_0_toolu_add", "is_error": false, "content": [{"type": "text", "text": "5"}], "cache_control": {"type": "ephemeral"}},
+                {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {}}
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}]}
+        ]),
+        json!([
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_add", "name": "add", "input": {"a": 2, "b": 3}, "cache_control": {"type": "ephemeral"}},
+                {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_add", "content": [{"type": "text", "text": "5"}], "is_error": false, "cache_control": {"type": "ephemeral"}},
+                {"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}
+            ]}
+        ]),
+    )]
     #[case::mcp_gateway_call_that_lost_its_result(
         json!([
             {"role": "assistant", "content": [
