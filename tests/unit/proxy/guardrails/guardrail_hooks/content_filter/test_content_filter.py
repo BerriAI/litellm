@@ -1208,6 +1208,33 @@ class TestContentFilterGuardrail:
             await self._collect_streamed_text(guardrail, chunks, {})
 
     @pytest.mark.asyncio
+    async def test_streaming_hook_trims_a_long_unbroken_word_when_no_exceptions_are_loaded(self):
+        scanned_lengths: Final[list[int]] = []
+
+        class RecordingGuardrail(ContentFilterGuardrail):
+            def _filter_single_text(
+                self,
+                text: str,
+                detections: list[ContentFilterDetection] | None = None,
+                excused_categories: frozenset[str] = frozenset(),
+            ) -> str:
+                scanned_lengths.append(len(text))
+                return super()._filter_single_text(text, detections=detections, excused_categories=excused_categories)
+
+        guardrail: Final = RecordingGuardrail(
+            guardrail_name="test-streaming-unbroken-word",
+            blocked_words=[BlockedWord(keyword="kumquat", action=ContentFilterAction.BLOCK)],
+            event_hook=GuardrailEventHooks.post_call,
+        )
+        chunk: Final = "0123456789" * 4
+        chunks: Final = [chunk] * 200
+
+        streamed: Final = await self._collect_streamed_text(guardrail, chunks, {})
+
+        assert streamed == chunk * 200
+        assert max(scanned_lengths) <= 2 * CONTENT_FILTER_STREAMING_SCAN_CONTEXT_CHARS + len(chunk) + 1
+
+    @pytest.mark.asyncio
     async def test_streaming_hook_retries_refused_cut_once_per_context_length(self):
         """
         A single URL that keeps growing crosses every proposed cut, so no cut is

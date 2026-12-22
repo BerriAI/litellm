@@ -250,6 +250,7 @@ class _StreamedScanPlan:
     context_chars: int
     holdback_chars: int
     conditional_words: tuple[str, ...]
+    cut_between_words: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -2241,6 +2242,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                 for config in self.conditional_categories.values()
                 for word in (*config["identifier_words"], *config["block_words"])
             ),
+            cut_between_words=any(category.exceptions for category in self.loaded_categories.values()),
         )
 
     @staticmethod
@@ -2256,8 +2258,8 @@ class ContentFilterGuardrail(CustomGuardrail):
         """
         Bound the per-choice buffer rescanned on every streamed chunk.
 
-        Once the buffer exceeds twice the scan context, drop everything before the last
-        non-word character that leaves at least a context-sized tail, provided no unfinished conditional sentence would leave the buffer,
+        Once the buffer exceeds twice the scan context, drop everything but a context-sized
+        tail, moved back to start at a non-word character when exception phrases are loaded, provided no unfinished conditional sentence would leave the buffer,
         the two halves mask to the same output as the whole (so no match or phrase straddles
         the cut), and the dropped prefix has already been yielded. A category an exception
         phrase in the dropped prefix excuses stays excused for the rest of the stream.
@@ -2268,8 +2270,9 @@ class ContentFilterGuardrail(CustomGuardrail):
         if len(state.buffered_text) <= max(2 * plan.context_chars, state.next_trim_len):
             return state
         deferred: Final = replace(state, next_trim_len=len(state.buffered_text) + plan.context_chars)
-        cut: Final = _word_safe_cut(
-            state.buffered_text, len(state.buffered_text) - plan.context_chars, plan.context_chars // 2
+        end: Final = len(state.buffered_text) - plan.context_chars
+        cut: Final = (
+            _word_safe_cut(state.buffered_text, end, plan.context_chars // 2) if plan.cut_between_words else end
         )
         if cut is None:
             return deferred
