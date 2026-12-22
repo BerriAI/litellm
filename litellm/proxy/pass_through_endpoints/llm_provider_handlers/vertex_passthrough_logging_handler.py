@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, cast
 from urllib.parse import parse_qs, urlparse
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -56,6 +56,7 @@ from litellm.types.utils import (
     SpecialEnums,
     StandardPassThroughResponseObject,
     TextCompletionResponse,
+    Usage,
 )
 
 vertex_search_api_config: Final = VertexSearchAPIVectorStoreConfig()
@@ -84,6 +85,22 @@ DISCOVERY_RANK_URL: Final = re.compile(
     r"https://discoveryengine\.googleapis\.com/v1(?:beta|alpha)?/projects/[^/?#]+/locations/[^/?#]+/"
     r"rankingConfigs/[^/?#]+:rank(?:[?#]|$)"
 )
+# Decisions API: Vertex `/v1[beta1]/projects/{p}/locations/{l}/decisions` (also the `decisions:create` verb) and
+# AI Studio `/v1beta/decisions`. The model is in the request body, usage in the response's `usage` block.
+_DECISIONS_PATH: Final = re.compile(r"/decisions(?::create)?/?$")
+
+
+class _DecisionsUsage(BaseModel):
+    model_config = ConfigDict(extra="allow", frozen=True, strict=True, hide_input_in_errors=True)
+    total_input_tokens: int = Field(ge=0)
+    total_output_tokens: int = Field(default=0, ge=0)
+
+
+class _DecisionsResponse(BaseModel):
+    model_config = ConfigDict(extra="allow", frozen=True, hide_input_in_errors=True)
+    usage: _DecisionsUsage
+
+
 _VERTEX_INTERACTIONS_PATH: Final = re.compile(r"/projects/[^/]+/locations/[^/]+/interactions/?$")
 _INTERACTION_ITEM_PATH: Final = re.compile(r"/interactions/([^/]+)/?$")
 _PENDING_INTERACTION_STATUSES: Final = frozenset({"queued", "in_progress"})
@@ -388,16 +405,16 @@ class VertexPassthroughLoggingHandler:
         **kwargs: object,
     ) -> PassThroughEndpointLoggingTypedDict:
         vertex_location: Final = _record_vertex_location(logging_obj, url_route)
-        if DISCOVERY_RANK_URL.match(url_route):
-            if request_body is None:
-                return {"result": None, "kwargs": kwargs}
-            rank_model: Final = request_body.get("model") or VertexAIRerankConfig.DEFAULT_MODEL
-            if not isinstance(rank_model, str):
-                return {"result": None, "kwargs": kwargs}
-            cost: Final = sum(rerank_cost(rank_model, "vertex_ai", VertexAIRerankConfig.billed_units(request_body)))
-            billing: Final = {"response_cost": cost, "custom_llm_provider": "vertex_ai", "model": rank_model}
-            logging_obj.model_call_details.update(billing)
-            return {"result": None, "kwargs": {**kwargs, **billing}}
+        billed_from_body: Final = VertexPassthroughLoggingHandler._request_body_billed_route(
+            httpx_response=httpx_response,
+            logging_obj=logging_obj,
+            url_route=url_route,
+            kwargs=kwargs,
+            request_body=request_body,
+            vertex_location=vertex_location,
+        )
+        if billed_from_body is not None:
+            return billed_from_body
         if VertexPassthroughLoggingHandler.is_interactions_route(url_route):
             return VertexPassthroughLoggingHandler.interactions_passthrough_handler(
                 httpx_response=httpx_response,
@@ -763,6 +780,84 @@ class VertexPassthroughLoggingHandler:
         else:
             parts: Final = require_get(request_body.get("content", {})).get("parts", [])
             return joined(" ", (require_get(part).get("text", "") for part in iter_items(parts)))
+
+    @staticmethod
+    def is_decisions_route(url_route: str) -> bool:
+        return _DECISIONS_PATH.search(urlparse(url_route).path) is not None
+
+    @staticmethod
+    def _decisions_usage(httpx_response: httpx.Response) -> Usage | None:
+        """`usage.total_input_tokens` / `usage.total_output_tokens` of a Decisions response, None if absent or malformed."""
+        try:
+            usage: Final = _DecisionsResponse.model_validate_json(httpx_response.content).usage
+        except ValidationError:
+            return None
+        return Usage(
+            prompt_tokens=usage.total_input_tokens,
+            completion_tokens=usage.total_output_tokens,
+            total_tokens=usage.total_input_tokens + usage.total_output_tokens,
+        )
+
+    @staticmethod
+    def _request_body_billed_route(
+        httpx_response: httpx.Response,
+        logging_obj: LiteLLMLoggingObj,
+        url_route: str,
+        kwargs: Mapping[str, object],
+        request_body: Mapping[str, object] | None,
+        vertex_location: str | None,
+    ) -> PassThroughEndpointLoggingTypedDict | None:
+        """Routes whose model comes from the request body (Discovery Engine rank, Decisions API).
+
+        None when the route is neither, so the caller tries the URL-model routes next."""
+        if DISCOVERY_RANK_URL.match(url_route):
+            rank_model: Final = (
+                None if request_body is None else request_body.get("model") or VertexAIRerankConfig.DEFAULT_MODEL
+            )
+            if request_body is None or not isinstance(rank_model, str):
+                return {"result": None, "kwargs": dict(kwargs)}
+            cost: Final = sum(rerank_cost(rank_model, "vertex_ai", VertexAIRerankConfig.billed_units(request_body)))
+            billing: Final = {"response_cost": cost, "custom_llm_provider": "vertex_ai", "model": rank_model}
+            logging_obj.model_call_details.update(billing)
+            return {"result": None, "kwargs": {**kwargs, **billing}}
+        if not VertexPassthroughLoggingHandler.is_decisions_route(url_route):
+            return None
+        return VertexPassthroughLoggingHandler._handle_decisions_response(
+            httpx_response=httpx_response,
+            logging_obj=logging_obj,
+            url_route=url_route,
+            kwargs=kwargs,
+            request_body=request_body,
+            vertex_location=vertex_location,
+        )
+
+    @staticmethod
+    def _handle_decisions_response(
+        httpx_response: httpx.Response,
+        logging_obj: LiteLLMLoggingObj,
+        url_route: str,
+        kwargs: Mapping[str, object],
+        request_body: Mapping[str, object] | None,
+        vertex_location: str | None,
+    ) -> PassThroughEndpointLoggingTypedDict:
+        """Handle Decisions API responses (Gemini Decision models), priced like the `/v1/decisions` route."""
+        requested_model: Final = None if request_body is None else request_body.get("model")
+        usage: Final = VertexPassthroughLoggingHandler._decisions_usage(httpx_response)
+        if not isinstance(requested_model, str) or not requested_model or usage is None:
+            return {"result": None, "kwargs": dict(kwargs)}
+        model: Final = requested_model.removeprefix("models/")
+        custom_llm_provider: Final = VertexPassthroughLoggingHandler._get_custom_llm_provider(url_route, logging_obj)
+        litellm_model_response: Final = ModelResponse(model=model, usage=usage)
+        response_cost: Final = litellm.completion_cost(
+            completion_response=litellm_model_response,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            call_type="decisions",
+            vertex_location=vertex_location if custom_llm_provider == "vertex_ai" else None,
+        )
+        billing: Final = {"response_cost": response_cost, "custom_llm_provider": custom_llm_provider, "model": model}
+        logging_obj.model_call_details.update(billing)
+        return {"result": litellm_model_response, "kwargs": {**kwargs, **billing}}
 
     @staticmethod
     def _handle_embed_content_response(

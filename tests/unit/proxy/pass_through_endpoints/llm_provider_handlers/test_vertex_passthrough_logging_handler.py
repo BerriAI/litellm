@@ -974,3 +974,103 @@ def test_vertex_lyria_stream_interactions_bills_audio_outputs_once_across_deltas
         assert isinstance(result, ModelResponse)
         assert result.usage.total_tokens == _LYRIA_USAGE["total_tokens"]
         assert logging_obj.response_cost_calculator(result=result) == pytest.approx(expected_cost)
+
+
+_DECISIONS_BODY: Final = {
+    "model": "gemini-decision-2",
+    "input": "Customer: my order arrived broken, I want my money back.",
+    "questions": {"q": {"type": "noul", "instructions": "Is the customer asking for a refund?"}},
+}
+_DECISIONS_RESPONSE: Final = {
+    "answers": {"q": {"type": "noul", "noul": 0.99, "confidence": 0.99}},
+    "usage": {
+        "total_tokens": 100,
+        "total_input_tokens": 100,
+        "input_tokens_by_modality": [{"modality": "text", "tokens": 100}],
+        "total_output_tokens": 0,
+    },
+}
+
+
+def _handle_decisions(
+    url_route: str, payload: object, request_body: dict[str, object] | None = _DECISIONS_BODY
+) -> tuple[PassThroughEndpointLoggingTypedDict, Logging]:
+    logging_obj: Final = Logging(
+        model="unknown",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="pass_through_endpoint",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-1",
+        function_id="fn-1",
+    )
+    logging_obj.optional_params = {}
+    response: Final = httpx.Response(200, json=payload)
+    result: Final = VertexPassthroughLoggingHandler.vertex_passthrough_handler(
+        httpx_response=response,
+        logging_obj=logging_obj,
+        url_route=url_route,
+        result=response.text,
+        start_time=datetime(2026, 1, 1),
+        end_time=datetime(2026, 1, 1),
+        cache_hit=False,
+        request_body=request_body,
+    )
+    return result, logging_obj
+
+
+@pytest.mark.parametrize(
+    ("url_route", "uplift"),
+    [
+        ("https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/decisions", 1.0),
+        ("https://aiplatform.googleapis.com/v1/projects/p/locations/global/decisions", 1.0),
+        ("https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/decisions:create", 1.0),
+        (
+            "https://aiplatform.eu.rep.googleapis.com/v1beta1/projects/p/locations/eu/decisions",
+            litellm.model_cost["vertex_ai/gemini-decision-2"]["regional_endpoint_uplift_multiplier"],
+        ),
+    ],
+)
+def test_vertex_decisions_passthrough_records_usage_and_spend(url_route: str, uplift: float) -> None:
+    result, logging_obj = _handle_decisions(url_route, _DECISIONS_RESPONSE)
+
+    assert isinstance(result["result"], ModelResponse)
+    assert result["result"].usage.prompt_tokens == 100
+    assert result["result"].usage.completion_tokens == 0
+    assert result["kwargs"]["model"] == "gemini-decision-2"
+    assert result["kwargs"]["custom_llm_provider"] == "vertex_ai"
+    assert result["kwargs"]["response_cost"] == pytest.approx(
+        100 * litellm.model_cost["vertex_ai/gemini-decision-2"]["input_cost_per_token"] * uplift
+    )
+    assert logging_obj.model_call_details["response_cost"] == result["kwargs"]["response_cost"]
+
+
+def test_gemini_api_decisions_passthrough_bills_the_gemini_price() -> None:
+    result, _ = _handle_decisions("https://generativelanguage.googleapis.com/v1beta/decisions", _DECISIONS_RESPONSE)
+
+    assert result["kwargs"]["custom_llm_provider"] == "gemini"
+    assert result["kwargs"]["response_cost"] == pytest.approx(
+        100 * litellm.model_cost["gemini/gemini-decision-2"]["input_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("payload", "request_body"),
+    [
+        ({"answers": {"q": {"type": "noul", "noul": 0.5}}}, _DECISIONS_BODY),
+        ({**_DECISIONS_RESPONSE, "usage": {"total_input_tokens": "100"}}, _DECISIONS_BODY),
+        ({**_DECISIONS_RESPONSE, "usage": {"total_input_tokens": -1}}, _DECISIONS_BODY),
+        (["not", "an", "object"], _DECISIONS_BODY),
+        (_DECISIONS_RESPONSE, {"input": "no model"}),
+        (_DECISIONS_RESPONSE, None),
+    ],
+)
+def test_decisions_passthrough_without_usable_usage_or_model_is_left_unpriced(
+    payload: object, request_body: dict[str, object] | None
+) -> None:
+    result, _ = _handle_decisions(
+        "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/decisions", payload, request_body
+    )
+
+    assert result["result"] is None
+    assert "response_cost" not in result["kwargs"]
