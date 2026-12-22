@@ -19243,6 +19243,7 @@
         "supports_native_streaming": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "supports_response_schema": true,
         "supports_vision": false
     },
     "cysuo/glm-5.1": {
@@ -19266,6 +19267,7 @@
         "supports_native_streaming": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "supports_response_schema": true,
         "supports_vision": false
     },
     "cysuo/glm-5.2": {

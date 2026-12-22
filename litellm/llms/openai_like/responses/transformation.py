@@ -6,13 +6,35 @@ Inherits everything from OpenAIResponsesAPIConfig; subclasses only override
 provider-specific resolution (slug, API key env var, base URL).
 """
 
-from typing import Final
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Final
+
+from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.openai import ResponsesAPIStreamEvents, ResponsesAPIStreamingResponse
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
+
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+
+_OUTPUT_ITEM_EVENTS: Final = frozenset(
+    (ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED.value, ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE.value)
+)
+_JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
+
+
+def _with_message_content(parsed_chunk: Mapping[str, object]) -> Mapping[str, object]:
+    raw_item: Final = parsed_chunk.get("item")
+    if parsed_chunk.get("type") not in _OUTPUT_ITEM_EVENTS or not isinstance(raw_item, dict):
+        return parsed_chunk
+    item: Final = _JSON_OBJECT.validate_python(raw_item)
+    if item.get("type") != "message" or "content" in item:
+        return parsed_chunk
+    return {**parsed_chunk, "item": {**item, "content": []}}
 
 
 class OpenAILikeResponsesConfig(OpenAIResponsesAPIConfig):
@@ -49,3 +71,15 @@ class OpenAILikeResponsesConfig(OpenAIResponsesAPIConfig):
         if not api_base:
             raise ValueError("api_base is required for openai_like provider")
         return join_api_base(api_base, "responses")
+
+    def transform_streaming_response(
+        self,
+        model: str,
+        parsed_chunk: Mapping[str, object],
+        logging_obj: "LiteLLMLoggingObj",
+    ) -> ResponsesAPIStreamingResponse:
+        return super().transform_streaming_response(  # pyright: ignore[reportUnknownMemberType]  # base takes an untyped dict
+            model=model,
+            parsed_chunk=dict(_with_message_content(parsed_chunk)),
+            logging_obj=logging_obj,
+        )

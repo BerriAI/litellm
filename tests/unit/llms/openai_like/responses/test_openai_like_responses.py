@@ -6,6 +6,8 @@ import os
 import sys
 from unittest.mock import patch
 
+import pytest
+
 
 sys.path.insert(
     0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../.."))
@@ -321,3 +323,79 @@ class TestProviderConfigManagerResponsesAPI:
                 JSONProviderRegistry._providers["perplexity"] = original
             else:
                 del JSONProviderRegistry._providers["perplexity"]
+
+
+class TestStreamedMessageItemContent:
+    """A provider that streams a message item without its content list still gives OpenAI clients a valid message."""
+
+    def _config(self):
+        from litellm.llms.openai_like.dynamic_config import (
+            create_responses_config_class,
+        )
+        from litellm.llms.openai_like.json_loader import SimpleProviderConfig
+
+        provider = SimpleProviderConfig(
+            "test_stream_items",
+            {
+                "base_url": "https://api.teststream.com/v1",
+                "api_key_env": "TEST_STREAM_API_KEY",
+                "supported_endpoints": ["/v1/responses"],
+            },
+        )
+        return create_responses_config_class(provider)()
+
+    def _client_view(self, item: dict, event_type: str):
+        from unittest.mock import MagicMock
+
+        from openai.types.responses import ResponseStreamEvent
+        from pydantic import TypeAdapter
+
+        event = self._config().transform_streaming_response(
+            model="test-model",
+            parsed_chunk={
+                "type": event_type,
+                "sequence_number": 12,
+                "output_index": 1,
+                "item": item,
+            },
+            logging_obj=MagicMock(),
+        )
+        return TypeAdapter(ResponseStreamEvent).validate_json(
+            event.model_dump_json(exclude_none=True)
+        )
+
+    @pytest.mark.parametrize(
+        "event_type", ["response.output_item.added", "response.output_item.done"]
+    )
+    def test_message_item_without_content_reaches_the_client_with_an_empty_content_list(
+        self, event_type
+    ):
+        seen = self._client_view(
+            {
+                "id": "msg-ap6tsd5a6h",
+                "type": "message",
+                "status": "in_progress",
+                "role": "assistant",
+            },
+            event_type,
+        )
+
+        assert seen.type == event_type
+        assert seen.item.type == "message"
+        assert seen.item.content == []
+
+    def test_message_item_keeps_the_content_the_provider_sent(self):
+        seen = self._client_view(
+            {
+                "id": "msg-1",
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [
+                    {"type": "output_text", "text": "1 2 3", "annotations": []}
+                ],
+            },
+            "response.output_item.done",
+        )
+
+        assert [part.text for part in seen.item.content] == ["1 2 3"]
