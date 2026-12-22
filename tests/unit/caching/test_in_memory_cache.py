@@ -137,8 +137,9 @@ def _response_cache(monkeypatch: pytest.MonkeyPatch, max_size_per_item: int) -> 
         lambda payload: {payload},
         lambda payload: {"response": _Reply(content=payload)},
         lambda payload: payload,
+        lambda payload: {"response": _Opaque(payload)},
     ],
-    ids=["dict", "list", "non_json_keys", "set", "nested_model", "string"],
+    ids=["dict", "list", "non_json_keys", "set", "nested_model", "string", "plain_object"],
 )
 def test_response_cache_max_size_per_item_counts_what_a_value_holds(
     monkeypatch: pytest.MonkeyPatch, wrap: Callable[[str], object]
@@ -190,6 +191,35 @@ def test_redis_response_cache_in_memory_tier_does_not_keep_an_oversized_response
     in_memory_tier.set_cache(key="oversized-response", value={"timestamp": 0.0, "response": "a" * 1024 * oversized_kb})
 
     assert in_memory_tier.get_cache(key="oversized-response") is None
+
+
+def test_response_cache_counts_a_quote_heavy_reply_at_its_real_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    response_cache: Final = _response_cache(monkeypatch, max_size_per_item=8)
+    reply: Final = {"timestamp": 0.0, "response": json.dumps({"content": '"' * 3500})}
+
+    response_cache.set_cache(key="reply", value=reply)
+
+    assert response_cache.get_cache(key="reply") == reply
+
+
+def test_in_memory_cache_outside_the_response_cache_keeps_the_old_value_on_a_rejected_overwrite() -> None:
+    in_memory_cache: Final = InMemoryCache(max_size_per_item=1)
+    in_memory_cache.set_cache(key="key", value="old")
+
+    in_memory_cache.set_cache(key="key", value="a" * 1024 * 1100)
+
+    assert in_memory_cache.get_cache(key="key") == "old"
+
+
+class _Opaque:
+    def __init__(self, payload: str) -> None:
+        self.payload: Final = payload
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _Opaque) and other.payload == self.payload
+
+    def __hash__(self) -> int:
+        return hash(self.payload)
 
 
 class _Reply(BaseModel, frozen=True):

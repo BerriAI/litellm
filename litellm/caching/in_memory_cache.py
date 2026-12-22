@@ -14,6 +14,7 @@ import json
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
@@ -29,37 +30,50 @@ from .base_cache import BaseCache
 
 DEFAULT_MAX_SIZE_IN_MEMORY: Final = 200
 _UNTYPED_VALUE: Final = TypeAdapter(object)
-_UNTYPED_MEMBERS: Final = TypeAdapter(list[object])
+_SCALAR_BYTES: Final = 8
 
 
-def _json_default(value: object) -> object:
-    if isinstance(value, (bytes, bytearray)):
-        return "0" * len(value)
-    if isinstance(value, (set, frozenset)):
-        return _UNTYPED_MEMBERS.validate_python(value)
+def _as_collection(value: object) -> Iterable[object] | None:
+    if isinstance(value, (list, tuple, set, frozenset, deque)):
+        return value  # pyright: ignore[reportUnknownVariableType]  # isinstance cannot name the item type
+    return None
+
+
+def _attributes(value: object) -> Mapping[str, object] | None:
     if isinstance(value, BaseModel):
-        return value.model_dump(mode="json", warnings=False)
+        return {**value.__dict__, **(value.model_extra or {})}
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {field.name: getattr(value, field.name) for field in dataclasses.fields(value)}
-    return type(value).__name__
-
-
-def _serialize(value: object) -> str:
     try:
-        if isinstance(value, BaseModel):
-            return value.model_dump_json(warnings=False)
-        return json.dumps(value, default=_json_default, ensure_ascii=False)
-    except (TypeError, ValueError, RecursionError):
-        return repr(value)
+        return value.__dict__
+    except AttributeError:
+        return None
 
 
-def serialized_size_kb(value: object) -> float:
-    if isinstance(value, (bool, int, float)) or hasattr(value, "isoformat"):
-        return 0.0
+def _content_bytes(value: object, ancestors: frozenset[int]) -> int:
+    if isinstance(value, str):
+        return len(value) if value.isascii() else len(value.encode("utf-8", errors="replace"))
     if isinstance(value, (bytes, bytearray)):
-        return len(value) / 1024
-    serialized: Final = value if isinstance(value, str) else _serialize(value)
-    return len(serialized.encode("utf-8", errors="replace")) / 1024
+        return len(value)
+    if isinstance(value, memoryview):
+        return value.nbytes
+    if value is None or isinstance(value, (bool, int, float)):
+        return _SCALAR_BYTES
+    if id(value) in ancestors:
+        return 0
+    path: Final = ancestors | {id(value)}
+    mapping: Final = as_str_mapping(value)
+    if mapping is not None:
+        return sum(_content_bytes(key, path) + _content_bytes(item, path) for key, item in mapping.items())
+    collection: Final = _as_collection(value)
+    if collection is not None:
+        return sum(_content_bytes(item, path) for item in collection)
+    attributes: Final = _attributes(value)
+    return _content_bytes(attributes, path) if attributes is not None else sys.getsizeof(value)
+
+
+def content_size_kb(value: object) -> float:
+    return _content_bytes(value, frozenset()) / 1024
 
 
 class InMemoryCache(BaseCache):
@@ -92,7 +106,7 @@ class InMemoryCache(BaseCache):
 
     @classmethod
     def for_responses(cls) -> "InMemoryCache":
-        return cls(max_size_per_item=MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB, size_kb=serialized_size_kb)
+        return cls(max_size_per_item=MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB, size_kb=content_size_kb)
 
     def check_value_size(self, value: object):
         """
@@ -230,13 +244,16 @@ class InMemoryCache(BaseCache):
         with self._write_lock:
             if kwargs.get("preserve_newer_response") is True and self._has_newer_response(key, value):
                 return
-            if not self.check_value_size(_UNTYPED_VALUE.validate_python(value)):
+            fits: Final = self.check_value_size(_UNTYPED_VALUE.validate_python(value))
+            if not fits and self._size_kb is not None:
                 self._remove_key(key)
                 return
             # Always prune expired/outdated heap roots before inserting.
             # This keeps expiration_heap bounded even when the live cache stays
             # below max_size_in_memory and keys are reinserted after TTL expiry.
             self.evict_cache(incoming_key=key)
+            if not fits:
+                return
 
             self.cache_dict[key] = value
             if kwargs.get("replace_ttl") is True or self.allow_ttl_override(key):
