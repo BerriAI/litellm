@@ -23,6 +23,7 @@ from integration._support.database import read_rows, scratch_database
 from integration._support.mcp import EntryPoint, JsonRpc, McpCaller, ScriptedTool, scripted_peer, text_result
 from integration._support.openai_wire import answering_model_discovery, chat_reply, openai_error, responses_reply
 from integration._support.process import OwnedProxy, WorkerHealthcheck, graceful_stop_seconds, owned_proxy_process
+from integration._support.warm_workers import warm_each_worker
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue, TypeAdapter
 
@@ -106,6 +107,7 @@ _VENDORS: Final[Mapping[str, _Vendor]] = {
     "tag-slow": _Vendor({"tags": {"latency-audit": "during_call"}, "default": "during_call"}, 2.6),
     _MODEL_LEVEL: _Vendor(("during_call", "post_call"), 0.3),
     _KEY_PRE_CALL: _Vendor("pre_call", 0.1),
+    "warm": _Vendor("during_call", 0.0),
 }
 
 
@@ -274,6 +276,9 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
                 )
                 for cell, name in names.items()
             }
+            warm_each_worker(
+                owned, keys["warm"], tuple((path, _body(path, stream, _MODEL)) for path, stream in _ENDPOINT_CALLS)
+            )
             yield _Rig(owned, database_url, alias, server_id, names, keys, _window())
 
 
@@ -372,12 +377,18 @@ def _assert_the_burst_averages_its_added_wait(rig: _Rig, cell: str, runs: int) -
     assert _overview_latency(rig, cell) == detail["avgLatency"]
 
 
-def _assert_no_latency_added(rig: _Rig, cell: str, runs: int) -> None:
+def _skips_the_vendor_wait(run: Mapping[str, JsonValue], cell: str) -> bool:
+    """A during run that finished first counts only the time its own steps kept the proxy busy, never the time it
+    spent waiting on its vendor."""
+    return 0 <= _seconds(run, "latency_added") < _seconds(run, "duration") - _VENDORS[cell].seconds / 2
+
+
+def _assert_only_its_own_loop_time_counts(rig: _Rig, cell: str, runs: int) -> None:
     detail, stored = _settled(rig, cell, runs)
-    assert detail["avgLatency"] == 0.0, (detail, stored)
     assert all(_seconds(run, "duration") >= _VENDORS[cell].seconds for run in stored), stored
-    assert [_seconds(run, "latency_added") for run in stored] == [0.0] * runs, _timings(stored)
-    assert _overview_latency(rig, cell) == 0.0
+    assert all(_skips_the_vendor_wait(run, cell) for run in stored), _timings(stored)
+    assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "latency_added"), abs=0.1), (detail, stored)
+    assert _overview_latency(rig, cell) == detail["avgLatency"]
 
 
 def _assert_whole_runs_averaged(rig: _Rig, cell: str, runs: int) -> None:
@@ -415,16 +426,17 @@ def test_a_during_call_guardrail_that_blocks_responses_and_messages_calls_adds_n
     statuses: Final = tuple(_call(rig, "blocking", path, stream) for path, stream in _RESPONSES_AND_MESSAGES)
     assert statuses == (400,) * len(_RESPONSES_AND_MESSAGES), statuses
     detail, stored = _settled(rig, "blocking", len(_RESPONSES_AND_MESSAGES))
-    assert detail["avgLatency"] == 0.0, (detail, stored)
     assert [run["guardrail_status"] for run in stored] == ["guardrail_intervened"] * len(stored), stored
-    assert _overview_latency(rig, "blocking") == 0.0
+    assert all(_skips_the_vendor_wait(run, "blocking") for run in stored), _timings(stored)
+    assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "latency_added"), abs=0.1), (detail, stored)
+    assert _overview_latency(rig, "blocking") == detail["avgLatency"]
 
 
 def test_a_during_call_guardrail_that_finishes_before_a_failing_model_call_adds_no_latency(rig: _Rig) -> None:
     calls: Final = (*_ENDPOINT_CALLS[:3], _ENDPOINT_CALLS[4])
     statuses: Final = tuple(_call(rig, "fail-quick", path, stream, _FAILING_MODEL) for path, stream in calls)
     assert statuses == (400,) * len(calls), statuses
-    _assert_no_latency_added(rig, "fail-quick", len(calls))
+    _assert_only_its_own_loop_time_counts(rig, "fail-quick", len(calls))
 
 
 def test_a_during_call_guardrail_cut_short_by_a_failing_model_call_is_not_counted(rig: _Rig) -> None:
@@ -516,7 +528,7 @@ def test_a_guardrail_saved_with_a_list_of_during_modes_counts_only_the_wait_past
 ) -> None:
     outcomes: Final = (_chat_and_tool_calls(rig, "list-quick"), _chat_and_tool_calls(rig, "list-slow"))
     assert outcomes == ((200, 200, "noted", "noted"),) * 2, outcomes
-    _assert_no_latency_added(rig, "list-quick", 4)
+    _assert_only_its_own_loop_time_counts(rig, "list-quick", 4)
     _assert_only_the_wait_past_the_call_counts(rig, "list-slow", 4)
 
 
@@ -528,8 +540,9 @@ def test_a_guardrail_saved_with_pre_and_during_modes_counts_its_pre_call_run_who
     pre_call_runs: Final = by_start[0::2]
     during_call_runs: Final = by_start[1::2]
     assert all("latency_added" not in run for run in pre_call_runs), by_start
-    assert [_seconds(run, "latency_added") for run in during_call_runs] == [0.0, 0.0], by_start
-    assert detail["avgLatency"] == pytest.approx(_mean_ms(pre_call_runs, "duration") / 2, abs=0.1), (detail, by_start)
+    assert all(_skips_the_vendor_wait(run, "list-pre-during") for run in during_call_runs), by_start
+    counted: Final = _mean_ms(pre_call_runs, "duration") + _mean_ms(during_call_runs, "latency_added")
+    assert detail["avgLatency"] == pytest.approx(counted / 2, abs=0.1), (detail, by_start)
     assert _overview_latency(rig, "list-pre-during") == detail["avgLatency"]
 
 
@@ -561,7 +574,7 @@ def test_a_guardrail_saved_with_a_tag_mode_counts_only_the_wait_past_the_model_c
         _tagged_call(rig, cell, stream) for cell in ("tag-quick", "tag-slow") for stream in (False, True)
     )
     assert statuses == (200,) * 4, statuses
-    _assert_no_latency_added(rig, "tag-quick", 2)
+    _assert_only_its_own_loop_time_counts(rig, "tag-quick", 2)
     _assert_only_the_wait_past_the_call_counts(rig, "tag-slow", 2)
 
 
@@ -586,8 +599,9 @@ def test_a_model_level_guardrail_saved_with_during_and_post_modes_counts_its_pos
     assert all(
         _seconds(late, "start_time") >= _seconds(early, "end_time") for early, late in zip(during, post, strict=True)
     ), requests
-    assert all(run.get("latency_added") == 0.0 for run in during), _timings(during)
+    assert all(_skips_the_vendor_wait(run, _MODEL_LEVEL) for run in during), _timings(during)
     assert all(_seconds(run, "duration") >= 0.3 for run in post), _timings(post)
     assert all(run.get("latency_added", run.get("duration")) == run.get("duration") for run in post), _timings(post)
-    assert detail["avgLatency"] == pytest.approx(_mean_ms(post, "duration") / 2, abs=0.1), (detail, requests)
+    counted: Final = _mean_ms(post, "duration") + _mean_ms(during, "latency_added")
+    assert detail["avgLatency"] == pytest.approx(counted / 2, abs=0.1), (detail, requests)
     assert _overview_latency(rig, _MODEL_LEVEL) == detail["avgLatency"]

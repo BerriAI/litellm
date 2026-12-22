@@ -338,7 +338,7 @@ from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrai
     UnifiedLLMGuardrails,
     resolve_endpoint_translation,
 )
-from litellm.proxy.guardrails.latency_added import LoopTurn
+from litellm.proxy.guardrails.latency_added import GuardrailRun
 from litellm.proxy.hooks import PROXY_HOOKS, get_proxy_hook
 from litellm.proxy.hooks.cache_control_check import (  # noqa: F401, RUF100  # legacy module exports
     PROXY_CacheControlCheck,
@@ -4754,9 +4754,9 @@ class ProxyLogging:
         error_type: str | None = None
         caught_exc: BaseException | None = None  # rebind-ok: captured across try/except for finally metrics
         completed = False  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
-        loop_turn: Final = LoopTurn() if hook_type == "during_call" else None
+        beside_a_call: Final = GuardrailRun.beside_a_call() if hook_type == "during_call" else None
         try:
-            result: Final = await coro
+            result: Final = await (coro if beside_a_call is None else beside_a_call.timed(coro))
         except SensitiveDataRouteException as e:
             status = "intervened"
             caught_exc = e  # rebind-ok: captured across try/except for finally metrics
@@ -4772,8 +4772,6 @@ class ProxyLogging:
             completed = True  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
             return result
         finally:
-            if loop_turn is not None:
-                loop_turn.count_held_runs_in_full(request_data, recorded_before)
             ProxyLogging.emit_guardrail_metrics(
                 guardrail_name=guardrail_name,
                 latency_seconds=time.perf_counter() - start_time,
