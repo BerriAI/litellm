@@ -214,6 +214,7 @@ if MCP_AVAILABLE:
     from litellm.proxy.management_helpers.access_group_model_sync import RawExecutor
     from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
+    from litellm.proxy.mcp_server.audit import audit_mcp_toolset_change
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
@@ -3659,6 +3660,7 @@ if MCP_AVAILABLE:
         update_mcp_toolset,
     )
     from litellm.types.mcp_server.mcp_toolset import (
+        MCPToolset,
         NewMCPToolsetRequest,
         UpdateMCPToolsetRequest,
     )
@@ -3701,6 +3703,7 @@ if MCP_AVAILABLE:
         )
 
         global_mcp_server_manager.invalidate_toolset_cache()
+        audit_mcp_toolset_change("created", user_api_key_dict, after=result, changed_by=litellm_changed_by)
         return result
 
     @router.get(
@@ -3774,8 +3777,19 @@ if MCP_AVAILABLE:
             )
             or LITELLM_PROXY_ADMIN_NAME
         )
+        replaced: MCPToolset | None = None  # rebind-ok: captured under the toolset write lock
+
+        def remember_before(stored: MCPToolset) -> None:
+            nonlocal replaced
+            replaced = stored  # rebind-ok: see declaration
+
         try:
-            result: Final = await update_mcp_toolset(prisma_client, payload, touched_by)
+            result: Final = await update_mcp_toolset(
+                prisma_client,
+                payload,
+                touched_by,
+                snapshot_before=remember_before if is_audit_logging_enabled() else None,
+            )
         except UniqueViolationError:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -3797,6 +3811,9 @@ if MCP_AVAILABLE:
         )
 
         global_mcp_server_manager.invalidate_toolset_cache(getattr(payload, "toolset_id", None))
+        audit_mcp_toolset_change(
+            "updated", user_api_key_dict, before=replaced, after=result, changed_by=litellm_changed_by
+        )
         return result
 
     @router.delete(
@@ -3827,4 +3844,5 @@ if MCP_AVAILABLE:
         )
 
         global_mcp_server_manager.invalidate_toolset_cache(toolset_id)
+        audit_mcp_toolset_change("deleted", user_api_key_dict, before=deleted, changed_by=litellm_changed_by)
         return Response(status_code=status.HTTP_202_ACCEPTED)

@@ -32696,10 +32696,12 @@
     },
     "fal_ai/bytedance/seedance-2.5/text-to-video": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate"},
         "mode": "video_generation",
         "output_cost_per_second": 0.473,
         "output_cost_per_second_1080p": 1.164,
         "output_cost_per_second_480p": 0.2205,
+        "output_cost_per_second_4k": 1.84,
         "output_cost_per_second_720p": 0.473,
         "source": "https://fal.ai/models/bytedance/seedance-2.5/text-to-video",
         "supported_endpoints": [
@@ -32717,10 +32719,12 @@
     },
     "fal_ai/bytedance/seedance-2.5/image-to-video": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate"},
         "mode": "video_generation",
         "output_cost_per_second": 0.473,
         "output_cost_per_second_1080p": 1.164,
         "output_cost_per_second_480p": 0.2205,
+        "output_cost_per_second_4k": 1.84,
         "output_cost_per_second_720p": 0.473,
         "source": "https://fal.ai/models/bytedance/seedance-2.5/image-to-video",
         "supported_endpoints": [
@@ -32739,10 +32743,12 @@
     },
     "fal_ai/bytedance/seedance-2.5/reference-to-video": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; with video references fal bills input and output duration at $0.0128 per 1,000 tokens at 480p and 720p, $0.0140 at 1080p, and $0.0058 at 4k, not modeled"},
         "mode": "video_generation",
         "output_cost_per_second": 0.473,
         "output_cost_per_second_1080p": 1.164,
         "output_cost_per_second_480p": 0.2205,
+        "output_cost_per_second_4k": 1.84,
         "output_cost_per_second_720p": 0.473,
         "source": "https://fal.ai/models/bytedance/seedance-2.5/reference-to-video",
         "supported_endpoints": [
@@ -112907,8 +112913,11 @@
     },
     "fal_ai/bytedance/seedance-2.5/us/draft/complete": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; billed in addition to the 480p draft"},
         "mode": "video_generation",
         "output_cost_per_second": 1.164,
+        "output_cost_per_second_1080p": 1.164,
+        "output_cost_per_second_4k": 1.84,
         "source": "https://fal.ai/models/bytedance/seedance-2.5/us/draft/complete",
         "supported_endpoints": [
             "/v1/videos"
@@ -112928,6 +112937,7 @@
         "output_cost_per_second": 0.473,
         "output_cost_per_second_1080p": 1.164,
         "output_cost_per_second_480p": 0.2205,
+        "output_cost_per_second_4k": 1.84,
         "output_cost_per_second_720p": 0.473,
         "source": "https://fal.ai/models/bytedance/seedance-2.5/us/image-to-video",
         "supported_endpoints": [
@@ -112948,6 +112958,7 @@
         "output_cost_per_second": 0.473,
         "output_cost_per_second_1080p": 1.164,
         "output_cost_per_second_480p": 0.2205,
+        "output_cost_per_second_4k": 1.84,
         "output_cost_per_second_720p": 0.473,
         "source": "https://fal.ai/models/bytedance/seedance-2.5/us/text-to-video",
         "supported_endpoints": [
@@ -122825,11 +122836,12 @@
     },
     "fal_ai/bytedance/seedance-2.5/us/reference-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; with video references fal bills input and output duration and multiplies by 0.6"},
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; with video references fal bills input and output duration at $0.0128 per 1,000 tokens at 480p and 720p, $0.0140 at 1080p, and $0.0058 at 4k, not modeled"},
         "mode": "video_generation",
         "output_cost_per_second": 0.473,
         "output_cost_per_second_1080p": 1.164,
         "output_cost_per_second_480p": 0.2205,
+        "output_cost_per_second_4k": 1.84,
         "output_cost_per_second_720p": 0.473,
         "source": "https://fal.ai/models/bytedance/seedance-2.5/us/reference-to-video",
         "supported_endpoints": [
@@ -147277,11 +147289,12 @@
     },
     "fal_ai/fal-ai/veo3.1/fast/reference-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {
-            "comment": "per second of generated video with the default generate_audio=true ($0.15); videos without audio are $0.10 per second, which has no catalog field"
-        },
+        "metadata": {"comment":"per second of generated video by resolution with the default generate_audio=true; output_cost_per_second is the default resolution 720p rate; without audio the rates are $0.10 per second at 720p and 1080p and $0.30 at 4k, which have no catalog field"},
         "mode": "video_generation",
         "output_cost_per_second": 0.15,
+        "output_cost_per_second_1080p": 0.15,
+        "output_cost_per_second_4k": 0.35,
+        "output_cost_per_second_720p": 0.15,
         "source": "https://fal.ai/models/fal-ai/veo3.1/fast/reference-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -153542,13 +153555,13 @@
         "supports_vision": true
     },
     "fireworks_ai/accounts/fireworks/routers/glm-5p3-flash-ultrafast": {
-        "cache_read_input_token_cost": 3e-08,
-        "input_cost_per_token": 1.5e-07,
+        "cache_read_input_token_cost": 7.5e-08,
+        "input_cost_per_token": 3.75e-07,
         "litellm_provider": "fireworks_ai",
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 5e-07,
+        "output_cost_per_token": 1.25e-06,
         "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
         "supports_function_calling": true,
         "supports_mid_conversation_system": true,
@@ -154798,5 +154811,22 @@
         "supports_tool_choice": true,
         "supports_vision": false,
         "supports_xhigh_reasoning_effort": true
+    },
+    "fireworks_ai/accounts/fireworks/routers/minimax-m3p1-flash-spot": {
+        "cache_read_input_token_cost": 7.5e-09,
+        "input_cost_per_token": 7.5e-08,
+        "litellm_provider": "fireworks_ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 3e-07,
+        "source": "https://docs.fireworks.ai/guides/spot-serverless",
+        "supports_function_calling": true,
+        "supports_mid_conversation_system": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     }
 }
