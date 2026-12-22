@@ -2,6 +2,7 @@
 Test access group management endpoints
 """
 
+import json
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -13,9 +14,31 @@ import pytest
 
 
 from litellm import Router
+from litellm.proxy import proxy_server
+from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.proxy.management_endpoints.model_management_endpoints import (
     ReconcileOutcome,
 )
+from litellm.repositories.model_repository import ModelRepository
+from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores, proxy_model_row
+
+
+class _StoredModels:
+    """Answers the Rust model reads from the Prisma double a test gives the proxy, on the side the caller asked for,
+    so a test seeds one model table for the reads and for the transactions."""
+
+    async def find_all(self, *, prefer_writer: bool = False) -> list[str]:
+        client = proxy_server.prisma_client
+        table = ModelRepository(WriterPinnedClient(client.db) if prefer_writer else client).table
+        return [
+            json.dumps(proxy_model_row(row.model_id, row.model_name, model_info=row.model_info))
+            for row in await table.find_many()
+        ]
+
+
+@pytest.fixture(autouse=True)
+def _stored_models(monkeypatch):
+    install_rust_auth_stores(monkeypatch, RustAuthStores(proxy_model=_StoredModels()))
 
 
 @pytest.mark.asyncio

@@ -2518,6 +2518,11 @@ class RustProjectRepository:
     def find_with_budget(self, project_id: str) -> Future[str | None]: ...
 
 @final
+class RustProxyModelRepository:
+    def __new__(cls, database: RustDatabase) -> RustProxyModelRepository: ...
+    def find_all(self, *, prefer_writer: bool = False) -> Future[list[str]]: ...
+
+@final
 class RustSpendLogRepository:
     def __new__(cls, database: RustDatabase) -> RustSpendLogRepository: ...
     def key_window_spend(self, api_key: str, since: datetime) -> Future[float]: ...
@@ -2937,6 +2942,7 @@ __all__ = [
     "RustPrices",
     "RustProjectRepository",
     "RustProvenance",
+    "RustProxyModelRepository",
     "RustQuote",
     "RustReceipt",
     "RustRegistered",

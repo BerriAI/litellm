@@ -1,6 +1,7 @@
 //! Reads every `LiteLLM_ProxyModelTable` row, the model deployments added through the proxy's API.
 
 use chrono::NaiveDateTime;
+use serde::Serialize;
 use sqlx::PgExecutor;
 
 use litellm_db::Error;
@@ -10,14 +11,17 @@ use crate::RawJson;
 /// One `LiteLLM_ProxyModelTable` row. `litellm_params` and `model_info` are exactly as stored, so the
 /// deployment's credentials in `litellm_params` are still encrypted.
 #[macro_rules_attribute::apply(crate::db_row)]
+#[derive(Serialize)]
 pub struct ProxyModel {
     pub model_id: String,
     pub model_name: String,
     pub litellm_params: RawJson,
     pub model_info: Option<RawJson>,
     pub blocked: bool,
+    #[serde(serialize_with = "crate::utc_timestamp::serialize")]
     pub created_at: NaiveDateTime,
     pub created_by: String,
+    #[serde(serialize_with = "crate::utc_timestamp::serialize")]
     pub updated_at: NaiveDateTime,
     pub updated_by: String,
 }
@@ -39,6 +43,7 @@ mod tests {
 
     use chrono::NaiveDate;
     use rstest::rstest;
+    use serde_json::json;
     use sqlx::{PgPool, Postgres, Transaction};
 
     use super::find_proxy_models;
@@ -141,6 +146,20 @@ mod tests {
                     .ok_or("valid timestamp")?,
                 "editor",
             ))
+        );
+        assert_eq!(
+            found.last().map(serde_json::to_value).transpose()?,
+            Some(json!({
+                "model_id": "model-b",
+                "model_name": "claude",
+                "litellm_params": {"model": "anthropic/claude", "litellm_credential_name": "shared"},
+                "model_info": null,
+                "blocked": true,
+                "created_at": "2026-11-03T00:00:00+00:00",
+                "created_by": "admin",
+                "updated_at": "2026-11-03T00:00:00+00:00",
+                "updated_by": "admin",
+            }))
         );
         Ok(())
     }
