@@ -1401,3 +1401,13 @@ def test_safe_deep_copy_leaves_a_missing_otel_span_missing() -> None:
 
     assert copied == {"metadata": {"litellm_parent_otel_span": None}}
     assert data == {"metadata": {"litellm_parent_otel_span": None}}
+
+
+@pytest.mark.parametrize("bucket", ("metadata", "litellm_metadata"))
+def test_safe_deep_copy_copies_a_request_whose_metadata_bucket_is_none(bucket: str) -> None:
+    data: Final = {bucket: None, "tags": ["a"]}
+
+    copied: Final = safe_deep_copy(data)
+
+    assert copied == {bucket: None, "tags": ["a"]}
+    assert copied["tags"] is not data["tags"]
