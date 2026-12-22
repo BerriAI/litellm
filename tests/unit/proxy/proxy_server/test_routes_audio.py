@@ -149,6 +149,7 @@ def patched_transcription(monkeypatch):
         MagicMock(
             pre_call_hook=AsyncMock(side_effect=lambda **kw: kw["data"]),
             post_call_failure_hook=AsyncMock(),
+            post_call_success_hook=AsyncMock(side_effect=lambda **kw: kw["response"]),
             post_call_response_headers_hook=AsyncMock(return_value={}),
             update_request_status=AsyncMock(),
         ),
