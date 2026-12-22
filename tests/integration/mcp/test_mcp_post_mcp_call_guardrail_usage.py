@@ -48,6 +48,28 @@ BLOCK_MARK: Final = "synthetic-post-mcp-call-block"
 BLOCK_REASON: Final = "synthetic post_mcp_call block"
 PROGRESS_STEPS: Final = ("step one", f"step two {BLOCK_MARK}", "step three")
 PROGRESS_GAP_SECONDS: Final = 1.5
+GUARDRAIL_COST: Final = 0.25
+PRICED_GUARDRAIL_MODULE: Final = f"""
+from litellm.exceptions import GuardrailRaisedException
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.types.guardrails import GuardrailEventHooks
+
+
+class PricedGuardrail(CustomGuardrail):
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        blocked = any({BLOCK_MARK!r} in text for text in inputs.get("texts") or ())
+        self.add_standard_logging_guardrail_information_to_request_data(
+            guardrail_json_response={{"blocked": blocked}},
+            request_data=request_data,
+            guardrail_status="guardrail_intervened" if blocked else "success",
+            event_type=GuardrailEventHooks.post_mcp_call,
+            tracing_detail={{"guardrail_cost": {GUARDRAIL_COST!r}}},
+        )
+        if blocked:
+            raise GuardrailRaisedException(guardrail_name=self.guardrail_name, message={BLOCK_REASON!r})
+        return inputs
+"""
+SPEND_ROWS: Final = 'SELECT call_type, spend FROM "LiteLLM_SpendLogs" WHERE api_key = %s'
 TOOL_ROWS: Final = 'SELECT call_type, status, metadata FROM "LiteLLM_SpendLogs" WHERE api_key = %s ORDER BY "startTime"'
 
 
@@ -171,6 +193,7 @@ class Rig:
     server_id: str
     guardrail: str
     monitored: str
+    priced: str
 
     def call_note(self, entry: Entry, note: str, guardrail: str) -> Run:
         key: Final = self.scenario.key(guardrails=[guardrail], object_permission={"mcp_servers": [self.server_id]})
@@ -244,9 +267,22 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
     alias: Final = "postmcp" + uuid.uuid4().hex[:8]
     guardrail: Final = f"post-mcp-call-{uuid.uuid4().hex[:8]}"
     monitored: Final = f"post-mcp-call-monitored-{uuid.uuid4().hex[:8]}"
+    priced: Final = f"post-mcp-call-priced-{uuid.uuid4().hex[:8]}"
+    (root / "priced_post_mcp_guardrail.py").write_text(PRICED_GUARDRAIL_MODULE)
     with gateway_from_environment() as gateway, wire_server(_vendor) as vendor:
         config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
-        config["guardrails"] = [_guardrail(guardrail, vendor.url), _guardrail(monitored, vendor.url)]
+        config["guardrails"] = [
+            _guardrail(guardrail, vendor.url),
+            _guardrail(monitored, vendor.url),
+            {
+                "guardrail_name": priced,
+                "litellm_params": {
+                    "guardrail": "priced_post_mcp_guardrail.PricedGuardrail",
+                    "mode": "post_mcp_call",
+                    "default_on": False,
+                },
+            },
+        ]
         path: Final = root / "post-mcp-call-usage.yaml"
         path.write_text(yaml.safe_dump(config))
         with (
@@ -255,7 +291,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
             owned.gateway.scenario() as scenario,
         ):
             identity: Final = register_mcp(scenario, peer, alias)
-            yield Rig(owned.gateway, vendor, peer, scenario, alias, identity, guardrail, monitored)
+            yield Rig(owned.gateway, vendor, peer, scenario, alias, identity, guardrail, monitored, priced)
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
@@ -340,3 +376,19 @@ def test_the_guardrails_monitor_counts_every_post_mcp_call_run_on_every_entry_po
         seconds=90,
     )
     assert (detail["requestsEvaluated"], detail["failRate"]) == (len(runs), 50.0), detail
+
+
+@pytest.mark.parametrize("marker", ("priced", BLOCK_MARK), ids=("passes", "blocks"))
+@pytest.mark.parametrize("entry", ("mcp", "rest"))
+def test_a_priced_post_mcp_call_run_is_recorded_without_adding_its_cost_to_the_tool_call_spend(
+    rig: Rig, entry: Entry, marker: str
+) -> None:
+    run: Final = rig.call_note(entry, f"{marker} from {entry} {uuid.uuid4().hex}", rig.priced)
+    assert run.blocked == (marker == BLOCK_MARK), run
+    recorded: Final = rig.recorded_runs(run.key, rig.priced, entry)
+    spend: Final = read_rows(SPEND_ROWS, (sha256(run.key.encode()).hexdigest(),))
+    assert [(row["call_type"], row["spend"]) for row in spend] == [("call_mcp_tool", 0.0)], spend
+    assert [
+        (call_type, entry_fields.get("guardrail_cost"), entry_fields.get("guardrail_cost_in_spend"))
+        for call_type, _, entry_fields in recorded
+    ] == [("call_mcp_tool", GUARDRAIL_COST, False)], recorded

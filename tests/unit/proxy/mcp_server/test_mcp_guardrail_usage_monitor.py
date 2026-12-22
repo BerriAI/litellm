@@ -24,6 +24,7 @@ from mcp.types import CallToolResult, TextContent
 
 import litellm
 from litellm.caching.caching import DualCache
+from litellm.cost.shared.guardrail_cost import guardrail_information_cost
 from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail, log_guardrail_information
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -526,3 +527,59 @@ async def test_a_progress_scan_that_finishes_during_the_result_scan_is_not_recor
 
     assert relayed == [None if withholds else "step 1"]
     assert _logged_runs(logging_obj) == [(POST_GUARDRAIL, "post_mcp_call", "success")]
+
+
+class _PricedGuardrail(CustomGuardrail):
+    def __init__(self, *, blocks: bool) -> None:
+        super().__init__(guardrail_name=POST_GUARDRAIL, event_hook=GuardrailEventHooks.post_mcp_call, default_on=False)
+        self.blocks = blocks
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.add_standard_logging_guardrail_information_to_request_data(
+            guardrail_json_response={"scanned": True},
+            request_data=request_data,
+            guardrail_status="guardrail_intervened" if self.blocks else "success",
+            event_type=GuardrailEventHooks.post_mcp_call,
+            tracing_detail={"guardrail_cost": 0.25},
+        )
+        if self.blocks:
+            raise GuardrailRaisedException(guardrail_name=POST_GUARDRAIL, message="tool result blocked")
+        return inputs
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("post_guardrail")
+@pytest.mark.parametrize("blocks", [False, True], ids=["passes", "blocks"])
+@pytest.mark.parametrize("selected_by", ["key", "server"])
+async def test_a_priced_post_mcp_call_run_is_recorded_without_adding_its_cost_to_spend(
+    monkeypatch: pytest.MonkeyPatch, blocks: bool, selected_by: str
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_PricedGuardrail(blocks=blocks)])
+    logging_obj: Final = _tool_call_logger()
+    caller: Final = UserAPIKeyAuth(api_key="<API_KEY>", user_id="user-1", metadata={"guardrails": [POST_GUARDRAIL]})
+    run: Final = operations._run_post_mcp_call_guardrails(
+        result=CallToolResult(content=[TextContent(type="text", text="tool output")]),
+        litellm_logging_obj=logging_obj,
+        original_auth=caller,
+        guardrail_auth=caller.model_copy() if selected_by == "key" else None,
+        request_data={},
+        server_guardrails=(POST_GUARDRAIL,) if selected_by == "server" else (),
+    )
+
+    if blocks:
+        with pytest.raises(GuardrailRaisedException):
+            await run
+    else:
+        await run
+
+    logged: Final = logging_obj.model_call_details["litellm_params"]["metadata"][
+        "standard_logging_guardrail_information"
+    ]
+    assert [(entry["guardrail_cost"], entry["guardrail_cost_in_spend"]) for entry in logged] == [(0.25, False)]
+    assert guardrail_information_cost(logged) == 0.0

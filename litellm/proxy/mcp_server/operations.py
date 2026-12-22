@@ -3082,14 +3082,22 @@ async def _recording_guardrail_evaluations(
     request_data: dict[str, object],  # mutable-ok: the hook's own request dict, which guardrails record into
     litellm_logging_obj: LiteLLMLoggingObj | None,
 ) -> CallToolResult:
-    """Await a ``post_mcp_call`` hook, then add the runs it recorded, and only those, to the tool call's spend log."""
+    """Await a ``post_mcp_call`` hook, then add the runs it recorded, and only those, to the tool call's log.
+
+    They are added report-only (``guardrail_cost_in_spend=False``): a guardrail cost they
+    carry shows on the log but is not added to the tool call's spend or the key's budget.
+    """
     if litellm_logging_obj is None:
         return await hook
     logged_before: Final = frozenset(map(id, guardrail_log_entries(request_data)))
     try:
         return await hook
     finally:
-        added: Final = [entry for entry in guardrail_log_entries(request_data) if id(entry) not in logged_before]
+        added: Final = [
+            {**entry, "guardrail_cost_in_spend": False}
+            for entry in guardrail_log_entries(request_data)
+            if id(entry) not in logged_before
+        ]
         record_mcp_guardrail_evaluations(
             {"metadata": {"standard_logging_guardrail_information": added}}, litellm_logging_obj
         )
