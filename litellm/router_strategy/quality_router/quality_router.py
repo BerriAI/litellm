@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Final, Optional
 
 from litellm._logging import verbose_router_logger
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
 from litellm.router_deprecated import RenamedRouterAttribute, renamed_router_param
 from litellm.router_strategy.complexity_router.complexity_router import (
     ComplexityRouter,
@@ -319,7 +320,7 @@ class QualityRouter(CustomLogger):
         """
         if request_kwargs is None:
             return
-        metadata: Final = request_kwargs.setdefault("metadata", {})
+        metadata: Final = request_kwargs.setdefault(get_metadata_variable_name_from_kwargs(request_kwargs), {})
         if isinstance(metadata, dict):
             metadata["quality_router_decision"] = decision
 
@@ -333,9 +334,11 @@ class QualityRouter(CustomLogger):
         call_type: str | None = None,
     ) -> Optional["PreRoutingHookResponse"]:
         """Try keyword override first; fall back to complexity-tier routing."""
+        from litellm.litellm_core_utils.prompt_templates.factory import resolve_structured_messages
         from litellm.types.router import PreRoutingHookResponse
 
-        if messages is None or len(messages) == 0:
+        resolved_messages: Final = resolve_structured_messages(messages=messages, request_kwargs=request_kwargs)
+        if not resolved_messages:
             verbose_router_logger.debug("QualityRouter: No messages provided, skipping routing")
             return None
 
@@ -344,7 +347,7 @@ class QualityRouter(CustomLogger):
         user_message: str | None = None
         system_prompt: str | None = None
 
-        for msg in reversed(messages):
+        for msg in reversed(resolved_messages):
             role = msg.get("role", "")
             content = msg.get("content") or ""
             if isinstance(content, list):

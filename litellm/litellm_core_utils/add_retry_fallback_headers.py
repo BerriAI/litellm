@@ -178,8 +178,13 @@ def apply_quality_router_decision_headers(
     request_kwargs: object,
 ) -> None:
     kwargs_dict: Final = _dict_or_none(request_kwargs)
-    metadata: Final = _dict_or_none((kwargs_dict.get("metadata") or {}) if kwargs_dict is not None else {})
-    decision: Final = _dict_or_none(metadata.get("quality_router_decision") if metadata is not None else None)
+    if kwargs_dict is None:
+        return
+    metadata_dicts: Final = (_dict_or_none(kwargs_dict.get(name)) for name in ("litellm_metadata", "metadata"))
+    decisions: Final = (
+        _dict_or_none(metadata.get("quality_router_decision")) for metadata in metadata_dicts if metadata is not None
+    )
+    decision: Final = next((decision for decision in decisions if decision is not None), None)
     if decision is None:
         return
     quality_header_fields: Final = (

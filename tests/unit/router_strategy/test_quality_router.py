@@ -9,12 +9,16 @@ Covers:
 - Decision metadata stash + Router.set_response_headers lift.
 """
 
-from typing import Any, Dict, List
+import json
+from typing import Any, Dict, Final, List
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
+import respx
 
-
+import litellm
+from litellm import Router
 from litellm.router_api import RoutingContext
 from litellm.router_strategy.quality_router.config import (
     DEFAULT_COMPLEXITY_TO_QUALITY,
@@ -1099,3 +1103,58 @@ class TestRoutingDecisionProvenance:
         assert decision["cause"] == "default_fallback"
         assert decision["routed_model"] == "haiku"
         assert "tier" not in decision
+
+
+@pytest.mark.asyncio
+async def test_a_responses_request_is_routed_on_its_input_and_the_decision_stays_out_of_the_provider_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    tiers: Final = {"small": 1, "coder": 3}
+    router: Final = Router(
+        model_list=[
+            *(
+                {
+                    "model_name": name,
+                    "litellm_params": {
+                        "model": f"openai/{name}",
+                        "api_key": "<API_KEY>",
+                        "api_base": "https://tier.test/v1",
+                    },
+                    "model_info": {
+                        "litellm_routing_preferences": {
+                            "quality_tier": tier,
+                            "keywords": ["python"] if name == "coder" else [],
+                        }
+                    },
+                }
+                for name, tier in tiers.items()
+            ),
+            {
+                "model_name": "smart-router",
+                "litellm_params": {
+                    "model": "auto_router/quality_router",
+                    "quality_router_default_model": "small",
+                    "quality_router_config": {"available_models": list(tiers)},
+                },
+            },
+        ],
+        num_retries=0,
+    )
+    answer: Final = {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "coder",
+        "output": [],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+
+    with respx.mock(assert_all_mocked=True) as upstream:
+        upstream.post(host="tier.test").mock(return_value=httpx.Response(200, json=answer))
+        response: Final = await router.aresponses(model="smart-router", input="write python for me")
+        sent: Final = json.loads(upstream.calls[0].request.content)
+
+    assert sent == {"model": "coder", "input": "write python for me"}
+    assert response._hidden_params["additional_headers"]["x-litellm-quality-router-model"] == "coder"
