@@ -7143,6 +7143,9 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         selected: Final = async_callbacks if asynchronous else sync_callbacks
         other: Final = sync_callbacks if asynchronous else async_callbacks
+        unlisted: Final = (
+            litellm.logging_callback_manager.unlisted_loggers(sync_callbacks, async_callbacks) if asynchronous else ()
+        )
         return tuple(
             callback
             for callback in self.get_combined_callback_list(selected, other)
@@ -7160,7 +7163,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     )
                 )
                 if isinstance(callback, CustomLogger)
-                else callback in selected
+                else (callback in selected or callback in unlisted)
                 and (
                     asynchronous
                     or (

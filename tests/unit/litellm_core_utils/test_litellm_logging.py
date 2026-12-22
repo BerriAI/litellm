@@ -19373,6 +19373,38 @@ async def test_a_v2_callback_in_litellm_callbacks_gets_attempt_ended_after_an_ac
     ]
 
 
+@pytest.mark.parametrize("lists", [("success_callback",), ("success_callback", "callbacks")])
+async def test_a_v2_callback_in_the_success_list_gets_attempt_ended_once_after_an_acompletion(
+    monkeypatch: pytest.MonkeyPatch, lists: tuple[str, ...]
+) -> None:
+    journal: Final[list[object]] = []
+    recorder: Final = _EndedRecorder(journal)
+    _plane_lists(monkeypatch)
+    for name in lists:
+        monkeypatch.setattr(litellm, name, [recorder])
+
+    _ = await litellm.acompletion(model="gpt-4o", messages=[{"role": "user", "content": "hi"}], mock_response="ok")
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=30)
+    await asyncio.sleep(0.1)
+
+    assert journal == ["v2"]
+
+
+async def test_a_v2_callback_loaded_for_callbacks_and_success_callback_gets_attempt_ended_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    journal: Final[list[object]] = []
+    _plane_lists(monkeypatch)
+    monkeypatch.setattr(litellm, "callbacks", [_EndedRecorder(journal)])
+    monkeypatch.setattr(litellm, "success_callback", [_EndedRecorder(journal)])
+
+    _ = await litellm.acompletion(model="gpt-4o", messages=[{"role": "user", "content": "hi"}], mock_response="ok")
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=30)
+    await asyncio.sleep(0.1)
+
+    assert journal == ["v2"]
+
+
 class _AttemptReader(CustomLoggerV2):
     def __init__(self) -> None:
         self.seen: list[tuple[CallFacts | None, object, object, object, object]] = []
