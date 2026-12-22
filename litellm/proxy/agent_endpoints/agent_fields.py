@@ -60,7 +60,6 @@ _PARAMETERS: Final = re.compile("[;?#]")
 # Where an address may start: a ":" before a slash or backslash, or two of those in a row. URL parsers accept both
 # kinds of slash, any number of them, and drop the tabs and line breaks in between. A space does not count.
 _ADDRESS: Final = re.compile(r"(?::[\t\r\n]*[/\\]|[/\\][\t\r\n]*[/\\])(?:[\t\r\n]*[/\\])*[\t\r\n]*")
-# The forms ``public_url`` can read.
 _PLAIN_ADDRESS: Final = re.compile(r":///*|//(?!\s)")
 _PLAIN_VALUE: Final = re.compile(r"true|false|-?\d+(\.\d+)?(e-?\d+)?", re.IGNORECASE)
 Path: TypeAlias = tuple[str, ...]

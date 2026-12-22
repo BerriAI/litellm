@@ -4438,14 +4438,14 @@ def _responses_bridge_optional_params(
     deployment_model_info: Mapping[str, object] | None,
     drop_params: bool,
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
-    mapped_params = (  # rebind-ok: Converse-named fields go back to the chat names the Responses bridge reads
+    bridge_params: Final = (
         _bridge_params_with_chat_names_for_converse_fields(
             mapped_params, chat_params, drop_policy(routing_kwargs).additional_drop_params
         )
         if custom_llm_provider == "bedrock"
         else mapped_params
     )
-    mapped_choice: Final = as_str_mapping(mapped_params.get("tool_choice")) or {}
+    mapped_choice: Final = as_str_mapping(bridge_params.get("tool_choice")) or {}
     mapped_tool: Final = as_str_mapping(mapped_choice.get("tool")) or {}
     chat_choice: Final = as_str_mapping(tool_choice) or {}
     chat_name: Final = (as_str_mapping(chat_choice.get("function")) or {}).get("name")
@@ -4459,9 +4459,9 @@ def _responses_bridge_optional_params(
     )
     optional_params: Final = _bridge_params_without_unretrievable_background_run(
         _bridge_params_without_dropped_reasoning_fields(
-            {**mapped_params, "tool_choice": {"type": "function", "function": {"name": chat_name}}}
+            {**bridge_params, "tool_choice": {"type": "function", "function": {"name": chat_name}}}
             if keeps_named_bedrock_choice
-            else mapped_params,
+            else bridge_params,
             routing_kwargs,
         ),
         streams_upstream=streams_upstream,

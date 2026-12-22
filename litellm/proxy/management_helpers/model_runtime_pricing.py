@@ -21,9 +21,10 @@ from litellm.cost.shared.response_costs import provider_stated_cost_is_overridde
 from litellm.litellm_core_utils.litellm_logging import router_pricing_provider, use_custom_pricing_for_model
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import ModelServer, deployment_server
 from litellm.litellm_core_utils.ptu_pricing import declares_ptu, is_ptu_cost_attribution_enabled, ptu_terms
+from litellm.proxy.auth.model_checks import catalog_entry
 from litellm.router_rust.surface.registry import cost_map_backend_model
 from litellm.types.utils import DEPLOYMENT_SCOPED_PRICING_FIELDS, CallTypes, is_server_derived_pricing_key
-from litellm.utils import get_base_model_from_metadata, get_catalog_model_info
+from litellm.utils import get_base_model_from_metadata
 
 if TYPE_CHECKING:
     from litellm.types.router import Deployment
@@ -132,10 +133,7 @@ def _served_mode(model: object, provider: object, model_info: Mapping[str, objec
 def _cost_map_mode(model: object, provider: object) -> object:
     if not isinstance(model, str):
         return None
-    try:
-        return get_catalog_model_info(model, provider if isinstance(provider, str) else None).get("mode")
-    except Exception:  # noqa: BLE001  # the lookup raises a bare Exception for an unmapped model
-        return None
+    return catalog_entry(model, provider if isinstance(provider, str) else None).get("mode")
 
 
 def _serving_provider(model: str | None, provider: object) -> str | None:
