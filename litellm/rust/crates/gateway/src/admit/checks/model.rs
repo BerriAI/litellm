@@ -19,7 +19,8 @@ use super::{
 
 /// The providers the Python proxy itself serves `/v1/messages` through the Rust route for, as
 /// `RULES` in `litellm/rust_bridge/catalog.py` lists them. Python answers any other provider
-/// through an adapter the gateway has not been compared with.
+/// through an adapter the gateway has not been compared with. A provider the Rust route serves but
+/// `CostProvider` does not price stays with Python too, since the gateway would charge it nothing.
 const MESSAGES_PROVIDERS: [LlmProviders; 7] = [
     LlmProviders::Anthropic,
     LlmProviders::AzureAi,

@@ -62,6 +62,26 @@ async def test_stream_relays_provider_events_and_logs_success_once_after_the_las
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", ("anthropic/claude-sonnet-5", "edenai/openai/gpt-5"))
+async def test_an_opted_in_stream_carries_its_cost_whoever_prices_the_provider(
+    server: RecordingServer, model: str
+) -> None:
+    server.enqueue(STREAM)
+
+    stream: Final = await call(
+        server,
+        model=model,
+        stream=True,
+        proxy_server_request={"headers": {"x-litellm-include-cost-in-streaming-usage": "true"}},
+    )
+    assert isinstance(stream, AsyncIterator)
+    chunks: Final = [chunk async for chunk in stream]
+
+    assert_served_natively(server)
+    assert b'"cost"' in b"".join(chunks)
+
+
+@pytest.mark.asyncio
 async def test_sync_stream_raises_like_python_before_sending(server: RecordingServer) -> None:
     recorder: Final = RecordingLogger()
 

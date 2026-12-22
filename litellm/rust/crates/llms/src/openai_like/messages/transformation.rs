@@ -1,4 +1,14 @@
+use litellm_http::request::without_headers;
+use litellm_llms_types::{
+    formats::messages::{MessagesOptionalParams, MessagesRequest},
+    providers::anthropic::{AnthropicBeta, BETA_HEADER, DEFAULT_HEADERS},
+};
 use serde_json::{Map, Value};
+
+use crate::{
+    anthropic::common_utils::{existing_betas, merge_beta_headers},
+    base_llm::{auth::Headers, messages::context::MessagesTransformContext},
+};
 
 pub fn complete_messages_url(base: &str) -> String {
     let base = base.trim_end_matches('/');
@@ -96,5 +106,46 @@ fn portable_content(value: Value) -> Value {
                 (key, value)
             })
             .collect(),
+    )
+}
+
+pub(crate) fn with_lowercase_default_names(headers: Headers) -> Headers {
+    headers
+        .into_iter()
+        .map(|(name, value)| {
+            let default = DEFAULT_HEADERS
+                .iter()
+                .find(|(default, _)| name.eq_ignore_ascii_case(default));
+            (
+                default.map_or(name, |(default, _)| (*default).to_owned()),
+                value,
+            )
+        })
+        .collect()
+}
+
+/// Python drops `safeguards` and its beta together for a host that answers none, when the proxy
+/// classifies in its place or `drop_params` is set.
+pub(crate) fn without_unserved_safeguards(
+    request: MessagesRequest,
+    headers: Headers,
+    context: &MessagesTransformContext,
+) -> (MessagesRequest, Headers) {
+    if !context.drop_params && !context.proxy_serves_safeguards {
+        return (request, headers);
+    }
+    let betas = existing_betas(&headers)
+        .into_iter()
+        .filter(|beta| *beta != AnthropicBeta::DangerousToolUse20260903)
+        .collect();
+    (
+        MessagesRequest {
+            params: MessagesOptionalParams {
+                safeguards: None,
+                ..request.params
+            },
+            ..request
+        },
+        merge_beta_headers(without_headers(headers, &[BETA_HEADER]), betas),
     )
 }
