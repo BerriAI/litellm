@@ -316,7 +316,12 @@ async def test_picked_spend_log_sessions_are_a_readonly_read_naming_each_session
     recording_server.enqueue(ResponseSpec(body={"data": [{"request_id": "request-1", "session_total_count": "2"}]}))
     storage: Final = ClickHouseSpendStorage(SpendStorageConfig(recording_server.base_url, "spend_test"))
     rows: Final = await storage.list_picked_spend_log_sessions(
-        {**_SESSION_FILTER, "picked_sessions": ("chat' OR 1", "request-9"), "picked_api_keys": ("key-1", "key-2")}
+        {
+            **_SESSION_FILTER,
+            "picked_sessions": ("chat' OR 1", "request-9"),
+            "picked_api_keys": ("key-1", "key-2"),
+            "picked_requests": ("request-9",),
+        }
     )
     assert rows == [{"request_id": "request-1", "session_total_count": "2"}]
     sql: Final = _sql(recording_server)
@@ -328,8 +333,9 @@ async def test_picked_spend_log_sessions_are_a_readonly_read_naming_each_session
         query["max_result_rows"],
         query["param_picked_sessions"],
         query["param_picked_api_keys"],
+        query["param_picked_requests"],
         "param_limit" in query,
-    ) == (["1"], ["1001"], ["['chat\\' OR 1','request-9']"], ["['key-1','key-2']"], False)
+    ) == (["1"], ["1001"], ["['chat\\' OR 1','request-9']"], ["['key-1','key-2']"], ["['request-9']"], False)
 
 
 @pytest.mark.asyncio
@@ -356,9 +362,9 @@ async def test_session_spend_logs_and_count_name_the_session_as_a_parameter(reco
     assert await storage.list_session_spend_logs(
         {"session_id": session, "start_ms": 0, "end_ms": 9, "limit": 50, "offset": 100}
     ) == [{"request_id": "request-1"}]
-    assert await storage.count_session_spend_logs({"session_id": session, "start_ms": 0, "end_ms": 9, "limit": 10_001}) == [
-        {"total": "1"}
-    ]
+    assert await storage.count_session_spend_logs(
+        {"session_id": session, "start_ms": 0, "end_ms": 9, "limit": 10_001}
+    ) == [{"total": "1"}]
     page, count = (_sent(request) for request in recording_server.requests)
     assert [session not in sent["query"][0] for sent in (page, count)] == [True, True]
     assert (page["param_session_id"], page["param_limit"], page["param_offset"], page["readonly"]) == (

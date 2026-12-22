@@ -82,10 +82,12 @@ class SpendLogSessionCount(SessionFilter):
 
 
 class SpendLogPickedSessions(SessionFilter):
-    """The sessions to read whole: ``picked_sessions[i]`` under the key ``picked_api_keys[i]``."""
+    """The sessions to read whole: ``picked_sessions[i]`` under the key ``picked_api_keys[i]``. ``picked_requests``
+    names the ones that hold requests without a ``session_id``, by ``request_id``."""
 
     picked_sessions: ReadOnly[Sequence[str]]
     picked_api_keys: ReadOnly[Sequence[str]]
+    picked_requests: ReadOnly[Sequence[str]]
 
 
 class SpendLogSessionRequests(TypedDict):

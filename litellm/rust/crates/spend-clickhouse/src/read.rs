@@ -136,12 +136,14 @@ pub struct SpendLogSessionCount {
 }
 
 /// The sessions to read whole: `picked_sessions[i]` under the key `picked_api_keys[i]`.
+/// `picked_requests` names the ones that hold requests without a `session_id`, by `request_id`.
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct SpendLogPickedSessions {
     #[serde(flatten)]
     pub sessions: SessionFilter,
     pub picked_sessions: Vec<String>,
     pub picked_api_keys: Vec<String>,
+    pub picked_requests: Vec<String>,
 }
 
 /// The requests of one session inside an inclusive window, newest first.
@@ -352,7 +354,7 @@ macro_rules! sessions {
             session_key!(),
             " AS session_key, api_key AS session_api_key, \
              toUnixTimestamp64Milli(max(start_time)) AS last_activity_ms, \
-             sum(ifNull(spend, 0)) AS session_total_spend, argMin(",
+             sum(ifNull(spend, 0)) AS session_total_spend, max(session_id = '') AS blank, argMin(",
             representative_fields!(),
             ", ",
             representative_order!(),
@@ -409,7 +411,7 @@ macro_rules! picked_totals {
             " AND session_id IN {picked_sessions:Array(String)} \
              UNION ALL SELECT team_id, start_time, request_id FROM spend_logs WHERE ",
             scan_window!(),
-            " AND session_id = '' AND request_id IN {picked_sessions:Array(String)}) \
+            " AND session_id = '' AND request_id IN {picked_requests:Array(String)}) \
              GROUP BY session_key, session_api_key \
              HAVING countIf(kept) > 0 AND has(arrayZip({picked_sessions:Array(String)}, \
              {picked_api_keys:Array(String)}), (session_key, session_api_key))"
