@@ -5490,6 +5490,32 @@
         "generateContent": false
       }
     },
+    "modelflare": {
+      "display_name": "Modelflare (`modelflare`)",
+      "url": "https://docs.litellm.ai/docs/providers/modelflare",
+      "endpoints": {
+        "chat_completions": false,
+        "responses": false,
+        "text_completion": false,
+        "embeddings": false,
+        "image_generations": false,
+        "image_edits": false,
+        "audio_transcriptions": false,
+        "audio_speech": false,
+        "rerank": false,
+        "ocr": false,
+        "search": false,
+        "moderations": false,
+        "realtime": false,
+        "video_generations": false,
+        "batches": false,
+        "messages": false,
+        "interactions": false,
+        "systemone": false,
+        "a2a": false,
+        "generateContent": false
+      }
+    },
     "reka": {
       "display_name": "Reka (`reka`)",
       "url": "https://docs.litellm.ai/docs/providers/reka",
