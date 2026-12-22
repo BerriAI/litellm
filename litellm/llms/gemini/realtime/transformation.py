@@ -5,6 +5,7 @@ This file contains the transformation logic for the Gemini realtime API.
 import json
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, cast
@@ -341,6 +342,13 @@ def _chat_completion_tool(tool: object) -> dict[str, object]:
     return {"type": "function", "function": {key: value for key, value in fields.items() if key != "type"}}
 
 
+@dataclass(frozen=True, slots=True)
+class _MappedFunctionTools:
+    request: str
+    tools: str
+    tool_params: str
+
+
 def _system_instruction_text(system_instruction: HttpxContentType | None) -> str | None:
     parts: Final = system_instruction.get("parts", []) if system_instruction else []
     texts: Final = tuple(text for part in parts if isinstance(text := part.get("text"), str))
@@ -373,6 +381,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         self._input_audio_sample_rate_hz: int = DEFAULT_INPUT_AUDIO_SAMPLE_RATE_HZ
         self._input_audio_sample_rate_fixed: bool = False
         self._manual_activity_open: bool = False
+        self._mapped_function_tools: _MappedFunctionTools | None = None
 
     def is_setup_message(self, msg_obj: Mapping[str, object]) -> bool:
         return "setup" in msg_obj
@@ -597,16 +606,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                     GeminiRealtimeConfig._requested_response_modalities(cast(object, value))
                 )
             elif key == "tools":
-                from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
-                    VertexGeminiConfig,
-                )
-
-                vertex_gemini_config = VertexGeminiConfig()
                 # Tools should be at the top level of setup, not inside generationConfig
-                optional_params["tools"] = vertex_gemini_config.map_function(
-                    value=[_chat_completion_tool(tool) for tool in _JSON_ARRAY.validate_python(value)],
-                    optional_params=optional_params,
-                )
+                tool_params = self._function_tool_params(value)
+                cast(dict[str, object], optional_params).update(tool_params)  # cast-ok: untyped inherited signature
             elif key == "input_audio_transcription" and value is not None:
                 optional_params["inputAudioTranscription"] = {}
             elif key == "turn_detection":
@@ -826,14 +828,34 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if not isinstance(tools, list) or not has_ref(cast(JsonValue, tools)):  # cast-ok: decoded from client JSON
             return None
         try:
-            VertexGeminiConfig().map_function(
-                value=[_chat_completion_tool(tool) for tool in _JSON_ARRAY.validate_python(tools)], optional_params={}
-            )
+            self._mapped_tools(tools)
         except DefsInliningBudgetExceededError as error:
             return RealtimeSessionUpdateRejection(code="invalid_value", message=str(error), param="session.tools")
         except Exception:  # noqa: BLE001  # the setup build reports any other failure itself, as before
             return None
         return None
+
+    def _mapped_tools(self, tools: object) -> _MappedFunctionTools:
+        chat_tools: Final = [_chat_completion_tool(tool) for tool in _JSON_ARRAY.validate_python(tools)]
+        request: Final = json.dumps(chat_tools)
+        cached: Final = self._mapped_function_tools
+        if cached is not None and cached.request == request:
+            return cached
+        tool_params: Final[dict[str, object]] = {}  # mutable-ok: map_function adds toolConfig to it
+        mapped: Final = _MappedFunctionTools(
+            request=request,
+            tools=json.dumps(VertexGeminiConfig().map_function(value=chat_tools, optional_params=tool_params)),
+            tool_params=json.dumps(tool_params),
+        )
+        self._mapped_function_tools = mapped
+        return mapped
+
+    def _function_tool_params(self, tools: object) -> Mapping[str, object]:
+        mapped: Final = self._mapped_tools(tools)
+        return {
+            **_JSON_OBJECT.validate_json(mapped.tool_params),
+            "tools": list(_JSON_ARRAY.validate_json(mapped.tools)),
+        }
 
     def setup_session_update_rejection(
         self, model: str, session: Mapping[str, object], *, setup_sent: bool

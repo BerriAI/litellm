@@ -137,6 +137,7 @@ from ..common_utils import (
     has_const,
     parameters_json_schema_for,
     raise_if_defs_expand_past_the_limit,
+    raise_if_tools_inline_defs_past_the_limit,
     supports_response_json_schema,
     with_enums_that_fit,
     with_merges_that_fit,
@@ -1775,6 +1776,11 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         remove_strict_from_schema(schema_value)
 
         inlined_tools: Final = _with_namespace_members_inlined(schema_value, outside_declarations)
+        raise_if_tools_inline_defs_past_the_limit(
+            tool
+            for tool, parameters_json_schema in zip(_listed(inlined_tools), parameters_json_schemas)
+            if parameters_json_schema is None
+        )
         merge_budget = AnyOfMergeBudget(  # rebind-ok: the request's tools share one merge budget
             may_copy_enums=may_copy_enums
         )

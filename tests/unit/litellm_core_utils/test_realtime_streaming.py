@@ -4,9 +4,11 @@ import contextlib
 import json
 import logging
 import threading
+import time
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import pairwise
 from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -67,6 +69,7 @@ from litellm.types.llms.xai import RealtimeMeteredUsage
 from litellm.types.realtime import RealtimeResponseTransformInput, RealtimeResponseTypedDict
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, Usage
 from tests._support.rust_parallel_request_limiter import PROXY_MaxParallelRequestsHandler_v3
+from tests.unit.conftest import event_loop_beats_until_done_with_gc_paused
 
 
 def _mock_logging() -> MagicMock:
@@ -3467,6 +3470,41 @@ async def test_default_mode_rejects_an_output_modality_the_model_cannot_produce(
     assert [(event["type"], event["error"]["code"]) for event in events] == [("error", "invalid_value")]
     setup: Final = json.loads(backend_ws.send.await_args_list[0].args[0])["setup"]
     assert "systemInstruction" not in setup
+
+
+def _tool_whose_shared_defs_triple_at_every_level(depth: int) -> dict:
+    levels: Final = {
+        f"N{level}": {"type": "object", "properties": {key: {"$ref": f"#/$defs/N{level + 1}"} for key in "abc"}}
+        for level in range(depth)
+    }
+    return {
+        "type": "function",
+        "name": "submit_tree",
+        "parameters": {
+            "type": "object",
+            "properties": {"root": {"$ref": "#/$defs/N0"}},
+            "$defs": {**levels, f"N{depth}": {"type": "string"}},
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_default_mode_builds_the_setup_for_a_large_ref_tool_without_blocking_the_event_loop(monkeypatch):
+    update: Final = json.dumps(
+        {"type": "session.update", "session": {"tools": [_tool_whose_shared_defs_triple_at_every_level(depth=9)]}}
+    )
+    streaming, backend_ws = _gemini_default_mode_streaming(monkeypatch, [update, _TEXT_ITEM_CREATE, _RESPONSE_CREATE])
+
+    started: Final = time.perf_counter()
+    acking: Final = asyncio.create_task(streaming.client_ack_messages())
+    beats: Final = tuple([beat async for beat in event_loop_beats_until_done_with_gc_paused(acking)])
+    await acking
+    finished: Final = time.perf_counter()
+
+    assert max(later - earlier for earlier, later in pairwise((started, *beats, finished))) < (finished - started) / 4
+    frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    assert [next(iter(frame)) for frame in frames] == ["setup", "clientContent"]
+    assert json.dumps(frames[0]["setup"]["tools"]).count('"submit_tree"') == 1
 
 
 @pytest.mark.asyncio

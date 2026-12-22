@@ -1183,11 +1183,48 @@ def _refs_inlined_under(
     return tuple(found)
 
 
+def _bytes_copied_along_acyclic_refs(
+    dependency_order: Iterable[str],
+    roots: Iterable[str],
+    own_bytes: Mapping[str, int],
+    refs_by_target: Mapping[str, tuple[str, ...]],
+    cap: int,
+) -> int:
+    bytes_per_copy: Final[dict[str, int]] = {}  # mutable-ok: filled in dependency order from finished entries
+    for ref_key in dependency_order:
+        bytes_per_copy[ref_key] = min(
+            cap, own_bytes[ref_key] + sum(bytes_per_copy[key] for key in refs_by_target[ref_key])
+        )
+    return min(cap, sum(bytes_per_copy[key] for key in roots))
+
+
+def _bytes_copied_along_every_simple_path(
+    roots: Iterable[str], own_bytes: Mapping[str, int], refs_by_target: Mapping[str, tuple[str, ...]], cap: int
+) -> int:
+    inside: Final[set[str]] = set()  # mutable-ok: a ref back into one of these stays a $ref in unpack_defs, so adds 0
+    pending: Final[list[tuple[str, bool]]] = [(key, False) for key in roots]  # mutable-ok: an explicit stack
+    copied = 0  # rebind-ok: a running total the walk stops on once it passes the cap
+    while pending and copied <= cap:
+        ref_key, refs_done = pending.pop()
+        if refs_done:
+            inside.discard(ref_key)
+            continue
+        if ref_key in inside:
+            continue
+        copied += own_bytes[ref_key]
+        inside.add(ref_key)
+        pending.append((ref_key, True))
+        pending.extend((key, False) for key in refs_by_target[ref_key])
+    return min(cap, copied)
+
+
 def _inlined_bytes_without_copying(
     schema: Mapping[str, object],
     root_scope: _DefsScope,
     keeps_ref: Callable[[str, _DefsScope], bool],
     cap: int,
+    *,
+    defs_outside_schema: bool = False,
 ) -> int | None:
     root_ref: Final = schema.get("$ref")
     inlines_root: Final = isinstance(root_ref, str) and not keeps_ref(root_ref, root_scope)
@@ -1205,19 +1242,25 @@ def _inlined_bytes_without_copying(
         target_refs = _refs_inlined_under((target,), scope, keeps_ref)
         if target_refs is None:
             return None
-        own_bytes[ref_key] = _estimate_json_bytes(target) - sum(ref_bytes for _, _, ref_bytes in target_refs)
+        own_bytes[ref_key] = _estimate_json_bytes(target) - (
+            0 if defs_outside_schema else sum(ref_bytes for _, _, ref_bytes in target_refs)
+        )
         refs_by_target[ref_key] = tuple(key for key, _, _ in target_refs)
         pending.extend(target_refs)
+    roots: Final = tuple(key for key, _, _ in root_refs)
+    dependency_order: Final = _dependency_order(refs_by_target)
+    if dependency_order is not None:
+        return _bytes_copied_along_acyclic_refs(dependency_order, roots, own_bytes, refs_by_target, cap)
+    if not defs_outside_schema:
+        return None
+    return _bytes_copied_along_every_simple_path(roots, own_bytes, refs_by_target, cap)
+
+
+def _dependency_order(refs_by_target: Mapping[str, tuple[str, ...]]) -> tuple[str, ...] | None:
     try:
-        order: Final = tuple(TopologicalSorter(refs_by_target).static_order())
+        return tuple(TopologicalSorter(refs_by_target).static_order())
     except CycleError:
         return None
-    bytes_per_copy: Final[dict[str, int]] = {}  # mutable-ok: filled in topological order from entries already filled
-    for ref_key in order:
-        bytes_per_copy[ref_key] = min(
-            cap, own_bytes[ref_key] + sum(bytes_per_copy[key] for key in refs_by_target[ref_key])
-        )
-    return min(cap, sum(bytes_per_copy[key] for key, _, _ in root_refs))
 
 
 def defs_expand_past(schema: Mapping[str, object], max_inlined_bytes: int) -> bool:
@@ -1227,6 +1270,20 @@ def defs_expand_past(schema: Mapping[str, object], max_inlined_bytes: int) -> bo
     body: Final = {key: value for key, value in schema.items() if key not in _DEFS_KEYS}
     inlined: Final = _inlined_bytes_without_copying(body, (root_defs,), _keeps_no_ref, max_inlined_bytes + 1)
     return inlined is not None and inlined > max_inlined_bytes
+
+
+def inlined_defs_bytes_at_least(
+    schema: Mapping[str, object],
+    defs: Mapping[str, object],
+    cap: int,
+    *,
+    keeps_ref: Callable[[str, _DefsScope], bool] = _keeps_no_ref,
+) -> int:
+    local_defs: Final = _local_defs(schema)
+    inlined: Final = _inlined_bytes_without_copying(
+        schema, ({**defs, **local_defs},), keeps_ref, cap, defs_outside_schema=not local_defs
+    )
+    return 0 if inlined is None else inlined
 
 
 def unpack_defs(
@@ -1274,12 +1331,13 @@ def unpack_defs(
     json_schema: Final = cast("Mapping[str, object]", schema)  # cast-ok: unpack_defs takes untyped JSON
     caller_defs: Final = cast("Mapping[str, object]", defs)  # cast-ok: unpack_defs takes untyped JSON
     root_defs: Final[_DefsScope] = ({**caller_defs, **_local_defs(json_schema)},)
-    if max_inlined_bytes is not None and not keep_ref_siblings:
-        inlined_without_copying: Final = _inlined_bytes_without_copying(
-            json_schema, root_defs, keeps_ref, max_inlined_bytes + 1
-        )
-        if inlined_without_copying is not None and inlined_without_copying > max_inlined_bytes:
-            raise _defs_budget_exceeded(max_inlined_bytes)
+    if (
+        max_inlined_bytes is not None
+        and not keep_ref_siblings
+        and inlined_defs_bytes_at_least(json_schema, caller_defs, max_inlined_bytes + 1, keeps_ref=keeps_ref)
+        > max_inlined_bytes
+    ):
+        raise _defs_budget_exceeded(max_inlined_bytes)
 
     # Use iterative approach with queue to avoid recursion
     # Each item in queue is (node, parent_container, key/index, active_defs, ref_chain)

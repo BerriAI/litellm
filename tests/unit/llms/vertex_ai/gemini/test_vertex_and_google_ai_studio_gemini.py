@@ -567,6 +567,10 @@ def _schema_inlining_past(inlined_bytes: int) -> dict[str, object]:
     }
 
 
+def _schema_with_nested_defs_inlining_past(inlined_bytes: int) -> dict[str, object]:
+    return {"type": "object", "properties": {"notes": _schema_inlining_past(inlined_bytes)}}
+
+
 def _function_tool(name: str, parameters: dict[str, object]) -> dict[str, object]:
     return {"type": "function", "function": {"name": name, "parameters": parameters}}
 
@@ -602,6 +606,29 @@ def test_tools_whose_defs_inline_past_the_shared_budget_get_a_context_window_err
     assert raised.value.status_code == 400
     assert "tool 'second'" in raised.value.message
     assert "definitions copied for this request" in raised.value.message
+
+
+@pytest.mark.parametrize(
+    ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
+)
+def test_tools_with_nested_defs_that_together_inline_past_the_limit_name_the_tool_and_the_ones_before_it(
+    config: VertexGeminiConfig, provider: str
+) -> None:
+    with pytest.raises(litellm.ContextWindowExceededError) as raised:
+        config.map_openai_params(
+            non_default_params={
+                "tools": [
+                    _function_tool(name, _schema_with_nested_defs_inlining_past(DEFS_MAX_INLINED_BYTES // 2))
+                    for name in ("first", "second")
+                ]
+            },
+            optional_params={},
+            model="gemini-2.5-flash",
+            drop_params=False,
+        )
+
+    assert raised.value.llm_provider == provider
+    assert "tool 'second' and the tools before it" in raised.value.message
 
 
 def test_a_response_schema_whose_defs_inline_past_the_budget_gets_a_context_window_error() -> None:
@@ -659,8 +686,38 @@ def test_a_small_tool_whose_defs_double_at_every_level_gets_a_context_window_err
 
     assert peak_bytes < 50_000_000
     assert raised.value.llm_provider == provider
-    assert "tool 'walk_tree'" in raised.value.message
+    assert "tool 'walk_tree' takes" in raised.value.message
 
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
+)
+def test_tools_that_each_fit_but_together_inline_past_the_limit_are_refused_before_any_is_copied(
+    config: VertexGeminiConfig, provider: str
+) -> None:
+    tracemalloc.start()
+    try:
+        with pytest.raises(litellm.ContextWindowExceededError) as raised:
+            config.map_openai_params(
+                non_default_params={
+                    "tools": [
+                        _function_tool(name, _defs_doubling_at_every_level(15)) for name in ("first", "second", "third")
+                    ]
+                },
+                optional_params={},
+                model="gemini-2.5-flash",
+                drop_params=False,
+            )
+        peak_bytes: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak_bytes < 50_000_000
+    assert raised.value.llm_provider == provider
+    assert "tool 'third' and the tools before it" in raised.value.message
+    assert "definitions copied for this request" in raised.value.message
 
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize(

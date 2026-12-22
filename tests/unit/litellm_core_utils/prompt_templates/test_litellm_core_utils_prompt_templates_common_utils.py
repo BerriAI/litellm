@@ -1599,6 +1599,93 @@ def test_unpack_defs_accepts_a_schema_whose_copies_come_to_exactly_the_budget() 
     }
 
 
+def _levels_doubling_down_to_a_string(depth: int) -> dict[str, object]:
+    return {
+        **{
+            f"Level{index}": {
+                "type": "object",
+                "properties": {
+                    "left": {"$ref": f"#/$defs/Level{index + 1}"},
+                    "right": {"$ref": f"#/$defs/Level{index + 1}"},
+                },
+            }
+            for index in range(depth)
+        },
+        f"Level{depth}": {"type": "string"},
+    }
+
+
+def _levels_each_referencing_every_level(levels: int) -> dict[str, object]:
+    return {
+        f"Level{index}": {
+            "type": "object",
+            "properties": {f"to{target}": {"$ref": f"#/$defs/Level{target}"} for target in range(levels)},
+        }
+        for index in range(levels)
+    }
+
+
+_DEFS_PASSED_BESIDE_THE_SCHEMA: Final = pytest.mark.parametrize(
+    "defs",
+    [_levels_doubling_down_to_a_string(12), _levels_each_referencing_every_level(7)],
+    ids=["levels doubling down to a string", "levels each referencing every level"],
+)
+
+
+@_DEFS_PASSED_BESIDE_THE_SCHEMA
+def test_unpack_defs_refuses_a_schema_whose_copies_just_pass_the_budget_without_building_them(
+    defs: dict[str, object],
+) -> None:
+    body: Final = {"type": "object", "properties": {"root": {"$ref": "#/$defs/Level0"}}}
+    budget: Final = unpack_defs(copy.deepcopy(body), defs, max_inlined_bytes=10_000_000) - 1
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="byte budget"):
+            unpack_defs(body, defs, max_inlined_bytes=budget)
+        peak_bytes: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak_bytes < budget
+
+
+@_DEFS_PASSED_BESIDE_THE_SCHEMA
+def test_unpack_defs_accepts_definitions_passed_beside_the_schema_whose_copies_come_to_exactly_the_budget(
+    defs: dict[str, object],
+) -> None:
+    body: Final = {"type": "object", "properties": {"root": {"$ref": "#/$defs/Level0"}}}
+    copied_bytes: Final = unpack_defs(copy.deepcopy(body), defs, max_inlined_bytes=10_000_000)
+
+    assert unpack_defs(body, defs, max_inlined_bytes=copied_bytes) == copied_bytes
+
+
+def test_unpack_defs_refuses_a_recursive_schema_that_copies_past_the_budget_without_building_the_copies() -> None:
+    levels: Final = 24
+    defs: Final = {
+        f"Level{index}": {
+            "type": "object",
+            "properties": {
+                "left": {"$ref": f"#/$defs/Level{(index + 1) % levels}"},
+                "right": {"$ref": f"#/$defs/Level{(index + 1) % levels}"},
+            },
+        }
+        for index in range(levels)
+    }
+
+    body: Final = {"type": "object", "properties": {"root": {"$ref": "#/$defs/Level0"}}}
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="byte budget"):
+            unpack_defs(body, defs, max_inlined_bytes=10_000_000)
+        peak_bytes: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak_bytes < 10_000_000
+
+
 def test_defs_expand_past_counts_only_the_definitions_the_schema_body_reaches() -> None:
     doubling: Final = {
         **{

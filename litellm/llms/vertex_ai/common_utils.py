@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     DEFS_MAX_INLINED_BYTES,
     DefsInliningBudgetExceededError,
     defs_expand_past,
+    inlined_defs_bytes_at_least,
     unpack_defs,
 )
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
@@ -948,6 +949,46 @@ def raise_if_defs_expand_past_the_limit(json_schema: Mapping[str, object], schem
         raise _defs_past_limit_error(f"Expanding the $ref definitions of {schema_name} takes it")
 
 
+def _function_name_and_parameters(tool: JsonValue) -> tuple[str, Mapping[str, JsonValue]] | None:
+    match tool:
+        case {"function": {"name": str() as name, "parameters": dict() as parameters}}:
+            return name, parameters
+        case _:
+            return None
+
+
+def _defs_bytes_inlined_at_least(parameters: Mapping[str, JsonValue]) -> int:
+    defs: Final = parameters.get("$defs")
+    return inlined_defs_bytes_at_least(
+        {key: value for key, value in parameters.items() if key != "$defs"},
+        defs if isinstance(defs, dict) else {},
+        DEFS_MAX_INLINED_BYTES + 1,
+    )
+
+
+def _defs_past_shared_limit_error(schema_name: str, after_earlier_tools: bool) -> DefsInliningBudgetExceededError:
+    together: Final = " and the tools before it" if after_earlier_tools else ""
+    return _defs_past_limit_error(
+        f"Inlining the $ref definitions of {schema_name}{together} takes the definitions copied for this request"
+    )
+
+
+def raise_if_tools_inline_defs_past_the_limit(tools: Iterable[JsonValue]) -> None:
+    named_parameters: Final = tuple(filter(None, map(_function_name_and_parameters, tools)))
+    inlined_bytes: Final = tuple(_defs_bytes_inlined_at_least(parameters) for _, parameters in named_parameters)
+    past_the_limit: Final = next(
+        (
+            (name, total > own_bytes)
+            for (name, _), own_bytes, total in zip(named_parameters, inlined_bytes, accumulate(inlined_bytes))
+            if total > DEFS_MAX_INLINED_BYTES
+        ),
+        None,
+    )
+    if past_the_limit is not None:
+        name, after_earlier_tools = past_the_limit
+        raise _defs_past_shared_limit_error(f"tool '{name}'", after_earlier_tools)
+
+
 @contextmanager
 def defs_inlining_errors_as_context_window_errors(model: str, llm_provider: str) -> Generator[None, None, None]:
     try:
@@ -1321,8 +1362,8 @@ def build_vertex_schema_within(
             max_inlined_bytes=merge_budget.inlined_defs_bytes_left,
         )
     except DefsInliningBudgetExceededError as error:
-        raise _defs_past_limit_error(
-            f"Inlining the $ref definitions of {schema_name} takes the definitions copied for this request"
+        raise _defs_past_shared_limit_error(
+            schema_name, after_earlier_tools=merge_budget.inlined_defs_bytes_left < DEFS_MAX_INLINED_BYTES
         ) from error
     _replace_boolean_subschemas(
         cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
