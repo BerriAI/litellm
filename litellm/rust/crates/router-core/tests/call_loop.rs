@@ -4249,6 +4249,14 @@ async fn served_while_every_stream_overflows(
     ]),
     &["p1", "b1", "c1", "c1"]
 )]
+#[case::a_dict_target_of_the_failed_groups_own_chain_that_equals_one_left_above_once_bound(
+    json!([
+        {"primary": [{"temperature": 0.5}, "backup"]},
+        {"backup": ["context", {"temperature": 0.5}]},
+        {"context": [{"model": "backup", "temperature": 0.5}]},
+    ]),
+    &["p1", "p1", "b1", "c1", "b1"]
+)]
 #[case::a_fallback_with_a_chain_of_its_own_ahead_of_another_group(
     json!([{"primary": ["backup", "context"]}, {"backup": ["primary"]}]),
     &["p1", "b1", "c1"]

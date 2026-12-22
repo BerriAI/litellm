@@ -106,8 +106,6 @@ struct FallbackChain {
     pending: Vec<Pending>,
     /// The pending targets a stream take-over starts with, which its level runs after its own.
     resumed: Vec<Pending>,
-    /// Each resumed target that names its chain's group, with the entry as that chain wrote it.
-    written: Vec<(FallbackTarget, FallbackTarget)>,
     scopes: u32,
     provider_refused_window: bool,
     reached_a_deployment: bool,
@@ -146,11 +144,15 @@ struct Level<'a> {
 enum Next {
     /// A configured target, with the order level a dict target of the router's own lists pins
     /// through `_target_order`. A list the request passed never pins one.
-    Fallback(FallbackTarget, Option<i64>),
+    Fallback(FallbackTarget, Option<i64>, Written),
     Order(String, i64),
     /// A weighted failover hop: the same group without the deployments already excluded.
     Failover(String, Arc<[String]>),
 }
+
+/// The entry a chain above wrote for a target a stream take-over resumes, when it named no group:
+/// the attempt that chain counts.
+type Written = Option<FallbackTarget>;
 
 /// A fallback target a chain has not reached yet.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -160,7 +162,7 @@ pub struct Pending {
     /// The order level the target pins.
     pub order: Option<i64>,
     /// The entry as its chain wrote it, when it named no group: the attempt the chain counts.
-    pub written: Option<FallbackTarget>,
+    pub written: Written,
 }
 
 /// An attempt the chain already made (`fallback_attempt_key`).
@@ -568,23 +570,15 @@ impl<H: RouterHost> Call<'_, H> {
         let resumed = std::mem::take(&mut level.chain.resumed);
         let targets = match resumed.is_empty() {
             true => targets,
-            false => {
-                level.chain.written = resumed
-                    .iter()
-                    .filter_map(|pending| Some((pending.target.clone(), pending.written.clone()?)))
-                    .collect();
-                Some(
-                    targets
-                        .into_iter()
-                        .flatten()
-                        .chain(
-                            resumed
-                                .into_iter()
-                                .map(|pending| Next::Fallback(pending.target, pending.order)),
-                        )
-                        .collect(),
-                )
-            }
+            false => Some(
+                targets
+                    .into_iter()
+                    .flatten()
+                    .chain(resumed.into_iter().map(|pending| {
+                        Next::Fallback(pending.target, pending.order, pending.written)
+                    }))
+                    .collect(),
+            ),
         };
         if !order_path {
             self.host.observe(&RouterEvent::FallingBack {
@@ -732,7 +726,7 @@ impl<H: RouterHost> Call<'_, H> {
             let dicts: Vec<Map<String, Value>> = targets
                 .iter()
                 .filter_map(|next| match next {
-                    Next::Fallback(FallbackTarget::Params(dict), _) => Some(dict.clone()),
+                    Next::Fallback(FallbackTarget::Params(dict), ..) => Some(dict.clone()),
                     _ => None,
                 })
                 .collect();
@@ -772,20 +766,20 @@ impl<H: RouterHost> Call<'_, H> {
                     }
                     // The group that just failed: the pre-routing selection when there was one, so
                     // a subagent bound to another tier can fall back to the model it asked for.
-                    Next::Fallback(FallbackTarget::Name(name), _)
+                    Next::Fallback(FallbackTarget::Name(name), ..)
                         if *name == target.routed.as_deref().unwrap_or(&target.group) =>
                     {
                         continue;
                     }
                     // A provider-scoped request never leaves its group; a dict target with no
                     // `model` names no group, so it is skipped too.
-                    Next::Fallback(fallback, _)
+                    Next::Fallback(fallback, ..)
                         if request.same_group_fallbacks_only
                             && fallback.model() != Some(target.group.as_str()) =>
                     {
                         continue;
                     }
-                    Next::Fallback(fallback, order) => {
+                    Next::Fallback(fallback, order, written) => {
                         if let Some(model) = fallback.model()
                             && model != target.group
                         {
@@ -798,11 +792,7 @@ impl<H: RouterHost> Call<'_, H> {
                             }
                         }
                         let group = fallback.model().unwrap_or(&target.group).to_owned();
-                        let written = chain
-                            .written
-                            .iter()
-                            .find(|(bound, _)| bound == fallback)
-                            .map_or(fallback, |(_, written)| written);
+                        let written = written.as_ref().unwrap_or(fallback);
                         (Tried::Target(written.identity()), group, *order)
                     }
                 };
@@ -814,7 +804,7 @@ impl<H: RouterHost> Call<'_, H> {
                     .as_slice()
                     .iter()
                     .filter_map(|later| match later {
-                        Next::Fallback(later, order) => {
+                        Next::Fallback(later, order, None) => {
                             let bound = later.bound_to(&target.group);
                             Some(Pending {
                                 written: (bound != *later).then(|| later.clone()),
@@ -826,7 +816,7 @@ impl<H: RouterHost> Call<'_, H> {
                     })
                     .chain(enclosing.iter().cloned())
                     .collect();
-                if let Next::Fallback(fallback, _) = &next
+                if let Next::Fallback(fallback, ..) = &next
                     && let Some(merged) = fallback.params()
                 {
                     let mut combined = params.as_deref().cloned().unwrap_or_default();
@@ -834,7 +824,7 @@ impl<H: RouterHost> Call<'_, H> {
                     params = Some(Arc::new(combined));
                 }
                 match &next {
-                    Next::Fallback(fallback, _) if fallback.model().is_none() => {
+                    Next::Fallback(fallback, ..) if fallback.model().is_none() => {
                         if let Some(model) = fallback.unroutable_model() {
                             unroutable = Some(model.clone());
                         }
@@ -1056,7 +1046,7 @@ impl<H: RouterHost> Call<'_, H> {
                 .into_iter()
                 .map(|target| {
                     let order = target.target_order().filter(|_| router_owned);
-                    Next::Fallback(target, order)
+                    Next::Fallback(target, order, None)
                 })
                 .collect::<Vec<_>>()
         };
