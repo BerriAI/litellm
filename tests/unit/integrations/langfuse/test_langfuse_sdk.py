@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from base64 import b64encode
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from time import monotonic, sleep
 from types import MappingProxyType, SimpleNamespace
@@ -31,10 +31,12 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from litellm.integrations.langfuse.langfuse import (
     MINIMUM_LANGFUSE_VERSION,
+    LangFuseLogger,
     installed_langfuse_version,
     raise_if_unsupported_langfuse_version,
 )
 from litellm.integrations.langfuse.langfuse_media import MediaUpload, extract_media
+from litellm.integrations.langfuse.langfuse_prompt_management import LangfusePromptManagement
 from litellm.integrations.langfuse.langfuse_sdk import (
     DiscardingSpanExporter,
     LangfuseApiClient,
@@ -1568,6 +1570,31 @@ def test_channel_missing_a_credential_fails_each_flush_without_any_request(
     assert flushed == (False, False)
     assert requests == []
     assert caplog.text.count(f"(missing: {missing})") == 1
+
+
+@pytest.mark.parametrize(
+    "present,absent", [("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"), ("LANGFUSE_SECRET_KEY", "LANGFUSE_PUBLIC_KEY")]
+)
+@pytest.mark.parametrize("build", [LangFuseLogger, LangfusePromptManagement], ids=["logger", "prompt-management"])
+def test_callback_built_with_one_key_missing_sends_no_span_export(
+    monkeypatch: pytest.MonkeyPatch, build: Callable[[], LangFuseLogger], present: str, absent: str
+) -> None:
+    requests: Final[list[httpx.Request]] = []
+    handler: Final = HTTPHandler(client=_recording_transport(requests))
+    monkeypatch.setattr("litellm.integrations.langfuse.langfuse_sdk.get_httpx_client", lambda: handler)
+    monkeypatch.setenv(present, "example-value")
+    monkeypatch.delenv(absent, raising=False)
+    monkeypatch.delenv("LANGFUSE_MOCK", raising=False)
+    monkeypatch.setenv("LANGFUSE_HOST", "http://127.0.0.1:1")
+
+    tracing: Final = build().tracing
+    try:
+        tracing.tracer.start_span("only").end()
+        assert tracing.flush() is False
+    finally:
+        release_langfuse_tracing(tracing, grace_seconds=0.0)
+
+    assert requests == []
 
 
 def test_channel_with_both_credentials_still_posts_each_batch(monkeypatch: pytest.MonkeyPatch) -> None:
