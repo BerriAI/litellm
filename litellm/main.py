@@ -197,7 +197,12 @@ from litellm.llms.openai.chat.gpt_reasoning_transformation import (
     OpenAIGPT5Config,
 )
 from litellm.llms.openai.common_utils import get_openai_credentials
-from litellm.llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
+from litellm.llms.openai_like.common_utils import (
+    accepts_openai_key,
+    missing_json_provider_key_error,
+    raise_if_openai_compatible_provider_key_missing,
+    with_canonical_authorization,
+)
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.llms.perplexity.responses.transformation import (
     perplexity_agent_api_tool_params,  # pyright: ignore[reportUnusedImport]  # used in completion(), which basedpyright finds too complex to analyze
@@ -2403,9 +2408,12 @@ def _complete_text_completion_openai(
 
     _validate_vispark_api_key(custom_llm_provider, api_key, model, has_client=client is not None)
 
-    api_key = api_key or litellm.api_key or litellm.openai_key or get_secret("OPENAI_API_KEY")
+    api_key = api_key or litellm.api_key or _openai_key_fallback(custom_llm_provider)
 
     headers = with_canonical_authorization(custom_llm_provider, headers or litellm.headers)
+    raise_if_openai_compatible_provider_key_missing(
+        custom_llm_provider, model, api_key, client is not None, _FORWARDED_HEADERS_ADAPTER.validate_python(headers)
+    )
 
     ## LOAD CONFIG - if set
     config: Final = litellm.OpenAITextCompletionConfig.get_config()
@@ -2561,13 +2569,13 @@ def _complete_aiohttp_openai(
 
 
 def _openai_key_fallback(custom_llm_provider: str | None) -> str | None:
-    if JSONProviderRegistry.exists(custom_llm_provider or ""):
-        return None
-    return litellm.openai_key or _volcengine_ark_key(custom_llm_provider) or get_secret_str("OPENAI_API_KEY")
-
-
-def _volcengine_ark_key(custom_llm_provider: str | None) -> str | None:
-    return get_secret_str("ARK_API_KEY") if custom_llm_provider == "volcengine" else None
+    if accepts_openai_key(custom_llm_provider):
+        return litellm.openai_key or get_secret_str("OPENAI_API_KEY")
+    if custom_llm_provider == "volcengine":
+        return get_secret_str("ARK_API_KEY")
+    if custom_llm_provider == "xinference":
+        return get_secret_str("XINFERENCE_API_KEY") or "stub-xinference-key"
+    return None
 
 
 def _missing_provider_key_error(ctx: CompletionDispatchContext) -> AuthenticationError | None:
@@ -2702,6 +2710,15 @@ def _complete_custom_openai(
             if use_base_llm_http_handler
             else dict(copilot_headers)
         )
+
+    raise_if_openai_compatible_provider_key_missing(
+        custom_llm_provider,
+        model,
+        api_key,
+        isinstance(client, (openai.OpenAI, openai.AsyncOpenAI)),
+        _FORWARDED_HEADERS_ADAPTER.validate_python(headers),
+        _FORWARDED_HEADERS_ADAPTER.validate_python(extra_headers),
+    )
 
     request_headers: Final = headers
     attribution_source: Final = (
@@ -3556,6 +3573,13 @@ def _complete_text_completion_inception(
     # caller passes their own key.
     if passed_api_base is None or api_key:
         api_key = api_key or litellm.inception_key or get_secret_str("INCEPTION_API_KEY")
+    raise_if_openai_compatible_provider_key_missing(
+        "text-completion-inception",
+        model,
+        api_key,
+        client is not None,
+        _FORWARDED_HEADERS_ADAPTER.validate_python(headers),
+    )
 
     _response = openai_text_completions.completion(
         model=model,
