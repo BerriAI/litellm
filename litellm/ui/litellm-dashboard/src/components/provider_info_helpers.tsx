@@ -512,6 +512,7 @@ const providerPlaceholderMap: Partial<Record<Providers, string>> = {
   [Providers.Cognition]: "cognition/swe-1.7",
   [Providers.CORALBRICKS]: "coralbricks/glm-5.3-fast",
   [Providers.Cursor]: "cursor/claude-4-sonnet",
+  [Providers.CYSUO]: "cysuo/deepseek-v4.1-flash-1017",
   [Providers.DeepInfra]: "deepinfra/<any-model-on-deepinfra>",
   [Providers.EDENAI]: "edenai/openai/gpt-mini-latest",
   [Providers.EMPIRIOLABS]: "empiriolabs/aplomb-1",
