@@ -330,6 +330,8 @@ def _first_reported(usage: object, *keys: str) -> object:
 
 
 def _anthropic_cache_tokens(usage: object) -> int:
+    if _safe_get(usage, "prompt_tokens") is not None:
+        return 0
     counts: Final = (_safe_get(usage, key) for key in ("cache_read_input_tokens", "cache_creation_input_tokens"))
     return sum(count for count in counts if isinstance(count, int))
 
