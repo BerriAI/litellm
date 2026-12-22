@@ -1143,8 +1143,12 @@ def _mcp_call_ids(items: Sequence[object]) -> tuple[str | None, ...]:
     )
     other_call_ids: Final = frozenset(
         call_id
-        for item in items
-        if not _is_mcp_exchange(item) and isinstance(call_id := stream_item_field(item, "call_id"), str)
+        for call_id in chain.from_iterable(
+            (stream_item_field(item, "call_id"), stream_item_field(item, "id"))
+            for item in items
+            if not _is_mcp_exchange(item)
+        )
+        if isinstance(call_id, str)
     )
     uses: Final = Counter(own_id for own_id in own_ids if own_id)
     taken: Final = other_call_ids | frozenset(uses)

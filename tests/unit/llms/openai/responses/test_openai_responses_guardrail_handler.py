@@ -4221,6 +4221,32 @@ class TestStructuredMessagesWriteBack:
         assert result["input"][1] == {**call, "arguments": '{"q": "[MASKED]"}'}
 
     @pytest.mark.asyncio
+    async def test_a_function_call_keyed_by_the_id_of_an_mcp_call_keeps_its_own_masking(self) -> None:
+        data: Final = {
+            "model": "gpt-5.6",
+            "input": [
+                {"role": "user", "content": "look it up"},
+                {
+                    "type": "mcp_call",
+                    "id": "call_1",
+                    "server_label": "docs",
+                    "name": "f",
+                    "arguments": "{}",
+                    "output": "ok",
+                },
+                {"type": "function_call", "id": "call_1", "name": "pay", "arguments": '{"note": "persimmon"}'},
+                {"role": "user", "content": "thanks"},
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, RowArgumentsMaskingGuardrail())
+
+        assert [(item.get("name"), item.get("arguments")) for item in result["input"] if item.get("name")] == [
+            ("f", "{}"),
+            ("pay", '{"note": "[MASKED]"}'),
+        ]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("call_ids", [(None, None), ("mcp_1", "mcp_1")], ids=["no-id", "shared-id"])
     async def test_mcp_calls_without_an_id_of_their_own_stay_mcp_calls_when_a_row_is_rewritten(
         self, call_ids: tuple[str | None, str | None]
