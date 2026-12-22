@@ -51,33 +51,33 @@ def _attributes(value: object) -> Mapping[str, object] | None:
         return None
 
 
-def _content_bytes(
-    value: object,
-    seen: set[int],  # mutable-ok: one walk's visited ids, so a shared or cyclic value is counted once
-) -> int:
-    if isinstance(value, str):
-        return len(value) if value.isascii() else len(value.encode("utf-8", errors="replace"))
-    if isinstance(value, (bytes, bytearray)):
-        return len(value)
-    if isinstance(value, memoryview):
-        return value.nbytes
-    if value is None or isinstance(value, (bool, int, float)):
-        return _SCALAR_BYTES
-    if id(value) in seen:
-        return 0
-    seen.add(id(value))
-    mapping: Final = as_str_mapping(value)
-    if mapping is not None:
-        return sum(_content_bytes(key, seen) + _content_bytes(item, seen) for key, item in mapping.items())
-    collection: Final = _as_collection(value)
-    if collection is not None:
-        return sum(_content_bytes(item, seen) for item in collection)
-    attributes: Final = _attributes(value)
-    return _content_bytes(attributes, seen) if attributes is not None else sys.getsizeof(value)
-
-
 def content_size_kb(value: object) -> float:
-    return _content_bytes(value, set()) / 1024
+    seen: Final[set[int]] = set()  # mutable-ok: ids visited in this walk, so a shared or cyclic value counts once
+
+    def content_bytes(item: object) -> int:
+        if isinstance(item, str):
+            return len(item) if item.isascii() else len(item.encode("utf-8", errors="replace"))
+        if isinstance(item, (bytes, bytearray)):
+            return len(item)
+        if isinstance(item, memoryview):
+            return item.nbytes
+        if item is None or isinstance(item, (bool, int, float)):
+            return _SCALAR_BYTES
+        if id(item) in seen:
+            return 0
+        seen.add(id(item))
+        mapping: Final = as_str_mapping(item)
+        if mapping is not None:
+            return sum(content_bytes(key) + content_bytes(held) for key, held in mapping.items())
+        collection: Final = _as_collection(item)
+        if collection is not None:
+            return sum(content_bytes(held) for held in collection)
+        attributes: Final = _attributes(item)
+        if attributes is None:
+            return sys.getsizeof(item)
+        return sum(content_bytes(name) + content_bytes(held) for name, held in attributes.items())
+
+    return content_bytes(value) / 1024
 
 
 class InMemoryCache(BaseCache):
@@ -255,6 +255,7 @@ class InMemoryCache(BaseCache):
                     key,
                     self.max_size_per_item,
                 )
+                self._remove_key(key)
                 return
             # Always prune expired/outdated heap roots before inserting.
             # This keeps expiration_heap bounded even when the live cache stays
