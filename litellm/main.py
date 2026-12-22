@@ -4344,6 +4344,7 @@ def _bridge_params_without_unretrievable_background_run(
     custom_llm_provider: str,
     api_base: str | None,
     deployment_model_info: Mapping[str, object] | None,
+    serves_messages: bool,
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         requests_background_run,
@@ -4360,12 +4361,12 @@ def _bridge_params_without_unretrievable_background_run(
     if dispatch is None:
         return optional_params
     extra_body: Final = as_str_mapping(optional_params.get("extra_body")) or {}
-    if extra_body.get("stream", streams_upstream) is True and not dispatch.fakes_stream():
+    if extra_body.get("stream", streams_upstream) is True and not dispatch.fakes_stream() and not serves_messages:
         return optional_params
     if drop_policy(routing_kwargs).drops("background"):
         return without_background(optional_params)
     if dispatch.starts_background_runs():
-        raise unretrievable_background_run(model, custom_llm_provider)
+        raise unretrievable_background_run(model, custom_llm_provider, serves_messages=serves_messages)
     return optional_params
 
 
@@ -4402,6 +4403,7 @@ def _responses_bridge_optional_params(
     reached_api_base: str | None,
     deployment_model_info: Mapping[str, object] | None,
     drop_params: bool,
+    serves_messages: bool,
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
     mapped_choice: Final = as_str_mapping(mapped_params.get("tool_choice")) or {}
     mapped_tool: Final = as_str_mapping(mapped_choice.get("tool")) or {}
@@ -4428,6 +4430,7 @@ def _responses_bridge_optional_params(
         custom_llm_provider=custom_llm_provider,
         api_base=reached_api_base,
         deployment_model_info=deployment_model_info,
+        serves_messages=serves_messages,
     )
     if isinstance(requested, dict):
         from litellm.responses.utils import (
@@ -5612,6 +5615,9 @@ def completion(
         )
         if responses_api_model_info.get("mode") == "responses" and may_bridge_to_responses_api:
             from litellm.completion_extras import responses_api_bridge
+            from litellm.completion_extras.litellm_responses_transformation.transformation import (
+                serves_anthropic_messages,
+            )
 
             optional_params, rs_val = strip_reasoning_summary_aliases_from_optional_params(optional_params)
             bridge_optional_params: Final = _responses_bridge_optional_params(
@@ -5628,6 +5634,7 @@ def completion(
                 reached_api_base=reached_api_base,
                 deployment_model_info=typed_deployment_model_info,
                 drop_params=drop_unsupported_reasoning,
+                serves_messages=serves_anthropic_messages(logging),
             )
             reasoning_drop_warnings.log_unless_effort_sent(
                 responses_api_bridge.transformation_handler.sent_reasoning_effort(bridge_optional_params)

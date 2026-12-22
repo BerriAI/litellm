@@ -285,42 +285,44 @@ def _forwarded_kwargs(extra_kwargs: Mapping[str, object] | None) -> Mapping[str,
     return extra_kwargs or {}
 
 
-def _without_dropped_background(forwarded_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+def _served_provider(model: str, kwargs: Mapping[str, object]) -> str:
+    provider_hint: Final = kwargs.get("custom_llm_provider")
+    return provider_hint if isinstance(provider_hint, str) else litellm.get_llm_provider(model=model)[1]
+
+
+def _reject_unretrievable_background_run(model: str, kwargs: Mapping[str, object]) -> None:
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         requests_background_run,
-        without_background,
+        unretrievable_background_run,
     )
-
-    if not requests_background_run(forwarded_kwargs) or not drop_policy(forwarded_kwargs).drops("background"):
-        return forwarded_kwargs
-    return without_background(forwarded_kwargs)
-
-
-def _reject_unretrievable_background_run(model: str, forwarded_kwargs: Mapping[str, object]) -> None:
-    from litellm.completion_extras.litellm_responses_transformation.transformation import requests_background_run
     from litellm.responses.main import native_responses_dispatch
 
-    if not requests_background_run(forwarded_kwargs):
+    if not requests_background_run(kwargs) or drop_policy(kwargs).drops("background"):
         return
-    provider_hint: Final = forwarded_kwargs.get("custom_llm_provider")
-    provider: Final = provider_hint if isinstance(provider_hint, str) else litellm.get_llm_provider(model=model)[1]
+    provider: Final = _served_provider(model, kwargs)
     dispatch: Final = native_responses_dispatch(
         model,
         provider,
-        model_info_with_request_base_model(forwarded_kwargs),
-        optional_str(forwarded_kwargs.get("api_base") or forwarded_kwargs.get("base_url")),
+        model_info_with_request_base_model(kwargs),
+        optional_str(kwargs.get("api_base") or kwargs.get("base_url")),
     )
     if dispatch is None or not dispatch.starts_background_runs():
         return
-    raise litellm.UnsupportedParamsError(
-        model=model,
-        llm_provider=provider,
-        message=(
-            f"/v1/messages does not support parameters: ['background'], for model={model}. "
-            "A background run answers with a response id the Anthropic Messages API has no way to retrieve. "
-            "To drop it, pass `additional_drop_params=['background']`, set `litellm.drop_params=True`, "
-            "or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
-        ),
+    raise unretrievable_background_run(model, provider, serves_messages=True)
+
+
+def _reject_unfinished_background_run(
+    model: str, responses_kwargs: Mapping[str, object], response: ResponsesAPIResponse
+) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        is_unfinished_background_run,
+        unretrievable_background_run,
+    )
+
+    if not is_unfinished_background_run(response.status, responses_kwargs):
+        return
+    raise unretrievable_background_run(
+        model, _served_provider(model, responses_kwargs), started=True, serves_messages=True
     )
 
 
@@ -655,9 +657,12 @@ def _build_responses_kwargs(
     """
     Build the kwargs dict to pass directly to litellm.responses() / litellm.aresponses().
     """
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        without_dropped_background,
+    )
     from litellm.responses.bridge_check import drop_refused_forwarded_reasoning
 
-    forwarded_kwargs: Final = _without_dropped_background(
+    forwarded_kwargs: Final = without_dropped_background(
         drop_refused_forwarded_reasoning(_forwarded_kwargs(extra_kwargs), model=model)
     )
     target_provider: Final = forwarded_kwargs.get("custom_llm_provider")
@@ -1085,6 +1090,7 @@ class LiteLLMMessagesToResponsesAPIHandler:
 
         if not isinstance(result, ResponsesAPIResponse):
             raise ValueError(f"Expected ResponsesAPIResponse, got {type(result)}")
+        _reject_unfinished_background_run(model, responses_kwargs, result)
 
         served: Final = await with_safeguard_results(
             _with_applied_edits(_ADAPTER.translate_response(result, tool_search_name), polyfill_result),
@@ -1207,5 +1213,6 @@ class LiteLLMMessagesToResponsesAPIHandler:
 
         if not isinstance(result, ResponsesAPIResponse):
             raise ValueError(f"Expected ResponsesAPIResponse, got {type(result)}")
+        _reject_unfinished_background_run(model, responses_kwargs, result)
 
         return _with_applied_edits(_ADAPTER.translate_response(result, tool_search_name), polyfill_result)

@@ -138,6 +138,111 @@ async def test_openai_messages_on_the_chat_route_drops_background_under_drop_par
     assert {"background", "background_options"}.isdisjoint(json.loads(chat.calls.last.request.content))
 
 
+WEATHER_TOOL: Final = {
+    "name": "get_weather",
+    "description": "weather",
+    "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+@pytest.mark.parametrize(
+    ("deployment", "chat_completions_url"),
+    [
+        pytest.param(
+            {
+                "model": "azure/gpt-6-sol",
+                "api_base": "https://example.invalid",
+                "api_version": "2025-04-01-preview",
+                "tools": [WEATHER_TOOL],
+            },
+            False,
+            id="azure-with-tools",
+        ),
+        pytest.param(
+            {"model": "bedrock_mantle/openai.gpt-5.6-terra", "aws_region_name": "us-east-1"}, False, id="mantle"
+        ),
+        pytest.param({"model": "openai/gpt-5.3-codex"}, True, id="chat-completions-url-flag"),
+    ],
+)
+async def test_background_on_the_chat_route_answers_400_before_a_responses_api_starts_the_run(
+    monkeypatch: pytest.MonkeyPatch, deployment: Mapping[str, object], chat_completions_url: bool, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", chat_completions_url)
+    with respx.mock(assert_all_called=False) as upstream:
+        any_call: Final = upstream.route().respond(500)
+        with pytest.raises(litellm.UnsupportedParamsError) as rejected:
+            await litellm.anthropic.messages.acreate(
+                max_tokens=40,
+                messages=[{"role": "user", "content": "hi"}],
+                api_key="test-api-key",
+                background=True,
+                stream=stream,
+                **deployment,
+            )
+
+    assert rejected.value.status_code == 400
+    assert "/v1/messages does not support parameters: ['background']" in rejected.value.message
+    assert any_call.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_background_on_the_chat_route_reaches_a_chat_completions_api_as_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock as upstream:
+        chat: Final = upstream.post("https://bedrock-mantle.us-east-1.api.aws/v1/chat/completions").respond(
+            200, json=CHAT_COMPLETION
+        )
+        result: Final = await litellm.anthropic.messages.acreate(
+            model="bedrock_mantle/openai.gpt-oss-120b",
+            aws_region_name="us-east-1",
+            max_tokens=40,
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="test-api-key",
+            background=True,
+        )
+
+    assert result["content"] == [{"type": "text", "text": "done"}]
+    assert json.loads(chat.calls.last.request.content)["background"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_background_run_queued_on_the_chat_route_answers_the_v1_messages_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+    queued_run: Final = {
+        "id": "resp_queued",
+        "object": "response",
+        "created_at": 1,
+        "status": "queued",
+        "model": "gpt-5.3-codex",
+        "background": True,
+        "output": [],
+        "usage": None,
+    }
+    with respx.mock as upstream:
+        upstream.post("https://gateway.example/v1/responses").respond(200, json=queued_run)
+        with pytest.raises(litellm.UnsupportedParamsError) as rejected:
+            await litellm.anthropic.messages.acreate(
+                model="openai/gpt-5.3-codex",
+                api_base="https://gateway.example/v1",
+                max_tokens=40,
+                messages=[{"role": "user", "content": "hi"}],
+                api_key="test-api-key",
+                background=True,
+            )
+
+    assert rejected.value.status_code == 400
+    assert "/v1/messages does not support parameters: ['background']" in rejected.value.message
+    assert "started a background run" in rejected.value.message
+
+
 CONTAINER_RESPONSE: Final = {
     "id": "resp_container",
     "object": "response",

@@ -31,7 +31,6 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import (
     ROUTES_WITHOUT_MCP_SERVERS,
-    drop_policy,
     drops_mcp_servers,
     tools_without_mcp_servers,
 )
@@ -1043,11 +1042,11 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 else set()
             )
         )
-        from litellm.completion_extras.litellm_responses_transformation.transformation import without_background
-
-        forwarded_kwargs: Final = (
-            without_background(extra_kwargs) if drop_policy(extra_kwargs).drops("background") else extra_kwargs
+        from litellm.completion_extras.litellm_responses_transformation.transformation import (
+            without_dropped_background,
         )
+
+        forwarded_kwargs: Final = without_dropped_background(extra_kwargs)
         for key, value in forwarded_kwargs.items():
             if key == "litellm_logging_obj" and value is not None and isinstance(value, LiteLLMLoggingObject):
                 from litellm.types.utils import CallTypes
