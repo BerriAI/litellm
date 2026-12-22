@@ -216,12 +216,12 @@ def test_histogram_buckets_resolve_sub_second_values(metric: str, boundaries: tu
 @pytest.mark.parametrize(
     ("boundaries", "typical_values"),
     [
-        (MetricBuckets.OPERATION_DURATION, (0.05, 0.4, 1.5, 30.0)),
+        (MetricBuckets.OPERATION_DURATION, (0.05, 0.4, 1.5, 30.0, 120.0, 400.0, 900.0)),
         (MetricBuckets.TOKEN_USAGE, (12, 800, 20_000, 400_000)),
         (MetricBuckets.TOKEN_COST, (0.00002, 0.003, 0.2, 4.0)),
-        (MetricBuckets.TIME_TO_FIRST_TOKEN, (0.03, 0.2, 0.9, 6.0)),
+        (MetricBuckets.TIME_TO_FIRST_TOKEN, (0.03, 0.2, 0.9, 6.0, 12.0, 30.0, 60.0)),
         (MetricBuckets.TIME_PER_OUTPUT_TOKEN, (0.02, 0.06, 0.25, 0.9)),
-        (MetricBuckets.RESPONSE_DURATION, (0.05, 0.4, 1.5, 30.0)),
+        (MetricBuckets.RESPONSE_DURATION, (0.05, 0.4, 1.5, 30.0, 120.0, 400.0, 900.0)),
     ],
 )
 def test_typical_values_each_land_in_their_own_bucket(boundaries: tuple[float, ...], typical_values: tuple[float, ...]):

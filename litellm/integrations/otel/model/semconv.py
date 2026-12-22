@@ -388,17 +388,23 @@ class MetricBuckets:
 
     The values are the GenAI semantic conventions' recommendations, read on 2026-12-22 from
     https://github.com/open-telemetry/semantic-conventions/blob/v1.36.0/docs/gen-ai/gen-ai-metrics.md
+    The conventions stop at 81.92 s for a request and 10 s for the first token. Both lists
+    go on past that, so long reasoning and streaming calls do not all share the overflow bucket.
     ``RESPONSE_DURATION`` and ``TOKEN_COST`` are litellm metrics with no convention.
     The first measures the same kind of latency as ``OPERATION_DURATION`` and shares
     its boundaries. The second spans a millionth of a dollar to a hundred dollars.
     """
 
-    OPERATION_DURATION: Final = (0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92)
+    OPERATION_DURATION: Final = (
+        0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92,
+        163.84, 327.68, 655.36, 1310.72, 2621.44, 5242.88,
+    )  # fmt: skip
     TOKEN_USAGE: Final = (
         1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864,
     )  # fmt: skip
     TIME_TO_FIRST_TOKEN: Final = (
         0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
+        25.0, 50.0, 100.0, 250.0, 500.0,
     )  # fmt: skip
     TIME_PER_OUTPUT_TOKEN: Final = (0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 2.5)
     RESPONSE_DURATION: Final = OPERATION_DURATION
