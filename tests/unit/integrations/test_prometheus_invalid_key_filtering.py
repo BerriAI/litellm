@@ -359,6 +359,16 @@ class TestSkipMetricsValidation:
         }
         assert prometheus_logger._should_skip_metrics_for_invalid_key(kwargs=kwargs) is True
 
+    @pytest.mark.parametrize("blank", [None, "", "   "])
+    @pytest.mark.parametrize("field", PROVIDER_CREDENTIAL_FIELDS + PROVIDER_ENDPOINT_FIELDS)
+    def test_count_a_provider_401_when_the_caller_sent_a_blank_credential_field(self, prometheus_logger, field, blank):
+        kwargs: Final = {
+            "exception": litellm.AuthenticationError(message="Unauthorized", llm_provider="azure", model="gpt-4o"),
+            "litellm_params": {"proxy_server_request": {"body": {"model": "shared-deployment", field: blank}}},
+            **CALLED_THE_PROVIDER,
+        }
+        assert prometheus_logger._should_skip_metrics_for_invalid_key(kwargs=kwargs) is False
+
     @pytest.mark.parametrize("field", PROVIDER_CREDENTIAL_FIELDS + PROVIDER_ENDPOINT_FIELDS)
     def test_count_a_provider_401_on_a_provider_credential_field_the_deployment_owns(self, prometheus_logger, field):
         kwargs: Final = {

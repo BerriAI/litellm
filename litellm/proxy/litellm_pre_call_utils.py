@@ -2336,10 +2336,10 @@ def _caller_credential_fields(data: Mapping[str, object]) -> tuple[str, ...]:
     ``add_user_information_to_llm_headers`` and the ``anthropic-version`` and ``anthropic-beta`` headers.
     """
     carried: Final = {
-        "api_key": "api_key" in data,
+        "api_key": not is_blank_credential(data.get("api_key")),
         "extra_headers": _carries_a_caller_header(data.get("extra_headers")),
         "headers": _carries_a_caller_header(data.get("headers")),
-        "organization": "organization" in data,
+        "organization": not is_blank_credential(data.get("organization")),
         "provider_specific_header": any(
             _carries_a_caller_header(_request_fields(entry).get("extra_headers"))
             for entry in _request_entries(data.get("provider_specific_header"))

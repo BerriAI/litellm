@@ -1170,6 +1170,14 @@ async def test_caller_credential_fields_name_every_field_that_carries_a_caller_h
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blank", [None, "", "   "])
+async def test_caller_credential_fields_leave_out_a_blank_api_key_or_organization(blank: str | None) -> None:
+    updated: Final = await _request_data_added_by_the_proxy({"api_key": blank, "organization": blank}, {}, {})
+
+    assert updated["proxy_server_request"]["caller_credential_fields"] == ()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "request_headers,expected",
     [({}, ()), ({"x-caller-trace": "trace-1"}, ("headers",))],
