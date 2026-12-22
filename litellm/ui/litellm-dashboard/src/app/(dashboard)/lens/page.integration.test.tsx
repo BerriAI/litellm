@@ -1,4 +1,4 @@
-import { act, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderWithProviders, testQueryClient } from "../../../../tests/test-utils";
 import { AuthProvider } from "@/contexts/AuthContext";
@@ -90,6 +90,8 @@ beforeEach(() => {
         return new Response("<html></html>", { headers: { "X-Lens-UI-Auth": "bearer-v1" } });
       case "/lens/service":
         return Response.json({ configured: true, connected: true });
+      case "/lens/spend-insights":
+        return Response.json({ detail: "Not Found" }, { status: 404 });
       case "/management/v1/users/me": {
         const bearer =
           request.headers.get("X-Admin-Key") ??
@@ -212,4 +214,61 @@ it("shows a one-line notice on Traces when the Lens service is not configured", 
   renderWithProviders(dashboard(), LENS_TRACES);
   expect(await screen.findByText(/Lens service, which is not configured/)).toBeVisible();
   expect(screen.queryByTitle("Lens")).not.toBeInTheDocument();
+});
+
+const REAL_INSIGHTS = {
+  total_spend: 1234.5,
+  labeled_spend: 1234.5,
+  total_tokens: 2_000_000,
+  sessions: 40,
+  by_task: [{ task: "debugging", spend: 1234.5 }],
+  by_team: [],
+  by_month: [{ month: "2026-12", spend: 1234.5, merged_prs: null }],
+  optimize: [],
+};
+
+const NO_SPEND = { ...REAL_INSIGHTS, total_spend: 0, labeled_spend: 0, by_task: [] };
+
+const answerInsights = (respond: () => Response | Promise<Response>) => {
+  const handler = network.getMockImplementation()!;
+  network.mockImplementation(async (input, init) => {
+    const request = input instanceof Request ? input : new Request(new URL(String(input), window.location.href), init);
+    if (new URL(request.url).pathname === "/lens/spend-insights") return respond();
+    return handler(input, init);
+  });
+};
+
+it.each([
+  ["a 404", () => Response.json({ detail: "Not Found" }, { status: 404 })],
+  ["a 503", () => Response.json({ detail: "Lens is not configured" }, { status: 503 })],
+  [
+    "a network error",
+    () => {
+      throw new TypeError("Failed to fetch");
+    },
+  ],
+  ["no spend", () => Response.json(NO_SPEND)],
+])("fills Spend Insights with labeled demo data on %s", async (_, respond) => {
+  window.history.replaceState(null, "", "/ui/lens/");
+  document.cookie = `token=${session("Alice", Math.floor(Date.now() / 1000) + 3600)}; Path=/`;
+  answerInsights(respond);
+  renderWithProviders(dashboard());
+  expect(await screen.findByText("Demo data")).toBeVisible();
+  expect(screen.getByText(/Real numbers appear once Lens spend labeling is enabled/)).toBeVisible();
+  expect(screen.getByText("$54,050.00")).toBeVisible();
+  for (const title of ["By team and person", "2 · What is my ROI?", "3 · How do I optimize it?"])
+    expect(screen.getByText(title)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Engineering" }));
+  expect(await screen.findByText("maya@acme.example")).toBeVisible();
+  expect(screen.queryByTitle("Lens")).not.toBeInTheDocument();
+});
+
+it("shows real spend without the demo badge once the proxy returns labeled spend", async () => {
+  window.history.replaceState(null, "", "/ui/lens/");
+  document.cookie = `token=${session("Alice", Math.floor(Date.now() / 1000) + 3600)}; Path=/`;
+  answerInsights(() => Response.json(REAL_INSIGHTS));
+  renderWithProviders(dashboard());
+  expect(await screen.findByText("$1,234.50")).toBeVisible();
+  expect(screen.queryByText("Demo data")).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Connect GitHub to see merged PRs" })).toBeVisible();
 });

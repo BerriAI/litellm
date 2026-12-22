@@ -11,6 +11,7 @@ import {
 } from "@/app/(dashboard)/usage/_components/components/overview/overviewData";
 import { ChartSkeleton, Panel, Stat } from "@/app/(dashboard)/usage/_components/components/overview/Primitives";
 import { CHART_COLOR_HEX } from "@/components/shared/charts";
+import { Badge } from "@/components/ui/badge";
 import { ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import { cn } from "@/lib/cva.config";
 import { uiHref } from "@/utils/uiHref";
@@ -45,11 +46,14 @@ export function SpendInsights({
   data,
   loading,
   range,
+  isDemo = false,
 }: {
   data: Insights | undefined;
   loading: boolean;
   range: InsightsRange;
+  isDemo?: boolean;
 }) {
+  const { t } = useTranslation();
   const shares = useMemo(() => (data ? taskShares(data) : []), [data]);
   if (loading || !data) {
     return (
@@ -61,8 +65,14 @@ export function SpendInsights({
   }
   return (
     <div className="grid gap-3">
+      {isDemo && (
+        <p className="flex flex-wrap items-center gap-2 rounded-lg border bg-card px-4 py-3 text-sm text-muted-foreground">
+          <Badge variant="outline">{t("lensSpendInsights.demo.badge")}</Badge>
+          {t("lensSpendInsights.demo.notice")}
+        </p>
+      )}
       <SpendCard data={data} shares={shares} />
-      <TeamCard data={data} shares={shares} range={range} />
+      <TeamCard data={data} shares={shares} range={range} isDemo={isDemo} />
       <RoiCard data={data} />
       <OptimizeCard items={data.optimize ?? []} />
     </div>
@@ -160,9 +170,19 @@ function HeatCells({ byTask, tasks, max }: { byTask: TaskSpendMap; tasks: TaskSh
   });
 }
 
-function TeamPeopleRows({ teamId, tasks, range }: { teamId: string; tasks: TaskShare[]; range: InsightsRange }) {
+function TeamPeopleRows({
+  teamId,
+  tasks,
+  range,
+  isDemo,
+}: {
+  teamId: string;
+  tasks: TaskShare[];
+  range: InsightsRange;
+  isDemo: boolean;
+}) {
   const { t } = useTranslation();
-  const { data: people, isLoading, isError } = useTeamPeople(teamId, range);
+  const { data: people, isLoading, isError } = useTeamPeople(teamId, range, isDemo);
   const rows = useMemo(
     () => (people ?? []).map((person) => ({ ...person, by_task: withUnlabeled(person.by_task, person.spend) })),
     [people],
@@ -188,7 +208,17 @@ function TeamPeopleRows({ teamId, tasks, range }: { teamId: string; tasks: TaskS
   ));
 }
 
-function TeamCard({ data, shares, range }: { data: Insights; shares: TaskShare[]; range: InsightsRange }) {
+function TeamCard({
+  data,
+  shares,
+  range,
+  isDemo,
+}: {
+  data: Insights;
+  shares: TaskShare[];
+  range: InsightsRange;
+  isDemo: boolean;
+}) {
   const { t } = useTranslation();
   const taskLabel = useTaskLabel();
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -239,7 +269,7 @@ function TeamCard({ data, shares, range }: { data: Insights; shares: TaskShare[]
                     <td className="pr-3 text-right tabular-nums">{spendUsd(team.spend)}</td>
                     <HeatCells byTask={team.by_task} tasks={shares} max={max} />
                   </tr>
-                  {open && <TeamPeopleRows teamId={team.team_id} tasks={shares} range={range} />}
+                  {open && <TeamPeopleRows teamId={team.team_id} tasks={shares} range={range} isDemo={isDemo} />}
                 </Fragment>
               );
             })}

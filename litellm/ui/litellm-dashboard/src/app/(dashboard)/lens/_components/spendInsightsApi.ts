@@ -1,7 +1,10 @@
+import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { getGlobalLitellmHeaderName, getProxyBaseUrl } from "@/components/networking";
 import { createApiClient } from "@/lib/http/client";
+import { demoInsights, demoTeamPeople } from "./spendInsightsDemo";
 
 // TODO: switch to schema.d.ts types (npm run gen:api) once the litellm_lens_spend_insights backend routes merge
 export type TaskSpendMap = Readonly<Record<string, number>>;
@@ -49,7 +52,15 @@ const quietClient = createApiClient({
   getAuthHeaderName: () => getGlobalLitellmHeaderName(),
 });
 
-export const useSpendInsights = (range: InsightsRange | null) => {
+/** The page shows real spend when the proxy has it, else the built-in demo (endpoint missing, failing or empty). */
+export interface SpendInsightsResult {
+  data: SpendInsights | undefined;
+  isLoading: boolean;
+  isDemo: boolean;
+}
+
+export const useSpendInsights = (range: InsightsRange | null): SpendInsightsResult => {
+  const { t } = useTranslation();
   const { accessToken } = useAuthorized();
   const options = {
     queryKey: ["lensSpendInsights", range],
@@ -57,10 +68,23 @@ export const useSpendInsights = (range: InsightsRange | null) => {
     enabled: Boolean(accessToken && range),
     retry: false,
   };
-  return useQuery(options);
+  const { data, isLoading, isError } = useQuery(options);
+  const noSpend = data !== undefined && !(data.total_spend > 0);
+  const isDemo = Boolean(range) && (isError || noSpend);
+  const demo = useMemo(() => {
+    if (!isDemo || !range) return undefined;
+    const text = {
+      routineTitle: t("lensSpendInsights.demo.routineTitle"),
+      routineDetail: t("lensSpendInsights.demo.routineDetail"),
+      cacheTitle: t("lensSpendInsights.demo.cacheTitle"),
+      cacheDetail: t("lensSpendInsights.demo.cacheDetail"),
+    };
+    return demoInsights(range.end_date, text);
+  }, [isDemo, range, t]);
+  return { data: demo ?? data, isLoading, isDemo };
 };
 
-export const useTeamPeople = (teamId: string, range: InsightsRange) => {
+export const useTeamPeople = (teamId: string, range: InsightsRange, isDemo: boolean) => {
   const { accessToken } = useAuthorized();
   const options = {
     queryKey: ["lensSpendInsightsPeople", teamId, range],
@@ -69,8 +93,10 @@ export const useTeamPeople = (teamId: string, range: InsightsRange) => {
         accessToken,
         query: { ...range },
       }),
-    enabled: Boolean(accessToken),
+    enabled: Boolean(accessToken) && !isDemo,
     retry: false,
   };
-  return useQuery(options);
+  const query = useQuery(options);
+  const demo = useMemo(() => (isDemo ? demoTeamPeople(teamId) : undefined), [isDemo, teamId]);
+  return demo ? { data: demo, isLoading: false, isError: false } : query;
 };

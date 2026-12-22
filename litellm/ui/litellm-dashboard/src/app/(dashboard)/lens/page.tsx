@@ -17,11 +17,9 @@ function Notice({ children }: { children: React.ReactNode }) {
 }
 
 function InsightsView() {
-  const { t } = useTranslation();
   const [range] = useState(() => insightsWindow(new Date()));
-  const { data, isLoading, isError } = useSpendInsights(range);
-  if (isError) return <Notice>{t("lensSpendInsights.unavailable")}</Notice>;
-  return <SpendInsights data={data} loading={isLoading} range={range} />;
+  const { data, isLoading, isDemo } = useSpendInsights(range);
+  return <SpendInsights data={data} loading={isLoading} range={range} isDemo={isDemo} />;
 }
 
 function TracesView({ accessToken, headerName }: { accessToken: string; headerName: string }) {

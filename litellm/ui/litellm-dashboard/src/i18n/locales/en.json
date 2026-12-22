@@ -23073,7 +23073,6 @@
       "insights": "Spend Insights",
       "traces": "Traces"
     },
-    "unavailable": "Spend Insights is unavailable because the Lens service is not configured on this proxy",
     "tracesUnconfigured": "Traces needs the Lens service, which is not configured on this proxy",
     "spend": {
       "title": "1 · Where is my AI spend going?",
@@ -23126,6 +23125,14 @@
       "data": "Data and analytics",
       "docs": "Docs and communication",
       "unlabeled": "Unlabeled"
+    },
+    "demo": {
+      "badge": "Demo data",
+      "notice": "Showing Acme demo data. Real numbers appear once Lens spend labeling is enabled on the proxy.",
+      "routineTitle": "Route code review and docs to a smaller model",
+      "routineDetail": "72% of code review and docs requests run on the most expensive model. A smaller model handles them at similar acceptance rates.",
+      "cacheTitle": "Turn on prompt caching for Platform",
+      "cacheDetail": "Platform repeats long system prompts with a 4% cache hit rate across 31K requests a month."
     }
   }
 }

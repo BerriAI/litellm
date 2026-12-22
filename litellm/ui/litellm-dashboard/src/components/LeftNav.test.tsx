@@ -885,6 +885,14 @@ describe("Sidebar (leftnav)", () => {
     },
   );
 
+  it("sends a Spend Insights click from another page to the Lens landing, not Traces", () => {
+    navState.pathname = "/ui/usage/";
+    renderWithProviders(<Sidebar {...defaultProps} />);
+    const link = screen.getByRole("link", { name: "Spend Insights Lens" });
+    expect(link).toHaveAttribute("href", "/ui/lens");
+    expect(link).not.toHaveAttribute("data-active");
+  });
+
   it("keeps the gateway nav with Spend Insights active on the Lens landing page", () => {
     navState.pathname = "/ui/lens/";
     renderWithProviders(<Sidebar {...defaultProps} />);

@@ -43,7 +43,7 @@ describe("Lens route", () => {
     vi.clearAllMocks();
     setGlobalLitellmHeaderName("Authorization");
     auth.mockReturnValue({ token: session(), isLoading: false, isAuthorized: true });
-    insights.mockReturnValue({ data: DATA, isLoading: false, isError: false });
+    insights.mockReturnValue({ data: DATA, isLoading: false, isDemo: false });
     people.mockReturnValue({ data: [], isLoading: false, isError: false });
   });
 
@@ -67,10 +67,15 @@ describe("Lens route", () => {
     fireEvent.click(screen.getByRole("radio", { name: "Traces" }));
     expect(screen.getByText("Lens workspace")).toBeVisible();
     await waitFor(() => expect(onUrlUpdate.mock.lastCall?.[0].searchParams.toString()).toBe("section=traces"));
+
+    fireEvent.click(screen.getByRole("radio", { name: "Spend Insights" }));
+    expect(screen.getByText("1 · Where is my AI spend going?")).toBeVisible();
+    expect(screen.queryByText("Lens workspace")).not.toBeInTheDocument();
+    await waitFor(() => expect(onUrlUpdate.mock.lastCall?.[0].searchParams.toString()).toBe(""));
   });
 
   it("shows unlabeled spend so task rows add up to the headline total", () => {
-    insights.mockReturnValue({ data: { ...DATA, total_spend: 1250 }, isLoading: false, isError: false });
+    insights.mockReturnValue({ data: { ...DATA, total_spend: 1250 }, isLoading: false, isDemo: false });
     renderWithProviders(<LensPage />);
     expect(screen.getByText("Unlabeled")).toBeVisible();
     expect(screen.getByText("$250")).toBeVisible();
@@ -78,7 +83,7 @@ describe("Lens route", () => {
 
   it("shows no merged PR count or cost per PR until GitHub is connected", () => {
     const byMonth = [{ month: "2026-12", spend: 1000, merged_prs: null }];
-    insights.mockReturnValue({ data: { ...DATA, by_month: byMonth }, isLoading: false, isError: false });
+    insights.mockReturnValue({ data: { ...DATA, by_month: byMonth }, isLoading: false, isDemo: false });
     renderWithProviders(<LensPage />);
     expect(screen.getByRole("link", { name: "Connect GitHub to see merged PRs" })).toBeVisible();
     expect(screen.queryByText("Cost per merged PR")).not.toBeInTheDocument();
@@ -89,12 +94,12 @@ describe("Lens route", () => {
     const byTeam = [
       { team_id: "team-eng", team_alias: "Engineering", spend: 1000, merged_prs: null, by_task: { code_review: 1000 } },
     ];
-    insights.mockReturnValue({ data: { ...DATA, by_team: byTeam }, isLoading: false, isError: false });
+    insights.mockReturnValue({ data: { ...DATA, by_team: byTeam }, isLoading: false, isDemo: false });
     renderWithProviders(<LensPage />);
     expect(people).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Engineering" }));
     const [[pageRange]] = insights.mock.calls;
-    expect(people).toHaveBeenCalledWith("team-eng", pageRange);
+    expect(people).toHaveBeenCalledWith("team-eng", pageRange, false);
     expect(pageRange).toEqual({ start_date: expect.any(String), end_date: expect.any(String) });
   });
 
@@ -120,9 +125,19 @@ describe("Lens route", () => {
     );
   });
 
-  it("shows a one-line notice when Spend Insights cannot load", () => {
-    insights.mockReturnValue({ data: undefined, isLoading: false, isError: true });
+  it("marks demo data with a badge and asks the people hook for demo people", () => {
+    const byTeam = [
+      { team_id: "team-eng", team_alias: "Engineering", spend: 1000, merged_prs: 9, by_task: { code_review: 1000 } },
+    ];
+    insights.mockReturnValue({ data: { ...DATA, by_team: byTeam }, isLoading: false, isDemo: true });
     renderWithProviders(<LensPage />);
-    expect(screen.getByText(/Spend Insights is unavailable/)).toBeVisible();
+    expect(screen.getByText("Demo data")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Engineering" }));
+    expect(people).toHaveBeenCalledWith("team-eng", expect.anything(), true);
+  });
+
+  it("shows no demo badge for real data", () => {
+    renderWithProviders(<LensPage />);
+    expect(screen.queryByText("Demo data")).not.toBeInTheDocument();
   });
 });
