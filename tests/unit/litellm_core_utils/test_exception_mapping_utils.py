@@ -2462,6 +2462,51 @@ def test_a_full_context_window_reaches_the_caller_as_the_router_needs_it(provide
     assert raised.value.status_code == expected_status
 
 
+@pytest.mark.parametrize("provider", ("openai", "groq"))
+def test_context_length_exceeded_code_falls_back_whatever_the_message_says(provider, quiet_exception_mapping):
+    def answer(request: httpx.Request) -> httpx.Response:
+        if json.loads(request.content)["model"] == "small-model":
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Please reduce the length of the messages or completion.",
+                        "type": "invalid_request_error",
+                        "param": "messages",
+                        "code": "context_length_exceeded",
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "big-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    http_client: Final = httpx.Client(transport=httpx.MockTransport(answer))
+    client: Final = (
+        OpenAI(api_key="test", http_client=http_client) if provider == "openai" else HTTPHandler(client=http_client)
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": f"{provider}/{name}-model", "api_key": "test"}}
+            for name in ("small", "big")
+        ],
+        context_window_fallbacks=[{"small": ["big"]}],
+        num_retries=0,
+    )
+
+    response: Final = router.completion(model="small", messages=[{"role": "user", "content": "ping"}], client=client)
+
+    assert response.choices[0].message.content == "pong"
+
+
 @pytest.mark.parametrize("provider", PROVIDERS_WITH_A_HANDLER)
 def test_a_content_policy_block_reaches_the_caller_as_the_router_needs_it(provider, quiet_exception_mapping):
     if provider in PROVIDERS_THAT_RECOGNISE_A_CONTENT_POLICY_BLOCK:

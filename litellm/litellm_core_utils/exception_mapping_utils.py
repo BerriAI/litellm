@@ -333,6 +333,11 @@ def _reply_error_object(response: object) -> Mapping[str, object] | None:
         return None
 
 
+def _is_openai_context_length_error(original_exception: object) -> bool:
+    error: Final = _openai_error_object(original_exception)
+    return error is not None and error.get("code") == "context_length_exceeded"
+
+
 def _openai_cyber_policy_body(original_exception: object) -> Mapping[str, object] | None:
     error: Final = _openai_error_object(original_exception)
     return error if error is not None and error.get("code") == "cyber_policy" else None
@@ -549,7 +554,9 @@ def _map_openai_exception(
             response=response,
             body=body,
         )
-    elif ExceptionCheckers.is_error_str_context_window_exceeded(error_str):
+    elif ExceptionCheckers.is_error_str_context_window_exceeded(error_str) or _is_openai_context_length_error(
+        original_exception
+    ):
         raise ContextWindowExceededError(
             message=f"ContextWindowExceededError: {exception_provider} - {message}",
             llm_provider=custom_llm_provider,
