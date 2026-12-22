@@ -371,34 +371,14 @@ macro_rules! sessions {
 }
 
 /// The named sessions, each with every request of it inside the window counted in
-/// `session_total_count`, the requests the filter keeps added up in the other totals, and the
-/// columns of the kept request that represents it. The rows that may belong to the sessions are
-/// found without `FINAL`, where the `session_id` and `request_id` skip indexes apply, then only
-/// those rows are read `FINAL`.
-macro_rules! picked_sessions {
+/// `session_total_count`, the requests the filter keeps added up in the other totals, and the key
+/// of the kept request that represents it, read from the narrow columns alone. The rows that may
+/// belong to the sessions are found without `FINAL`, where the `session_id` and `request_id` skip
+/// indexes apply, then only those rows are read `FINAL`.
+macro_rules! picked_totals {
     () => {
         concat!(
-            "SELECT representative.1 AS request_id, representative.2 AS litellm_call_id, \
-             representative.3 AS call_type, representative.4 AS api_key, \
-             representative.5 AS spend, representative.6 AS total_tokens, \
-             representative.7 AS prompt_tokens, representative.8 AS completion_tokens, \
-             toUnixTimestamp64Milli(representative.9) AS start_ms, \
-             toUnixTimestamp64Milli(representative.10) AS end_ms, \
-             toUnixTimestamp64Milli(representative.11) AS completion_start_ms, \
-             representative.12 AS model, representative.13 AS model_id, \
-             representative.14 AS model_group, representative.15 AS custom_llm_provider, \
-             representative.16 AS api_base, representative.17 AS user, \
-             representative.18 AS metadata, representative.19 AS cache_hit, \
-             representative.20 AS request_tags, representative.21 AS team_id, \
-             representative.22 AS organization_id, representative.23 AS end_user, \
-             representative.24 AS session_id, representative.25 AS status, \
-             representative.26 AS error_str, last_activity_ms, session_total_count, \
-             session_total_spend, session_total_duration_ms, mcp_tool_call_count, \
-             mcp_tool_call_spend, session_cache_hit_count, session_llm_count, \
-             session_agent_count, session_total_prompt_tokens, \
-             session_total_completion_tokens, session_total_tokens, \
-             arraySlice(arraySort(session_model_set), 1, 11) AS session_models \
-             FROM (WITH (",
+            "WITH (",
             filter!(),
             ") AS kept SELECT ",
             session_key!(),
@@ -419,11 +399,7 @@ macro_rules! picked_sessions {
              sumIf(completion_tokens, kept) AS session_total_completion_tokens, \
              sumIf(total_tokens, kept) AS session_total_tokens, \
              groupUniqArrayIf(leftUTF8(toString(model), 256), kept AND model != '') \
-             AS session_model_set, \
-             argMinIf((request_id, litellm_call_id, call_type, api_key, spend, total_tokens, \
-             prompt_tokens, completion_tokens, start_time, end_time, completion_start_time, model, \
-             model_id, model_group, custom_llm_provider, api_base, user, metadata, cache_hit, \
-             request_tags, team_id, organization_id, end_user, session_id, status, error_str), ",
+             AS session_model_set, argMinIf((team_id, start_time, request_id), ",
             representative_order!(),
             ", kept) AS representative FROM spend_logs FINAL WHERE ",
             scan_window!(),
@@ -436,7 +412,33 @@ macro_rules! picked_sessions {
             " AND session_id = '' AND request_id IN {picked_sessions:Array(String)}) \
              GROUP BY session_key, session_api_key \
              HAVING countIf(kept) > 0 AND has(arrayZip({picked_sessions:Array(String)}, \
-             {picked_api_keys:Array(String)}), (session_key, session_api_key)))"
+             {picked_api_keys:Array(String)}), (session_key, session_api_key))"
+        )
+    };
+}
+
+/// The wide columns are read for the one request that represents each named session. The sessions
+/// are totalled a second time to join their totals.
+macro_rules! picked_sessions {
+    () => {
+        concat!(
+            "SELECT logs.* EXCEPT (start_time), last_activity_ms, session_total_count, \
+             session_total_spend, session_total_duration_ms, mcp_tool_call_count, \
+             mcp_tool_call_spend, session_cache_hit_count, session_llm_count, \
+             session_agent_count, session_total_prompt_tokens, \
+             session_total_completion_tokens, session_total_tokens, \
+             arraySlice(arraySort(session_model_set), 1, 11) AS session_models FROM (SELECT ",
+            columns!(),
+            ", start_time FROM spend_logs FINAL WHERE ",
+            scan_window!(),
+            " AND (team_id, start_time, request_id) IN (\
+             SELECT representative.1, representative.2, representative.3 FROM (",
+            picked_totals!(),
+            "))) AS logs INNER JOIN (",
+            picked_totals!(),
+            ") AS sessions ON logs.team_id = sessions.representative.1 \
+             AND logs.start_time = sessions.representative.2 \
+             AND logs.request_id = sessions.representative.3"
         )
     };
 }

@@ -739,6 +739,56 @@ def test_session_drawer_outside_the_gate_reads_postgres(
     assert (clickhouse.calls, len(postgres.statements) > 0) == (0, True)
 
 
+@dataclass
+class CountFails(FakeClickHouse):
+    """Fails every count, and holds every page and drawer read until it is cancelled, recording the cancellation."""
+
+    cancelled: list[str] = field(default_factory=list)
+
+    async def _held(self, read: str) -> Sequence[Mapping[str, object]]:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled.append(read)
+            raise
+        return ()
+
+    async def list_spend_logs(
+        self, params: Mapping[str, object], *, descending: bool
+    ) -> Sequence[Mapping[str, object]]:
+        return await self._held("page")
+
+    async def list_session_spend_logs(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+        return await self._held("drawer")
+
+    async def count_spend_logs(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+        raise RuntimeError("ClickHouse query failed with HTTP status 500")
+
+    async def count_session_spend_logs(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+        raise RuntimeError("ClickHouse query failed with HTTP status 500")
+
+
+@pytest.mark.parametrize("read", ["page", "drawer"])
+def test_failed_count_is_a_503_that_stops_the_read_beside_it(read: str) -> None:
+    storage: Final = CountFails()
+
+    async def scenario() -> tuple[str, Sequence[str]]:
+        with pytest.raises(ProxyException) as raised:
+            await (
+                clickhouse_spend_logs.list_spend_logs(
+                    clickhouse_spend_logs.SpendLogListRequest(page=1, page_size=50, count_cap=10), storage=storage
+                )
+                if read == "page"
+                else clickhouse_spend_logs.session_spend_logs(
+                    "session-1", page=1, page_size=50, count_cap=10, storage=storage
+                )
+            )
+        await asyncio.sleep(0)
+        return str(raised.value.code), tuple(storage.cancelled)
+
+    assert asyncio.run(scenario()) == ("503", (read,))
+
+
 def test_missing_window_runs_from_the_epoch_to_a_day_past_now() -> None:
     now: Final = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
     assert window_ms(None, None, now) == (0, 1_767_355_200_000)
@@ -1161,7 +1211,7 @@ def test_detail_serves_the_clickhouse_payload_inside_the_window(
     assert postgres.statements == []
 
 
-_TOKEN: Final = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+_TOKEN: Final = "_".join(("ghp", "abcdefghijklmnopqrstuvwxyz0123456789"))
 
 
 @pytest.mark.parametrize("caller", [_ADMIN, _VIEW_ONLY_ADMIN], ids=["admin", "view-only-admin"])

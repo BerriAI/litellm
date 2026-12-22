@@ -76,6 +76,8 @@ _SESSION_COUNTS: Final = (
     "session_total_completion_tokens",
     "session_total_tokens",
 )
+_First = TypeVar("_First")
+_Second = TypeVar("_Second")
 
 
 class SpendLogReader(Protocol):
@@ -580,6 +582,16 @@ def _counted(counts: Sequence[Mapping[str, object]]) -> int | None:
     return _integer(counts[0].get("total")) if counts else 0
 
 
+async def _both(first: Awaitable[_First], second: Awaitable[_Second]) -> tuple[_First, _Second]:
+    """Both reads' answers. A read that fails cancels the other, which stops its statement in ClickHouse."""
+    first_read, second_read = asyncio.ensure_future(first), asyncio.ensure_future(second)
+    try:
+        return await asyncio.gather(first_read, second_read)
+    finally:
+        first_read.cancel()
+        second_read.cancel()
+
+
 async def _read(
     request: SpendLogListRequest, storage: SpendLogReader | None, now: datetime | None
 ) -> tuple[Sequence[Mapping[str, object]], int]:
@@ -629,7 +641,7 @@ async def _read(
     try:
         reader: Final = storage or process_storage()
         rows, counted = await asyncio.wait_for(
-            asyncio.gather(
+            _both(
                 page_with_totals(),
                 _grown(
                     slices(start_ms, end_ms, reach_ms, newest_first=True) if sliced else whole,
@@ -874,7 +886,7 @@ async def _read_session(
     start_ms, end_ms = window_ms(None, None, now or datetime.now(timezone.utc))
     try:
         reader: Final = storage or process_storage()
-        rows, counts = await asyncio.gather(
+        rows, counts = await _both(
             reader.list_session_spend_logs(
                 SpendLogSessionRequests(
                     session_id=session_id,
