@@ -77,15 +77,15 @@ impl<V: Clone> Memory<V> {
 
     /// A key memory already holds keeps its deadline, as a counter keeps its window.
     pub fn set(&self, key: &str, value: V, ttl: Option<Duration>) -> Result<(), Error> {
-        self.cache
-            .set_cache(key, value, Expiry::KeepExisting(ttl))
-            .map(drop)
+        self.write(key, value, Expiry::KeepExisting(ttl))
     }
 
     pub fn refresh(&self, key: &str, value: V, ttl: Duration) -> Result<(), Error> {
-        self.cache
-            .set_cache(key, value, Expiry::Refresh(Some(ttl)))
-            .map(drop)
+        self.write(key, value, Expiry::Refresh(Some(ttl)))
+    }
+
+    pub(crate) fn write(&self, key: &str, value: V, expiry: Expiry) -> Result<(), Error> {
+        self.cache.set_cache(key, value, expiry).map(drop)
     }
 
     /// Writes `value` when memory holds nothing for `key` or `replaces` what it holds.

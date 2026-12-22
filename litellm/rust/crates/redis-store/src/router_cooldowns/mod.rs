@@ -47,7 +47,8 @@ impl RouterCooldowns {
     }
 
     /// `DualCache.async_set_cache`: memory first, then a `SET` of `json.dumps(value)` with
-    /// `EX int(ttl)` whose failure only logs.
+    /// `EX int(ttl)` whose failure only logs. A deployment already cooling takes the new `ttl` in
+    /// both.
     pub async fn put(
         &self,
         model_id: &str,
@@ -55,12 +56,12 @@ impl RouterCooldowns {
         ttl: Duration,
     ) -> Result<(), Error> {
         self.cooldowns
-            .set(&keys::cooldown(model_id), cooldown.clone(), Some(ttl))
+            .refresh(&keys::cooldown(model_id), cooldown.clone(), ttl)
             .await
     }
 
     /// `DualCache.set_cache`: memory first, then a `SET` of `str(value)` with `EX int(ttl)` whose
-    /// failure only logs.
+    /// failure only logs. A deployment already cooling takes the new `ttl` in both.
     pub async fn put_str(
         &self,
         model_id: &str,
@@ -68,7 +69,7 @@ impl RouterCooldowns {
         ttl: Duration,
     ) -> Result<(), Error> {
         self.cooldowns
-            .set_str(&keys::cooldown(model_id), cooldown.clone(), Some(ttl))
+            .refresh_str(&keys::cooldown(model_id), cooldown.clone(), ttl)
             .await
     }
 
