@@ -148651,10 +148651,10 @@
     },
     "runwayml/muse_image_2": {
         "litellm_provider": "runwayml",
-        "metadata": {"comment":"1 credit per image @ $0.01 per credit = $0.01 per image. Price taken from the outputCount description in Runway's OpenAPI spec (\"Each image costs 1 credit\"), the pricing page does not list muse_image_2 yet"},
+        "metadata": {"comment":"1 credit per image, multiplied by outputCount @ $0.01 per credit = $0.01 per image; reference images add no charge"},
         "mode": "image_generation",
         "output_cost_per_image": 0.01,
-        "source": "https://docs.dev.runwayml.com/openapi.json",
+        "source": "https://docs.dev.runwayml.com/guides/pricing/",
         "supported_modalities": [
             "text",
             "image"
@@ -149670,5 +149670,20 @@
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true,
         "thinking_always_on": true
+    },
+    "runwayml/muse_video_2": {
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"8 credits per second of output at 720p (the only output resolution) @ $0.01 per credit = $0.08 per second; image, video, and audio references add no charge"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.08,
+        "source": "https://docs.dev.runwayml.com/guides/pricing/",
+        "supported_modalities": [
+            "text",
+            "image",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
     }
 }
