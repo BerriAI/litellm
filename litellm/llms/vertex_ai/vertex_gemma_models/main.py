@@ -19,14 +19,20 @@ The API expects a custom endpoint URL format:
 https://{ENDPOINT_NUMBER}.{location}-{REGION_NUMBER}.prediction.vertexai.goog/v1/projects/{PROJECT_ID}/locations/{location}/endpoints/{ENDPOINT_ID}:predict
 """
 
-from typing import Callable, Optional, Union
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Final
 
-import httpx  # type: ignore
+import httpx
 
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.utils import ModelResponse
 
 from ..common_utils import VertexAIError, get_vertex_base_model_name
 from ..vertex_llm_base import VertexBase
+
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
 
 class VertexAIGemmaModels(VertexBase):
@@ -38,21 +44,21 @@ class VertexAIGemmaModels(VertexBase):
         model: str,
         messages: list,
         model_response: ModelResponse,
-        print_verbose: Callable,
-        encoding,
-        logging_obj,
-        api_base: Optional[str],
+        print_verbose: Callable[..., object],
+        encoding: "Tokenizer | None",
+        logging_obj: "LiteLLMLoggingObj",
+        api_base: str | None,
         optional_params: dict,
-        custom_prompt_dict: dict,
-        headers: Optional[dict],
-        timeout: Union[float, httpx.Timeout],
+        custom_prompt_dict: Mapping[str, object],
+        headers: Mapping[str, object] | None,
+        timeout: float | httpx.Timeout,
         litellm_params: dict,
         vertex_project=None,
-        vertex_location=None,
+        vertex_location: object = None,
         vertex_credentials=None,
-        logger_fn=None,
+        logger_fn: Callable[..., object] | None = None,
         acompletion: bool = False,
-        client=None,
+        client: HTTPHandler | AsyncHTTPHandler | httpx.Client | httpx.AsyncClient | None = None,
     ):
         """
         Handles calling Vertex AI Gemma Models
@@ -85,10 +91,10 @@ class VertexAIGemmaModels(VertexBase):
                 custom_llm_provider="vertex_ai",
             )
 
-            gemma_transformation = VertexGemmaConfig()
+            gemma_transformation: Final = VertexGemmaConfig()
 
             ## CONSTRUCT API BASE
-            stream: bool = optional_params.get("stream", False) or False
+            stream: Final[bool] = optional_params.get("stream", False) or False
             optional_params["stream"] = stream
 
             # If api_base is not provided, it should be set as an environment variable
