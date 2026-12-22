@@ -7,9 +7,9 @@ from dataclasses import dataclass
 from functools import partial, reduce
 from itertools import accumulate, chain, repeat
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -242,8 +242,113 @@ def _with_only_new_output(
     return replayed_turn
 
 
+class _ToolCallRequest(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str | None = None
+    arguments: object = None
+
+
+class _ToolCallResultText(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    text: str | None = None
+
+
+class _ToolCallResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    content: tuple[_ToolCallResultText, ...] = ()
+
+
+class _ToolCallRow(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    litellm_call_id: str
+    session_id: str | None = None
+    api_key: str | None = None
+    user: str | None = None
+    team_id: str | None = None
+    mcp_namespaced_tool_name: str | None = None
+    proxy_server_request: _ToolCallRequest
+    response: _ToolCallResult
+
+
+_LINKED_MCP_CALLS: Final = "linked_mcp_calls"
+
+
+_JSON_VALUE: Final = TypeAdapter(object)
+
+
+def _json_column(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    try:
+        return _JSON_VALUE.validate_json(value)
+    except ValidationError:
+        return value
+
+
+def _tool_call_row(spend_log: Mapping[str, object]) -> _ToolCallRow | None:
+    if spend_log.get("call_type") != CallTypes.call_mcp_tool.value:
+        return None
+    try:
+        return _ToolCallRow.model_validate(
+            {
+                **spend_log,
+                "proxy_server_request": _json_column(spend_log.get("proxy_server_request")),
+                "response": _json_column(spend_log.get("response")),
+            }
+        )
+    except ValidationError:
+        return None
+
+
+def _linked_mcp_call(index: int, row: _ToolCallRow) -> Mapping[str, object]:
+    arguments: Final = row.proxy_server_request.arguments
+    return MappingProxyType(
+        {
+            "type": "mcp_call",
+            "id": f"mcp_{row.litellm_call_id}_{index}",
+            "name": row.mcp_namespaced_tool_name or row.proxy_server_request.name,
+            "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments or {}),
+            "output": "\n".join(part.text for part in row.response.content if part.text),
+        }
+    )
+
+
+def _belongs_to(row: _ToolCallRow, turn: Mapping[str, object]) -> bool:
+    turn_call_id: Final = turn.get("litellm_call_id")
+    ran_in_turn: Final = isinstance(turn_call_id, str) and row.litellm_call_id.startswith(f"{turn_call_id}_")
+    return ran_in_turn and (row.session_id, row.api_key, row.user, row.team_id) == tuple(
+        turn.get(key) for key in ("session_id", "api_key", "user", "team_id")
+    )
+
+
+def _with_linked_mcp_calls(turn: Mapping[str, object], tool_rows: Sequence[_ToolCallRow]) -> Mapping[str, object]:
+    if _stored_responses_api_output(_stored_response(turn)) is not None:
+        return turn
+    linked: Final = tuple(row for row in tool_rows if _belongs_to(row, turn))
+    if not linked:
+        return turn
+    return {**turn, _LINKED_MCP_CALLS: tuple(_linked_mcp_call(index, row) for index, row in enumerate(linked))}
+
+
+_LINKED_MCP_CALL_ITEMS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+
+
+def _linked_mcp_calls_of(turn: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    try:
+        return _LINKED_MCP_CALL_ITEMS.validate_python(turn.get(_LINKED_MCP_CALLS, ()))
+    except ValidationError:
+        return ()
+
+
 def _conversation_turns(spend_logs: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
-    turns: Final = tuple(filter(_is_a_conversation_turn, spend_logs))
+    tool_rows: Final = tuple(row for row in map(_tool_call_row, spend_logs) if row is not None)
+    turns: Final = tuple(
+        _with_linked_mcp_calls(turn, tool_rows) for turn in filter(_is_a_conversation_turn, spend_logs)
+    )
     turn_replaying: Final = _turn_replaying_each_item(turns)
     latest_copy: Final = _latest_read_copy_of_each_item(turns)
     replayed: Final = (
@@ -259,10 +364,64 @@ def _is_model_output(item: object) -> bool:
     return not (isinstance(item, Mapping) and item.get("type") in _MCP_AUTO_EXECUTE_OUTPUT_TYPES)
 
 
+class _ExecutedTool(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    tool_call_id: str | None = None
+    name: str | None = None
+    arguments: str | None = None
+    result: str | None = None
+
+
+class _ToolExecutionText(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    text: str
+
+
+class _ToolExecutionResults(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["tool_execution_results"]
+    content: tuple[_ToolExecutionText, ...]
+
+
+_EXECUTED_TOOLS: Final = TypeAdapter(tuple[_ExecutedTool, ...])
+
+
+def _executed_tools(item: object) -> tuple[_ExecutedTool, ...]:
+    try:
+        results: Final = _ToolExecutionResults.model_validate(item)
+        return tuple(chain.from_iterable(_EXECUTED_TOOLS.validate_json(part.text) for part in results.content))
+    except ValidationError:
+        return ()
+
+
+def _as_mcp_call(tool: _ExecutedTool) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            "type": "mcp_call",
+            "id": tool.tool_call_id,
+            "name": tool.name,
+            "arguments": tool.arguments,
+            "output": tool.result,
+        }
+    )
+
+
+def _replayed_mcp_calls(output: Sequence[object]) -> tuple[Mapping[str, object], ...]:
+    executed: Final = chain.from_iterable(map(_executed_tools, output))
+    return tuple(_as_mcp_call(tool) for tool in executed if tool.tool_call_id)
+
+
 def _stored_responses_api_output(stored_response: object) -> ResponseInputParam | None:
     match stored_response:
-        case {"object": "response", "output": list() as output}:
-            return [item for item in output if _is_model_output(item)]
+        case {"object": "response", "output": list()}:
+            items: Final = as_object_list((as_str_mapping(stored_response) or {}).get("output")) or ()
+            return cast(  # cast-ok: replayed mcp_call items are read by the bridge like any other input item
+                ResponseInputParam,
+                [*_replayed_mcp_calls(items), *(item for item in items if _is_model_output(item))],
+            )
         case {"object": "response"}:
             return []
         case _:
@@ -696,6 +855,37 @@ _SESSION_BEFORE_QUERY: Final = _OWNER_SCOPED_QUERY.format(
 )
 
 
+_LINKED_TOOL_ROWS_QUERY: Final = """
+    SELECT *
+    FROM "LiteLLM_SpendLogs"
+    WHERE session_id = ANY($1::text[])
+      AND call_type = 'call_mcp_tool'
+    ORDER BY "endTime" ASC;
+"""
+
+
+def _may_have_logged_tool_rows(spend_log: Mapping[str, object]) -> bool:
+    return (
+        isinstance(spend_log.get("litellm_call_id"), str)
+        and _stored_responses_api_output(_stored_response(spend_log)) is None
+    )
+
+
+async def _with_linked_tool_rows(
+    read_spend_logs: _ReadSpendLogs, spend_logs: Sequence[Mapping[str, object]]
+) -> Sequence[Mapping[str, object]]:
+    session_ids: Final = sorted(
+        {
+            session_id
+            for spend_log in filter(_may_have_logged_tool_rows, spend_logs)
+            if isinstance(session_id := spend_log.get("session_id"), str)
+        }
+    )
+    if not session_ids:
+        return spend_logs
+    return (*spend_logs, *await read_spend_logs(_LINKED_TOOL_ROWS_QUERY, session_ids))
+
+
 async def _spend_logs_along(
     read_spend_logs: _ReadSpendLogs, request_ids: Sequence[str], path: tuple[str, ...]
 ) -> Sequence[Mapping[str, object]]:
@@ -943,7 +1133,15 @@ class ResponsesSessionHandler:
                     [_response_input_param],
                 )
 
-        output_messages: Final = ResponsesSessionHandler._stored_output_messages(
+        linked_tool_messages: Final = tuple(
+            chain.from_iterable(
+                map(
+                    LiteLLMCompletionResponsesConfig.mcp_call_to_chat_completion_messages,
+                    _linked_mcp_calls_of(spend_log),
+                )
+            )
+        )
+        stored_output_messages: Final = ResponsesSessionHandler._stored_output_messages(
             _stored_response(spend_log),
             tool_names,
             declared_tool_names,
@@ -953,6 +1151,7 @@ class ResponsesSessionHandler:
             if custom_tool_names is None
             else custom_tool_names,
         )
+        output_messages: Final = (*linked_tool_messages, *stored_output_messages)
         if response_input_param is not None:
             stored_input: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
                 input=bridged_client_tool_search_input(response_input_param),
@@ -1187,8 +1386,11 @@ class ResponsesSessionHandler:
                 continue
             path = _path_through_referenced_rows(referenced_rows, request_ids)
             spend_logs = (
-                await _with_turns_before_missed_lookups(
-                    read_spend_logs, request_ids, path, await _spend_logs_along(read_spend_logs, request_ids, path)
+                await _with_linked_tool_rows(
+                    read_spend_logs,
+                    await _with_turns_before_missed_lookups(
+                        read_spend_logs, request_ids, path, await _spend_logs_along(read_spend_logs, request_ids, path)
+                    ),
                 )
                 if path is not None
                 else await read_spend_logs(_SESSION_QUERY, request_ids)

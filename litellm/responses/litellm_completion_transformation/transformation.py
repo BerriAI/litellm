@@ -2976,41 +2976,11 @@ class LiteLLMCompletionResponsesConfig:
         - ItemReference
         """
         if input_item.get("type") == "web_search_call":
-            if is_gemini_web_search_call(input_item):
-                return []
-            try:
-                search: Final = ResponseFunctionWebSearch.model_validate(input_item)
-            except ValidationError as exc:
-                invalid_search: Final = _invalid_web_search_call(exc)
-                if invalid_search is not None:
-                    raise invalid_search from exc
-                replay: Final = ResponseFunctionWebSearch.model_construct(None, **input_item)
-                return [
-                    GenericChatCompletionMessage(
-                        role="assistant",
-                        content="Hosted web search: " + replay.model_dump_json(exclude_none=True),
-                    )
-                ]
-            hosted_search_text: Final = "Hosted web search: " + search.model_dump_json(exclude_none=True)
-            pending_server_tool_call: Final = _pending_claude_server_tool_call(search)
-            late_result: Final = late_hosted_tool_results.get(search.id)
-            if pending_server_tool_call is None and late_result is not None:
-                return [
-                    ChatCompletionResponseMessage(
-                        role="assistant",
-                        content=hosted_search_text,
-                        provider_specific_fields={"web_search_results": [late_result]},
-                    )
-                ]
-            if pending_server_tool_call is None:
-                return [GenericChatCompletionMessage(role="assistant", content=hosted_search_text)]
-            return [
-                ChatCompletionResponseMessage(
-                    role="assistant",
-                    content=hosted_search_text,
-                    provider_specific_fields={"server_tool_calls": [pending_server_tool_call]},
-                )
-            ]
+            return list(
+                LiteLLMCompletionResponsesConfig._transform_web_search_call_item(input_item, late_hosted_tool_results)
+            )
+        if input_item.get("type") == "mcp_call":
+            return list(LiteLLMCompletionResponsesConfig.mcp_call_to_chat_completion_messages(input_item))
         if LiteLLMCompletionResponsesConfig._is_input_item_tool_call_output(input_item):
             # handle executed tool call results
             return (
@@ -3293,6 +3263,75 @@ class LiteLLMCompletionResponsesConfig:
             return [chat_completion_response_message, tool_output_message]
 
         return [tool_output_message]
+
+    @staticmethod
+    def _transform_web_search_call_item(
+        input_item: Mapping[str, object],
+        late_hosted_tool_results: Mapping[str, Mapping[str, object]],
+    ) -> tuple[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage, ...]:
+        if is_gemini_web_search_call(input_item):
+            return ()
+        try:
+            search: Final = ResponseFunctionWebSearch.model_validate(input_item)
+        except ValidationError as exc:
+            invalid_search: Final = _invalid_web_search_call(exc)
+            if invalid_search is not None:
+                raise invalid_search from exc
+            replay: Final = ResponseFunctionWebSearch.model_construct(None, **input_item)
+            return (
+                GenericChatCompletionMessage(
+                    role="assistant",
+                    content="Hosted web search: " + replay.model_dump_json(exclude_none=True),
+                ),
+            )
+        hosted_search_text: Final = "Hosted web search: " + search.model_dump_json(exclude_none=True)
+        pending_server_tool_call: Final = _pending_claude_server_tool_call(search)
+        late_result: Final = late_hosted_tool_results.get(search.id)
+        if pending_server_tool_call is None and late_result is not None:
+            return (
+                ChatCompletionResponseMessage(
+                    role="assistant",
+                    content=hosted_search_text,
+                    provider_specific_fields={"web_search_results": [late_result]},
+                ),
+            )
+        if pending_server_tool_call is None:
+            return (GenericChatCompletionMessage(role="assistant", content=hosted_search_text),)
+        return (
+            ChatCompletionResponseMessage(
+                role="assistant",
+                content=hosted_search_text,
+                provider_specific_fields={"server_tool_calls": [pending_server_tool_call]},
+            ),
+        )
+
+    @staticmethod
+    def mcp_call_to_chat_completion_messages(
+        mcp_call: Mapping[str, object],
+    ) -> tuple[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage, ...]:
+        call_id: Final = mcp_call.get("id")
+        output: Final = mcp_call.get("output")
+        result: Final = output if output is not None else mcp_call.get("error")
+        if not isinstance(call_id, str) or not call_id or result is None:
+            return ()
+        tool_call: Final = (
+            LiteLLMCompletionResponsesConfig._transform_responses_api_function_call_to_chat_completion_message(
+                function_call={
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": str(mcp_call.get("name") or ""),
+                    "arguments": serialize_tool_call_arguments(mcp_call.get("arguments"), "{}"),
+                },
+            )
+        )
+        return (
+            *tool_call,
+            ChatCompletionToolMessage(
+                role="tool",
+                content=tool_output_to_chat_content(result if isinstance(result, str) else json.dumps(result)),
+                tool_call_id=call_id,
+            ),
+        )
 
     @staticmethod
     def _transform_responses_api_function_call_to_chat_completion_message(

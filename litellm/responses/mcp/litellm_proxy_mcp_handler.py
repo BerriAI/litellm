@@ -12,8 +12,8 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias, Type
 from openai.types.chat import ChatCompletionToolParam
 from openai.types.responses.function_tool_param import FunctionToolParam
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from typing_extensions import NotRequired, ReadOnly, Unpack
 from typing_extensions import TypedDict as ExtraItemsTypedDict
-from typing_extensions import Unpack
 
 from litellm._internal_context import nested_tool_call_failure
 from litellm._logging import verbose_logger
@@ -86,6 +86,7 @@ class MCPToolResult(TypedDict):
     tool_call_id: str | None
     result: str
     name: str | None
+    arguments: ReadOnly[NotRequired[str | None]]
 
 
 class _AresponsesOptions(ExtraItemsTypedDict, total=False, extra_items=object):
@@ -1050,6 +1051,7 @@ class LiteLLM_Proxy_MCP_Handler:
         mark_parallel_slot_reused_by_tool_calls()
         tool_results: Final[list[MCPToolResult]] = []
         tool_call_id: str | None = None
+        tool_arguments: str | None = None  # rebind-ok: the loop unpacks each call into it, and except branches read it
         rules_obj: Final = Rules()
         logging_safe_headers: Final = logging_safe_mcp_headers(raw_headers)
         typed_user_api_key_auth: Final[UserAPIKeyAuth | None] = user_api_key_auth
@@ -1267,6 +1269,7 @@ class LiteLLM_Proxy_MCP_Handler:
                 tool_results.append(
                     {
                         "tool_call_id": tool_call_id,
+                        "arguments": tool_arguments,
                         "result": result_text,
                         "name": tool_name,
                     }
@@ -1286,6 +1289,7 @@ class LiteLLM_Proxy_MCP_Handler:
                 tool_results.append(
                     {
                         "tool_call_id": tool_call_id,
+                        "arguments": tool_arguments,
                         "result": error_message,
                         "name": tool_name,
                     }
@@ -1306,6 +1310,7 @@ class LiteLLM_Proxy_MCP_Handler:
                 tool_results.append(
                     {
                         "tool_call_id": tool_call_id,
+                        "arguments": tool_arguments,
                         "result": error_message,
                         "name": tool_name,
                     }
@@ -1324,6 +1329,7 @@ class LiteLLM_Proxy_MCP_Handler:
                 tool_results.append(
                     {
                         "tool_call_id": tool_call_id,
+                        "arguments": tool_arguments,
                         "result": error_message,
                         "name": tool_name,
                     }
@@ -1339,6 +1345,7 @@ class LiteLLM_Proxy_MCP_Handler:
                 tool_results.append(
                     {
                         "tool_call_id": tool_call_id,
+                        "arguments": tool_arguments,
                         "result": f"Error executing tool: {e}",
                         "name": tool_name,
                     }
