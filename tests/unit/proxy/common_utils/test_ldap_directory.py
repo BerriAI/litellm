@@ -468,7 +468,7 @@ def test_disabled_filter_selects_user_identities_under_the_user_search_base():
     assert connection.closed
 
 
-def test_disabled_entries_without_one_user_identity_are_not_reported():
+def test_disabled_entries_without_one_user_identity_are_not_reported(caplog: pytest.LogCaptureFixture):
     connection: Final = Connection(
         [],
         disabled=[
@@ -478,6 +478,11 @@ def test_disabled_entries_without_one_user_identity_are_not_reported():
         ],
     )
     assert read_disabled_identities(DEPROVISIONING, connection) == frozenset()
+    unmatched: Final = [record.getMessage() for record in caplog.records if "cannot match disabled" in record.message]
+    assert unmatched == [
+        f"LDAP sync cannot match disabled user_dn={ALICE}: mail is missing or multivalued",
+        f"LDAP sync cannot match disabled user_dn={BOB}: mail is missing or multivalued",
+    ]
 
 
 def test_no_disabled_filter_reports_nobody_without_searching():

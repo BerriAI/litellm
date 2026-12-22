@@ -845,9 +845,9 @@ async def test_already_deactivated_user_is_not_written_or_audited_again(
     prisma: Final = _disabled_alice_prisma(monkeypatch)
     job: Final = job_for(prisma, _disabled_alice_connection(), DEPROVISIONING, clock=lambda: FIXED_NOW)
     await job.run()
-    writes_after_first_run: Final = prisma.ledger.statements.count("usertable.update")
+    writes_after_first_run: Final = prisma.ledger.statements.count("usertable.deactivate")
     await job_for(prisma, _disabled_alice_connection(), DEPROVISIONING).run()
-    assert prisma.ledger.statements.count("usertable.update") == writes_after_first_run == 1
+    assert prisma.ledger.statements.count("usertable.deactivate") == writes_after_first_run == 1
     assert len([row for row in rust_auth_stores.audit_log.rows if row["table_name"] == "LiteLLM_UserTable"]) == 1
 
 
@@ -873,3 +873,42 @@ async def test_key_block_interrupted_midway_is_finished_by_the_next_run(monkeypa
     await job_for(prisma, _disabled_alice_connection(), DEPROVISIONING).run()
     assert _key_blocks(prisma) == {"alice-personal-key": True, "alice-team-key": True, "bob-key": None}
     assert prisma.writer_db.litellm_usertable.rows["alice"].model_dump().get("metadata") == {"scim_active": False}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
+async def test_metadata_saved_after_the_user_was_read_survives_deactivation(monkeypatch: pytest.MonkeyPatch):
+    prisma: Final = _disabled_alice_prisma(monkeypatch)
+    users: Final = prisma.writer_db.litellm_usertable
+    tokens: Final = prisma.writer_db.litellm_verificationtoken
+    working_update: Final = tokens.update
+
+    async def update_while_an_admin_edits_alice(where: Mapping[str, object], data: Mapping[str, object]) -> object:
+        users.rows["alice"] = users.rows["alice"].model_copy(update={"metadata": {"department": "research"}})
+        return await working_update(where, data)
+
+    monkeypatch.setattr(tokens, "update", update_while_an_admin_edits_alice)
+    await job_for(prisma, _disabled_alice_connection(), DEPROVISIONING).run()
+    assert users.rows["alice"].model_dump()["metadata"] == {"department": "research", "scim_active": False}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
+async def test_failed_disabled_user_lookup_still_syncs_team_rosters(monkeypatch: pytest.MonkeyPatch):
+    prisma: Final = _disabled_alice_prisma(monkeypatch, _user("carol", TEAM))
+    prisma.writer_db.litellm_teamtable.rows[TEAM].members_with_roles.append(_member("carol"))
+    users: Final = prisma.writer_db.litellm_usertable
+    working_find_many: Final = users.find_many
+    lookups: Final[list[object]] = []  # mutable-ok: counts user lookups so only the first one fails
+
+    async def find_many_failing_once(where: Mapping[str, object], **options: object) -> object:
+        lookups.append(where)
+        if len(lookups) == 1:
+            raise ConnectionError("database connection reset")
+        return await working_find_many(where, **options)
+
+    monkeypatch.setattr(users, "find_many", find_many_failing_once)
+    await job_for(prisma, _disabled_alice_connection(), DEPROVISIONING).run()
+    roster: Final = prisma.writer_db.litellm_teamtable.rows[TEAM].members_with_roles
+    assert [member.user_id for member in roster] == ["alice", "bob"]
+    assert users.rows["alice"].model_dump().get("metadata") is None

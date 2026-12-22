@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, StrictStr, TypeAdapter
 
+from litellm._logging import verbose_proxy_logger
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 
@@ -304,12 +305,20 @@ def _read_disabled_identities(
     entries: Final = _entries(items)
     if isinstance(entries, DirectoryError):
         return entries
-    return frozenset(
-        identity
+    people: Final = tuple(
+        entry
         for entry in entries
         if frozenset(value.lower() for value in _values(entry, "objectClass")) & _PERSON_CLASSES
-        and (identity := _one(entry, settings.user_match_attribute)) is not None
     )
+    identities: Final = tuple((entry, _one(entry, settings.user_match_attribute)) for entry in people)
+    for entry, identity in identities:
+        if identity is None:
+            verbose_proxy_logger.warning(
+                "LDAP sync cannot match disabled user_dn=%s: %s is missing or multivalued",
+                entry.dn,
+                settings.user_match_attribute,
+            )
+    return frozenset(identity for _, identity in identities if identity is not None)
 
 
 def _read(

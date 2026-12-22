@@ -222,10 +222,12 @@ class LDAPSync:
 
     async def _deactivate(self, user: LiteLLM_UserTable) -> None:
         before: Final = _UserMetadata.model_validate(user, from_attributes=True).metadata or {}
-        metadata: Final = {**before, "scim_active": False}
         # Keys are blocked first so a failure before the user is marked deactivated is retried on the next run.
         blocked_keys: Final = await _set_user_keys_blocked(user_id=user.user_id, blocked=True)
-        await self.users.table.update(where={"user_id": user.user_id}, data={"metadata": safe_dumps(metadata)})
+        metadata: Final = await self.users.deactivate(user.user_id)
+        if metadata is None:
+            verbose_proxy_logger.warning("LDAP sync skipped user_id=%s: user disappeared", user.user_id)
+            return
         await evict_and_broadcast(cache_keys=(user.user_id,), user_api_key_cache=self.user_api_key_cache)
         await create_object_audit_log(
             object_id=user.user_id,
@@ -308,7 +310,13 @@ class LDAPSync:
         if self.settings.disabled_user_filter is not None:
             disabled: Final = await self._read(read_disabled_identities, directory_settings, deadline)
             if disabled:
-                await self.deprovision_disabled(disabled, deadline)
+                try:
+                    await self.deprovision_disabled(disabled, deadline)
+                except Exception as exc:  # noqa: BLE001  # a failed user lookup must not stop the roster sync
+                    verbose_proxy_logger.warning(
+                        "LDAP sync failed to deactivate disabled users (%s); retrying next scheduled run",
+                        type(exc).__name__,
+                    )
         for group in snapshot:
             # Stop between teams rather than cancelling a team's write midway.
             if loop.time() >= deadline:
