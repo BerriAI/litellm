@@ -2606,6 +2606,18 @@ async def caller_model_rate_limit_response(
     return _native_reply(scoped.reply)
 
 
+async def caller_has_model_rate_limits(limiter: object, user_api_key_dict: UserAPIKeyAuth, model: str) -> bool:
+    """Whether any per-model limit of the caller's, at any scope, covers ``model``."""
+    if not isinstance(limiter, ParallelRequestLimiterHook):
+        return False
+    scoped: Final = await run_scoped(
+        limiter, user_api_key_dict, MappingProxyType({"model": model}), {"kind": "sub_call"}, {"kind": "build"}
+    )
+    return any(
+        descriptor["key"].startswith("model_per_") and descriptor["rate_limit"] for descriptor in scoped.descriptors
+    )
+
+
 async def batch_rate_limit_descriptors(
     limiter: ParallelRequestLimiterHook, user_api_key_dict: UserAPIKeyAuth, data: Mapping[str, object]
 ) -> list[RateLimitDescriptor]:  # mutable-ok: the batch limiter extends the list it charges

@@ -4275,6 +4275,93 @@ async def test_gateway_turn_moves_the_request_only_to_a_model_whose_guardrails_a
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("attached_models", "sent_model"),
+    [
+        pytest.param(["gpt-5-mini"], "gpt-5", id="returned_model_adds_a_policy"),
+        pytest.param(["gpt-5", "gpt-5-mini"], "gpt-5-mini", id="request_already_matched_it"),
+    ],
+)
+async def test_gateway_turn_moves_the_request_only_to_a_model_whose_policies_already_ran(
+    monkeypatch: pytest.MonkeyPatch, attached_models: list[str], sent_model: str
+) -> None:
+    from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+    from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+    from litellm.types.proxy.policy_engine import Policy, PolicyAttachment, PolicyGuardrails
+
+    policies: Final = get_policy_registry()
+    attachments: Final = get_attachment_registry()
+    monkeypatch.setattr(policies, "_policies", {"mini-safety": Policy(guardrails=PolicyGuardrails(add=["blocker"]))})
+    monkeypatch.setattr(policies, "_initialized", True)
+    monkeypatch.setattr(attachments, "_attachments", [PolicyAttachment(policy="mini-safety", models=attached_models)])
+    monkeypatch.setattr(attachments, "_initialized", True)
+    data: Final = _routed_request(["gpt-5", "gpt-5-mini"])
+
+    await _gateway_turn_on_proxy(
+        monkeypatch, data, {"model": "gpt-5-mini"}, gateway_turn_request_fields=frozenset({"model"})
+    )
+
+    assert data["model"] == sent_model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_rpm_limit", "sent_model"),
+    [
+        pytest.param({"gpt-5-mini": 1}, "gpt-5", id="limit_on_the_returned_model"),
+        pytest.param({"gpt-5": 1}, "gpt-5-mini", id="limit_only_on_the_requested_model"),
+    ],
+)
+async def test_gateway_turn_keeps_the_model_when_the_caller_has_a_rate_limit_on_the_returned_one(
+    monkeypatch: pytest.MonkeyPatch, model_rpm_limit: dict[str, int], sent_model: str
+) -> None:
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy.proxy_server import proxy_logging_obj
+    from litellm.proxy.utils import InternalUsageCache
+    from tests._support.rust_parallel_request_limiter import RustParallelRequestLimiter
+
+    limiter: Final = RustParallelRequestLimiter(
+        internal_usage_cache=InternalUsageCache(dual_cache=DualCache()),
+        model_group_resolver=lambda model: None,
+        fail_closed_resolver=lambda: False,
+    )
+    monkeypatch.setitem(proxy_logging_obj.proxy_hook_mapping, "parallel_request_limiter", limiter)
+    data: Final = _routed_request(["gpt-5", "gpt-5-mini"])
+    data["metadata"]["user_api_key_auth"] = UserAPIKeyAuth(
+        api_key="hashed-key", models=["gpt-5", "gpt-5-mini"], metadata={"model_rpm_limit": model_rpm_limit}
+    )
+
+    await _gateway_turn_on_proxy(
+        monkeypatch, data, {"model": "gpt-5-mini"}, gateway_turn_request_fields=frozenset({"model"})
+    )
+
+    assert data["model"] == sent_model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_models", "model_and_effort"),
+    [
+        pytest.param(["gpt-5", "gpt-5-mini"], ("gpt-5-mini", "low"), id="model_moved"),
+        pytest.param(["gpt-5"], ("gpt-5", "high"), id="model_refused"),
+    ],
+)
+async def test_gateway_turn_applies_an_effort_chosen_with_a_new_model_only_when_the_request_moves_to_it(
+    monkeypatch: pytest.MonkeyPatch, key_models: list[str], model_and_effort: tuple[str, str]
+) -> None:
+    data: Final = _routed_request(key_models, reasoning_effort="high")
+
+    await _gateway_turn_on_proxy(
+        monkeypatch,
+        data,
+        {"model": "gpt-5-mini", "reasoning_effort": "low"},
+        gateway_turn_request_fields=frozenset({"model", "reasoning_effort"}),
+    )
+
+    assert (data["model"], data["reasoning_effort"]) == model_and_effort
+
+
+@pytest.mark.asyncio
 async def test_gateway_turn_keeps_the_model_when_the_caller_spent_its_budget_for_the_returned_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4377,6 +4464,12 @@ async def test_spend_is_tracked_on_the_model_headroom_moved_the_request_to(monke
             {"format": "json"},
             id="never_adds_an_effort",
         ),
+        pytest.param("reasoning_effort", "high", {"effort": "low"}, "high", id="object_for_a_string_level"),
+        pytest.param("reasoning_effort", "high", ["low"], "high", id="list_for_a_string_level"),
+        pytest.param("reasoning", {"effort": "high"}, {"effort": ["low"]}, {"effort": "high"}, id="list_level"),
+        pytest.param(
+            "output_config", {"effort": "high"}, {"effort": {"level": "low"}}, {"effort": "high"}, id="object_level"
+        ),
     ],
 )
 async def test_gateway_turn_takes_the_effort_level_headroom_returns_in_each_wire_shape(
@@ -4384,9 +4477,32 @@ async def test_gateway_turn_takes_the_effort_level_headroom_returns_in_each_wire
 ) -> None:
     data: Final = _routed_request(["gpt-5"], **{key: sent})
 
-    _, received = await _gateway_turn_on_proxy(
+    await _gateway_turn_on_proxy(
         monkeypatch, data, {key: returned}, gateway_turn_request_fields=frozenset({"reasoning_effort"})
     )
 
-    assert received[0][key] == sent
     assert data[key] == applied
+
+
+@pytest.mark.asyncio
+async def test_gateway_turn_sends_headroom_only_the_effort_level_of_each_wire_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reasoning: Final = {"effort": "high", "summary": "auto"}
+    output_config: Final = {"effort": "high", "format": {"type": "json_schema", "schema": {"type": "object"}}}
+    data: Final = _routed_request(["gpt-5"], reasoning_effort="high", reasoning=reasoning, output_config=output_config)
+
+    _, received = await _gateway_turn_on_proxy(
+        monkeypatch,
+        data,
+        {"reasoning": {"effort": "low"}, "output_config": {"effort": "low"}},
+        gateway_turn_request_fields=frozenset({"reasoning_effort"}),
+    )
+
+    assert {key: received[0].get(key) for key in ("reasoning_effort", "reasoning", "output_config")} == {
+        "reasoning_effort": "high",
+        "reasoning": {"effort": "high"},
+        "output_config": {"effort": "high"},
+    }
+    assert data["reasoning"] == {**reasoning, "effort": "low"}
+    assert data["output_config"] == {**output_config, "effort": "low"}

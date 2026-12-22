@@ -439,12 +439,14 @@ async def _caller_may_use(request_data: Mapping[str, object], model: str) -> boo
     name the router gets, since no alias is applied after this guardrail. The auth, budget and rate-limit hooks
     already ran on the requested model, so the fields the caller sent are checked as safe for this model (a client
     ``api_base`` one deployment allows must not carry another's key), and the caller's per-model budgets and limits
-    apply to it too, as for any model the proxy picks in the caller's place."""
+    apply to it too, as for any model the proxy picks in the caller's place. Policies and per-model rate limits were
+    matched and counted on the requested model only, so a model that adds either keeps the requested one."""
     from litellm.llms.anthropic.messages.caller_model_checks import caller_model_verdict
     from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
     from litellm.proxy.auth.auth_utils import is_request_body_safe
     from litellm.proxy.common_utils.http_parsing_utils import ResolvedModelTarget
-    from litellm.proxy.proxy_server import current_general_settings, llm_router
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import caller_has_model_rate_limits
+    from litellm.proxy.proxy_server import current_general_settings, llm_router, proxy_logging_obj
 
     auth: Final = request_user_api_key_auth(request_data)
     if llm_router is None or not isinstance(auth, UserAPIKeyAuth):
@@ -456,6 +458,13 @@ async def _caller_may_use(request_data: Mapping[str, object], model: str) -> boo
         verbose_proxy_logger.debug("Headroom: keeping the requested model; %s has guardrails this request lacks", model)
         return False
     try:
+        if _model_adds_policies(request_data, model, auth):
+            verbose_proxy_logger.debug("Headroom: keeping the requested model; %s matches policies it does not", model)
+            return False
+        limiter: Final = proxy_logging_obj.get_proxy_hook("parallel_request_limiter")
+        if await caller_has_model_rate_limits(limiter, auth, model):
+            verbose_proxy_logger.debug("Headroom: keeping the requested model; the caller has rate limits on %s", model)
+            return False
         await can_key_call_resolved_model(
             model=ResolvedModelTarget(model),
             llm_model_list=llm_router.registry().all(),
@@ -497,6 +506,18 @@ def _without_proxy_owned_keys(metadata: object) -> object:
     if fields is None:
         return metadata
     return {key: value for key, value in fields.items() if not is_proxy_owned_metadata_key(key)}
+
+
+def _model_adds_policies(request_data: Mapping[str, object], model: str, auth: UserAPIKeyAuth) -> bool:
+    from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
+    from litellm.proxy.litellm_pre_call_utils import matched_policies, policy_match_context
+    from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+
+    if not get_policy_registry().is_initialized():
+        return False
+    requested: Final = policy_match_context(request_data, get_metadata_variable_name_from_kwargs(request_data), auth)
+    returned: Final = requested.model_copy(update={"model": model})
+    return not set(matched_policies(returned)[0]) <= set(matched_policies(requested)[0])
 
 
 def _model_guardrails_change(request_data: Mapping[str, object], model: str, llm_router: Router) -> bool:
@@ -991,19 +1012,17 @@ class HeadroomGuardrail(CustomGuardrail):
     ) -> Mapping[str, object]:
         """The request fields beyond rows and tools that the config lets Headroom change, as Headroom returned them."""
         efforts: Final[Mapping[str, object]] = (
-            effort_rewrites(payload, body) if "reasoning_effort" in self.gateway_turn_request_fields else {}
+            effort_rewrites(request_data, body) if "reasoning_effort" in self.gateway_turn_request_fields else {}
         )
         returned: Final = body.get("model")
-        model: Final = (
-            returned
-            if "model" in self.gateway_turn_request_fields
-            and self.headroom_model is None
-            and isinstance(returned, str)
-            and returned not in (payload.get("model"), request_data.get("model"))
-            else None
-        )
-        permitted: Final = model is not None and await _caller_may_use(request_data, model)
-        return {**efforts, **({"model": model} if permitted else {})}
+        if (
+            "model" not in self.gateway_turn_request_fields
+            or not isinstance(returned, str)
+            or returned in (payload.get("model"), request_data.get("model"))
+        ):
+            return efforts
+        movable: Final = self.headroom_model is None and await _caller_may_use(request_data, returned)
+        return {**efforts, "model": returned} if movable else {}
 
     def _after_failed_gateway_turn(
         self,

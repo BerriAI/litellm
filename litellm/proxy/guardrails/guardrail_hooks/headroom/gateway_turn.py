@@ -139,8 +139,19 @@ def client_anthropic_beta(request: Mapping[str, object]) -> str | None:
     return next((value for value in values if isinstance(value, str)), None)
 
 
-def _sent_keys(fields: frozenset[HeadroomRequestField]) -> tuple[str, ...]:
-    return (*_SENT_KEYS, *(_EFFORT_KEYS if "reasoning_effort" in fields else ()))
+def _effort_level(value: object) -> object | None:
+    """The effort level alone, since Headroom only needs the level and never the rest of the caller's object."""
+    if isinstance(value, str):
+        return value
+    fields: Final = as_str_mapping(value) or {}
+    return {"effort": fields["effort"]} if "effort" in fields else None
+
+
+def _sent_efforts(request: Mapping[str, object], fields: frozenset[HeadroomRequestField]) -> Mapping[str, object]:
+    levels: Final = (
+        (key, _effort_level(request.get(key))) for key in (_EFFORT_KEYS if "reasoning_effort" in fields else ())
+    )
+    return {key: level for key, level in levels if level is not None}
 
 
 def gateway_payload(
@@ -152,7 +163,8 @@ def gateway_payload(
     fields: frozenset[HeadroomRequestField] = frozenset(),
 ) -> Mapping[str, object]:
     return {
-        **{key: request[key] for key in _sent_keys(fields) if key in request},
+        **{key: request[key] for key in _SENT_KEYS if key in request},
+        **_sent_efforts(request, fields),
         **({"model": model} if model else {}),
         "config": {"mode": mode, **({"session_id": session_id} if session_id else {})},
         "gateway": {
@@ -203,22 +215,27 @@ def request_rewrites(
     )
 
 
+def _known_level(levels: frozenset[str], value: object) -> str | None:
+    return value if isinstance(value, str) and value in levels else None
+
+
 def _returned_effort(levels: frozenset[str], sent: object, returned: object) -> object | None:
     """The sent effort value carrying the level Headroom returned, or None when there is no new known level."""
     if isinstance(sent, str):
-        return returned if returned in levels and returned != sent else None
+        level: Final = _known_level(levels, returned)
+        return level if level is not None and level != sent else None
     sent_fields: Final = as_str_mapping(sent) or {}
-    level: Final = (as_str_mapping(returned) or {}).get("effort")
-    changed: Final = level in levels and level != sent_fields.get("effort")
-    return {**sent_fields, "effort": level} if changed and "effort" in sent_fields else None
+    returned_level: Final = _known_level(levels, (as_str_mapping(returned) or {}).get("effort"))
+    changed: Final = returned_level is not None and returned_level != sent_fields.get("effort")
+    return {**sent_fields, "effort": returned_level} if changed and "effort" in sent_fields else None
 
 
-def effort_rewrites(payload: Mapping[str, object], body: Mapping[str, object]) -> Mapping[str, object]:
+def effort_rewrites(request: Mapping[str, object], body: Mapping[str, object]) -> Mapping[str, object]:
     """Headroom may change the effort level the caller set, never add one or change the rest of its object."""
     changed: Final = (
-        (key, _returned_effort(levels, payload[key], body.get(key)))
+        (key, _returned_effort(levels, request[key], body.get(key)))
         for key, levels in _EFFORT_LEVELS.items()
-        if key in payload
+        if key in request
     )
     return {key: value for key, value in changed if value is not None}
 
