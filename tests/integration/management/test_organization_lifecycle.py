@@ -1,11 +1,17 @@
 import uuid
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from hashlib import sha256
+from pathlib import Path
 from typing import Final
 
 import httpx
-from integration._support.client import Gateway, eventually, object_value, string_value
+import pytest
+import yaml
+from integration._support.client import Gateway, Scenario, eventually, object_value, string_value
 from integration._support.database import read_rows, write_rows
+from integration._support.process import OwnedState, owned_proxy
 from pydantic import JsonValue
 
 CONCURRENT_CREATES: Final = 8
@@ -328,3 +334,197 @@ def test_org_removal_clears_legacy_team_references(gateway: Gateway) -> None:
 
         assert removed.status_code == 200, removed.text
         assert _user_teams(member) == [outside]
+
+
+def _strict_membership_config(directory: Path) -> Path:
+    config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config["general_settings"]["strict_organization_membership"] = True
+    path: Final = directory / "strict-org-membership.yaml"
+    path.write_text(yaml.safe_dump(config))
+    return path
+
+
+_STRICT_GROUP: Final = pytest.mark.xdist_group("strict_org_membership")
+
+
+@pytest.fixture(scope="module")
+def strict_membership_gateway(
+    session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[Gateway]:
+    """A second proxy with general_settings.strict_organization_membership on, sharing the worker's database."""
+    directory: Final = tmp_path_factory.mktemp("strict-org-membership")
+    with owned_proxy(
+        session_gateway,
+        directory,
+        {},
+        config=_strict_membership_config(directory),
+        state=OwnedState.SHARED_WITH_WORKER,
+    ) as owned:
+        yield owned
+
+
+@dataclass(frozen=True, slots=True)
+class _OrgTeamActors:
+    org_a: str
+    org_b: str
+    team_in_org_a: str
+    org_admin_a_key: str
+    team_admin_key: str
+    newcomer: str
+    member_of_org_b: str
+
+
+def _seed_org_team_actors(scenario: Scenario) -> _OrgTeamActors:
+    """An org-A team whose team admin is not an org member, plus a newcomer and a user who belongs to org B."""
+    org_a: Final = scenario.organization()
+    org_b: Final = scenario.organization()
+    org_admin_a: Final = scenario.org_member(org_a, "org_admin")
+    team_in_org_a: Final = scenario.team(organization_id=org_a)
+    team_admin: Final = scenario.member(team_in_org_a, role="admin")
+    return _OrgTeamActors(
+        org_a=org_a,
+        org_b=org_b,
+        team_in_org_a=team_in_org_a,
+        org_admin_a_key=scenario.key(user_id=org_admin_a),
+        team_admin_key=scenario.key(user_id=team_admin),
+        newcomer=scenario.user(user_role="internal_user"),
+        member_of_org_b=scenario.org_member(org_b, "internal_user"),
+    )
+
+
+def _team_member_ids(team_id: str) -> set[str]:
+    rows: Final = read_rows('SELECT user_id FROM "LiteLLM_TeamMembership" WHERE team_id = %s', (team_id,))
+    return {string_value(row["user_id"]) for row in rows}
+
+
+def _org_member_ids(organization_id: str) -> set[str]:
+    return {string_value(row["user_id"]) for row in _membership_rows(organization_id)}
+
+
+@_STRICT_GROUP
+def test_strict_team_admin_cannot_add_a_non_org_member_to_an_org_team(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        actors: Final = _seed_org_team_actors(scenario)
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/team/member_add",
+            {"team_id": actors.team_in_org_a, "member": {"role": "user", "user_id": actors.newcomer}},
+            key=actors.team_admin_key,
+        )
+        assert response.status_code == 403, response.text
+        assert actors.newcomer not in _team_member_ids(actors.team_in_org_a)
+        assert actors.newcomer not in _org_member_ids(actors.org_a)
+
+
+@_STRICT_GROUP
+def test_strict_org_admin_add_to_org_team_creates_the_org_membership(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        actors: Final = _seed_org_team_actors(scenario)
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/team/member_add",
+            {"team_id": actors.team_in_org_a, "member": {"role": "user", "user_id": actors.newcomer}},
+            key=actors.org_admin_a_key,
+        )
+        assert response.status_code == 200, response.text
+        assert actors.newcomer in _team_member_ids(actors.team_in_org_a)
+        created: Final = [row for row in _membership_rows(actors.org_a) if row["user_id"] == actors.newcomer]
+        assert created == [{"user_id": actors.newcomer, "user_role": "internal_user"}]
+
+
+@_STRICT_GROUP
+def test_strict_org_admin_cannot_pull_a_user_who_belongs_to_another_org(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        actors: Final = _seed_org_team_actors(scenario)
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/organization/member_add",
+            {
+                "organization_id": actors.org_a,
+                "member": {"role": "internal_user", "user_id": actors.member_of_org_b},
+            },
+            key=actors.org_admin_a_key,
+        )
+        assert response.status_code == 403, response.text
+        assert actors.member_of_org_b not in _org_member_ids(actors.org_a)
+
+
+@_STRICT_GROUP
+def test_strict_flag_off_leaves_team_admin_org_team_add_unchanged(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        actors: Final = _seed_org_team_actors(scenario)
+        response: Final = gateway.request(
+            "POST",
+            "/team/member_add",
+            {"team_id": actors.team_in_org_a, "member": {"role": "user", "user_id": actors.newcomer}},
+            key=actors.team_admin_key,
+        )
+        assert response.status_code == 200, response.text
+        assert actors.newcomer in _team_member_ids(actors.team_in_org_a)
+        assert actors.newcomer not in _org_member_ids(actors.org_a)
+
+
+@_STRICT_GROUP
+def test_strict_flag_leaves_a_standalone_team_add_working(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        standalone_team: Final = scenario.team()
+        team_admin: Final = scenario.member(standalone_team, role="admin")
+        newcomer: Final = scenario.user(user_role="internal_user")
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/team/member_add",
+            {"team_id": standalone_team, "member": {"role": "user", "user_id": newcomer}},
+            key=scenario.key(user_id=team_admin),
+        )
+        assert response.status_code == 200, response.text
+        assert newcomer in _team_member_ids(standalone_team)
+
+
+@_STRICT_GROUP
+def test_strict_new_team_in_org_makes_a_listed_member_an_org_member(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        organization: Final = scenario.organization()
+        newcomer: Final = scenario.user(user_role="internal_user")
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/team/new",
+            {
+                "team_alias": f"integration-{uuid.uuid4().hex}",
+                "organization_id": organization,
+                "members_with_roles": [{"role": "user", "user_id": newcomer}],
+            },
+        )
+        assert response.status_code == 200, response.text
+        scenario.cleanups.callback(scenario.delete_team, string_value(response.json()["team_id"]))
+        assert newcomer in _org_member_ids(organization)
+
+
+@_STRICT_GROUP
+def test_strict_bulk_create_into_an_org_team_adds_the_org_membership(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        organization: Final = scenario.organization()
+        team: Final = scenario.team(organization_id=organization)
+        user_id: Final = f"integration-{uuid.uuid4().hex}"
+        scenario.cleanups.callback(scenario.delete_user, user_id)
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/management/v1/users/bulk",
+            {"users": [{"user_id": user_id, "user_role": "internal_user", "auto_create_key": False, "teams": [team]}]},
+        )
+        assert response.status_code == 200, response.text
+        result: Final = object_value(response.json()["data"][0])
+        assert result["success"] is True, result
+        assert user_id in _team_member_ids(team)
+        assert user_id in _org_member_ids(organization)

@@ -183,12 +183,14 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     _update_metadata_fields,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _upsert_budget_and_membership,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    caller_org_admin_scope,
     check_disable_global_guardrails_caller_permission,
     check_passthrough_routes_caller_permission,
     check_require_trace_id_caller_permission,
     member_budget_patch,
     semantic_cache_metadata_changed,
     set_object_metadata_field,
+    strict_org_membership_enabled,
     team_member_has_permission,
     update_metadata_fields,
     upsert_budget_and_membership,
@@ -2175,6 +2177,17 @@ async def new_team(
             prisma_client=prisma_client,
         )
 
+        if data.organization_id is not None and strict_org_membership_enabled(general_settings):
+            for member in data.members_with_roles:
+                await _validate_and_populate_member_user_info(member=member, prisma_client=prisma_client)
+            await _enforce_strict_org_membership_for_team_add(
+                organization_id=data.organization_id,
+                members=tuple(data.members_with_roles),
+                user_api_key_dict=user_api_key_dict,
+                prisma_client=prisma_client,
+                general_settings=general_settings,
+            )
+
         async with prisma_client.db.tx() as tx:
             edit: Final = TransactionDatabase(tx)
 
@@ -2482,6 +2495,72 @@ async def _auto_add_team_members_to_organization(
                 member.user_id,
                 e,
             )
+
+
+async def _enforce_strict_org_membership_for_team_add(
+    organization_id: str | None,
+    members: Sequence[Member],
+    user_api_key_dict: UserAPIKeyAuth,
+    prisma_client: PrismaClient,
+    general_settings: Mapping[str, object],
+) -> None:
+    """Make every team member an org member before the team write, when strict membership is on.
+
+    A proxy admin, or an org admin of ``organization_id``, has a missing membership created as
+    internal_user; a team admin or a self-join is refused. Creating the org membership first means a
+    later failure leaves an org member with no team, never a team member outside the organization. Does
+    nothing when the flag is off or the team has no organization, so today's behavior is unchanged.
+    """
+    if organization_id is None or not strict_org_membership_enabled(general_settings):
+        return
+
+    addable: Final = tuple(
+        member
+        for member in members
+        if (member.user_id or member.user_email) and member.user_id != SpecialProxyStrings.default_user_id.value
+    )
+    if not addable:
+        return
+
+    scope: Final = await caller_org_admin_scope(user_api_key_dict, prisma_client)
+    may_create: Final = scope is None or organization_id in scope
+
+    member_user_ids: Final = frozenset(member.user_id for member in addable if member.user_id is not None)
+    already_members: Final = (
+        frozenset(
+            row.user_id
+            for row in await OrganizationMembershipRepository(prisma_client, use_writer=True).table.find_many(
+                where={"organization_id": organization_id, "user_id": {"in": sorted(member_user_ids)}}
+            )
+        )
+        if member_user_ids
+        else frozenset()
+    )
+
+    for member in addable:
+        if member.user_id is not None and member.user_id in already_members:
+            continue
+        if not may_create:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": (
+                        f"Cannot add user_id {member.user_id or member.user_email} to a team in organization "
+                        f"{organization_id}. User is not a member of the organization."
+                    )
+                },
+            )
+        await add_member_to_organization(
+            member=OrgMember(
+                user_id=member.user_id,
+                user_email=member.user_email,
+                role=LitellmUserRoles.INTERNAL_USER,
+            ),
+            organization_id=organization_id,
+            prisma_client=prisma_client,
+            may_match_email=scope is None,
+            caller_org_admin_scope=scope,
+        )
 
 
 async def fetch_and_validate_organization(
@@ -4198,6 +4277,14 @@ async def team_member_add(
         members=requested_members,
         caller_supplied_user_ids=caller_supplied_user_ids,
         existing_user_ids=existing_user_ids,
+    )
+
+    await _enforce_strict_org_membership_for_team_add(
+        organization_id=complete_team_data.organization_id,
+        members=requested_members,
+        user_api_key_dict=user_api_key_dict,
+        prisma_client=prisma_client,
+        general_settings=_general_settings(),
     )
 
     (
