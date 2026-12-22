@@ -1497,6 +1497,59 @@ class TestToolPermissionGuardrail:
 
         assert result.choices[0].message.provider_specific_fields["server_tool_calls"] == []
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_name", ["bash_code_execution", "text_editor_code_execution"])
+    @pytest.mark.parametrize(
+        ("rules", "default_action"),
+        [
+            (
+                [
+                    {"id": "allow_code_execution", "tool_name": r"^code_execution$", "decision": "allow"},
+                    {"id": "deny_all", "tool_name": r"^.*$", "decision": "deny"},
+                ],
+                "allow",
+            ),
+            ([{"id": "allow_code_execution", "tool_name": r"^code_execution$", "decision": "allow"}], "deny"),
+        ],
+        ids=["named_allow_beats_a_catch_all_deny", "named_allow"],
+    )
+    async def test_rewrite_mode_keeps_a_code_execution_call_a_rule_on_the_declared_tool_allows(
+        self, call_name, rules, default_action
+    ):
+        rewriting: Final = ToolPermissionGuardrail(
+            guardrail_name="allow-code-execution",
+            rules=rules,
+            default_action=default_action,
+            on_disallowed_action="rewrite",
+            event_hook=GuardrailEventHooks.post_call,
+            default_on=True,
+        )
+        server_call: Final = {
+            "id": "srvtoolu_01Exec",
+            "type": "function",
+            "function": {"name": call_name, "arguments": '{"command": "echo hi"}'},
+        }
+        response: Final = ModelResponse(
+            choices=[
+                Choices(
+                    finish_reason="stop",
+                    message={"content": "Ran it.", "provider_specific_fields": {"server_tool_calls": [server_call]}},
+                )
+            ]
+        )
+        data: Final = {
+            "model": "claude-opus-5-6",
+            "messages": [{"role": "user", "content": "Run echo hi."}],
+            "tools": [{"type": "code_execution_20250825", "name": "code_execution"}],
+        }
+
+        result: Final = await rewriting.async_post_call_success_hook(
+            data=data, user_api_key_dict=UserAPIKeyAuth(), response=response
+        )
+
+        assert result.choices[0].message.content == "Ran it."
+        assert result.choices[0].message.provider_specific_fields["server_tool_calls"] == [server_call]
+
     def test_modify_response_with_permission_errors_keeps_custom_tool_call_in_another_choice(self):
         denied_call = ChatCompletionMessageToolCall(
             id="call_bash", type="function", function=Function(name="Bash", arguments="{}")

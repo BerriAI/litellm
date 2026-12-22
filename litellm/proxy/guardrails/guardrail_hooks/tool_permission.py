@@ -245,13 +245,8 @@ def _code_execution_call_names(tool: object) -> tuple[tuple[str, str], ...]:
 
 
 def _code_execution_judged_calls(sent_tools: Sequence[object]) -> _JudgedCalls:
-    pairs: Final = tuple(chain.from_iterable(map(_code_execution_call_names, sent_tools)))
-    return _grouped_values(
-        chain(
-            ((call_name, (declared, call_name)) for declared, call_name in pairs),
-            ((call_name, (call_name, call_name)) for _, call_name in pairs),
-        )
-    )
+    pairs: Final = chain.from_iterable(map(_code_execution_call_names, sent_tools))
+    return _grouped_values((call_name, (declared, call_name)) for declared, call_name in pairs)
 
 
 def _declaration_targets(declaration: object) -> tuple[_ToolTarget, ...]:
