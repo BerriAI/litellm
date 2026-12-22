@@ -207,7 +207,9 @@ def test_gpt5_name_without_a_cost_map_row_keeps_tool_choice(model: str, monkeypa
     assert _forced_tool_call_params(model)["tool_choice"] == "required"
 
 
-@pytest.mark.parametrize("custom_llm_provider", ["github_copilot", "chatgpt", "ragflow", "azure_ai", "aiml", "lemonade", "xinference"])
+@pytest.mark.parametrize(
+    "custom_llm_provider", ["github_copilot", "chatgpt", "ragflow", "azure_ai", "aiml", "lemonade", "xinference"]
+)
 def test_gpt5_name_without_a_cost_map_row_still_rejects_tool_choice_off_the_openai_provider(
     custom_llm_provider: str, monkeypatch: pytest.MonkeyPatch
 ):
@@ -235,7 +237,9 @@ def test_gpt5_name_without_a_cost_map_row_keeps_tool_choice_once_a_router_deploy
 ):
     monkeypatch.delitem(litellm.model_cost, "gpt-6.7", raising=False)
     monkeypatch.delitem(litellm.model_cost, "openai/gpt-6.7", raising=False)
-    Router(model_list=[{"model_name": "next-gpt", "litellm_params": {"model": "openai/gpt-6.7", "api_key": "<API_KEY>"}}])
+    Router(
+        model_list=[{"model_name": "next-gpt", "litellm_params": {"model": "openai/gpt-6.7", "api_key": "<API_KEY>"}}]
+    )
     assert _forced_tool_call_params("gpt-6.7")["tool_choice"] == "required"
 
 
