@@ -137,6 +137,7 @@ IGNORE_FUNCTIONS = [
     "_filler_skeleton",  # vertex batch json_schema filler: copies part of a schema _nests_deeper_than already capped at DEFAULT_MAX_RECURSE_DEPTH.
     "_fits_schema",  # bedrock json_schema answer check: max depth set (DEFAULT_MAX_RECURSE_DEPTH calls), plus levels, a step budget and a seen-$ref cycle guard; fits at each cap.
     "_anchored_opcodes",  # transcript guardrail alignment: max depth set (DEFAULT_MAX_RECURSE_DEPTH); falls back to SequenceMatcher at the cap.
+    "_frozen",  # agent_snapshot: max depth set (MAX_NESTING_DEPTH=128); fails closed by raising ValueError at the cap.
 ]
 
 

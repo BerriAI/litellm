@@ -9041,8 +9041,6 @@ def test_capture_rate_rejects_a_range_over_the_maximum(client, monkeypatch):
         openai_project_ids=(),
         anthropic_workspace_ids=(),
         bedrock_scope=None,
-        azure_scope=None,
-        gcp_scope=None,
         use_stored_bill=False,
     ):
         windows.append((start_date, end_date))
@@ -9604,3 +9602,24 @@ async def test_global_activity_routes_return_display_dated_daily_rows_and_totals
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _activity_prisma(rows))
 
     assert await route(start_date="2024-01-22", end_date="2024-01-23") == expected
+
+
+@pytest.mark.parametrize(("query", "expected_limit"), [("?limit=3", 3), ("", 10)], ids=["limit sent", "default"])
+def test_global_spend_keys_honors_limit_for_internal_users(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, query: str, expected_limit: int
+) -> None:
+    prisma: Final = MagicMock()
+    prisma.db.query_raw = AsyncMock(return_value=[])
+    monkeypatch.setattr(ps, "prisma_client", prisma)
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.INTERNAL_USER, user_id="user-1"
+    )
+    try:
+        response: Final = client.get(f"/global/spend/keys{query}")
+        invalid: Final = [client.get(f"/global/spend/keys?limit={limit}") for limit in (0, 2**63)]
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+    assert response.status_code == 200, response.text
+    assert prisma.db.query_raw.await_args.args[1:] == ("user-1", expected_limit)
+    assert [refused.status_code for refused in invalid] == [422, 422]

@@ -154,6 +154,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     get_form_data,
     get_request_body,
     is_json_content_type,
+    parse_json_route_body,
     read_request_body,
     safe_get_request_headers,
     safe_set_request_parsed_body,
@@ -2876,7 +2877,7 @@ async def assemblyai_proxy_route(
     is_streaming_request = False
     # assemblyai is streaming when 'stream' = True is in the body
     if request.method == "POST":
-        _request_body: Final = await _json_request_body(request)
+        _request_body: Final = require_get(_DECODED_JSON.validate_python(await parse_json_route_body(request)))
         if _request_body.get("stream"):
             is_streaming_request = True
 
