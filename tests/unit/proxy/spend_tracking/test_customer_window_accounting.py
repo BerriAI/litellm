@@ -95,6 +95,9 @@ _CUSTOMER_TABLES: Final = MappingProxyType(
 )
 
 
+_WINDOW_KEY: Final = ("entity_type", "entity_id", "window_duration")
+
+
 async def _charged_windows_and_customers(
     writer: DBSpendUpdateWriter, prisma: MagicMock, *, ledger: bool
 ) -> tuple[list[tuple[str, str, str, float]], list[tuple[str, str, float]]]:
@@ -118,10 +121,9 @@ async def _charged_windows_and_customers(
     contributions: Final = project(prisma.spend_log_transactions[0]["accounting_payload"])
     return (
         sorted(
-            (key["entity_type"], key["entity_id"], key["window_duration"], dict(row.increments)["spend"])
+            (*(dict(row.key)[column] for column in _WINDOW_KEY), dict(row.increments)["spend"])
             for row in contributions
             if row.table == "LiteLLM_BudgetWindowSpend"
-            for key in (dict(row.key),)
         ),
         sorted(
             (_CUSTOMER_TABLES[row.table], row.key[0][1], dict(row.increments)["spend"])
