@@ -159,6 +159,10 @@ class _ObservedResponse:
         if self.complete and self.sent_ns is None:
             self.sent_ns = self.clock()
 
+    def observe_send_failed(self) -> None:
+        if self.client_left_ns is None:
+            self.client_left_ns = self.clock()
+
     def observe_received(self, message: Message) -> None:
         if self.complete or self.client_left_ns is not None:
             return
@@ -247,7 +251,11 @@ class AccessLogMiddleware:
             if response.sends_whole_body(message):
                 await _read_waiting_messages(observing_receive)
             response.observe(message)
-            await send(message)
+            try:
+                await send(message)
+            except OSError:
+                response.observe_send_failed()
+                raise
             response.observe_sent()
 
         started_ns: Final = self.clock()

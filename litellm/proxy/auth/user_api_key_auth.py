@@ -2248,6 +2248,7 @@ async def _reject_from_headers_before_reading_body(
         return
     parent_otel_span: Final[Span | None] = getattr(request.state, "parent_otel_span", None)
     if cached_key.blocked is True:
+        record_request_caller(cached_key.model_copy(update={"via_virtual_key": True}))
         request_data: Final = dict(await _preflight_failure_request_data(request, route, cached_key))
         blocked: Final = ProxyException(
             message="Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin.",
@@ -2287,6 +2288,7 @@ async def _reject_from_headers_before_reading_body(
     except HTTPException as rejection:
         from litellm.proxy.litellm_pre_call_utils import logging_safe_request_headers
 
+        record_request_caller(rate_limited.model_copy(update={"via_virtual_key": True}))
         proxy_server_request: Final = MappingProxyType(
             {
                 "url": str(request.url),
@@ -2394,6 +2396,7 @@ async def _custom_auth_identity(
     route: str,
     parent_otel_span: Span | None,
 ) -> UserAPIKeyAuth:
+    record_request_caller(token)
     if not getattr(litellm, "enable_post_custom_auth_checks", False) and _should_enforce_custom_auth_key_models():
         await normalize_model_for_auth(request_data, token, request, route)
         request.state.requires_key_model_check = True  # rebind-ok: defer until central grants

@@ -4,13 +4,15 @@ import gzip
 import hashlib
 import json
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 
 import pytest
 from fastapi import Depends, FastAPI, WebSocket
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
 from opentelemetry.sdk.trace import TracerProvider
+from starlette.requests import ClientDisconnect
+from starlette.responses import StreamingResponse
 from starlette.testclient import TestClient
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocketDisconnect
@@ -349,6 +351,47 @@ async def test_a_client_that_hangs_up_mid_stream_is_logged_as_499_with_the_time_
     await middleware(dict(_STREAM_SCOPE), _hangs_up_after_the_request(), _discard)
 
     assert [(line["status"], line["duration_ms"]) for line in lines.lines] == [(499, 40.0)]
+
+
+def _send_fails_once_the_client_left(clock: _Clock) -> Send:
+    sent = []
+
+    async def send(message: Message) -> None:
+        if len(sent) == 2:
+            clock.advance(15)
+            raise OSError("connection reset by peer")
+        sent.append(message)
+
+    return send
+
+
+@pytest.mark.asyncio
+async def test_a_stream_whose_send_fails_once_the_client_left_is_logged_as_499_on_asgi_2_4():
+    logger, lines = _access_logger()
+    clock = _Clock()
+
+    async def chunks() -> AsyncIterator[bytes]:
+        yield b"data: 1\n\n"
+        clock.advance(25)
+        yield b"data: 2\n\n"
+
+    middleware = AccessLogMiddleware(
+        StreamingResponse(chunks(), media_type="text/event-stream"),
+        logger=logger,
+        trusted_proxy_cidrs=lambda: (),
+        clock=clock,
+    )
+
+    with pytest.raises(ClientDisconnect):
+        await middleware(
+            {**_STREAM_SCOPE, "asgi": {"version": "3.0", "spec_version": "2.4"}},
+            _hangs_up_after_the_request(),
+            _send_fails_once_the_client_left(clock),
+        )
+
+    assert [(line["status"], line["duration_ms"], line["error_type"]) for line in lines.lines] == [
+        (499, 40.0, "ClientDisconnect")
+    ]
 
 
 @pytest.mark.asyncio
