@@ -1,3 +1,4 @@
+import asyncio
 import os
 import uuid
 from collections.abc import Mapping
@@ -10,9 +11,10 @@ import pytest
 from psycopg import sql
 from pydantic import JsonValue
 
-from litellm.constants import SPEND_LOG_CLEANUP_JOB_NAME
+from litellm.constants import PTU_SENTINEL_API_KEY, SPEND_LOG_CLEANUP_JOB_NAME
 from tests.integration._support.client import Gateway, eventually, list_value, object_value, string_value
 from tests.integration._support.database import read_rows
+from tests.integration._support.prisma_clients import connected_proxy_prisma
 from tests.integration._support.process import OwnedState, owned_proxy
 from tests.integration.spend.test_daily_tag_spend_retention import (
     _SETTINGS,
@@ -275,3 +277,69 @@ def test_owner_filtered_spend_logs_keep_a_deleted_keys_logs_once_its_daily_rows_
         assert _listed_retention_value(owned) is None
         _await_cleanup_runs(owned.database_url, 2)
         assert listed_by_each_owner_filter() == both_requests, "the period was unset after the rows were pruned"
+
+
+async def _ptu_catch_up(database_url: str | None) -> None:
+    from litellm.proxy.spend_tracking.ptu_flat_cost_rollup import run_ptu_flat_cost_backfill
+
+    async with connected_proxy_prisma(database_url) as prisma:
+        await run_ptu_flat_cost_backfill(prisma)
+
+
+def _ptu_priced_days(model_id: str, database_url: str | None) -> tuple[str, ...]:
+    rows: Final = read_rows(
+        'SELECT date FROM "LiteLLM_DailyTeamSpend" WHERE api_key = %s AND model = %s ORDER BY date',
+        (PTU_SENTINEL_API_KEY, model_id),
+        database_url=database_url,
+    )
+    return tuple(str(row["date"]) for row in rows)
+
+
+def _seed_late_request_row(team_id: str, day: str, database_url: str | None) -> None:
+    with psycopg.connect(database_url or os.environ["DATABASE_URL"], autocommit=True) as connection:
+        connection.execute(
+            'INSERT INTO "LiteLLM_DailyTeamSpend" (id, team_id, date, api_key, model, spend, updated_at) '
+            "VALUES (%s, %s, %s, %s, %s, 1.0, now())",
+            (uuid.uuid4().hex, team_id, day, f"integration-late-{uuid.uuid4().hex}", "gpt-4.1"),
+        )
+
+
+def test_ptu_catch_up_never_prices_a_pruned_day_again_even_once_a_late_request_row_lands_on_it(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    config: Final = _cleanup_config(tmp_path, {})
+    with owned_proxy(
+        gateway, tmp_path, {"LITELLM_ENABLE_PTU_COST_ATTRIBUTION": "True"}, config=config, state=OwnedState.PRIVATE
+    ) as owned:
+        team: Final = owned.post("/team/new", {"team_alias": f"integration-{uuid.uuid4().hex}"})
+        team_id: Final = string_value(team["team_id"])
+        created: Final = owned.post(
+            "/model/new",
+            {
+                "model_name": f"integration-ptu-{uuid.uuid4().hex}",
+                "litellm_params": {
+                    "model": "azure/integration-ptu",
+                    "api_base": "http://127.0.0.1:9",
+                    "api_key": "integration-provider-key",
+                    "api_version": "2025-03-01-preview",
+                },
+                "model_info": {
+                    "base_model": "azure/gpt-4.1",
+                    "ptu_count": 1,
+                    "cost_per_ptu_per_hour": 2.0,
+                    "ptu_effective_from": f"{_day(60)}T00:00:00Z",
+                    "ptu_shares": {team_id: 1},
+                },
+            },
+        )
+        model_id: Final = string_value(object_value(created["model_info"])["id"])
+        asyncio.run(_ptu_catch_up(owned.database_url))
+        assert _ptu_priced_days(model_id, owned.database_url) == tuple(_day(ago) for ago in range(60, 0, -1))
+
+        owned.post("/config/update", {"general_settings": {RETENTION_SETTING: "30d"}})
+        kept: Final = tuple(_day(ago) for ago in range(30, 0, -1))
+        eventually(lambda: _ptu_priced_days(model_id, owned.database_url), lambda days: days == kept, seconds=150)
+
+        _seed_late_request_row(team_id, _day(45), owned.database_url)
+        asyncio.run(_ptu_catch_up(owned.database_url))
+        assert _ptu_priced_days(model_id, owned.database_url) == kept
