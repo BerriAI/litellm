@@ -37,7 +37,9 @@ use litellm_inference::Error as InferenceError;
 use litellm_inference_messages::{OutputCount, PricedCall, Pricing, PricingIdentity};
 use litellm_llms::{bedrock_mantle::messages::transformation as mantle, vertex_ai::common_utils};
 use litellm_model_catalog::wire::EntryWire;
-use litellm_model_catalog::{Catalog, CostLookup, CostMap, KnownNames, LoweredRow, PricingContext};
+use litellm_model_catalog::{
+    Catalog, CostLookup, CostMap, KnownNames, LoweredRow, PricingContext, ScheduledCostMap,
+};
 use litellm_router_core::Deployment;
 use litellm_secrets::source::SecretSource;
 use litellm_token_counter::TokenCounter;
@@ -68,12 +70,13 @@ const CUSTOM_PRICING_KEYS_OUTSIDE_PRICES: [&str; 4] = [
 pub(crate) struct CostMapPricing {
     cost_map: Arc<ArcSwap<CostMap>>,
     config: Arc<CostConfig>,
-    /// The cost map last priced over and how it is read, read again once another is installed.
+    /// The cost map last priced over and how it is read, read again once another is installed or a scheduled price is
+    /// due.
     read: ArcSwapOption<Read>,
 }
 
 struct Read {
-    cost_map: Arc<CostMap>,
+    cost_map: ScheduledCostMap,
     context: PricingContext,
 }
 
@@ -86,19 +89,37 @@ impl CostMapPricing {
         }
     }
 
-    fn read(&self) -> Arc<Read> {
+    fn read(&self, now: jiff::Timestamp) -> Arc<Read> {
         let cost_map = self.cost_map.load_full();
         if let Some(read) = self.read.load_full()
-            && Arc::ptr_eq(&read.cost_map, &cost_map)
+            && read.cost_map.is_current(&cost_map, now)
         {
             return read;
         }
         let read = Arc::new(Read {
             context: context(cost_map.catalog(), self.config.clone()),
-            cost_map,
+            cost_map: ScheduledCostMap::at(cost_map, now),
         });
         self.read.store(Some(read.clone()));
         read
+    }
+
+    fn price_at(&self, call: &PricedCall, now: jiff::Timestamp) -> Option<Receipt> {
+        let read = self.read(now);
+        let lookup = CostLookup::new(&read.cost_map, &read.context);
+        let token_call = call.token_call(now);
+        let named = match token_call.named {
+            Named::Call(identity) => Named::Call(billed_as_its_base_model(identity, &lookup)?),
+            named @ Named::Model { .. } => named,
+        };
+        price_token_call(
+            &lookup,
+            TokenCall {
+                named,
+                ..token_call
+            },
+            None::<fn(&str) -> LoweredRow>,
+        )
     }
 }
 
@@ -135,21 +156,7 @@ fn context(catalog: &Catalog, config: Arc<CostConfig>) -> PricingContext {
 
 impl Pricing for CostMapPricing {
     fn price(&self, call: &PricedCall) -> Option<Receipt> {
-        let read = self.read();
-        let lookup = CostLookup::new(read.cost_map.catalog(), &read.context);
-        let token_call = call.token_call(jiff::Timestamp::now());
-        let named = match token_call.named {
-            Named::Call(identity) => Named::Call(billed_as_its_base_model(identity, &lookup)?),
-            named @ Named::Model { .. } => named,
-        };
-        price_token_call(
-            &lookup,
-            TokenCall {
-                named,
-                ..token_call
-            },
-            None::<fn(&str) -> LoweredRow>,
-        )
+        self.price_at(call, jiff::Timestamp::now())
     }
 
     fn output_count(&self) -> Option<&dyn OutputCount> {
@@ -408,6 +415,68 @@ mod tests {
             pricing.output_count().unwrap().count(model, &text),
             Some(tokens)
         );
+    }
+
+    #[rstest]
+    #[case::a_later_change_keeps_what_it_does_not_name(
+        json!([
+            {"effective_at": "2027-02-01T00:00:00Z", "source": "https://prices.test", "input_cost_per_token": 4e-6},
+            {"effective_at": "2027-01-01T00:00:00Z", "input_cost_per_token": 2e-6, "output_cost_per_token": 1e-5,
+                "input_cost_per_token_above_500_tokens": null},
+        ]),
+        &[
+            ("2026-12-31T23:59:59Z", 0.0035),
+            ("2027-01-01T00:00:00Z", 0.003),
+            ("2027-01-31T23:59:59Z", 0.003),
+            ("2027-02-01T00:00:00Z", 0.005),
+        ]
+    )]
+    #[case::null_removes_a_price(
+        json!([{"effective_at": "2027-01-01T00:00:00Z", "input_cost_per_token_above_500_tokens": null}]),
+        &[("2026-12-31T23:59:59Z", 0.0035), ("2027-01-01T00:00:00Z", 0.0015)]
+    )]
+    #[case::an_offset(
+        json!([{"effective_at": "2027-01-01T00:00:00-08:00", "input_cost_per_token_above_500_tokens": 2e-6}]),
+        &[("2027-01-01T07:59:59Z", 0.0035), ("2027-01-01T08:00:00Z", 0.0025)]
+    )]
+    #[case::no_offset_is_utc(
+        json!([{"effective_at": "2027-01-01T00:00:00", "input_cost_per_token_above_500_tokens": 2e-6}]),
+        &[("2026-12-31T23:59:59Z", 0.0035), ("2027-01-01T00:00:00Z", 0.0025)]
+    )]
+    #[case::a_date_without_a_time_never_applies(
+        json!([{"effective_at": "2027-01-01", "input_cost_per_token_above_500_tokens": 2e-6}]),
+        &[("2026-12-31T23:59:59Z", 0.0035), ("2027-02-01T00:00:00Z", 0.0035)]
+    )]
+    fn a_scheduled_price_is_billed_from_its_moment_on(
+        #[case] schedule: Value,
+        #[case] billed: &[(&str, f64)],
+    ) {
+        let rows = json!({"claude-scheduled": {
+            "litellm_provider": "anthropic",
+            "input_cost_per_token": 1e-6,
+            "input_cost_per_token_above_500_tokens": 3e-6,
+            "output_cost_per_token": 5e-6,
+            "aliases": ["claude-scheduled-latest"],
+            "scheduled_pricing": schedule,
+        }});
+        let cost_map = CostMap::read(
+            rows.to_string().as_bytes(),
+            None,
+            IntegrityLimits::UNCHECKED,
+        )
+        .unwrap();
+        let pricing = CostMapPricing::new(
+            Arc::new(ArcSwap::from_pointee(cost_map)),
+            CostConfig::default(),
+        );
+
+        for (at, expected) in billed {
+            for model in ["claude-scheduled", "claude-scheduled-latest"] {
+                let receipt = pricing.price_at(&call(model), at.parse().unwrap()).unwrap();
+                let total = receipt.total;
+                assert!((total - expected).abs() < 1e-12, "{model} at {at}: {total}");
+            }
+        }
     }
 
     /// The bundled cost map prices a Claude call at its row's own rates.
