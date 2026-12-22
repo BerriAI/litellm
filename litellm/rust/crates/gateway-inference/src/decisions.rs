@@ -265,6 +265,23 @@ pub fn reads_body(systemone: bool, body: &Map<String, Value>) -> bool {
     }
 }
 
+/// Whether the body carries what a deployment can refuse to take: audio, videos or an `input_json`
+/// part
+pub fn carries_media(body: &Map<String, Value>) -> bool {
+    let entries = |key: &str| {
+        body.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    let is_json = |part: &Value| part.get("type").is_some_and(|kind| kind == "input_json");
+    entries("audio").chain(entries("videos")).next().is_some()
+        || entries("input")
+            .filter_map(|message| message.get("content")?.as_array())
+            .flatten()
+            .any(is_json)
+}
+
 /// Whether `headers`, a request's or a deployment's `extra_headers`, is sent as Python sends it:
 /// absent, or an object of text values. Python refuses any other shape, or drops the entries that
 /// are not text when it drops params, where the route would send each value as its JSON

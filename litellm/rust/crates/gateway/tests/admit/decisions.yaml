@@ -28,9 +28,25 @@ config:
       litellm_params:
         model: hosted_vllm/judge-1
         api_base: http://vllm:8000
+    - model_name: mixed-judge
+      litellm_params:
+        model: hosted_vllm/judge-1
+        api_base: http://vllm:8000
+      model_info:
+        supports_audio_input: true
+        supports_video_input: true
+    - model_name: mixed-judge
+      litellm_params:
+        model: openai/luna
+        api_key: provider-key
+    - model_name: judge-backed-by-several
+      litellm_params:
+        model: hosted_vllm/judge-1
+        api_base: http://vllm:8000
   router_settings:
     fallbacks:
       - judge-backed: [ollama-judge]
+      - judge-backed-by-several: [mixed-judge]
   general_settings:
     master_key: gateway-key
 
@@ -86,6 +102,42 @@ requests:
     expect: python
     reason: model
     over: "router_settings fallback to ollama-judge: model_list.litellm_params.model of provider ollama_chat"
+
+  - name: audio for a group of several deployments, some of which may refuse it
+    path: /v1/systemone
+    headers: {authorization: Bearer gateway-key}
+    body: {model: mixed-judge, state: s, questions: {q: {type: noul, instructions: "?"}}, audio: ["data:audio/wav;base64,AAAA"]}
+    expect: python
+    reason: model
+    over: media in a group of several deployments
+
+  - name: videos for a group that can fall back to one of several deployments
+    path: /v1/systemone
+    headers: {authorization: Bearer gateway-key}
+    body: {model: judge-backed-by-several, state: s, questions: {q: {type: noul, instructions: "?"}}, videos: ["data:video/mp4;base64,AAAA"]}
+    expect: python
+    reason: model
+    over: "router_settings fallback to mixed-judge: media in a group of several deployments"
+
+  - name: json input for a group of several deployments
+    path: /v1/decisions
+    headers: {authorization: Bearer gateway-key}
+    body: {model: mixed-judge, input: [{role: user, content: [{type: input_json, data: {a: 1}}]}], questions: [{type: predicate, instructions: "?"}]}
+    expect: python
+    reason: model
+    over: media in a group of several deployments
+
+  - name: text and images for a group of several deployments
+    path: /v1/systemone
+    headers: {authorization: Bearer gateway-key}
+    body: {model: mixed-judge, state: s, questions: {q: {type: noul, instructions: "?"}}, images: ["https://example.com/a.png"], audio: [], videos: []}
+    expect: rust
+
+  - name: audio for a group of one deployment, which answers for itself
+    path: /v1/systemone
+    headers: {authorization: Bearer gateway-key}
+    body: {model: judge, state: s, questions: {q: {type: noul, instructions: "?"}}, audio: ["data:audio/wav;base64,AAAA"]}
+    expect: rust
 
   - name: a multipart system one body
     path: /v1/systemone
