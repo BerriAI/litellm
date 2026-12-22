@@ -52,7 +52,7 @@ const parseModel = (raw: string): ModelIdentity | null => {
     .at(-1)!
     .replace(/^(?:us|eu|apac|global|au|jp|ca|in|us-gov)\./, "")
     .replace(/^(?:anthropic|openai|zai|deepseek)\./, "")
-    .replace(/^(?:databricks-|system\.ai\.)/, "")
+    .replace(/^databricks-/, "")
     .replace(/@default$/, "")
     .replace(/-v\d+(?::\d+)?$/, "");
   const versionFirst = model.match(/^claude-(\d+(?:[.-]\d+)*)-(haiku|sonnet|opus)(?:[-@]([0-9]{8}))?$/);
