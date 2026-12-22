@@ -2,7 +2,7 @@ import dataclasses
 import threading
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Final, cast
 
 import pytest
@@ -240,10 +240,9 @@ async def test_with_the_master_key_disabled_an_unknown_key_is_refused(
 
 
 def _login_token_for_an_unknown_admin() -> str:
-    expires: Final = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
     claims: Final = UserAPIKeyAuth(
         token="ui-token",
-        expires=expires + "+00:00",
+        expires="2999-01-01T00:00:00.000+00:00",
         user_id=f"unknown-{uuid.uuid4().hex}",
         team_id="litellm-dashboard",
         user_role=LitellmUserRoles.PROXY_ADMIN,
