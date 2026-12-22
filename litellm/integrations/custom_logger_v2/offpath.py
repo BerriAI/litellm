@@ -17,7 +17,12 @@ class InProcessSink:
         try:
             loop: Final = asyncio.get_running_loop()
         except RuntimeError:
-            _ = self._loopless.submit(asyncio.run, delivery)
+            try:
+                _ = self._loopless.submit(asyncio.run, delivery)
+            except RuntimeError:
+                # The pool stops taking work once the interpreter is exiting, so a call that
+                # finishes after that delivers in the thread that logged it.
+                asyncio.run(delivery)
             return
         task: Final[asyncio.Task[None]] = loop.create_task(delivery)
         self._pending.add(task)

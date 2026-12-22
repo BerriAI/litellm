@@ -39,6 +39,22 @@ class _RunsOnce(Generic[_T]):
         return self._call()
 
 
+class _ErrorsStayOn:
+    """Keeps an error from a task run in the submitting thread on its future, as a worker would."""
+
+    def __init__(self, future: Future[_T]) -> None:
+        self._future: Final = future
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, error_type: type[BaseException] | None, error: BaseException | None, trace: object) -> bool:
+        if not isinstance(error, Exception):
+            return False
+        self._future.set_exception(error)
+        return True
+
+
 class BoundedLoggingThreadPoolExecutor(ThreadPoolExecutor):
     """ThreadPoolExecutor with a cap on queued-plus-running tasks.
 
@@ -83,7 +99,8 @@ class BoundedLoggingThreadPoolExecutor(ThreadPoolExecutor):
             self._pending_slots.release()
             ran_here: Final[Future[_T]] = Future()
             if task.claim():
-                ran_here.set_result(call())
+                with _ErrorsStayOn(ran_here):
+                    ran_here.set_result(call())
             else:
                 ran_here.cancel()
             return ran_here

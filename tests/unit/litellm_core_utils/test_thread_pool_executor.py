@@ -54,6 +54,15 @@ def test_a_task_submitted_after_shutdown_runs_in_the_submitting_thread():
     assert ran_in == (threading.get_ident(),) * 2
 
 
+def test_a_task_that_raises_after_shutdown_keeps_its_error_on_the_future():
+    pool: Final = BoundedLoggingThreadPoolExecutor(max_workers=1, max_pending_tasks=1)
+    pool.shutdown(wait=True)
+
+    error: Final = pool.submit(int, "not a number").exception(timeout=10)
+
+    assert isinstance(error, ValueError)
+
+
 def test_submit_releases_slots_after_completion():
     pool: Final = BoundedLoggingThreadPoolExecutor(max_workers=1, max_pending_tasks=1)
 
