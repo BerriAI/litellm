@@ -3697,10 +3697,10 @@ def test_model_info_reads_unprefixed_base_model_under_the_deployment_provider(
         ),
         pytest.param(
             {"litellm_params": {"model": "openai/its-own-name", "base_model": "base-model-60121"}, "model_info": {}},
-            ("base-model-60121",),
-            2000,
+            ("github_copilot/base-model-60121", "base-model-60121"),
+            5000,
             {("github_copilot", 1e-06)},
-            id="another provider's deployment naming the base_model in litellm_params keeps the group on the bare row",
+            id="a base_model in litellm_params, which the group does not read, leaves the provider row in place",
         ),
         pytest.param(
             {"litellm_params": {"model": "azure/base-model-60121"}, "model_info": {}},

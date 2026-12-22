@@ -183,7 +183,7 @@ def _bare_model(deployment: Mapping[str, object]) -> str | None:
     """The unprefixed cost map row a deployment reads: its `base_model`, else its model without the provider
     when that bare row exists and the deployment declares no provider or the row is its provider's own"""
     params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
-    base_model: Final = _configured_model_info(deployment).get("base_model") or params.get("base_model")
+    base_model: Final = _configured_model_info(deployment).get("base_model")
     if isinstance(base_model, str):
         return base_model
     model: Final = params.get("model")
