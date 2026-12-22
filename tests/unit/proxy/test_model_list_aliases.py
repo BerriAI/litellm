@@ -852,13 +852,16 @@ async def test_a_listing_callback_judges_the_names_of_each_team_that_loads_once_
 
 
 @pytest.mark.asyncio
-async def test_claude_code_is_listed_another_teams_alias_under_the_name_auth_selects_that_team_by(
+async def test_claude_code_is_listed_another_teams_names_under_the_names_auth_selects_that_team_by(
     team_rows: UserApiKeyCache,
 ) -> None:
     await _store_teams(team_rows, _team_a(), _team_b())
     caller: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b"]})
 
-    assert "b-fast" in await _v1_models(caller, request=_claude_code_request())
+    listed: Final = await _v1_models(caller, request=_claude_code_request())
+
+    assert {"gpt-4.1", "b-fast"} <= set(listed), listed
+    assert "gpt-4.1-mini" not in listed, listed
 
 
 async def _anthropic_descriptions(

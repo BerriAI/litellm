@@ -13339,7 +13339,7 @@ async def model_list(
             )
             | _added_row_descriptions(merged, other_teams),
             listed_ids=claude_code_view_ids(
-                listing,
+                own_listing.rows,
                 client_headers,
                 routing_names,
             ),
