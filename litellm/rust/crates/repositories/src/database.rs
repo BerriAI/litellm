@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use litellm_db::{Call, Checkout, ErrorKind, Observer, Pools, Statements};
-use sqlx::{PgConnection, Postgres};
+use sqlx::{AssertSqlSafe, Connection as _, PgConnection, Postgres};
 
 /// Which side of the database a read goes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,6 +190,12 @@ impl Connections for Transaction<'_> {
     }
 }
 
+/// Opens a transaction that looks up unqualified names in `schema`, in one round trip.
+fn begin_in_schema(schema: &str) -> String {
+    let schema = schema.replace('\\', r"\\").replace('\'', "''");
+    format!("BEGIN; SET LOCAL search_path TO E'{schema}'")
+}
+
 /// Runs `steps` in a transaction opened on `connection`, committed only when they return `Ok`.
 async fn in_transaction<T>(
     connection: &mut PgConnection,
@@ -197,22 +203,15 @@ async fn in_transaction<T>(
     schema: Option<&str>,
     steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
 ) -> Result<T, litellm_db::Error> {
-    let mut transaction = Transaction {
-        inner: sqlx::Connection::begin(connection).await?,
-        named,
+    let inner = match schema {
+        Some(schema) => {
+            connection
+                .begin_with(AssertSqlSafe(begin_in_schema(schema)))
+                .await?
+        }
+        None => connection.begin().await?,
     };
-    if let Some(schema) = schema {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "A session setting is independent of the migrated tables"
-        )]
-        sqlx::query(
-            "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)",
-        )
-        .bind(schema)
-        .execute(transaction.executor())
-        .await?;
-    }
+    let mut transaction = Transaction { inner, named };
     let outcome = steps(&mut transaction).await?;
     transaction.inner.commit().await?;
     Ok(outcome)
@@ -250,6 +249,35 @@ mod tests {
         })
         .await?;
         assert_eq!(path, "pg_catalog, public");
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::plain("tenant", "tenant")]
+    #[case::mixed_case_and_spaces("Other Schema", r#""Other Schema""#)]
+    #[case::double_quote(r#"a"b"#, r#""a""b""#)]
+    #[case::single_quote("a'b", r#""a'b""#)]
+    #[case::backslash(r"a\b", r#""a\b""#)]
+    #[case::empty("", r#""""#)]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_transaction_looks_names_up_in_the_schema_it_was_opened_with(
+        #[case] schema: &str,
+        #[case] expected: &str,
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        use sqlx::{Executor, Row};
+        let pool = database_pool?;
+        let mut connection = pool.acquire().await?;
+        let path = in_transaction(&mut connection, false, Some(schema), async |transaction| {
+            Ok(transaction
+                .inner
+                .fetch_one("SHOW search_path")
+                .await?
+                .try_get::<String, _>(0)?)
+        })
+        .await?;
+        assert_eq!(path, expected);
         Ok(())
     }
 
