@@ -2273,12 +2273,6 @@
         }
       },
       "mode": "fast",
-      "documents": [
-        {
-          "id": "d1",
-          "text": "refund policy"
-        }
-      ],
       "signals": {
         "tier": "gold"
       }
@@ -4498,6 +4492,856 @@
           "reasoning_tokens": 0
         },
         "total_tokens": 6
+      }
+    }
+  },
+  "gemini_openai_pdfs": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "gemini/gemini-decision-2",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}",
+      "input": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Invoice:"
+            },
+            {
+              "type": "input_file",
+              "file_data": "DATA:APPLICATION/PDF;Name=a;base64,JVBERi0=",
+              "filename": "invoice.pdf"
+            },
+            {
+              "type": "input_text",
+              "text": "Receipt:"
+            },
+            {
+              "type": "input_file",
+              "file_url": "HTTPS://example.com/receipt.pdf",
+              "file_data": null
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "instructions": "?"
+        }
+      ],
+      "documents": [
+        {
+          "content_type": "application/pdf",
+          "base64": "JVBERi0x"
+        }
+      ],
+      "audio": [
+        "data:audio/wav;base64,AAAA"
+      ]
+    },
+    "reply": {
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "total_input_tokens": 5,
+        "total_output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "gemini-decision-2",
+        "input": [
+          {
+            "type": "text",
+            "text": "Invoice:"
+          },
+          {
+            "type": "document",
+            "data": "JVBERi0=",
+            "mime_type": "application/pdf"
+          },
+          {
+            "type": "text",
+            "text": "Receipt:"
+          },
+          {
+            "type": "document",
+            "uri": "HTTPS://example.com/receipt.pdf",
+            "mime_type": "application/pdf"
+          },
+          {
+            "type": "document",
+            "data": "JVBERi0x",
+            "mime_type": "application/pdf"
+          },
+          {
+            "type": "audio",
+            "data": "AAAA",
+            "mime_type": "audio/wav"
+          }
+        ],
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        }
+      },
+      "headers": {
+        "x-goog-api-key": "<API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/v1beta/decisions"
+    },
+    "response": {
+      "model": "gemini/gemini-decision-2",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 5
+      }
+    }
+  },
+  "gemini_systemone_pdfs": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "gemini/gemini-decision-2",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}",
+      "state": "s",
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "?"
+        }
+      },
+      "documents": [
+        "data:application/pdf;base64,JVBERi0=",
+        "https://example.com/a.pdf",
+        {
+          "content_type": "application/pdf",
+          "base64": "JVBERi0x"
+        }
+      ],
+      "audio": [
+        "data:audio/wav;base64,AAAA"
+      ]
+    },
+    "reply": {
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "total_input_tokens": 5,
+        "total_output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "gemini-decision-2",
+        "input": [
+          {
+            "type": "text",
+            "text": "s"
+          },
+          {
+            "type": "document",
+            "data": "JVBERi0=",
+            "mime_type": "application/pdf"
+          },
+          {
+            "type": "document",
+            "uri": "https://example.com/a.pdf",
+            "mime_type": "application/pdf"
+          },
+          {
+            "type": "document",
+            "data": "JVBERi0x",
+            "mime_type": "application/pdf"
+          },
+          {
+            "type": "audio",
+            "data": "AAAA",
+            "mime_type": "audio/wav"
+          }
+        ],
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        }
+      },
+      "headers": {
+        "x-goog-api-key": "<API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/v1beta/decisions"
+    },
+    "response": {
+      "model": "gemini/gemini-decision-2",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0,
+        "total_input_tokens": 5,
+        "total_output_tokens": 0
+      }
+    }
+  },
+  "gemini_pdf_survives_dropped_json": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "gemini/gemini-decision-2",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}",
+      "input": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_json",
+              "data": {
+                "a": 1
+              }
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "instructions": "?"
+        }
+      ],
+      "documents": [
+        "data:application/pdf;base64,JVBERi0="
+      ],
+      "drop_params": true
+    },
+    "reply": {
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "total_input_tokens": 5,
+        "total_output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "gemini-decision-2",
+        "input": [
+          {
+            "type": "document",
+            "data": "JVBERi0=",
+            "mime_type": "application/pdf"
+          }
+        ],
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        }
+      },
+      "headers": {
+        "x-goog-api-key": "<API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/v1beta/decisions"
+    },
+    "response": {
+      "model": "gemini/gemini-decision-2",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 5
+      }
+    }
+  },
+  "gemini_pdf_survives_dropped_image": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "gemini/gemini-decision-2",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}",
+      "input": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_image",
+              "image_url": "bad"
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "instructions": "?"
+        }
+      ],
+      "documents": [
+        "data:application/pdf;base64,JVBERi0="
+      ],
+      "drop_params": true
+    },
+    "reply": {
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "total_input_tokens": 5,
+        "total_output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "gemini-decision-2",
+        "input": [
+          {
+            "type": "document",
+            "data": "JVBERi0=",
+            "mime_type": "application/pdf"
+          }
+        ],
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        }
+      },
+      "headers": {
+        "x-goog-api-key": "<API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/v1beta/decisions"
+    },
+    "response": {
+      "model": "gemini/gemini-decision-2",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 5
+      }
+    }
+  },
+  "typesafe_dropped_pdfs": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "typesafe/jev-latest",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}",
+      "input": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "a"
+            },
+            {
+              "type": "input_file",
+              "file_data": "data:application/pdf;base64,JVBERi0="
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_file",
+              "file_url": "https://example.com/a.pdf"
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "instructions": "?"
+        }
+      ],
+      "documents": [
+        "data:application/pdf;base64,JVBERi0="
+      ],
+      "drop_params": true
+    },
+    "reply": {
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "jev-latest",
+        "state": "a",
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/v1/systemone"
+    },
+    "response": {
+      "model": "typesafe/jev-latest",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 5
+      }
+    }
+  },
+  "bivia_pdf_documents": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "bivia/bivia-1",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}",
+      "state": "s",
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "?"
+        }
+      },
+      "documents": [
+        "https://example.com/a.pdf",
+        {
+          "content_type": "application/pdf",
+          "base64": "JVBERi0x"
+        }
+      ]
+    },
+    "reply": {
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "documents": [
+          "https://example.com/a.pdf",
+          {
+            "content_type": "application/pdf",
+            "base64": "JVBERi0x"
+          }
+        ],
+        "model": "bivia-1",
+        "state": "s",
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/v1/systemone"
+    },
+    "response": {
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    }
+  },
+  "bivia_own_documents": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "bivia/bivia-1",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}",
+      "input": "s",
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "instructions": "?"
+        }
+      ],
+      "documents": [
+        {
+          "b64": "SGVsbG8=",
+          "filename": "note.txt",
+          "mime": "text/plain"
+        }
+      ]
+    },
+    "reply": {
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "documents": [
+          {
+            "b64": "SGVsbG8=",
+            "filename": "note.txt",
+            "mime": "text/plain"
+          }
+        ],
+        "model": "bivia-1",
+        "state": "s",
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/v1/systemone"
+    },
+    "response": {
+      "model": "bivia/bivia-1",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 5
+      }
+    }
+  },
+  "proxy_openai_pdfs": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "litellm_proxy/judge",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}",
+      "input": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Invoice:"
+            },
+            {
+              "type": "input_file",
+              "file_data": "DATA:APPLICATION/PDF;Name=a;base64,JVBERi0=",
+              "filename": "invoice.pdf"
+            },
+            {
+              "type": "input_text",
+              "text": "Receipt:"
+            },
+            {
+              "type": "input_file",
+              "file_url": "HTTPS://example.com/receipt.pdf",
+              "file_data": null
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "instructions": "?"
+        }
+      ],
+      "documents": [
+        "data:application/pdf;base64,JVBERi0=",
+        {
+          "content_type": "application/pdf",
+          "base64": "JVBERi0x"
+        }
+      ]
+    },
+    "reply": {
+      "model": "judge",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 1,
+        "total_tokens": 6
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "judge",
+        "input": [
+          {
+            "role": "user",
+            "type": "message",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Invoice:"
+              },
+              {
+                "type": "input_file",
+                "file_data": "DATA:APPLICATION/PDF;Name=a;base64,JVBERi0=",
+                "filename": "invoice.pdf"
+              },
+              {
+                "type": "input_text",
+                "text": "Receipt:"
+              },
+              {
+                "type": "input_file",
+                "file_url": "HTTPS://example.com/receipt.pdf"
+              }
+            ]
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "q",
+            "instructions": "?"
+          }
+        ],
+        "documents": [
+          "data:application/pdf;base64,JVBERi0=",
+          {
+            "content_type": "application/pdf",
+            "base64": "JVBERi0x"
+          }
+        ]
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/v1/decisions"
+    },
+    "response": {
+      "model": "judge",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "probability": 0.5
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "input_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0
+        },
+        "output_tokens": 1,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 6
+      }
+    }
+  },
+  "proxy_systemone_pdfs": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "litellm_proxy/judge",
+      "api_key": "<API_KEY>",
+      "api_base": "{base}",
+      "state": "s",
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "?"
+        }
+      },
+      "documents": [
+        "data:application/pdf;base64,JVBERi0=",
+        "https://example.com/a.pdf",
+        {
+          "content_type": "application/pdf",
+          "base64": "JVBERi0x"
+        }
+      ]
+    },
+    "reply": {
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "judge",
+        "state": "s",
+        "documents": [
+          "data:application/pdf;base64,JVBERi0=",
+          "https://example.com/a.pdf",
+          {
+            "content_type": "application/pdf",
+            "base64": "JVBERi0x"
+          }
+        ],
+        "questions": {
+          "q": {
+            "type": "noul",
+            "instructions": "?"
+          }
+        }
+      },
+      "headers": {
+        "authorization": "Bearer <API_KEY>",
+        "content-type": "application/json"
+      },
+      "path": "/v1/systemone"
+    },
+    "response": {
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
       }
     }
   }

@@ -134,6 +134,14 @@ pub enum RequestFault {
         field: &'static str,
         kind: &'static str,
     },
+    #[error(
+        "documents: each must be an application/pdf base64 data URL, an http(s) URL, or content_type and base64"
+    )]
+    Document,
+    #[error(
+        "input_file requires exactly one of file_data, an application/pdf base64 data URL, or file_url, an http(s) URL"
+    )]
+    InputFile,
     #[error("extra_headers: {name} is not a valid header")]
     Header { name: String },
 }

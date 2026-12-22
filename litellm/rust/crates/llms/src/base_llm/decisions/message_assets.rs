@@ -36,7 +36,8 @@ pub fn with_message_images_as_assets(request: DecisionsIRRequest) -> DecisionsIR
                     OpenAIDecisionContentPart::InputImage(part) => {
                         Some(names.next().flatten().unwrap_or(&part.image_url))
                     }
-                    OpenAIDecisionContentPart::InputJson(_) => None,
+                    OpenAIDecisionContentPart::InputFile(_)
+                    | OpenAIDecisionContentPart::InputJson(_) => None,
                 }));
             }
         }

@@ -13,9 +13,11 @@ use litellm_llms_types::formats::decisions::{
 
 use crate::base_llm::decisions::transformation::{
     BaseDecisionsConfig, DecisionsResponseError, SentRequest, UnsupportedDecisionsRequest,
-    api_key_header_environment, parse_systemone_response, read_decisions_response, systemone_keys,
+    api_key_header_environment, is_remote, parse_systemone_response, read_decisions_response,
+    systemone_keys,
 };
 
+const PDF_MEDIA_TYPE: &str = "application/pdf";
 const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com";
 const API_KEY_HEADER: &str = "x-goog-api-key";
 const PREDICATE_INSTRUCTIONS: &str = "Does the input match the true rather than false criteria?";
@@ -123,6 +125,7 @@ impl BaseDecisionsConfig for GeminiDecisionsConfig {
         }
         let parts: Vec<Value> = input_parts(&request.input)
             .into_iter()
+            .chain(request.documents.iter().map(document))
             .chain(request.audio.iter().map(|audio| media(audio, "audio")))
             .chain(request.videos.iter().map(|video| media(video, "video")))
             .collect();
@@ -300,6 +303,21 @@ fn media(media: &DecisionsMedia, kind: &str) -> Value {
     }
 }
 
+fn document(document: &DecisionsMedia) -> Value {
+    match document {
+        DecisionsMedia::Url(url) => pdf(url),
+        DecisionsMedia::Base64(_) => media(document, "document"),
+    }
+}
+
+fn pdf(url: &str) -> Value {
+    if is_remote(url) {
+        return json!({"type": "document", "uri": url, "mime_type": PDF_MEDIA_TYPE});
+    }
+    let (_, data) = url.split_once(',').unwrap_or_default();
+    json!({"type": "document", "data": data, "mime_type": PDF_MEDIA_TYPE})
+}
+
 fn text_part(text: &str) -> Value {
     json!({"type": "text", "text": text})
 }
@@ -314,6 +332,11 @@ fn message_parts(message: &OpenAIDecisionInputMessage) -> Vec<Value> {
                 OpenAIDecisionContentPart::InputImage(part) => {
                     Some(media(&DecisionsMedia::Url(part.image_url.clone()), "image"))
                 }
+                OpenAIDecisionContentPart::InputFile(part) => part
+                    .file_url
+                    .as_ref()
+                    .or(part.file_data.as_ref())
+                    .map(|url| pdf(url)),
                 OpenAIDecisionContentPart::InputJson(_) => None,
             })
             .collect(),

@@ -62,6 +62,10 @@ impl BaseDecisionsConfig for VercelAiGatewayDecisionsConfig {
         false
     }
 
+    fn supports_pdf_input(&self, _deployment_flag: Option<bool>, _in_catalog: bool) -> bool {
+        false
+    }
+
     fn transform_decisions_request(
         &self,
         model: &str,
