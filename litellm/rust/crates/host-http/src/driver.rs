@@ -14,7 +14,7 @@ use litellm_host::{
 };
 use litellm_host_rust::{Boundary, Driver, services::HostCallHandler};
 
-use crate::{Error, ResponseEncoder, StreamEncoder};
+use crate::{Error, ResponseEncoder, SENT_TAIL_BYTES, StreamEncoder};
 
 type Output<E> = CallOutput<Response, http::Response<()>, Bytes, E>;
 type HostedDriver<P, S, H> = Driver<HostedMachine<P>, S, H>;
@@ -169,10 +169,11 @@ fn body<A: StreamEncoder>(encoded: Encoded<A::Protocol>, encoder: Arc<A>) -> Res
     match encoded {
         CallOutput::Complete(response) => response,
         CallOutput::Stream { head, chunks } => {
-            let body = chunks.map(move |chunk| {
-                Ok::<_, Infallible>(
-                    chunk.unwrap_or_else(|error| encoder.encode_stream_error(error)),
-                )
+            let body = chunks.scan(Vec::new(), move |sent: &mut Vec<u8>, chunk| {
+                let bytes = chunk.unwrap_or_else(|error| encoder.encode_stream_error(error, sent));
+                sent.extend_from_slice(&bytes[bytes.len().saturating_sub(SENT_TAIL_BYTES)..]);
+                sent.drain(..sent.len().saturating_sub(SENT_TAIL_BYTES));
+                std::future::ready(Some(Ok::<_, Infallible>(bytes)))
             });
             head.map(|()| Body::from_stream(body))
         }
