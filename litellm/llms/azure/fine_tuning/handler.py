@@ -201,7 +201,7 @@ class AzureOpenAIFineTuningAPI(OpenAIFineTuningAPI, BaseAzureLLM):
             client = None
 
         return self.get_azure_openai_client(
-            litellm_params=dict(litellm_params) if litellm_params is not None else None,
+            litellm_params={**(litellm_params or {}), "timeout": timeout, "max_retries": max_retries},
             api_key=api_key,
             api_base=api_base,
             api_version=api_version,
