@@ -341,6 +341,11 @@ def _tool_calling_choice_indices(upstream_choices: Sequence[object]) -> frozense
     )
 
 
+def _has_token_logprobs(choice: StreamingChoices) -> bool:
+    logprobs: Final[object] = choice.logprobs
+    return bool(attribute_or_none(logprobs, "content") or attribute_or_none(logprobs, "refusal"))
+
+
 def _carries_payload(choice: StreamingChoices) -> bool:
     return choice.logprobs is not None or any(choice.delta.model_dump(exclude_none=True, exclude={"role"}).values())
 
@@ -1518,6 +1523,11 @@ class CustomStreamWrapper:
             or getattr(model_response.choices[0].delta, "thinking_blocks", None)
             or getattr(model_response.choices[0].delta, "reasoning_details", None)
             or getattr(model_response.choices[0].delta, "refusal", None)
+            or (
+                self.received_finish_reason is None
+                and not response_obj.get("is_finished")
+                and _has_token_logprobs(model_response.choices[0])
+            )
             or _later_upstream_choice_carries_payload_its_finish_does_not_relay(response_obj.get("original_chunk"))
         ):
             return True

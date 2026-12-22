@@ -8058,6 +8058,61 @@ async def test_transport_read_error_before_finish_reason_raises(logging_obj: Log
     assert fabricated_finish_reasons == []
 
 
+def _token_logprobs(token: str) -> dict[str, object]:
+    return {"content": [{"token": token, "logprob": -0.5, "bytes": None, "top_logprobs": []}], "refusal": None}
+
+
+@pytest.mark.parametrize("choice_index", [0, 1])
+def test_stream_keeps_the_logprobs_of_a_chunk_with_empty_text(choice_index: int) -> None:
+    upstream: Final = (
+        ({"role": "assistant", "content": ""}, None, None),
+        ({"content": "A"}, "A", None),
+        ({"content": ""}, "B", None),
+        ({"content": "C"}, "C", None),
+        ({"content": ""}, "D", "stop"),
+    )
+    body: Final = b"".join(
+        b"data: "
+        + json.dumps(
+            {
+                "id": "chatcmpl-logprobs",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gpt-4o",
+                "choices": [
+                    {
+                        "index": choice_index,
+                        "delta": delta,
+                        "logprobs": _token_logprobs(token) if token else None,
+                        "finish_reason": finish_reason,
+                    }
+                ],
+            }
+        ).encode()
+        + b"\n\n"
+        for delta, token, finish_reason in upstream
+    )
+    transport: Final = httpx.MockTransport(
+        lambda _: httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+    )
+
+    stream: Final = litellm.completion(
+        model="openai/gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        logprobs=True,
+        client=OpenAI(api_key="<API_KEY>", http_client=httpx.Client(transport=transport), max_retries=0),
+    )
+    choices: Final = tuple(
+        choice for choice in chain.from_iterable(chunk.choices for chunk in stream) if choice.index == choice_index
+    )
+    logprobs: Final = tuple(choice.logprobs for choice in choices if getattr(choice, "logprobs", None))
+
+    assert [entry.token for entry in chain.from_iterable(item.content for item in logprobs)] == ["A", "B", "C", "D"]
+    assert "".join(choice.delta.content or "" for choice in choices) == "AC"
+    assert [choice.finish_reason for choice in choices if choice.finish_reason] == ["stop"]
+
+
 def test_openai_custom_tool_call_stream_deltas_survive_conversion(logging_obj: Logging):
     """
     Regression test: OpenAI chat completions custom tool calls stream as
