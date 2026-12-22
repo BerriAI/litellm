@@ -231,6 +231,17 @@ class StreamAttempt:
             "params": self.params,
         }
 
+    def sent(self) -> Mapping[str, object]:
+        """The request with the params the chain's dict targets merged for this attempt."""
+        return self.request if self.params is None else {**self.request, **self.params}
+
+    def _origin_under(self, continued: Mapping[str, object]) -> Mapping[str, object]:
+        """The origin for a continuation, whose own values outrank the dict targets' params they replace."""
+        kept: Final = {
+            key: value for key, value in (self.params or {}).items() if continued.get(key) == self.request.get(key)
+        }
+        return {**self.origin(), "params": kept}
+
     def policy(self, trigger: BaseException | None = None) -> Mapping[str, object]:
         return self.core.stream_policy(self.request, self.origin(), trigger)
 
@@ -258,7 +269,7 @@ class StreamAttempt:
             "fallback",
             self.op,
             request or self.request,
-            self.origin(),
+            self.origin() if request is None else self._origin_under(request),
             trigger,
             caller_key_origin=self.caller_key_origin,
         )
@@ -1125,7 +1136,7 @@ async def _chat_continuation(
     if partial is not None:
         model_response.logging_obj.mark_stash_billed_by_continuation()
     emitted_tokens: Final = int(getattr(usage, "completion_tokens", 0) or 0)
-    reduced: Final = continuation_output_ceilings(request, emitted_tokens)
+    reduced: Final = continuation_output_ceilings(attempt.sent(), emitted_tokens)
     if reduced is None or continuation_messages is None or output is None:
         _raise_original_mid_stream_error(e)
     await model_response.wait_for_failure_logging(timeout=MID_STREAM_FAILURE_LOG_WAIT_SECONDS)
@@ -2781,7 +2792,7 @@ def _responses_continuation_request(
         else ResponsesContinuation(request.get("input"), e.generated_content)
     )
     emitted_tokens: Final = token_counter(model=e.model or "", text=e.generated_content)
-    reduced: Final = continuation_output_ceilings(request, emitted_tokens)
+    reduced: Final = continuation_output_ceilings(attempt.sent(), emitted_tokens)
     if reduced is None:
         _raise_original_mid_stream_error(e)
     return {
