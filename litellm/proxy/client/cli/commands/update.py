@@ -44,6 +44,10 @@ REINSTALL_HINT: Final = (
     "or reinstall with "
     "`curl -fsSL https://raw.githubusercontent.com/BerriAI/litellm/main/litellm/scripts/install-cli.sh | sh`"
 )
+ROOT_UPGRADE_REFUSAL: Final = (
+    "lite does not upgrade another user's install as root, since that user's later upgrades cannot replace the "
+    "root-owned files it would leave. Run `lite update` without sudo"
+)
 
 
 class UpdateState(BaseModel):
@@ -287,8 +291,29 @@ def claim_daily_check(state_path: Path, now: float) -> bool:
         return False
 
 
-def _never_checks(environ: Mapping[str, str], prefix: Path) -> bool:
-    return any((environ.get("CI"), is_offline_mode(), is_pinned_uv_tool(uv_receipt(prefix))))
+def effective_uid() -> int | None:
+    return None if sys.platform == "win32" else os.geteuid()
+
+
+def _path_owner(path: Path) -> int:
+    return path.stat().st_uid
+
+
+def root_runs_another_users_lite(
+    prefix: Path, state_dir: Path, uid: int | None, owner: Callable[[Path], int] = _path_owner
+) -> bool:
+    """Whether root runs a user's lite, as `sudo lite` does wherever sudo keeps HOME. An upgrade or a daily check there
+    would leave root-owned files in that user's install and `~/.litellm` that their later upgrades cannot replace"""
+    if uid != 0:
+        return False
+    try:
+        return owner(prefix) != 0 or owner(state_dir.parent) != 0
+    except OSError:
+        return True
+
+
+def _never_checks(environ: Mapping[str, str], prefix: Path, root_for_another_user: bool) -> bool:
+    return any((root_for_another_user, environ.get("CI"), is_offline_mode(), is_pinned_uv_tool(uv_receipt(prefix))))
 
 
 def _start_daily_check(state: UpdateState, state_path: Path, now: float, spawn: Callable[[Path], object]) -> None:
@@ -309,6 +334,7 @@ def notify_and_schedule_update(
     now: float,
     state_path: Path,
     prefix: Path,
+    root_for_another_user: bool,
     installed: str = litellm_version,
     which: Callable[[str], str | None] = shutil.which,
     spawn: Callable[[Path], object] = spawn_background_update,
@@ -316,7 +342,7 @@ def notify_and_schedule_update(
 ) -> None:
     """On a launch from a terminal, say when a newer `lite` exists and start at most one background check a day,
     except from `lite autoroute`, whose proxy would boot from files the upgrade is replacing"""
-    if invoked_subcommand == "update" or not interactive or _never_checks(environ, prefix):
+    if invoked_subcommand == "update" or not interactive or _never_checks(environ, prefix, root_for_another_user):
         return
     state: Final = read_state(state_path)
     newer: Final = newer_version(installed, state.latest_version)
@@ -337,10 +363,11 @@ def schedule_update_check(
     now: float,
     state_path: Path,
     prefix: Path,
+    root_for_another_user: bool,
     spawn: Callable[[Path], object] = spawn_background_update,
 ) -> None:
     """Start at most one background check a day from a launch no one watches, such as Claude Code's key helper"""
-    if _never_checks(environ, prefix):
+    if _never_checks(environ, prefix, root_for_another_user):
         return
     _start_daily_check(read_state(state_path), state_path, now, spawn)
 
@@ -384,6 +411,8 @@ def update() -> None:
     if command is None:
         raise click.ClickException(manual_upgrade_help(prefix))
     state_dir: Final = lite_state_dir()
+    if root_runs_another_users_lite(prefix, state_dir, effective_uid()):
+        raise click.ClickException(ROOT_UPGRADE_REFUSAL)
     lock: Final = upgrade_lock(state_dir)
     try:
         lock.acquire()
@@ -407,19 +436,26 @@ def _is_terminal(stream: TextIO | None) -> bool:
 
 
 def launch_hook(invoked_subcommand: str | None) -> None:
+    prefix: Final = Path(sys.prefix)
     notify_and_schedule_update(
         invoked_subcommand,
         interactive=_is_terminal(sys.stdin) and _is_terminal(sys.stderr),
         environ=os.environ,
         now=time.time(),
-        state_path=update_state_path(Path(sys.prefix)),
-        prefix=Path(sys.prefix),
+        state_path=update_state_path(prefix),
+        prefix=prefix,
+        root_for_another_user=root_runs_another_users_lite(prefix, lite_state_dir(), effective_uid()),
     )
 
 
 def key_helper_hook() -> None:
+    prefix: Final = Path(sys.prefix)
     schedule_update_check(
-        environ=os.environ, now=time.time(), state_path=update_state_path(Path(sys.prefix)), prefix=Path(sys.prefix)
+        environ=os.environ,
+        now=time.time(),
+        state_path=update_state_path(prefix),
+        prefix=prefix,
+        root_for_another_user=root_runs_another_users_lite(prefix, lite_state_dir(), effective_uid()),
     )
 
 

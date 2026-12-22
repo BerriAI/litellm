@@ -24,6 +24,7 @@ from litellm.proxy.client.cli.commands.update import (
     latest_stable_version,
     notify_and_schedule_update,
     read_state,
+    root_runs_another_users_lite,
     schedule_update_check,
     update_state_path,
     upgrade_command,
@@ -64,6 +65,7 @@ def _launch(
     interactive: bool = True,
     ci: bool = False,
     receipt: str | None = UNPINNED,
+    root_for_another_user: bool = False,
 ):
     spawned: Final[list[bool]] = []
     notices: Final[list[str]] = []
@@ -74,6 +76,7 @@ def _launch(
         now=NOW,
         state_path=state_path,
         prefix=_tool_env(state_path.parent, receipt),
+        root_for_another_user=root_for_another_user,
         installed="1.110.0",
         which=_which_uv,
         spawn=lambda working_dir: spawned.append(True),
@@ -278,6 +281,7 @@ def test_each_install_in_one_home_folder_starts_its_own_daily_check(tmp_path: Pa
             now=NOW,
             state_path=update_state_path(prefix),
             prefix=prefix,
+            root_for_another_user=False,
             installed="1.110.0",
             which=_which_uv,
             spawn=spawned.append,
@@ -305,6 +309,7 @@ def test_launches_at_the_same_moment_start_only_one_check(tmp_path: Path):
             now=NOW,
             state_path=state_path,
             prefix=tmp_path,
+            root_for_another_user=False,
             installed="1.110.0",
             spawn=spawned.append,
             notify=lambda message: every_launch_read_the_stale_state.wait(timeout=30),
@@ -365,9 +370,10 @@ def test_offline_mode_gets_no_notice_and_no_check(tmp_path: Path, monkeypatch: p
         {"receipt": GIT},
         {"receipt": EDITABLE},
         {"receipt": '[tool]\nrequirements = [{ name = "litellm", extras = ["cli"], specifier = ">=1.100" }]\n'},
+        {"root_for_another_user": True},
     ],
 )
-def test_scripts_ci_lite_update_itself_and_installs_pinned_by_their_user_get_no_notice_and_no_check(
+def test_scripts_ci_lite_update_itself_pinned_installs_and_sudo_lite_get_no_notice_and_no_check(
     tmp_path: Path, quiet: dict[str, bool | str]
 ):
     state_path: Final = tmp_path / "update_check.json"
@@ -377,10 +383,11 @@ def test_scripts_ci_lite_update_itself_and_installs_pinned_by_their_user_get_no_
 
 
 @pytest.mark.parametrize(
-    ("environ", "receipt", "expected"), [({}, UNPINNED, 1), ({"CI": "1"}, UNPINNED, 0), ({}, PINNED, 0)]
+    ("environ", "receipt", "root_for_another_user", "expected"),
+    [({}, UNPINNED, False, 1), ({"CI": "1"}, UNPINNED, False, 0), ({}, PINNED, False, 0), ({}, UNPINNED, True, 0)],
 )
-def test_a_launch_no_one_watches_starts_the_daily_check_unless_ci_or_pinned(
-    tmp_path: Path, environ: dict[str, str], receipt: str, expected: int
+def test_a_launch_no_one_watches_starts_the_daily_check_unless_ci_pinned_or_sudo_lite(
+    tmp_path: Path, environ: dict[str, str], receipt: str, root_for_another_user: bool, expected: int
 ):
     state_path: Final = tmp_path / "update_check.json"
     spawned: Final[list[Path]] = []
@@ -390,9 +397,11 @@ def test_a_launch_no_one_watches_starts_the_daily_check_unless_ci_or_pinned(
             now=NOW,
             state_path=state_path,
             prefix=_tool_env(tmp_path, receipt),
+            root_for_another_user=root_for_another_user,
             spawn=spawned.append,
         )
     assert len(spawned) == expected
+    assert read_state(state_path).checked_at == (NOW if expected else 0)
 
 
 @pytest.mark.parametrize("closed_stream", ["stdin", "stderr"])
@@ -439,6 +448,48 @@ def test_lite_update_explains_an_upgrade_lock_it_cannot_open_and_never_upgrades(
     assert result.exit_code == 1
     assert str(lock_path) in result.output
     assert not upgrades.exists()
+
+
+@pytest.mark.parametrize(
+    ("uid", "prefix_owner", "home_owner", "expected"),
+    [
+        (0, 501, 501, True),
+        (0, 0, 501, True),
+        (0, 501, 0, True),
+        (0, 0, 0, False),
+        (501, 501, 501, False),
+        (None, 501, 501, False),
+    ],
+)
+def test_only_root_running_another_users_install_or_home_folder_counts_as_sudo_lite(
+    tmp_path: Path, uid: int | None, prefix_owner: int, home_owner: int, expected: bool
+):
+    prefix: Final = tmp_path / "tools" / "litellm"
+    home: Final = tmp_path / "home"
+    owners: Final = MappingProxyType({prefix: prefix_owner, home: home_owner})
+    assert root_runs_another_users_lite(prefix, home / ".litellm", uid, owners.__getitem__) is expected
+
+
+def test_root_never_counts_an_install_it_cannot_read_as_its_own(tmp_path: Path):
+    assert root_runs_another_users_lite(tmp_path / "missing", tmp_path / ".litellm", 0) is True
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="needs a test folder that root does not own")
+def test_sudo_lite_update_refuses_to_upgrade_another_users_install_and_leaves_no_root_owned_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    upgrades: Final = tmp_path / "upgrades"
+    uv: Final = tmp_path / ".local" / "bin" / "uv"
+    uv.parent.mkdir(parents=True)
+    uv.write_text(f"#!/bin/sh\necho ran >> {upgrades}\n", encoding="utf-8")
+    uv.chmod(0o755)
+    monkeypatch.setattr("sys.prefix", str(_tool_env(tmp_path, UNPINNED)))
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    result: Final = CliRunner().invoke(cli, ["update"], env={"HOME": str(tmp_path), "PATH": str(tmp_path / "empty")})
+    assert result.exit_code == 1
+    assert "without sudo" in result.output
+    assert not upgrades.exists()
+    assert not (tmp_path / ".litellm").exists()
 
 
 def test_auto_update_config_defaults_on_and_can_be_turned_off():
