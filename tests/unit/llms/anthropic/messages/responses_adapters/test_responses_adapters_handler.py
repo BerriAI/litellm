@@ -1907,8 +1907,8 @@ def test_additional_drop_params_leaves_out_a_listed_speed_and_container(
     assert {"service_tier", "speed", "container", "top_k", "inference_geo"}.isdisjoint(responses_kwargs)
 
 
-@pytest.mark.parametrize("tool_choice", [{"type": "any"}, {"type": "web_search"}, {"name": "lookup"}])
-def test_additional_drop_params_leaves_out_a_listed_tool_choice(tool_choice: dict[str, object]) -> None:
+@pytest.mark.parametrize("tool_choice", [{"type": "web_search"}, {"name": "lookup"}])
+def test_additional_drop_params_leaves_out_a_listed_malformed_tool_choice(tool_choice: dict[str, object]) -> None:
     responses_kwargs: Final = _build_responses_kwargs(
         model="openai/gpt-5.6",
         max_tokens=1024,
@@ -1920,6 +1920,19 @@ def test_additional_drop_params_leaves_out_a_listed_tool_choice(tool_choice: dic
 
     assert "tool_choice" not in responses_kwargs
     assert responses_kwargs["tools"]
+
+
+def test_additional_drop_params_keeps_the_parallel_call_limit_of_a_listed_tool_choice() -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        model="openai/gpt-5.6",
+        max_tokens=1024,
+        messages=MESSAGES,
+        tools=[LOOKUP_TOOL],
+        tool_choice={"type": "auto", "disable_parallel_tool_use": True},
+        extra_kwargs={**OPENAI_API, "additional_drop_params": ["tool_choice"]},
+    )
+
+    assert responses_kwargs["parallel_tool_calls"] is False
 
 
 WIRE_RESPONSE: Final = {

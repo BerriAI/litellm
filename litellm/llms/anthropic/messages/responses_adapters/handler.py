@@ -83,6 +83,7 @@ from ..utils import (
     ThinkingOffSwitch,
     current_messages_key_hash_stamp,
     deployment_base_model,
+    is_malformed_anthropic_tool_choice,
     litellm_logging_obj_from_kwargs,
     local_model_name,
     maps_bare_output_effort,
@@ -709,7 +710,9 @@ def _build_responses_kwargs(
         request_data["temperature"] = temperature
     if thinking:
         request_data["thinking"] = thinking
-    sent_tool_choice: Final = None if "tool_choice" in explicitly_dropped else tool_choice
+    sent_tool_choice: Final = (
+        None if "tool_choice" in explicitly_dropped and is_malformed_anthropic_tool_choice(tool_choice) else tool_choice
+    )
     if sent_tool_choice and (request_tools or not tools):
         request_data["tool_choice"] = sent_tool_choice
     if request_tools:

@@ -66,6 +66,7 @@ from litellm.llms.anthropic.messages.utils import (
     ProxySubCallLoggingKwargs,
     current_messages_key_hash_stamp,
     drops_off_switch,
+    is_malformed_anthropic_tool_choice,
     is_reasoning_auto_summary_enabled,
     is_unconfirmed_none,
     litellm_logging_obj_from_kwargs,
@@ -945,7 +946,10 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         if thinking:
             request_data["thinking"] = thinking
         sent_tool_choice: Final = (
-            None if "tool_choice" in drop_policy(provider_kwargs).additional_drop_params else tool_choice
+            None
+            if "tool_choice" in drop_policy(provider_kwargs).additional_drop_params
+            and is_malformed_anthropic_tool_choice(tool_choice)
+            else tool_choice
         )
         if sent_tool_choice and (request_tools or not tools):
             request_data["tool_choice"] = sent_tool_choice

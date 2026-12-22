@@ -61,6 +61,14 @@ def _malformed_tool_choice(message: str) -> MalformedRequestFieldError:
     return MalformedRequestFieldError(message=message, model="", llm_provider="anthropic")
 
 
+def is_malformed_anthropic_tool_choice(tool_choice: object) -> bool:
+    try:
+        reject_malformed_anthropic_tool_choice(tool_choice)
+    except MalformedRequestFieldError:
+        return True
+    return False
+
+
 def reject_malformed_anthropic_tool_choice(tool_choice: object) -> None:
     choice: Final = as_str_mapping(tool_choice)
     if choice is None:

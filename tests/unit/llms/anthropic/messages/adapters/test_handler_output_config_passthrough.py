@@ -342,8 +342,8 @@ def test_drop_params_drops_the_mcp_toolset_tools_of_dropped_mcp_servers(
     assert ("tool_choice" in completion_kwargs) == bool(kept_tool_names)
 
 
-@pytest.mark.parametrize("tool_choice", [{"type": "any"}, {"type": "web_search"}, {"name": "get_weather"}])
-def test_additional_drop_params_leaves_out_a_listed_tool_choice(tool_choice: dict[str, object]) -> None:
+@pytest.mark.parametrize("tool_choice", [{"type": "web_search"}, {"name": "get_weather"}])
+def test_additional_drop_params_leaves_out_a_listed_malformed_tool_choice(tool_choice: dict[str, object]) -> None:
     completion_kwargs, _ = _call_prepare(
         extra_kwargs={"custom_llm_provider": "mistral", "additional_drop_params": ["tool_choice"]},
         model="mistral-small-latest",
