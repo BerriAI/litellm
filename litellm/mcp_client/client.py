@@ -1099,7 +1099,6 @@ class MCPClient:
             auth: httpx2.Auth | None = None,
         ) -> httpx2.AsyncClient:
             """Create an httpx2.AsyncClient with LiteLLM's SSL configuration."""
-            # A caller-supplied transport owns its own TLS, so httpx2 never reads verify= for it
             ssl_config: Final = True if transport is not None else get_ssl_configuration(self.ssl_verify)
             verbose_logger.debug("MCP client using SSL configuration: %s", type(ssl_config).__name__)
             # The MCP SDK's sse_client and streamable_http_client call this factory without
