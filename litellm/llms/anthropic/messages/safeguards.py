@@ -487,10 +487,15 @@ def _provider_accepts_safety_identifier(custom_llm_provider: str, model: str) ->
 
 
 def read_flag_threshold_setting() -> float:
+    """The operator's threshold, also when it was saved as text such as ``"0.3"``, which settings validation accepts."""
     configured: Final = proxy_general_settings().get(SAFEGUARDS_CLASSIFIER_THRESHOLD_SETTING_KEY)
-    if isinstance(configured, bool) or not isinstance(configured, (int, float)) or not 0 < configured <= 1:
+    if isinstance(configured, bool) or not isinstance(configured, (int, float, str)):
         return DECISIONS_CLASSIFIER_FLAG_THRESHOLD
-    return configured
+    try:
+        threshold: Final = float(configured)
+    except ValueError:
+        return DECISIONS_CLASSIFIER_FLAG_THRESHOLD
+    return threshold if 0 < threshold <= 1 else DECISIONS_CLASSIFIER_FLAG_THRESHOLD
 
 
 def read_transcript_limits_setting() -> TranscriptLimits:

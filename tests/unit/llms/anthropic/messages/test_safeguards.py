@@ -2554,7 +2554,10 @@ def test_a_decisions_classifier_behind_providers_that_disagree_does_not_send_the
         (0, DECISIONS_CLASSIFIER_FLAG_THRESHOLD),
         (1.5, DECISIONS_CLASSIFIER_FLAG_THRESHOLD),
         (True, DECISIONS_CLASSIFIER_FLAG_THRESHOLD),
-        ("0.3", DECISIONS_CLASSIFIER_FLAG_THRESHOLD),
+        ("0.3", 0.3),
+        ("1.5", DECISIONS_CLASSIFIER_FLAG_THRESHOLD),
+        ("nan", DECISIONS_CLASSIFIER_FLAG_THRESHOLD),
+        ("high", DECISIONS_CLASSIFIER_FLAG_THRESHOLD),
     ],
 )
 def test_the_flag_threshold_setting_falls_back_to_the_default_unless_it_is_a_probability_above_zero(
