@@ -1,4 +1,5 @@
 import copy
+import datetime
 import json
 from collections.abc import AsyncIterator, Mapping
 from typing import Final
@@ -20,7 +21,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY,
     SOCKET_TURN_TPM_RESERVATION_ID_KEY,
 )
-from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.litellm_logging import Logging, get_standard_logging_object_payload
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.hooks.parallel_request_limiter_v3 import socket_turn_reservation_id
 from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
@@ -235,6 +236,50 @@ async def test_build_metadata_leaves_the_parent_deployment_to_the_parent(path: s
     assert not md.keys() & parent_deployment.keys()
     assert request_kwargs[stamped_bucket]["model_info"] == parent_deployment["model_info"]
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "body"), HTTP_ROUTE_BODIES, ids=HTTP_ROUTE_IDS)
+async def test_build_metadata_leaves_the_parent_guardrail_charge_to_the_parent(path: str, body: Mapping[str, object]):
+    request_kwargs = await _proxied_request_kwargs(path, body)
+    stamped_bucket = "metadata" if path == "/v1/chat/completions" else "litellm_metadata"
+    request_kwargs[stamped_bucket] = {
+        **request_kwargs[stamped_bucket],
+        "standard_logging_guardrail_information": [
+            {"guardrail_name": "priced-guardrail", "guardrail_status": "success", "guardrail_cost": 0.01}
+        ],
+        "applied_guardrails": ["priced-guardrail"],
+    }
+    embedding_cost: Final = 1.4e-07
+    now: Final = datetime.datetime.now()
+
+    payload = get_standard_logging_object_payload(
+        kwargs={
+            "litellm_call_id": "cache-embedding-call",
+            "model": "text-embedding-3-small",
+            "response_cost": embedding_cost,
+            "litellm_params": {"metadata": dict(build_router_embedding_metadata(request_kwargs))},
+        },
+        init_response_obj={},
+        start_time=now,
+        end_time=now,
+        logging_obj=Logging(
+            model="text-embedding-3-small",
+            messages=[],
+            stream=False,
+            call_type="aembedding",
+            start_time=0,
+            litellm_call_id="cache-embedding-call",
+            function_id="cache-embedding",
+        ),
+        status="success",
+    )
+
+    assert payload is not None
+    assert payload["response_cost"] == pytest.approx(embedding_cost)
+    assert not payload["guardrail_information"]
+    assert not payload["metadata"].get("applied_guardrails")
+    assert request_kwargs[stamped_bucket]["applied_guardrails"] == ["priced-guardrail"]
 
 def test_resolve_max_input_tokens_prefers_configured_over_deployment():
     router = MagicMock()
