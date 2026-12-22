@@ -1382,7 +1382,9 @@ class AnthropicModelInfo(BaseLLMModelInfo):
             as_str_mapping(cost_map.get(candidate))
             for cost_map, candidate in product(cost_maps, AnthropicModelInfo._model_map_lookup_candidates(model))
         )
-        tool_types: Final = (with_row_configs(row).get("computer_use_tool_type") for row in rows if row is not None)
+        tool_types: Final = (
+            with_row_configs(row).get("anthropic_computer_use_tool_type") for row in rows if row is not None
+        )
         return next((tool_type for tool_type in tool_types if isinstance(tool_type, str)), None)
 
     @staticmethod
