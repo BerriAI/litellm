@@ -11,16 +11,23 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from itertools import chain, groupby
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Final, Protocol
+from typing import TYPE_CHECKING, Annotated, Final, Protocol, TypeVar
+from urllib.parse import urlsplit
 from uuid import uuid4
 
-from pydantic import ConfigDict, TypeAdapter, field_validator
+import httpx
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.exceptions import BudgetExceededError
+from litellm.exceptions import BadRequestError, BudgetExceededError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.llm_judge import judge_target
+from litellm.litellm_core_utils.url_utils import SSRFError, async_validate_outbound_url
+from litellm.llms.custom_httpx.http_handler import (
+    get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # shared factory leaves params untyped
+)
 from litellm.proxy._types import (
     CommonProxyErrors,
     LiteLLM_TeamTable,
@@ -73,7 +80,13 @@ from litellm.router_strategy.complexity_router.request_models import (
     AutoRouterRoutingTestRequest,
     RequestComplexityRouterConfig,
 )
+from litellm.router_strategy.emissary_router.config import (
+    EmissaryConnection,
+    EmissaryConnectionError,
+    resolve_emissary_connection,
+)
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.management_endpoints.auto_router_endpoints import (
     SHADOW_EVAL_RUBRIC_VERSION,
     SHADOW_EVAL_TURN_VALVE,
@@ -88,6 +101,8 @@ from litellm.types.management_endpoints.auto_router_endpoints import (
     AutoRouterSessionResponse,
     ComplexityRouterConfigValidationRequest,
     ComplexityRouterConfigValidationResponse,
+    EmissaryRouterModelsRequest,
+    EmissaryRouterModelsResponse,
     ShadowEvalDirection,
     ShadowEvalGradePair,
     ShadowEvalJobResponse,
@@ -1137,6 +1152,7 @@ def _is_configured_pre_routing_strategy(llm_router: "Router", router_name: str) 
             router_registry.plugins("adaptive"),
             router_registry.plugins("quality"),
             router_registry.plugins("switchyard"),
+            router_registry.plugins("emissary"),
         )
     )
 
@@ -2240,3 +2256,208 @@ async def stop_shadow_eval_job(
         raise HTTPException(status_code=400, detail=f"Job {job_id} is already {current.status}")
     labeled: Final = await _with_target_labels(prisma_client, (current,))
     return labeled[0]
+
+
+_EMISSARY_UNAVAILABLE: Final = "Emissary is unavailable"
+_SECRET_REFERENCE_PREFIXES: Final = ("os.environ/", "oidc/")
+
+
+class _EmissaryLabel(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    providers: Mapping[str, object] = Field(default_factory=lambda: MappingProxyType({}))
+
+
+class _EmissaryRouterModel(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    models: object = None
+
+
+class _EmissaryRouterModelsPayload(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    default: str | None = None
+    router_models: tuple[Mapping[str, object], ...]
+
+
+_ParsedT = TypeVar("_ParsedT")
+_EMISSARY_ROUTER_MODEL: Final = TypeAdapter(_EmissaryRouterModel)
+_EMISSARY_LABEL: Final = TypeAdapter(_EmissaryLabel)
+_EMISSARY_LABEL_LIST: Final = TypeAdapter(tuple[object, ...])
+
+
+def _parsed_or_none(adapter: TypeAdapter[_ParsedT], value: object) -> _ParsedT | None:
+    try:
+        return adapter.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _emissary_labels(models: object) -> tuple[_EmissaryLabel, ...]:
+    labels: Final = (
+        _parsed_or_none(_EMISSARY_LABEL, entry) for entry in _parsed_or_none(_EMISSARY_LABEL_LIST, models) or ()
+    )
+    return tuple(label for label in labels if label is not None)
+
+
+def _provider_model(model: str) -> tuple[str, str] | None:
+    try:
+        resolved_model, provider, _, _ = get_llm_provider(model=model)
+    except BadRequestError:
+        return None
+    return resolved_model, provider
+
+
+def _label_groups(label: _EmissaryLabel, served: Mapping[str, frozenset[tuple[str, str]]]) -> tuple[str, ...]:
+    offered: Final = frozenset(
+        (model, provider) for provider, model in label.providers.items() if isinstance(model, str)
+    )
+    return tuple(group for group, provider_models in served.items() if provider_models & offered)
+
+
+def _label_suggestions(
+    labels: Sequence[_EmissaryLabel], served: Mapping[str, frozenset[tuple[str, str]]]
+) -> Mapping[str, str]:
+    matches: Final = ((label.name, _label_groups(label, served)) for label in labels)
+    return MappingProxyType({name: groups[0] for name, groups in matches if len(groups) == 1})
+
+
+def suggest_mapping(
+    router_models: Sequence[Mapping[str, object]], groups: Mapping[str, Sequence[str]]
+) -> Mapping[str, Mapping[str, str]]:
+    """Map each router model id to {label: model group}, where the group is the only one whose
+    deployments serve one of the label's provider models. A malformed router model, label or provider
+    entry gets no suggestion."""
+    served: Final = MappingProxyType(
+        {group: frozenset(filter(None, map(_provider_model, models))) for group, models in groups.items()}
+    )
+    parsed: Final = (_parsed_or_none(_EMISSARY_ROUTER_MODEL, entry) for entry in router_models)
+    return MappingProxyType(
+        {
+            router_model.id: _label_suggestions(_emissary_labels(router_model.models), served)
+            for router_model in parsed
+            if router_model is not None
+        }
+    )
+
+
+def _deployment_models(llm_router: "Router", group: str) -> tuple[str, ...]:
+    params: Final = tuple(
+        deployment["litellm_params"] for deployment in llm_router.registry().deployments(group, source="all")
+    )
+    return tuple(entry["model"] for entry in params if "model" in entry)
+
+
+def _is_auto_router_group(models: Sequence[str]) -> bool:
+    return any(classify_strategy_router_model(model) is not None for model in models)
+
+
+def _suggestible_groups(llm_router: "Router | None") -> Mapping[str, tuple[str, ...]]:
+    if llm_router is None:
+        return MappingProxyType({})
+    served: Final = ((group, _deployment_models(llm_router, group)) for group in llm_router.registry().names())
+    return MappingProxyType({group: models for group, models in served if not _is_auto_router_group(models)})
+
+
+def _saved_emissary_connection(llm_router: "Router | None", model_id: str) -> tuple[str | None, str | None]:
+    deployment: Final = llm_router.registry().deployment(model_id) if llm_router is not None else None
+    if deployment is None or classify_strategy_router_model(deployment.litellm_params.model or "") != "emissary":
+        raise HTTPException(status_code=404, detail="Emissary auto router not found")
+    return deployment.litellm_params.api_key, deployment.litellm_params.api_base
+
+
+async def _validate_emissary_api_base(api_base: str) -> None:
+    try:
+        parsed: Final = urlsplit(api_base)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid Emissary API base") from None
+    has_user_info: Final = parsed.username is not None or parsed.password is not None
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or has_user_info:
+        raise HTTPException(
+            status_code=400, detail="API base must be an HTTP or HTTPS endpoint without user information"
+        )
+    if parsed.query or parsed.fragment:
+        raise HTTPException(status_code=400, detail="API base cannot contain a query or fragment")
+    try:
+        await async_validate_outbound_url(api_base)
+    except SSRFError:
+        raise HTTPException(
+            status_code=400,
+            detail="API base must resolve to a public address, or its host must be in user_url_allowed_hosts",
+        ) from None
+
+
+async def _fetch_emissary_router_models(
+    http_client: httpx.AsyncClient, connection: EmissaryConnection
+) -> _EmissaryRouterModelsPayload:
+    try:
+        response: Final = await http_client.get(
+            f"{connection.api_base}/v1/router-models",
+            headers={"Authorization": f"Bearer {connection.api_key}"},
+            follow_redirects=False,
+        )
+    except httpx.HTTPError:
+        raise HTTPException(status_code=502, detail=_EMISSARY_UNAVAILABLE) from None
+    if response.status_code in (401, 403):
+        raise HTTPException(status_code=400, detail="Emissary rejected the API key")
+    if not response.is_success:
+        raise HTTPException(status_code=502, detail=_EMISSARY_UNAVAILABLE)
+    try:
+        return _EmissaryRouterModelsPayload.model_validate_json(response.content)
+    except ValidationError:
+        raise HTTPException(status_code=502, detail=_EMISSARY_UNAVAILABLE) from None
+
+
+async def emissary_http_client() -> httpx.AsyncClient:
+    return get_async_httpx_client(
+        llm_provider=httpxSpecialProvider.PassThroughEndpoint, params={"follow_redirects": False, "timeout": 10}
+    ).client
+
+
+@router.post(
+    "/auto_router/emissary/router_models",
+    tags=["auto router"],
+    dependencies=(Depends(user_api_key_auth),),
+    response_model=EmissaryRouterModelsResponse,
+)
+async def emissary_router_models(
+    data: EmissaryRouterModelsRequest,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    http_client: Annotated[httpx.AsyncClient, Depends(emissary_http_client)],
+) -> EmissaryRouterModelsResponse:
+    """List Emissary's router models, with a suggested LiteLLM model group for each Emissary model label.
+
+    Requires a proxy admin. Pass `model_id` to use a saved Emissary auto router's stored key and base, or
+    `api_key` and `api_base` to try new ones. A missing base falls back to EMISSARY_API_BASE, and a missing key
+    to EMISSARY_API_KEY only when no base is given. The key is never returned. A label gets a suggestion only
+    when exactly one model group, auto routers aside, serves one of the provider models Emissary lists for it.
+    """
+    from litellm.proxy.proxy_server import llm_router
+
+    _require_admin_writer(user_api_key_dict, "list Emissary router models")
+    if data.model_id is not None and (data.api_key or data.api_base):
+        raise HTTPException(status_code=400, detail="Saved credentials cannot be combined with connection overrides")
+    api_key, api_base = (
+        _saved_emissary_connection(llm_router, data.model_id)
+        if data.model_id is not None
+        else (data.api_key, data.api_base)
+    )
+    if any(
+        value is not None and value.startswith(_SECRET_REFERENCE_PREFIXES) for value in (data.api_key, data.api_base)
+    ):
+        raise HTTPException(
+            status_code=400, detail="Connection settings must use literal values, not secret references"
+        )
+    connection: Final = resolve_emissary_connection(api_key, api_base)
+    if isinstance(connection, EmissaryConnectionError):
+        raise HTTPException(status_code=400, detail="An Emissary API key is required")
+    await _validate_emissary_api_base(connection.api_base)
+    payload: Final = await _fetch_emissary_router_models(http_client, connection)
+    return EmissaryRouterModelsResponse(
+        default=payload.default,
+        router_models=payload.router_models,
+        suggested_mapping=suggest_mapping(payload.router_models, _suggestible_groups(llm_router)),
+    )

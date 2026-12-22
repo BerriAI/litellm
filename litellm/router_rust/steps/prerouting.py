@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     from litellm.router_python_host import PythonHost
     from litellm.router_rust.surface.registry import HostRegistry
     from litellm.router_strategy.auto_router.auto_router import PreRoutingHookResponse
+    from litellm.router_strategy.emissary_router.usage_reporter import EmissaryUsageReporter
 
 # The live registry dicts: model_name -> the strategies registered under it, one per tag set.
 StrategyRegistry: TypeAlias = "dict[str, list[TaggedPreRoutingStrategy[Any]]]"
@@ -194,6 +195,7 @@ class PreRoutingStrategies:
         self._capability_limit: object = capability_limit
         self._pins: Final = pins
         self._affinity: object = None
+        self._emissary_reporters: tuple[EmissaryUsageReporter, ...] = ()
         # The router's own `_ensure_deployment_affinity_callback` (its optional checks), when set.
         self.ensure_affinity: Callable[[], None] | None = None
 
@@ -219,9 +221,13 @@ class PreRoutingStrategies:
     def switchyard(self) -> StrategyRegistry:
         return self._hosted._core_switchyard_routers  # pyright: ignore[reportPrivateUsage]  # see above
 
+    @property
+    def emissary(self) -> StrategyRegistry:
+        return self._hosted._core_emissary_routers  # pyright: ignore[reportPrivateUsage]  # see above
+
     def all(self) -> tuple[StrategyRegistry, ...]:
         """In the order ``_select_pre_routing_strategy`` searches them."""
-        return (self.switchyard, self.auto, self.complexity, self.adaptive, self.quality)
+        return (self.switchyard, self.emissary, self.auto, self.complexity, self.adaptive, self.quality)
 
     def any_registered(self) -> bool:
         return any(self.all())
@@ -234,6 +240,8 @@ class PreRoutingStrategies:
         self._hosted._core_complexity_routers = {}  # pyright: ignore[reportPrivateUsage]  # see above
         self._hosted._core_auto_routers = {}  # pyright: ignore[reportPrivateUsage]  # see above
         self._hosted._core_switchyard_routers = {}  # pyright: ignore[reportPrivateUsage]  # see above
+        self._hosted._core_emissary_routers = {}  # pyright: ignore[reportPrivateUsage]  # see above
+        self._sync_emissary_reporters()
 
     def register(self, deployment: Deployment, *, replace_existing: bool = False) -> None:
         """The end of ``_add_deployment``: an auto, complexity or quality marker registers its router
@@ -247,6 +255,8 @@ class PreRoutingStrategies:
                 self._init_quality_router(deployment, replace_existing=replace_existing)
             case "switchyard":
                 self._init_switchyard_router(deployment, replace_existing=replace_existing)
+            case "emissary":
+                self._init_emissary_router(deployment, replace_existing=replace_existing)
             case _:
                 pass
 
@@ -259,6 +269,8 @@ class PreRoutingStrategies:
         previous: Final = deployment if replaced else None
         for registry in (self.auto, self.complexity, self.quality, self.switchyard):
             _ = _unregister(registry, model_name, tags, previous)
+        if _unregister(self.emissary, model_name, tags, previous):
+            self._sync_emissary_reporters()
         if _unregister(self.adaptive, model_name, tags, previous):
             self._sync_adaptive_router_hooks()
 
@@ -320,7 +332,7 @@ class PreRoutingStrategies:
         self._sync_adaptive_router_hooks()
 
     def retire(self) -> None:
-        """Release the adaptive routers' post-call hooks this router registered."""
+        """Release the adaptive routers' post-call hooks and the Emissary usage reporters this router registered."""
         from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
 
         own: Final = frozenset(id(tagged.strategy) for tagged in chain.from_iterable(self.adaptive.values()))
@@ -332,6 +344,8 @@ class PreRoutingStrategies:
         if self._affinity is not None:
             hooks.append(self._affinity)
             self._affinity = None
+        hooks.extend(self._emissary_reporters)
+        self._emissary_reporters = ()
         if hooks:
             self._host.callbacks.drop_callbacks(hooks)
 
@@ -530,6 +544,43 @@ class PreRoutingStrategies:
         )
         self._register(self.switchyard, deployment, router, "Switchyard", replace_existing=replace_existing)
 
+    def _init_emissary_router(self, deployment: Deployment, *, replace_existing: bool = False) -> None:
+        from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+        from litellm.router_strategy.emissary_router.breaker import (
+            EMISSARY_BREAKER_THRESHOLD,
+            ConsecutiveFailureBreaker,
+        )
+        from litellm.router_strategy.emissary_router.client import EmissaryClient
+        from litellm.router_strategy.emissary_router.config import (
+            EmissaryConnection,
+            EmissaryConnectionError,
+            EmissaryRouterConfig,
+            resolve_emissary_connection,
+        )
+        from litellm.router_strategy.emissary_router.emissary_router import EmissaryRouter
+        from litellm.router_strategy.emissary_router.template import RouterConfigTemplate
+        from litellm.types.llms.custom_http import httpxSpecialProvider
+
+        params: Final = deployment.litellm_params
+        config: Final = EmissaryRouterConfig.model_validate(params.emissary_router_config)
+        if deployment.model_name in config.label_by_group:
+            raise ValueError("Emissary cannot route to itself")
+        match resolve_emissary_connection(params.api_key, params.api_base):
+            case EmissaryConnectionError():
+                raise ValueError("Emissary router needs an api_key, or EMISSARY_API_KEY when it sets no api_base")
+            case EmissaryConnection() as connection:
+                http: Final = get_async_httpx_client(httpxSpecialProvider.PassThroughEndpoint)
+                client: Final = EmissaryClient(connection, http, config.timeout_ms / 1000)
+        template: Final = RouterConfigTemplate(deployment.model_name, config, self._ctx.registry)  # pyright: ignore[reportAttributeAccessIssue]  # the core's RoutingContext
+        breaker: Final = (
+            ConsecutiveFailureBreaker(EMISSARY_BREAKER_THRESHOLD, config.circuit_breaker_cooldown_seconds)
+            if config.circuit_breaker_enabled
+            else None
+        )
+        router: Final = EmissaryRouter(deployment.model_name, config, client, template, breaker)
+        self._register(self.emissary, deployment, router, "Emissary", replace_existing=replace_existing)
+        self._sync_emissary_reporters()
+
     def _init_adaptive_router(self, deployment: Deployment) -> None:
         from litellm.router_strategy.adaptive_router.adaptive_router import AdaptiveRouter
         from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
@@ -580,6 +631,26 @@ class PreRoutingStrategies:
             callbacks.add_litellm_callback(AdaptiveRouterPostCallHook(adaptive_router=tagged.strategy))
         if self.adaptive:
             callbacks.add_litellm_callback(AdaptiveRouterResponseHeaderHook())
+
+    def _sync_emissary_reporters(self) -> None:
+        """One usage reporter per registered Emissary router, in place of the ones this router registered before."""
+        from litellm.router_strategy.emissary_router.usage_reporter import EmissaryUsageReporter
+
+        callbacks: Final = self._host.callbacks
+        for reporter in self._emissary_reporters:
+            callbacks.remove_callback_from_all_lists(reporter)
+        registry: Final = self._ctx.registry  # pyright: ignore[reportAttributeAccessIssue]  # the core's RoutingContext
+
+        def group_of_deployment(model_id: str) -> str | None:
+            deployment: Final = registry().deployment(model_id)
+            return deployment.model_name if deployment is not None else None
+
+        self._emissary_reporters = tuple(
+            EmissaryUsageReporter(tagged.strategy, group_of_deployment)
+            for tagged in chain.from_iterable(self.emissary.values())
+        )
+        for reporter in self._emissary_reporters:
+            callbacks.add_litellm_callback(reporter)
 
 
 # -- the request side --------------------------------------------------------------------------

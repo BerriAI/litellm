@@ -4,6 +4,23 @@
  */
 
 export interface paths {
+    "/.well-known/litellm-ui-config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Ui Config */
+        get: operations["get_ui_config__well_known_litellm_ui_config_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/audit": {
         parameters: {
             query?: never;
@@ -690,6 +707,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/litellm/.well-known/litellm-ui-config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Ui Config */
+        get: operations["get_ui_config_litellm__well_known_litellm_ui_config_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/readyz": {
         parameters: {
             query?: never;
@@ -744,6 +778,61 @@ export interface components {
         AuditListResponse: {
             /** Items */
             items: components["schemas"]["AuditEventResponse"][];
+        };
+        /** ControlPlaneUiDiscovery */
+        ControlPlaneUiDiscovery: {
+            /** Admin Ui Disabled */
+            admin_ui_disabled: boolean;
+            /** Auto Redirect To Sso */
+            auto_redirect_to_sso: boolean;
+            /**
+             * Claude Code Marketplace Auth Required
+             * @default false
+             */
+            claude_code_marketplace_auth_required: boolean;
+            /** Control Plane Api Prefix */
+            control_plane_api_prefix: string;
+            /** Gateway Base Url */
+            gateway_base_url?: string | null;
+            /**
+             * Hide Default Credentials Hint
+             * @default false
+             */
+            hide_default_credentials_hint: boolean;
+            /**
+             * Is Control Plane
+             * @default false
+             */
+            is_control_plane: boolean;
+            /** Litellm Version */
+            litellm_version?: string | null;
+            /**
+             * Mcp Stdio Enabled
+             * @default false
+             */
+            mcp_stdio_enabled: boolean;
+            /**
+             * Mode
+             * @default control_plane_api
+             * @constant
+             */
+            mode: "control_plane_api";
+            /** Proxy Base Url */
+            proxy_base_url: string | null;
+            /** Server Root Path */
+            server_root_path: string;
+            /** Sso Configured */
+            sso_configured: boolean;
+            /**
+             * Use Si Terminology
+             * @default false
+             */
+            use_si_terminology: boolean;
+            /**
+             * Workers
+             * @default []
+             */
+            workers: components["schemas"]["WorkerRegistryEntry"][];
         };
         /** DailyUsageResponse */
         DailyUsageResponse: {
@@ -1676,6 +1765,15 @@ export interface components {
             /** Error Type */
             type: string;
         };
+        /** WorkerRegistryEntry */
+        WorkerRegistryEntry: {
+            /** Name */
+            name: string;
+            /** Url */
+            url: string;
+            /** Worker Id */
+            worker_id: string;
+        };
     };
     responses: never;
     parameters: never;
@@ -1685,6 +1783,26 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    get_ui_config__well_known_litellm_ui_config_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ControlPlaneUiDiscovery"];
+                };
+            };
+        };
+    };
     list_audit_api_v1_audit_get: {
         parameters: {
             query?: {
@@ -3130,6 +3248,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HealthResponse"];
+                };
+            };
+        };
+    };
+    get_ui_config_litellm__well_known_litellm_ui_config_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ControlPlaneUiDiscovery"];
                 };
             };
         };

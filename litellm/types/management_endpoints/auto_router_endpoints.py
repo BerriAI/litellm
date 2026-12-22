@@ -41,6 +41,37 @@ class AutoRouterAvailabilityRequest(LiteLLMBaseModel):
     complexity_router_config: Mapping[str, object] | None = None
 
 
+class EmissaryRouterModelsRequest(LiteLLMBaseModel):
+    """Where to list Emissary router models from: a saved Emissary auto router, or a key and base to try."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    api_key: str | None = Field(
+        default=None, description="Emissary API key. Falls back to EMISSARY_API_KEY only when api_base is not set"
+    )
+    api_base: str | None = Field(default=None, description="Emissary API base. Falls back to EMISSARY_API_BASE")
+    model_id: str | None = Field(
+        default=None,
+        description="A saved Emissary auto router whose stored key and base to use. Cannot be combined with "
+        "api_key or api_base",
+    )
+
+
+class EmissaryRouterModelsResponse(LiteLLMBaseModel):
+    """Emissary's router models, with a suggested LiteLLM model group for each Emissary model label."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    default: str | None = Field(description="The router model Emissary recommends")
+    router_models: tuple[Mapping[str, object], ...] = Field(
+        description="Emissary's router models, as Emissary sent them"
+    )
+    suggested_mapping: Mapping[str, Mapping[str, str]] = Field(
+        description="Router model id to {Emissary label: LiteLLM model group}, for labels that exactly one "
+        "model group serves",
+    )
+
+
 class AutoRouterAllowance(LiteLLMBaseModel):
     key: str
     limit: int | None

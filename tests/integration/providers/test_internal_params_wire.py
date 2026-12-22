@@ -380,6 +380,7 @@ WALK_SEEDS: Final[Mapping[str, object]] = MappingProxyType(
         "quality_router_config": {"wire": 1},
         "quality_router_default_model": "wire-default",
         "switchyard_router_config": {"wire": 1},
+        "emissary_router_config": {"wire": 1},
         "cost_per_query": 0.5,
         "max_budget": 100.0,
         "budget_duration": "30d",

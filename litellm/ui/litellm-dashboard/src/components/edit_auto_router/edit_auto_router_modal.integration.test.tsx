@@ -10,7 +10,17 @@ import {
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
-import { act, fireEvent, renderWithProviders, screen, waitFor, within, testQueryClient } from "@/../tests/test-utils";
+import {
+  act,
+  chooseSelectOption,
+  fireEvent,
+  renderWithProviders,
+  screen,
+  waitFor,
+  within,
+  testQueryClient,
+} from "@/../tests/test-utils";
+import { EMISSARY_ROUTER_MODELS_RESPONSE } from "@/../tests/mocks/emissaryRouterModels";
 
 import { toast } from "@/lib/toast";
 import EditAutoRouterModal from "./edit_auto_router_modal";
@@ -24,6 +34,7 @@ vi.mock(
 const {
   modelPatchUpdateCall,
   modelAvailableCall,
+  emissaryRouterModelsCall,
   getAutoRouterClassifierDefaultPromptCall,
   getAutoRouterAssembledPromptCall,
   validateAutoRouterConfig,
@@ -31,6 +42,7 @@ const {
   validateAutoRouterConfig: vi.fn().mockResolvedValue({ valid: true }),
   modelPatchUpdateCall: vi.fn().mockResolvedValue({}),
   modelAvailableCall: vi.fn().mockResolvedValue({ data: [] }),
+  emissaryRouterModelsCall: vi.fn(),
   getAutoRouterClassifierDefaultPromptCall: vi.fn().mockResolvedValue("Classify the request into exactly one tier."),
   getAutoRouterAssembledPromptCall: vi.fn().mockResolvedValue("Classify the request into exactly one tier."),
 }));
@@ -39,6 +51,7 @@ vi.mock("../networking", () => ({
   apiClient: { post: vi.fn().mockResolvedValue({ allowances: [], error: null }) },
   modelPatchUpdateCall,
   modelAvailableCall,
+  emissaryRouterModelsCall,
   modelInfoCall: vi.fn().mockResolvedValue({
     data: [
       { model_name: "decision-one", litellm_params: { model: "typesafe/jev-latest" } },
@@ -1706,6 +1719,125 @@ describe("EditAutoRouterModal Switchyard", () => {
     expect(saved.model_info.id).toBe("switchyard-1");
     expect(saved.litellm_params.switchyard_router_config.models).toEqual({ capable: "strong", efficient: "fast" });
     expect(onCancel).toHaveBeenCalled();
+  });
+});
+
+describe("EditAutoRouterModal Emissary", () => {
+  const EMISSARY_MODEL = {
+    model_name: "emissary-coding",
+    litellm_params: {
+      model: "auto_router/emissary",
+      emissary_router_config: {
+        router_model: "emissary-model-router-shared-v4",
+        models: [
+          { label: "claude-opus-5.5", model_group: "claude-opus", effort_routing: true },
+          { label: "claude-sonnet-5.5", model_group: "sonnet-prod", effort_routing: true },
+        ],
+        default: "claude-opus-5.5",
+        confidence: 0.7,
+        is_zdr: true,
+        timeout_ms: 3000,
+        circuit_breaker_enabled: true,
+        circuit_breaker_cooldown_seconds: 30,
+      },
+    },
+    model_info: { id: "emissary-1", access_groups: [] },
+  };
+
+  beforeEach(() => {
+    testQueryClient.clear();
+    modelPatchUpdateCall.mockClear();
+    emissaryRouterModelsCall.mockReset();
+    emissaryRouterModelsCall.mockResolvedValue(EMISSARY_ROUTER_MODELS_RESPONSE);
+    vi.mocked(fetchAvailableModels).mockResolvedValue(
+      ["claude-opus", "sonnet-prod"].map((model_group) => ({ model_group })),
+    );
+  });
+
+  afterEach(() => {
+    vi.mocked(fetchAvailableModels).mockResolvedValue([{ model_group: "gpt-4o-mini" }]);
+  });
+
+  it("emissary edit keeps the stored key when the key field is blank", async () => {
+    const onSuccess = vi.fn();
+    const onCancel = vi.fn();
+    const user = userEvent.setup();
+    renderModal({ modelData: EMISSARY_MODEL, onSuccess, onCancel });
+
+    expect(await screen.findByRole("heading", { name: "Edit Emissary router" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Emissary key")).toHaveAttribute(
+      "placeholder",
+      "Leave blank to keep the current key.",
+    );
+    expect(
+      screen.getByText(
+        "The current key is the one saved with this router, or the proxy’s EMISSARY_API_KEY if none is saved.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Stored/)).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Leave blank to use the proxy’s EMISSARY_API_KEY. A custom API base needs its own key."),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText(/Stored/)).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Emissary key")).toHaveAttribute("autocomplete", "new-password");
+    expect(await screen.findByRole("combobox", { name: "Model group for claude-sonnet-5.5" })).toHaveTextContent(
+      "sonnet-prod",
+    );
+    await chooseSelectOption(user, screen.getByRole("combobox", { name: "Default" }), "claude-sonnet-5.5");
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => expect(modelPatchUpdateCall).toHaveBeenCalledOnce());
+    const [token, payload, modelId] = modelPatchUpdateCall.mock.calls[0];
+    expect([token, modelId]).toEqual(["token", "emissary-1"]);
+    expect(payload).toEqual({
+      model_name: "emissary-coding",
+      litellm_params: {
+        model: "auto_router/emissary",
+        emissary_router_config: {
+          ...EMISSARY_MODEL.litellm_params.emissary_router_config,
+          default: "claude-sonnet-5.5",
+        },
+      },
+    });
+    expect(emissaryRouterModelsCall).toHaveBeenCalledExactlyOnceWith("token", { model_id: "emissary-1" });
+    expect(onSuccess.mock.calls[0][0]).toMatchObject({
+      model_name: "emissary-coding",
+      model_info: { id: "emissary-1" },
+      litellm_params: { emissary_router_config: { default: "claude-sonnet-5.5" } },
+    });
+    expect(onCancel).toHaveBeenCalled();
+  });
+
+  it("loads with a newly typed key and saves it", async () => {
+    renderModal({ modelData: EMISSARY_MODEL });
+    await screen.findByRole("combobox", { name: "Model group for claude-opus-5.5" });
+    fireEvent.change(screen.getByLabelText("Emissary key"), { target: { value: "k" } });
+    fireEvent.click(screen.getByRole("button", { name: "Load router models" }));
+    await waitFor(() => expect(emissaryRouterModelsCall).toHaveBeenLastCalledWith("token", { api_key: "k" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => expect(modelPatchUpdateCall).toHaveBeenCalledOnce());
+    expect(modelPatchUpdateCall.mock.calls[0][1].litellm_params.api_key).toBe("k");
+  });
+
+  it("refuses to load or save once a stored API base is cleared, since the PATCH would keep it", async () => {
+    const baseRequired = "Enter an API base URL. The stored one can't be cleared here.";
+    const litellm_params = { ...EMISSARY_MODEL.litellm_params, api_base: "https://emissary.internal" };
+    renderModal({ modelData: { ...EMISSARY_MODEL, litellm_params } });
+    await screen.findByRole("combobox", { name: "Model group for claude-opus-5.5" });
+    const apiBase = screen.getByLabelText("API base (advanced)");
+    expect(apiBase).toHaveValue("https://emissary.internal");
+    fireEvent.change(apiBase, { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Emissary key"), { target: { value: "k" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Load router models" }));
+    expect(await screen.findByText(baseRequired)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(screen.getAllByText(baseRequired)).toHaveLength(2));
+
+    // The one listing call is the dialog's own load through the stored connection, before the edit.
+    expect(emissaryRouterModelsCall).toHaveBeenCalledExactlyOnceWith("token", { model_id: "emissary-1" });
+    expect(modelPatchUpdateCall).not.toHaveBeenCalled();
   });
 });
 

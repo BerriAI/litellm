@@ -117,6 +117,7 @@ export interface AutoRouterDeployment extends AutoRouterCandidateDeployment {
     base_model?: string | null;
     custom_llm_provider?: string | null;
     switchyard_router_config?: unknown;
+    emissary_router_config?: unknown;
     complexity_router_config?: unknown;
     complexity_router_default_model?: string | null;
     auto_router_config?: unknown;

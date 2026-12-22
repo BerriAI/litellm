@@ -540,6 +540,13 @@ def _strategy_router_write_violation(
     switchyard_violation: Final = validate_switchyard_config_write(incoming_params.switchyard_router_config)
     if switchyard_violation is not None:
         return switchyard_violation
+    from litellm.router_strategy.emissary_router.config import validate_emissary_config_write
+
+    emissary_violation: Final = validate_emissary_config_write(
+        incoming_params.emissary_router_config
+    ) or _emissary_connection_violation(incoming_params, existing_params, removed_fields)
+    if emissary_violation is not None:
+        return emissary_violation
     carries_config: Final = incoming_params.complexity_router_config is not None
     config_violation: Final = validate_complexity_router_config_write(
         complexity_router_config=(
@@ -585,6 +592,68 @@ def _strategy_router_write_violation(
     if default_violation is None:
         return None
     return f"{default_violation}. The router could not load this deployment, so the write is rejected instead."
+
+
+def _filled(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _emissary_connection_violation(
+    incoming_params: GenericLiteLLMParams,
+    existing_params: GenericLiteLLMParams | None,
+    removed_fields: frozenset[str],
+) -> str | None:
+    """The server's EMISSARY_API_KEY only goes to the env or default base, so a marker with its own base and no key
+    of its own would save and then never register."""
+    touched: Final = bool(removed_fields & {"api_base", "api_key"}) or any(
+        value is not None
+        for value in (incoming_params.api_base, incoming_params.api_key, incoming_params.emissary_router_config)
+    )
+    model: Final = _effective_model(incoming_params, existing_params)
+    if not touched or model is None or classify_strategy_router_model(model) != "emissary":
+        return None
+    effective: Final = _effective_strategy_router_params(incoming_params, existing_params, tuple(removed_fields))
+    if not _filled(effective.get("api_base")) or _filled(effective.get("api_key")):
+        return None
+    return "An Emissary router with a custom api_base needs an api_key (for example os.environ/EMISSARY_API_KEY)"
+
+
+def _emissary_destination(params: Mapping[str, object]) -> tuple[bool, str]:
+    model: Final = params.get("model")
+    api_base: Final = params.get("api_base")
+    return (
+        isinstance(model, str) and classify_strategy_router_model(model) == "emissary",
+        api_base.strip().rstrip("/") if isinstance(api_base, str) else "",
+    )
+
+
+def _raise_if_emissary_write_moves_stored_key(
+    incoming_params: updateLiteLLMParams | None,
+    stored_params: GenericLiteLLMParams,
+    removed_fields: tuple[str, ...],
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    """A stored key is masked on read, so a write must not send it to a host its owner never chose. Only removing
+    the key drops it, since the merge ignores a null. A non-admin repeating a stored reference has not shown they
+    know the key behind it."""
+    stored: Final = _decrypted_litellm_params(stored_params)
+    if incoming_params is None or "api_key" in removed_fields or not _filled(stored.get("api_key")):
+        return
+    before: Final = _emissary_destination(stored)
+    written: Final = _effective_strategy_router_params(incoming_params, stored_params, removed_fields)
+    after: Final = _emissary_destination(written)
+    if before == after or not (before[0] or after[0]):
+        return
+    new_key: Final = incoming_params.api_key
+    is_proxy_admin: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
+    if new_key is not None and (is_proxy_admin or not new_key.startswith("os.environ/")):
+        return
+    raise ProxyException(
+        message="Changing where an Emissary router sends its API key needs a new api_key in the same request",
+        type=ProxyErrorTypes.validation_error.value,
+        code=status.HTTP_400_BAD_REQUEST,
+        param="litellm_params.api_key",
+    )
 
 
 def _decrypted_stored_default_model(existing_params: GenericLiteLLMParams | None) -> str | None:
@@ -878,6 +947,7 @@ _UNIQUE_STRATEGY_ROUTER_LABELS: Final[Mapping[StrategyRouterKind, str]] = Mappin
         "complexity": "Complexity-router",
         "quality": "Quality-router",
         "switchyard": "Switchyard",
+        "emissary": "Emissary",
         "adaptive": "Adaptive-router",
     }
 )
@@ -2119,6 +2189,7 @@ async def _patch_model_once(
             model_name=patch_data.model_name or db_model.model_name,
             removed_fields=frozenset(removals),
         )
+        _raise_if_emissary_write_moves_stored_key(incoming_params, db_model.litellm_params, removals, user_api_key_dict)
 
         written_team_id: Final = destination_team_id or db_model.model_info.team_id
         written_name: Final = _get_public_model_name(effective_patch, db_model)

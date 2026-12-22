@@ -2,7 +2,7 @@
 Unit tests for auto router management endpoints
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +12,8 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 import respx
-from fastapi import HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 import litellm
@@ -25,6 +26,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.management_endpoints import auto_router_endpoints
 from litellm.proxy.management_endpoints.auto_router_endpoints import (
     preview_auto_router_routing,
@@ -4431,3 +4433,360 @@ class TestShadowEvalRubricResults:
         detail = (await get_shadow_eval_job("job-1", VIEWER)).model_dump()
 
         assert "rubric" not in detail and "rubric_version" not in detail
+
+
+def test_emissary_router_is_a_configured_pre_routing_strategy() -> None:
+    registry: Final = {"emissary": {"emissary-coding": object()}}
+    llm_router: Final = MagicMock()
+    llm_router.registry.return_value.plugins.side_effect = lambda kind: registry.get(kind, {})
+
+    assert auto_router_endpoints._is_configured_pre_routing_strategy(llm_router, "emissary-coding")
+    assert not auto_router_endpoints._is_configured_pre_routing_strategy(llm_router, "other")
+
+
+EMISSARY_PATH: Final = "/auto_router/emissary/router_models"
+EMISSARY_BASE: Final = "https://emissary.example"
+EMISSARY_ROUTER_MODELS_URL: Final = f"{EMISSARY_BASE}/v1/router-models"
+EMISSARY_ROUTER_MODEL: Final = "emissary-model-router-shared-v4"
+EMISSARY_MARKER_ID: Final = "emissary-marker"
+EMISSARY_CONNECTION: Final = {"api_key": "k", "api_base": EMISSARY_BASE}
+EMISSARY_UNAVAILABLE: Final = {"detail": "Emissary is unavailable"}
+OPUS_LABEL: Final = {
+    "name": "claude-opus-5.5",
+    "providers": {"anthropic": "claude-opus-4-5", "bedrock": "anthropic.claude-opus-4-5-v1:0"},
+    "maker": "anthropic",
+    "efforts": ["low", "high"],
+}
+SONNET_LABEL: Final = {"name": "claude-sonnet-5.5", "providers": {"anthropic": "claude-sonnet-4-5"}}
+GPT_LABEL: Final = {"name": "gpt-6.1-sol", "providers": {"openai": "gpt-6.1"}}
+
+
+def _model_group(name: str, model: str) -> dict[str, object]:
+    return {"model_name": name, "litellm_params": {"model": model, "api_key": "k"}, "model_info": {"id": f"{name}-id"}}
+
+
+def _emissary_marker() -> dict[str, object]:
+    return {
+        "model_name": "emissary-coding",
+        "litellm_params": {
+            "model": "auto_router/emissary",
+            "api_key": "k",
+            "api_base": EMISSARY_BASE,
+            "emissary_router_config": {
+                "router_model": EMISSARY_ROUTER_MODEL,
+                "models": [{"label": "claude-opus-5.5", "model_group": "claude-opus"}],
+                "default": "claude-opus-5.5",
+            },
+        },
+        "model_info": {"id": EMISSARY_MARKER_ID},
+    }
+
+
+def _use_router(monkeypatch: pytest.MonkeyPatch, *groups: dict[str, object]) -> None:
+    monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=[*groups, _emissary_marker()]))
+
+
+def _emissary_payload(*labels: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "default": EMISSARY_ROUTER_MODEL,
+        "router_models": [
+            {"id": EMISSARY_ROUTER_MODEL, "display_name": "Shared v4", "models": list(labels), "makers": ["anthropic"]}
+        ],
+    }
+
+
+def _serve_emissary(app: FastAPI, upstream: Callable[[httpx.Request], httpx.Response]) -> None:
+    async def connection() -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(upstream), follow_redirects=True)
+
+    app.dependency_overrides[auto_router_endpoints.emissary_http_client] = connection
+
+
+def _replying(payload: Mapping[str, object]) -> Callable[[httpx.Request], httpx.Response]:
+    def upstream(request: httpx.Request) -> httpx.Response:
+        assert (request.method, str(request.url)) == ("GET", EMISSARY_ROUTER_MODELS_URL)
+        assert request.headers["authorization"] == "Bearer k"
+        return httpx.Response(200, json=payload)
+
+    return upstream
+
+
+def _unreachable(request: httpx.Request) -> httpx.Response:
+    pytest.fail(f"Emissary must not be contacted, got {request.method} {request.url}")
+
+
+def _connection_error(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("connection refused", request=request)
+
+
+class TestEmissaryRouterModels:
+    @pytest.fixture
+    def app(self, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
+        monkeypatch.setattr(litellm, "user_url_validation", True)
+        monkeypatch.setattr(litellm, "user_url_allowed_hosts", ["emissary.example"])
+        monkeypatch.delenv("EMISSARY_API_KEY", raising=False)
+        monkeypatch.delenv("EMISSARY_API_BASE", raising=False)
+        _use_router(monkeypatch, _model_group("claude-opus", "anthropic/claude-opus-4-5"))
+        application: Final = FastAPI()
+        application.include_router(auto_router_endpoints.router)
+        application.dependency_overrides[user_api_key_auth] = lambda: ADMIN
+        return application
+
+    @pytest.fixture
+    def client(self, app: FastAPI) -> Iterator[TestClient]:
+        with TestClient(app) as test_client:
+            yield test_client
+
+    @pytest.mark.parametrize("role", (LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY))
+    def test_non_admin_is_refused(self, app: FastAPI, client: TestClient, role: LitellmUserRoles) -> None:
+        app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=role)
+        _serve_emissary(app, _unreachable)
+
+        response: Final = client.post(EMISSARY_PATH, json=EMISSARY_CONNECTION)
+
+        assert response.status_code == 403, response.text
+
+    def test_lists_router_models_with_suggestions(self, app: FastAPI, client: TestClient) -> None:
+        payload: Final = _emissary_payload(OPUS_LABEL, GPT_LABEL)
+        _serve_emissary(app, _replying(payload))
+
+        response: Final = client.post(EMISSARY_PATH, json=EMISSARY_CONNECTION)
+
+        assert response.status_code == 200, response.text
+        assert response.json() == {
+            **payload,
+            "suggested_mapping": {EMISSARY_ROUTER_MODEL: {"claude-opus-5.5": "claude-opus"}},
+        }
+
+    def test_ambiguous_label_gets_no_suggestion(
+        self, app: FastAPI, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _use_router(
+            monkeypatch,
+            _model_group("claude-opus", "anthropic/claude-opus-4-5"),
+            _model_group("opus-backup", "anthropic/claude-opus-4-5"),
+            _model_group("claude-sonnet", "anthropic/claude-sonnet-4-5"),
+        )
+        _serve_emissary(app, _replying(_emissary_payload(OPUS_LABEL, SONNET_LABEL)))
+
+        response: Final = client.post(EMISSARY_PATH, json=EMISSARY_CONNECTION)
+
+        assert response.status_code == 200, response.text
+        assert response.json()["suggested_mapping"] == {EMISSARY_ROUTER_MODEL: {"claude-sonnet-5.5": "claude-sonnet"}}
+
+    def test_auto_router_groups_never_suggested(self, app: FastAPI, client: TestClient) -> None:
+        served_by_the_marker: Final = {"name": "router-itself", "providers": {"auto_router": "emissary"}}
+        _serve_emissary(app, _replying(_emissary_payload(OPUS_LABEL, served_by_the_marker)))
+
+        response: Final = client.post(EMISSARY_PATH, json=EMISSARY_CONNECTION)
+
+        assert response.status_code == 200, response.text
+        assert response.json()["suggested_mapping"] == {EMISSARY_ROUTER_MODEL: {"claude-opus-5.5": "claude-opus"}}
+
+    def test_stored_key_is_used_for_model_id_and_never_returned(self, app: FastAPI, client: TestClient) -> None:
+        _serve_emissary(app, _replying(_emissary_payload(OPUS_LABEL)))
+
+        response: Final = client.post(EMISSARY_PATH, json={"model_id": EMISSARY_MARKER_ID})
+
+        assert response.status_code == 200, response.text
+        assert response.json()["suggested_mapping"] == {EMISSARY_ROUTER_MODEL: {"claude-opus-5.5": "claude-opus"}}
+        assert '"k"' not in response.text
+
+    @pytest.mark.parametrize("model_id", ("missing", "claude-opus-id"))
+    def test_model_id_that_is_not_an_emissary_router_is_not_found(
+        self, app: FastAPI, client: TestClient, model_id: str
+    ) -> None:
+        _serve_emissary(app, _unreachable)
+
+        response: Final = client.post(EMISSARY_PATH, json={"model_id": model_id})
+
+        assert response.status_code == 404, response.text
+
+    @pytest.mark.parametrize("override", ({"api_key": "k"}, {"api_base": EMISSARY_BASE}))
+    def test_model_id_with_override_is_refused(
+        self, app: FastAPI, client: TestClient, override: dict[str, str]
+    ) -> None:
+        _serve_emissary(app, _unreachable)
+
+        response: Final = client.post(EMISSARY_PATH, json={"model_id": EMISSARY_MARKER_ID, **override})
+
+        assert response.status_code == 400, response.text
+
+    @pytest.mark.parametrize("field", ("api_key", "api_base"))
+    @pytest.mark.parametrize("prefix", ("os.environ/", "oidc/"))
+    def test_secret_reference_is_refused(
+        self, app: FastAPI, client: TestClient, monkeypatch: pytest.MonkeyPatch, field: str, prefix: str
+    ) -> None:
+        monkeypatch.setenv("X", EMISSARY_CONNECTION[field])
+        _serve_emissary(app, _unreachable)
+
+        response: Final = client.post(EMISSARY_PATH, json={**EMISSARY_CONNECTION, field: f"{prefix}X"})
+
+        assert (response.status_code, response.json()) == (
+            400,
+            {"detail": "Connection settings must use literal values, not secret references"},
+        )
+
+    @pytest.mark.parametrize("api_base", ("http://169.254.169.254", "http://127.0.0.1:4000"))
+    def test_private_api_base_is_refused(self, app: FastAPI, client: TestClient, api_base: str) -> None:
+        _serve_emissary(app, _unreachable)
+
+        response: Final = client.post(EMISSARY_PATH, json={"api_key": "k", "api_base": api_base})
+
+        assert response.status_code == 400, response.text
+
+    @pytest.mark.parametrize(
+        "api_base",
+        (
+            "ftp://emissary.example",
+            "https://admin@emissary.example",
+            "https://emissary.example?region=us",
+            "https://emissary.example#router-models",
+        ),
+    )
+    def test_malformed_api_base_is_refused(self, app: FastAPI, client: TestClient, api_base: str) -> None:
+        _serve_emissary(app, _unreachable)
+
+        response: Final = client.post(EMISSARY_PATH, json={"api_key": "k", "api_base": api_base})
+
+        assert response.status_code == 400, response.text
+
+    def test_missing_key_is_refused(self, app: FastAPI, client: TestClient) -> None:
+        _serve_emissary(app, _unreachable)
+
+        response: Final = client.post(EMISSARY_PATH, json={"api_base": EMISSARY_BASE})
+
+        assert (response.status_code, response.json()) == (400, {"detail": "An Emissary API key is required"})
+
+    def test_submitted_base_never_receives_the_environment_key(
+        self, app: FastAPI, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("EMISSARY_API_KEY", "k")
+        _serve_emissary(app, _unreachable)
+
+        response: Final = client.post(EMISSARY_PATH, json={"api_base": EMISSARY_BASE})
+
+        assert (response.status_code, response.json()) == (400, {"detail": "An Emissary API key is required"})
+
+    def test_environment_key_goes_to_the_environment_base(
+        self, app: FastAPI, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("EMISSARY_API_KEY", "k")
+        monkeypatch.setenv("EMISSARY_API_BASE", EMISSARY_BASE)
+        _serve_emissary(app, _replying(_emissary_payload(OPUS_LABEL)))
+
+        response: Final = client.post(EMISSARY_PATH, json={})
+
+        assert response.status_code == 200, response.text
+        assert response.json()["suggested_mapping"] == {EMISSARY_ROUTER_MODEL: {"claude-opus-5.5": "claude-opus"}}
+
+    def test_malformed_label_gets_no_suggestion_and_is_passed_through(self, app: FastAPI, client: TestClient) -> None:
+        payload: Final = _emissary_payload(OPUS_LABEL, {"name": "claude-sonnet-5.5", "providers": None})
+        _serve_emissary(app, _replying(payload))
+
+        response: Final = client.post(EMISSARY_PATH, json=EMISSARY_CONNECTION)
+
+        assert response.status_code == 200, response.text
+        assert response.json() == {
+            **payload,
+            "suggested_mapping": {EMISSARY_ROUTER_MODEL: {"claude-opus-5.5": "claude-opus"}},
+        }
+
+    def test_redirect_is_not_followed(self, app: FastAPI, client: TestClient) -> None:
+        def upstream(request: httpx.Request) -> httpx.Response:
+            if str(request.url) != EMISSARY_ROUTER_MODELS_URL:
+                pytest.fail(f"The redirect target must not be requested, got {request.url}")
+            return httpx.Response(302, headers={"location": "https://elsewhere.example/v1/router-models"})
+
+        _serve_emissary(app, upstream)
+
+        response: Final = client.post(EMISSARY_PATH, json=EMISSARY_CONNECTION)
+
+        assert (response.status_code, response.json()) == (502, EMISSARY_UNAVAILABLE)
+
+    @pytest.mark.parametrize("status", (401, 403))
+    def test_unauthorized_key(self, app: FastAPI, client: TestClient, status: int) -> None:
+        _serve_emissary(app, lambda request: httpx.Response(status, json={"error": "invalid key k"}))
+
+        response: Final = client.post(EMISSARY_PATH, json=EMISSARY_CONNECTION)
+
+        assert (response.status_code, response.json()) == (400, {"detail": "Emissary rejected the API key"})
+
+    @pytest.mark.parametrize(
+        "upstream",
+        (
+            lambda request: httpx.Response(500, json={"error": "internal"}),
+            lambda request: httpx.Response(200, content=b"<html>not json</html>"),
+            lambda request: httpx.Response(200, json={"default": None, "router_models": "none"}),
+            lambda request: httpx.Response(200, json={"router_models": [EMISSARY_ROUTER_MODEL]}),
+            _connection_error,
+        ),
+        ids=("server-error", "invalid-json", "router-models-not-a-list", "router-model-not-an-object", "connect-error"),
+    )
+    def test_emissary_failure_is_unavailable(
+        self, app: FastAPI, client: TestClient, upstream: Callable[[httpx.Request], httpx.Response]
+    ) -> None:
+        _serve_emissary(app, upstream)
+
+        response: Final = client.post(EMISSARY_PATH, json=EMISSARY_CONNECTION)
+
+        assert (response.status_code, response.json()) == (502, EMISSARY_UNAVAILABLE)
+
+
+SUGGESTION_GROUPS: Final = {
+    "claude-opus": ("anthropic/claude-opus-4-5",),
+    "claude-sonnet": ("anthropic/claude-sonnet-4-5",),
+}
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    (
+        {"name": "claude-sonnet-5.5", "providers": None},
+        {"name": "claude-sonnet-5.5", "providers": {"bedrock": None}},
+        {"name": "claude-sonnet-5.5", "providers": ["anthropic", "claude-sonnet-4-5"]},
+        {"name": "claude-sonnet-5.5", "providers": {"anthropic": 45}},
+        "claude-sonnet-5.5",
+        {"providers": {"anthropic": "claude-sonnet-4-5"}},
+        {"name": 55, "providers": {"anthropic": "claude-sonnet-4-5"}},
+    ),
+    ids=(
+        "providers-null",
+        "provider-model-null",
+        "providers-a-list",
+        "provider-model-not-a-string",
+        "label-not-an-object",
+        "label-without-name",
+        "name-not-a-string",
+    ),
+)
+def test_emissary_suggest_mapping_skips_a_malformed_label(malformed: object) -> None:
+    router_models: Final = ({"id": EMISSARY_ROUTER_MODEL, "models": [OPUS_LABEL, malformed]},)
+
+    assert auto_router_endpoints.suggest_mapping(router_models, SUGGESTION_GROUPS) == {
+        EMISSARY_ROUTER_MODEL: {"claude-opus-5.5": "claude-opus"}
+    }
+
+
+def test_emissary_suggest_mapping_matches_the_well_formed_providers_of_a_label() -> None:
+    label: Final = {"name": "claude-opus-5.5", "providers": {"bedrock": None, "anthropic": "claude-opus-4-5"}}
+
+    assert auto_router_endpoints.suggest_mapping(({"id": "router-1", "models": [label]},), SUGGESTION_GROUPS) == {
+        "router-1": {"claude-opus-5.5": "claude-opus"}
+    }
+
+
+@pytest.mark.parametrize("models", (None, "claude-opus-5.5", {"claude-opus-5.5": OPUS_LABEL}))
+def test_emissary_suggest_mapping_gives_no_suggestions_for_a_router_model_without_a_label_list(models: object) -> None:
+    router_models: Final = ({"id": "router-1", "models": [OPUS_LABEL]}, {"id": "router-2", "models": models})
+
+    assert auto_router_endpoints.suggest_mapping(router_models, SUGGESTION_GROUPS) == {
+        "router-1": {"claude-opus-5.5": "claude-opus"},
+        "router-2": {},
+    }
+
+
+def test_emissary_suggest_mapping_skips_a_router_model_without_a_string_id() -> None:
+    router_models: Final = ({"models": [OPUS_LABEL]}, {"id": 4, "models": [OPUS_LABEL]})
+
+    assert auto_router_endpoints.suggest_mapping(router_models, SUGGESTION_GROUPS) == {}

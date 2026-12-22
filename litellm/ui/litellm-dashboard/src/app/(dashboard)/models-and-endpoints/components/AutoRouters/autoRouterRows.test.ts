@@ -181,6 +181,33 @@ describe("autoRouterRows", () => {
     expect(row.targets).toEqual(["gpt-4o"]);
   });
 
+  it("lists an Emissary router's mapped groups as its targets and opens it in its editor", () => {
+    const row = toAutoRouterRow(
+      {
+        model_name: "emissary-coding",
+        litellm_params: {
+          model: "auto_router/emissary",
+          emissary_router_config: {
+            router_model: "emissary-model-router-shared-v4",
+            models: [
+              { label: "claude-opus-5.5", model_group: "claude-opus" },
+              { label: "claude-sonnet-5.5", model_group: "sonnet-prod" },
+            ],
+            default: "claude-opus-5.5",
+          },
+        },
+        model_info: { id: "em-1", db_model: true },
+      },
+      0,
+      ADMIN,
+      null,
+    );
+
+    const expected = { kind: "emissary", typeLabel: "Emissary", defaultModel: null, canEdit: true };
+    expect(row).toMatchObject(expected);
+    expect(row.targets).toEqual(["claude-opus", "sonnet-prod"]);
+  });
+
   it("mirrors the backend prefix ordering, so a named strategy never reads as semantic", () => {
     const kindOf = (model: string) => autoRouterStrategy({ model }).kind;
     expect(kindOf("auto_router/complexity_router")).toBe("complexity");

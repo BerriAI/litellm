@@ -9698,6 +9698,16 @@ class TestAccessGroupModelSync:
         evict.assert_not_awaited()
 
 
+ALLOWED_EMISSARY_PARAMS: Final = {
+    "model": "auto_router/emissary",
+    "emissary_router_config": {
+        "router_model": "emissary-router",
+        "models": [{"label": "only-label", "model_group": "allowed"}],
+        "default": "only-label",
+    },
+}
+
+
 class TestTeamMemberAutoRouterWrites:
     @pytest.fixture(autouse=True)
     def _salt(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -9989,6 +9999,30 @@ class TestTeamMemberAutoRouterWrites:
             )
         assert denied.value.status_code == 403
         assert denied.value.detail == "The auto router's project is unavailable."
+
+    @pytest.mark.asyncio
+    async def test_emissary_write_rejects_missing_group(self) -> None:
+        from litellm.proxy.management_helpers.auto_router_permissions import (
+            authorize_auto_router_dependencies,
+        )
+
+        with pytest.raises(HTTPException) as denied:
+            await authorize_auto_router_dependencies(
+                litellm_params={
+                    "model": "auto_router/emissary",
+                    "emissary_router_config": {
+                        "router_model": "emissary-router",
+                        "models": [{"label": "small", "model_group": "no-such-group"}],
+                        "default": "small",
+                    },
+                },
+                user_api_key_dict=UserAPIKeyAuth(user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER),
+                team=self._team(),
+                prisma_client=self._database(self._team(), self._row()),
+                llm_router=self._catalog(),
+            )
+        assert denied.value.status_code == 400
+        assert "no-such-group" in denied.value.detail
 
     @pytest.mark.asyncio
     async def test_team_admin_auto_router_organization_lookup_fails_closed(self) -> None:
@@ -10403,6 +10437,141 @@ class TestTeamMemberAutoRouterWrites:
         return (
             TestTeamMemberAutoRouterWrites._database(team, row),
             UserAPIKeyAuth(user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER),
+        )
+
+    @staticmethod
+    def _emissary_row(stored: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
+        return TestTeamMemberAutoRouterWrites._plain_row({**ALLOWED_EMISSARY_PARAMS, **stored})
+
+    @staticmethod
+    def _model_writer(row: LiteLLM_ProxyModelTable, proxy_admin: bool) -> tuple[MagicMock, UserAPIKeyAuth]:
+        database, team_admin = TestTeamMemberAutoRouterWrites._team_admin_setup(row)
+        return database, (
+            UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN) if proxy_admin else team_admin
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
+    @pytest.mark.parametrize("proxy_admin", [False, True], ids=["team-admin", "proxy-admin"])
+    @pytest.mark.parametrize(
+        ("stored_model", "written", "removed"),
+        [
+            ("auto_router/emissary", {"api_base": "https://other.test"}, ()),
+            ("auto_router/emissary", {"api_base": "https://other.test", "api_key": None}, ()),
+            ("auto_router/emissary", {}, ("api_base",)),
+            ("auto_router/emissary", {"model": "openai/gpt-4o-mini"}, ("emissary_router_config",)),
+            ("openai/gpt-4o-mini", ALLOWED_EMISSARY_PARAMS, ()),
+        ],
+        ids=["base", "base-null-key", "base-removed", "from-emissary", "to-emissary"],
+    )
+    async def test_moving_a_stored_key_to_or_from_emissary_needs_a_new_key(
+        self,
+        endpoint: str,
+        proxy_admin: bool,
+        stored_model: str,
+        written: Mapping[str, object],
+        removed: tuple[str, ...],
+    ) -> None:
+        connection: Final = {"api_key": "stored-value", "api_base": "https://stored.test"}
+        row: Final = (
+            self._emissary_row(connection) if stored_model == "auto_router/emissary" else self._plain_row(connection)
+        )
+        database, actor = self._model_writer(row, proxy_admin)
+        request: Final = PatchModelRequest(
+            litellm_params=updateLiteLLMParams.model_validate(written),
+            litellm_params_to_remove=removed,
+            model_info=ModelInfo(id=row.model_id),
+        )
+        with self._environment(database, row), pytest.raises(ProxyException) as refused:
+            await (patch_model(row.model_id, request, actor) if endpoint == "patch" else update_model(request, actor))
+
+        assert (refused.value.code, refused.value.param) == ("400", "litellm_params.api_key")
+        assert "stored-value" not in refused.value.message
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("proxy_admin", [False, True], ids=["team-admin", "proxy-admin"])
+    async def test_only_a_proxy_admin_can_move_a_stored_key_reference_to_another_base(self, proxy_admin: bool) -> None:
+        reference: Final = "os.environ/EMISSARY_API_KEY"
+        row: Final = self._emissary_row({"api_key": reference, "api_base": "https://stored.test"})
+        database, actor = self._model_writer(row, proxy_admin)
+        request: Final = PatchModelRequest(
+            litellm_params=updateLiteLLMParams(api_base="https://other.test", api_key=reference)
+        )
+        update: Final = database.db.litellm_proxymodeltable.update
+        with self._environment(database, row):
+            if proxy_admin:
+                await patch_model(row.model_id, request, actor)
+            else:
+                with pytest.raises(ProxyException) as refused:
+                    await patch_model(row.model_id, request, actor)
+                assert (refused.value.code, refused.value.param) == ("400", "litellm_params.api_key")
+
+        assert update.await_count == int(proxy_admin)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stored", "written", "removed", "saved"),
+        [
+            (
+                {"api_key": "stored-value", "api_base": "https://stored.test"},
+                {"api_base": "https://other.test", "api_key": "new-value"},
+                (),
+                ("https://other.test", "new-value"),
+            ),
+            (
+                {"api_key": "stored-value", "api_base": "https://stored.test"},
+                {**ALLOWED_EMISSARY_PARAMS, "api_base": "https://stored.test/"},
+                (),
+                ("https://stored.test/", "stored-value"),
+            ),
+            (
+                {"api_key": "stored-value", "api_base": "https://stored.test"},
+                {"rpm": 10},
+                (),
+                ("https://stored.test", "stored-value"),
+            ),
+            (
+                {"api_key": "stored-value", "api_base": "https://stored.test"},
+                {},
+                ("api_base", "api_key"),
+                (None, None),
+            ),
+            (
+                {"model": "openai/gpt-4o-mini", "emissary_router_config": None, "api_key": "stored-value"},
+                {"api_base": "https://other.test"},
+                (),
+                ("https://other.test", "stored-value"),
+            ),
+        ],
+        ids=["new-key", "same-base", "unrelated-edit", "key-removed-too", "not-emissary"],
+    )
+    async def test_emissary_edits_that_keep_the_stored_key_in_place_are_saved(
+        self,
+        stored: Mapping[str, object],
+        written: Mapping[str, object],
+        removed: tuple[str, ...],
+        saved: tuple[str | None, str | None],
+    ) -> None:
+        from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+
+        row: Final = self._emissary_row(stored)
+        database, actor = self._model_writer(row, proxy_admin=False)
+        request: Final = PatchModelRequest(
+            litellm_params=updateLiteLLMParams.model_validate(written), litellm_params_to_remove=removed
+        )
+        with self._environment(database, row):
+            await patch_model(row.model_id, request, actor)
+
+        data: Final = json.loads(database.db.litellm_proxymodeltable.update.await_args.kwargs["data"]["litellm_params"])
+        assert (
+            tuple(
+                decrypt_value_helper(value=data[name], key=name, exception_type="debug", return_original_value=True)
+                if name in data
+                else None
+                for name in ("api_base", "api_key")
+            )
+            == saved
         )
 
     @pytest.mark.asyncio
@@ -13440,6 +13609,160 @@ def test_self_routing_is_caught_when_the_stored_model_is_encrypted(monkeypatch: 
             model_name="route",
         )
     assert exc_info.value.code == "400"
+
+
+EMISSARY_PARAMS: Final = {
+    "model": "auto_router/emissary",
+    "emissary_router_config": {
+        "router_model": "emissary-router",
+        "models": [
+            {"label": "strong-label", "model_group": "strong"},
+            {"label": "fast-label", "model_group": "fast"},
+        ],
+        "default": "fast-label",
+    },
+}
+
+
+def test_emissary_write_rejects_invalid_config() -> None:
+    from litellm.proxy.management_endpoints.model_management_endpoints import _strategy_router_write_violation
+    from litellm.types.router import updateLiteLLMParams
+
+    violation: Final = _strategy_router_write_violation(
+        incoming_params=updateLiteLLMParams(
+            model="auto_router/emissary",
+            emissary_router_config={**EMISSARY_PARAMS["emissary_router_config"], "default": "unmapped"},
+        ),
+        existing_params=None,
+    )
+    assert violation is not None
+    assert violation.startswith("Invalid emissary_router_config")
+
+
+def test_emissary_write_accepts_valid_config() -> None:
+    from litellm.proxy.management_endpoints.model_management_endpoints import _strategy_router_write_violation
+    from litellm.types.router import updateLiteLLMParams
+
+    assert (
+        _strategy_router_write_violation(
+            incoming_params=updateLiteLLMParams(**EMISSARY_PARAMS),
+            existing_params=None,
+        )
+        is None
+    )
+
+
+EMISSARY_BASE_NEEDS_KEY: Final = (
+    "An Emissary router with a custom api_base needs an api_key (for example os.environ/EMISSARY_API_KEY)"
+)
+
+
+@pytest.mark.parametrize(
+    ("incoming", "existing", "violation"),
+    [
+        ({**EMISSARY_PARAMS, "api_base": "https://e.test"}, None, EMISSARY_BASE_NEEDS_KEY),
+        ({**EMISSARY_PARAMS, "api_base": "https://e.test", "api_key": " "}, None, EMISSARY_BASE_NEEDS_KEY),
+        ({**EMISSARY_PARAMS, "api_base": "https://e.test", "api_key": "os.environ/EMISSARY_API_KEY"}, None, None),
+        ({"api_base": "https://e.test", "api_key": "k2"}, {**EMISSARY_PARAMS, "api_key": "k"}, None),
+        ({"api_base": "https://e.test"}, EMISSARY_PARAMS, EMISSARY_BASE_NEEDS_KEY),
+        ({"api_base": "https://e.test"}, {"model": "openai/gpt-5.5"}, None),
+    ],
+    ids=["no-key", "blank-key", "env-key", "replaced-key", "patched-base-no-key", "not-emissary"],
+)
+def test_emissary_write_with_custom_base_needs_a_key(
+    incoming: dict[str, object], existing: dict[str, object] | None, violation: str | None
+) -> None:
+    from litellm.proxy.management_endpoints.model_management_endpoints import _strategy_router_write_violation
+
+    assert (
+        _strategy_router_write_violation(
+            incoming_params=updateLiteLLMParams(**incoming),
+            existing_params=LiteLLM_Params(**existing) if existing is not None else None,
+        )
+        == violation
+    )
+
+
+def test_emissary_write_rejects_self_route() -> None:
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.management_endpoints.model_management_endpoints import (
+        _raise_on_strategy_router_write_violation,
+    )
+    from litellm.types.router import updateLiteLLMParams
+
+    with pytest.raises(ProxyException) as exc_info:
+        _raise_on_strategy_router_write_violation(
+            incoming_params=updateLiteLLMParams(**EMISSARY_PARAMS),
+            existing_params=None,
+            model_name="strong",
+        )
+    assert exc_info.value.code == "400"
+    assert "cannot route to itself" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_emissary_api_key_is_encrypted_at_rest(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "emissary-test-salt")
+    model_id: Final = "emissary-create-0"
+    db_row: Final = LiteLLM_ProxyModelTable(
+        model_id=model_id,
+        model_name="emissary-coding",
+        litellm_params={"model": "auto_router/emissary"},
+        model_info={"id": model_id},
+        created_by="test-admin",
+        updated_by="test-admin",
+    )
+    table: Final = MagicMock(
+        find_unique=AsyncMock(return_value=db_row),
+        find_many=AsyncMock(return_value=[]),
+        create=AsyncMock(return_value=db_row),
+    )
+    transaction: Final = MagicMock(litellm_proxymodeltable=table, query_raw=AsyncMock(return_value=[]))
+    context: Final = MagicMock(__aenter__=AsyncMock(return_value=transaction), __aexit__=AsyncMock(return_value=False))
+    mock_prisma: Final = MagicMock(
+        db=MagicMock(litellm_proxymodeltable=table, tx=MagicMock(return_value=context)),
+        writer_db=MagicMock(litellm_uisettings=MagicMock(find_unique=AsyncMock(return_value=None))),
+    )
+    mock_proxy_config: Final = MagicMock()
+    mock_proxy_config.add_deployment = AsyncMock(
+        return_value=ReconcileOutcome(still_desired=frozenset((model_id,)), live_after=frozenset((model_id,)))
+    )
+    mock_router: Final = MagicMock()
+    mock_router.registry.return_value.names.return_value = [model_id]
+
+    _PS = "litellm.proxy.proxy_server"
+    with (
+        patch(f"{_PS}.prisma_client", mock_prisma),
+        patch(f"{_PS}.store_model_in_db", True),
+        patch(f"{_PS}.proxy_config", mock_proxy_config),
+        patch(f"{_PS}.proxy_logging_obj", MagicMock()),
+        patch(f"{_PS}.general_settings", {}),
+        patch(f"{_PS}.premium_user", True),
+        patch(f"{_PS}.llm_router", mock_router),
+        patch(f"{_PS}._license_check.auto_router_capability_limit", return_value=None),
+        patch("litellm.proxy.management_endpoints.model_management_endpoints.publish_config_change", new=AsyncMock()),
+        patch("litellm.proxy.management_endpoints.model_management_endpoints.create_object_audit_log", new=AsyncMock()),
+        patch(
+            "litellm.proxy.management_endpoints.model_management_endpoints.clear_cache",
+            new=AsyncMock(return_value=ReconcileOutcome(
+                still_desired=frozenset((model_id,)), live_after=frozenset((model_id,))
+            )),
+        ),
+    ):
+        await add_new_model(
+            model_params=Deployment(
+                model_name="emissary-coding",
+                litellm_params=LiteLLM_Params(**EMISSARY_PARAMS, api_key="k"),
+                model_info={"id": model_id},
+            ),
+            user_api_key_dict=UserAPIKeyAuth(user_id="test-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+
+    stored: Final = json.loads(table.create.call_args.kwargs["data"]["litellm_params"])
+    assert stored["api_key"] != "k"
+    assert stored["emissary_router_config"] == EMISSARY_PARAMS["emissary_router_config"]
 
 
 @pytest.mark.asyncio

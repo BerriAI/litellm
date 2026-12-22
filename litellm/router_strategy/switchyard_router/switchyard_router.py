@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar
 
@@ -8,9 +7,9 @@ from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import (
+    caller_scoped_session_id,
     effective_turn_off_message_logging,
     forwarded_internal_call_metadata,
-    inherits_parent_session,
     parent_session_kwargs,
 )
 from litellm.router_strategy.savings_baseline import Baseline
@@ -86,23 +85,10 @@ def _forwarded_header(name: str, session_scoped: bool) -> bool:
     return lowered in _FORWARDED_HEADERS or lowered.startswith(_FORWARDED_HEADER_PREFIXES)
 
 
-def _caller_key_hash(request_kwargs: Mapping[str, object]) -> str:
-    internal: Final = mapping(request_kwargs.get(get_metadata_variable_name_from_kwargs(request_kwargs)) or {})
-    key: Final = internal.get("user_api_key_hash")
-    return str(key) if key is not None else ""
-
-
-def _scoped_session(request_kwargs: Mapping[str, object]) -> str | None:
-    session: Final = parent_session_kwargs(request_kwargs).get("litellm_session_id")
-    if not session or inherits_parent_session(request_kwargs):
-        return None
-    return hashlib.sha256(f"{_caller_key_hash(request_kwargs)}\0{session}".encode()).hexdigest()
-
-
 def switchyard_headers(request_kwargs: Mapping[str, object]) -> Mapping[str, str]:
     proxy_request: Final = mapping(request_kwargs.get("proxy_server_request") or {})
     client: Final = mapping(proxy_request.get("headers") or {})
-    session: Final = _scoped_session(request_kwargs)
+    session: Final = caller_scoped_session_id(request_kwargs)
     forwarded: Final = {
         name.lower(): value
         for name, value in client.items()
