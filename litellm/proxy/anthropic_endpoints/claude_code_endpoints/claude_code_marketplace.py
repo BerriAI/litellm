@@ -62,6 +62,7 @@ from litellm.proxy.common_utils.claude_code_marketplace_auth import (
 from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
 from litellm.proxy.deps.repositories import PluginUploadRepositoryDep
 from litellm.proxy.discovery_endpoints.skill_import import read_import_source
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.plugin_publication import read_plugin_publisher, read_plugin_review
 from litellm.repositories.table_repositories import ClaudeCodePluginRepository
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
@@ -200,6 +201,7 @@ async def _marketplace_caller(request: Request, key: str | None) -> UserAPIKeyAu
 
 @router.post(
     "/claude-code/plugins/upload",
+    openapi_extra=route_category(RouteCategory.FILE_UPLOAD),
     tags=["Claude Code Marketplace"],
     response_model=RegisterPluginResponse,
 )
@@ -354,6 +356,7 @@ async def get_plugin_downloads(
 
 @router.get(
     "/claude-code/marketplace.json",
+    openapi_extra=route_category(RouteCategory.PUBLIC),
     tags=["Claude Code Marketplace"],
 )
 async def get_marketplace(request: Request, key: str | None = None):

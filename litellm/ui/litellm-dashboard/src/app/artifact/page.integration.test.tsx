@@ -1,9 +1,11 @@
-import { screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { Comments } from "./Comments";
 import ArtifactPage from "./page";
 import { artifactFrameDocument } from "@/app/(dashboard)/artifacts/utils";
+import { toast } from "@/lib/toast";
 import { renderWithProviders, testQueryClient } from "../../../tests/test-utils";
 
 const { session, link, redirectToLoginMock, clearTokenCookiesMock } = vi.hoisted(() => ({
@@ -88,7 +90,85 @@ describe("Artifact viewer page", () => {
     expect(screen.getByRole("note")).toHaveTextContent("Published through this gateway by user alice@example.com");
     expect(screen.queryByRole("button", { name: "Share" })).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Q4" })).not.toBeInTheDocument();
-    expect(asked).toEqual(["/artifact/art-1"]);
+    expect(asked).toEqual(["/artifact/art-1", "/artifact/art-1/comments"]);
+  });
+
+  it("requires the active inner frame and pins the confirmed URL to the first allowed request", async () => {
+    answers["/artifact/art-1"] = {
+      status: 200,
+      body: { ...ARTIFACT, viewer_policy: { allowed_link_domains: ["docs.example.org"], allowed_image_domains: [] } },
+    };
+    renderWithProviders(<ArtifactPage />);
+    const outer = await screen.findByTitle<HTMLIFrameElement>("Artifact: Q4 report");
+    const inner = document.createElement("iframe");
+    outer.contentDocument?.body.append(inner);
+    const activation = { isActive: false };
+    Object.defineProperty(navigator, "userActivation", { configurable: true, value: activation });
+    const send = (source: Window | null, href: string) => {
+      fireEvent(window, new MessageEvent("message", { source, data: { type: "artifact-link", href } }));
+    };
+    const guide = "https://docs.example.org/start";
+    try {
+      send(inner.contentWindow, guide);
+      activation.isActive = true;
+      send(window, guide);
+      send(outer.contentWindow, guide);
+      send(inner.contentWindow, "https://example.org");
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      send(inner.contentWindow, guide);
+      send(inner.contentWindow, "https://docs.example.org/changed");
+      expect(await screen.findByRole("link", { name: "Open link" })).toHaveAttribute("href", guide);
+    } finally {
+      Reflect.deleteProperty(navigator, "userActivation");
+    }
+  });
+
+  it.each([true, false])("ignores policy for public artifacts with signedIn=%s", async (signedIn) => {
+    session.signedIn = signedIn;
+    answers[signedIn ? "/artifact/art-1" : "/public/artifact"] = {
+      status: 200,
+      body: {
+        ...ARTIFACT,
+        visibility: "public",
+        viewer_policy: {
+          allowed_link_domains: ["*"],
+          allowed_image_domains: ["example.org"],
+          allowed_data_origins: ["https://data.example.org"],
+        },
+      },
+    };
+    renderWithProviders(<ArtifactPage />);
+    expect(await screen.findByTitle("Artifact: Q4 report")).toHaveAttribute("srcdoc", artifactFrameDocument(PAGE));
+  });
+
+  it("confirms a permitted Markdown link and isolates the approved image", async () => {
+    const user = userEvent.setup();
+    answers["/artifact/art-1"] = {
+      status: 200,
+      body: {
+        ...ARTIFACT,
+        viewer_policy: { allowed_link_domains: ["docs.example.org"], allowed_image_domains: ["*.images.example.org"] },
+        source: {
+          format: "markdown",
+          content:
+            "[Guide](https://docs.example.org/start) [Blocked](https://example.org) ![Chart](https://cdn.images.example.org/chart.png) ![Other](https://example.org/a.png)",
+        },
+      },
+    };
+    renderWithProviders(<ArtifactPage />);
+    const chart = await screen.findByTitle("Chart");
+    expect(chart).toHaveAttribute("sandbox", "");
+    expect(chart).toHaveAttribute("srcdoc", expect.stringContaining("https://cdn.images.example.org/chart.png"));
+    expect(screen.queryByTitle("Other")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Blocked" })).not.toBeInTheDocument();
+    const guide = screen.getByRole("button", { name: "Guide" });
+    await user.click(guide);
+    const target = await screen.findByRole("link", { name: "Open link" });
+    expect(target).toHaveAttribute("href", "https://docs.example.org/start");
+    expect(target).toHaveAttribute("rel", "noopener noreferrer");
+    expect(target).toHaveAttribute("target", "_blank");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   it("opens a Markdown document with nested sections, distinct duplicate headings, and inert author content", async () => {
@@ -251,7 +331,149 @@ describe("Artifact viewer page", () => {
 
     expect(await screen.findByTitle("Artifact: Q4 report")).toBeInTheDocument();
     expect(askedWhileLoading).toEqual([]);
-    expect(asked).toEqual(["/artifact/art-1"]);
+    expect(asked).toEqual(["/artifact/art-1", "/artifact/art-1/comments"]);
+  });
+
+  it("keeps a draft across close and reopens with working controls after a pending save", async () => {
+    const user = userEvent.setup();
+    localStorage.removeItem("artifact-comments-tip-dismissed");
+    answers["/artifact/art-1"] = { status: 200, body: ARTIFACT };
+    answers["/artifact/art-1/comments"] = { status: 200, body: { threads: [] } };
+    renderWithProviders(<ArtifactPage />);
+    await user.click(await screen.findByRole("button", { name: "Add a comment" }));
+    fireEvent.change(await screen.findByRole("textbox"), { target: { value: "Check the numbers" } });
+    await user.click(screen.getByRole("button", { name: "Close comments" }));
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Comments" }));
+    expect(await screen.findByRole("textbox")).toHaveValue("Check the numbers");
+    await user.click(screen.getByRole("textbox"));
+    const save = Promise.withResolvers<Response>();
+    vi.mocked(fetch).mockReturnValueOnce(save.promise);
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(screen.getByRole("textbox")).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Close comments" }));
+    save.resolve(new Response(JSON.stringify({ comment_id: "first" }), { status: 201 }));
+    await user.click(screen.getByRole("button", { name: "Comments" }));
+    await waitFor(() => expect(screen.getByRole("textbox")).toBeEnabled());
+    expect(screen.getByRole("textbox")).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: "Close comments" }));
+    expect(screen.queryByText("Discuss this artifact")).not.toBeInTheDocument();
+    expect(localStorage.getItem("artifact-comments-tip-dismissed")).toBe("1");
+  });
+
+  it.each([201, 409])("keeps the new selection and shows why a comment failed (POST %i)", async (status) => {
+    const user = userEvent.setup();
+    const article = document.createElement("article");
+    article.textContent = "First Second";
+    const panel = (offsets: string) => (
+      <Comments
+        open
+        id="art-1"
+        scope="reader"
+        fingerprint={ARTIFACT.content_hash}
+        discussion={{ article, selection: `#passage-${ARTIFACT.content_hash}-${offsets}` }}
+        close={vi.fn()}
+      />
+    );
+    answers["/artifact/art-1/comments"] = { status: 200, body: { threads: [] } };
+    const { rerender } = renderWithProviders(panel("0-5"));
+    fireEvent.change(await screen.findByRole("textbox"), { target: { value: "First question" } });
+    const pending = Promise.withResolvers<Response>();
+    vi.mocked(fetch).mockReturnValueOnce(pending.promise);
+    await user.click(screen.getByRole("button", { name: "Comment" }));
+    expect(screen.getByRole("textbox")).toBeDisabled();
+    rerender(panel("6-12"));
+    expect(screen.getByRole("textbox")).toHaveValue("First question");
+    const reason = "Select a passage in the current document";
+    const result = status === 201 ? { comment_id: "first" } : { detail: reason };
+    pending.resolve(new Response(JSON.stringify(result), { status }));
+    await waitFor(() => expect(screen.getByRole("textbox")).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Second" })).toBeVisible();
+    expect(screen.getByRole("textbox")).toHaveValue(status === 201 ? "" : "First question");
+    if (status === 409) expect(toast.error).toHaveBeenCalledWith(reason);
+  });
+
+  it("keeps a reply when another reader deletes the thread", async () => {
+    const user = userEvent.setup();
+    const path = "/artifact/art-1/comments";
+    const message = { message_id: "first", body: "How many?", author: "Sam", created_at: ARTIFACT.updated_at };
+    const thread = { thread_id: "first", resolved: false, messages: [message] };
+    answers["/artifact/art-1"] = { status: 200, body: ARTIFACT };
+    answers[path] = { status: 200, body: { threads: [thread] } };
+    renderWithProviders(<ArtifactPage />);
+    await user.click(await screen.findByRole("button", { name: /^(Comments|Add a comment)$/ }));
+    await user.click(await screen.findByRole("button", { name: "Reply" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "One hundred" } });
+    answers[path] = { status: 200, body: { threads: [] } };
+    answers[`POST ${path}`] = { status: 404, body: { detail: "Artifact not found" } };
+    await user.click(screen.getByRole("button", { name: "Reply" }));
+    const reason = "This thread is unavailable. Copy your reply or cancel.";
+    expect(await screen.findByText(reason)).toBeVisible();
+    expect(screen.getByRole("textbox")).toHaveValue("One hundred");
+    expect(toast.error).toHaveBeenCalledWith(reason);
+  });
+
+  it("keeps the comment and hides a proxy error page", async () => {
+    const user = userEvent.setup();
+    answers["/artifact/art-1"] = { status: 200, body: ARTIFACT };
+    answers["/artifact/art-1/comments"] = { status: 200, body: { threads: [] } };
+    renderWithProviders(<ArtifactPage />);
+    await user.click(await screen.findByRole("button", { name: /^(Comments|Add a comment)$/ }));
+    fireEvent.change(await screen.findByRole("textbox"), { target: { value: "Check the dates" } });
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("<html>Bad gateway</html>", { status: 502 }));
+    await user.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Couldn’t save changes. Try again."));
+    expect(screen.getByRole("textbox")).toHaveValue("Check the dates");
+  });
+
+  it("shows the selected passage and its replies, then moves the discussion to Resolved", async () => {
+    const user = userEvent.setup();
+    answers["/artifact/art-1"] = {
+      status: 200,
+      body: { ...ARTIFACT, source: { format: "markdown", content: "Check the sample size." } },
+    };
+    const path = "/artifact/art-1/comments";
+    const root = {
+      message_id: "first",
+      body: "How many?",
+      author: "Sam",
+      created_at: ARTIFACT.updated_at,
+      can_delete: true,
+    };
+    const reply = { ...root, message_id: "second", body: "One hundred.", author: "Maya" };
+    const thread = {
+      thread_id: "first",
+      anchor: { content_hash: "a".repeat(64), start: 0, end: 11, quote: "sample size" },
+      resolved: false,
+      messages: [root, reply],
+    };
+    answers[path] = { status: 200, body: { threads: [thread] } };
+    renderWithProviders(<ArtifactPage />);
+    await user.click(await screen.findByRole("button", { name: "Comments" }));
+    expect(await screen.findByRole("button", { name: "sample size" })).toBeVisible();
+    expect(screen.getByText("One hundred.")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Ask agent to apply" }));
+    const prompt = await navigator.clipboard.readText();
+    expect(prompt).toContain("art-1");
+    expect(prompt).toContain("litellm_list_artifact_comments");
+    expect(prompt).toContain("litellm_resolve_artifact_comments");
+    expect(prompt).not.toContain("How many?");
+    answers[path + "/first"] = { status: 200, body: { resolved: true } };
+    answers[path] = {
+      status: 200,
+      body: {
+        threads: [
+          { ...thread, resolved: true, messages: [{ ...root, body: null, author: null, can_delete: false }, reply] },
+        ],
+      },
+    };
+    await user.click(screen.getByRole("button", { name: "Resolve" }));
+    expect(await screen.findByRole("button", { name: "Reopen" })).toBeVisible();
+    expect(screen.getByText("Comment deleted")).toBeVisible();
+    expect(screen.getByText("One hundred.")).toBeVisible();
+    expect(screen.getAllByRole("button", { name: "Delete comment" })).toHaveLength(1);
+    expect(patched).toEqual([{ path: path + "/first", body: { resolved: true } }]);
+    expect(screen.getByRole("button", { name: "Resolved 1" })).toHaveAttribute("aria-pressed", "true");
   });
 
   it("opens a public artifact for a visitor who is not signed in, through the public route", async () => {
@@ -261,6 +483,7 @@ describe("Artifact viewer page", () => {
     renderWithProviders(<ArtifactPage />);
 
     expect(await screen.findByTitle("Artifact: Q4 report")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Comments" })).not.toBeInTheDocument();
     expect(asked).toEqual(["/public/artifact?artifact_id=art-1"]);
     expect(redirectToLoginMock).not.toHaveBeenCalled();
   });

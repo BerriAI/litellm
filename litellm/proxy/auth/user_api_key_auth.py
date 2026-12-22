@@ -37,6 +37,7 @@ from litellm.constants import (
     CLIENT_REQUESTED_MODEL_SCOPE_KEY,
     LITELLM_PROXY_BUDGET_NAME,
     MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY,
+    URL_MODEL_ALIAS_TARGET_SCOPE_KEY,
 )
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
 from litellm.integrations.otel.runtime import (
@@ -136,6 +137,8 @@ from litellm.proxy.auth.auth_utils import (
     log_model_access_denial,
     mark_authentication_failure,
     normalize_request_route,
+    pass_through_request_is_open,
+    pass_through_serving_entries,
     pre_db_read_auth_checks,
     refusals_fail_authentication,
     request_dispatched_to_pass_through_endpoint,
@@ -178,7 +181,9 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_query_params,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_set_request_parsed_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    apply_model_name_aliases,
     can_rewrite_request_model,
+    dispatched_url_model,
     get_tags_from_request_body,
     is_form_served_from_parsed_body,
     is_opaque_pass_through_request,
@@ -208,6 +213,8 @@ from litellm.proxy.litellm_pre_call_utils import (
     pre_call_served_model,
     request_served_model,
 )
+from litellm.proxy.management.roles.authorize import widened_by_roles, with_role_permissions
+from litellm.proxy.management.roles.feature_flag import roles_enabled
 from litellm.proxy.request_auth_context import REQUEST_AUTH
 from litellm.proxy.spend_tracking.carried_budget_state import (
     carry_committed_budget_spend,
@@ -335,16 +342,23 @@ async def _normalize_claude_model(
     if request is not None and request.scope.get(_CLAUDE_MODEL_NORMALIZED) is True:
         return
     requested: Final = get_model_from_request_context(request_data, route, request, llm_router, valid_token.team_id)
-    if not isinstance(requested, str) or requested != request_data.get("model"):
+    sent_model: Final = cast(object, request_data.get("model"))  # cast-ok: request_data is a bare dict
+    candidates: Final = (
+        requested
+        if isinstance(requested, list) and dispatched_url_model(request, sent_model) is not None
+        else [requested]
+    )
+    body_model: Final = next((name for name in candidates if name == sent_model), None)
+    if not isinstance(body_model, str):
         return
-    if not claude_code_looks_listed(requested):
+    if not claude_code_looks_listed(body_model):
         return
     settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
     )
     aliases: Final = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
     source: Final = claude_code_requested_group(
-        requested, llm_router, valid_token.team_id, (valid_token.aliases, valid_token.team_model_aliases, aliases)
+        body_model, llm_router, valid_token.team_id, (valid_token.aliases, valid_token.team_model_aliases, aliases)
     )
     if request is not None:
         request.scope[_CLAUDE_MODEL_NORMALIZED] = True
@@ -471,27 +485,39 @@ async def _resolve_router_settings_model_group_alias(
         and not _is_codex_native_litellm_turn(route, requested, llm_router, valid_token.team_id)
     ):
         return
-    if not isinstance(requested, str) or not await can_rewrite_request_model(request):
+    rewritable: Final = requested if isinstance(requested, str) and await can_rewrite_request_model(request) else None
+    first_url_model: Final = dispatched_url_model(request, requested)
+    if rewritable is None and (first_url_model is None or first_url_model.group_alias == "ignored"):
         return
     settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
     )
     if not isinstance(settings, Mapping):
         return
-    target: Final = resolve_model_group_alias(settings.get("model_group_alias"), requested)
-    if target is None or target == requested:
+    aliases: Final = settings.get("model_group_alias")
+    target: Final = resolve_model_group_alias(aliases, rewritable) if rewritable is not None else None
+    url_model: Final = dispatched_url_model(request, target or requested)
+    url_staged: Final = (
+        apply_model_name_aliases(url_model.name, valid_token)
+        if url_model is not None and url_model.group_alias == "applied"
+        else None
+    )
+    url_target: Final = resolve_model_group_alias(aliases, url_staged) if isinstance(url_staged, str) else None
+    if url_model is not None and url_target is not None:
+        request.scope[URL_MODEL_ALIAS_TARGET_SCOPE_KEY] = (url_model.name, url_target)  # rebind-ok: auth checks it
+    if rewritable is None or target is None or target == rewritable:
         return
     if request_dispatched_to_provider_pass_through(request):
         from litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints import native_turn_serves_through_litellm
 
-        if not await native_turn_serves_through_litellm(requested, llm_router, request, valid_token):
+        if not await native_turn_serves_through_litellm(rewritable, llm_router, request, valid_token):
             return
     verbose_proxy_logger.debug(
         "router_settings.model_group_alias resolved %s -> %s before auth",
-        requested.replace("\r", "").replace("\n", ""),
+        rewritable.replace("\r", "").replace("\n", ""),
         target.replace("\r", "").replace("\n", ""),
     )
-    _rewrite_model_keeping_client_name(request_data, request, requested, target)
+    _rewrite_model_keeping_client_name(request_data, request, rewritable, target)
 
 
 def _resolve_codex_native_chatgpt_model(
@@ -574,11 +600,16 @@ async def _latest_alias_candidates(
     if request_dispatched_to_pass_through_endpoint(request) or request_dispatched_to_provider_pass_through(request):
         return None
     path_model: Final = google_native_path_model(request, route)
-    requested: Final = path_model or request_data.get("model")
+    url_model: Final = dispatched_url_model(request, request_data.get("model")) if path_model is not None else None
+    requested: Final = (
+        url_model.target
+        if path_model is not None and url_model is not None and url_model.name == path_model
+        else path_model or request_data.get("model")
+    )
     if not isinstance(requested, str) or request_data.get("user_config") is not None:
         return None
     if path_model is not None and (
-        get_model_from_request_context(dict(request_data), route, request, llm_router, team_id) != path_model
+        get_model_from_request_context(dict(request_data), route, request, llm_router, team_id) != requested
     ):
         return None
     candidates: Final = latest_alias_versioned_models(requested, llm_router, team_id)
@@ -597,6 +628,7 @@ def _rewrite_latest_alias(
     _rewrite_model_keeping_client_name(request_data, request, requested, target)
     if path_model is not None:
         request.path_params.update({GOOGLE_NATIVE_MODEL_PATH_PARAM: target})
+        request.scope.pop(URL_MODEL_ALIAS_TARGET_SCOPE_KEY, None)
 
 
 async def _resolve_latest_alias_model(
@@ -1881,14 +1913,13 @@ def get_api_key(
         passed_in_key = google_auth_key
         api_key = google_auth_key
     elif pass_through_endpoints is not None:
-        for endpoint in pass_through_endpoints:
-            if endpoint.get("path", "") == route:
-                headers: Mapping[str, object] | None = endpoint.get("headers", None)
-                if headers is not None:
-                    header_key: str = headers.get("litellm_user_api_key", "")
-                    if request.headers.get(header_key) is not None:
-                        api_key = request.headers.get(header_key) or ""
-                        passed_in_key = api_key
+        for endpoint in pass_through_serving_entries(pass_through_endpoints, route, request):
+            headers = endpoint.get("headers")
+            if isinstance(headers, dict):
+                header_key = _REQUEST_HEADERS_ADAPTER.validate_python(headers).get("litellm_user_api_key")
+                if isinstance(header_key, str) and header_key in request.headers:
+                    api_key = request.headers[header_key]
+                    passed_in_key = api_key
     return api_key, passed_in_key
 
 
@@ -1935,7 +1966,7 @@ def pass_through_key(
     )
     return reduce(
         _endpoint_key,
-        _route_pass_through_endpoints(route, pass_through_endpoints),
+        pass_through_serving_entries(pass_through_endpoints or (), route, request),
         api_key if mapped_header is None else mapped_header,
     )
 
@@ -2404,6 +2435,11 @@ async def _core_outcome(
             return await core.drive(RustAuth.authenticate_key(auth_request, key, settings), host)
         case RustPlan.Jwt | RustPlan.JwtWithOperatorCode:
             resolved: Final = await _resolve_latest_alias_before_jwt_auth(auth_request, request_data, request)
+            jwt_url_model: Final = dispatched_url_model(request, request_data.get("model"))
+            if jwt_url_model is not None and resolved.model != jwt_url_model.target:
+                return await core.drive(
+                    RustAuth.authenticate_jwt(replace(resolved, model=jwt_url_model.target), settings), host
+                )
             return await core.drive(RustAuth.authenticate_jwt(resolved, settings), host)
         case _:
             raise ValueError(f"no credential path for auth plan {path!r}")
@@ -2549,7 +2585,9 @@ async def user_api_key_auth_builder(
             route,
             request,
             request_data,
-            pass_through_open=pass_through_auth_off(route, pass_through_endpoints),
+            pass_through_open=pass_through_request_is_open(
+                pass_through_endpoints or (), route, request, default_auth=True
+            ),
             from_custom_auth=handed_key,
         )
         plan: Final = RustAuth.plan(auth_request, settings)
@@ -2724,8 +2762,9 @@ async def _impersonate_or_raise(
     result: Final = await impersonate(actor, impersonation, lookup, actor_is_master_key=actor_is_master_key)
     match result:
         case UserAPIKeyAuth():
+            subject: Final = await with_role_permissions(request, result) if roles_enabled() else result
             if result.user_role != LitellmUserRoles.PROXY_ADMIN:
-                RouteChecks.non_proxy_admin_allowed_routes_check(
+                widened_by_roles(RouteChecks.non_proxy_admin_allowed_routes_check, request, subject)(
                     user_obj=await lookup(impersonation.user_id),
                     _user_role=result.user_role,
                     route=route,
@@ -3045,10 +3084,12 @@ async def run_centralized_common_checks(
     # admin-only. The "auth" flag on the endpoint config is the
     # contract; honor it.
     pass_through_endpoints: Final = general_settings.get("pass_through_endpoints", None)
-    if not force_virtual_key_checks and pass_through_endpoints is not None:
-        for endpoint in pass_through_endpoints:
-            if isinstance(endpoint, dict) and endpoint.get("path", "") == route and endpoint.get("auth") is not True:
-                return
+    if (
+        not force_virtual_key_checks
+        and pass_through_endpoints is not None
+        and pass_through_request_is_open(pass_through_endpoints, route, request, default_auth=False)
+    ):
+        return
 
     # No-auth dev mode: master_key unset AND no JWT/OAuth2 auth
     # configured. The builder returns an INTERNAL_USER token for any
@@ -4088,7 +4129,8 @@ async def user_api_key_auth(
         )
 
         settings: Final = _GENERAL_SETTINGS_ADAPTER.validate_python(general_settings)
-        request_auth: Final = authenticated.model_copy() if settings.get("access_group_rules") else authenticated
+        identity: Final = await with_role_permissions(request, authenticated) if roles_enabled() else authenticated
+        request_auth: Final = identity.model_copy() if settings.get("access_group_rules") else identity
         request_auth.budget_reservation = None
         request_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), request_auth)
         _seed_request_destinations(request_auth, request)
@@ -4180,6 +4222,7 @@ async def return_user_api_key_auth_obj(
         user_api_key_kwargs.update(
             user_tpm_limit=user_obj.tpm_limit,
             user_rpm_limit=user_obj.rpm_limit,
+            user_max_parallel_requests=user_obj.max_parallel_requests,
             user_email=user_obj.user_email,
             user_spend=getattr(user_obj, "spend", None),
             user_max_budget=user_obj.effective_max_budget(),

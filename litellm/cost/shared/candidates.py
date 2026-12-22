@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Final
 
-import litellm
 from litellm import verbose_logger
 from litellm.cost.shared.constants import ATTRIBUTE_VALUE, NO_HIDDEN_VALUE, SupportsGetWithDefault
 from litellm.cost.shared.cost_request import Candidate, CostRequest, ResolvedCandidate
@@ -11,6 +10,7 @@ from litellm.cost.shared.model_resolution import ai21_catalog_candidates
 from litellm.cost.shared.response_costs import model_is_none_error
 from litellm.cost.shared.response_usage import ResponseTokenCounts, response_token_counts
 from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.utils import token_counter
 
 
@@ -53,7 +53,7 @@ def _token_counts(request: CostRequest, model: str | None, *, completion_as_give
     if request.response_carries_usage:
         return response_token_counts(request.completion_response)
     if model is None:
-        raise model_is_none_error(f"{request.completion_response}", request.litellm_logging_obj)
+        raise model_is_none_error(request.completion_response, request.litellm_logging_obj)
     return ResponseTokenCounts(
         prompt_tokens=(
             token_counter(model=model, messages=request.messages)  # pyright: ignore[reportArgumentType]  # messages are caller supplied chat messages
@@ -79,7 +79,7 @@ def raise_unless_a_candidate_counts_tokens(request: CostRequest, *, requires_mod
         try:
             _ = _token_counts(request, candidate.model, completion_as_given=True)
             if requires_model and candidate.model is None:
-                raise model_is_none_error(f"{request.completion_response}", request.litellm_logging_obj)
+                raise model_is_none_error(request.completion_response, request.litellm_logging_obj)
         except Exception:  # noqa: BLE001  # a failing candidate gives way to the next one, whatever it raised
             if candidate.is_last or (candidate.is_last_primary and request.custom_llm_provider != "ai21_chat"):
                 raise
@@ -111,7 +111,7 @@ def _response_stated_region(hidden_params: object, region_name: str | None) -> s
 
 def _inferred_model_and_provider(model: str) -> tuple[str, str | None]:
     try:
-        stripped_model, provider, _, _ = litellm.get_llm_provider(model=model)
+        stripped_model, provider = resolve_model_and_provider_for_metadata(model=model)
     except Exception as e:  # noqa: BLE001  # a model name with no known provider is still priced by its name
         verbose_logger.debug("completion_cost() - Error inferring custom_llm_provider - %s", e)
         return model, None
@@ -138,7 +138,7 @@ def first_priced_candidate_cost(
                 custom_llm_provider = _response_stated_provider(request, hidden_params, custom_llm_provider)
                 region_name = _response_stated_region(hidden_params, region_name)
             if candidate.model is None:
-                raise model_is_none_error(f"{request.completion_response}", request.litellm_logging_obj)
+                raise model_is_none_error(request.completion_response, request.litellm_logging_obj)
             model, custom_llm_provider = (
                 _inferred_model_and_provider(candidate.model)
                 if custom_llm_provider is None

@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+import json
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -44,6 +45,7 @@ from litellm.proxy.mcp_server.auth_profile_selection import (
 )
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.exceptions import (
+    MCPOAuthEndpointRefused,
     MCPServerListError,
     MCPServerURLCredentialsError,
     MCPUpstreamAuthError,
@@ -918,31 +920,6 @@ if MCP_AVAILABLE:
             if tool.name in pinnable
         }
 
-    async def _resolve_allowed_mcp_servers_for_tool_call(
-        user_api_key_dict: UserAPIKeyAuth,
-        server_id: str,
-    ) -> list[MCPServer]:
-        """Resolve allowed MCP servers for the given user and validate server_id access."""
-        auth_contexts: Final = await build_effective_auth_contexts(user_api_key_dict)
-        allowed_server_ids_set: Final[set[str]] = set()
-        for auth_context in auth_contexts:
-            servers = await global_mcp_server_manager.get_allowed_mcp_servers(user_api_key_auth=auth_context)
-            allowed_server_ids_set.update(servers)
-        if server_id not in allowed_server_ids_set:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "access_denied",
-                    "message": f"The key is not allowed to access server {server_id}",
-                },
-            )
-        allowed_mcp_servers: Final[list[MCPServer]] = []
-        for allowed_server_id in allowed_server_ids_set:
-            server = global_mcp_server_manager.get_mcp_server_by_id(allowed_server_id)
-            if server is not None:
-                allowed_mcp_servers.append(server)
-        return allowed_mcp_servers
-
     async def _list_tools_for_single_server(
         server_id: str,
         allowed_server_ids: Sequence[str],
@@ -1021,6 +998,19 @@ if MCP_AVAILABLE:
         except ProfileUnavailable:
             raise
         except MCPServerListError as e:
+            refusal: Final = next(
+                (cause for cause in iter_exception_tree(e) if isinstance(cause, MCPOAuthEndpointRefused)), None
+            )
+            if refusal is not None:
+                detail: Final = (
+                    f"OAuth {refusal.field} was refused. "
+                    "Ask an admin to verify the saved URL and, if its host is trusted, add it to user_url_allowed_hosts."
+                )
+                raise HTTPException(
+                    status_code=401,
+                    detail=detail,
+                    headers={"WWW-Authenticate": f"Bearer error_description={json.dumps(detail)}"},
+                ) from e
             fault: Final = classify_list_exception(e)
             verbose_logger.info("Listing tools from %s failed with a %s fault", server.name, fault.tag)
             raise HTTPException(

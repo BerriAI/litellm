@@ -110,7 +110,7 @@ class CustomerUsageError(str, Enum):
     FORBIDDEN = "Customer usage must match the customer organization assigned to this API key."
     UNBOUND = "Assign a customer organization to the API key before tracking customer usage."
     NOT_FOUND = "The customer usage organization, team, or member does not exist."
-    UNAVAILABLE = "Customer usage tracking requires a database and spend accounting ledger."
+    UNAVAILABLE = "Customer usage tracking requires a database."
     KEY_BINDING_FORBIDDEN = "Only proxy admins can change a key's customer organization, team, or member binding."
 
 
@@ -164,7 +164,6 @@ async def resolve_customer_usage(
     key_metadata: Mapping[str, object],
     administrator: bool,
     database: CustomerUsageDatabase | None,
-    ledger_enabled: bool,
 ) -> ResolvedCustomerUsage | CustomerUsageFailure | None:
     if not customer_usage_requested(metadata, key_metadata):
         return None
@@ -173,7 +172,7 @@ async def resolve_customer_usage(
         return candidate
     if not administrator and key_metadata.get("customer_org_id") is None:
         return CustomerUsageFailure(CustomerUsageError.UNBOUND)
-    if database is None or not ledger_enabled:
+    if database is None:
         return CustomerUsageFailure(CustomerUsageError.UNAVAILABLE)
     member: Final = (
         await database.litellm_customermembertable.find_unique(

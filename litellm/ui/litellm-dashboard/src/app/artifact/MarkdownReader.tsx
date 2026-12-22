@@ -1,11 +1,15 @@
 "use client";
 
 import Image from "next/image";
-import { memo, useEffect, useRef, useState, type ReactNode } from "react";
+import { Link2, MessageSquarePlus } from "lucide-react";
+import { memo, useEffect, useState, type ReactNode, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
+import type { ArtifactDomains } from "@/app/(dashboard)/artifacts/api";
+import { allowedDestination } from "@/app/(dashboard)/artifacts/domains";
+import { markdownImageDocument } from "@/app/(dashboard)/artifacts/utils";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { productNames } from "@/i18n/untranslated/productNames";
@@ -17,14 +21,42 @@ import styles from "./reader.module.css";
 
 const passageHighlight = "litellm-artifact-passage";
 
-const components: Components = {
+type Destinations = {
+  policy: ArtifactDomains | null | undefined;
+  requestLink: (href: string) => void;
+};
+
+const components = ({ policy, requestLink }: Destinations): Components => ({
   table: ({ children }) => (
     <div className={styles.tableScroll}>
       <table>{children}</table>
     </div>
   ),
-  img: ({ alt }) => <>{alt}</>,
+  img: ({ src, alt }) => {
+    const domains = policy?.allowed_image_domains;
+    const url = typeof src === "string" && domains && allowedDestination(src, domains);
+    if (!url || !domains) return <>{alt}</>;
+    // Keep image redirects under the same CSP as HTML artifacts, outside the dashboard document.
+    return (
+      <iframe
+        title={alt || url.hostname}
+        sandbox=""
+        referrerPolicy="no-referrer"
+        tabIndex={-1}
+        className="pointer-events-none aspect-video w-full border-0"
+        loading="lazy"
+        srcDoc={markdownImageDocument(url, domains)}
+      />
+    );
+  },
   a: ({ node, href, children, ...props }) => {
+    if (href && policy && allowedDestination(href, policy.allowed_link_domains)) {
+      return (
+        <button className="cursor-pointer text-primary underline" onClick={() => requestLink(href)}>
+          {children}
+        </button>
+      );
+    }
     if (!href?.startsWith("#")) return <>{children}</>;
     const isFootnote =
       node?.properties.dataFootnoteRef !== undefined || node?.properties.dataFootnoteBackref !== undefined;
@@ -34,11 +66,11 @@ const components: Components = {
       </a>
     );
   },
-};
+});
 
-const Document = memo(function Document({ source }: { source: string }) {
+const Document = memo(function Document({ source, ...destinations }: { source: string } & Destinations) {
   return (
-    <Markdown remarkPlugins={[remarkGfm]} rehypePlugins={[markdownSections]} components={components}>
+    <Markdown remarkPlugins={[remarkGfm]} rehypePlugins={[markdownSections]} components={components(destinations)}>
       {source}
     </Markdown>
   );
@@ -52,16 +84,21 @@ export function MarkdownReader({
   fingerprint,
   title,
   notice,
+  article,
+  onComment,
   share,
-}: {
+  policy,
+  requestLink,
+}: Destinations & {
   source: string;
   fingerprint: string;
   title: string;
   notice: string;
+  article: RefObject<HTMLElement | null>;
+  onComment?: (fragment: string) => void;
   share?: ReactNode;
 }) {
   const { t } = useTranslation();
-  const article = useRef<HTMLElement>(null);
   const [outline, setOutline] = useState<Heading[]>([]);
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [active, setActive] = useState("");
@@ -139,8 +176,8 @@ export function MarkdownReader({
       const rect = range.getBoundingClientRect();
       setSelection({
         fragment,
-        left: Math.max(8, Math.min(rect.left, window.innerWidth - 160)),
-        top: rect.top > 92 ? rect.top - 38 : rect.bottom + 6,
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - (onComment ? 290 : 160))),
+        top: rect.top > 92 ? rect.top - 48 : rect.bottom + 6,
       });
     }
     const onScroll = () => {
@@ -157,7 +194,7 @@ export function MarkdownReader({
       document.removeEventListener("selectionchange", updateSelection);
       window.CSS?.highlights?.delete(passageHighlight);
     };
-  }, [source, fingerprint]);
+  }, [article, source, fingerprint, onComment]);
 
   function jumpToSection(id: string) {
     const section = document.getElementById(id);
@@ -166,6 +203,13 @@ export function MarkdownReader({
       section.scrollIntoView();
     }
     setOutlineOpen(false);
+  }
+
+  function commentSelection() {
+    if (!selection || !onComment) return;
+    onComment(selection.fragment);
+    window.getSelection()?.removeAllRanges();
+    setSelection(undefined);
   }
 
   async function linkSelection() {
@@ -218,20 +262,26 @@ export function MarkdownReader({
       <main className={styles.reader}>
         <h1 className={styles.fallback}>{title}</h1>
         <article ref={article}>
-          <Document source={source} />
+          <Document source={source} policy={policy} requestLink={requestLink} />
         </article>
       </main>
       {selection && (
-        <Button
-          className="fixed z-floating shadow-md"
-          variant="outline"
-          size="sm"
+        <div
+          className="fixed z-floating flex items-center gap-1 rounded-lg border bg-background p-1 shadow-md"
           style={{ left: selection.left, top: selection.top }}
           onPointerDown={(event) => event.preventDefault()}
-          onClick={() => void linkSelection()}
         >
-          {t("artifacts.reader.linkSelection")}
-        </Button>
+          <Button variant="ghost" size="sm" onClick={() => void linkSelection()}>
+            <Link2 />
+            {t("artifacts.reader.linkSelection")}
+          </Button>
+          {onComment && (
+            <Button size="sm" onClick={commentSelection}>
+              <MessageSquarePlus />
+              {t("artifacts.comments.comment")}
+            </Button>
+          )}
+        </div>
       )}
       {stale && (
         <div role="status" className={styles.status}>
