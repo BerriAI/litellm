@@ -55,11 +55,12 @@ ROUND_CAP_NOTE: Final = EasyInputMessageParam(
         "Automated notice from the gateway, not written by the user, and it applies to the next reply only. "
         "The tool call limit for that reply has been reached, so no more tools can run in it. "
         "Do not call tools and do not write tool calls as text. "
-        "Answer now in plain language, using only the tool results above. "
+        "Answer now, using only the tool results above, and keep any output format the earlier instructions asked for. "
         "If any requested step was not run, say that the tool call limit was reached, "
         "report what each completed tool call returned, including anything it created or changed "
         "and any call that failed, and name the requested steps that were not run. "
-        "If every requested step was completed, answer normally and do not mention the limit."
+        "If every requested step was completed, give the same answer you would have given without this notice "
+        "and do not mention the limit."
     ),
 )
 
