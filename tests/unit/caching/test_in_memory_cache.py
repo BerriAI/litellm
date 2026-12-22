@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from pydantic import BaseModel
 import respx
 from fastapi.testclient import TestClient
 
@@ -172,6 +173,34 @@ def test_in_memory_cache_max_size_per_item_defaults_to_the_environment_setting(
 
     assert in_memory_cache.get_cache(key="within_limit") == within_limit
     assert in_memory_cache.get_cache(key="oversized") is None
+
+
+def test_in_memory_cache_raised_environment_limit_still_rejects_an_oversized_string(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(in_memory_cache_module, "MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB", 2048)
+    in_memory_cache: Final = InMemoryCache()
+
+    in_memory_cache.set_cache(key="within_limit", value="a" * 1024 * 1500)
+    in_memory_cache.set_cache(key="oversized", value="a" * 1024 * 2500)
+
+    assert in_memory_cache.get_cache(key="within_limit") is not None
+    assert in_memory_cache.get_cache(key="oversized") is None
+
+
+class _Reply(BaseModel):
+    content: str
+
+
+def test_in_memory_cache_max_size_per_item_counts_models_nested_in_containers() -> None:
+    in_memory_cache: Final = InMemoryCache(max_size_per_item=1)
+    small: Final = {"response": _Reply(content="ok")}
+
+    in_memory_cache.set_cache(key="oversized", value={"response": _Reply(content="a" * 5000)})
+    in_memory_cache.set_cache(key="small", value=small)
+
+    assert in_memory_cache.get_cache(key="oversized") is None
+    assert in_memory_cache.get_cache(key="small") == small
 
 
 @dataclass(frozen=True, slots=True)

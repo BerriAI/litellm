@@ -37,6 +37,8 @@ def _json_default(value: object) -> object:
         return "0" * len(value)
     if isinstance(value, (set, frozenset)):
         return _UNTYPED_MEMBERS.validate_python(value)
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json", warnings=False)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {field.name: getattr(value, field.name) for field in dataclasses.fields(value)}
     return type(value).__name__
@@ -85,8 +87,7 @@ class InMemoryCache(BaseCache):
         try:
             # Fast path for common primitive types that are typically small
             if (
-                isinstance(value, (bool, int, float, str))
-                and len(str(value)) < self.max_size_per_item * MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB
+                isinstance(value, (bool, int, float, str)) and len(str(value)) < self.max_size_per_item * 1024
             ):  # Conservative estimate
                 return True
 
