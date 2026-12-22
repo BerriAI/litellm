@@ -20,8 +20,10 @@ from typing import Final
 
 import httpx
 import pytest
+from fastapi import HTTPException
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.constants import (
     REALTIME_SESSION_ENDED_ABNORMALLY_KEY,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
@@ -520,6 +522,69 @@ async def test_a_plain_response_id_without_a_model_fails_with_type_error(make_co
     assert host.calls == []
 
 
+@pytest.mark.parametrize("endpoint", ["aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"])
+@pytest.mark.parametrize("response_id", ["resp_00000000000000000000000000000000", "invalid-response-id-xyz"])
+async def test_a_response_id_that_names_no_deployment_is_not_found(
+    make_core: MakeCore, host: EndpointHost, endpoint: str, response_id: str
+):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS)
+    with pytest.raises(litellm.NotFoundError) as raised:
+        await _call(core, endpoint, {"response_id": response_id, "model": None})
+    assert raised.value.status_code == 404
+    assert response_id in raised.value.message
+    assert "cannot tell which deployment holds this response id" in raised.value.message
+    assert host.calls == []
+
+
+@pytest.mark.parametrize("endpoint", ["aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"])
+async def test_a_response_id_that_encodes_a_removed_deployment_stays_a_bad_request(
+    make_core: MakeCore, host: EndpointHost, endpoint: str
+):
+    core: Final = make_core(model_list=[deployment("g", "d1")])
+    with pytest.raises(litellm.BadRequestError, match="model=d2"):
+        await _call(core, endpoint, {"response_id": ENCODED_RESPONSE_ID, "model": None})
+    assert host.calls == []
+
+
+async def test_a_plain_response_id_still_reaches_the_default_fallback(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS, default_fallbacks=["g"])
+    await core.aget_responses(response_id="resp_plain", model=None)
+    assert len(host.deployments_called()) == 1, host.calls
+
+
+async def test_a_default_fallback_that_names_no_deployment_stays_a_bad_request(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS, default_fallbacks=["missing"])
+    with pytest.raises(litellm.BadRequestError, match="model=missing"):
+        await core.aget_responses(response_id="resp_plain", model=None)
+    assert host.calls == []
+
+
+async def test_compacting_without_a_model_or_response_id_stays_a_bad_request(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS)
+    with pytest.raises(litellm.BadRequestError, match="model=None"):
+        await core.acompact_responses(input="hi", model=None)
+    assert host.calls == []
+
+
+async def test_compacting_without_a_model_but_with_a_stray_response_id_stays_a_bad_request(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS)
+    with pytest.raises(litellm.BadRequestError, match="model=None"):
+        await core.acompact_responses(input="hi", model=None, response_id="resp_plain")
+    assert host.calls == []
+
+
+async def test_a_bad_request_from_the_provider_behind_a_default_fallback_stays_a_bad_request(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS, default_fallbacks=["g"], num_retries=0)
+    host.answer("openai/d1", litellm.BadRequestError(message="bad include", llm_provider="openai", model="d1"))
+    host.answer("openai/d2", litellm.BadRequestError(message="bad include", llm_provider="openai", model="d2"))
+    with pytest.raises(litellm.BadRequestError, match="bad include"):
+        await core.aget_responses(response_id="resp_plain", model=None)
+
+
 @pytest.mark.parametrize("retrieval_query_param", ["retrievalQuery", "retrieval_query"])
 @pytest.mark.parametrize("endpoint", ["avector_store_search", "vector_store_search"])
 async def test_a_deployments_raw_retrieval_query_never_reaches_a_routed_vector_store_search(
@@ -650,6 +715,57 @@ async def test_llm_passthrough_with_an_unknown_model_calls_the_handler_with_that
         None,
         "/model/not-a-group/invoke",
     )
+
+
+class _RefusesEveryDeployment(CustomLogger):
+    async def async_filter_deployments(
+        self,
+        model: str,
+        healthy_deployments: list[dict[str, object]],
+        messages: object,
+        request_kwargs: object = None,
+        parent_otel_span: object = None,
+    ) -> list[dict[str, object]]:
+        raise HTTPException(429, "capacity_limit", headers={"Retry-After": "7"})
+
+
+async def test_llm_passthrough_raises_a_deployment_filter_refusal_without_calling_the_handler(
+    make_core: MakeCore, host: EndpointHost
+) -> None:
+    host.lists["callbacks"].append(_RefusesEveryDeployment())
+    core: Final = make_core(model_list=[deployment("g", "d1")], num_retries=0)
+
+    with pytest.raises(HTTPException) as raised:
+        await core.allm_passthrough_route(model="g", method="POST", endpoint="/v1/chat/completions")  # pyright: ignore[reportAttributeAccessIssue]  # every core serves the pass-through
+
+    assert (raised.value.status_code, raised.value.detail, raised.value.headers, host.calls) == (
+        429,
+        "capacity_limit",
+        {"Retry-After": "7"},
+        [],
+    )
+
+
+async def test_llm_passthrough_with_an_unknown_model_still_calls_the_handler_when_a_filter_refuses_known_groups(
+    make_core: MakeCore, host: EndpointHost
+) -> None:
+    host.lists["callbacks"].append(_RefusesEveryDeployment())
+    core: Final = make_core(model_list=[deployment("g", "d1")], num_retries=0, fallbacks=[{"g": ["not-a-group"]}])
+
+    await core.allm_passthrough_route(model="g", method="POST", endpoint="/v1/chat/completions")  # pyright: ignore[reportAttributeAccessIssue]  # every core serves the pass-through
+
+    assert [(call.model, call.deployment_id) for call in host.calls] == [("not-a-group", None)]
+
+
+async def test_a_container_call_naming_a_group_still_calls_the_handler_when_a_filter_refuses_the_group(
+    make_core: MakeCore, host: EndpointHost
+) -> None:
+    host.lists["callbacks"].append(_RefusesEveryDeployment())
+    core: Final = make_core(model_list=[deployment("g", "d1")], num_retries=0)
+
+    await core.alist_containers(model="g")
+
+    assert [(call.op, call.model, call.deployment_id) for call in host.calls] == [("alist_containers", "g", None)]
 
 
 async def test_llm_passthrough_rewrites_the_group_name_in_the_endpoint_to_the_provider_model(

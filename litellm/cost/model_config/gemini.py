@@ -11,12 +11,6 @@ class GeminiChatModelCostMapConfig(ChatModelCostMapConfig):
     the row wrote, so a row that writes `null` stays unset and a reader can prefer the row's flat value.
     """
 
-    supports_function_calling: StrictBool | None = True
-    supports_pdf_input: StrictBool | None = True
-    supports_reasoning: StrictBool | None = True
-    supports_system_messages: StrictBool | None = True
-    supports_vision: StrictBool | None = True
-
     requires_thought_signature: StrictBool | None = None
     supports_continuation: StrictBool | None = None
     supports_function_call_id: StrictBool | None = None

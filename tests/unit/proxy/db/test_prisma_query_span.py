@@ -258,19 +258,32 @@ def _sql_text(expr: ast.expr | None, module: _Module, depth: int = 0) -> str | N
         return _multi(values) if values and None not in values else None
     if isinstance(expr, ast.DictComp):
         return _sql_text(expr.value, module, depth)
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "trusted_sql" and expr.args:
+        return _sql_text(expr.args[0], module, depth)
     if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
         returned: Final = _returned_text(expr.func.id, module)
-        return _sql_text(returned, module, depth + 1) if returned is not None else None
+        if returned is not None:
+            return _sql_text(returned, module, depth + 1)
+        builder_module: Final = _source_module(module, expr.func.id)
+        if builder_module is None:
+            return None
+        return _sql_text(_returned_text(expr.func.id, builder_module), builder_module, depth + 1)
     if isinstance(expr, ast.Name):
         if expr.id in module.constants:
             return _sql_text(module.constants[expr.id], module, depth + 1)
-        source: Final = _imported_module(module, expr.id)
-        if source is None or not source.exists():
+        imported_module: Final = _source_module(module, expr.id)
+        if imported_module is None:
             return None
-        imported: Final = ast.parse(source.read_text(encoding="utf-8"))
-        imported_module: Final = _Module(source, imported, _assignments(imported.body))
         return _sql_text(imported_module.constants.get(expr.id), imported_module, depth + 1)
     return None
+
+
+def _source_module(module: _Module, name: str) -> _Module | None:
+    source: Final = _imported_module(module, name)
+    if source is None or not source.exists():
+        return None
+    imported: Final = ast.parse(source.read_text(encoding="utf-8"))
+    return _Module(source, imported, _assignments(imported.body))
 
 
 _ALTERNATIVE: Final = "\x1f"
