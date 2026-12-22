@@ -20,7 +20,6 @@ from pydantic import TypeAdapter
 if TYPE_CHECKING:
     from litellm.types.utils import LiteLLMBatch
 
-from litellm.constants import UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY
 from litellm_enterprise.proxy.hooks.managed_files import (
     PROXY_LiteLLMManagedFiles,
     _provider_file_retrieve_credentials,
@@ -28,6 +27,7 @@ from litellm_enterprise.proxy.hooks.managed_files import (
 
 from litellm import Router
 from litellm.caching import DualCache
+from litellm.constants import UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import get_format_from_file_id
 from litellm.proxy._types import CallTypes, LiteLLM_ManagedFileTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.openai_files_endpoints.common_utils import (
@@ -7555,8 +7555,14 @@ async def test_image_edit_naming_64_distinct_files_is_not_rejected_for_size() ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("update_kind", ["add", "replace"])
+@pytest.mark.parametrize(
+    "stored_rows",
+    [[], [SimpleNamespace(vector_store_id="uuid-other-team", team_id="team-owner")]],
+    ids=["unknown-store", "other-team-store"],
+)
 async def test_responses_denies_an_inaccessible_managed_vector_store_in_configuration_update_tools(
     update_kind: str,
+    stored_rows: list[SimpleNamespace],
 ) -> None:
     unified_id: Final = "litellm_proxy:vector_store;unified_id,uuid-other-team;resource_id,vs_other_team;model_id,m"
     managed_vector_store_id: Final = base64.urlsafe_b64encode(unified_id.encode()).decode().rstrip("=")
@@ -7567,7 +7573,7 @@ async def test_responses_denies_an_inaccessible_managed_vector_store_in_configur
         patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
         patch(
             "litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids",
-            AsyncMock(return_value=[]),
+            AsyncMock(return_value=stored_rows),
         ),
         pytest.raises(HTTPException) as denied,
     ):

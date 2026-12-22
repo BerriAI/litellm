@@ -139,6 +139,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     get_response_headers,
 )
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.served_output_texts import (
@@ -1446,12 +1447,14 @@ def proxy_exception_from_route_error(exc: Exception) -> ProxyException:
 
 def _collect_response_file_search_vector_store_ids(data: Mapping[str, object]) -> set[str]:
     vector_store_ids: Final[set[str]] = set()
-    tools: Final = data.get("tools")
-    if not isinstance(tools, list):
-        return vector_store_ids
+    top_level_tools: Final = data.get("tools")
+    tools: Final = (
+        *(top_level_tools if isinstance(top_level_tools, list) else ()),
+        *configuration_update_tool_definitions(data.get("input")),
+    )
 
     for tool in tools:
-        if not isinstance(tool, dict) or tool.get("type") != "file_search":
+        if not isinstance(tool, Mapping) or tool.get("type") != "file_search":
             continue
         ids = tool.get("vector_store_ids") or []
         if not isinstance(ids, list):
