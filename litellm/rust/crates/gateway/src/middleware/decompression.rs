@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicU64, Ordering},
@@ -7,7 +8,7 @@ use axum::{
     BoxError, Extension, Json,
     body::{Body, Bytes},
     extract::{Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -22,6 +23,8 @@ use tower_http::decompression::{DecompressionBody, RequestDecompression};
 use super::body_limit::{Overflow, SizeLimits, bytes, content_length, too_large};
 
 const SIGNATURE_LENGTH: usize = 4;
+/// The 8 MB window RFC 9659 holds a zstd frame to, past which Python refuses it.
+const ZSTD_WINDOW_LOG_MAX: u32 = 23;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
@@ -76,6 +79,36 @@ impl Coding {
             }
         }
     }
+
+    /// `body`, one whole stream of this coding, decoded to at most `max` bytes. `None` for a body
+    /// Python refuses: one that breaks, goes on after its stream, or decodes to more.
+    fn decode(self, body: &[u8], max: u64) -> Option<Vec<u8>> {
+        let mut decoded = Vec::new();
+        let rest = match self {
+            Self::Gzip => {
+                let mut decoder = flate2::bufread::GzDecoder::new(body);
+                read_past(&mut decoder, max, &mut decoded)?;
+                decoder.into_inner()
+            }
+            Self::Zstd => {
+                let mut decoder = zstd::stream::read::Decoder::with_buffer(body)
+                    .ok()?
+                    .single_frame();
+                decoder.window_log_max(ZSTD_WINDOW_LOG_MAX).ok()?;
+                read_past(&mut decoder, max, &mut decoded)?;
+                decoder.finish()
+            }
+        };
+        (decoded.len() as u64 <= max && rest.is_empty()).then_some(decoded)
+    }
+}
+
+/// Reads one byte more than `max`, so a caller can tell a stream that ends there from a longer one.
+fn read_past(decoder: &mut impl Read, max: u64, decoded: &mut Vec<u8>) -> Option<usize> {
+    decoder
+        .take(max.saturating_add(1))
+        .read_to_end(decoded)
+        .ok()
 }
 
 struct Peeked {
@@ -122,6 +155,13 @@ struct Budget {
 }
 
 impl Budget {
+    fn new(settings: Settings) -> Self {
+        Self {
+            max_bytes: bytes(settings.max_decompressed_request_bodies_in_flight_mb),
+            held: AtomicU64::new(0),
+        }
+    }
+
     /// A body that is alone in flight always fits.
     fn hold(&self, already: u64, more: u64) -> bool {
         self.held
@@ -133,8 +173,8 @@ impl Budget {
 }
 
 /// `_coding_for`: exactly one `Content-Encoding` naming a coding Python recognizes.
-fn coding(request: &Request) -> Option<Coding> {
-    let mut encodings = request.headers().get_all(header::CONTENT_ENCODING).iter();
+fn coding(headers: &HeaderMap) -> Option<Coding> {
+    let mut encodings = headers.get_all(header::CONTENT_ENCODING).iter();
     let (Some(encoding), None) = (encodings.next(), encodings.next()) else {
         return None;
     };
@@ -142,6 +182,91 @@ fn coding(request: &Request) -> Option<Coding> {
         "gzip" | "x-gzip" => Some(Coding::Gzip),
         "zstd" => Some(Coding::Zstd),
         _ => None,
+    }
+}
+
+/// Whether [`decompress`] would hand a route the body of a request with these headers as it came,
+/// still in a coding the proxy does not read either.
+pub(crate) fn leaves_encoded(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::CONTENT_ENCODING) && coding(headers).is_none()
+}
+
+/// What one decoded body takes of the budget it was decoded under, given back when the last clone
+/// is dropped. A request `admit` read a compressed body of carries it beside the parsed body.
+#[derive(Clone)]
+pub(crate) struct Held(#[expect(dead_code, reason = "held for its `Drop`")] Arc<Reservation>);
+
+struct Reservation {
+    budget: Arc<Budget>,
+    held: u64,
+}
+
+impl Reservation {
+    fn of(budget: &Arc<Budget>, held: u64) -> Option<Self> {
+        budget.hold(0, held).then(|| Self {
+            budget: budget.clone(),
+            held,
+        })
+    }
+
+    fn shrink(&mut self, held: u64) {
+        self.budget
+            .held
+            .fetch_sub(self.held.saturating_sub(held), Ordering::AcqRel);
+        self.held = self.held.min(held);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.budget.held.fetch_sub(self.held, Ordering::AcqRel);
+    }
+}
+
+/// Decodes a compressed body for `admit` to read before the route does, under the caps
+/// [`decompress`] puts on the route's. All such bodies share one budget, of the size of the
+/// route's, and each reserves what it could decode to before it is decoded, as Python's do.
+pub(crate) struct Decoder {
+    settings: Settings,
+    budget: Arc<Budget>,
+}
+
+impl Decoder {
+    pub(crate) fn new(settings: Settings) -> Self {
+        Self {
+            settings,
+            budget: Arc::new(Budget::new(settings)),
+        }
+    }
+
+    /// The `body` a request with `headers` sent, as [`decompress`] hands it to the route, and what
+    /// it holds of the budget when it had to be decoded. `None` for one over `limit` bytes decoded,
+    /// one the budget has no room for and one Python refuses, which is then left to Python.
+    pub(crate) async fn decoded(
+        &self,
+        headers: &HeaderMap,
+        body: Bytes,
+        limit: usize,
+    ) -> Option<(Bytes, Option<Held>)> {
+        let Some(coding) = coding(headers).filter(|coding| coding.starts(&body)) else {
+            return Some((body, None));
+        };
+        let sent = body.len() as u64;
+        let cap = bytes(self.settings.max_decompressed_request_body_size_mb);
+        if sent > cap {
+            return None;
+        }
+        let max = cap
+            .min(sent.saturating_mul(self.settings.max_request_body_decompression_ratio))
+            .min(limit as u64);
+        let mut reservation = Reservation::of(&self.budget, max)?;
+        tokio::task::spawn_blocking(move || {
+            let decoded = coding.decode(&body, max)?;
+            reservation.shrink(decoded.len() as u64);
+            Some((Bytes::from(decoded), Some(Held(Arc::new(reservation)))))
+        })
+        .await
+        .ok()?
     }
 }
 
@@ -311,10 +436,7 @@ impl Decompression {
         Self {
             settings,
             limits,
-            budget: Arc::new(Budget {
-                max_bytes: bytes(settings.max_decompressed_request_bodies_in_flight_mb),
-                held: AtomicU64::new(0),
-            }),
+            budget: Arc::new(Budget::new(settings)),
         }
     }
 }
@@ -338,7 +460,7 @@ pub(super) async fn decompress(
     request: Request,
     next: Next,
 ) -> Response {
-    let Some(coding) = coding(&request) else {
+    let Some(coding) = coding(request.headers()) else {
         return next.run(request).await;
     };
     let cap = decompression.settings.max_decompressed_request_body_size_mb;
@@ -404,7 +526,7 @@ pub(super) async fn decompress(
 mod tests {
     use std::io::Write;
 
-    use axum::{Router, http::HeaderMap, middleware::from_fn_with_state, routing::post};
+    use axum::{Router, middleware::from_fn_with_state, routing::post};
     use flate2::{Compression, write::GzEncoder};
     use rstest::rstest;
 
@@ -464,6 +586,102 @@ mod tests {
 
     fn zstd(data: &[u8]) -> Vec<u8> {
         zstd::encode_all(data, 0).unwrap()
+    }
+
+    fn encoded_twice(data: &[u8]) -> Vec<u8> {
+        [gzip(data), gzip(data)].concat()
+    }
+
+    fn cut_short(data: &[u8]) -> Vec<u8> {
+        let mut encoded = gzip(data);
+        encoded.truncate(encoded.len() - 4);
+        encoded
+    }
+
+    #[rstest]
+    #[case::gzip("gzip", gzip, 64, Some("a body"))]
+    #[case::zstd("zstd", zstd, 64, Some("a body"))]
+    #[case::text_labelled_gzip("gzip", <[u8]>::to_vec, 64, Some("a body"))]
+    #[case::over_the_limit("gzip", gzip, 5, None)]
+    #[case::zstd_over_the_limit("zstd", zstd, 5, None)]
+    #[case::more_after_the_stream("gzip", encoded_twice, 64, None)]
+    #[case::a_stream_cut_short("gzip", cut_short, 64, None)]
+    #[tokio::test]
+    async fn a_body_is_decoded_before_the_route_unless_python_refuses_it(
+        #[case] encoding: &'static str,
+        #[case] encode: fn(&[u8]) -> Vec<u8>,
+        #[case] limit: usize,
+        #[case] expected: Option<&str>,
+    ) {
+        let headers =
+            HeaderMap::from_iter([(header::CONTENT_ENCODING, HeaderValue::from_static(encoding))]);
+        let sent = Bytes::from(encode(b"a body"));
+
+        let decoded = Decoder::new(Settings::default())
+            .decoded(&headers, sent, limit)
+            .await;
+
+        assert_eq!(
+            decoded.as_ref().map(|(body, _)| body.as_ref()),
+            expected.map(str::as_bytes)
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_body_over_the_ratio_is_not_decoded() {
+        let headers =
+            HeaderMap::from_iter([(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"))]);
+        let settings = Settings {
+            max_request_body_decompression_ratio: 2,
+            ..Settings::default()
+        };
+
+        let decoded = Decoder::new(settings)
+            .decoded(&headers, gzip(&[b' '; 4096]).into(), 1 << 20)
+            .await;
+
+        assert!(decoded.is_none());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn bodies_decoded_for_admit_share_a_budget_until_their_requests_are_dropped() {
+        let headers =
+            HeaderMap::from_iter([(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"))]);
+        let body = Bytes::from(gzip(&[b' '; 4096]));
+        let decoder = Decoder::new(Settings {
+            max_decompressed_request_bodies_in_flight_mb: 6000.0 / (1024.0 * 1024.0),
+            ..Settings::default()
+        });
+        let decode = || decoder.decoded(&headers, body.clone(), 4096);
+
+        let first = decode().await;
+        let beside_the_first = decode().await;
+        let held = decoder.budget.held.load(Ordering::Acquire);
+        drop(first);
+        let after_the_first = decode().await;
+
+        assert_eq!(held, 4096);
+        assert!(beside_the_first.is_none());
+        assert!(after_the_first.is_some());
+        drop(after_the_first);
+        assert_eq!(decoder.budget.held.load(Ordering::Acquire), 0);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_body_that_does_not_decode_gives_its_budget_back() {
+        let headers =
+            HeaderMap::from_iter([(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"))]);
+        let decoder = Decoder::new(Settings::default());
+
+        let decoded = decoder
+            .decoded(&headers, cut_short(b"a body").into(), 64)
+            .await;
+
+        assert!(decoded.is_none());
+        assert_eq!(decoder.budget.held.load(Ordering::Acquire), 0);
     }
 
     #[rstest]

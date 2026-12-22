@@ -2,7 +2,7 @@
 
 use axum::http::{
     HeaderMap, Method,
-    header::{CONTENT_ENCODING, CONTENT_TYPE, USER_AGENT},
+    header::{CONTENT_TYPE, USER_AGENT},
     request::Parts,
 };
 use litellm_config::{LiteLlmSettings, PassThroughEndpoint};
@@ -18,7 +18,7 @@ use crate::callbacks::{
     prometheus,
     registration::{self, HostFact},
 };
-use crate::middleware::root_path;
+use crate::middleware::{decompression, root_path};
 
 const MESSAGES: &str = "/v1/messages";
 const CALL_ID: &str = "x-litellm-call-id";
@@ -35,6 +35,12 @@ const SERVED_PROXY_HEADERS: [&str; 9] = [
     TRACE_HEADER,
     SESSION_HEADER,
     SPEND_LOGS_METADATA_HEADER,
+];
+const NOT_JSON: [&str; 4] = [
+    "application/x-www-form-urlencoded",
+    "multipart/form-data",
+    "application/x-protobuf",
+    "application/protobuf",
 ];
 const FORWARDED_FOR: &str = "x-forwarded-for";
 const CLAUDE_CODE: [&str; 2] = ["claude-cli/", "claude-code/"];
@@ -150,10 +156,10 @@ pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
             SPEND_LOGS_METADATA_HEADER,
             SpendLogsMetadata::of(headers) == SpendLogsMetadata::Unread,
         ),
-        ("content_encoding", headers.contains_key(CONTENT_ENCODING)),
+        ("content_encoding", decompression::leaves_encoded(headers)),
         (
             "content_type",
-            text(headers, CONTENT_TYPE).is_some_and(|content_type| !is_json(content_type)),
+            text(headers, CONTENT_TYPE).is_some_and(is_no_json),
         ),
         (
             "query",
@@ -194,11 +200,13 @@ fn text(headers: &HeaderMap, name: impl axum::http::header::AsHeaderName) -> Opt
     headers.get(name)?.to_str().ok()
 }
 
-fn is_json(content_type: &str) -> bool {
-    content_type
-        .split(';')
-        .next()
-        .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("application/json"))
+/// Whether the proxy reads a body of `content_type` as a form or as bytes. It reads any other as
+/// JSON, whatever its label says (`request_body_kind`).
+fn is_no_json(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or_default().trim();
+    NOT_JSON
+        .iter()
+        .any(|label| essence.eq_ignore_ascii_case(label))
 }
 
 /// Claude Code or Codex, for which the proxy turns `drop_params` on.
@@ -313,12 +321,43 @@ mod tests {
     }
 
     #[rstest]
-    fn a_form_body_is_named() {
-        let form = [("content-type", "application/x-www-form-urlencoded")];
-
+    #[case::a_form("application/x-www-form-urlencoded", Some("content_type"))]
+    #[case::a_multipart_form("Multipart/Form-Data; boundary=b", Some("content_type"))]
+    #[case::protobuf("application/x-protobuf", Some("content_type"))]
+    #[case::plain_text("text/plain", None)]
+    #[case::another_json("application/vnd.api+json", None)]
+    fn only_a_body_python_reads_as_no_json_is_named(
+        #[case] content_type: &str,
+        #[case] over: Option<&str>,
+    ) {
         assert_eq!(
-            messages(DROP_PARAMS, "/v1/messages", &form).as_deref(),
-            Some("content_type")
+            messages(
+                DROP_PARAMS,
+                "/v1/messages",
+                &[("content-type", content_type)]
+            )
+            .as_deref(),
+            over
+        );
+    }
+
+    #[rstest]
+    #[case::gzip("gzip", None)]
+    #[case::zstd("zstd", None)]
+    #[case::one_python_does_not_decode("br", Some("content_encoding"))]
+    #[case::two_codings("gzip, br", Some("content_encoding"))]
+    fn only_a_coding_python_does_not_decode_is_named(
+        #[case] encoding: &str,
+        #[case] over: Option<&str>,
+    ) {
+        assert_eq!(
+            messages(
+                DROP_PARAMS,
+                "/v1/messages",
+                &[("content-encoding", encoding)]
+            )
+            .as_deref(),
+            over
         );
     }
 
