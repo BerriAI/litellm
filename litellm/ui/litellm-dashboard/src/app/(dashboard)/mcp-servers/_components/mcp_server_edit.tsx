@@ -311,7 +311,8 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
       toast.success(t("mcpServers.serverEdit.toasts.oauthAuthorized"));
     },
     onBeforeRedirect: persistEditUiState,
-    flowSource: "edit",
+    // Under another form's name, a sign-in started before the view became partial is not picked up here.
+    flowSource: showsPartialView ? "edit-partial-view" : "edit",
   });
 
   // antd applies `initialValues` only at first mount. When the server loads after
@@ -373,6 +374,8 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
       // The saved server may still be loading on the first render after the redirect.
       // Consume this snapshot only after the matching server can restore it.
       window.sessionStorage.removeItem(EDIT_OAUTH_UI_STATE_KEY);
+      // A draft without `opened` holds the whole server's values, which a partial view must not write back.
+      if (showsPartialView && !parsed.opened) return;
       if (parsed.formValues) {
         // Rebuild credentials from the declared app in EITHER the loaded server or the saved snapshot,
         // then strip minted token material. Merging the two (server under snapshot) before stripping is
@@ -409,7 +412,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
       console.error("Failed to restore MCP edit state", err);
       window.sessionStorage.removeItem(EDIT_OAUTH_UI_STATE_KEY);
     }
-  }, [form, mcpServer]);
+  }, [form, mcpServer, showsPartialView]);
 
   useEffect(() => {
     if (!pendingRestoredValues) {
@@ -437,7 +440,10 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
     }
   }, [mcpServer]);
 
-  const toolPreview = getEditToolPreview(allFieldsValue(form), initialValues, t);
+  // Previewing an edit would call the URL in the form, which in a partial view may be only its host.
+  const toolPreview = showsPartialView
+    ? ({ kind: "saved" } as const)
+    : getEditToolPreview(allFieldsValue(form), initialValues, t);
   const toolPreviewKey = JSON.stringify(toolPreview);
 
   useEffect(() => {
@@ -607,7 +613,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
         setTools([]);
         setToolsError(
           isBrowserHeldTokenMode
-            ? t("mcpServers.serverEdit.tools.authorizeUpstream")
+            ? t(`mcpServers.serverEdit.${showsPartialView ? "authorizeElsewhere" : "tools.authorizeUpstream"}`)
             : t("mcpServers.serverEdit.tools.authenticateInToolsTab"),
         );
         return;
@@ -706,6 +712,13 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
   }, [form]);
 
   const isOAuthPending = ["authorizing", "exchanging"].includes(oauthStatus);
+
+  // A partial view holds a shortened URL and hidden headers, so it offers no sign-in.
+  const oauthFlow = showsPartialView
+    ? undefined
+    : { startOAuthFlow, status: oauthStatus, error: oauthError, tokenResponse: oauthTokenResponse };
+  const hasSignIn = (isOAuthAuthType && !isM2MFlow) || isClientForwardedTokenMode(authType);
+  const saysWhoCanAuthorize = showsPartialView && !isStdioTransport && hasSignIn;
 
   const handleCancel = () => {
     window.sessionStorage.removeItem(EDIT_OAUTH_UI_STATE_KEY);
@@ -1031,12 +1044,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
                     <TruePassthroughWarning authType={authType} />
                     <PassthroughAuthorizeSection
                       authType={authType}
-                      oauthFlow={{
-                        startOAuthFlow,
-                        status: oauthStatus,
-                        error: oauthError,
-                        tokenResponse: oauthTokenResponse,
-                      }}
+                      oauthFlow={oauthFlow}
                       isEditing
                       savedAuthType={mcpServer.auth_type}
                       removeStoredApp={removeStoredApp}
@@ -1138,17 +1146,12 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
                         <AlertDescription>{t("mcpServers.serverEdit.missingOAuthFlow.description")}</AlertDescription>
                       </Alert>
                     )}
-                    <OAuthFormFields
-                      isM2M={isM2MFlow}
-                      isEditing
-                      oauthFlow={{
-                        startOAuthFlow,
-                        status: oauthStatus,
-                        error: oauthError,
-                        tokenResponse: oauthTokenResponse,
-                      }}
-                    />
+                    <OAuthFormFields isM2M={isM2MFlow} isEditing oauthFlow={oauthFlow} />
                   </>
+                )}
+
+                {saysWhoCanAuthorize && (
+                  <p className="text-sm text-muted-foreground">{t("mcpServers.serverEdit.authorizeElsewhere")}</p>
                 )}
 
                 {!isStdioTransport && isTokenExchangeAuthType && <TokenExchangeFormFields isEditing />}

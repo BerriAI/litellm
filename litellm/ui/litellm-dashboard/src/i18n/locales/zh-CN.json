@@ -13815,6 +13815,7 @@
         "updateFailed": "更新 MCP 服务器失败",
         "updateFailedWithReason": "更新 MCP 服务器失败：{{reason}}"
       },
+      "authorizeElsewhere": "能看到完整服务器配置的用户可以为其授权。",
       "tools": {
         "incompleteSettings": "请填写完整的 URL、认证和请求头设置以加载工具。",
         "loadFailed": "工具加载失败",

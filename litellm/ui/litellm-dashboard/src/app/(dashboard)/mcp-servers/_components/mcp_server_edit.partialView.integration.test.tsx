@@ -14,6 +14,7 @@ vi.mock("@/components/networking", () => ({
   listMCPTools: vi.fn().mockResolvedValue({ tools: [], error: null }),
   storeMCPOAuthUserCredential: vi.fn().mockResolvedValue({}),
   testMCPToolsListRequest: vi.fn().mockResolvedValue({ tools: [], error: null }),
+  exchangeMcpOAuthToken: vi.fn().mockResolvedValue({ access_token: "token", expires_in: 3600 }),
 }));
 
 const SERVER = {
@@ -192,5 +193,44 @@ describe("MCPServerEdit that shows part of the server", () => {
     await waitFor(() => expect(screen.getByLabelText("Description")).toHaveValue("mine"));
     const expected = { server_id: "srv_1", description: "mine", mcp_info: { description: "mine" } };
     expect(await saveAndReadBody()).toEqual(expected);
+  });
+
+  it.each(["oauth2", "true_passthrough", "oauth_delegate"])("offers no sign-in for %s", (auth_type) => {
+    render(editor({ ...SERVER, auth_type }, true));
+    expect(screen.queryByRole("button", { name: /Authorize/ })).not.toBeInTheDocument();
+    expect(screen.getByText("Someone who sees the whole server can authorize it.")).toBeInTheDocument();
+  });
+
+  it("stores no token or client when a sign-in comes back to a partial view", async () => {
+    const client = { client_id: "registered", dcr_server_url: "https://example.com" };
+    const flow = { state: "s1", codeVerifier: "v", serverId: "temp", redirectUri: "/cb", flowSource: "edit", client };
+    setSecureItem("litellm-mcp-oauth-flow-state", JSON.stringify(flow));
+    setSecureItem("litellm-mcp-oauth-result", JSON.stringify({ state: "s1", code: "c" }));
+    const formValues = { ...SERVER, description: "mine", static_headers: [{ header: "X-Key", value: "[hidden]" }] };
+    setSecureItem(EDIT_OAUTH_UI_STATE_KEY, JSON.stringify({ serverId: "srv_1", formValues, opened: SERVER }));
+    render(editor(SERVER, true));
+    await waitFor(() => expect(screen.getByLabelText("Description")).toHaveValue("mine"));
+    const expected = { server_id: "srv_1", description: "mine", mcp_info: { description: "mine" } };
+    expect(await saveAndReadBody()).toEqual(expected);
+    expect(networking.exchangeMcpOAuthToken).not.toHaveBeenCalled();
+    expect(networking.storeMCPOAuthUserCredential).not.toHaveBeenCalled();
+  });
+
+  it("drops a draft that was made while the whole server was visible", async () => {
+    const info = vi.spyOn(toast, "info");
+    const formValues = { ...SERVER, url: "https://example.com/mcp", description: "old" };
+    setSecureItem(EDIT_OAUTH_UI_STATE_KEY, JSON.stringify({ serverId: "srv_1", formValues }));
+    render(editor(SERVER, true));
+    clickSave();
+    await waitFor(() => expect(info).toHaveBeenCalledWith("Nothing to save"));
+    expect(screen.getByLabelText("Description")).toHaveValue("a server");
+    expect(networking.updateMCPServer).not.toHaveBeenCalled();
+  });
+
+  it("does not try an edited header against the shortened URL", async () => {
+    render(editor({ ...SERVER, auth_type: "none" }, true));
+    fireEvent.change(screen.getByPlaceholderText("Header value"), { target: { value: "typed" } });
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(networking.testMCPToolsListRequest).not.toHaveBeenCalled();
   });
 });

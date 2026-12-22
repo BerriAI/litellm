@@ -90,7 +90,9 @@ export const buildPartialViewPayload = (
   const allowedTools = ui.hasToolAllowlistInteraction ? ui.allowedTools : before.allowedTools;
   const next = buildEditServerPayload({ ...values, ...program }, { ...ui, allowedTools });
   if (next.kind !== "ok") return next;
-  const saved = buildEditServerPayload({ ...openedValues, ...program }, before);
+  // The view shows no stdio command. Without a stand-in, the request to compare a typed one with cannot be built.
+  const command = openedValues.command || HIDDEN;
+  const saved = buildEditServerPayload({ ...openedValues, command, ...program }, before);
   if (saved.kind !== "ok") return saved;
 
   const edited = changedKeys(next.payload, saved.payload);
@@ -99,6 +101,8 @@ export const buildPartialViewPayload = (
   const sent = [...edited, ...together(SENT_TOGETHER)];
 
   const info = editedEntries(next.payload.mcp_info, saved.payload.mcp_info);
+  // With the name cleared, the builder names the server after its URL, which here may be only the host.
+  if (opened.url && info.server_name === opened.url) info.server_name = null;
   const newer = changedKeys(latest, opened).filter((key) => key !== "mcp_info");
   const newerInfo = changedKeys(latest.mcp_info, opened.mcp_info);
   const compared = [...sent, ...together(COMPARED_WITH)];

@@ -197,6 +197,16 @@ describe("buildPartialViewPayload", () => {
     expect(save({ args: ["-y"] }, { opened })).toEqual({ kind: "stdio_command_required" });
   });
 
+  it("sends a typed stdio command when the view shows none", () => {
+    const opened = { ...OPENED, transport: "stdio", url: null, command: undefined } as unknown as MCPServer;
+    expect(sent({ command: "python" }, { opened })).toEqual({ server_id: "srv", command: "python" });
+  });
+
+  it("clears the display name with the name, rather than naming the server after its shortened URL", () => {
+    const expected = { server_id: "srv", server_name: "", alias: "search", mcp_info: { server_name: null } };
+    expect(sent({ server_name: "" })).toEqual(expected);
+  });
+
   it.each([
     ["the same field", { rpm: 60 }, { rpm: 77 }],
     ["the same info", { description: "mine" }, { mcp_info: { ...OPENED.mcp_info, description: "theirs" } }],

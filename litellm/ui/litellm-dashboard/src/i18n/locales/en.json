@@ -14121,6 +14121,7 @@
         "updateFailed": "Failed to update MCP Server",
         "updateFailedWithReason": "Failed to update MCP Server: {{reason}}"
       },
+      "authorizeElsewhere": "Someone who sees the whole server can authorize it.",
       "tools": {
         "incompleteSettings": "Complete the URL, authentication, and header settings to load tools.",
         "loadFailed": "Failed to load tools",
