@@ -346,7 +346,16 @@ def test_word_timestamps_keep_speaker_labels_when_keywords_are_sent(
     model: Final = "gemini-3.5-transcribe"
     row_key: Final = f"vertex_ai/{model}"
     monkeypatch.setitem(
-        litellm.model_cost, row_key, {**litellm.model_cost[row_key], "vertex_ai_provider_config": provider_config}
+        litellm.model_cost,
+        row_key,
+        {
+            **{
+                key: value
+                for key, value in litellm.model_cost[row_key].items()
+                if key != "vertex_ai_supports_speaker_labels_with_custom_vocabulary"
+            },
+            "vertex_ai_provider_config": provider_config,
+        },
     )
     optional_params: Final = get_optional_params_transcription(
         model=model,
@@ -368,6 +377,27 @@ def test_word_timestamps_keep_speaker_labels_when_keywords_are_sent(
             "wordTimestamp": True,
             "diarization": True,
         }
+    }
+
+
+@pytest.mark.parametrize("model", ["gemini-3.5-transcribe", "gemini-3.5-transcribe-preview"])
+def test_gemini_3_5_transcribe_sends_keywords_with_word_timestamps(
+    config: VertexGeminiAudioTranscriptionConfig, model: str
+) -> None:
+    optional_params: Final = get_optional_params_transcription(
+        model=model,
+        custom_llm_provider="vertex_ai",
+        keywords=["Kubernetes"],
+        timestamp_granularities=["word"],
+    )
+    request_data: Final = config.transform_audio_transcription_request(
+        model=model,
+        audio_file=AUDIO_BYTES,
+        optional_params=optional_params,
+        litellm_params={},
+    )
+    assert request_data.data["generationConfig"] == {
+        "audioTranscriptionConfig": {"customVocabulary": ("Kubernetes",), "wordTimestamp": True, "diarization": True}
     }
 
 

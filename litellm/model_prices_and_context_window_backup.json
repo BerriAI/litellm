@@ -82388,7 +82388,11 @@
         "supported_output_modalities": [
             "text"
         ],
-        "supports_audio_input": true
+        "supports_audio_input": true,
+        "vertex_ai_provider_config": {
+            "supports_speaker_labels_with_custom_vocabulary": true
+        },
+        "vertex_ai_supports_speaker_labels_with_custom_vocabulary": true
     },
     "vertex_ai/gemini-3.5-transcribe-live-preview": {
         "input_cost_per_audio_token": 3.5e-06,
@@ -90425,7 +90429,11 @@
         "mode": "audio_transcription",
         "output_cost_per_token": 1.2e-05,
         "output_cost_per_token_batches": 6e-06,
-        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
+        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+        "vertex_ai_provider_config": {
+            "supports_speaker_labels_with_custom_vocabulary": true
+        },
+        "vertex_ai_supports_speaker_labels_with_custom_vocabulary": true
     },
     "vertex_ai/gemini-3.5-transcribe-live": {
         "input_cost_per_audio_token": 3.5e-06,
