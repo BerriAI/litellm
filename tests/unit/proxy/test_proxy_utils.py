@@ -5181,3 +5181,72 @@ async def test_refused_messages_stream_logs_only_the_refusal_when_the_client_han
     assert reservation_settled_before_the_failure_report == [False], (
         "the failure report settles the reservation at the row's cost, so a hangup must not settle it at input cost first"
     )
+
+
+@pytest.mark.asyncio
+async def test_long_chat_stream_frees_served_text_chunks_while_open_and_records_the_full_text(monkeypatch):
+    import gc
+    import weakref
+
+    from litellm.caching.caching import DualCache
+    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    class PassThroughIterator(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+            async for chunk in response:
+                yield chunk
+
+    monkeypatch.setattr(litellm, "callbacks", [PassThroughIterator()])
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="served-long-stream",
+        function_id="served-long-stream",
+    )
+    length: Final = 600
+    early_chunk: Final = asyncio.get_running_loop().create_future()
+    finish: Final = asyncio.Event()
+
+    def text_chunk(text: str, finish_reason: str | None = None) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-served",
+            model="gpt-4o-mini",
+            choices=[StreamingChoices(index=0, delta=Delta(content=text), finish_reason=finish_reason)],
+        )
+
+    async def upstream():
+        for position in range(length):
+            chunk = text_chunk(f"t{position} ")
+            if position == 5:
+                early_chunk.set_result(weakref.ref(chunk))
+            yield chunk
+        await finish.wait()
+        yield text_chunk("", finish_reason="stop")
+
+    stream: Final = ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+        response=upstream(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-1"),
+        request_data={"model": "gpt-4o-mini", "litellm_logging_obj": logging_obj},
+    )
+    for _ in range(length):
+        await anext(stream)
+    gc.collect()
+
+    assert early_chunk.result()() is None
+
+    finish.set()
+    assert len([chunk async for chunk in stream]) == 1
+
+    async def served_texts() -> object:
+        while SERVED_OUTPUT_TEXTS_KEY not in logging_obj.model_call_details:
+            await asyncio.sleep(0.01)
+        return logging_obj.model_call_details[SERVED_OUTPUT_TEXTS_KEY]
+
+    assert await asyncio.wait_for(served_texts(), timeout=5) == (
+        ServedChoiceText("".join(f"t{position} " for position in range(length))),
+    )

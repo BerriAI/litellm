@@ -13468,3 +13468,133 @@ async def test_a_bridged_chat_follow_up_round_that_fails_drops_the_fixed_margin_
 
     (logged_prompt, logged_completion, logged_cost), = recorder.billed
     assert row == pytest.approx((logged_prompt, logged_completion, logged_cost - fixed_margin))
+
+
+def _long_stream_chunk(delta: Delta, finish_reason: str | None = None) -> ModelResponseStream:
+    return ModelResponseStream(
+        id="chatcmpl-long-stream",
+        model="gpt-4o-mini",
+        choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)],
+    )
+
+
+def _tool_call_delta(position: int) -> Delta:
+    from litellm.types.utils import ChatCompletionDeltaToolCall, Function
+
+    return Delta(
+        tool_calls=[
+            ChatCompletionDeltaToolCall(
+                id="call_long" if position == 0 else None,
+                function=Function(name="lookup" if position == 0 else None, arguments=f"{position},"),
+                type="function",
+                index=0,
+            )
+        ]
+    )
+
+
+async def _drained(wrapper: CustomStreamWrapper, sync_mode: bool) -> tuple[ModelResponseStream, ...]:
+    return tuple(wrapper) if sync_mode else tuple([chunk async for chunk in wrapper])
+
+
+@pytest.mark.parametrize("role", [None, "assistant"], ids=["role_once", "role_on_every_chunk"])
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_long_text_stream_holds_few_chunks_and_logs_the_same_text(
+    logging_obj: Logging, sync_mode: bool, role: str | None
+) -> None:
+    length: Final = 3000
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                *(
+                    _long_stream_chunk(
+                        Delta(role=role, content=f"c{i} ")
+                        if i % 3 == 0
+                        else Delta(role=role, reasoning_content=f"r{i} ")
+                    )
+                    for i in range(length)
+                ),
+                _long_stream_chunk(Delta(), finish_reason="stop"),
+            ]
+        ),
+        model="gpt-4o-mini",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+
+    emitted: Final = await _drained(wrapper, sync_mode)
+    logged: Final = litellm.stream_chunk_builder(chunks=wrapper.chunks)
+
+    assert len(emitted) == length + 1
+    assert len(wrapper.chunks) < length // 4
+    assert logged is not None
+    assert logged.choices[0].message.content == "".join(f"c{i} " for i in range(length) if i % 3 == 0)
+    assert logged.choices[0].message.reasoning_content == "".join(f"r{i} " for i in range(length) if i % 3 != 0)
+    assert logged.choices[0].finish_reason == "stop"
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_long_stream_keeps_tool_call_chunks_between_text_in_order(logging_obj: Logging, sync_mode: bool) -> None:
+    text_length: Final = 600
+    tool_length: Final = 600
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                *(_long_stream_chunk(Delta(content=f"a{i} ")) for i in range(text_length)),
+                *(_long_stream_chunk(_tool_call_delta(i)) for i in range(tool_length)),
+                _long_stream_chunk(Delta(), finish_reason="tool_calls"),
+            ]
+        ),
+        model="gpt-4o-mini",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+
+    await _drained(wrapper, sync_mode)
+    logged: Final = litellm.stream_chunk_builder(chunks=wrapper.chunks)
+
+    assert sum(1 for chunk in wrapper.chunks if chunk.choices and chunk.choices[0].delta.tool_calls) == tool_length
+    assert logged is not None
+    assert logged.choices[0].message.content == "".join(f"a{i} " for i in range(text_length))
+    tool_calls: Final = logged.choices[0].message.tool_calls
+    assert tool_calls is not None
+    assert (tool_calls[0].id, tool_calls[0].function.name) == ("call_long", "lookup")
+    assert tool_calls[0].function.arguments == "".join(f"{i}," for i in range(tool_length))
+
+
+def test_compacting_chunk_list_keeps_the_served_and_logged_text_and_passes_other_items_through() -> None:
+    from litellm.litellm_core_utils.served_output_texts import served_stream_output_texts
+    from litellm.litellm_core_utils.streaming_handler import CompactingChunkList
+
+    chat_chunks: Final = (
+        _long_stream_chunk(Delta(role="assistant", content="")),
+        *(
+            _long_stream_chunk(
+                Delta(role="assistant", content=f"c{i} ") if i % 2 else Delta(role="assistant", reasoning_content=f"r{i} ")
+            )
+            for i in range(700)
+        ),
+        _long_stream_chunk(Delta(refusal="cannot help with that")),
+        *(_long_stream_chunk(Delta(content=f"d{i} ")) for i in range(300)),
+        _long_stream_chunk(Delta(), finish_reason="stop"),
+    )
+    folded: Final = CompactingChunkList[ModelResponseStream]()
+    for chunk in chat_chunks:
+        folded.append(chunk)
+    other_items: Final = (b"event: ping\n\n", {"type": "content_block_delta"}) * 300
+    kept: Final = CompactingChunkList[object]()
+    for item in other_items:
+        kept.append(item)
+
+    expected: Final = litellm.stream_chunk_builder(chunks=list(chat_chunks))
+    logged: Final = litellm.stream_chunk_builder(chunks=list(folded))
+    assert len(folded) < len(chat_chunks) // 4
+    assert served_stream_output_texts(folded) == served_stream_output_texts(chat_chunks)
+    assert served_stream_output_texts(folded) is not None
+    assert expected is not None
+    assert logged is not None
+    assert (logged.choices[0].message.content, logged.choices[0].message.reasoning_content) == (
+        expected.choices[0].message.content,
+        expected.choices[0].message.reasoning_content,
+    )
+    assert all(kept_item is item for kept_item, item in zip(kept, other_items, strict=True))

@@ -20,6 +20,7 @@ from collections.abc import (
     Sized,
 )
 from dataclasses import dataclass
+from itertools import chain, groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn, ParamSpec, Protocol, TypeVar, cast, runtime_checkable
 
@@ -443,6 +444,111 @@ def _skips_stream_fallback(status_code: int | None) -> bool:
     return status_code is not None and 400 <= status_code < 500 and status_code != 429
 
 
+_COMPACT_CHUNKS_EVERY: Final = 256
+_COMPACT_KEEP_TAIL: Final = 2
+_TEXT_RUN_DELTA_FIELDS: Final = frozenset({"content", "reasoning_content", "role"})
+_MIRRORED_CHOICE_KEYS: Final = frozenset({"index", "delta", "finish_reason", "logprobs"})
+_CHUNK_CREATED_AT: Final = "created_at"
+
+
+_ChunkT = TypeVar("_ChunkT")
+
+
+def _holds_set_extras(model: BaseModel, mirrored: frozenset[str] = frozenset()) -> bool:
+    extras: Final[Mapping[str, object]] = model.__pydantic_extra__ or {}
+    return any(value is not None and key not in mirrored for key, value in extras.items())
+
+
+def _is_text_field(name: str, value: object) -> bool:
+    if name in _TEXT_RUN_DELTA_FIELDS:
+        return value is None or isinstance(value, str)
+    return not value
+
+
+def _is_text_only_chunk(chunk: ModelResponseStream) -> bool:
+    if getattr(chunk, "usage", None) is not None or chunk.provider_specific_fields or _holds_set_extras(chunk):
+        return False
+    if len(chunk.choices) != 1:
+        return False
+    choice: Final = chunk.choices[0]
+    delta_fields: Final[Iterator[tuple[str, object]]] = iter(choice.delta)
+    return (
+        choice.index == 0
+        and choice.finish_reason is None
+        and choice.logprobs is None
+        and not _holds_set_extras(choice, _MIRRORED_CHOICE_KEYS)
+        and all(_is_text_field(name, value) for name, value in delta_fields)
+    )
+
+
+def _created_at(chunk: ModelResponseStream) -> object:
+    return (get_hidden_params(chunk) or {}).get(_CHUNK_CREATED_AT)
+
+
+def _text_run_key(chunk: object) -> tuple[object, ...]:
+    if not isinstance(chunk, ModelResponseStream) or not _is_text_only_chunk(chunk):
+        return (id(chunk),)
+    hidden: Final[Mapping[str, object]] = get_hidden_params(chunk) or {}
+    role: Final = chunk.choices[0].delta.role
+    return (chunk.id, chunk.model, chunk.system_fingerprint, role, without(hidden, _CHUNK_CREATED_AT))
+
+
+def _joined_text(run: Sequence[ModelResponseStream], name: str) -> str | None:
+    texts: Final = tuple(text for chunk in run if isinstance(text := getattr(chunk.choices[0].delta, name, None), str))
+    return "".join(texts) if texts else None
+
+
+def _arrived_in_order(run: Sequence[ModelResponseStream]) -> bool:
+    stamps: Final = tuple(_created_at(chunk) for chunk in run)
+    if all(stamp is None for stamp in stamps):
+        return True
+    numbers: Final = tuple(stamp for stamp in stamps if isinstance(stamp, int | float))
+    return len(numbers) == len(stamps) and all(
+        earlier <= later for earlier, later in zip(numbers, numbers[1:], strict=False)
+    )
+
+
+def _folded_text_run(run: tuple[_ChunkT, ...]) -> tuple[_ChunkT, ...]:
+    first: Final = run[0]
+    text_chunks: Final = tuple(chunk for chunk in run if isinstance(chunk, ModelResponseStream))
+    if len(run) == 1 or not isinstance(first, ModelResponseStream) or len(text_chunks) != len(run):
+        return run
+    if not _arrived_in_order(text_chunks):
+        return run
+    delta: Final = Delta(
+        role=first.choices[0].delta.role,
+        content=_joined_text(text_chunks, "content"),
+        reasoning_content=_joined_text(text_chunks, "reasoning_content"),
+    )
+    return (first.model_copy(update={"choices": [StreamingChoices(index=0, delta=delta, finish_reason=None)]}),)
+
+
+class CompactingChunkList(list[_ChunkT]):
+    """A list of streamed chunks that folds each run of plain text chunks into one chunk as it grows.
+
+    Readers that rebuild the response or its text from the list get the same result, while a long stream
+    holds a few chunks instead of one per token. The first chunk and the newest ones are left as they arrived,
+    since readers take hidden params from the first and compare the last two for repetition.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._compacted_until = 1
+
+    def append(self, chunk: _ChunkT) -> None:
+        super().append(chunk)
+        end: Final = len(self) - _COMPACT_KEEP_TAIL
+        if end - self._compacted_until < _COMPACT_CHUNKS_EVERY:
+            return
+        folded: Final = tuple(
+            chain.from_iterable(
+                _folded_text_run(tuple(run)) for _, run in groupby(self[self._compacted_until : end], key=_text_run_key)
+            )
+        )
+        self[self._compacted_until : end] = folded
+        self._compacted_until += len(folded)
+
+
 def is_async_iterable(obj: object) -> bool:
     """
     Check if an object is an async iterable (can be used with 'async for').
@@ -782,7 +888,7 @@ class CustomStreamWrapper:
         self.tool_call = False
         self.tool_call_choice_indices: frozenset[int] = frozenset()
         # keep track of the returned chunks - used for calculating the input/output tokens for stream options
-        self.chunks: list[ModelResponseStream] = []
+        self.chunks: list[ModelResponseStream] = CompactingChunkList()  # mutable-ok: appended to as chunks arrive
         self._repeated_messages_count = 1
         self.is_function_call = self.check_is_function_call(logging_obj=logging_obj)
         self.created: int | None = None
