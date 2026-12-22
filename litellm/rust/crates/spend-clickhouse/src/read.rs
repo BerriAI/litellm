@@ -186,7 +186,8 @@ macro_rules! scan_window {
         concat!(
             "((",
             window!(),
-            ") OR ({search_all_time:UInt8} = 1 AND request_id = {search:String}))"
+            ") OR ({has_search:UInt8} = 1 AND {search_all_time:UInt8} = 1 \
+             AND request_id = {search:String}))"
         )
     };
 }

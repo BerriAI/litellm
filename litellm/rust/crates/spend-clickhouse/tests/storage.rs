@@ -462,6 +462,10 @@ fn total(body: &str) -> u64 {
     |filter: &mut SpendLogFilter| { filter.has_search = 1; filter.search = "req-e".into() },
     &[]
 )]
+#[case::all_time_without_a_search_stays_in_the_window(
+    |filter: &mut SpendLogFilter| { filter.search_all_time = 1; filter.search = "req-e".into() },
+    &["req-d", "req-b", "req-c", "req-a"]
+)]
 #[case::search_other_columns_stay_in_the_window_when_all_time(
     |filter: &mut SpendLogFilter| { filter.has_search = 1; filter.search_all_time = 1; filter.search = "team-2".into() },
     &["req-b"]
