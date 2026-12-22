@@ -142,8 +142,17 @@ async fn hashicorp_handler_resolves_found_missing_and_failed_values() {
     ));
 }
 
+#[rstest::rstest]
+#[case::field_of_the_primary_secret(Some("provider-keys"), "WANTED_KEY", Some("from-primary"))]
+#[case::field_missing_from_the_primary_secret(Some("provider-keys"), "ABSENT_KEY", None)]
+#[case::no_primary_secret(None, "WANTED_KEY", Some("own-secret"))]
+#[case::blank_primary_secret(Some(""), "WANTED_KEY", Some("own-secret"))]
 #[tokio::test]
-async fn hashicorp_handler_reads_references_from_the_primary_secret_when_one_is_configured() {
+async fn hashicorp_handler_reads_references_from_the_primary_secret_when_one_is_configured(
+    #[case] primary_secret_name: Option<&str>,
+    #[case] reference: &str,
+    #[case] expected: Option<&str>,
+) {
     use std::sync::Arc;
 
     use litellm_env::Lookup;
@@ -202,38 +211,23 @@ async fn hashicorp_handler_reads_references_from_the_primary_secret_when_one_is_
         )
         .unwrap(),
     );
-    let primary = KeyManagementSettings {
-        primary_secret_name: Some("provider-keys".into()),
+    let settings = KeyManagementSettings {
+        primary_secret_name: primary_secret_name.map(str::to_owned),
         ..Default::default()
     };
-    let read = |name: &'static str, settings: KeyManagementSettings| {
-        let manager = manager.clone();
-        async move {
-            match litellm_secrets::get_secret_from_manager(&manager, name, &settings, &|_: &str| {
-                None
-            })
-            .await
-            .unwrap()
-            {
-                Some(Secret::String(value)) => Some(value.expose().to_owned()),
-                _ => None,
-            }
-        }
+
+    let read = match litellm_secrets::get_secret_from_manager(
+        &manager,
+        reference,
+        &settings,
+        &|_: &str| None,
+    )
+    .await
+    .unwrap()
+    {
+        Some(Secret::String(value)) => Some(value.expose().to_owned()),
+        _ => None,
     };
 
-    assert_eq!(
-        read("WANTED_KEY", primary.clone()).await.as_deref(),
-        Some("from-primary")
-    );
-    assert_eq!(read("ABSENT_KEY", primary).await, None);
-    for unset in [None, Some(String::new())] {
-        let settings = KeyManagementSettings {
-            primary_secret_name: unset,
-            ..Default::default()
-        };
-        assert_eq!(
-            read("WANTED_KEY", settings).await.as_deref(),
-            Some("own-secret")
-        );
-    }
+    assert_eq!(read.as_deref(), expected);
 }
