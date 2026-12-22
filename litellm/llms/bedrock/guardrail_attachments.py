@@ -140,20 +140,17 @@ def _messages_and_classifier(
         return _mappings(data.get("messages")), _classify_anthropic_block, _anthropic_tool_result_blocks
     if call_type in _RESPONSES_CALL_TYPES:
         return _mappings(data.get("input")), _classify_openai_block, _no_nested_blocks
-    if call_type == CallTypes.allm_passthrough_route.value and _is_bedrock_converse(data):
+    if call_type == CallTypes.allm_passthrough_route.value and data.get("custom_llm_provider") == "bedrock":
         body: Final = data.get("data")
-        messages: Final = _mappings(body.get("messages") if _is_mapping(body) else None)
-        return messages, _classify_converse_block, _converse_tool_result_blocks
+        endpoint: Final = data.get("endpoint")
+        if _is_mapping(body) and isinstance(endpoint, str):
+            action: Final = endpoint.rstrip("/").rsplit("/", 1)[-1]
+            messages: Final = _mappings(body.get("messages"))
+            if action in _CONVERSE_ACTIONS:
+                return messages, _classify_converse_block, _converse_tool_result_blocks
+            if action in {"invoke", "invoke-with-response-stream"} and isinstance(body.get("anthropic_version"), str):
+                return messages, _classify_invoke_block, _anthropic_tool_result_blocks
     return (), _classify_nothing, _no_nested_blocks
-
-
-def _is_bedrock_converse(data: Mapping[str, object]) -> bool:
-    endpoint: Final = data.get("endpoint")
-    return (
-        data.get("custom_llm_provider") == "bedrock"
-        and isinstance(endpoint, str)
-        and endpoint.rstrip("/").rsplit("/", 1)[-1] in _CONVERSE_ACTIONS
-    )
 
 
 def _is_mapping(value: object) -> TypeGuard[Mapping[str, object]]:  # guard-ok: isinstance narrows correctly; predicate is trivially correct  # fmt: skip
@@ -257,6 +254,18 @@ def _classify_openai_block(block: Mapping[str, object]) -> _Classified:
     if isinstance(block_type, str) and block_type in _OPENAI_UNSCANNABLE_TYPES:
         return _Unscannable(block_type)
     return None
+
+
+def _classify_invoke_block(block: Mapping[str, object]) -> _Classified:
+    if block.get("type") != "search_result":
+        return _classify_anthropic_block(block)
+    parts: Final = (
+        block.get("source"),
+        block.get("title"),
+        *(part.get("text") for part in _mappings(block.get("content"))),
+    )
+    text: Final = "\n".join(part for part in parts if isinstance(part, str) and part)
+    return _DocumentText(text) if text else None
 
 
 def _classify_anthropic_block(block: Mapping[str, object]) -> _Classified:

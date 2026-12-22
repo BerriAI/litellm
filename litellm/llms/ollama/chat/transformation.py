@@ -1,6 +1,8 @@
 import json
+import os
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
@@ -42,10 +44,13 @@ from litellm.litellm_core_utils.prompt_templates.tool_call_json_repair import (
     salvage_concatenated_tool_arguments,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE
+from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
-from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
+from litellm.llms.ollama.common_utils import with_bearer_authorization
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.ollama import (
     OllamaChatCompletionMessage,
     OllamaToolCall,
@@ -59,7 +64,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.utils import ModelResponse, ModelResponseStream
 
-from ..common_utils import OllamaError, ollama_think
+from ..common_utils import OllamaError, ollama_think, reject_input_audio
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -253,6 +258,7 @@ class OllamaChatConfig(BaseConfig):
             "temperature",
             "seed",
             "frequency_penalty",
+            "presence_penalty",
             "stop",
             "tools",
             "tool_choice",
@@ -289,8 +295,8 @@ class OllamaChatConfig(BaseConfig):
                 optional_params["seed"] = value
             if param == "top_p":
                 optional_params["top_p"] = value
-            if param == "frequency_penalty":
-                optional_params["repeat_penalty"] = value
+            if param in {"frequency_penalty", "presence_penalty"}:
+                optional_params[param] = value
             if param == "stop":
                 optional_params["stop"] = value
             if param == "response_format" and isinstance(value, dict) and value.get("type") == "json_object":
@@ -360,6 +366,7 @@ class OllamaChatConfig(BaseConfig):
         function_name: Final = optional_params.pop("function_name", None)
         litellm_params["function_name"] = function_name
         tools: Final = optional_params.pop("tools", None)
+        reject_input_audio("ollama_chat", messages, litellm_params)
 
         split_ids_by_message: Final = split_tool_use_ids_per_message(
             messages, concatenated_argument_object_count, str, "_"
@@ -515,7 +522,12 @@ class OllamaChatConfig(BaseConfig):
         model_response.created = int(time.time())
         model_response.model = "ollama_chat/" + model
         set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "ollama_chat/")
-        prompt_tokens: Final = response_fields.get("prompt_eval_count", litellm.token_counter(messages=messages))
+        prompt_eval_count: Final = response_fields.get("prompt_eval_count")
+        prompt_tokens: Final = (
+            prompt_eval_count
+            if prompt_eval_count is not None
+            else litellm.token_counter(messages=without_input_audio(messages))
+        )
         completion_tokens: Final = response_fields.get(
             "eval_count",
             litellm.token_counter(text=response_json["message"]["content"]),
@@ -550,6 +562,18 @@ class OllamaChatConfig(BaseConfig):
             json_mode=json_mode,
         )
 
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        api_key: Final = target.api_key or litellm.ollama_key or os.environ.get("OLLAMA_API_KEY") or litellm.api_key
+        return replace(
+            target,
+            api_base=litellm.api_base
+            or target.api_base
+            or get_secret_str("OLLAMA_API_BASE")
+            or "http://localhost:11434",
+            api_key=api_key,
+            headers=with_bearer_authorization(target.headers, api_key),
+        )
+
 
 def _done_chunk_usage(chunk: Mapping[str, object]) -> ChatCompletionUsageBlock | None:
     prompt_eval_count: Final = chunk.get("prompt_eval_count")
@@ -561,6 +585,16 @@ def _done_chunk_usage(chunk: Mapping[str, object]) -> ChatCompletionUsageBlock |
         completion_tokens=eval_count,
         total_tokens=prompt_eval_count + eval_count,
     )
+
+
+def _raise_error_sent_in_chunk(chunk: Mapping[str, object]) -> None:
+    error: Final = chunk.get("error")
+    if error is not None:
+        raise OllamaError(
+            message=str(error),
+            status_code=500,
+            headers={"Content-Type": "application/json"},
+        )
 
 
 class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
@@ -579,6 +613,7 @@ class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
             return False
 
     def chunk_parser(self, chunk: dict) -> ModelResponseStream:
+        _raise_error_sent_in_chunk(cast("Mapping[str, object]", chunk))  # cast-ok: a decoded JSON object
         try:
             """
             Expected chunk format:

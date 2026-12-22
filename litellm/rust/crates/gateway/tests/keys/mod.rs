@@ -4,22 +4,19 @@
 // Shared across test targets; each target uses a different subset.
 #![allow(dead_code)]
 
-use std::{
-    str::FromStr,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
 };
 
-use litellm_db::{Endpoint, Observer, PoolLimits, Pools, QueryEvent, SslMode};
+use litellm_db::{ConnectOptions, Observer, PoolLimits, Pools, QueryEvent, SslMode};
 use litellm_db_testing::MigratedPostgres;
 use litellm_gateway_auth_core::Token;
 use litellm_redis_store::auth_cache::{AuthCache, Settings};
 use litellm_repositories::Database;
 use litellm_secret_value::SecretValue;
 use serde_json::{Value, json};
-use sqlx::postgres::PgConnectOptions;
+use url::Url;
 
 /// The table columns of a key generated with no parameters, as `/key/generate` stores it.
 const PLAIN: &str = include_str!("plain.json");
@@ -137,6 +134,17 @@ impl Held {
         statements.execute(self.postgres.pool()).await.unwrap();
     }
 
+    pub async fn recorded_spend(&self) -> Vec<f64> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture query over the migrated database"
+        )]
+        sqlx::query_scalar(r#"SELECT spend FROM "LiteLLM_SpendLogs""#)
+            .fetch_all(self.postgres.pool())
+            .await
+            .unwrap()
+    }
+
     /// Every `LiteLLM_UserTable` row, each as an object of its columns.
     pub async fn users(&self) -> Vec<Value> {
         #[expect(
@@ -160,6 +168,24 @@ impl Held {
         )));
         statement.execute(&mut *transaction).await.unwrap();
         transaction
+    }
+
+    /// Ends the connection of every read waiting on a lock of `table`, as a database that goes
+    /// away mid-read does.
+    pub async fn end_reads_waiting_on(&self, table: &str) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture statements are outside the compile-checked query set"
+        )]
+        let statement = sqlx::query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND position($1 in query) > 0",
+        );
+        statement
+            .bind(table)
+            .execute(self.postgres.pool())
+            .await
+            .unwrap();
     }
 
     /// Where a config names this database, as `general_settings.database_url`.
@@ -186,29 +212,31 @@ pub fn memory_cache() -> Arc<AuthCache> {
 /// A database nothing listens on, whose every read fails.
 pub fn unreachable() -> Database {
     connected(
-        "postgres://postgres:postgres@127.0.0.1:1/postgres",
+        "postgres://postgres@127.0.0.1:1/postgres",
         Arc::<KeyReads>::default(),
     )
 }
 
 fn connected(url: &str, events: Arc<KeyReads>) -> Database {
-    let options = PgConnectOptions::from_str(url).unwrap();
-    let endpoint = Endpoint {
-        host: options.get_host().to_owned(),
-        port: options.get_port(),
+    let options = Url::parse(url).unwrap();
+    let endpoint = ConnectOptions {
+        host: options.host_str().unwrap().to_owned(),
+        port: options.port().unwrap(),
         socket: None,
         username: "postgres".to_owned(),
-        password: Some(SecretValue::new("postgres")),
+        password: options.password().map(SecretValue::new),
         database: "postgres".to_owned(),
         ssl_mode: SslMode::Disable,
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
+        schema: None,
         options: Vec::new(),
         statement_cache_capacity: 100,
         pool: PoolLimits {
             max_connections: 2,
             acquire_timeout_seconds: Some(2.0),
+            connect_timeout_seconds: Some(5.0),
             idle_timeout_seconds: None,
             socket_timeout_seconds: None,
         },

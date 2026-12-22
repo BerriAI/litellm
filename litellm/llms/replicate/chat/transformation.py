@@ -16,6 +16,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     custom_prompt,
     prompt_factory,
 )
+from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, Usage
@@ -277,7 +278,7 @@ class ReplicateConfig(BaseConfig):
             model_response.choices[0].message.content = response_str
 
         # Calculate usage
-        prompt_tokens: Final = token_counter(model=model, messages=messages)
+        prompt_tokens: Final = token_counter(model=model, messages=without_input_audio(messages))
         completion_tokens: Final = token_counter(
             model=model,
             text=response_str,

@@ -8,10 +8,14 @@ NON_SDK_SOURCE_DIRS: Final = frozenset(
 )
 
 IGNORE_FUNCTIONS = [
+    "_with_turns_before_missed_lookups",  # DEFAULT_MAX_RECURSE_DEPTH bound, and each call grows the path it has read.
     "_with_original_numbers",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper values keep the guardrail's decoded JSON.
     "with_sanitized_schema_at",  # depth is len(path), a literal tuple of at most two keys at every call site.
+    "_with_setting",  # depth is len(path), a literal tuple of at most four keys in zoom_ai's _ZOOM_SETTINGS.
     "check_opaque_inference_controls",  # DEFAULT_MAX_RECURSE_DEPTH bound, rejects unchecked nesting with HTTP 403.
     "_json_cost",  # bounded at depth 32 and consumed under byte/node limits.
+    "_without_path",  # depth is len(loc) of a ResponseAPIUsage validation error, at most its three nesting levels.
+    "_usage_keeping_valid_fields",  # each call drops at least one key the usage mapping holds, so it ends once valid.
     "_ids_to_walk",  # cache key walker, bounded at _REPR_WALK_MAX_DEPTH (32) with a cycle guard.
     "_level_holds_large_str",  # cache key walker, bounded at _REPR_WALK_MAX_DEPTH (32) with a cycle guard.
     "_compact_actor_value",
@@ -45,7 +49,8 @@ IGNORE_FUNCTIONS = [
     "_value_with_masks",  # walks a tree _node_blocks already admitted within the depth bound.
     "_extract_media_nodes",  # max depth set (_MAX_DEPTH, 10).
     "remove_json_schema_refs",  # max depth set.,
-    "_convert_schema_types",  # max depth set.,
+    "_convert_schema_types_within",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH) and anyOf merge growth capped.
+    "_narrowed_schema",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH).
     "_fix_enum_empty_strings",  # max depth set.,
     "get_access_token",  # max depth set.,
     "_redact_base64",  # max depth set.
@@ -53,7 +58,9 @@ IGNORE_FUNCTIONS = [
     "_read_all_bytes",  # max depth set.
     "_fix_enum_types",  # max depth set.
     "_without_credential_fields",  # DEFAULT_MAX_RECURSE_DEPTH bound, drops the containers past it from the span.
+    "_without_nul",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper values reach CrowdStrike AIDR unchanged.
     "_pin_scalar_consts",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); leaves the subtree past the cap untouched.
+    "_replace_boolean_subschemas",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); leaves the subtree past the cap untouched.
     "_collect_argument_paths",  # max depth set.
     "_split_text",  # max depth set.
     "_mask_sequence",  # max depth set.
@@ -121,12 +128,15 @@ IGNORE_FUNCTIONS = [
     "_gemini_wire_value",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns the subtree as plain JSON at the cap.
     "_cause_chain",  # openai common_utils: max depth set (_LONGEST_CAUSE_CHAIN links of __cause__ / __context__).
     "_context_chain",  # router_rust core: max depth set (_LONGEST_CONTEXT_CHAIN links of __context__).
-    "_schema_rejection",  # cohere v2 response_format schema check: max depth set (_SCHEMA_DEPTH_CHECKED); returns a rejection at the cap.
+    "_checked_schema_nodes",  # cohere v2 schema checks: max depth set (_SCHEMA_DEPTH_CHECKED); stops walking at the cap.
+    "_data_holds_ref",  # cohere v2 schema inlining: max depth set (_SCHEMA_DEPTH_CHECKED); counts as holding a $ref past the cap.
     "_without_token_data",  # guardrail fingerprint: max depth set (DEFAULT_MAX_RECURSE_DEPTH); hashes the subtree as is at the cap.
     "_nests_deeper_than",  # vertex batch json_schema depth check: max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns True at the cap.
     "_schema_json_bytes",  # vertex batch json_schema filler size: walks a filler copied from a schema _nests_deeper_than already capped.
     "_holds_schema_lists",  # vertex batch json_schema union check: max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns True at the cap.
     "_filler_skeleton",  # vertex batch json_schema filler: copies part of a schema _nests_deeper_than already capped at DEFAULT_MAX_RECURSE_DEPTH.
+    "_fits_schema",  # bedrock json_schema answer check: max depth set (DEFAULT_MAX_RECURSE_DEPTH calls), plus levels, a step budget and a seen-$ref cycle guard; fits at each cap.
+    "_frozen",  # agent_snapshot: max depth set (MAX_NESTING_DEPTH=128); fails closed by raising ValueError at the cap.
 ]
 
 

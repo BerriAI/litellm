@@ -8,8 +8,9 @@ the same precedence and the same oddities. Nothing here reads a Python router.
 """
 
 import dataclasses
+import math
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
-from functools import partial
+from functools import cache, partial
 from itertools import product
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
@@ -30,11 +31,13 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     clientside_credential_keys,
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     is_clientside_credential,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    uses_claude_subscription,
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
 from litellm.litellm_core_utils.get_litellm_params import SUPPLEMENTAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider, inferred_provider
+from litellm.litellm_core_utils.per_call_pricing import model_info_with_request_prices
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
 from litellm.litellm_core_utils.request_timeout_resolver import get_service_tier_timeout
 from litellm.litellm_core_utils.routing_common_utils import (
@@ -51,7 +54,9 @@ from litellm.router_strategy.tag_based_routing import (
     tags_with_serving_deployment_tags,
 )
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
+    carries_tpm_counts_cached_tokens,
     deployment_has_io_token_limits,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    model_info_with_tpm_counts_cached_tokens,
     refund_stale_reservation_before_retry,
     set_io_token_rate_limit_request_kwargs,
 )
@@ -436,6 +441,41 @@ def stream_timeout(shaping: Shaping, kwargs: Mapping[str, object], data: Mapping
     )
 
 
+def _stream_ttft_seconds(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        seconds: Final = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
+
+
+def is_requested_stream_ttft_timeout(value: object) -> bool:
+    """Only a positive finite number overrides the deployment value, as a request's ``stream_timeout`` does."""
+    return _stream_ttft_seconds(value) is not None
+
+
+@cache
+def _warn_unusable_deployment_stream_ttft_timeout(value: str) -> None:
+    verbose_router_logger.warning(
+        "stream_ttft_timeout=%s is not a positive number of seconds, so streams on this deployment have no "
+        "first-output deadline",
+        value,
+    )
+
+
+def stream_ttft_timeout(kwargs: Mapping[str, object], deployment_params: Mapping[str, object]) -> float | None:
+    requested: Final = _stream_ttft_seconds(kwargs.get("stream_ttft_timeout"))
+    if requested is not None:
+        return requested
+    configured: Final = deployment_params.get("stream_ttft_timeout")
+    seconds: Final = _stream_ttft_seconds(configured)
+    if seconds is None and configured is not None:
+        _warn_unusable_deployment_stream_ttft_timeout(repr(configured))
+    return seconds
+
+
 def non_stream_timeout(shaping: Shaping, kwargs: Mapping[str, object], data: Mapping[str, object]) -> object:
     """``_get_non_stream_timeout``."""
     return (
@@ -748,6 +788,7 @@ def update_kwargs_with_deployment(
     if kwargs.pop(_EFFORT_NONE_TIER_PIN_KWARG, False) and kwargs.get("reasoning_effort") == "none":
         _drop_clear_thinking_edits_the_deployment_cannot_keep(deployment, kwargs, shaping.host)
     kwargs.pop("daily_reset_time", None)
+    kwargs.pop("tpm_counts_cached_tokens", None)
     defaults: Final = shaping.default_litellm_params
     merge_tools_from_deployment(deployment_params, kwargs, defaults)
 
@@ -768,6 +809,10 @@ def update_kwargs_with_deployment(
                 function_name,
             )
         )
+    model_info = model_info_with_tpm_counts_cached_tokens(  # rebind-ok: rebound as the Python router rebinds it
+        deployment_params, model_info
+    )
+    call_model_info: Final = model_info_with_request_prices(model_info, kwargs)
 
     metadata_variable_name: Final = get_router_metadata_variable_name(function_name=function_name)
     routing: Final = deployment.get(KUBERNETES_POD_ROUTING_KEY)
@@ -785,6 +830,12 @@ def update_kwargs_with_deployment(
     other_bucket_metadata: Final = kwargs.get(other_bucket)
     if isinstance(other_bucket_metadata, Mapping) and KUBERNETES_POD_ROUTING_KEY in other_bucket_metadata:
         kwargs[other_bucket] = {**as_dict(other_bucket_metadata), KUBERNETES_POD_ROUTING_KEY: routing}  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
+    if carries_tpm_counts_cached_tokens(kwargs.get(other_bucket)):
+        caller_metadata: Final = as_dict(kwargs.get(other_bucket))
+        kwargs[other_bucket] = {  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
+            **caller_metadata,
+            "model_info": model_info_with_tpm_counts_cached_tokens({}, as_dict(caller_metadata.get("model_info"))),
+        }
 
     if usage is not None:
         refund_stale_reservation_before_retry(usage, kwargs)  # pyright: ignore[reportArgumentType]  # the request's kwargs dict
@@ -818,6 +869,17 @@ def update_kwargs_with_deployment(
     from litellm.llms.github_copilot.per_user_auth import github_copilot_per_user_credential_name
 
     if (
+        "litellm_credential_name" in kwargs
+        and kwargs["litellm_credential_name"] != credential_name
+        and uses_claude_subscription(deployment_params)
+    ):
+        raise litellm_exceptions.BadRequestError(
+            message="litellm_credential_name cannot be overridden on a Claude subscription deployment",
+            model=str(deployment_model_name),
+            llm_provider="anthropic",
+        )
+
+    if (
         app_config(deployment_params) is not None
         and "litellm_credential_name" in kwargs
         and kwargs["litellm_credential_name"] != credential_name
@@ -842,9 +904,12 @@ def update_kwargs_with_deployment(
         )
 
     kwargs["model_info"] = (  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
-        model_info
+        call_model_info
     )
     _set_timeouts(shaping, deployment_params, kwargs, function_name, splits_stream_timeout)
+    ttft_timeout: Final = stream_ttft_timeout(kwargs, deployment_params)
+    if kwargs.get("stream") and ttft_timeout is not None:
+        kwargs["stream_ttft_timeout"] = ttft_timeout  # rebind-ok: the attempt's kwargs are shaped in place
 
     if router_config_requests_stream_usage(kwargs, (deployment_params, defaults)):
         kwargs[  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them

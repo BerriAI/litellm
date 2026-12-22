@@ -11,9 +11,19 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import PurePosixPath
 from types import MappingProxyType
-from typing import Annotated, Final, NamedTuple, Protocol, TypeAlias, TypedDict, TypeVar, cast, overload
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Final,
+    NamedTuple,
+    Protocol,
+    TypeAlias,
+    TypedDict,
+    TypeVar,
+    cast,
+    overload,
+)
 
-from jinja2.sandbox import ImmutableSandboxedEnvironment
 from pydantic import BaseModel, BeforeValidator, ConfigDict, TypeAdapter, ValidationError, model_validator
 from pydantic_core import ErrorDetails, PydanticCustomError
 
@@ -91,6 +101,10 @@ from .common_utils import (
 )
 from .image_handling import convert_url_to_base64, is_pdf_media_type
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
+from .tool_call_json_repair import parse_tool_call_arguments_object
+
+if TYPE_CHECKING:
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 
 def default_pt(messages):
@@ -242,6 +256,7 @@ def _handle_ollama_system_message(messages: Sequence[AllMessageValues], prompt: 
 _OLLAMA_USER_ROLES: Final = frozenset({"user", "tool", "function"})
 _DECODED_JSON: Final = TypeAdapter(object)
 _TOOL_SCHEMA: Final = TypeAdapter(dict[str, object])
+_OBJECT_LIST: Final = TypeAdapter(list[object])
 
 
 def _ollama_bad_message(model: str, message: AllMessageValues, msg_i: int, detail: str) -> "litellm.BadRequestError":
@@ -474,7 +489,7 @@ def phind_codellama_pt(messages):
 
 
 def _render_chat_template(
-    env: ImmutableSandboxedEnvironment,
+    env: "ImmutableSandboxedEnvironment",
     chat_template: str,
     bos_token: str,
     eos_token: str,
@@ -665,6 +680,8 @@ def _fetch_and_extract_template(
 
 async def ahf_chat_template(model: str, messages: Sequence[Mapping[str, object]], chat_template: str | None = None):
     """HuggingFace chat template (async version)"""
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
     from litellm.litellm_core_utils.prompt_templates.huggingface_template_handler import (
         aget_chat_template_file,
         aget_tokenizer_config,
@@ -692,6 +709,8 @@ async def ahf_chat_template(model: str, messages: Sequence[Mapping[str, object]]
 
 def hf_chat_template(model: str, messages: Sequence[Mapping[str, object]], chat_template: str | None = None):
     """HuggingFace chat template (sync version)"""
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
     from litellm.litellm_core_utils.prompt_templates.huggingface_template_handler import (
         get_chat_template_file,
         get_tokenizer_config,
@@ -1251,8 +1270,6 @@ def infer_protocol_value(
 
 def _parsed_gemini_function_call(name: str, arguments: object) -> VertexFunctionCall:
     text: Final = arguments.decode() if isinstance(arguments, (bytes, bytearray)) else arguments
-    if text == "":  # pass empty dict, if arguments is empty string - prevents call from failing
-        return VertexFunctionCall(name=name, args={"type": "object"})
     if text is not None and not isinstance(text, str):
         raise ValueError(f"Tool call arguments for tool '{name}' must be a JSON string, got {type(text).__name__}")
     args: Final = _DECODED_JSON.validate_python(
@@ -1317,14 +1334,17 @@ def _tool_call_id_prefix(tool_call_id: object) -> str | None:
     return tool_call_id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0] if isinstance(tool_call_id, str) else None
 
 
-def _called_tool_name(tool_call_id: str, tool_calls: Sequence[Mapping[str, object]]) -> str | None:
-    exact_matches: Final = tuple(call for call in tool_calls if call.get("id") == tool_call_id)
+def answered_tool_call_indexes(tool_call_id: object, tool_calls: Sequence[Mapping[str, object]]) -> Sequence[int]:
+    exact_matches: Final = tuple(index for index, call in enumerate(tool_calls) if call.get("id") == tool_call_id)
     prefix: Final = _tool_call_id_prefix(tool_call_id)
     prefix_matches: Final = tuple(
-        call for call in tool_calls if prefix and _tool_call_id_prefix(call.get("id")) == prefix
+        index for index, call in enumerate(tool_calls) if prefix and _tool_call_id_prefix(call.get("id")) == prefix
     )
-    matches: Final = exact_matches or (prefix_matches if len(prefix_matches) == 1 else ())
-    function: Final = matches[0].get("function") if matches else None
+    return exact_matches or (prefix_matches if len(prefix_matches) == 1 else ())
+
+
+def _called_tool_name(index: int | None, tool_calls: Sequence[Mapping[str, object]]) -> str | None:
+    function: Final = tool_calls[index].get("function") if index is not None else None
     name: Final = function.get("name") if isinstance(function, Mapping) else None
     return name if isinstance(name, str) else None
 
@@ -1463,11 +1483,11 @@ def convert_to_gemini_tool_call_invoke(
         tool_calls: Final = message.get("tool_calls", None)
         function_call: Final = message.get("function_call", None)
 
-        from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
-            VertexGeminiConfig,
-        )
+        from litellm.llms.vertex_ai.common_utils import gemini_row_flag
 
-        needs_dummy_signature: Final = model is not None and VertexGeminiConfig.is_gemini_3_or_newer(model)
+        needs_dummy_signature: Final = model is not None and gemini_row_flag(
+            model, "gemini_requires_thought_signature", custom_llm_provider=custom_llm_provider
+        )
 
         if tool_calls is not None:
             for tool in tool_calls:
@@ -1584,6 +1604,7 @@ class GeminiMediaSource:
     audio_metadata: Mapping[str, object] | None = None
     max_download_bytes: int | None = None
     malformed_slices: tuple[str, ...] = ()
+    media_processing: str | None = None
 
 
 def _malformed_slices(fields: Mapping[str, object], keys: tuple[str, ...]) -> tuple[str, ...]:
@@ -1646,6 +1667,11 @@ def _gemini_media_format(fields: Mapping[str, object]) -> str | None:
     return hint if isinstance(hint, str) else None
 
 
+def _gemini_media_processing(fields: Mapping[str, object]) -> str | None:
+    processing: Final = fields.get("processing")
+    return processing.upper() if isinstance(processing, str) and processing else None
+
+
 def _gemini_inline_url(source: str, format: str | None) -> str:
     if not format or source.startswith(("data:", "http://", "https://", "gs://")):
         return source
@@ -1665,6 +1691,7 @@ def _gemini_url_media_source(url: str, fields: Mapping[str, object]) -> GeminiMe
         inline_in_tool_result=True,
         audio_metadata=as_str_mapping(fields.get("audio_metadata")),
         malformed_slices=_malformed_slices(fields, ("video_metadata", "audio_metadata")),
+        media_processing=_gemini_media_processing(fields),
     )
 
 
@@ -1737,6 +1764,7 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
         malformed_slices=_malformed_slices(
             file, ("video_metadata", "document_metadata", "spreadsheet_metadata", "audio_metadata")
         ),
+        media_processing=_gemini_media_processing(file),
     )
 
 
@@ -1905,6 +1933,7 @@ def convert_to_gemini_tool_call_result(
     vertex_project: str | None = None,
     vertex_credentials: VERTEX_CREDENTIALS_TYPES | None = None,
     drop_params: bool = False,
+    answered_call_index: int | None = None,
 ) -> VertexPartType | list[VertexPartType]:
     """
     OpenAI message with a tool result looks like:
@@ -1973,10 +2002,16 @@ def convert_to_gemini_tool_call_result(
                     media_parts.append(media_part)
     # Recover name from last message with tool calls
     msg_tool_call_id: Final = message.get("tool_call_id", None)
-    called_tool_name: Final = (
-        _called_tool_name(msg_tool_call_id, last_message_with_tool_calls.get("tool_calls") or ())
-        if last_message_with_tool_calls and isinstance(msg_tool_call_id, str) and msg_tool_call_id
-        else None
+    tool_calls: Final = cast(  # cast-ok: an assistant message from the untyped shared signature
+        Sequence[Mapping[str, object]], (last_message_with_tool_calls or {}).get("tool_calls") or ()
+    )
+    called_tool_name: Final = _called_tool_name(
+        answered_call_index
+        if answered_call_index is not None
+        else next(iter(answered_tool_call_indexes(msg_tool_call_id, tool_calls)), None)
+        if isinstance(msg_tool_call_id, str) and msg_tool_call_id
+        else None,
+        tool_calls,
     )
     name: Final[str | None] = called_tool_name if called_tool_name is not None else message.get("name", "")
 
@@ -2425,6 +2460,40 @@ def _paused_turn_replay(
     return tuple(block for block in tool_invokes if _block_id(block) not in dropped_ids), ()
 
 
+def _str_mappings_in(items: object) -> tuple[Mapping[str, object], ...]:
+    try:
+        validated: Final = _OBJECT_LIST.validate_python(items)
+    except ValidationError:
+        return ()
+    return tuple(filter(None, map(as_str_mapping, validated)))
+
+
+def _web_search_results_of(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    provider_specific_fields: Final = as_str_mapping(message.get("provider_specific_fields")) or {}
+    return _str_mappings_in(provider_specific_fields.get("web_search_results"))
+
+
+def _results_of_earlier_server_tool_uses(
+    unanswered_ids: Container[object], server_tool_results: Sequence[Mapping[str, object]]
+) -> tuple[Mapping[str, object], ...]:
+    """
+    Anthropic returns a hosted tool's result one response after its ``server_tool_use``
+    when that call shared a response with a client tool, and rejects the history
+    unless the later assistant turn sends the result back.
+    """
+    return tuple(
+        result
+        for result in server_tool_results
+        if _is_server_tool_result(result)
+        and isinstance(tool_use_id := result.get("tool_use_id"), str)
+        and tool_use_id in unanswered_ids
+    )
+
+
+def _has_str_tool_ids(block: Mapping[str, object]) -> bool:
+    return isinstance(block.get("id", ""), str) and isinstance(block.get("tool_use_id", ""), str)
+
+
 _BACK_TO_BACK_JSON_OBJECTS: Final = re.compile(r"\}\s*\{")
 _NO_SPLIT_TOOL_USE_IDS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType({})
 
@@ -2521,7 +2590,12 @@ def _anthropic_tool_inputs(
     arguments: str | None, tool_name: str, tool_id: str, split_tool_use_ids: Mapping[str, tuple[str, ...]]
 ) -> tuple[tuple[str, object], ...]:
     try:
-        return ((tool_id, parse_tool_call_arguments(arguments, tool_name=tool_name, context="Anthropic tool invoke")),)
+        return (
+            (
+                tool_id,
+                parse_tool_call_arguments_object(arguments, tool_name=tool_name, context="Anthropic tool invoke"),
+            ),
+        )
     except ValueError:
         objects: Final = salvage_concatenated_tool_arguments(arguments) if isinstance(arguments, str) else ()
         tool_use_ids: Final = (tool_id, *split_tool_use_ids.get(tool_id, ()))
@@ -3589,6 +3663,7 @@ def anthropic_messages_pt(
     user_message_types: Final = {"user", "tool", "function"}
     # reformat messages to ensure user/assistant are alternating, if there's either 2 consecutive 'user' messages or 2 consecutive 'assistant' message, merge them.
     new_messages: Final[_AnthropicMessageList] = []
+    unanswered_server_tool_use_ids: Final[set[object]] = set()  # mutable-ok: tracked across the turns built below
 
     if len(messages) == 0:
         if not litellm.modify_params:
@@ -3678,6 +3753,9 @@ def anthropic_messages_pt(
                                 ),
                             )
                             user_content.append(_document_content_element)
+                        elif str(m.get("type", "")) == "search_result":
+                            _search_result_content_element = _build_anthropic_search_result_param(m)
+                            user_content.append(_search_result_content_element)
                         elif m.get("type", "") == "file":
                             _file_content_element = anthropic_process_openai_file_message(
                                 cast(ChatCompletionFileObject, m)
@@ -3738,6 +3816,7 @@ def anthropic_messages_pt(
         unique_tool_ids: set[object] = set()
 
         assistant_content: list[AnthropicMessagesAssistantMessageValues] = []
+        assistant_turn_start = msg_i
         ## MERGE CONSECUTIVE ASSISTANT CONTENT ##
         while msg_i < len(messages) and messages[msg_i]["role"] == "assistant":
             assistant_content_block: ChatCompletionAssistantMessage = messages[msg_i]
@@ -3981,13 +4060,30 @@ def anthropic_messages_pt(
 
             msg_i += 1
 
-        if assistant_content:
+        assistant_turn_blocks = tuple(filter(_has_str_tool_ids, _str_mappings_in(assistant_content)))
+        answered_in_turn = frozenset(
+            block.get("tool_use_id") for block in assistant_turn_blocks if _is_server_tool_result(block)
+        )
+        late_server_tool_results = _results_of_earlier_server_tool_uses(
+            unanswered_server_tool_use_ids - answered_in_turn,
+            tuple(itertools.chain.from_iterable(map(_web_search_results_of, messages[assistant_turn_start:msg_i]))),
+        )
+        if assistant_content or late_server_tool_results:
             new_messages.append(
                 {
                     "role": "assistant",
-                    "content": list(_without_repeated_thinking(assistant_content, _thinking_identity)),
+                    "content": [
+                        *cast(  # cast-ok: Anthropic's own result blocks, replayed as it returned them
+                            "tuple[AnthropicMessagesAssistantMessageValues, ...]", late_server_tool_results
+                        ),
+                        *_without_repeated_thinking(assistant_content, _thinking_identity),
+                    ],
                 }
             )
+            unanswered_server_tool_use_ids.difference_update(
+                answered_in_turn, (result.get("tool_use_id") for result in late_server_tool_results)
+            )
+            unanswered_server_tool_use_ids.update(_unrun_server_tool_use_ids(assistant_turn_blocks))
 
         ## MID-CONVERSATION SYSTEM MESSAGES (placement is the caller's job) ##
         while msg_i < len(messages) and messages[msg_i]["role"] == "system":
@@ -5188,6 +5284,93 @@ def _parse_bedrock_tool_result_content_list(
     return tool_result_content_blocks
 
 
+_SEARCH_RESULT_CACHE_CONTROL: Final = TypeAdapter(ChatCompletionCachedContent)
+
+
+def _build_anthropic_search_result_param(element: Mapping[str, object]) -> AnthropicSearchResultParam:
+    raw_content: Final = as_object_list(element.get("content"))
+    content_blocks: Final[tuple[AnthropicMessagesTextParam, ...]] = (
+        tuple(
+            AnthropicMessagesTextParam(type="text", text=str(parsed["text"]))
+            for block in raw_content
+            if (parsed := as_str_mapping(block)) is not None and "text" in parsed
+        )
+        if raw_content is not None
+        else ()
+    )
+    citations_mapping: Final = as_str_mapping(element.get("citations"))
+    citations_enabled: Final[object] = citations_mapping.get("enabled") if citations_mapping is not None else None
+    citations_block: Final[CitationsObject | None] = (
+        CitationsObject(enabled=citations_enabled) if isinstance(citations_enabled, bool) else None
+    )
+    raw_cache_control: Final = as_str_mapping(element.get("cache_control"))
+    cache_block: Final[ChatCompletionCachedContent | None] = (
+        _SEARCH_RESULT_CACHE_CONTROL.validate_python(raw_cache_control) if raw_cache_control is not None else None
+    )
+    if citations_block is not None and cache_block is not None:
+        return AnthropicSearchResultParam(
+            type="search_result",
+            source=str(element.get("source", "")),
+            title=str(element.get("title", "")),
+            content=list(content_blocks),
+            citations=citations_block,
+            cache_control=cache_block,
+        )
+    if citations_block is not None:
+        return AnthropicSearchResultParam(
+            type="search_result",
+            source=str(element.get("source", "")),
+            title=str(element.get("title", "")),
+            content=list(content_blocks),
+            citations=citations_block,
+        )
+    if cache_block is not None:
+        return AnthropicSearchResultParam(
+            type="search_result",
+            source=str(element.get("source", "")),
+            title=str(element.get("title", "")),
+            content=list(content_blocks),
+            cache_control=cache_block,
+        )
+    return AnthropicSearchResultParam(
+        type="search_result",
+        source=str(element.get("source", "")),
+        title=str(element.get("title", "")),
+        content=list(content_blocks),
+    )
+
+
+def _convert_search_result_part_to_bedrock_block(element: Mapping[str, object]) -> BedrockContentBlock:
+    raw_content: Final = as_object_list(element.get("content"))
+    bedrock_content: Final[tuple[Mapping[str, str], ...]] = (
+        tuple(
+            {"text": str(parsed["text"])}
+            for block in raw_content
+            if (parsed := as_str_mapping(block)) is not None and "text" in parsed
+        )
+        if raw_content is not None
+        else ()
+    )
+    citations_mapping: Final = as_str_mapping(element.get("citations"))
+    citations_enabled: Final[object] = citations_mapping.get("enabled") if citations_mapping is not None else None
+    if isinstance(citations_enabled, bool):
+        return BedrockContentBlock(
+            searchResult=SearchResultBlock(
+                source=str(element.get("source", "")),
+                title=str(element.get("title", "")),
+                content=[dict(block) for block in bedrock_content],
+                citations={"enabled": citations_enabled},
+            )
+        )
+    return BedrockContentBlock(
+        searchResult=SearchResultBlock(
+            source=str(element.get("source", "")),
+            title=str(element.get("title", "")),
+            content=[dict(block) for block in bedrock_content],
+        )
+    )
+
+
 def _build_bedrock_tool_result_content_blocks(
     message: ChatCompletionToolMessage | ChatCompletionFunctionMessage,
     *,
@@ -5335,11 +5518,81 @@ def _deduplicate_bedrock_content_blocks(
     return deduplicated
 
 
-def _deduplicate_bedrock_tool_content(
-    tool_content: list[BedrockContentBlock],
+@dataclass(frozen=True, slots=True)
+class _AnsweredBedrockToolResult:
+    sent: list[BedrockToolResultBlock]  # mutable-ok: search results cannot share a toolResult with other content
+    outputs: list[Sequence[BedrockToolResultContentBlock]]  # mutable-ok: grows as later outputs fold into `sent`
+
+
+def _on_a_new_line(
+    sent: Sequence[BedrockToolResultContentBlock], later: Sequence[BedrockToolResultContentBlock]
+) -> Sequence[BedrockToolResultContentBlock]:
+    """
+    Models read the text parts of one toolResult as one string, so "41" then "7" would arrive as "417". Parts of
+    other kinds do not separate them, some models get those moved out of the toolResult.
+    """
+    if not any("text" in part for part in sent):
+        return later
+    for index, part in enumerate(later):
+        match part:
+            case {"text": text}:
+                return [*later[:index], {**part, "text": "\n" + text}, *later[index + 1 :]]
+            case _:
+                continue
+    return later
+
+
+def _mixes_search_results(content: Sequence[BedrockToolResultContentBlock]) -> bool:
+    return len({"searchResult" in part for part in content}) > 1
+
+
+def _fold_repeated_bedrock_tool_results(
+    tool_content: Sequence[BedrockContentBlock],
+    answered: dict[str, _AnsweredBedrockToolResult],  # mutable-ok: records the result answering each ID across calls
 ) -> list[BedrockContentBlock]:
-    """Convenience wrapper: deduplicate ``toolResult`` blocks by ``toolUseId``."""
-    return _deduplicate_bedrock_content_blocks(tool_content, "toolResult")
+    kept: Final[list[BedrockContentBlock]] = []  # mutable-ok: built in the loop below
+    for block in tool_content:
+        tool_result = block.get("toolResult")
+        if tool_result is None:
+            kept.append(block)
+            continue
+        answer = answered.setdefault(tool_result["toolUseId"], _AnsweredBedrockToolResult([], []))
+        if tool_result["content"] in answer.outputs:
+            continue
+        target = next(
+            (sent for sent in answer.sent if not _mixes_search_results([*sent["content"], *tool_result["content"]])),
+            None,
+        )
+        if target is None:
+            sent_ids = {id(sent) for sent in answer.sent}
+            if any(id(earlier.get("toolResult")) in sent_ids for earlier in kept):
+                continue
+            answer.sent.append(tool_result)
+            answer.outputs.append(tool_result["content"])
+            kept.append(block)
+            continue
+        verbose_logger.warning(
+            "Bedrock Converse: folding repeated toolResult for toolUseId=%s into the first result for that ID.",
+            tool_result["toolUseId"],
+        )
+        answer.outputs.append(tool_result["content"])
+        target["content"] = [*target["content"], *_on_a_new_line(target["content"], tool_result["content"])]
+        if "status" in tool_result:
+            target["status"] = tool_result["status"]
+    return kept
+
+
+def _has_bedrock_tool_result(blocks: Sequence[BedrockContentBlock]) -> bool:
+    return any("toolResult" in block for block in blocks)
+
+
+def _bedrock_documents(contents: Sequence[BedrockMessageBlock]) -> Iterator[BedrockDocumentBlock]:
+    for message in contents:
+        for block in message.get("content") or []:
+            if "document" in block:
+                yield block["document"]
+            if "toolResult" in block:
+                yield from (part["document"] for part in block["toolResult"]["content"] if "document" in part)
 
 
 def _rename_duplicate_bedrock_document_names(
@@ -5357,31 +5610,25 @@ def _rename_duplicate_bedrock_document_names(
     belongs to another document (e.g. an organic name ending in ``_2``).
     """
     used_names: Final[set[str]] = set()
-    for message in contents:
-        for block in message.get("content") or []:
-            document = block.get("document")
-            if isinstance(document, dict) and document.get("name"):
-                used_names.add(document["name"])
+    for document in _bedrock_documents(contents):
+        if document.get("name"):
+            used_names.add(document["name"])
 
     name_counts: Final[dict[str, int]] = {}
-    for message in contents:
-        for block in message.get("content") or []:
-            document = block.get("document")
-            if not isinstance(document, dict):
-                continue
-            name = document.get("name")
-            if not name:
-                continue
-            count = name_counts.get(name, 0) + 1
-            name_counts[name] = count
-            if count > 1:
-                suffix = count
+    for document in _bedrock_documents(contents):
+        name = document.get("name")
+        if not name:
+            continue
+        count = name_counts.get(name, 0) + 1
+        name_counts[name] = count
+        if count > 1:
+            suffix = count
+            new_name = f"{name}_{suffix}"
+            while new_name in used_names:
+                suffix += 1
                 new_name = f"{name}_{suffix}"
-                while new_name in used_names:
-                    suffix += 1
-                    new_name = f"{name}_{suffix}"
-                used_names.add(new_name)
-                document["name"] = new_name
+            used_names.add(new_name)
+            document["name"] = new_name
     return contents
 
 
@@ -5889,6 +6136,7 @@ class BedrockConverseMessagesProcessor:
         )
 
         contents: list[BedrockMessageBlock] = []
+        answered_tool_results: Final[dict[str, _AnsweredBedrockToolResult]] = {}  # mutable-ok: tracked across turns
         msg_i = 0
         to_claude: Final = bedrock_converse_accepts_redacted_thinking(model, base_model)
         drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
@@ -5952,6 +6200,9 @@ class BedrockConverseMessagesProcessor:
                                 _parts.append(_part)
                             elif element["type"] == "document":
                                 _part = BedrockConverseMessagesProcessor._process_document_message(element)
+                                _parts.append(_part)
+                            elif str(element.get("type", "")) == "search_result":
+                                _part = _convert_search_result_part_to_bedrock_block(element)
                                 _parts.append(_part)
                             _cache_point_block = litellm.AmazonConverseConfig().get_cache_point_block(
                                 message_block=element,
@@ -6035,12 +6286,13 @@ class BedrockConverseMessagesProcessor:
                         tool_content.append(cache_point_block)
 
                 msg_i += 1
-            # Deduplicate toolResult blocks with the same toolUseId
-            tool_content = _deduplicate_bedrock_tool_content(tool_content)
+            tool_content = _fold_repeated_bedrock_tool_results(tool_content, answered_tool_results)
             if tool_content:
                 # if last message was a 'user' message, then add a blank assistant message (bedrock requires alternating roles)
                 if len(contents) > 0 and contents[-1]["role"] == "user":
-                    if assistant_continue_message is not None or litellm.modify_params is True:
+                    if _has_bedrock_tool_result(tool_content) and (
+                        assistant_continue_message is not None or litellm.modify_params is True
+                    ):
                         # if last message was a 'user' message, then add a dummy assistant message (bedrock requires alternating roles)
                         contents = _insert_assistant_continue_message(
                             messages=contents,
@@ -6153,6 +6405,7 @@ class BedrockConverseMessagesProcessor:
 
             if assistant_content:
                 contents.append(BedrockMessageBlock(role="assistant", content=assistant_content))
+                answered_tool_results.clear()
 
             if msg_i == init_msg_i:  # prevent infinite loops
                 raise litellm.BadRequestError(
@@ -6375,6 +6628,7 @@ def _bedrock_converse_messages_pt(
     )
 
     contents: list[BedrockMessageBlock] = []
+    answered_tool_results: Final[dict[str, _AnsweredBedrockToolResult]] = {}  # mutable-ok: tracked across turns
     msg_i = 0
     to_claude: Final = bedrock_converse_accepts_redacted_thinking(model, base_model)
     drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
@@ -6436,6 +6690,9 @@ def _bedrock_converse_messages_pt(
                             _parts.append(_part)
                         elif element["type"] == "document":
                             _part = BedrockConverseMessagesProcessor._process_document_message(element)
+                            _parts.append(_part)
+                        elif str(element.get("type", "")) == "search_result":
+                            _part = _convert_search_result_part_to_bedrock_block(element)
                             _parts.append(_part)
                         _cache_point_block = litellm.AmazonConverseConfig().get_cache_point_block(
                             message_block=element,
@@ -6521,12 +6778,13 @@ def _bedrock_converse_messages_pt(
                     tool_content.append(cache_point_block)
 
             msg_i += 1
-        # Deduplicate toolResult blocks with the same toolUseId
-        tool_content = _deduplicate_bedrock_tool_content(tool_content)
+        tool_content = _fold_repeated_bedrock_tool_results(tool_content, answered_tool_results)
         if tool_content:
             # if last message was a 'user' message, then add a blank assistant message (bedrock requires alternating roles)
             if len(contents) > 0 and contents[-1]["role"] == "user":
-                if assistant_continue_message is not None or litellm.modify_params is True:
+                if _has_bedrock_tool_result(tool_content) and (
+                    assistant_continue_message is not None or litellm.modify_params is True
+                ):
                     # if last message was a 'user' message, then add a dummy assistant message (bedrock requires alternating roles)
                     contents = _insert_assistant_continue_message(
                         messages=contents,
@@ -6638,6 +6896,7 @@ def _bedrock_converse_messages_pt(
 
         if assistant_content:
             contents.append(BedrockMessageBlock(role="assistant", content=assistant_content))
+            answered_tool_results.clear()
 
         if msg_i == init_msg_i:  # prevent infinite loops
             raise litellm.BadRequestError(
@@ -7067,6 +7326,16 @@ def _render_custom_prompt_template(template: Mapping[str, object], messages: Seq
     )
 
 
+def _custom_prompt_part_text(part: object) -> str:
+    match part:
+        case str() as text:
+            return text
+        case {"text": str() as text}:
+            return text
+        case _:
+            return ""
+
+
 def custom_prompt(
     role_dict: Mapping[str, Mapping[str, str]],
     messages: list,
@@ -7092,14 +7361,13 @@ def custom_prompt(
         post_message_str = (
             role_dict[role]["post_message"] if role in role_dict and "post_message" in role_dict[role] else ""
         )
-        if isinstance(message["content"], str):
-            prompt += pre_message_str + message["content"] + post_message_str
-        elif isinstance(message["content"], list):
-            text_str = ""
-            for content in message["content"]:
-                if content.get("text", None) is not None and isinstance(content["text"], str):
-                    text_str += content["text"]
-            prompt += pre_message_str + text_str + post_message_str
+        match message.get("content"):
+            case str() as text:
+                prompt += pre_message_str + text + post_message_str
+            case list() as parts:
+                prompt += pre_message_str + "".join(map(_custom_prompt_part_text, parts)) + post_message_str
+            case _:
+                pass
 
         if role == "assistant":
             prompt += eos_token

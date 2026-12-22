@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import litellm
 import pytest
-from fastapi import Request, Response
+from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 from starlette.requests import ClientDisconnect
@@ -118,6 +118,27 @@ def test_queue_chat_completions_drops_client_sent_stream_usage_flags(
     assert "_litellm_strip_stream_usage" not in forwarded
     assert "_litellm_stream_usage_injected" not in forwarded
     assert forwarded["messages"] == [{"role": "user", "content": "hi"}]
+
+
+def test_queue_chat_completions_drops_only_the_user_api_key_fields_the_client_sent(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_queue: MagicMock,
+) -> None:
+    payload: Final = {
+        "model": "gpt-4",
+        "messages": [{"role": "user", "content": "hi"}],
+        "priority": 0,
+        "user_api_key_end_user_id": "body-end-user",
+        "user_api_key_team_id": "body-team",
+        "mock_response": "body reply",
+    }
+    with auth_as():
+        response: Final = client.post("/queue/chat/completions", json=payload)
+    assert response.status_code == 200, response.text
+    forwarded: Final = patched_queue.schedule_acompletion.call_args.kwargs
+    assert [key for key in forwarded if key.startswith("user_api_key_")] == []
+    assert forwarded["mock_response"] == "body reply"
 
 
 def test_queue_chat_completions_no_router_error(client, auth_as, queue_no_router):
@@ -510,6 +531,36 @@ def test_a_queued_call_the_provider_rejects_carries_the_call_id_in_its_header_an
     assert response.status_code == 404, response.text
     assert response.headers.get("x-litellm-call-id") == "queue-call-2"
     assert response.json()["error"]["litellm_call_id"] == "queue-call-2"
+
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_a_queued_call_answers_only_its_own_call_id_when_the_raised_error_carries_one(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+) -> None:
+    router: Final = MagicMock()
+    router.health.return_value.split_priority.return_value = (0, {})
+    router.health.return_value.priority_header_fields.return_value = {}
+    router.registry.return_value.deployments.return_value = []
+    router.schedule_acompletion = AsyncMock(
+        side_effect=HTTPException(
+            status_code=429, detail="busy", headers={"Retry-After": "3", "X-Litellm-Call-Id": "raised-call-id"}
+        )
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}], "stream": stream},
+            headers={"x-litellm-call-id": "queue-call-3"},
+        )
+    assert response.status_code == 429, response.text
+    assert response.headers.get_list("x-litellm-call-id") == ["queue-call-3"]
+    assert response.headers.get("retry-after") == "3"
 
 
 class _QueueSuccessLogger(CustomLogger):

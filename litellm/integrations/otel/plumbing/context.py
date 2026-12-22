@@ -587,6 +587,28 @@ def ending_span_masked_observations() -> frozenset[str]:
     return _ending_span_masked_observations.get()
 
 
+_ending_datastore: Final[ContextVar[tuple[SpanContext, str] | None]] = ContextVar(
+    "litellm_otel_ending_datastore", default=None
+)
+
+
+@contextmanager
+def ending_with_datastore(context: SpanContext, system: str) -> Generator[None]:
+    token: Final = _ending_datastore.set((context, system))
+    try:
+        yield
+    finally:
+        _ending_datastore.reset(token)
+
+
+def ending_datastore_for(context: SpanContext | None) -> str | None:
+    ending: Final = _ending_datastore.get()
+    if context is None or ending is None:
+        return None
+    recorded, system = ending
+    return system if (context.trace_id, context.span_id) == (recorded.trace_id, recorded.span_id) else None
+
+
 #: ``litellm_settings: otel_tenant_destination_mode`` and its env equivalent.
 ADDITIVE_DESTINATION_MODE: Final = "additive"
 OTEL_TENANT_DESTINATION_MODE_ENV: Final = "LITELLM_OTEL_TENANT_DESTINATION_MODE"

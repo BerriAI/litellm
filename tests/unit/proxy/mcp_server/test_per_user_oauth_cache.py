@@ -15,7 +15,7 @@ import pytest
 
 # Stub out modules that aren't available in the unit-test environment
 # so we can import the targets without a full proxy stack.
-for _mod in ("orjson",):
+for _mod in ("meteorjson",):
     if _mod not in sys.modules:
         sys.modules[_mod] = MagicMock()
 
@@ -29,7 +29,7 @@ from litellm.types.mcp_server.mcp_server_manager import MCPServer  # noqa: E402
 
 
 def _import_validate():
-    """Lazy import to avoid pulling orjson at collection time."""
+    """Lazy import to avoid pulling meteorjson at collection time."""
     from litellm.proxy.mcp_server.discoverable_endpoints import (
         _validate_token_response,
     )

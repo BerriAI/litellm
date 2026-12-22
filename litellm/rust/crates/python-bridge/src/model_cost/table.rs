@@ -6,12 +6,13 @@ use std::collections::HashMap;
 use indexmap::IndexSet;
 use litellm_host_python::to_py;
 use litellm_model_catalog::wire::Fields;
-use litellm_model_catalog::{CostMap, FALLBACK_GENERALIZATIONS, Written};
+use litellm_model_catalog::{CostMap, FALLBACK_GENERALIZATIONS, KeyChange, Written};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde_json::Value;
 
 use super::host::{self, Landing};
+use super::live;
 
 const ALIASES: &str = "aliases";
 
@@ -144,7 +145,7 @@ pub(crate) fn write<'py>(
     rows: &Bound<'py, PyDict>,
     landing: &Landing<'py>,
     registration: &Bound<'py, PyAny>,
-) -> PyResult<()> {
+) -> PyResult<KeyChange> {
     let current = rows.get_item(&landing.key)?;
     let row = host::merge_registration(current.as_ref(), landing, registration)?;
     let names: Vec<String> = row.getattr("names")?.extract()?;
@@ -162,5 +163,14 @@ pub(crate) fn write<'py>(
     sharing
         .into_iter()
         .try_for_each(|name| written.set_item(name, &row))?;
-    host::write(rows, &written)
+    let keys_before = rows.len();
+    host::write(rows, &written)?;
+    Ok(match current {
+        None if rows.len() == keys_before + 1 => KeyChange::Appended {
+            key: landing.key.clone(),
+            group: live::provider(&row),
+        },
+        Some(current) if live::provider(&current) == live::provider(&row) => KeyChange::Values,
+        _ => KeyChange::Keys,
+    })
 }

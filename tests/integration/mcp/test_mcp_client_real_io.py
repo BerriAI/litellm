@@ -1,7 +1,7 @@
 import asyncio
 import json
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
 from typing import Final, Literal
@@ -41,7 +41,9 @@ from litellm.mcp_client.client import (
     _TransportContext,
     as_mcp_read_timeout,
 )
+from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 from litellm.types.mcp import MCPTransport
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests._support.clock_loops import AutojumpClockLoop, ManualClockLoop
 
 _JSONRPC_MESSAGE_ADAPTER: Final = TypeAdapter(JSONRPCMessage)
@@ -1456,6 +1458,7 @@ async def test_persistent_session_ends_after_a_broken_stream_so_the_next_call_ge
         await asyncio.wait_for(session.wait_closed(), 5)
         assert session.closed, "a dead transport must end the session instead of being reused"
 
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("legacy_callback", [False, True])
 async def test_tool_progress_preserves_message_and_legacy_callback(legacy_callback: bool) -> None:
@@ -1605,3 +1608,100 @@ async def test_upstream_tool_call_propagates_its_own_send_span(
             if parent is not None:
                 assert remote.trace_id == parent.trace_id
             assert finished[remote.span_id].parent == parent
+
+
+_STDIO_SERVER_THAT_ONLY_ANSWERS_INITIALIZE: Final = """
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("method") == "initialize":
+        result = {"protocolVersion": "2025-03-26", "serverInfo": {"name": "slow", "version": "1"}, "capabilities": {"tools": {}}}
+        print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+    elif message.get("method") in ("tools/call", "tools/list"):
+        open(sys.argv[1], "w").close()
+open(sys.argv[2], "w").close()
+"""
+
+
+async def _call_tool_on(manager: MCPServerManager, upstream: MCPServer) -> None:
+    await manager._call_regular_mcp_tool(
+        mcp_server=upstream,
+        original_tool_name="slow",
+        arguments={},
+        tasks=[],
+        mcp_auth_header=None,
+        mcp_server_auth_headers=None,
+        oauth2_headers=None,
+        raw_headers=None,
+        proxy_logging_obj=None,
+    )
+
+
+async def _list_tools_of_every_server(manager: MCPServerManager, upstream: MCPServer) -> None:
+    await asyncio.gather(manager.get_tools_from_server(upstream, use_tool_list_cache=False))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send_request", [_call_tool_on, _list_tools_of_every_server])
+async def test_cancelled_stdio_request_returns_and_lets_the_server_process_exit(
+    send_request: Callable[[MCPServerManager, MCPServer], Awaitable[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+    call_received: Final = tmp_path / "call_received"
+    server_exited: Final = tmp_path / "server_exited"
+    upstream: Final = MCPServer(
+        server_id="slow-stdio",
+        name="slow_stdio",
+        url=None,
+        transport=MCPTransport.stdio,
+        command=sys.executable,
+        args=["-c", _STDIO_SERVER_THAT_ONLY_ANSWERS_INITIALIZE, str(call_received), str(server_exited)],
+        env={},
+    )
+    manager: Final = MCPServerManager()
+    request_scope: Final = anyio.CancelScope()
+
+    async def handle_request() -> None:
+        with request_scope:
+            await send_request(manager, upstream)
+
+    handler: Final = asyncio.create_task(handle_request())
+    with anyio.fail_after(10):
+        while not call_received.exists():
+            await anyio.sleep(0.01)
+    request_scope.cancel()
+    await asyncio.wait((handler,), timeout=5)
+
+    assert handler.done()
+    with anyio.fail_after(10):
+        while not server_exited.exists():
+            await anyio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_stdio_request_cancelled_once_waits_for_the_server_process_to_exit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+    call_received: Final = tmp_path / "call_received"
+    server_exited: Final = tmp_path / "server_exited"
+    upstream: Final = MCPServer(
+        server_id="slow-stdio",
+        name="slow_stdio",
+        url=None,
+        transport=MCPTransport.stdio,
+        command=sys.executable,
+        args=["-c", _STDIO_SERVER_THAT_ONLY_ANSWERS_INITIALIZE, str(call_received), str(server_exited)],
+        env={},
+    )
+    handler: Final = asyncio.create_task(_call_tool_on(MCPServerManager(), upstream))
+    with anyio.fail_after(10):
+        while not call_received.exists():
+            await anyio.sleep(0.01)
+    handler.cancel()
+    await asyncio.wait((handler,), timeout=5)
+
+    assert handler.cancelled()
+    assert server_exited.exists()

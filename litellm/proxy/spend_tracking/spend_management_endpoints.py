@@ -1,4 +1,5 @@
 #### SPEND MANAGEMENT #####
+import asyncio
 import collections
 import json
 import os
@@ -27,6 +28,7 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
 import litellm
+from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     EMPTY_MAPPING,
@@ -35,7 +37,7 @@ from litellm.constants import (
     SPEND_CAPTURE_RATE_MAX_RANGE_DAYS,
 )
 from litellm.litellm_core_utils.classifier_logging import classifier_audit_fields, classifier_input_snapshot
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, sum_of
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, require_get, sum_of
 from litellm.proxy._types import *
 from litellm.proxy._types import ProviderBudgetResponse, ProviderBudgetResponseObject
 from litellm.proxy.auth.auth_checks import get_key_object
@@ -52,10 +54,15 @@ from litellm.proxy.auth.authorization_dependencies import (
     LogTeamLookupDependency,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.cache_invalidation_pubsub import broadcast_evictions
 from litellm.proxy.common_utils.client_disconnect import stops_when_client_disconnects
 from litellm.proxy.common_utils.openai_error_payload import error_status_code, openai_error_param, openai_error_type
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
-from litellm.proxy.spend_tracking.committed_spend import committed_spend_tracked, drop_committed_spend
+from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
+from litellm.proxy.spend_tracking.experimental_cost_features import (
+    SPEND_RECONCILIATION_DISABLED_DETAIL,
+    spend_reconciliation_flag_enabled,
+)
 from litellm.proxy.spend_tracking.session_page import (
     AGENT_CALL_TYPE_SQL,
     MCP_CALL_TYPES_SQL,
@@ -64,9 +71,7 @@ from litellm.proxy.spend_tracking.session_page import (
     read_session_page,
 )
 from litellm.proxy.spend_tracking.spend_capture_rate import (
-    AzureBillingScope,
     BedrockBillingScope,
-    GcpBillingScope,
     ProviderBillingCredentialMissing,
     ProviderBillingRequestFailed,
     capture_rate_report,
@@ -84,7 +89,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
     get_spend_by_team_and_customer,
 )
 from litellm.proxy.utils import handle_exception_on_proxy, hash_token_if_needed, query_raw_within_statement_timeout
-from litellm.redis.stores.spend_counters import key_counter, team_counter
+from litellm.redis.stores.spend_counters import SPEND_COUNTERS_TARGET, key_counter, team_counter
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.repositories.table_repositories import OrganizationMembershipRepository
@@ -150,17 +155,13 @@ class _DeploymentEntry(Protocol):
     def get(self, key: str, /) -> object: ...
 
 
-_DeploymentT = TypeVar("_DeploymentT", bound=_DeploymentEntry)
-_DeploymentT_co = TypeVar("_DeploymentT_co", bound=_DeploymentEntry, covariant=True)
-
-
-class _DeploymentRegistry(Protocol[_DeploymentT_co]):
+class _DeploymentRegistry(Protocol):
     def aliases(self) -> Mapping[str, object] | None: ...
 
-    def all(self) -> Iterable[_DeploymentT_co]: ...
+    def all(self) -> Iterable[_DeploymentEntry]: ...
 
 
-def _registered_deployment(registry: _DeploymentRegistry[_DeploymentT], model: str) -> _DeploymentT | None:
+def _registered_deployment(registry: _DeploymentRegistry, model: str) -> _DeploymentEntry | None:
     model_group_alias: Final = registry.aliases()
     model_name: Final = (
         model_group_alias[model] if model_group_alias is not None and model in model_group_alias else model
@@ -191,6 +192,7 @@ class _SessionSpendRow(TypedDict):
 
 
 _SESSION_MODELS_LIMIT: Final = 10
+_MAX_SQL_LIMIT: Final = 2**63 - 1
 _SESSION_MODEL_NAME_MAX_LEN: Final = 256
 
 
@@ -1302,10 +1304,11 @@ async def get_spend_capture_rate(
         SpendCaptureProvider,
         fastapi.Query(
             description=(
-                "Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY set on the proxy; bedrock reads "
-                "AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the "
-                "proxy's Azure identity and vertex_ai reads the Cloud Billing BigQuery export with the proxy's Google "
-                "credentials, all three scoped by general_settings.spend_capture_rate_check"
+                "Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY and anthropic needs "
+                "ANTHROPIC_ADMIN_KEY set on the proxy, anthropic scoped by "
+                "spend_capture_rate_check.anthropic_workspace_ids; bedrock reads "
+                "AWS Cost Explorer with the proxy's AWS credentials, scoped by "
+                "general_settings.spend_capture_rate_check"
             )
         ),
     ] = "openai",
@@ -1330,7 +1333,7 @@ async def get_spend_capture_rate(
     Compare the spend LiteLLM captured for a provider against that provider's own bill, per UTC day.
 
     Admin only. Reads the provider's billing API with the billing credential set on the proxy
-    (OpenAI: `OPENAI_ADMIN_KEY`; Bedrock: the proxy's AWS credentials with `ce:GetCostAndUsage`) and sums `LiteLLM_DailyUserSpend` for the same days.
+    (OpenAI: `OPENAI_ADMIN_KEY`; Anthropic: `ANTHROPIC_ADMIN_KEY`; Bedrock: the proxy's AWS credentials with `ce:GetCostAndUsage`) and sums `LiteLLM_DailyUserSpend` for the same days.
 
     Example:
     ```
@@ -1342,6 +1345,8 @@ async def get_spend_capture_rate(
 
     if not is_admin_view_safe(user_api_key_dict):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only proxy admins can read the capture rate")
+    if not spend_reconciliation_flag_enabled():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=SPEND_RECONCILIATION_DISABLED_DETAIL)
     if prisma_client is None:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=CommonProxyErrors.db_not_connected_error.value
@@ -1364,14 +1369,9 @@ async def get_spend_capture_rate(
         threshold=threshold,
         upper_threshold=upper_threshold,
         openai_project_ids=tuple(project_ids) if project_ids else configured.openai_project_ids,
+        anthropic_workspace_ids=configured.anthropic_workspace_ids,
         bedrock_scope=BedrockBillingScope(
             configured.bedrock_cost_explorer_services, configured.bedrock_linked_account_ids
-        ),
-        azure_scope=AzureBillingScope(configured.azure_cost_management_scopes, configured.azure_cost_service_names),
-        gcp_scope=GcpBillingScope(
-            configured.gcp_billing_export_table,
-            configured.gcp_billing_service_names,
-            configured.gcp_billing_project_ids,
         ),
         use_stored_bill=True,
     )
@@ -1610,6 +1610,8 @@ async def get_global_spend_report(
         if premium_user is not True:
             verbose_proxy_logger.debug("accessing /spend/report but not a premium user")
             raise ValueError("/spend/report endpoint " + CommonProxyErrors.not_premium_user.value)
+        team_filter: Final = team_id or None
+        customer_filter: Final = customer_id or None
         db_response: Sequence[Mapping[str, object]] | None
         if api_key is not None:
             verbose_proxy_logger.debug("Getting /spend for api_key: [set=%s]", api_key is not None)
@@ -1629,46 +1631,8 @@ async def get_global_spend_report(
                         sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
                         AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
                         AND sl.api_key = $3
-                    GROUP BY
-                        sl.api_key,
-                        sl.model
-                )
-                SELECT
-                    api_key,
-                    SUM(model_cost) AS total_cost,
-                    SUM(model_input_tokens) AS total_input_tokens,
-                    SUM(model_output_tokens) AS total_output_tokens,
-                    jsonb_agg(jsonb_build_object(
-                        'model', model,
-                        'total_cost', model_cost,
-                        'total_input_tokens', model_input_tokens,
-                        'total_output_tokens', model_output_tokens
-                    )) AS model_details
-                FROM
-                    SpendByModelApiKey
-                GROUP BY
-                    api_key
-                ORDER BY
-                    total_cost DESC;
-            """
-            db_response = await _query_spend_logs(prisma_client, sql_query, start_date_obj, end_date_obj, api_key)
-            return db_response
-        elif internal_user_id is not None:
-            verbose_proxy_logger.debug("Getting /spend for internal_user_id: %s", internal_user_id)
-            sql_query = """
-                WITH SpendByModelApiKey AS (
-                    SELECT
-                        sl.api_key,
-                        sl.model,
-                        SUM(sl.spend) AS model_cost,
-                        SUM(sl.prompt_tokens) AS model_input_tokens,
-                        SUM(sl.completion_tokens) AS model_output_tokens
-                    FROM
-                        "LiteLLM_SpendLogs" sl
-                    WHERE
-                        sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
-                        AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
-                        AND sl.user = $3
+                        AND ($4::text IS NULL OR sl.team_id = $4)
+                        AND ($5::text IS NULL OR sl.end_user = $5)
                     GROUP BY
                         sl.api_key,
                         sl.model
@@ -1692,15 +1656,60 @@ async def get_global_spend_report(
                     total_cost DESC;
             """
             db_response = await _query_spend_logs(
-                prisma_client, sql_query, start_date_obj, end_date_obj, internal_user_id
+                prisma_client, sql_query, start_date_obj, end_date_obj, api_key, team_filter, customer_filter
             )
             return db_response
+        elif internal_user_id is not None:
+            verbose_proxy_logger.debug("Getting /spend for internal_user_id: %s", internal_user_id)
+            sql_query = """
+                WITH SpendByModelApiKey AS (
+                    SELECT
+                        sl.api_key,
+                        sl.model,
+                        SUM(sl.spend) AS model_cost,
+                        SUM(sl.prompt_tokens) AS model_input_tokens,
+                        SUM(sl.completion_tokens) AS model_output_tokens
+                    FROM
+                        "LiteLLM_SpendLogs" sl
+                    WHERE
+                        sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
+                        AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
+                        AND sl.user = $3
+                        AND ($4::text IS NULL OR sl.team_id = $4)
+                        AND ($5::text IS NULL OR sl.end_user = $5)
+                    GROUP BY
+                        sl.api_key,
+                        sl.model
+                )
+                SELECT
+                    api_key,
+                    SUM(model_cost) AS total_cost,
+                    SUM(model_input_tokens) AS total_input_tokens,
+                    SUM(model_output_tokens) AS total_output_tokens,
+                    jsonb_agg(jsonb_build_object(
+                        'model', model,
+                        'total_cost', model_cost,
+                        'total_input_tokens', model_input_tokens,
+                        'total_output_tokens', model_output_tokens
+                    )) AS model_details
+                FROM
+                    SpendByModelApiKey
+                GROUP BY
+                    api_key
+                ORDER BY
+                    total_cost DESC;
+            """
+            db_response = await _query_spend_logs(
+                prisma_client, sql_query, start_date_obj, end_date_obj, internal_user_id, team_filter, customer_filter
+            )
+            return db_response
+        # Beside the other one, a blank team or customer has always selected the spend that has none.
         elif team_id is not None and customer_id is not None:
             return await get_spend_by_team_and_customer(
                 start_date_obj, end_date_obj, team_id, customer_id, prisma_client
             )
         if group_by == "team":
-            return await get_spend_by_team(start_date_obj, end_date_obj, team_id, prisma_client)
+            return await get_spend_by_team(start_date_obj, end_date_obj, team_id, prisma_client, customer_filter)
 
         elif group_by == "customer":
             sql_query = """
@@ -1718,6 +1727,8 @@ async def get_global_spend_report(
                 WHERE
                     sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
                     AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
+                    AND ($3::text IS NULL OR sl.team_id = $3)
+                    AND ($4::text IS NULL OR sl.end_user = $4)
                 GROUP BY
                     date_trunc('day', sl."startTime"),
                     customer,
@@ -1755,7 +1766,9 @@ async def get_global_spend_report(
                 group_by_day;
                 """
 
-            db_response = await _query_spend_logs(prisma_client, sql_query, start_date_obj, end_date_obj)
+            db_response = await _query_spend_logs(
+                prisma_client, sql_query, start_date_obj, end_date_obj, team_filter, customer_filter
+            )
             return db_response
         elif group_by == "api_key":
             sql_query = """
@@ -1771,6 +1784,8 @@ async def get_global_spend_report(
                     WHERE
                         sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
                         AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
+                        AND ($3::text IS NULL OR sl.team_id = $3)
+                        AND ($4::text IS NULL OR sl.end_user = $4)
                     GROUP BY
                         sl.api_key,
                         sl.model
@@ -1793,7 +1808,9 @@ async def get_global_spend_report(
                 ORDER BY
                     total_cost DESC;
             """
-            db_response = await _query_spend_logs(prisma_client, sql_query, start_date_obj, end_date_obj)
+            db_response = await _query_spend_logs(
+                prisma_client, sql_query, start_date_obj, end_date_obj, team_filter, customer_filter
+            )
             return db_response
 
     except HTTPException:
@@ -2453,7 +2470,6 @@ async def calculate_spend(request: SpendCalculateRequest):
     try:
         from litellm import completion_cost
         from litellm.proxy.proxy_server import llm_router
-        from litellm.utils import CostPerToken
 
         _cost = None
         if request.model is not None:
@@ -2464,7 +2480,6 @@ async def calculate_spend(request: SpendCalculateRequest):
                 )
 
             # check if model in llm_router
-            cost_per_token: CostPerToken | None = None
             _model_in_llm_router: Final = (
                 None if llm_router is None else _registered_deployment(llm_router.registry(), request.model)
             )
@@ -2478,15 +2493,15 @@ async def calculate_spend(request: SpendCalculateRequest):
             
             """
             if _model_in_llm_router is not None:
-                _litellm_params: Final = _model_in_llm_router.get("litellm_params")
+                _litellm_params: Final = require_get(_model_in_llm_router.get("litellm_params"))
                 _litellm_model_name: Final = _litellm_params.get("model")
                 input_cost_per_token: Final = _litellm_params.get("input_cost_per_token")
                 output_cost_per_token: Final = _litellm_params.get("output_cost_per_token")
-                if input_cost_per_token is not None or output_cost_per_token is not None:
-                    cost_per_token = CostPerToken(
-                        input_cost_per_token=input_cost_per_token,
-                        output_cost_per_token=output_cost_per_token,
-                    )
+                cost_per_token: Final = (
+                    None
+                    if input_cost_per_token is None and output_cost_per_token is None
+                    else {"input_cost_per_token": input_cost_per_token, "output_cost_per_token": output_cost_per_token}
+                )
 
                 _cost = completion_cost(
                     model=_litellm_model_name,
@@ -3576,7 +3591,7 @@ async def view_spend_logs(
 
     Example Request for specific user_id
     ```
-    curl -X GET "http://0.0.0.0:8000/spend/logs?user_id=ishaan@berri.ai" \
+    curl -X GET "http://0.0.0.0:8000/spend/logs?user_id=bob@example.com" \
 -H "Authorization: Bearer $LITELLM_MASTER_KEY"
     ```
 
@@ -3734,45 +3749,64 @@ def _entity_id(row: Mapping[str, object]) -> str:
     raise TypeError(f"expected a text id, got {type(entity_id).__name__}")
 
 
-_COMMITTED_DROP_PAGE_SIZE: Final = 1000
-_CommittedDropEntity: TypeAlias = Literal["key", "team"]
-_COMMITTED_DROP_PAGE_QUERIES: Final[Mapping[_CommittedDropEntity, str]] = MappingProxyType(
+_RESET_COUNTER_PAGE_SIZE: Final = 1000
+_ResetCounterEntity: TypeAlias = Literal["key", "team"]
+_RESET_COUNTER_PAGE_QUERIES: Final[Mapping[_ResetCounterEntity, str]] = MappingProxyType(
     {
         "key": 'SELECT token AS id FROM "LiteLLM_VerificationToken" WHERE token > $1 ORDER BY token LIMIT $2',
         "team": 'SELECT team_id AS id FROM "LiteLLM_TeamTable" WHERE team_id > $1 ORDER BY team_id LIMIT $2',
     }
 )
-_COMMITTED_DROP_COUNTERS: Final[Mapping[_CommittedDropEntity, Callable[[str], str]]] = MappingProxyType(
+_RESET_COUNTERS: Final[Mapping[_ResetCounterEntity, Callable[[str], str]]] = MappingProxyType(
     {"key": key_counter, "team": team_counter}
 )
 
 
-async def _drop_committed_spend_page(
-    prisma_client: PrismaClient, entity: _CommittedDropEntity, after_id: str
-) -> str | None:
+async def _zero_spend_counter(counter: str) -> None:
     from litellm.proxy.proxy_server import spend_counter_store
 
+    try:
+        await spend_counter_store.set(counter, 0.0, ttl=60)
+    except Exception as e:  # noqa: BLE001  # one counter Redis refused must not keep the rest of the page exhausted
+        verbose_proxy_logger.warning("spend counter %s kept its spend after a global reset: %s", counter, e)
+
+
+async def _reset_spend_counter_page(
+    prisma_client: PrismaClient, entity: _ResetCounterEntity, after_id: str
+) -> str | None:
+    """Drops each stale floor on every worker before zeroing its counter, so no worker can raise the
+    counter back to the spend it cached before the reset. The counter is set to zero, not deleted,
+    so a reseed that read the row before the reset committed loses its SET NX."""
+    from litellm.proxy.proxy_server import spend_counter_cache, spend_counter_store
+
     rows: Final = await _query_raw(
-        prisma_client, _COMMITTED_DROP_PAGE_QUERIES[entity], after_id, _COMMITTED_DROP_PAGE_SIZE
+        prisma_client, _RESET_COUNTER_PAGE_QUERIES[entity], after_id, _RESET_COUNTER_PAGE_SIZE
     )
     entity_ids: Final = tuple(_entity_id(row) for row in rows)
-    counter_of: Final = _COMMITTED_DROP_COUNTERS[entity]
-    await drop_committed_spend(spend_counter_store, tuple(counter_of(entity_id) for entity_id in entity_ids))
-    return entity_ids[-1] if len(rows) == _COMMITTED_DROP_PAGE_SIZE else None
+    counters: Final = tuple(_RESET_COUNTERS[entity](entity_id) for entity_id in entity_ids)
+    floors: Final = tuple(f"spend_db_floor:{counter}" for counter in counters)
+    for floor in floors:
+        spend_counter_cache.in_memory_cache.delete_cache(floor)
+    await broadcast_evictions(floors)
+    _ = await asyncio.gather(*(_zero_spend_counter(counter) for counter in counters))
+    await drop_committed_spend(spend_counter_store, counters)
+    await broadcast_evictions(counters)
+    return entity_ids[-1] if len(rows) == _RESET_COUNTER_PAGE_SIZE else None
 
 
-async def _drop_committed_spend_pages(prisma_client: PrismaClient, entity: _CommittedDropEntity) -> None:
+async def _reset_spend_counter_pages(prisma_client: PrismaClient, entity: _ResetCounterEntity) -> None:
     after_id: str | None = ""  # rebind-ok: the keyset cursor moves one page at a time
     while after_id is not None:
-        after_id = await _drop_committed_spend_page(prisma_client, entity, after_id)
+        after_id = await _reset_spend_counter_page(prisma_client, entity, after_id)
 
 
-async def _drop_all_key_and_team_committed_spend(prisma_client: PrismaClient) -> None:
+@with_service_target(SPEND_COUNTERS_TARGET)
+async def _reset_all_key_and_team_spend_counters(prisma_client: PrismaClient) -> None:
     try:
-        await _drop_committed_spend_pages(prisma_client, "key")
-        await _drop_committed_spend_pages(prisma_client, "team")
-    except Exception as e:  # noqa: BLE001  # the reset already committed; a kept twin lasts until charges stop for its TTL
-        verbose_proxy_logger.warning("committed spend drop after a global reset failed: %s", e)
+        await _reset_spend_counter_pages(prisma_client, "key")
+        await _reset_spend_counter_pages(prisma_client, "team")
+    except Exception as e:  # noqa: BLE001  # the reset already committed; a kept counter enforces the old spend until its TTL
+        verbose_proxy_logger.warning("spend counter reset after a global reset failed: %s", e)
 
 
 @router.post(
@@ -3806,8 +3840,7 @@ async def global_spend_reset():
         _ = await transaction.litellm_teamtable.update_many(data={"spend": 0.0}, where={})
         _ = await transaction.query_raw(_LOCK_ALL_KEYS_SQL)
         _ = await transaction.litellm_verificationtoken.update_many(data={"spend": 0.0}, where={})
-    if committed_spend_tracked():
-        await _drop_all_key_and_team_committed_spend(prisma_client)
+    await _reset_all_key_and_team_spend_counters(prisma_client)
 
     return {
         "message": "Spend for all API Keys and Teams reset successfully",
@@ -4121,7 +4154,7 @@ async def global_spend_key_internal_user(user_api_key_dict: UserAPIKeyAuth, limi
     include_in_schema=False,
 )
 async def global_spend_keys(
-    limit: int = fastapi.Query(
+    limit: int | None = fastapi.Query(
         default=None,
         description="Number of keys to get. Will return Top 'n' keys.",
     ),
@@ -4134,12 +4167,21 @@ async def global_spend_keys(
     """
     from litellm.proxy.proxy_server import prisma_client
 
+    if limit is not None and not 0 < limit <= _MAX_SQL_LIMIT:
+        bound: Final = "greater than 0" if limit < 1 else f"at most {_MAX_SQL_LIMIT}"
+        raise HTTPException(
+            status_code=422,
+            detail={"error": f"Invalid limit: {limit}, error: Limit must be {bound}"},
+        )
+
     response: Sequence[Mapping[str, object]]
     if (
         user_api_key_dict.user_role == LitellmUserRoles.INTERNAL_USER
         or user_api_key_dict.user_role == LitellmUserRoles.INTERNAL_USER_VIEW_ONLY
     ):
-        response = await global_spend_key_internal_user(user_api_key_dict=user_api_key_dict)
+        response = await global_spend_key_internal_user(
+            user_api_key_dict=user_api_key_dict, limit=10 if limit is None else limit
+        )
 
         return response
     if prisma_client is None:
@@ -4149,14 +4191,8 @@ async def global_spend_keys(
     if limit is None:
         response = await _query_raw(prisma_client, sql_query)
         return response
-    try:
-        limit = int(limit)
-        if limit < 1:
-            raise ValueError("Limit must be greater than 0")
-        sql_query = """SELECT * FROM "Last30dKeysBySpend" LIMIT $1 ;"""
-        response = await _query_raw(prisma_client, sql_query, limit)
-    except ValueError as e:
-        raise HTTPException(status_code=422, detail={"error": f"Invalid limit: {limit}, error: {e}"}) from e
+    sql_query = """SELECT * FROM "Last30dKeysBySpend" LIMIT $1 ;"""
+    response = await _query_raw(prisma_client, sql_query, limit)
 
     return response
 
